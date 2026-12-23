@@ -311,15 +311,38 @@ SERVER_PID_FILE="$WORK_DIR/server.pid"
 HANDOFF_FILE="$WORK_DIR/server-handoff.ready"
 
 python3 -c '
-import functools, http.server, json, os, pathlib, socketserver, subprocess, sys, threading, time
+import functools, http.server, json, math, os, pathlib, socketserver, subprocess, sys, threading, time
 serve_dir, info_path, pid_path, parent_pid_str, handoff_path, ps_bin = sys.argv[1:7]
 parent_pid = int(parent_pid_str)
-handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=serve_dir)
-class QuietServer(socketserver.TCPServer):
+try:
+    req_timeout = float(os.environ.get("FLUX_LOCAL_UPDATE_REQ_TIMEOUT", "10.0"))
+    if not math.isfinite(req_timeout) or req_timeout <= 0 or req_timeout > 120:
+        req_timeout = 10.0
+except Exception:
+    req_timeout = 10.0
+try:
+    shutdown_grace = float(os.environ.get("FLUX_LOCAL_UPDATE_SHUTDOWN_GRACE", "2.0"))
+    if not math.isfinite(shutdown_grace) or shutdown_grace <= 0 or shutdown_grace > 30:
+        shutdown_grace = 2.0
+except Exception:
+    shutdown_grace = 2.0
+
+class BoundedHandler(http.server.SimpleHTTPRequestHandler):
+    timeout = req_timeout
+    def setup(self):
+        self.request.settimeout(req_timeout)
+        super().setup()
+
+handler = functools.partial(BoundedHandler, directory=serve_dir)
+class QuietServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     allow_reuse_address = True
+    daemon_threads = True
+    block_on_close = False
+
 with QuietServer(("127.0.0.1", 0), handler) as httpd:
-    # B15-27: Start parent watcher BEFORE any blocking setup or ps query so early parent exit
-    # can never orphan a bound server even if ps stalls!
+    # B15-27 & B22-48: Start parent watcher BEFORE any blocking setup or ps query, bound each
+    # request socket with a finite timeout on daemon worker threads, and cap pre-handoff shutdown
+    # with an independent monotonic deadline so a stalled partial request can NEVER strand the server!
     serving = threading.Event()
     def watch_parent():
         while not os.path.exists(handoff_path):
@@ -331,7 +354,15 @@ with QuietServer(("127.0.0.1", 0), handler) as httpd:
                     alive = False
             if not alive:
                 if serving.is_set():
-                    httpd.shutdown()
+                    sd_thread = threading.Thread(target=httpd.shutdown, daemon=True)
+                    sd_thread.start()
+                    sd_thread.join(timeout=shutdown_grace)
+                    try:
+                        httpd.server_close()
+                    except Exception:
+                        pass
+                    if sd_thread.is_alive():
+                        os._exit(0)
                 else:
                     os._exit(0)
                 return

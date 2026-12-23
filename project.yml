@@ -73,21 +73,28 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           RESOURCES_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
-          ASSETS_DIR=""
+          FOUND_ROOTS=()
           for candidate in "$RESOURCES_DIR/dist/assets" "$RESOURCES_DIR/WebRenderer/assets"; do
             if [ -d "$candidate" ]; then
-              ASSETS_DIR="$candidate"
-              break
+              FOUND_ROOTS+=("$candidate")
             fi
           done
-          if [ -z "$ASSETS_DIR" ]; then
+          if [ "${#FOUND_ROOTS[@]}" -eq 0 ]; then
             echo "error: Could not locate QuickLook WebRenderer assets directory under $RESOURCES_DIR" >&2
             exit 1
           fi
-          rm -f "$ASSETS_DIR"/typst_ts_*_bg-*.wasm \
-                "$ASSETS_DIR"/NewCM*.otf \
-                "$ASSETS_DIR"/typst-native-*.js \
-                "$ASSETS_DIR"/wasm-pack-shim-*.js
+          if [ "${#FOUND_ROOTS[@]}" -gt 1 ]; then
+            echo "error: Conflicting QuickLook WebRenderer asset roots present simultaneously: ${FOUND_ROOTS[*]}" >&2
+            exit 1
+          fi
+          for ASSETS_DIR in "${FOUND_ROOTS[@]}"; do
+            find "$ASSETS_DIR" -type f \( \
+              -name 'typst_ts_*_bg-*.wasm' -o \
+              -name 'NewCM*.otf' -o \
+              -name 'typst-native-*.js' -o \
+              -name 'wasm-pack-shim-*.js' \
+            \) -delete
+          done
 
   SearchLauncher:
     type: xpc-service

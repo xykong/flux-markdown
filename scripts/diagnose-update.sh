@@ -366,7 +366,7 @@ wait_bounded_ms() {
           my $fl = fcntl($r, F_GETFL, 0);
           fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
           my $ps_dl = clock_gettime(CLOCK_MONOTONIC) + $ps_budget;
-          my ($reaped, $eof, $out) = (0, 0, "");
+          my ($reaped, $eof, $out, $ps_status) = (0, 0, "", 1 << 8);
           while (!$reaped || !$eof) {
             my $ps_rem = $ps_dl - clock_gettime(CLOCK_MONOTONIC);
             last if $ps_rem <= 0;
@@ -386,7 +386,8 @@ wait_bounded_ms() {
             }
             if (!$reaped) {
               my $wp = waitpid($ps_pid, WNOHANG);
-              if ($wp == $ps_pid || $wp < 0) { $reaped = 1; }
+              if ($wp == $ps_pid) { $ps_status = $?; $reaped = 1; }
+              elsif ($wp < 0) { $ps_status = 1 << 8; $reaped = 1; }
             }
           }
           if (!$reaped || !$eof) {
@@ -397,15 +398,16 @@ wait_bounded_ms() {
               if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
               sleep 0.01;
             }
-          } else {
+          } elsif ($ps_status == 0) {
+            # B22-41: Accept zombie state ONLY from a zero-exit, complete, well-formed ps status token.
             $out =~ s/\s+//g;
-            $stat = $out;
+            $stat = $out if $out =~ /\AZ[A-Za-z+<Ls]*\z/;
           }
         }
         $ps_pid = undef;
         close($r);
       }
-      exit 0 if length($stat) && substr($stat, 0, 1) eq "Z";
+      exit 0 if length($stat);
       $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
       exit 124 if $rem <= 0;
       my $sl = $rem < 0.2 ? $rem : 0.2;
@@ -622,12 +624,22 @@ start_supervised_stream() {
     }
     POSIX::setpgid($cpid, $cpid);
     my $dl = clock_gettime(CLOCK_MONOTONIC) + $max_life;
-    my ($reaped, $st) = (0, 0);
+    my $quiesced_file = $stop_file . ".quiesced";
+    my $write_quiesced = sub {
+      if (open(my $qfh, ">", $quiesced_file)) {
+        print $qfh "quiesced=true\n";
+        close($qfh);
+      }
+    };
+    my ($reaped, $st, $stop_trigger) = (0, 0, "");
     while (!$reaped) {
       my $wp = waitpid($cpid, WNOHANG);
       if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
       if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
-      if ($stop_req || -e $stop_file || getppid() != $orig_ppid || clock_gettime(CLOCK_MONOTONIC) >= $dl) { last; }
+      if (-e $stop_file) { $stop_trigger = "stop-file"; last; }
+      if ($stop_req) { $stop_trigger = "signal"; last; }
+      if (getppid() != $orig_ppid) { $stop_trigger = "parent-lost"; last; }
+      if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $stop_trigger = "timeout"; last; }
       sleep 0.05;
     }
     if (!$reaped) {
@@ -654,7 +666,10 @@ start_supervised_stream() {
         }
       }
       exit 125 if !$reaped || kill(0, -$cpid);
-      exit 0;
+      $write_quiesced->();
+      exit 0 if $stop_trigger eq "stop-file";
+      exit 124 if $stop_trigger eq "timeout";
+      exit 143;
     }
     # B21-19: Always check same-group descendants after leader exits early, draining with bounded
     # TERM -> KILL waits and exiting 125 if cleanup cannot confirm group quiescence!
@@ -673,6 +688,7 @@ start_supervised_stream() {
       }
       exit 125 if kill(0, -$cpid);
     }
+    $write_quiesced->();
     exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
   ' -- "$stop_file" "$max_life_sec" "$out_file" "$@" &
 }
@@ -1104,33 +1120,84 @@ metadata() {
     else printf '%s.%s=unknown\n' "$phase" "$key" >> "$safe/session.txt"; fi
   done
 }
+# B22-44: Helper verifying a capture exited 0, did not time out, and was not truncated at 32 KiB.
+_capture_complete_ok() {
+  local lbl=$1 rc=$2
+  [ "$rc" -eq 0 ] && [ ! -f "$raw/$lbl.timeout" ] && [ -f "$raw/$lbl.txt" ] && [ "$(/usr/bin/stat -f %z "$raw/$lbl.txt" 2>/dev/null || echo 32768)" -lt 32768 ]
+}
+_capture_failure_status() {
+  local lbl=$1 rc=$2
+  if [ -f "$raw/$lbl.timeout" ] || [ "$rc" -eq 124 ]; then
+    printf 'partial'
+  elif [ -f "$raw/$lbl.txt" ] && [ "$(/usr/bin/stat -f %z "$raw/$lbl.txt" 2>/dev/null || echo 0)" -ge 32768 ]; then
+    printf 'partial'
+  else
+    printf 'unknown'
+  fi
+}
 baseline() {
   trap 'drain_unresolved_captures "$raw/baseline-survivors.txt" ""' EXIT
   trap 'drain_unresolved_captures "$raw/baseline-survivors.txt" ""; exit 143' INT TERM
   IN_BASELINE=1
-  local framework="$app/Contents/Frameworks/Sparkle.framework" component i=0
-  capture system /usr/bin/sw_vers
-  /usr/bin/awk '$1 ~ /^(ProductVersion:|BuildVersion:)$/ && $2 ~ /^[0-9A-Za-z.]+$/ { print $1 " " $2 }' "$raw/system.txt" >> "$safe/environment.txt"
-  capture architecture /usr/bin/uname -m
-  /usr/bin/awk '/^(arm64|x86_64)$/ { print "architecture=" $0 }' "$raw/architecture.txt" >> "$safe/environment.txt"
-  capture disk /bin/df -k "$app"
-  /usr/bin/awk 'NR==2 && $4 ~ /^[0-9]+$/ { print "diskAvailableKiB=" $4 }' "$raw/disk.txt" >> "$safe/environment.txt"
-  capture attributes /bin/ls -ldeO@ "$app"
-  capture quarantine /usr/bin/xattr -p com.apple.quarantine "$app"
-  capture sparkle-version /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$framework/Resources/Info.plist"
-  /usr/bin/awk '/^[0-9]+(\.[0-9]+){1,3}$/ { print "sparkleVersion=" $0 }' "$raw/sparkle-version.txt" >> "$safe/environment.txt"
+  local framework="$app/Contents/Frameworks/Sparkle.framework" component i=0 cap_rc=0 baseline_all_ok=1
+  cap_rc=0; capture system /usr/bin/sw_vers || cap_rc=$?
+  if _capture_complete_ok system "$cap_rc"; then
+    /usr/bin/awk '$1 ~ /^(ProductVersion:|BuildVersion:)$/ && $2 ~ /^[0-9A-Za-z.]+$/ { print $1 " " $2 }' "$raw/system.txt" >> "$safe/environment.txt"
+  else
+    baseline_all_ok=0
+    printf 'system=%s\n' "$(_capture_failure_status system "$cap_rc")" >> "$safe/environment.txt"
+  fi
+  cap_rc=0; capture architecture /usr/bin/uname -m || cap_rc=$?
+  if _capture_complete_ok architecture "$cap_rc"; then
+    /usr/bin/awk '/^(arm64|x86_64)$/ { print "architecture=" $0 }' "$raw/architecture.txt" >> "$safe/environment.txt"
+  else
+    baseline_all_ok=0
+    printf 'architecture=%s\n' "$(_capture_failure_status architecture "$cap_rc")" >> "$safe/environment.txt"
+  fi
+  cap_rc=0; capture disk /bin/df -k "$app" || cap_rc=$?
+  if _capture_complete_ok disk "$cap_rc"; then
+    /usr/bin/awk 'NR==2 && $4 ~ /^[0-9]+$/ { print "diskAvailableKiB=" $4 }' "$raw/disk.txt" >> "$safe/environment.txt"
+  else
+    baseline_all_ok=0
+    printf 'diskAvailableKiB=%s\n' "$(_capture_failure_status disk "$cap_rc")" >> "$safe/environment.txt"
+  fi
+  cap_rc=0; capture attributes /bin/ls -ldeO@ "$app" || cap_rc=$?
+  _capture_complete_ok attributes "$cap_rc" || baseline_all_ok=0
+  cap_rc=0; capture quarantine /usr/bin/xattr -p com.apple.quarantine "$app" || cap_rc=$?
+  if [ -f "$raw/quarantine.timeout" ] || [ "$(/usr/bin/stat -f %z "$raw/quarantine.txt" 2>/dev/null || echo 32768)" -ge 32768 ]; then
+    baseline_all_ok=0
+  fi
+  cap_rc=0; capture sparkle-version /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$framework/Resources/Info.plist" || cap_rc=$?
+  if _capture_complete_ok sparkle-version "$cap_rc"; then
+    /usr/bin/awk '/^[0-9]+(\.[0-9]+){1,3}$/ { print "sparkleVersion=" $0 }' "$raw/sparkle-version.txt" >> "$safe/environment.txt"
+  else
+    baseline_all_ok=0
+    printf 'sparkleVersion=%s\n' "$(_capture_failure_status sparkle-version "$cap_rc")" >> "$safe/environment.txt"
+  fi
   for component in "$app" "$framework" "$framework/Versions/B/Autoupdate" "$framework/Versions/B/Updater.app" "$framework/Versions/B/XPCServices/Installer.xpc"; do
-    capture "signature-$i" /usr/bin/codesign -dvvv -r- "$component"
-    /usr/bin/awk -v component="$i" '
-      /^Signature=adhoc$/ { print "component=" component " signature=adhoc" }
-      /^CDHash=[0-9a-f]+$/ { print "component=" component " " $0 }
-      /^TeamIdentifier=[A-Za-z0-9]+$/ { print "component=" component " " $0 }
-    ' "$raw/signature-$i.txt" >> "$safe/signatures.txt"
-    capture "integrity-$i" /usr/bin/codesign --verify --strict "$component"
-    capture "permissions-$i" /bin/ls -ldeO@ "$component"
+    cap_rc=0; capture "signature-$i" /usr/bin/codesign -dvvv -r- "$component" || cap_rc=$?
+    if _capture_complete_ok "signature-$i" "$cap_rc"; then
+      /usr/bin/awk -v component="$i" '
+        /^Signature=adhoc$/ { print "component=" component " signature=adhoc" }
+        /^CDHash=[0-9a-f]+$/ { print "component=" component " " $0 }
+        /^TeamIdentifier=[A-Za-z0-9]+$/ { print "component=" component " " $0 }
+      ' "$raw/signature-$i.txt" >> "$safe/signatures.txt"
+    else
+      baseline_all_ok=0
+      printf 'component=%s signature=%s\n' "$i" "$(_capture_failure_status "signature-$i" "$cap_rc")" >> "$safe/signatures.txt"
+    fi
+    cap_rc=0; capture "integrity-$i" /usr/bin/codesign --verify --strict "$component" || cap_rc=$?
+    if [ -f "$raw/integrity-$i.timeout" ] || [ "$(/usr/bin/stat -f %z "$raw/integrity-$i.txt" 2>/dev/null || echo 32768)" -ge 32768 ]; then
+      baseline_all_ok=0
+    fi
+    cap_rc=0; capture "permissions-$i" /bin/ls -ldeO@ "$component" || cap_rc=$?
+    _capture_complete_ok "permissions-$i" "$cap_rc" || baseline_all_ok=0
     i=$((i+1))
   done
-  capture entitlements /usr/bin/codesign -d --entitlements :- "$app"
+  cap_rc=0; capture entitlements /usr/bin/codesign -d --entitlements :- "$app" || cap_rc=$?
+  if [ -f "$raw/entitlements.timeout" ] || [ "$(/usr/bin/stat -f %z "$raw/entitlements.txt" 2>/dev/null || echo 32768)" -ge 32768 ]; then
+    baseline_all_ok=0
+  fi
   # Metadata only; no crash contents or arbitrary home-directory search.
   # Capture stdout separately from stderr so a missing DiagnosticReports directory or find error
   # never gets counted as a crash metadata record (B9-53).
@@ -1138,16 +1205,24 @@ baseline() {
     if [ "$(/usr/bin/stat -f %z "$raw/crash-index.txt")" -lt 32768 ]; then
       /usr/bin/awk 'END { print "recentCrashMetadataRecords=" NR }' "$raw/crash-index.txt" >> "$safe/environment.txt"
     else
+      baseline_all_ok=0
       echo 'recentCrashMetadataRecords=truncated' >> "$safe/environment.txt"
     fi
   else
+    baseline_all_ok=0
     echo 'recentCrashMetadataRecords=unavailable' >> "$safe/environment.txt"
   fi
+  if [ "${#unresolved_captures[@]}" -gt 0 ]; then
+    baseline_all_ok=0
+  fi
   drain_unresolved_captures "$safe/checks.txt" "$safe/session.txt"
-  : > "$raw/baseline.complete"
+  : > "$raw/baseline.finished"
+  if [ "$baseline_all_ok" -eq 1 ]; then
+    : > "$raw/baseline.complete"
+  fi
 }
 artifacts_and_crashes() {
-  local candidate i=0 before after hash
+  local candidate i=0 before after hash cp_rc=0
   local cache_root="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle"
   local crash_root="$HOME/Library/Logs/DiagnosticReports"
   if capture_stdout_only archive-index /usr/bin/find "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle" -maxdepth 6 -type f -mmin -10 \( -name '*.dmg' -o -name '*.zip' \) -print; then
@@ -1172,11 +1247,15 @@ artifacts_and_crashes() {
     while IFS= read -r candidate && [ "$i" -lt 3 ]; do
       case "$candidate" in "$crash_root"/*) ;; *) continue;; esac
       [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
-      capture "crash-$i-prefix" /usr/bin/head -c 30000 "$candidate"
-      /usr/bin/awk -v candidate="$i" '
-        match($0,/EXC_[A-Z_]+/) { x=substr($0,RSTART,RLENGTH); if (x ~ /^(EXC_BAD_ACCESS|EXC_BAD_INSTRUCTION|EXC_ARITHMETIC|EXC_EMULATION|EXC_SOFTWARE|EXC_BREAKPOINT|EXC_SYSCALL|EXC_MACH_SYSCALL|EXC_RPC_ALERT|EXC_CRASH|EXC_RESOURCE|EXC_GUARD|EXC_CORPSE_NOTIFY)$/) print "candidate=" candidate " exception=" x }
-        /"namespace"[ ]*:/ { x=$0; sub(/^.*"namespace"[ ]*:[ ]*"/,"",x); sub(/".*$/,"",x); if (x ~ /^(SIGNAL|CODESIGNING|DYLD|WATCHDOG|RUNNINGBOARD|TCC)$/) print "candidate=" candidate " namespace=" x }
-      ' "$raw/crash-$i-prefix.txt" >> "$safe/crashes.txt"
+      cp_rc=0; capture "crash-$i-prefix" /usr/bin/head -c 30000 "$candidate" || cp_rc=$?
+      if _capture_complete_ok "crash-$i-prefix" "$cp_rc"; then
+        /usr/bin/awk -v candidate="$i" '
+          match($0,/EXC_[A-Z_]+/) { x=substr($0,RSTART,RLENGTH); if (x ~ /^(EXC_BAD_ACCESS|EXC_BAD_INSTRUCTION|EXC_ARITHMETIC|EXC_EMULATION|EXC_SOFTWARE|EXC_BREAKPOINT|EXC_SYSCALL|EXC_MACH_SYSCALL|EXC_RPC_ALERT|EXC_CRASH|EXC_RESOURCE|EXC_GUARD|EXC_CORPSE_NOTIFY)$/) print "candidate=" candidate " exception=" x }
+          /"namespace"[ ]*:/ { x=$0; sub(/^.*"namespace"[ ]*:[ ]*"/,"",x); sub(/".*$/,"",x); if (x ~ /^(SIGNAL|CODESIGNING|DYLD|WATCHDOG|RUNNINGBOARD|TCC)$/) print "candidate=" candidate " namespace=" x }
+        ' "$raw/crash-$i-prefix.txt" >> "$safe/crashes.txt"
+      else
+        printf 'candidate=%s status=%s\n' "$i" "$(_capture_failure_status "crash-$i-prefix" "$cp_rc")" >> "$safe/crashes.txt"
+      fi
       i=$((i+1))
     done < "$raw/final-crash-index.txt"
   fi
@@ -1220,15 +1299,23 @@ finalize() {
   # B14-16 & B15-20: Drain retained timed-out captures before final collection!
   drain_unresolved_captures "$safe/checks.txt" "$safe/session.txt"
   if [ -n "$stream_pid" ] && [ "$stream_dead" = 0 ]; then
-    # B15-21: Signal stop-file channel FIRST so open-ended stream exits even if initial lstart was empty!
+    # B15-21 & B22-40: Signal stop-file channel FIRST and wait the supervisor's full drain window
+    # (3.5s) before escalating to stop_tree so its owned process group drains completely!
     : > "$raw/stream.stop"
-    if [ -n "$stream_lstart" ]; then
-      stop_tree "$stream_pid" "$stream_lstart" "$$"
+    wait_bounded_ms "$stream_pid" 3500 || :
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+      if [ -n "$stream_lstart" ]; then
+        stop_tree "$stream_pid" "$stream_lstart" "$$"
+      fi
+      wait_bounded_ms "$stream_pid" 1500 || :
     fi
-    wait_bounded "$stream_pid" 15 || :
-    # Separate true cleanup timeout from intentional SIGKILL/SIGTERM exit codes (B8-12).
+    # Separate true cleanup timeout from intentional SIGKILL/SIGTERM exit codes (B8-12, B22-40).
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       echo 'streamCleanupTimeout=true' >> "$safe/session.txt"
+      echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+    elif [ ! -f "$raw/stream.stop.quiesced" ] || [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+      echo 'streamCleanupUnresolved=true' >> "$safe/session.txt"
+      echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
     fi
   fi
   stream_pid=; stream_lstart=
@@ -1247,7 +1334,7 @@ finalize() {
   elif [ -n "${observe_start:-}" ]; then
     obs_elapsed=$((SECONDS - observe_start))
   fi
-  printf 'stop=%s\nelapsed=%s\nobservationElapsed=%s\nobservationSamples=%s\nendUTC=%s\nbaselineComplete=%s\n' "$stop_reason" "$((SECONDS-start))" "$obs_elapsed" "${sample:-0}" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$([ -f "$raw/baseline.complete" ] && echo yes || echo no)" >> "$safe/session.txt"
+  printf 'stop=%s\nelapsed=%s\nobservationElapsed=%s\nobservationSamples=%s\nendUTC=%s\nbaselineFinished=%s\nbaselineComplete=%s\n' "$stop_reason" "$((SECONDS-start))" "$obs_elapsed" "${sample:-0}" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$([ -f "$raw/baseline.finished" ] && echo yes || echo no)" "$([ -f "$raw/baseline.complete" ] && echo yes || echo no)" >> "$safe/session.txt"
   if [ -f "$raw/events.log" ] && [ "$(/usr/bin/stat -f %z "$raw/events.log")" -ge 8388608 ]; then
     echo 'streamOutputLimit=true' >> "$safe/session.txt"
   fi

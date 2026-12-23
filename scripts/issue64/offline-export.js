@@ -17,13 +17,16 @@ const pythagoreanContainers=formulas.filter(node=>{
     return latex.includes('a^2+b^2=c^2')||(text.includes('a2+b2=c2')&&text.includes('(1)'));
 });
 assert(pythagoreanContainers.length===1,'Offline export missing unique Pythagorean equation container');
-const pythagoreanHost=pythagoreanContainers[0].closest('.flux-math-source')||pythagoreanContainers[0];
+const eqContainer=pythagoreanContainers[0];
+const rawHost=eqContainer.closest('.flux-math-source');
+const pythagoreanHost=(rawHost && rawHost.querySelectorAll('mjx-container').length===1)?rawHost:eqContainer;
 const refHref=links[0].getAttribute('href')||'';
 assert(refHref.startsWith('#')&&refHref.length>1,'Offline reference missing fragment href');
 const refTargetId=decodeURIComponent(refHref.slice(1));
 const refTargets=[...document.querySelectorAll('[id]')].filter(el=>el.id===refTargetId);
 assert(refTargets.length===1,'Offline reference target ID must be unique');
 const refTarget=refTargets[0];
-assert(refTarget!==root&&(refTarget===pythagoreanHost||refTarget===pythagoreanContainers[0]||pythagoreanHost.contains(refTarget)),'Offline reference target does not belong to Pythagorean equation');
+const targetNearestContainer=refTarget.closest('mjx-container');
+assert(refTarget!==root&&refTarget!==links[0]&&!links[0].contains(refTarget)&&(!targetNearestContainer||targetNearestContainer===eqContainer)&&(refTarget===pythagoreanHost||refTarget===eqContainer||pythagoreanHost.contains(refTarget)),'Offline reference target does not belong to Pythagorean equation');
 assert(links.every(link=>!link.closest('[aria-hidden="true"]')),'Offline navigation hidden from accessibility');
 return {formulas:formulas.length,assistive:12,validReferenceTargets:links.length,scripts:document.scripts.length};

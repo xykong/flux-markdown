@@ -717,7 +717,10 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             if deferred_sig:
                 raise SystemExit(128 + deferred_sig[0])
 
-            # B21-12: Re-verify staged tarball bytes immediately prior to atomic publish!
+            # B21-12 & B22-36: Preserve staged_tar_path across replacement so if a post-replace
+            # receipt write fails AND Portfile rollback fails, we can preserve the validated new
+            # tarball at the exact staged_tarball_path recorded in the retained export intent!
+            staged_tar_recorded_path = tmp_tar
             _verify_tarball_matches_digests(Path(tmp_tar), "pre-replace")
             if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_REPLACE") == "1":
                 raise OSError("injected tarball replace failure")
@@ -813,7 +816,34 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     )
                     ptmp = None
             if tar_replaced:
-                if had_existing_tar:
+                if portfile_swapped or retain_export_intent:
+                    # B22-36 (P1): Portfile rollback FAILED while the export intent remains active!
+                    # NEVER destroy the validated new tarball required by the retained intent!
+                    # Move the validated new tarball back to staged_tar_recorded_path (recorded in
+                    # export_intent_path) BEFORE touching final_tarball, and keep tar_backup intact
+                    # too (restoring previous tarball to final_tarball via copy if it existed).
+                    preserve_tmp_tar = True
+                    preserve_tar_backup = True
+                    preserved_new_ok = False
+                    if "staged_tar_recorded_path" in locals() and staged_tar_recorded_path and final_tarball.is_file():
+                        try:
+                            os.replace(final_tarball, staged_tar_recorded_path)
+                            tmp_tar = staged_tar_recorded_path
+                            preserved_new_ok = True
+                        except OSError as pres_err:
+                            sys.stderr.write(
+                                f"⚠️  Could not move validated new tarball to {staged_tar_recorded_path} ({pres_err}); "
+                                f"leaving new tarball intact at {final_tarball} for --resume.\n"
+                            )
+                    if preserved_new_ok and had_existing_tar and tar_backup is not None and os.path.exists(tar_backup):
+                        try:
+                            shutil.copy2(tar_backup, final_tarball)
+                        except OSError as cp_err:
+                            sys.stderr.write(
+                                f"⚠️  Validated new tarball preserved at {staged_tar_recorded_path}; "
+                                f"failed to copy old tarball back to {final_tarball} ({cp_err}); old backup preserved at {tar_backup}.\n"
+                            )
+                elif had_existing_tar:
                     if tar_backup is not None and os.path.exists(tar_backup):
                         try:
                             os.replace(tar_backup, final_tarball)

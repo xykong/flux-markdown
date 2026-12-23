@@ -660,6 +660,43 @@ for mf in candidates:
         f"❌ Refusing to prepare v{new_ver}: unpublished release manifest {mf} exists for v{other_ver}. "
         f"Publish v{other_ver} with scripts/publish-release.sh or explicitly archive/remove its manifest first."
     )
+
+# B22-14: Also guard unfinished preparation records (prep-v*.json and prep-intent-v*.json) that have
+# not yet produced a published release checkpoint so a failed post-tag build cannot be silently
+# superseded by a new version bump overwriting release_notes_tmp.md and .version!
+for pattern in ("prep-v*.json", "prep-intent-v*.json"):
+    for pf in sorted(art_dir.glob(pattern)):
+        m = re.fullmatch(r"prep(?:-intent)?-v(\d+\.\d+\.\d+)\.json", pf.name)
+        if not m:
+            continue
+        other_ver = m.group(1)
+        if other_ver == new_ver:
+            continue
+        if pf.is_symlink() or not pf.is_file():
+            sys.exit(f"❌ Refusing preparation for v{new_ver}: invalid preparation record {pf}.")
+        cp_file = art_dir / f"publication-checkpoint-v{other_ver}.json"
+        if cp_file.is_file():
+            try:
+                cp = json.loads(cp_file.read_text(encoding="utf-8"))
+            except Exception:
+                cp = None
+            if (
+                isinstance(cp, dict)
+                and cp.get("version") == other_ver
+                and cp.get("github") == "complete"
+                and cp.get("sparkle") == "complete"
+            ):
+                continue
+        if os.environ.get("FLUX_ALLOW_LEGACY_UNBOUND_STATUS") == "1":
+            status_file = art_dir / f"publication-status-v{other_ver}.txt"
+            status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
+            if "github=complete" in status_text and "sparkle=complete" in status_text:
+                continue
+        sys.exit(
+            f"❌ Refusing to prepare v{new_ver}: unfinished release preparation record {pf} exists for v{other_ver} "
+            f"(no completed publication checkpoint). Finish v{other_ver} with --resume or explicitly archive/remove "
+            f"its preparation records first."
+        )
 PY_UNPUB_GUARD
 }
 

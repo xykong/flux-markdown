@@ -40,13 +40,16 @@ SWIFT_TMP_DIR=""
 # B14-11: Shared per-user Quick Look transaction lock (FD 8) acquired BEFORE directory lock (FD 9)!
 QL_USER_LOCK_FILE="${FLUX_QL_USER_LOCK_FILE:-${HOME}/Library/Caches/com.xykong.Markdown/ql-transaction.flock}"
 QL_USER_UNRESOLVED_FILE="${QL_USER_LOCK_FILE}.unresolved-owner"
+QL_USER_COMMIT_STATE_FILE="${QL_USER_LOCK_FILE}.ql-commit-state.json"
 export FLUX_QL_USER_UNRESOLVED_FILE="$QL_USER_UNRESOLVED_FILE"
 QL_USER_LOCK_ACQUIRED=false
+QL_BASE_COMMIT_SEQ="0"
 LOCK_FILE="$APP_DIR/.flux-install.flock"
 LOCK_ACQUIRED=false
 TXN_FILE="$APP_DIR/.flux-install.txn.json"
 TXN_OWNED_BY_THIS_RUN=false
 TARGET_APP="$APP_DIR/FluxMarkdown.app"
+STAGE_DIR_ID=""
 STAGED_OBJECT_ID=""
 PLACED=false
 QL_PREFS_SNAPSHOT=""
@@ -126,6 +129,10 @@ for my $s (keys %sig_num) {
     $SIG{$s} = sub { $interrupted_sig ||= $n; };
 }
 
+my $now = sub { clock_gettime(CLOCK_MONOTONIC) };
+# B22-09: Start the shared monotonic budget BEFORE dispatch so spawn + execution share one deadline.
+my $deadline = $now->() + $timeout;
+
 pipe(my $gate_r, my $gate_w) or die "pipe failed: $!\n";
 my $orig_ppid = getppid();
 my $pid = fork();
@@ -154,7 +161,6 @@ if ($pid == 0) {
 close($gate_r);
 POSIX::setpgid($pid, $pid);
 
-my $now = sub { clock_gettime(CLOCK_MONOTONIC) };
 my $group_alive = sub {
     $! = 0;
     my $res = kill(0, -$pid);
@@ -201,44 +207,55 @@ my $retire_owner = sub {
         }
     }
 };
+my $bounded_kill_reap = sub {
+    kill "KILL", -$pid;
+    kill "KILL", $pid;
+    my $kd = $now->() + 2.0;
+    my $done_reaped = 0;
+    while ($now->() < $kd) {
+        my $w = waitpid($pid, WNOHANG);
+        if ($w == $pid || $w < 0) { $done_reaped = 1; }
+        last if $done_reaped && !$group_alive->();
+        sleep 0.02;
+    }
+    if ($done_reaped && !$group_alive->()) {
+        $retire_owner->();
+    } else {
+        $write_atomic_owner->();
+    }
+};
 
 # B15-03: Publish BOTH destination and shared per-user ownership markers BEFORE opening execution gate!
 if (!$write_atomic_owner->()) {
     close($gate_w);
-    kill "KILL", -$pid;
-    kill "KILL", $pid;
-    my $kd = $now->() + 2.0;
-    my $pre_reaped = 0;
-    while ($now->() < $kd) {
-        my $w = waitpid($pid, WNOHANG);
-        if ($w == $pid || $w < 0) { $pre_reaped = 1; }
-        last if $pre_reaped && !$group_alive->();
-        sleep 0.02;
-    }
-    $retire_owner->() if $pre_reaped && !$group_alive->();
+    $bounded_kill_reap->();
     exit 125;
 }
 my $nw = POSIX::write(fileno($gate_w), "G", 1);
 close($gate_w);
 if (!defined($nw) || $nw != 1) {
-    kill "KILL", -$pid;
-    kill "KILL", $pid;
-    waitpid($pid, 0);
-    $retire_owner->() if !$group_alive->();
+    $bounded_kill_reap->();
     exit 125;
 }
 
-my $deadline = $now->() + $timeout;
 my $reaped = 0;
 my $status = 0;
 my $timed_out = 0;
 while (1) {
     if ($interrupted_sig || getppid() != $orig_ppid) { last; }
     my $w = waitpid($pid, WNOHANG);
-    if ($w == $pid) { $status = $?; $reaped = 1; last; }
+    if ($w == $pid) {
+        $status = $?;
+        $reaped = 1;
+        # B22-09: Reject post-deadline completion even if observed on the boundary wakeup.
+        $timed_out = 1 if $now->() > $deadline;
+        last;
+    }
     if ($w < 0) { $reaped = 1; $status = 1 << 8; last; }
-    if ($now->() >= $deadline) { $timed_out = 1; last; }
-    sleep 0.05;
+    my $rem = $deadline - $now->();
+    if ($rem <= 0) { $timed_out = 1; last; }
+    my $sl = $rem < 0.05 ? $rem : 0.05;
+    sleep($sl) if $sl > 0;
 }
 
 if (!$reaped) {
@@ -255,7 +272,9 @@ if (!$reaped) {
             elsif ($w < 0) { $reaped = 1; }
         }
         last if $reaped && !$group_alive->();
-        sleep 0.05;
+        my $rem = $term_deadline - $now->();
+        last if $rem <= 0;
+        sleep($rem < 0.05 ? $rem : 0.05);
     }
     if (!$reaped || $group_alive->()) {
         kill "KILL", -$pid;
@@ -268,7 +287,9 @@ if (!$reaped) {
                 elsif ($w < 0) { $reaped = 1; }
             }
             last if $reaped && !$group_alive->();
-            sleep 0.05;
+            my $rem = $kill_deadline - $now->();
+            last if $rem <= 0;
+            sleep($rem < 0.05 ? $rem : 0.05);
         }
     }
     if (!$reaped || $group_alive->()) {
@@ -281,20 +302,34 @@ if (!$reaped) {
     exit 143;
 }
 
+my $forced_group_kill = 0;
 if ($group_alive->()) {
     $SIG{HUP} = "IGNORE";
     $SIG{INT} = "IGNORE";
     $SIG{TERM} = "IGNORE";
     my $grace = $now->() + 0.5;
-    while ($now->() < $grace && $group_alive->()) { sleep 0.02; }
+    while ($now->() < $grace && $group_alive->()) {
+        my $rem = $grace - $now->();
+        last if $rem <= 0;
+        sleep($rem < 0.02 ? $rem : 0.02);
+    }
     if ($group_alive->()) {
         kill "TERM", -$pid;
         my $td = $now->() + 1.0;
-        while ($now->() < $td && $group_alive->()) { sleep 0.05; }
+        while ($now->() < $td && $group_alive->()) {
+            my $rem = $td - $now->();
+            last if $rem <= 0;
+            sleep($rem < 0.05 ? $rem : 0.05);
+        }
         if ($group_alive->()) {
+            $forced_group_kill = 1;
             kill "KILL", -$pid;
             my $kd = $now->() + 5.0;
-            while ($now->() < $kd && $group_alive->()) { sleep 0.05; }
+            while ($now->() < $kd && $group_alive->()) {
+                my $rem = $kd - $now->();
+                last if $rem <= 0;
+                sleep($rem < 0.05 ? $rem : 0.05);
+            }
         }
         if ($group_alive->()) {
             $write_atomic_owner->();
@@ -304,6 +339,9 @@ if ($group_alive->()) {
 }
 $retire_owner->();
 exit(128 + $interrupted_sig) if $interrupted_sig;
+exit 124 if $timed_out;
+# B22-09: Forcibly killing surviving same-group descendants after a zero-exit leader must fail closed!
+exit 137 if $forced_group_kill;
 if (($status & 127) != 0) {
     exit(128 + ($status & 127));
 }
@@ -535,11 +573,12 @@ PY
 record_ql_election_write() {
     local snap_json="$1"
     local marker_json="$2"
-    python3 - "$snap_json" "$marker_json" <<'PY'
+    python3 - "$snap_json" "$marker_json" "${QL_BASE_COMMIT_SEQ:-0}" <<'PY'
 import json, os, sys, tempfile
 from pathlib import Path
 
 snap_path, marker_path = Path(sys.argv[1]), Path(sys.argv[2])
+base_seq = int(sys.argv[3]) if sys.argv[3].isdigit() else 0
 prior = "unknown"
 if snap_path.is_file():
     try:
@@ -554,7 +593,7 @@ if prior == "enabled":
     raise SystemExit(0)
 # Journal EVERY implicit-to-explicit (`default`/`absent` -> `use`) AND `disabled` -> `use` transition (B11-03, B12-07).
 recorded_prior = "disabled" if prior == "disabled" else "default"
-payload = {"priorElection": recorded_prior, "wroteElection": "use"}
+payload = {"priorElection": recorded_prior, "wroteElection": "use", "qlBaseCommitSeq": base_seq}
 fd, tmp = tempfile.mkstemp(prefix=".ql-elec-", suffix=".tmp", dir=str(marker_path.parent))
 try:
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
@@ -629,16 +668,224 @@ PY
     return "$rc"
 }
 
+# B22-02: Shared per-user Quick Look commit state under FD 8 lock (interoperable with vendor installer).
+read_ql_user_commit_seq() {
+    python3 - "$QL_USER_COMMIT_STATE_FILE" <<'PY_QL_SEQ'
+import json, os, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if not os.path.lexists(p):
+    print("0")
+    raise SystemExit(0)
+if os.path.islink(p) or not os.path.isfile(p):
+    sys.exit(f"❌ Invalid Quick Look user commit state path {p}")
+try:
+    obj = json.loads(p.read_text(encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"❌ Corrupt Quick Look user commit state {p}: {exc}")
+if not isinstance(obj, dict):
+    sys.exit(f"❌ Malformed Quick Look user commit state {p}")
+seq = obj.get("commit_seq")
+if type(seq) is not int or seq < 0:
+    sys.exit(f"❌ Invalid commit_seq in Quick Look user commit state {p}: {seq!r}")
+print(seq)
+PY_QL_SEQ
+}
+
+advance_ql_user_commit_seq() {
+    local committed_target="$1"
+    local min_seq="${2:-}"
+    python3 - "$QL_USER_COMMIT_STATE_FILE" "$committed_target" "$min_seq" <<'PY_QL_ADV'
+import json, os, sys, tempfile
+from pathlib import Path
+p = Path(sys.argv[1])
+target = sys.argv[2]
+min_seq_raw = sys.argv[3]
+cur = 0
+if os.path.lexists(p):
+    if os.path.islink(p) or not os.path.isfile(p):
+        sys.exit(f"❌ Invalid Quick Look user commit state path {p}")
+    obj = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict) or type(obj.get("commit_seq")) is not int or obj["commit_seq"] < 0:
+        sys.exit(f"❌ Corrupt Quick Look user commit state {p}")
+    cur = obj["commit_seq"]
+if min_seq_raw.isdigit() and cur > int(min_seq_raw):
+    raise SystemExit(0)
+payload = {
+    "schema_version": 1,
+    "commit_seq": cur + 1,
+    "last_target": target,
+    "last_writer": "dev",
+}
+fd, tmp = tempfile.mkstemp(prefix=".ql-commit.", suffix=".tmp", dir=str(p.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+rb = json.loads(p.read_text(encoding="utf-8"))
+if rb != payload:
+    sys.exit("❌ Quick Look user commit state readback mismatch")
+PY_QL_ADV
+}
+
+ql_rollback_superseded_by_later_commit() {
+    local base_seq="${1:-}"
+    [ -n "$base_seq" ] || return 1
+    local live_seq=""
+    if ! live_seq=$(read_ql_user_commit_seq); then
+        return 2
+    fi
+    if [ "$live_seq" -gt "$base_seq" ] 2>/dev/null; then
+        echo "ℹ️  Quick Look preferences/election rollback for $TARGET_APP superseded by a later committed installation (commit_seq $live_seq > $base_seq); preserving later committed values." >&2
+        return 0
+    fi
+    return 1
+}
+
+# B22-01 & B22-11: Single ownership/identity/contents-verified dev staging cleanup helper
+# used across restart recovery, live success, and EXIT cleanup.
+# Exit codes: 0 = absent or verified+removed, 2 = identity/ownership/foreign-entry mismatch, 3 = removal failed.
+cleanup_verified_dev_stage_dir() {
+    local sdir="$1"
+    local sdir_id="${2:-}"
+    local owner_uid="${3:-}"
+    local staged_id="${4:-}"
+    local bak_id="${5:-}"
+    local allow_prev_backup="${6:-0}"
+    [ -n "$sdir" ] || return 0
+    if [ ! -e "$sdir" ] && [ ! -L "$sdir" ]; then
+        return 0
+    fi
+    python3 - "$sdir" "$sdir_id" "$TARGET_APP" "$owner_uid" "$staged_id" "$bak_id" "$allow_prev_backup" <<'PY_DEV_STAGE_CLEAN'
+import os, shutil, sys
+stage_dir, stage_dir_id, target_app, owner_uid_str, staged_id, bak_id, allow_prev = sys.argv[1:8]
+allow_previous_backup = (allow_prev == "1")
+if not stage_dir or not os.path.lexists(stage_dir):
+    raise SystemExit(0)
+try:
+    st = os.lstat(stage_dir)
+except OSError as exc:
+    sys.stderr.write(f"⚠️  Could not inspect staging directory {stage_dir} ({exc}); retaining untouched.\n")
+    raise SystemExit(3)
+if os.path.islink(stage_dir) or not os.path.isdir(stage_dir):
+    sys.stderr.write(f"⚠️  Staging path {stage_dir} is not a private directory; retaining untouched.\n")
+    raise SystemExit(2)
+if os.path.realpath(os.path.dirname(os.path.abspath(stage_dir))) != os.path.realpath(os.path.dirname(os.path.abspath(target_app))):
+    sys.stderr.write(f"⚠️  Staging directory {stage_dir} lies outside target parent; retaining untouched.\n")
+    raise SystemExit(2)
+if not os.path.basename(stage_dir).startswith(".flux-dev-install."):
+    sys.stderr.write(f"⚠️  Staging directory {stage_dir} has unexpected prefix; retaining untouched.\n")
+    raise SystemExit(2)
+if stage_dir_id and f"{st.st_dev}:{st.st_ino}" != stage_dir_id:
+    sys.stderr.write(
+        f"⚠️  Staging directory {stage_dir} changed identity ({st.st_dev}:{st.st_ino} != {stage_dir_id}); retaining replacement untouched.\n"
+    )
+    raise SystemExit(2)
+cur_uid = os.getuid()
+if st.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != st.st_uid):
+    sys.stderr.write(f"⚠️  Staging directory {stage_dir} ownership mismatch (uid={st.st_uid}); retaining untouched.\n")
+    raise SystemExit(2)
+def dev_ino(p: str) -> str:
+    try:
+        s = os.lstat(p)
+        return f"{s.st_dev}:{s.st_ino}"
+    except OSError:
+        return ""
+known_files = {
+    "FluxMarkdown.app",
+    "ql-prefs-snapshot.json",
+    "ql-prefs-written",
+    "ql-election-snapshot.json",
+    "ql-election-written.json",
+    "rollback-target.app",
+    "rollback-recovered.app",
+    "open-register.out",
+    "register-only.ack",
+    "lsregister.out",
+    "qlmanage.out",
+    "qlmanage-cache.out",
+    "pluginkit-use.out",
+    "rereg-ls.out",
+    "rereg-pk.out",
+}
+if allow_previous_backup:
+    known_files.add("previous.app")
+try:
+    entries = os.listdir(stage_dir)
+except OSError as exc:
+    sys.stderr.write(f"⚠️  Could not list staging directory {stage_dir} ({exc}); retaining untouched.\n")
+    raise SystemExit(3)
+for name in entries:
+    full = os.path.join(stage_dir, name)
+    if name == "FluxMarkdown.app":
+        if os.path.islink(full) or (staged_id and dev_ino(full) != staged_id):
+            sys.stderr.write(f"⚠️  Staging bundle {full} does not match recorded staged_id ({staged_id}); retaining {stage_dir} untouched.\n")
+            raise SystemExit(2)
+    elif name == "previous.app":
+        if not allow_previous_backup or os.path.islink(full) or (bak_id and dev_ino(full) != bak_id):
+            sys.stderr.write(f"⚠️  Unexpected or unverified backup {full} inside {stage_dir}; retaining {stage_dir} untouched.\n")
+            raise SystemExit(2)
+    elif (name.startswith("rollback-recovered-") or name.startswith(".flux-unconfirmed-rollback-")) and name.endswith(".app"):
+        if os.path.islink(full) or not staged_id or dev_ino(full) != staged_id:
+            sys.stderr.write(f"⚠️  Unverified rollback object {full} inside {stage_dir}; retaining {stage_dir} untouched.\n")
+            raise SystemExit(2)
+    elif name in ("rollback-target.app", "rollback-recovered.app"):
+        if os.path.islink(full) or not staged_id or dev_ino(full) != staged_id:
+            sys.stderr.write(f"⚠️  Unverified rollback slot {full} inside {stage_dir}; retaining {stage_dir} untouched.\n")
+            raise SystemExit(2)
+    elif name in known_files:
+        if os.path.islink(full):
+            sys.stderr.write(f"⚠️  Unexpected symlink scratch entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n")
+            raise SystemExit(2)
+    else:
+        sys.stderr.write(f"⚠️  Ambiguous entry {name!r} found in staging directory {stage_dir}; retaining {stage_dir} untouched.\n")
+        raise SystemExit(2)
+try:
+    shutil.rmtree(stage_dir, ignore_errors=False)
+except OSError as exc:
+    sys.stderr.write(f"⚠️  Failed to remove verified staging directory {stage_dir} ({exc}); retaining cleanup record.\n")
+    raise SystemExit(3)
+if os.path.lexists(stage_dir):
+    sys.stderr.write(f"⚠️  Staging directory {stage_dir} remained after removal; retaining cleanup record.\n")
+    raise SystemExit(3)
+sys.stderr.write(f"ℹ️  Cleaned verified staging directory {stage_dir}.\n")
+raise SystemExit(0)
+PY_DEV_STAGE_CLEAN
+}
+
 restore_ql_election() {
     local marker_json="$1"
+    local base_commit_seq=""
+    if [ "$#" -ge 2 ]; then
+        base_commit_seq="$2"
+    else
+        base_commit_seq="${QL_BASE_COMMIT_SEQ:-}"
+    fi
+    if [ -n "$base_commit_seq" ] && declare -F ql_rollback_superseded_by_later_commit >/dev/null 2>&1; then
+        local sup_rc=0
+        ql_rollback_superseded_by_later_commit "$base_commit_seq" || sup_rc=$?
+        if [ "$sup_rc" -eq 0 ]; then
+            return 0
+        elif [ "$sup_rc" -eq 2 ]; then
+            return 1
+        fi
+    fi
     local rc=0
-    python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$marker_json" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY' || rc=$?
+    python3 - "$PLUGINKIT_BIN" "$TARGET_APP" "$marker_json" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" "${QL_USER_COMMIT_STATE_FILE:-}" <<'PY' || rc=$?
 from __future__ import annotations
 import json, os, re, sys
 from pathlib import Path
 exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
 
-pluginkit_bin, target_app, marker_path, timeout_raw, unresolved_path = sys.argv[1:6]
+pluginkit_bin, target_app, marker_path, timeout_raw, unresolved_path, commit_state_path = sys.argv[1:7]
 timeout = float(timeout_raw)
 expected_ext = str(Path(target_app) / "Contents/PlugIns/MarkdownPreview.appex")
 expected_norm = os.path.normpath(expected_ext)
@@ -657,6 +904,22 @@ except Exception as exc:
 if not isinstance(journal, dict):
     sys.stderr.write("⚠️  Quick Look election rollback journal root is not a JSON object; preserving evidence.\n")
     raise SystemExit(1)
+if "qlBaseCommitSeq" in journal:
+    m_seq = journal["qlBaseCommitSeq"]
+    if type(m_seq) is not int or m_seq < 0:
+        sys.stderr.write("⚠️  Quick Look election rollback journal has invalid qlBaseCommitSeq; preserving evidence.\n")
+        raise SystemExit(1)
+    if commit_state_path and os.path.lexists(commit_state_path):
+        if os.path.islink(commit_state_path) or not os.path.isfile(commit_state_path):
+            sys.stderr.write("⚠️  Invalid Quick Look user commit state path; preserving evidence.\n")
+            raise SystemExit(1)
+        cs = json.loads(Path(commit_state_path).read_text(encoding="utf-8"))
+        if not isinstance(cs, dict) or type(cs.get("commit_seq")) is not int or cs["commit_seq"] < 0:
+            sys.stderr.write("⚠️  Corrupt Quick Look user commit state; preserving evidence.\n")
+            raise SystemExit(1)
+        if cs["commit_seq"] > m_seq:
+            sys.stderr.write(f"ℹ️  Quick Look election rollback superseded by later commit (commit_seq {cs['commit_seq']} > {m_seq}); preserving later committed election.\n")
+            raise SystemExit(0)
 wrote = journal.get("wroteElection")
 prior = journal.get("priorElection")
 if type(wrote) is not str or type(prior) is not str:
@@ -736,13 +999,14 @@ PY
 
 check_unresolved_owner_marker() {
     local marker_path="$1"
+    local shared_deadline="${2:-}"
     if [ -e "$marker_path" ] || [ -L "$marker_path" ]; then
         if [ -L "$marker_path" ] || [ ! -f "$marker_path" ]; then
             echo "❌ Invalid installer ownership marker $marker_path; resolve manually before retrying." >&2
             return 1
         fi
         if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
-            my ($path, $timeout) = @ARGV;
+            my ($path, $timeout, $abs_dl) = @ARGV;
             open(my $fh, "<", $path) or do {
                 warn "Unreadable installer ownership marker $path ($!); refusing overlapping install.\n";
                 exit 2;
@@ -754,18 +1018,32 @@ check_unresolved_owner_marker() {
                 warn "Corrupt or empty installer ownership marker $path; verify no helper is running and remove it explicitly.\n";
                 exit 2;
             }
-            my $dl = clock_gettime(CLOCK_MONOTONIC) + $timeout;
+            my $dl;
+            if (defined($abs_dl) && length($abs_dl)) {
+                die "invalid lock deadline\n" unless $abs_dl =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+                $dl = $abs_dl + 0;
+            } else {
+                die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0 && $timeout <= 86400;
+                $dl = clock_gettime(CLOCK_MONOTONIC) + $timeout;
+            }
+            my $first_probe = 1;
             while (1) {
+                if (!$first_probe && clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+                    exit 1;
+                }
+                $first_probe = 0;
                 $! = 0;
                 my $alive = kill(0, -$pgid) > 0 || $! == POSIX::EPERM;
                 if (!$alive) {
                     unlink($path) or do { warn "Could not remove retired ownership marker $path: $!\n"; exit 2; };
                     exit 0;
                 }
-                exit 1 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
-                sleep 0.05;
+                my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
+                exit 1 if $rem <= 0;
+                my $sl = $rem < 0.05 ? $rem : 0.05;
+                sleep($sl);
             }
-        ' -- "$marker_path" "$LOCK_TIMEOUT"; then
+        ' -- "$marker_path" "$LOCK_TIMEOUT" "$shared_deadline"; then
             echo "❌ A previous installer helper ownership marker ($marker_path) is active or invalid; refusing overlapping install." >&2
             return 1
         fi
@@ -775,7 +1053,20 @@ check_unresolved_owner_marker() {
 
 # OS-managed exclusive flock(2): ALWAYS acquire shared per-user Quick Look lock (FD 8) BEFORE
 # destination-directory lock (FD 9) so different APP_DIR installs serialize Quick Look mutations (B11-30, B14-11).
+# B22-10: Validate finite LOCK_TIMEOUT in [0, 86400] and share ONE monotonic acquisition deadline across
+# both locks and both unresolved-owner marker checks, rejecting post-deadline admission!
 acquire_install_lock() {
+    local acq_deadline=""
+    if ! acq_deadline=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
+        my $t = shift @ARGV;
+        if (!defined($t) || $t !~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ || ($t + 0) < 0 || ($t + 0) > 86400) {
+            warn "Invalid FLUX_INSTALL_LOCK_TIMEOUT: expected finite number in [0, 86400], got " . ($t // "<undef>") . "\n";
+            exit 1;
+        }
+        printf "%.9f\n", clock_gettime(CLOCK_MONOTONIC) + ($t + 0);
+    ' -- "$LOCK_TIMEOUT"); then
+        return 1
+    fi
     local ql_lock_dir
     ql_lock_dir=$(/usr/bin/dirname "$QL_USER_LOCK_FILE")
     if [ -L "$ql_lock_dir" ]; then
@@ -793,13 +1084,18 @@ acquire_install_lock() {
     fi
     exec 8<>"$QL_USER_LOCK_FILE"
     if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
-        my $timeout = shift @ARGV;
-        die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0;
+        my $deadline = shift @ARGV;
+        die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+        $deadline += 0;
         my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
         open(my $fh, "+<&=", 8) or die "fdopen 8 failed: $!\n";
-        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
         my $marked = 0;
+        my $first_probe = 1;
         while (1) {
+            if (!$first_probe && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
+                exit 11;
+            }
+            $first_probe = 0;
             exit 0 if flock($fh, LOCK_EX | LOCK_NB);
             if (!$marked && length($contention_file)) {
                 if (open(my $cf, ">", $contention_file)) {
@@ -808,16 +1104,18 @@ acquire_install_lock() {
                 }
                 $marked = 1;
             }
-            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
-            sleep 0.05;
+            my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+            exit 11 if $rem <= 0;
+            my $sl = $rem < 0.05 ? $rem : 0.05;
+            sleep($sl);
         }
-    ' "$LOCK_TIMEOUT"; then
+    ' "$acq_deadline"; then
         { exec 8>&-; } 2>/dev/null || true
         echo "❌ Timed out waiting for shared per-user Quick Look installer lock: $QL_USER_LOCK_FILE" >&2
         return 1
     fi
     QL_USER_LOCK_ACQUIRED=true
-    if ! check_unresolved_owner_marker "$QL_USER_UNRESOLVED_FILE"; then
+    if ! check_unresolved_owner_marker "$QL_USER_UNRESOLVED_FILE" "$acq_deadline"; then
         release_install_lock
         return 1
     fi
@@ -830,13 +1128,18 @@ acquire_install_lock() {
     fi
     exec 9<>"$LOCK_FILE"
     if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
-        my $timeout = shift @ARGV;
-        die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0;
+        my $deadline = shift @ARGV;
+        die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
+        $deadline += 0;
         my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
         open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
-        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
         my $marked = 0;
+        my $first_probe = 1;
         while (1) {
+            if (!$first_probe && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
+                exit 11;
+            }
+            $first_probe = 0;
             exit 0 if flock($fh, LOCK_EX | LOCK_NB);
             if (!$marked && length($contention_file)) {
                 if (open(my $cf, ">", $contention_file)) {
@@ -845,17 +1148,19 @@ acquire_install_lock() {
                 }
                 $marked = 1;
             }
-            exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
-            sleep 0.05;
+            my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+            exit 11 if $rem <= 0;
+            my $sl = $rem < 0.05 ? $rem : 0.05;
+            sleep($sl);
         }
-    ' "$LOCK_TIMEOUT"; then
+    ' "$acq_deadline"; then
         { exec 9>&-; } 2>/dev/null || true
         echo "❌ Timed out waiting for concurrent installer lock: $LOCK_FILE" >&2
         release_install_lock
         return 1
     fi
     LOCK_ACQUIRED=true
-    if ! check_unresolved_owner_marker "$LOCK_UNRESOLVED_FILE"; then
+    if ! check_unresolved_owner_marker "$LOCK_UNRESOLVED_FILE" "$acq_deadline"; then
         release_install_lock
         return 1
     fi
@@ -891,15 +1196,18 @@ write_install_txn_verified() {
     local owner_uid="$9"
     local stage_dir="${10:-}"
     local stage_dir_id="${11:-}"
+    local ql_reg_intent="${12:-false}"
+    local base_commit_seq="${13:-${QL_BASE_COMMIT_SEQ:-0}}"
     python3 - "$TXN_FILE" "$TARGET_APP" "$init_state" "$bak_path" "$bak_id" "$staged_path" "$stg_id" \
-        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$stage_dir" "$stage_dir_id" <<'PY_INST_TXN'
+        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$stage_dir" "$stage_dir_id" "$ql_reg_intent" "$base_commit_seq" <<'PY_INST_TXN'
 import json, os, sys, tempfile
 from pathlib import Path
 
 (
     txn, target, init_state, bak, bak_id, staged, stg_id,
-    prefs_snap, prefs_marker, elec_marker, owner_uid, stage_dir, stage_dir_id,
-) = sys.argv[1:14]
+    prefs_snap, prefs_marker, elec_marker, owner_uid, stage_dir, stage_dir_id, ql_reg_intent, base_seq_raw,
+) = sys.argv[1:16]
+base_seq = int(base_seq_raw) if base_seq_raw.isdigit() else 0
 payload = {
     "schema_version": 2,
     "writer": "dev",
@@ -915,6 +1223,8 @@ payload = {
     "ql_prefs_snapshot": prefs_snap,
     "ql_prefs_write_marker": prefs_marker,
     "ql_election_write_marker": elec_marker,
+    "ql_registration_intent": (ql_reg_intent == "true"),
+    "ql_base_commit_seq": base_seq,
     "user_uid": owner_uid,
 }
 p = Path(txn)
@@ -946,15 +1256,17 @@ write_committed_txn_verified() {
     local owner_uid="$6"
     local stage_dir="${7:-}"
     local stage_dir_id="${8:-}"
+    local base_commit_seq="${9:-${QL_BASE_COMMIT_SEQ:-0}}"
     if [ "${FLUX_TEST_FAIL_COMMIT_TXN:-0}" = "1" ]; then
         return 1
     fi
     python3 - "$TXN_FILE" "$TARGET_APP" "$init_state" "$bak_path" "$bak_id" "$staged_path" "$stg_id" \
-        "$owner_uid" "$stage_dir" "$stage_dir_id" <<'PY_COMMIT_TXN'
+        "$owner_uid" "$stage_dir" "$stage_dir_id" "$base_commit_seq" <<'PY_COMMIT_TXN'
 import json, os, sys, tempfile
 from pathlib import Path
 
-txn, target, init_state, bak, bak_id, staged, stg_id, owner_uid, stage_dir, stage_dir_id = sys.argv[1:11]
+txn, target, init_state, bak, bak_id, staged, stg_id, owner_uid, stage_dir, stage_dir_id, base_seq_raw = sys.argv[1:12]
+base_seq = int(base_seq_raw) if base_seq_raw.isdigit() else 0
 payload = {
     "schema_version": 2,
     "writer": "dev",
@@ -967,6 +1279,7 @@ payload = {
     "staged_id": stg_id,
     "stage_dir": stage_dir,
     "stage_dir_id": stage_dir_id,
+    "ql_base_commit_seq": base_seq,
     "user_uid": owner_uid,
 }
 p = Path(txn)
@@ -1009,20 +1322,26 @@ write_rollback_txn_verified() {
     local stage_dir="${14:-${STAGE_DIR:-}}"
     local stage_dir_id="${15:-${STAGE_DIR_ID:-}}"
     local staged_path="${16:-${STAGE_DIR:+$STAGE_DIR/FluxMarkdown.app}}"
+    local base_commit_seq=""
+    if [ "$#" -ge 17 ]; then
+        base_commit_seq="${17}"
+    else
+        base_commit_seq="${QL_BASE_COMMIT_SEQ:-}"
+    fi
     if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
         return 1
     fi
     python3 - "$TXN_FILE" "$TARGET_APP" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
         "$bundle_pending" "$rereg_pending" "$ql_prefs_pending" "$ql_elec_pending" \
-        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" <<'PY_RB_TXN'
+        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" "$base_commit_seq" <<'PY_RB_TXN'
 import json, os, sys, tempfile
 from pathlib import Path
 
 (
     txn, target, bak, bak_id, rb_slot, stg_id,
     bundle_p, rereg_p, prefs_p, elec_p,
-    prefs_snap, prefs_marker, elec_marker, owner_uid, init_state, stage_dir, stage_dir_id, staged_path,
-) = sys.argv[1:19]
+    prefs_snap, prefs_marker, elec_marker, owner_uid, init_state, stage_dir, stage_dir_id, staged_path, base_seq_raw,
+) = sys.argv[1:20]
 payload = {
     "schema_version": 2,
     "writer": "dev",
@@ -1045,6 +1364,8 @@ payload = {
     "ql_election_write_marker": elec_marker,
     "user_uid": owner_uid,
 }
+if base_seq_raw.isdigit():
+    payload["ql_base_commit_seq"] = int(base_seq_raw)
 p = Path(txn)
 fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
 try:
@@ -1078,11 +1399,11 @@ reconcile_interrupted_install_txn() {
         return 1
     fi
     local rec_exports=""
-    if ! rec_exports=$(python3 - "$TXN_FILE" "$TARGET_APP" <<'PY_TXN_REC'
+    if ! rec_exports=$(python3 - "$TXN_FILE" "$TARGET_APP" "$QL_USER_COMMIT_STATE_FILE" <<'PY_TXN_REC'
 import ctypes, json, os, plistlib, shutil, shlex, sys, tempfile
 from pathlib import Path
 
-txn_path, target_app = Path(sys.argv[1]), sys.argv[2]
+txn_path, target_app, commit_state_path = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
 try:
     rec = json.loads(txn_path.read_text(encoding="utf-8"))
 except Exception as exc:
@@ -1095,6 +1416,7 @@ if not isinstance(rec, dict):
 schema_ver = rec.get("schema_version")
 if schema_ver is not None and (type(schema_ver) is not int or schema_ver not in (1, 2)):
     sys.exit(f"❌ Unsupported transaction schema_version {schema_ver!r} in {txn_path}; preserving record untouched.")
+eff_schema = 1 if schema_ver is None else schema_ver
 writer = rec.get("writer")
 if writer is not None and writer != "dev":
     sys.exit(
@@ -1118,6 +1440,23 @@ if init_state is None:
     init_state = "present" if (rec["backup"] and rec["backup_id"]) else "present"
 if init_state not in ("present", "absent"):
     sys.exit(f"❌ Unsupported initial_target_state {init_state!r} in {txn_path}; inspect manually.")
+
+# B22-06: Strictly validate v2 rollback pending flags (and any present boolean flags in all schemas)
+# BEFORE mutating or retiring anything!
+for flag_key in ("bundle_pending", "reregister_pending", "ql_prefs_pending", "ql_election_pending"):
+    if flag_key in rec:
+        if type(rec[flag_key]) is not bool:
+            sys.exit(f"❌ Malformed transaction flag {flag_key}={rec[flag_key]!r} in {txn_path}; preserving record and recovery inputs untouched.")
+    elif eff_schema == 2 and phase == "rollback":
+        sys.exit(f"❌ Missing required v2 rollback flag {flag_key!r} in {txn_path}; preserving record and recovery inputs untouched.")
+if "ql_registration_intent" in rec and type(rec["ql_registration_intent"]) is not bool:
+    sys.exit(f"❌ Malformed ql_registration_intent={rec['ql_registration_intent']!r} in {txn_path}; preserving record untouched.")
+if "ql_base_commit_seq" in rec:
+    bseq = rec["ql_base_commit_seq"]
+    if type(bseq) is not int or bseq < 0:
+        sys.exit(f"❌ Malformed ql_base_commit_seq={bseq!r} in {txn_path}; preserving record untouched.")
+ql_base_seq_str = str(rec["ql_base_commit_seq"]) if "ql_base_commit_seq" in rec else ""
+ql_reg_intent = rec.get("ql_registration_intent")
 
 bak = rec["backup"]
 bak_id = rec["backup_id"]
@@ -1146,36 +1485,37 @@ def dev_ino(path: str) -> str:
         return ""
 
 
-def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> None:
-    """B18-16 & B18-02: Remove a verified private dev staging directory ONLY after checking
-    ownership, identity, location, and complete known file inventory; retain ambiguous leftovers."""
+def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
+    """B18-16, B18-02, B22-01, B22-11: Remove a verified private dev staging directory ONLY after
+    checking ownership, identity, location, and complete known scratch inventory.
+    Returns 0 if absent/cleaned, 2 if replaced/ambiguous/foreign, 3 if owned removal failed."""
     if not stage_dir or not os.path.lexists(stage_dir):
-        return
+        return 0
     try:
         st = os.lstat(stage_dir)
     except OSError as exc:
         sys.stderr.write(f"⚠️  Could not inspect prior staging directory {stage_dir} ({exc}); retaining untouched.\n")
-        return
+        return 3
     if os.path.islink(stage_dir) or not os.path.isdir(stage_dir):
         sys.stderr.write(f"⚠️  Prior staging path {stage_dir} is not a private directory; retaining untouched.\n")
-        return
-    if os.path.dirname(os.path.abspath(stage_dir)) != os.path.dirname(os.path.abspath(target_app)):
+        return 2
+    if os.path.realpath(os.path.dirname(os.path.abspath(stage_dir))) != os.path.realpath(os.path.dirname(os.path.abspath(target_app))):
         sys.stderr.write(f"⚠️  Prior staging directory {stage_dir} lies outside target parent; retaining untouched.\n")
-        return
+        return 2
     if not os.path.basename(stage_dir).startswith(".flux-dev-install."):
         sys.stderr.write(f"⚠️  Prior staging directory {stage_dir} has unexpected prefix; retaining untouched.\n")
-        return
+        return 2
     if stage_dir_id and f"{st.st_dev}:{st.st_ino}" != stage_dir_id:
         sys.stderr.write(
             f"⚠️  Prior staging directory {stage_dir} changed identity ({st.st_dev}:{st.st_ino} != {stage_dir_id}); retaining untouched.\n"
         )
-        return
+        return 2
     cur_uid = os.getuid()
     if st.st_uid != cur_uid or (owner_uid_str.isdigit() and int(owner_uid_str) != st.st_uid):
         sys.stderr.write(
             f"⚠️  Prior staging directory {stage_dir} ownership mismatch (uid={st.st_uid}); retaining untouched.\n"
         )
-        return
+        return 2
     known_files = {
         "FluxMarkdown.app",
         "ql-prefs-snapshot.json",
@@ -1184,6 +1524,14 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> None:
         "ql-election-written.json",
         "rollback-target.app",
         "rollback-recovered.app",
+        "open-register.out",
+        "register-only.ack",
+        "lsregister.out",
+        "qlmanage.out",
+        "qlmanage-cache.out",
+        "pluginkit-use.out",
+        "rereg-ls.out",
+        "rereg-pk.out",
     }
     if allow_previous_backup:
         known_files.add("previous.app")
@@ -1191,7 +1539,7 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> None:
         entries = os.listdir(stage_dir)
     except OSError as exc:
         sys.stderr.write(f"⚠️  Could not list prior staging directory {stage_dir} ({exc}); retaining untouched.\n")
-        return
+        return 3
     for name in entries:
         full = os.path.join(stage_dir, name)
         if name == "FluxMarkdown.app":
@@ -1199,44 +1547,84 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> None:
                 sys.stderr.write(
                     f"⚠️  Prior staging bundle {full} does not match recorded staged_id ({staged_id}); retaining {stage_dir} untouched.\n"
                 )
-                return
+                return 2
         elif name == "previous.app":
             if not allow_previous_backup or os.path.islink(full) or (bak_id and dev_ino(full) != bak_id):
                 sys.stderr.write(
                     f"⚠️  Unexpected or unverified backup {full} inside {stage_dir}; retaining {stage_dir} untouched.\n"
                 )
-                return
+                return 2
         elif name.startswith("rollback-recovered-") and name.endswith(".app"):
             if os.path.islink(full) or not staged_id or dev_ino(full) != staged_id:
                 sys.stderr.write(
                     f"⚠️  Unverified rollback object {full} inside {stage_dir}; retaining {stage_dir} untouched.\n"
                 )
-                return
+                return 2
         elif name.startswith(".flux-unconfirmed-rollback-") and name.endswith(".app"):
             if os.path.islink(full) or not staged_id or dev_ino(full) != staged_id:
                 sys.stderr.write(
                     f"⚠️  Unverified unconfirmed-rollback object {full} inside {stage_dir}; retaining {stage_dir} untouched.\n"
                 )
-                return
+                return 2
         elif name in ("rollback-target.app", "rollback-recovered.app"):
             if os.path.islink(full) or not staged_id or dev_ino(full) != staged_id:
                 sys.stderr.write(
                     f"⚠️  Unverified rollback slot {full} inside {stage_dir}; retaining {stage_dir} untouched.\n"
                 )
-                return
-        elif name not in known_files:
+                return 2
+        elif name in known_files:
+            if os.path.islink(full):
+                sys.stderr.write(
+                    f"⚠️  Unexpected symlink scratch entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n"
+                )
+                return 2
+        else:
             sys.stderr.write(
                 f"⚠️  Ambiguous entry {name!r} found in prior staging directory {stage_dir}; retaining {stage_dir} untouched.\n"
             )
-            return
-    shutil.rmtree(stage_dir, ignore_errors=False)
+            return 2
+    try:
+        shutil.rmtree(stage_dir, ignore_errors=False)
+    except OSError as exc:
+        sys.stderr.write(f"⚠️  Failed to remove verified staging directory {stage_dir} ({exc}); retaining cleanup journal.\n")
+        return 3
+    if os.path.lexists(stage_dir):
+        sys.stderr.write(f"⚠️  Verified staging directory {stage_dir} remained after removal; retaining cleanup journal.\n")
+        return 3
     sys.stderr.write(f"ℹ️  Cleaned verified abandoned staging directory {stage_dir}.\n")
+    return 0
 
 
-# B18-02: A durably committed transaction ONLY finishes leftover cleanup and retires the journal;
-# it must NEVER roll back or delete the already committed application!
+# B18-02 & B22-02: A durably committed transaction advances user-wide commit_seq if needed,
+# finishes leftover cleanup, and retires the journal without rolling back!
 if phase == "committed":
-    cleanup_verified_stage_dir(allow_previous_backup=True)
+    if ql_base_seq_str:
+        cur_seq = 0
+        if os.path.lexists(commit_state_path):
+            if os.path.islink(commit_state_path) or not os.path.isfile(commit_state_path):
+                sys.exit(f"❌ Invalid Quick Look user commit state path {commit_state_path}")
+            cs_obj = json.loads(commit_state_path.read_text(encoding="utf-8"))
+            if not isinstance(cs_obj, dict) or type(cs_obj.get("commit_seq")) is not int or cs_obj["commit_seq"] < 0:
+                sys.exit(f"❌ Corrupt Quick Look user commit state {commit_state_path}")
+            cur_seq = cs_obj["commit_seq"]
+        if cur_seq <= int(ql_base_seq_str):
+            cs_payload = {"schema_version": 1, "commit_seq": cur_seq + 1, "last_target": target_app, "last_writer": "dev"}
+            fd_cs, tmp_cs = tempfile.mkstemp(prefix=".ql-commit.", suffix=".tmp", dir=str(commit_state_path.parent))
+            try:
+                with os.fdopen(fd_cs, "w", encoding="utf-8") as fh_cs:
+                    fh_cs.write(json.dumps(cs_payload, sort_keys=True) + "\n")
+                    fh_cs.flush()
+                    os.fsync(fh_cs.fileno())
+                os.replace(tmp_cs, commit_state_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_cs)
+                except OSError:
+                    pass
+                raise
+    clean_rc = cleanup_verified_stage_dir(allow_previous_backup=True)
+    if clean_rc == 3:
+        sys.exit(f"❌ Owned staging cleanup failed for committed transaction {txn_path}; retaining cleanup journal.")
     try:
         txn_path.unlink()
     except FileNotFoundError:
@@ -1335,7 +1723,9 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
         if rb_slot_done and os.path.lexists(rb_slot_done):
             shutil.rmtree(rb_slot_done, ignore_errors=False)
         if cleanup_stage_if_done:
-            cleanup_verified_stage_dir(allow_previous_backup=False)
+            clean_rc = cleanup_verified_stage_dir(allow_previous_backup=False)
+            if clean_rc == 3:
+                sys.exit(f"❌ Owned staging cleanup failed during rollback retirement; retaining cleanup journal {txn_path}.")
         if os.environ.get("FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP") == "1":
             os._exit(137)
         if os.environ.get("FLUX_TEST_FAIL_TXN_UNLINK") == "1":
@@ -1351,6 +1741,9 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
     record = dict(record)
     record["phase"] = "rollback"
     record["bundle_pending"] = False
+    record["reregister_pending"] = bool(record.get("reregister_pending", False))
+    record["ql_prefs_pending"] = bool(record.get("ql_prefs_pending", False))
+    record["ql_election_pending"] = bool(record.get("ql_election_pending", False))
     if staged_path and not record.get("staged"):
         record["staged"] = staged_path
     persist_updated_txn(record)
@@ -1370,14 +1763,16 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
     print(f"TXN_STAGED_ID={shlex.quote(staged_id)}")
     print(f"TXN_STAGE_DIR={shlex.quote(stage_dir)}")
     print(f"TXN_STAGE_DIR_ID={shlex.quote(stage_dir_id)}")
+    print(f"TXN_QL_BASE_SEQ={shlex.quote(ql_base_seq_str)}")
 
 
 def detect_pending_ql_on_disk(record: dict) -> dict:
     updated = dict(record)
-    snap = str(updated.get("ql_prefs_snapshot") or "")
     pm = str(updated.get("ql_prefs_write_marker") or "")
     em = str(updated.get("ql_election_write_marker") or "")
-    if pm and os.path.isfile(pm) and snap and os.path.isfile(snap):
+    # B22-04: A recorded write marker ALONE is sufficient to keep ql_prefs_pending=True because
+    # it stores the per-write originals; dropping ql_prefs_snapshot must NEVER drop rollback!
+    if pm and os.path.isfile(pm):
         updated["ql_prefs_pending"] = True
     if em and os.path.isfile(em):
         updated["ql_election_pending"] = True
@@ -1413,6 +1808,9 @@ def restore_previous_over_staged(record: dict) -> dict:
             record["reregister_pending"] = True
     record["phase"] = "rollback"
     record["bundle_pending"] = True
+    record["reregister_pending"] = bool(record.get("reregister_pending", False))
+    record["ql_prefs_pending"] = bool(record.get("ql_prefs_pending", False))
+    record["ql_election_pending"] = bool(record.get("ql_election_pending", False))
     record["backup"] = bak_src
     if staged_path:
         record["staged"] = staged_path
@@ -1519,11 +1917,18 @@ if not os.path.lexists(target_app):
     bak_src = resolve_verified_backup_source()
     if phase == "install":
         rec = detect_pending_ql_on_disk(rec)
-        if os.path.isdir(os.path.join(bak_src, "Contents/PlugIns/MarkdownPreview.appex")) and (rec.get("ql_prefs_pending") or rec.get("ql_election_pending")):
+        # B22-08: Conservatively re-register verified previous appex whenever registration intent
+        # was persisted, is indeterminate (legacy record without explicit false), or QL markers exist!
+        if os.path.isdir(os.path.join(bak_src, "Contents/PlugIns/MarkdownPreview.appex")) and (
+            ql_reg_intent is not False or rec.get("ql_prefs_pending") or rec.get("ql_election_pending")
+        ):
             rec["reregister_pending"] = True
     rec = dict(rec)
     rec["phase"] = "rollback"
     rec["bundle_pending"] = True
+    rec["reregister_pending"] = bool(rec.get("reregister_pending", False))
+    rec["ql_prefs_pending"] = bool(rec.get("ql_prefs_pending", False))
+    rec["ql_election_pending"] = bool(rec.get("ql_election_pending", False))
     rec["backup"] = bak_src
     if staged_path:
         rec["staged"] = staged_path
@@ -1597,6 +2002,7 @@ PY_TXN_REC
     local TXN_STAGED_ID=""
     local TXN_STAGE_DIR=""
     local TXN_STAGE_DIR_ID=""
+    local TXN_QL_BASE_SEQ=""
     eval "$rec_exports"
 
     if [ "$TXN_HAS_POST_STEPS" != "true" ]; then
@@ -1621,6 +2027,13 @@ PY_TXN_REC
         fi
     fi
 
+    # B22-07: Check journal owner UID BEFORE ALL user-scoped post-steps (including re-registration!)
+    # so another user's session NEVER executes or clears A's pending re-registration or QL recovery!
+    if [ -n "$TXN_OWNER_UID" ] && [ "$TXN_OWNER_UID" != "$cur_uid" ]; then
+        echo "❌ Interrupted rollback journal belongs to uid=$TXN_OWNER_UID (current uid=$cur_uid); refusing user-scoped recovery and retaining $TXN_FILE." >&2
+        return 1
+    fi
+
     if [ "$TXN_REREG_PENDING" = "true" ]; then
         if [ -d "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" ]; then
             local rec_tmp
@@ -1633,24 +2046,42 @@ PY_TXN_REC
             rm -rf "$rec_tmp" || true
             if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
                 TXN_REREG_PENDING=false
+                # B22-05: Checkpoint cleared reregister_pending immediately BEFORE preference rollback!
+                if ! write_rollback_txn_verified "false" "false" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
+                    "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
+                    "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
+                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ"; then
+                    all_post_ok=false
+                    echo "❌ Failed to checkpoint completed re-registration in $TXN_FILE; retaining recovery state." >&2
+                fi
             else
                 all_post_ok=false
                 echo "❌ Interrupted rollback re-registration failed (ls=$ls_rc, pk=$pk_rc); retaining $TXN_FILE." >&2
             fi
         else
             TXN_REREG_PENDING=false
+            write_rollback_txn_verified "false" "false" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
+                "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
+                "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
+                "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" || all_post_ok=false
         fi
     fi
 
     if [ "$TXN_QL_PREFS_PENDING" = "true" ]; then
-        if [ -n "$TXN_OWNER_UID" ] && [ "$TXN_OWNER_UID" != "$cur_uid" ]; then
-            all_post_ok=false
-            echo "❌ Interrupted rollback Quick Look preference journal belongs to uid=$TXN_OWNER_UID (current uid=$cur_uid); retaining $TXN_FILE." >&2
-        elif [ -n "$TXN_QL_PREFS_SNAP" ] && [ -f "$TXN_QL_PREFS_SNAP" ] && [ -n "$TXN_QL_PREFS_MARKER" ] && [ -f "$TXN_QL_PREFS_MARKER" ]; then
+        # B22-04: Do NOT require TXN_QL_PREFS_SNAP to exist — the write marker carries per-write originals!
+        if [ -n "$TXN_QL_PREFS_MARKER" ] && [ -f "$TXN_QL_PREFS_MARKER" ]; then
             local rec_prefs_rc=0
-            restore_ql_keys "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" || rec_prefs_rc=$?
+            restore_ql_keys "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_BASE_SEQ" || rec_prefs_rc=$?
             if [ "$rec_prefs_rc" -eq 0 ]; then
                 TXN_QL_PREFS_PENDING=false
+                # B22-05: Checkpoint cleared ql_prefs_pending immediately BEFORE election rollback!
+                if ! write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "false" "$TXN_QL_ELEC_PENDING" \
+                    "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
+                    "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
+                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ"; then
+                    all_post_ok=false
+                    echo "❌ Failed to checkpoint completed preference recovery in $TXN_FILE; retaining recovery state." >&2
+                fi
             else
                 all_post_ok=false
                 echo "❌ Interrupted rollback Quick Look preference restoration failed (rc=$rec_prefs_rc); retaining $TXN_FILE and $TXN_QL_PREFS_MARKER." >&2
@@ -1662,14 +2093,15 @@ PY_TXN_REC
     fi
 
     if [ "$TXN_QL_ELEC_PENDING" = "true" ]; then
-        if [ -n "$TXN_OWNER_UID" ] && [ "$TXN_OWNER_UID" != "$cur_uid" ]; then
-            all_post_ok=false
-            echo "❌ Interrupted rollback Quick Look election journal belongs to uid=$TXN_OWNER_UID (current uid=$cur_uid); retaining $TXN_FILE." >&2
-        elif [ -n "$TXN_QL_ELEC_MARKER" ] && [ -f "$TXN_QL_ELEC_MARKER" ]; then
+        if [ -n "$TXN_QL_ELEC_MARKER" ] && [ -f "$TXN_QL_ELEC_MARKER" ]; then
             local rec_elec_rc=0
-            restore_ql_election "$TXN_QL_ELEC_MARKER" || rec_elec_rc=$?
+            restore_ql_election "$TXN_QL_ELEC_MARKER" "$TXN_QL_BASE_SEQ" || rec_elec_rc=$?
             if [ "$rec_elec_rc" -eq 0 ]; then
                 TXN_QL_ELEC_PENDING=false
+                write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "false" \
+                    "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
+                    "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
+                    "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" || all_post_ok=false
             else
                 all_post_ok=false
                 echo "❌ Interrupted rollback Quick Look election restoration failed (rc=$rec_elec_rc); retaining $TXN_FILE and $TXN_QL_ELEC_MARKER." >&2
@@ -1686,35 +2118,16 @@ PY_TXN_REC
         if ! write_rollback_txn_verified "false" "false" "false" "false" \
             "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
             "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-            "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH"; then
+            "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ"; then
             echo "❌ Failed to persist terminal rollback completion record $TXN_FILE; retaining $TXN_STAGE_DIR and replay inputs." >&2
             return 1
         fi
-        if [ -n "$TXN_STAGE_DIR" ] && [ -d "$TXN_STAGE_DIR" ] && [ ! -L "$TXN_STAGE_DIR" ]; then
-            python3 - "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TARGET_APP" "$TXN_OWNER_UID" "$TXN_STAGED_ID" <<'PY_POST_STAGE_CLEAN' || true
-import os, shutil, sys
-stage_dir, stage_dir_id, target_app, owner_uid_str, staged_id = sys.argv[1:6]
-try:
-    st = os.lstat(stage_dir)
-except OSError:
-    raise SystemExit(0)
-if os.path.islink(stage_dir) or not os.path.isdir(stage_dir):
-    raise SystemExit(0)
-if os.path.dirname(os.path.abspath(stage_dir)) != os.path.dirname(os.path.abspath(target_app)):
-    raise SystemExit(0)
-if not os.path.basename(stage_dir).startswith(".flux-dev-install."):
-    raise SystemExit(0)
-if stage_dir_id and f"{st.st_dev}:{st.st_ino}" != stage_dir_id:
-    raise SystemExit(0)
-if st.st_uid != os.getuid() or (owner_uid_str.isdigit() and int(owner_uid_str) != st.st_uid):
-    raise SystemExit(0)
-known = {"ql-prefs-snapshot.json", "ql-prefs-written", "ql-election-snapshot.json", "ql-election-written.json"}
-for name in os.listdir(stage_dir):
-    if name not in known:
-        sys.stderr.write(f"⚠️  Retaining prior staging directory {stage_dir} due to leftover entry {name!r}.\n")
-        raise SystemExit(0)
-shutil.rmtree(stage_dir, ignore_errors=True)
-PY_POST_STAGE_CLEAN
+        # B22-01 & B22-11: Use ONE shared ownership/identity/contents-verified stage cleanup helper!
+        local post_stage_rc=0
+        cleanup_verified_dev_stage_dir "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_OWNER_UID" "$TXN_STAGED_ID" "$TXN_BACKUP_ID" 0 || post_stage_rc=$?
+        if [ "$post_stage_rc" -eq 3 ]; then
+            echo "❌ Owned staging cleanup failed after rollback recovery; retaining cleanup journal $TXN_FILE." >&2
+            return 1
         fi
         if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
             kill -KILL $$
@@ -1729,7 +2142,7 @@ PY_POST_STAGE_CLEAN
     write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
         "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
         "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-        "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" || true
+        "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" "$TXN_QL_BASE_SEQ" || true
     return 1
 }
 
@@ -1824,44 +2237,90 @@ PY
 restore_ql_keys() {
     local snap_json="$1"
     local journal_json="${2:-}"
+    local base_commit_seq=""
+    if [ "$#" -ge 3 ]; then
+        base_commit_seq="$3"
+    else
+        base_commit_seq="${QL_BASE_COMMIT_SEQ:-}"
+    fi
+    if [ -n "$base_commit_seq" ] && declare -F ql_rollback_superseded_by_later_commit >/dev/null 2>&1; then
+        local sup_rc=0
+        ql_rollback_superseded_by_later_commit "$base_commit_seq" || sup_rc=$?
+        if [ "$sup_rc" -eq 0 ]; then
+            return 0
+        elif [ "$sup_rc" -eq 2 ]; then
+            return 1
+        fi
+    fi
     local rc=0
-    python3 - "$DEFAULTS_BIN" "$snap_json" "$journal_json" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY' || rc=$?
+    python3 - "$DEFAULTS_BIN" "$snap_json" "$journal_json" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" "${QL_USER_COMMIT_STATE_FILE:-}" <<'PY' || rc=$?
 from __future__ import annotations
-import json, os, plistlib, sys
+import json, os, plistlib, sys, tempfile
 from pathlib import Path
 exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
 
-defaults_bin, snap_path, journal_path, timeout_raw, unresolved_path = sys.argv[1:6]
+defaults_bin, snap_path, journal_path, timeout_raw, unresolved_path, commit_state_path = sys.argv[1:7]
 timeout = float(timeout_raw)
 
 domain = "com.apple.preferences.extensions.QuickLook"
-snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
 journal = None
-if journal_path and Path(journal_path).is_file():
+snap = None
+# B22-04: When a write marker path is supplied, open and validate THAT EXACT marker ONCE and fail
+# closed if it is missing, unreadable, or corrupt — NEVER silently fall back to snap_path with
+# written_order=None (which would disable written-value checks and clobber external user edits!).
+if journal_path:
     try:
-        parsed_journal = json.loads(Path(journal_path).read_text(encoding="utf-8"))
+        raw_journal = Path(journal_path).read_text(encoding="utf-8")
+        parsed_journal = json.loads(raw_journal)
         if not isinstance(parsed_journal, dict):
             raise ValueError("journal root is not an object")
         journal = parsed_journal
     except Exception as exc:
-        # Refuse unconditional rollback when an existing write journal is truncated/corrupt
-        # so external user preference changes are never overwritten blindly (B7-16).
-        sys.stderr.write(f"⚠️  Quick Look preference write journal is corrupt/unreadable ({exc}); refusing automatic rollback and preserving evidence.\n")
+        sys.stderr.write(f"⚠️  Quick Look preference write journal ({journal_path}) is missing, corrupt, or unreadable ({exc}); refusing automatic rollback and preserving evidence.\n")
+        raise SystemExit(1)
+else:
+    if os.environ.get("FLUX_QL_ALLOW_LEGACY_NO_MARKER_ROLLBACK") != "1":
+        sys.stderr.write("⚠️  Quick Look preference rollback refused: no write marker path provided.\n")
+        raise SystemExit(1)
+    try:
+        snap = json.loads(Path(snap_path).read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.stderr.write(f"⚠️  Legacy Quick Look preference snapshot unreadable ({exc}); refusing rollback.\n")
+        raise SystemExit(1)
+    if not isinstance(snap, dict) or snap.get("state") not in ("ok", "absent"):
+        sys.stderr.write("⚠️  Quick Look preference rollback refused: initial snapshot was incomplete.\n")
         raise SystemExit(1)
 
-if journal is None and snap.get("state") not in ("ok", "absent"):
-    sys.stderr.write("⚠️  Quick Look preference rollback refused: initial snapshot was incomplete.\n")
-    raise SystemExit(1)
-
-# B13-09 & B15-04: Strictly validate the entire Quick Look journal BEFORE issuing ANY preference write
-# or deletion. Require actual booleans, typed written values for every recorded write, typed prior
-# values whenever hasPre* is true, AND reject contradictory non-null pre* values when hasPre* is false!
+# B13-09, B15-04, B22-02, B22-05: Strictly validate the entire Quick Look journal BEFORE issuing ANY
+# preference write or deletion, including optional checkpoint flags and qlBaseCommitSeq!
 if isinstance(journal, dict):
     w_ord = journal.get("wroteDisplayOrder")
     w_flg = journal.get("wroteUserHasOrdered")
     if type(w_ord) is not bool or type(w_flg) is not bool:
         sys.stderr.write("⚠️  Incomplete Quick Look preference journal: wroteDisplayOrder/wroteUserHasOrdered must be booleans; refusing mutation.\n")
         raise SystemExit(1)
+    if "displayOrderRestored" in journal and type(journal["displayOrderRestored"]) is not bool:
+        sys.stderr.write("⚠️  Invalid Quick Look preference journal: displayOrderRestored must be boolean; refusing mutation.\n")
+        raise SystemExit(1)
+    if "userHasOrderedRestored" in journal and type(journal["userHasOrderedRestored"]) is not bool:
+        sys.stderr.write("⚠️  Invalid Quick Look preference journal: userHasOrderedRestored must be boolean; refusing mutation.\n")
+        raise SystemExit(1)
+    if "qlBaseCommitSeq" in journal:
+        m_seq = journal["qlBaseCommitSeq"]
+        if type(m_seq) is not int or m_seq < 0:
+            sys.stderr.write("⚠️  Invalid Quick Look preference journal: qlBaseCommitSeq must be non-negative int; refusing mutation.\n")
+            raise SystemExit(1)
+        if commit_state_path and os.path.lexists(commit_state_path):
+            if os.path.islink(commit_state_path) or not os.path.isfile(commit_state_path):
+                sys.stderr.write("⚠️  Invalid Quick Look user commit state path; refusing mutation.\n")
+                raise SystemExit(1)
+            cs = json.loads(Path(commit_state_path).read_text(encoding="utf-8"))
+            if not isinstance(cs, dict) or type(cs.get("commit_seq")) is not int or cs["commit_seq"] < 0:
+                sys.stderr.write("⚠️  Corrupt Quick Look user commit state; refusing mutation.\n")
+                raise SystemExit(1)
+            if cs["commit_seq"] > m_seq:
+                sys.stderr.write(f"ℹ️  Quick Look preference rollback superseded by later commit (commit_seq {cs['commit_seq']} > {m_seq}); preserving later committed preferences.\n")
+                raise SystemExit(0)
     if journal.get("hasPreDisplayOrder") is False and journal.get("preDisplayOrder") is not None:
         sys.stderr.write("⚠️  Contradictory Quick Look preference journal: hasPreDisplayOrder=false with non-null preDisplayOrder; refusing mutation.\n")
         raise SystemExit(1)
@@ -1895,6 +2354,25 @@ if isinstance(journal, dict):
             sys.stderr.write("⚠️  Incomplete Quick Look preference journal: hasPreUserHasOrdered=true requires boolean preUserHasOrdered; refusing mutation.\n")
             raise SystemExit(1)
 
+def persist_journal_checkpoint() -> bool:
+    if not journal_path or not isinstance(journal, dict):
+        return True
+    jp = Path(journal_path)
+    fd, tmp = tempfile.mkstemp(prefix=".ql-journal-ckpt-", suffix=".tmp", dir=str(jp.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(journal, sort_keys=True))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, jp)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
 def run_bounded_bytes(args: list[str]) -> tuple[int, bytes, bytes]:
     return run_supervised_bytes(args, timeout, unresolved_path)
 
@@ -1919,19 +2397,15 @@ def export_live() -> tuple[str, dict | None]:
     return ("failed", None)
 
 errors = []
-check_order = False
-check_flag = False
 
-# Use the exact pre-write snapshot and written values recorded immediately before writing so
-# concurrent external user edits made before OR after our write are NEVER overwritten (P2-02).
 if isinstance(journal, dict):
     has_pre_order = bool(journal.get("hasPreDisplayOrder", False))
     pre_order = journal.get("preDisplayOrder")
     has_pre_flag = bool(journal.get("hasPreUserHasOrdered", False))
     pre_flag = journal.get("preUserHasOrdered")
-    wrote_order = bool(journal.get("wroteDisplayOrder", False))
+    wrote_order = bool(journal.get("wroteDisplayOrder", False)) and not bool(journal.get("displayOrderRestored", False))
     written_order = journal.get("writtenDisplayOrder")
-    wrote_flag = bool(journal.get("wroteUserHasOrdered", False))
+    wrote_flag = bool(journal.get("wroteUserHasOrdered", False)) and not bool(journal.get("userHasOrderedRestored", False))
     written_flag = journal.get("writtenUserHasOrdered")
 else:
     has_pre_order = bool(snap.get("hasDisplayOrder", False))
@@ -1943,8 +2417,8 @@ else:
     wrote_flag = True
     written_flag = None
 
-# Re-read and type-check EACH key immediately before rolling back that specific key so
-# external edits occurring while displayOrder is restored are never clobbered (B8-09).
+# B8-09 & B22-05: Verify readback and durably checkpoint EACH key IMMEDIATELY before moving to the
+# next key so a retry never replays an already-completed preference restore!
 if wrote_order:
     order_state, order_live = export_live()
     if order_state == "failed" or order_live is None:
@@ -1953,23 +2427,47 @@ if wrote_order:
         live_order = order_live.get("displayOrder")
         if written_order is not None and (not isinstance(live_order, list) or live_order != written_order):
             sys.stderr.write("ℹ️  Quick Look displayOrder was changed externally since installer write; preserving external value.\n")
+            if isinstance(journal, dict):
+                journal["displayOrderRestored"] = True
+                if not persist_journal_checkpoint():
+                    errors.append("displayOrder checkpoint persistence failed")
         else:
-            check_order = True
+            order_write_ok = True
             if has_pre_order:
                 if not isinstance(pre_order, list) or not all(isinstance(x, str) for x in pre_order):
+                    order_write_ok = False
                     errors.append("snapshot displayOrder is not a strict string list")
                 else:
                     r_rc, _, r_err = run_bounded_bytes([defaults_bin, "write", domain, "displayOrder", "-array", *pre_order])
                     if r_rc == 125:
                         raise SystemExit(125)
                     if r_rc != 0:
+                        order_write_ok = False
                         errors.append(f"displayOrder restore failed: {r_err.decode('utf-8', 'replace').strip()}")
             else:
                 r_rc, r_out, r_err = run_bounded_bytes([defaults_bin, "delete", domain, "displayOrder"])
                 if r_rc == 125:
                     raise SystemExit(125)
                 if r_rc != 0 and "does not exist" not in (r_err.decode("utf-8", "replace") + r_out.decode("utf-8", "replace")).lower():
+                    order_write_ok = False
                     errors.append(f"displayOrder delete failed: {r_err.decode('utf-8', 'replace').strip()}")
+            if order_write_ok:
+                after_state, after = export_live()
+                if after_state == "failed" or after is None:
+                    errors.append("displayOrder verify export failed")
+                else:
+                    verified_order = True
+                    if has_pre_order:
+                        if after.get("displayOrder") != pre_order:
+                            verified_order = False
+                            errors.append("displayOrder readback mismatch")
+                    elif "displayOrder" in after:
+                        verified_order = False
+                        errors.append("displayOrder still present after delete")
+                    if verified_order and isinstance(journal, dict):
+                        journal["displayOrderRestored"] = True
+                        if not persist_journal_checkpoint():
+                            errors.append("displayOrder checkpoint persistence failed")
 
 if wrote_flag:
     flag_state, flag_live = export_live()
@@ -1979,12 +2477,20 @@ if wrote_flag:
         live_flag = flag_live.get("userHasOrdered")
         if written_flag is not None and (type(live_flag) is not bool or live_flag != written_flag):
             sys.stderr.write("ℹ️  Quick Look userHasOrdered was changed externally since installer write; preserving external value.\n")
+            if isinstance(journal, dict):
+                journal["userHasOrderedRestored"] = True
+                if not persist_journal_checkpoint():
+                    errors.append("userHasOrdered checkpoint persistence failed")
         elif has_pre_flag and type(pre_flag) is bool and pre_flag == written_flag:
-            pass
+            if isinstance(journal, dict):
+                journal["userHasOrderedRestored"] = True
+                if not persist_journal_checkpoint():
+                    errors.append("userHasOrdered checkpoint persistence failed")
         else:
-            check_flag = True
+            flag_write_ok = True
             if has_pre_flag:
                 if type(pre_flag) is not bool:
+                    flag_write_ok = False
                     errors.append("snapshot userHasOrdered is not a bool")
                 else:
                     val = "true" if pre_flag else "false"
@@ -1992,32 +2498,32 @@ if wrote_flag:
                     if r_rc == 125:
                         raise SystemExit(125)
                     if r_rc != 0:
+                        flag_write_ok = False
                         errors.append(f"userHasOrdered restore failed: {r_err.decode('utf-8', 'replace').strip()}")
             else:
                 r_rc, r_out, r_err = run_bounded_bytes([defaults_bin, "delete", domain, "userHasOrdered"])
                 if r_rc == 125:
                     raise SystemExit(125)
                 if r_rc != 0 and "does not exist" not in (r_err.decode("utf-8", "replace") + r_out.decode("utf-8", "replace")).lower():
+                    flag_write_ok = False
                     errors.append(f"userHasOrdered delete failed: {r_err.decode('utf-8', 'replace').strip()}")
-
-# Verify round-trip readback for every key we actually rolled back (P2-01, P2-02).
-if not errors and (check_order or check_flag):
-    after_state, after = export_live()
-    if after_state == "failed" or after is None:
-        errors.append("verify export failed")
-    else:
-        if check_order:
-            if has_pre_order:
-                if after.get("displayOrder") != pre_order:
-                    errors.append("displayOrder readback mismatch")
-            elif "displayOrder" in after:
-                errors.append("displayOrder still present after delete")
-        if check_flag:
-            if has_pre_flag:
-                if type(after.get("userHasOrdered")) is not bool or after.get("userHasOrdered") != pre_flag:
-                    errors.append("userHasOrdered readback mismatch")
-            elif "userHasOrdered" in after:
-                errors.append("userHasOrdered still present after delete")
+            if flag_write_ok:
+                after_state, after = export_live()
+                if after_state == "failed" or after is None:
+                    errors.append("userHasOrdered verify export failed")
+                else:
+                    verified_flag = True
+                    if has_pre_flag:
+                        if type(after.get("userHasOrdered")) is not bool or after.get("userHasOrdered") != pre_flag:
+                            verified_flag = False
+                            errors.append("userHasOrdered readback mismatch")
+                    elif "userHasOrdered" in after:
+                        verified_flag = False
+                        errors.append("userHasOrdered still present after delete")
+                    if verified_flag and isinstance(journal, dict):
+                        journal["userHasOrderedRestored"] = True
+                        if not persist_journal_checkpoint():
+                            errors.append("userHasOrdered checkpoint persistence failed")
 
 if errors:
     sys.stderr.write("⚠️  Quick Look preference rollback warning: " + "; ".join(errors) + "\n")
@@ -2096,20 +2602,26 @@ cleanup() {
     if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ]; then
         keep_stage=true
     fi
-    if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+    if [ -n "$STAGE_DIR" ] && { [ -e "$STAGE_DIR" ] || [ -L "$STAGE_DIR" ]; }; then
         if [ "${COMMIT_TXN_FAILED:-false}" = true ]; then
             keep_stage=true
             echo "⚠️  Retaining transaction journal $TXN_FILE and recovery materials in $STAGE_DIR after commitment persistence failure." >&2
         elif [ "$INSTALL_COMPLETED" = true ]; then
-            # Post-commit signal cleanup: retire leftover staging directory and committed journal
-            # cleanly without EVER touching TARGET_APP (B19-02).
+            # Post-commit signal cleanup: verify stage identity/contents BEFORE removing and
+            # retain cleanup journal if replaced/unverified (B19-02, B22-01).
+            local post_clean_rc=0
             if [ "$keep_stage" = false ]; then
-                rm -rf "$STAGE_DIR" || true
+                cleanup_verified_dev_stage_dir "$STAGE_DIR" "$STAGE_DIR_ID" "$(id -u)" "$STAGED_OBJECT_ID" "$INITIAL_TARGET_ID" 1 || post_clean_rc=$?
+                if [ "$post_clean_rc" -eq 0 ]; then
+                    STAGE_DIR=""
+                else
+                    keep_stage=true
+                    echo "⚠️  Retaining cleanup journal $TXN_FILE because post-commit staging cleanup of $STAGE_DIR was not verified (rc=$post_clean_rc)." >&2
+                fi
             fi
-            if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ] && is_committed_txn_for_this_run; then
+            if [ "$post_clean_rc" -eq 0 ] && [ "$keep_stage" = false ] && [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ] && is_committed_txn_for_this_run; then
                 rm -f "$TXN_FILE" || true
             fi
-            STAGE_DIR=""
         elif [ "$INSTALL_COMPLETED" != true ]; then
             # B15-02, B19-01, B19-05, B19-06: Inspect BOTH staged path, previous.app, AND TARGET_APP
             # against recorded (INITIAL_TARGET_ID, STAGED_OBJECT_ID) before deciding restoration or
@@ -2130,9 +2642,8 @@ cleanup() {
             rb_uid=$(id -u)
             local rb_backup_path="$STAGE_DIR/previous.app"
             local rb_slot="$rollback_slot"
-            # B21-07 (P2): Compute pending Quick Look compensation flags from recorded write markers
-            # and verified backup INDEPENDENTLY of target occupancy so missing targets never drop them!
-            if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
+            # B21-07 & B22-04: Write marker ALONE is sufficient to mark ql_prefs_pending=true!
+            if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ]; then
                 rb_prefs_pending=true
             fi
             if [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
@@ -2222,7 +2733,7 @@ PY_CLEANUP_MIDSWAP_REV
                         can_restore_previous=false
                         echo "❌ Previous target backup $STAGE_DIR/previous.app is missing while rolling back upgrade; preserving $TARGET_APP and $TXN_FILE untouched." >&2
                     fi
-                    if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
+                    if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ]; then
                         rb_prefs_pending=true
                     fi
                     if [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
@@ -2478,6 +2989,12 @@ PY_RESTORE_EXCL
                 fi
                 if [ "$rereg_ok" = true ]; then
                     rb_rereg_pending=false
+                    if [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ]; then
+                        write_rollback_txn_verified "false" "false" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                            "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                            "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
+                            "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" || true
+                    fi
                     echo "⚠️  Installation failed; previous $TARGET_APP restored and re-registered." >&2
                 else
                     echo "⚠️  Installation failed; previous $TARGET_APP restored on disk, but re-registration recovery was incomplete (see warnings above)." >&2
@@ -2488,10 +3005,17 @@ PY_RESTORE_EXCL
                 keep_stage=true
                 echo "⚠️  Skipping Quick Look preference and election rollback due to unresolved child process ownership; preserving staging directory $STAGE_DIR" >&2
             else
-                if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
-                    restore_ql_keys "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" || ql_keys_rc=$?
+                # B22-04: Require ONLY QL_PREFS_WRITE_MARKER to exist; do NOT skip rollback when QL_PREFS_SNAPSHOT is missing!
+                if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ]; then
+                    restore_ql_keys "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$QL_BASE_COMMIT_SEQ" || ql_keys_rc=$?
                     if [ "$ql_keys_rc" -eq 0 ]; then
                         rb_prefs_pending=false
+                        if [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ]; then
+                            write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "false" "${rb_elec_pending:-false}" \
+                                "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                                "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
+                                "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" || true
+                        fi
                     elif [ "$ql_keys_rc" -eq 125 ]; then
                         UNRESOLVED_CHILD_OWNERSHIP=true
                         keep_stage=true
@@ -2503,7 +3027,7 @@ PY_RESTORE_EXCL
                 fi
                 if [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ] && [ "$ql_keys_rc" -ne 125 ] && [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
                     local ql_elec_rc=0
-                    restore_ql_election "$QL_ELECTION_WRITE_MARKER" || ql_elec_rc=$?
+                    restore_ql_election "$QL_ELECTION_WRITE_MARKER" "$QL_BASE_COMMIT_SEQ" || ql_elec_rc=$?
                     if [ "$ql_elec_rc" -eq 0 ]; then
                         rb_elec_pending=false
                     elif [ "$ql_elec_rc" -eq 125 ]; then
@@ -2535,21 +3059,33 @@ PY_RESTORE_EXCL
                 fi
             fi
             if [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ] || [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
-                if [ "$bundle_restored_on_disk" = true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ]; then
-                    # B21-02 (P1): Persist and read back a terminal rollback record (all pending bits false)
-                    # BEFORE removing recovery inputs or attempting final journal unlink; retain recovery
-                    # inputs if terminal persistence fails so the next run can always recover cleanly!
+                if [ "$bundle_restored_on_disk" = true ] && [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ]; then
+                    # B21-02 & B22-01: Persist terminal rollback record BEFORE verified stage cleanup;
+                    # retain cleanup journal and replacement directory if stage verification fails!
+                    local term_txn_ok=true
                     if [ -e "$TXN_FILE" ] || [ -L "$TXN_FILE" ]; then
-                        if write_rollback_txn_verified "false" "false" "false" "false" \
+                        if ! write_rollback_txn_verified "false" "false" "false" "false" \
                             "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
                             "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
-                            "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app"; then
-                            if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ]; then
-                                rm -f "$TXN_FILE" || true
-                            fi
-                        else
+                            "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ"; then
+                            term_txn_ok=false
                             keep_stage=true
                             echo "❌ Failed to persist terminal rollback completion record $TXN_FILE; retaining recovery inputs in $STAGE_DIR." >&2
+                        fi
+                    fi
+                    if [ "$term_txn_ok" = true ]; then
+                        local rb_clean_rc=0
+                        if [ "$keep_stage" = false ]; then
+                            cleanup_verified_dev_stage_dir "$STAGE_DIR" "$STAGE_DIR_ID" "$(id -u)" "$STAGED_OBJECT_ID" "$INITIAL_TARGET_ID" 0 || rb_clean_rc=$?
+                            if [ "$rb_clean_rc" -eq 0 ]; then
+                                STAGE_DIR=""
+                            else
+                                keep_stage=true
+                                echo "⚠️  Retaining cleanup record $TXN_FILE because rollback staging cleanup of $STAGE_DIR was not verified (rc=$rb_clean_rc)." >&2
+                            fi
+                        fi
+                        if [ "$rb_clean_rc" -eq 0 ] && [ "$keep_stage" = false ] && [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ]; then
+                            rm -f "$TXN_FILE" || true
                         fi
                     fi
                 else
@@ -2572,12 +3108,17 @@ PY_RESTORE_EXCL
                         "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                         "$final_bak_path" "$final_bak_id" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
                         "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$(id -u)" "$INITIAL_TARGET_STATE" \
-                        "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" || true
+                        "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" "$QL_BASE_COMMIT_SEQ" || true
                 fi
             fi
         fi
-        if [ "$keep_stage" = false ]; then
-            rm -rf "$STAGE_DIR" || true
+        if [ "$keep_stage" = false ] && [ -n "$STAGE_DIR" ] && { [ -e "$STAGE_DIR" ] || [ -L "$STAGE_DIR" ]; }; then
+            local final_clean_rc=0
+            cleanup_verified_dev_stage_dir "$STAGE_DIR" "$STAGE_DIR_ID" "$(id -u)" "$STAGED_OBJECT_ID" "$INITIAL_TARGET_ID" "$( [ "$INSTALL_COMPLETED" = true ] && echo 1 || echo 0 )" || final_clean_rc=$?
+            if [ "$final_clean_rc" -ne 0 ]; then
+                keep_stage=true
+                echo "⚠️  Retaining staging path $STAGE_DIR untouched because live cleanup verification failed (rc=$final_clean_rc)." >&2
+            fi
         fi
     fi
     if [ -n "$TEMP_QUICKLOOK_ENTITLEMENTS" ] && [ -f "$TEMP_QUICKLOOK_ENTITLEMENTS" ]; then
@@ -2631,6 +3172,7 @@ echo "📋 Acquiring installer lock and staging bundle on target volume..."
 
 acquire_install_lock
 reconcile_interrupted_install_txn
+QL_BASE_COMMIT_SEQ=$(read_ql_user_commit_seq)
 verify_replaceable_target "$TARGET_APP"
 STAGE_DIR=$(umask 077 && mktemp -d "$APP_DIR/.flux-dev-install.XXXXXX")
 STAGE_DIR_ID=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR" 2>/dev/null || true)
@@ -2721,7 +3263,7 @@ if [ "$INITIAL_TARGET_STATE" = "present" ]; then
     FWD_BAK_ID="$INITIAL_TARGET_ID"
 fi
 write_install_txn_verified "$INITIAL_TARGET_STATE" "$FWD_BAK_PATH" "$FWD_BAK_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" \
-    "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$QL_ELECTION_WRITE_MARKER" "$(id -u)" "$STAGE_DIR" "$STAGE_DIR_ID"
+    "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$QL_ELECTION_WRITE_MARKER" "$(id -u)" "$STAGE_DIR" "$STAGE_DIR_ID" "false" "$QL_BASE_COMMIT_SEQ"
 TXN_OWNED_BY_THIS_RUN=true
 if [ "${FLUX_TEST_KILL_AFTER_INSTALL_TXN:-0}" = "1" ]; then
     kill -KILL $$
@@ -2913,6 +3455,13 @@ if [ "$PLACED_OBJECT_ID" != "$STAGED_OBJECT_ID" ]; then
 fi
 
 # 4. Register with LaunchServices (bounded, B11-05)
+# B22-08: Persist ql_registration_intent=true BEFORE running lsregister so a subsequent crash + missing target
+# ALWAYS triggers verified re-registration of the previous bundle!
+if ! write_install_txn_verified "$INITIAL_TARGET_STATE" "$FWD_BAK_PATH" "$FWD_BAK_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" \
+    "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$QL_ELECTION_WRITE_MARKER" "$(id -u)" "$STAGE_DIR" "$STAGE_DIR_ID" "true" "$QL_BASE_COMMIT_SEQ"; then
+    echo "❌ Failed to persist pre-registration transaction intent $TXN_FILE; aborting." >&2
+    exit 1
+fi
 echo "🔧 Registering with system..."
 LSREG_OUT="$STAGE_DIR/lsregister.out"
 run_bounded_cmd "$LSREG_OUT" "$LSREGISTER_BIN" -f "$TARGET_APP"
@@ -2937,13 +3486,14 @@ verify_ql_election_enabled
 echo "📋 Setting QuickLook extension priority..."
 PRIORITY_OK=false
 PRIORITY_RC=0
-python3 - "$DEFAULTS_BIN" "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" <<'PY' || PRIORITY_RC=$?
+python3 - "$DEFAULTS_BIN" "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$CMD_TIMEOUT" "$LOCK_UNRESOLVED_FILE" "$QL_BASE_COMMIT_SEQ" <<'PY' || PRIORITY_RC=$?
 from __future__ import annotations
 import json, os, plistlib, sys, tempfile
 from pathlib import Path
 exec(os.environ["FLUX_INSTALL_PY_RUNNER"], globals())
 
-defaults_bin, snap_path, write_marker, timeout_raw, unresolved_path = sys.argv[1:6]
+defaults_bin, snap_path, write_marker, timeout_raw, unresolved_path, base_seq_raw = sys.argv[1:7]
+base_seq = int(base_seq_raw) if base_seq_raw.isdigit() else 0
 # B13-13: Use the exact unified finite timeout parsed before staging (0 < t <= 120, honoring fractional limits).
 cmd_timeout = float(timeout_raw)
 domain = "com.apple.preferences.extensions.QuickLook"
@@ -3009,6 +3559,7 @@ journal = {
     "writtenDisplayOrder": new_order,
     "wroteUserHasOrdered": False,
     "writtenUserHasOrdered": None,
+    "qlBaseCommitSeq": base_seq,
 }
 write_journal_atomic(write_marker, journal)
 w_rc, _, w_err = run_bounded_bytes([defaults_bin, "write", domain, "displayOrder", "-array", *new_order])
@@ -3101,30 +3652,44 @@ if [ "$FINAL_OBJECT_ID" != "$STAGED_OBJECT_ID" ]; then
     exit 1
 fi
 
-# B18-02 & B19-02: Defer signals across commit persistence -> completion flag handoff AND honor
-# the committed journal in EXIT cleanup so a signal during commit or stage removal can NEVER roll
-# back or delete an already committed app!
+# B18-02, B19-02, B22-01, B22-02: Defer signals across commit persistence, user-wide Quick Look
+# commit_seq advance, and completion flag handoff; verify stage identity before cleanup!
 DEFER_SIGNALS=true
-if ! write_committed_txn_verified "$INITIAL_TARGET_STATE" "$FWD_BAK_PATH" "$FWD_BAK_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" "$(id -u)" "$STAGE_DIR" "$STAGE_DIR_ID"; then
+if ! write_committed_txn_verified "$INITIAL_TARGET_STATE" "$FWD_BAK_PATH" "$FWD_BAK_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" "$(id -u)" "$STAGE_DIR" "$STAGE_DIR_ID" "$QL_BASE_COMMIT_SEQ"; then
     COMMIT_TXN_FAILED=true
     KEEP_STAGE_ON_EXIT=true
     DEFER_SIGNALS=false
     echo "❌ Installation registered, but could not durably record committed transaction state at $TXN_FILE; retaining recovery materials in $STAGE_DIR." >&2
     exit 1
 fi
+if ! advance_ql_user_commit_seq "$TARGET_APP" "$QL_BASE_COMMIT_SEQ"; then
+    COMMIT_TXN_FAILED=true
+    KEEP_STAGE_ON_EXIT=true
+    DEFER_SIGNALS=false
+    echo "❌ Installation registered, but could not advance user Quick Look commit state $QL_USER_COMMIT_STATE_FILE; retaining committed journal $TXN_FILE." >&2
+    exit 1
+fi
 TXN_OWNED_BY_THIS_RUN=false
 INSTALL_COMPLETED=true
 DEFER_SIGNALS=false
-if [ "$KEEP_STAGE_ON_EXIT" = false ] && [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+LIVE_CLEAN_RC=0
+if [ "$KEEP_STAGE_ON_EXIT" = false ] && [ -n "$STAGE_DIR" ] && { [ -e "$STAGE_DIR" ] || [ -L "$STAGE_DIR" ]; }; then
     if [ "${FLUX_TEST_SIGNAL_DURING_STAGE_CLEANUP:-0}" = "1" ]; then
         rm -rf "$STAGE_DIR/previous.app" || true
         kill -TERM $$
     fi
-    rm -rf "$STAGE_DIR" || true
-    STAGE_DIR=""
+    cleanup_verified_dev_stage_dir "$STAGE_DIR" "$STAGE_DIR_ID" "$(id -u)" "$STAGED_OBJECT_ID" "$FWD_BAK_ID" 1 || LIVE_CLEAN_RC=$?
+    if [ "$LIVE_CLEAN_RC" -eq 0 ]; then
+        STAGE_DIR=""
+    else
+        KEEP_STAGE_ON_EXIT=true
+        echo "⚠️  Installation committed cleanly, but staging directory $STAGE_DIR failed ownership/identity verification (rc=$LIVE_CLEAN_RC); retaining replacement untouched and keeping cleanup record $TXN_FILE." >&2
+    fi
 fi
-if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! rm -f "$TXN_FILE"; then
-    echo "⚠️  Installation committed cleanly, but failed to remove committed journal $TXN_FILE; next run will finish cleanup without rolling back." >&2
+if [ "$LIVE_CLEAN_RC" -eq 0 ]; then
+    if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! rm -f "$TXN_FILE"; then
+        echo "⚠️  Installation committed cleanly, but failed to remove committed journal $TXN_FILE; next run will finish cleanup without rolling back." >&2
+    fi
 fi
 if [ "${PENDING_SIGNAL:-0}" -ne 0 ]; then
     SIGNAL_EXIT=$((128 + PENDING_SIGNAL))

@@ -152,7 +152,7 @@ class Round8ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual(rec1['release_id'], 888)
             self.assertEqual(rec1['release_body'], 'Saved body')
             self.assertEqual(rec1['steps']['github_release'], 'deleted')
-            self.assertEqual(rec1['steps']['remote_tag'], 'failed')
+            self.assertEqual(rec1['steps']['remote_tag'], 'still-present')
 
             # 2. B8-02: Retry after release is already gone and remote tag fails AGAIN -> original release_id,
             #    release_body, release_assets, and github_release='deleted' MUST be preserved!
@@ -670,7 +670,11 @@ global.window = {
                 for f in ('valid.pdf', 'recovery.pdf'):
                     (out / f).write_bytes(pdf_bytes)
                 for f in ('structure.json', 'recovery-structure.json'):
-                    (out / f).write_text(json.dumps({'pdfSha256': pdf_sha}), encoding='utf-8')
+                    (out / f).write_text(json.dumps({
+                        'pdfSha256': pdf_sha,
+                        'pages': 2,
+                        'internalLinks': [{'destinationVerified': True}],
+                    }), encoding='utf-8')
                 (out / 'asset-closure.json').write_text('{}', encoding='utf-8')
                 if with_prov:
                     Path(str(app) + '.provenance.json').write_text(json.dumps({
@@ -863,8 +867,22 @@ global.performance = { now: () => now };
 global.innerHeight = 800;
 global.setTimeout = (fn, ms) => { now += (ms || 0); fn(); return 0; };
 global.getComputedStyle = () => ({ display: 'none' });
+let clicked = false;
+const mathNode = {
+  getAttribute: (name) => name === 'data-latex' ? 'a^2+b^2=c^2' : null,
+  textContent: 'a2+b2=c2(1)',
+};
+const target = {
+  id: 'eq-1',
+  contains: () => false,
+};
 const formula = {
+  querySelector: (sel) => sel === 'mjx-assistive-mml math' ? mathNode : null,
+  querySelectorAll: (sel) => sel === 'mjx-container' ? [formula] : [],
+  closest: (sel) => sel === '.flux-math-source' ? formula : (sel === 'mjx-container' ? formula : null),
+  contains: (el) => el === target || el === formula,
   getBoundingClientRect: () => {
+    if (!clicked) return { top: 1500, bottom: 1540, width: 200, height: 40 };
     step++;
     if (mode === 'never-settles') return { top: 100 + step, bottom: 140 + step, width: 200, height: 40 };
     if (mode === 'zero-width') return { top: 120, bottom: 160, width: 0, height: 40 };
@@ -873,13 +891,24 @@ const formula = {
     return { top, bottom: top + 40, width: 200, height: 40 };
   },
 };
-const target = { closest: () => formula };
-const link = { hash: '#eq-1', click: () => { step = 0; } };
-global.document = {
-  querySelector: () => link,
-  getElementById: (id) => id === 'reading-controls' ? null : target,
+target.closest = (sel) => sel === 'mjx-container' ? formula : null;
+const link = {
+  hash: '#eq-1',
+  getAttribute: (name) => name === 'href' ? '#eq-1' : null,
+  contains: () => false,
+  click: () => { clicked = true; step = 0; },
 };
-global.window = { renderMarkdown: async () => {} };
+const rootEl = {
+  querySelector: (sel) => sel === 'a.math-reference-link' ? link : null,
+  querySelectorAll: (sel) => sel === 'mjx-container' ? [formula] : [],
+};
+global.document = {
+  body: rootEl,
+  querySelector: (sel) => rootEl.querySelector(sel),
+  querySelectorAll: (sel) => sel === '[id]' ? [target] : rootEl.querySelectorAll(sel),
+  getElementById: (id) => id === 'markdown-preview' ? rootEl : (id === 'reading-controls' ? null : (id === 'eq-1' ? target : null)),
+};
+global.window = { renderMarkdown: async () => { clicked = false; step = 0; } };
 (async () => {
   try {
     const out = await (new AsyncFn(body))();

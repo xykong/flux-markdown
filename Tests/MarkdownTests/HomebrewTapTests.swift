@@ -63,18 +63,17 @@ final class HomebrewTapTests: XCTestCase {
             options: 0
         )
         try plistData.write(to: appContents.appendingPathComponent("Info.plist"))
-        let dmgProc = Process()
-        dmgProc.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
-        dmgProc.arguments = [
-            "create", "-quiet", "-volname", "FluxMarkdown",
-            "-srcfolder", dmgStage.path, "-ov", "-format", "UDZO",
-            repo.appendingPathComponent("build/artifacts/FluxMarkdown.dmg").path,
-        ]
-        dmgProc.standardOutput = Pipe()
-        dmgProc.standardError = Pipe()
-        try dmgProc.run()
-        dmgProc.waitUntilExit()
-        XCTAssertEqual(dmgProc.terminationStatus, 0, "Failed to create disposable test DMG")
+        let dmgRes = try runBoundedSubprocess(
+            executable: "/usr/bin/hdiutil",
+            arguments: [
+                "create", "-quiet", "-volname", "FluxMarkdown",
+                "-srcfolder", dmgStage.path, "-ov", "-format", "UDZO",
+                repo.appendingPathComponent("build/artifacts/FluxMarkdown.dmg").path,
+            ],
+            timeout: 60.0
+        )
+        XCTAssertFalse(dmgRes.timedOut, "Timed out creating disposable test DMG")
+        XCTAssertEqual(dmgRes.terminationStatus, 0, "Failed to create disposable test DMG: \(dmgRes.stderrString)")
         let officialSeed = """
         cask "flux-markdown" do
           version "1.0.0"
@@ -130,25 +129,20 @@ final class HomebrewTapTests: XCTestCase {
 
         @discardableResult
         func runGit(_ args: [String], in dir: URL) throws -> String {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
-            p.arguments = args
-            p.currentDirectoryURL = dir
-            p.environment = sanitizedEnvironment()
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            p.standardOutput = outPipe
-            p.standardError = errPipe
-            try p.run()
-            let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            XCTAssertEqual(
-                p.terminationStatus,
-                0,
-                "git \(args.joined(separator: " ")) failed: \(String(decoding: errData, as: UTF8.self))"
+            let res = try runBoundedSubprocess(
+                executable: "/usr/bin/git",
+                arguments: args,
+                currentDirectory: dir,
+                environment: sanitizedEnvironment(),
+                timeout: 30.0
             )
-            return String(decoding: outData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            XCTAssertFalse(res.timedOut, "git \(args.joined(separator: " ")) timed out")
+            XCTAssertEqual(
+                res.terminationStatus,
+                0,
+                "git \(args.joined(separator: " ")) failed: \(res.stderrString)"
+            )
+            return res.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let originBare = tempRoot.appendingPathComponent("origin.git", isDirectory: true)
         try FileManager.default.createDirectory(at: originBare, withIntermediateDirectories: true)
@@ -172,41 +166,35 @@ final class HomebrewTapTests: XCTestCase {
         // B17-29: Record exact initial local HEAD, bare remote master ref, and DMG sha256 BEFORE running the script.
         let initialHead = try runGit(["rev-parse", "HEAD"], in: tap)
         let initialRemoteRef = try runGit(["rev-parse", "refs/heads/master"], in: originBare)
-        let shaProc = Process()
-        shaProc.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
-        shaProc.arguments = ["-a", "256", repo.appendingPathComponent("build/artifacts/FluxMarkdown.dmg").path]
-        let shaPipe = Pipe()
-        shaProc.standardOutput = shaPipe
-        try shaProc.run()
-        let shaOut = String(decoding: shaPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        shaProc.waitUntilExit()
-        XCTAssertEqual(shaProc.terminationStatus, 0)
-        let expectedSHA256 = try XCTUnwrap(shaOut.split(separator: " ").first.map(String.init))
+        let shaRes = try runBoundedSubprocess(
+            executable: "/usr/bin/shasum",
+            arguments: ["-a", "256", repo.appendingPathComponent("build/artifacts/FluxMarkdown.dmg").path],
+            timeout: 30.0
+        )
+        XCTAssertFalse(shaRes.timedOut)
+        XCTAssertEqual(shaRes.terminationStatus, 0)
+        let expectedSHA256 = try XCTUnwrap(shaRes.stdoutString.split(separator: " ").first.map(String.init))
         XCTAssertEqual(expectedSHA256.count, 64)
 
         let fixtureDMGPath = repo.appendingPathComponent("build/artifacts/FluxMarkdown.dmg").path
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/bash")
-        proc.arguments = [repo.appendingPathComponent("scripts/update-homebrew-cask.sh").path, "1.2.3"]
-        proc.currentDirectoryURL = repo
-        proc.environment = sanitizedEnvironment(extra: [
-            "HOMEBREW_TAP_DIR": tap.path,
-            "FLUX_ALLOW_LOCAL_TAP_ORIGIN": "1",
-            "FLUX_DMG_PATH": fixtureDMGPath,
-            "FLUX_EXPECTED_DMG_SHA256": expectedSHA256,
-            "CI": "true",
-        ])
-        proc.standardInput = FileHandle.nullDevice
-        let outPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = outPipe
-        try proc.run()
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let outputText = String(decoding: outData, as: UTF8.self)
-        proc.waitUntilExit()
+        let procRes = try runBoundedSubprocess(
+            executable: "/bin/bash",
+            arguments: [repo.appendingPathComponent("scripts/update-homebrew-cask.sh").path, "1.2.3"],
+            currentDirectory: repo,
+            environment: sanitizedEnvironment(extra: [
+                "HOMEBREW_TAP_DIR": tap.path,
+                "FLUX_ALLOW_LOCAL_TAP_ORIGIN": "1",
+                "FLUX_DMG_PATH": fixtureDMGPath,
+                "FLUX_EXPECTED_DMG_SHA256": expectedSHA256,
+                "CI": "true",
+            ]),
+            timeout: 45.0
+        )
+        let outputText = procRes.stdoutString + procRes.stderrString
         // B17-29: Non-interactive update MUST return exact exit code 2 (pending manual commit),
         // print pending-commit guidance, leave local HEAD and bare remote ref untouched, and write exact sha256!
-        XCTAssertEqual(proc.terminationStatus, 2, "Non-interactive CI update must return exit 2 (pending commit); output:\n\(outputText)")
+        XCTAssertFalse(procRes.timedOut, "Non-interactive CI update timed out:\n\(outputText)")
+        XCTAssertEqual(procRes.terminationStatus, 2, "Non-interactive CI update must return exit 2 (pending commit); output:\n\(outputText)")
         XCTAssertTrue(
             outputText.lowercased().contains("commit") || outputText.lowercased().contains("push") || outputText.lowercased().contains("pending"),
             "Exit-2 output must include explicit pending-commit guidance; got:\n\(outputText)"

@@ -70,13 +70,13 @@ let expectedM09Rect = topDownToPDFKit(244, 432, 540, 465)
 let expectedM10Rect = topDownToPDFKit(170.5, 476, 193.2, 503)
 let expectedM11Rect = topDownToPDFKit(247, 558, 348, 605)
 
-// B20-19 & B21-26: Render a clipped PDF region onto a bitmap and measure foreground ink RELATIVE
-// to the crop's local background (perimeter median RGB), requiring BOTH contrasting foreground
-// pixels AND matching background pixels so uniform tinted gray (e.g. 230,230,230) or uniform dark
-// blank pages can NEVER pass on coordinates alone!
+// B20-19, B21-26 & B22-58: Render a clipped PDF region onto a bitmap and measure BOTH foreground
+// ink relative to local perimeter background AND horizontal foreground/background stroke transitions
+// so solid filled rectangles, uniform tinted pages, and remote-ink/blank-landing fakes are rejected!
 struct RegionContrastStats {
     let foregroundPixels: Int
     let backgroundPixels: Int
+    let maxHorizontalTransitions: Int
     let bgR: Int
     let bgG: Int
     let bgB: Int
@@ -85,14 +85,14 @@ struct RegionContrastStats {
 func measureLocalContrast(on page: PDFPage, in pdfRect: CGRect, scale: CGFloat = 2.0) -> RegionContrastStats {
     let clamped = pdfRect.intersection(mediaBox)
     guard !clamped.isNull && clamped.width >= 1.0 && clamped.height >= 1.0 else {
-        return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, bgR: 255, bgG: 255, bgB: 255)
+        return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, maxHorizontalTransitions: 0, bgR: 255, bgG: 255, bgB: 255)
     }
     let pxW = max(2, Int(ceil(clamped.width * scale)))
     let pxH = max(2, Int(ceil(clamped.height * scale)))
     let bytesPerRow = pxW * 4
     var pixels = [UInt8](repeating: 255, count: pxH * bytesPerRow)
     guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else {
-        return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, bgR: 255, bgG: 255, bgB: 255)
+        return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, maxHorizontalTransitions: 0, bgR: 255, bgG: 255, bgB: 255)
     }
     let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
     let rendered = pixels.withUnsafeMutableBytes { buf -> Bool in
@@ -116,7 +116,7 @@ func measureLocalContrast(on page: PDFPage, in pdfRect: CGRect, scale: CGFloat =
         return true
     }
     guard rendered else {
-        return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, bgR: 255, bgG: 255, bgB: 255)
+        return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, maxHorizontalTransitions: 0, bgR: 255, bgG: 255, bgB: 255)
     }
     // Sample local background along the crop's 1px perimeter (top/bottom rows + left/right columns).
     var borderR: [Int] = []
@@ -149,18 +149,32 @@ func measureLocalContrast(on page: PDFPage, in pdfRect: CGRect, scale: CGFloat =
 
     var fg = 0
     var bg = 0
-    for i in stride(from: 0, to: pixels.count, by: 4) {
-        let dr = abs(Int(pixels[i]) - bgR)
-        let dg = abs(Int(pixels[i + 1]) - bgG)
-        let db = abs(Int(pixels[i + 2]) - bgB)
-        let dist = max(dr, max(dg, db))
-        if dist >= 24 {
-            fg += 1
-        } else if dist <= 12 {
-            bg += 1
+    var maxTransitions = 0
+    for y in 0..<pxH {
+        var prevFg = false
+        var rowTransitions = 0
+        for x in 0..<pxW {
+            let off = y * bytesPerRow + x * 4
+            let dr = abs(Int(pixels[off]) - bgR)
+            let dg = abs(Int(pixels[off + 1]) - bgG)
+            let db = abs(Int(pixels[off + 2]) - bgB)
+            let dist = max(dr, max(dg, db))
+            let isFg = dist >= 24
+            if isFg {
+                fg += 1
+            } else if dist <= 12 {
+                bg += 1
+            }
+            if x > 0 && isFg != prevFg {
+                rowTransitions += 1
+            }
+            prevFg = isFg
+        }
+        if rowTransitions > maxTransitions {
+            maxTransitions = rowTransitions
         }
     }
-    return RegionContrastStats(foregroundPixels: fg, backgroundPixels: bg, bgR: bgR, bgG: bgG, bgB: bgB)
+    return RegionContrastStats(foregroundPixels: fg, backgroundPixels: bg, maxHorizontalTransitions: maxTransitions, bgR: bgR, bgG: bgG, bgB: bgB)
 }
 
 // 1. B17-23: Verify clickable annotation covers the M10 `(1)` reference specifically!
@@ -203,8 +217,14 @@ guard annotationCoversM10 else {
     exit(1)
 }
 let m10Contrast = measureLocalContrast(on: page2, in: m10VisibleCheckRect.insetBy(dx: -4, dy: -4))
-guard m10Contrast.foregroundPixels >= 8 && m10Contrast.backgroundPixels >= 16 else {
-    fputs("Equation-reference source M10 region \(m10VisibleCheckRect) lacks localized contrast against background rgb(\(m10Contrast.bgR),\(m10Contrast.bgG),\(m10Contrast.bgB)) (fg=\(m10Contrast.foregroundPixels), bg=\(m10Contrast.backgroundPixels)); refusing blank/uniform source verification\n", stderr)
+let m10AnnContrast = measureLocalContrast(on: page2, in: annBounds.insetBy(dx: -2, dy: -2))
+guard m10Contrast.foregroundPixels >= 8 && m10Contrast.backgroundPixels >= 16
+    && m10AnnContrast.foregroundPixels >= 8 && m10AnnContrast.backgroundPixels >= 12 else {
+    fputs("Equation-reference source M10 region \(m10VisibleCheckRect) / annotation \(annBounds) lacks localized contrast against background rgb(\(m10Contrast.bgR),\(m10Contrast.bgG),\(m10Contrast.bgB)) (fg=\(m10Contrast.foregroundPixels), annFg=\(m10AnnContrast.foregroundPixels), bg=\(m10Contrast.backgroundPixels)); refusing blank/uniform source verification\n", stderr)
+    exit(1)
+}
+if m10RefMatches.isEmpty && m10Contrast.maxHorizontalTransitions < 4 {
+    fputs("Equation-reference source M10 vector region lacks multi-stroke '(1)' glyph contours (transitions=\(m10Contrast.maxHorizontalTransitions) < 4; solid rectangle without text anchor is inconclusive)\n", stderr)
     exit(1)
 }
 
@@ -270,8 +290,9 @@ if expectedM11Rect.insetBy(dx: -20, dy: -20).contains(destPoint) {
     exit(1)
 }
 
-// B20-19: Independently require visible drawn foreground content in the M09 target equation band
-// (strictly below M08 and above M10) so a blank target page never passes on coordinates alone!
+// B20-19 & B22-58: Require BOTH visible multi-stroke equation content in the M09 target region
+// AND localized foreground contrast directly around `destPoint` so remote ink at the far end of
+// M09 with a blank landing area (or a single solid rectangle without text anchor) NEVER passes!
 let m09VisibleRect = CGRect(
     x: m09TargetRect.minX - 8.0,
     y: max(annBounds.maxY + 2.0, m09TargetRect.minY - 8.0),
@@ -283,8 +304,27 @@ guard m09Contrast.foregroundPixels >= 16 && m09Contrast.backgroundPixels >= 32 e
     fputs("Equation-reference target M09 region \(m09VisibleRect) lacks localized contrast against background rgb(\(m09Contrast.bgR),\(m09Contrast.bgG),\(m09Contrast.bgB)) (fg=\(m09Contrast.foregroundPixels), bg=\(m09Contrast.backgroundPixels), anchors=\(anchorRects.count)); refusing blank/uniform target verification\n", stderr)
     exit(1)
 }
+let destLandingRect = CGRect(
+    x: destPoint.x - 28.0,
+    y: max(annBounds.maxY + 2.0, destPoint.y - 34.0),
+    width: 64.0,
+    height: min(expectedM08Rect.minY - 4.0, destPoint.y + 18.0) - max(annBounds.maxY + 2.0, destPoint.y - 34.0)
+).intersection(m09VisibleRect.insetBy(dx: -48.0, dy: 0.0))
+let destLandingContrast = measureLocalContrast(on: page2, in: destLandingRect)
+guard destLandingContrast.foregroundPixels >= 8 && destLandingContrast.backgroundPixels >= 16 else {
+    fputs("Equation-reference landing zone \(destLandingRect) around destination \(destPoint) is blank (fg=\(destLandingContrast.foregroundPixels), bg=\(destLandingContrast.backgroundPixels)); remote ink elsewhere in M09 does not verify destination\n", stderr)
+    exit(1)
+}
+if anchorRects.isEmpty && m09Contrast.maxHorizontalTransitions < 6 {
+    fputs("Equation-reference target M09 vector region lacks multi-stroke equation glyph contours (transitions=\(m09Contrast.maxHorizontalTransitions) < 6; solid rectangle without text anchor is inconclusive)\n", stderr)
+    exit(1)
+}
 
 links[0]["destinationVerified"] = true
+links[0]["verificationEvidence"] = (!anchorRects.isEmpty || !m10RefMatches.isEmpty) ? "text-anchored" : "vector-glyph-contours"
+links[0]["landingForegroundPixels"] = destLandingContrast.foregroundPixels
+links[0]["targetHorizontalTransitions"] = m09Contrast.maxHorizontalTransitions
+links[0]["sourceHorizontalTransitions"] = m10Contrast.maxHorizontalTransitions
 let data = try JSONSerialization.data(
     withJSONObject: ["pages": document.pageCount, "internalLinks": links, "pdfSha256": pdfSha256],
     options: [.prettyPrinted, .sortedKeys]

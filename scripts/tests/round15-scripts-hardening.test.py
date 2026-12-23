@@ -1115,8 +1115,11 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
             r_init = subprocess.run([sys.executable, '-c', driver], env=py_env, capture_output=True, text=True, timeout=15)
             self.assertEqual(r_init.returncode, 0, r_init.stderr)
             page_a_sha = hashlib.sha256((root / 'output/pdf/issue64-review/index.html').read_bytes()).hexdigest()
+            m0 = json.loads((root / 'output/pdf/issue64-review/manifest.json').read_text(encoding='utf-8'))
             (root / 'output/pdf/issue64-review/human-review.json').write_text(json.dumps({
-                'reviewedPageSha256': page_a_sha, 'approved': True, 'decision': 'approved',
+                'reviewedPageSha256': page_a_sha,
+                'reviewedBuildBindingSha256': m0['expectedBuildBindingSha256'],
+                'approved': True, 'decision': 'approved',
                 'scope': 'M01-M13', 'reviewer': 'tester', 'reviewedAt': '2026-12-23T00:00:00Z',
             }), encoding='utf-8')
 

@@ -17,8 +17,12 @@ TMP_DIR=""
 TMP_BUILD_DIR=""
 TMP_COMMIT_SRC_DIR=""
 TMP_DMG=""
+TMP_DMG_STAGE_DIR=""
+TMP_DMG_STAGE_DIR_ID=""
 TMP_BG_DIR=""
 VERIFY_MOUNT=""
+VERIFY_DEV=""
+RETAIN_TMP_DMG_ON_EXIT=false
 PINNED_OID=""
 
 while [ "$#" -gt 0 ]; do
@@ -56,13 +60,22 @@ cleanup() {
         fi
     fi
     # Retain staged DMG backing image & private stage dir while a mount remains active OR when
-    # attach failure explicitly promised to preserve the failed image for inspection (B11-09, B13-18, B13-19, B17-30).
+    # attach failure explicitly promised to preserve the failed image for inspection (B11-09, B13-18, B13-19, B17-30, B22-12).
     if [ "$detach_ok" = true ] && [ "${RETAIN_TMP_DMG_ON_EXIT:-false}" != true ]; then
-        if [ -n "${TMP_DMG:-}" ] && [ -f "$TMP_DMG" ]; then
+        if [ -n "${TMP_DMG_STAGE_DIR:-}" ] && [ -n "${TMP_DMG_STAGE_DIR_ID:-}" ] && [ -d "$TMP_DMG_STAGE_DIR" ] && [ ! -L "$TMP_DMG_STAGE_DIR" ]; then
+            local cur_stage_id="" cur_stage_uid=""
+            cur_stage_id=$(/usr/bin/stat -f '%d:%i' "$TMP_DMG_STAGE_DIR" 2>/dev/null || true)
+            cur_stage_uid=$(/usr/bin/stat -f '%u' "$TMP_DMG_STAGE_DIR" 2>/dev/null || true)
+            if [ "$cur_stage_id" = "$TMP_DMG_STAGE_DIR_ID" ] && [ "$cur_stage_uid" = "$(id -u)" ]; then
+                if [ -n "${TMP_DMG:-}" ] && [ -f "$TMP_DMG" ]; then
+                    rm -f "$TMP_DMG"
+                fi
+                rm -rf "$TMP_DMG_STAGE_DIR"
+            else
+                echo "⚠️  Refusing to delete staging directory $TMP_DMG_STAGE_DIR: identity or ownership changed." >&2
+            fi
+        elif [ -n "${TMP_DMG:-}" ] && [ -f "$TMP_DMG" ] && [ -z "${TMP_DMG_STAGE_DIR:-}" ]; then
             rm -f "$TMP_DMG"
-        fi
-        if [ -n "${TMP_DMG_STAGE_DIR:-}" ] && [ -d "$TMP_DMG_STAGE_DIR" ]; then
-            rm -rf "$TMP_DMG_STAGE_DIR"
         fi
     elif [ "$detach_ok" != true ] && [ -n "${TMP_DMG:-}" ] && [ -f "$TMP_DMG" ]; then
         echo "⚠️  Retaining staged DMG $TMP_DMG while mount $VERIFY_MOUNT remains active." >&2
@@ -305,6 +318,7 @@ fi
 # immediately before atomic placement (B13-18, B13-19).
 echo "💿 Creating styled DMG using create-dmg..."
 TMP_DMG_STAGE_DIR=$(umask 077 && mktemp -d "$DMG_OUTPUT_DIR/.${DMG_OUTPUT_NAME}.stage.XXXXXX")
+TMP_DMG_STAGE_DIR_ID=$(/usr/bin/stat -f '%d:%i' "$TMP_DMG_STAGE_DIR" 2>/dev/null || true)
 TMP_DMG="$TMP_DMG_STAGE_DIR/${DMG_OUTPUT_NAME}"
 rm -f "$TMP_DMG"
 

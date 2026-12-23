@@ -11,35 +11,57 @@ assert(original.end && !root.querySelector('.render-error,.mermaid-error,.graphv
 const matrix=root.querySelector('math[data-latex*="bmatrix"]');
 assert(matrix && matrix.querySelectorAll('mtable').length===2 && [...matrix.querySelectorAll('mtable')].every(table=>table.querySelectorAll('mtr').length===2),'Matrix/cases semantic rows are incomplete');
 assert(root.textContent.includes('条件概率'),'Chinese mathematical text missing');
+// B21-25, B22-55 & B22-56: Reusable full valid-corpus assertion verifying formula count,
+// assistive MathML, positive SVG geometry, zero errors, and single-equation Pythagorean reference!
+function verifyValidCorpus(stageLabel){
+    const containers=[...root.querySelectorAll('mjx-container')];
+    const assistive=root.querySelectorAll('mjx-assistive-mml math').length;
+    const errors=root.querySelectorAll('.math-error').length;
+    assert(containers.length===12 && assistive===12 && errors===0,`Valid mathematical corpus failed at ${stageLabel} (containers=${containers.length}, assistive=${assistive}, errors=${errors})`);
+    const positiveGeometry=containers.every(node=>{
+        const r=node.querySelector('svg')?.getBoundingClientRect();
+        return Boolean(r&&Number.isFinite(r.width)&&Number.isFinite(r.height)&&r.width>0&&r.height>0);
+    });
+    assert(positiveGeometry,`Valid mathematical corpus has empty formula geometry at ${stageLabel}`);
+    const reference=root.querySelector('a.math-reference-link');
+    assert(reference && reference.getAttribute('aria-label')==='(1)',`Incorrect reference label at ${stageLabel}`);
+    const pythagoreanContainers=containers.filter(node=>{
+        const math=node.querySelector('mjx-assistive-mml math');
+        if(!math)return false;
+        const latex=(math.getAttribute('data-latex')||'').replace(/\s+/g,'');
+        const text=(math.textContent||'').replace(/\s+/g,'');
+        return latex.includes('a^2+b^2=c^2')||(text.includes('a2+b2=c2')&&text.includes('(1)'));
+    });
+    assert(pythagoreanContainers.length===1,`Expected unique Pythagorean equation container at ${stageLabel}`);
+    const eqContainer=pythagoreanContainers[0];
+    const rawHost=eqContainer.closest('.flux-math-source');
+    const pythagoreanHost=(rawHost && rawHost.querySelectorAll('mjx-container').length===1)?rawHost:eqContainer;
+    const refHref=reference.getAttribute('href')||'';
+    assert(refHref.startsWith('#')&&refHref.length>1,`Reference link missing fragment target at ${stageLabel}`);
+    const refTargetId=decodeURIComponent(refHref.slice(1));
+    const refTargets=[...document.querySelectorAll('[id]')].filter(el=>el.id===refTargetId);
+    assert(refTargets.length===1,`Reference target ID must be unique in document at ${stageLabel}`);
+    const refTarget=refTargets[0];
+    const targetNearestContainer=refTarget.closest('mjx-container');
+    assert(
+        refTarget!==root
+        && refTarget!==reference
+        && !reference.contains(refTarget)
+        && (!targetNearestContainer || targetNearestContainer===eqContainer)
+        && (refTarget===pythagoreanHost||refTarget===eqContainer||pythagoreanHost.contains(refTarget)),
+        `Reference target does not belong strictly to the Pythagorean equation at ${stageLabel}`
+    );
+    return {math:containers.length,assistive,errors,positiveGeometry,referenceValid:true};
+}
 await window.renderMarkdown(input.valid,{context:'app',showCopyButtons:true});
 await window.waitForExportReady();
-assert(root.querySelectorAll('mjx-container').length===12 && !root.querySelector('.math-error'),'Valid mathematical corpus failed');
-const reference=root.querySelector('a.math-reference-link');
-assert(reference && reference.getAttribute('aria-label')==='(1)','Incorrect reference label');
-// B21-25: Independently locate the Pythagorean equation from its source/assistive semantics and
-// require the unique decoded reference destination to belong strictly to that equation (not root or a neighbor)!
-const pythagoreanContainers=[...root.querySelectorAll('mjx-container')].filter(node=>{
-    const math=node.querySelector('mjx-assistive-mml math');
-    if(!math)return false;
-    const latex=(math.getAttribute('data-latex')||'').replace(/\s+/g,'');
-    const text=(math.textContent||'').replace(/\s+/g,'');
-    return latex.includes('a^2+b^2=c^2')||(text.includes('a2+b2=c2')&&text.includes('(1)'));
-});
-assert(pythagoreanContainers.length===1,'Expected unique Pythagorean equation container');
-const pythagoreanHost=pythagoreanContainers[0].closest('.flux-math-source')||pythagoreanContainers[0];
-const refHref=reference.getAttribute('href')||'';
-assert(refHref.startsWith('#')&&refHref.length>1,'Reference link missing fragment target');
-const refTargetId=decodeURIComponent(refHref.slice(1));
-const refTargets=[...document.querySelectorAll('[id]')].filter(el=>el.id===refTargetId);
-assert(refTargets.length===1,'Reference target ID must be unique in document');
-const refTarget=refTargets[0];
-assert(refTarget!==root&&(refTarget===pythagoreanHost||refTarget===pythagoreanContainers[0]||pythagoreanHost.contains(refTarget)),'Reference target does not belong to the Pythagorean equation');
+const initialValid=verifyValidCorpus('initial');
 const html=window.exportHTML();
 await window.renderMarkdown(input.invalid,{context:'app'});
 let rejected=false;try{await window.waitForExportReady();}catch{rejected=true;}
 assert(rejected,'Invalid mathematics falsely allowed successful export');
 assert(JSON.stringify(await window.prepareExport())===JSON.stringify({status:'mathematics'}),'Native preparation did not return the closed mathematical blocker');
 await window.renderMarkdown(input.valid,{context:'app'});await window.waitForExportReady();
-assert(!root.querySelector('.math-error'),'Valid document did not recover after invalid input');
+const recoveryValid=verifyValidCorpus('recovery');
 assert(JSON.stringify(await window.prepareExport())===JSON.stringify({status:'ready'}),'Native preparation did not recover');
-return {exportPreparation:true,original,validMath:12,invalidExportRejected:rejected,recovery:true,html};
+return {exportPreparation:true,original,validMath:initialValid.math,initialValid,invalidExportRejected:rejected,recovery:true,recoveryValid,html};

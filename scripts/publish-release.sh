@@ -28,6 +28,7 @@ mkdir -p build/artifacts
 STATE_FILE="build/artifacts/publication-status.txt"
 VERSIONED_STATE_FILE=""
 CHECKPOINT_FILE=""
+MANIFEST_PATH=""
 MANIFEST_SHA256=""
 HAS_DURABLE_COMPLETE_CHECKPOINT=0
 DURABLE_GITHUB_STATUS="pending"
@@ -35,9 +36,12 @@ DURABLE_SPARKLE_STATUS="pending"
 DURABLE_HOMEBREW_STATUS="pending"
 STAGE=preflight
 VERIFY_DIR=""
+PRIVATE_DMG_DIR=""
+PRIVATE_DMG_SNAPSHOT=""
 TMP_BASELINE=""
 TMP_NOTES_PATCH=""
 TMP_APPCAST_DIGEST=""
+TMP_PUBLIC_FEED=""
 COMPLETED=0
 LOCK_HELD=0
 CHECKOUT_LOCK_HELD=0
@@ -47,6 +51,9 @@ SPARKLE_CHANNEL_STATUS="pending"
 HOMEBREW_CHANNEL_STATUS="pending"
 NEW_FULL_VERSION="unknown"
 FROZEN_TAG_OID=""
+TAG_EXPECTED_SPARKLE_KEY=""
+TAG_EXPECTED_FEED_URL=""
+FROZEN_ED_SIGNATURE=""
 
 atomic_write_status() {
     local target="$1"
@@ -62,17 +69,21 @@ load_existing_checkpoint() {
     DURABLE_GITHUB_STATUS="pending"
     DURABLE_SPARKLE_STATUS="pending"
     DURABLE_HOMEBREW_STATUS="pending"
-    local mf_path="build/artifacts/release-manifest-v${NEW_FULL_VERSION}.json"
-    if [ ! -f "$mf_path" ]; then
-        mf_path="build/artifacts/release-manifest.json"
+    local pinned_sha="${1:-}"
+    local mf_sha="$pinned_sha"
+    if [ -z "$mf_sha" ]; then
+        local mf_path="build/artifacts/release-manifest-v${NEW_FULL_VERSION}.json"
+        if [ ! -f "$mf_path" ]; then
+            mf_path="build/artifacts/release-manifest.json"
+        fi
+        if [ ! -f "$mf_path" ]; then
+            return 0
+        fi
+        mf_sha=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$mf_path" 2>/dev/null || true)
     fi
-    if [ ! -f "$mf_path" ]; then
-        return 0
-    fi
-    MANIFEST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$mf_path" 2>/dev/null || true)
-    if [ -n "$CHECKPOINT_FILE" ] && [ -f "$CHECKPOINT_FILE" ] && [ -n "$MANIFEST_SHA256" ]; then
+    if [ -n "$CHECKPOINT_FILE" ] && [ -f "$CHECKPOINT_FILE" ] && [ -n "$mf_sha" ]; then
         local cp_exports=""
-        if cp_exports=$(python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$MANIFEST_SHA256" <<'PY_CP_LOAD'
+        if cp_exports=$(python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$mf_sha" <<'PY_CP_LOAD'
 import json, shlex, sys
 from pathlib import Path
 cp = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -95,13 +106,29 @@ PY_CP_LOAD
 }
 
 write_durable_checkpoint() {
-    if [ "$LOCK_HELD" -ne 1 ] || [ -z "$CHECKPOINT_FILE" ] || [ -z "$MANIFEST_SHA256" ]; then
+    if [ "$LOCK_HELD" -ne 1 ] || [ -z "$CHECKPOINT_FILE" ] || [ -z "$MANIFEST_SHA256" ] || [ -z "$MANIFEST_PATH" ]; then
         return 0
     fi
+    # B22-31: Verify the pinned manifest file on disk still matches the exact verified byte digest
+    # before writing any durable channel checkpoint so a concurrent rewrite can never misattribute state.
+    local live_mf_sha
+    live_mf_sha=$(python3 - "$MANIFEST_PATH" "$MANIFEST_SHA256" <<'PY_CP_VERIFY_MF'
+import hashlib, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+expected = sys.argv[2]
+if not p.is_file() or p.is_symlink():
+    sys.exit(f"❌ Pinned manifest {p} is missing or symlinked before checkpoint write; refusing durable status update.")
+actual = hashlib.sha256(p.read_bytes()).hexdigest()
+if actual != expected:
+    sys.exit(f"❌ Pinned manifest {p} changed on disk before checkpoint write (expected {expected}, got {actual}); refusing durable status update.")
+print(actual)
+PY_CP_VERIFY_MF
+    ) || return 1
     # Monotonically merge verified channel results per manifest so a retry never downgrades
-    # a previously completed channel back to pending (B11-10).
+    # a previously completed channel back to pending (B11-10, B22-32).
     local merged_exports
-    merged_exports=$(python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$MANIFEST_SHA256" "$GITHUB_CHANNEL_STATUS" "$SPARKLE_CHANNEL_STATUS" "$HOMEBREW_CHANNEL_STATUS" <<'PY_CP_SAVE'
+    merged_exports=$(python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$live_mf_sha" "$GITHUB_CHANNEL_STATUS" "$SPARKLE_CHANNEL_STATUS" "$HOMEBREW_CHANNEL_STATUS" <<'PY_CP_SAVE'
 import json, os, shlex, sys, tempfile
 from pathlib import Path
 
@@ -119,6 +146,8 @@ if target.is_file():
 def merge_channel(prev_val, cur_val):
     if prev_val == "complete" or cur_val == "complete":
         return "complete"
+    if prev_val == "pushed" and cur_val in ("", "pending", None):
+        return "pushed"
     if cur_val and cur_val != "pending":
         return cur_val
     return prev_val or cur_val or "pending"
@@ -184,6 +213,9 @@ cleanup() {
     if [ -n "$VERIFY_DIR" ] && [ -d "$VERIFY_DIR" ]; then
         rm -rf "$VERIFY_DIR"
     fi
+    if [ -n "$PRIVATE_DMG_DIR" ] && [ -d "$PRIVATE_DMG_DIR" ]; then
+        rm -rf "$PRIVATE_DMG_DIR"
+    fi
     if [ -n "$TMP_BASELINE" ] && [ -f "$TMP_BASELINE" ]; then
         rm -f "$TMP_BASELINE"
     fi
@@ -193,6 +225,9 @@ cleanup() {
     if [ -n "$TMP_APPCAST_DIGEST" ] && [ -f "$TMP_APPCAST_DIGEST" ]; then
         rm -f "$TMP_APPCAST_DIGEST"
     fi
+    if [ -n "$TMP_PUBLIC_FEED" ] && [ -f "$TMP_PUBLIC_FEED" ]; then
+        rm -f "$TMP_PUBLIC_FEED"
+    fi
     release_release_operation_lock
     LOCK_HELD=0
     CHECKOUT_LOCK_HELD=0
@@ -201,6 +236,7 @@ cleanup() {
 on_exit() {
     local code=$?
     trap - EXIT
+    set +e
     if [ "$COMPLETED" -ne 1 ] && [ "$LOCK_HELD" -eq 1 ]; then
         if [ "$STAGE" = "homebrew" ] && [ "$GITHUB_CHANNEL_STATUS" = "complete" ] && [ "$SPARKLE_CHANNEL_STATUS" = "complete" ]; then
             if [ "$code" -eq 2 ]; then
@@ -223,6 +259,9 @@ on_exit() {
                 record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)" 1
                 echo "Publication incomplete at $STAGE (exit $code). Fix the error and rerun scripts/publish-release.sh; existing assets will be verified." >&2
             fi
+        elif [ "$STAGE" = "sparkle" ] && [ "$GITHUB_CHANNEL_STATUS" = "complete" ] && [ "$SPARKLE_CHANNEL_STATUS" = "pushed" ]; then
+            record "incomplete: $STAGE github=complete sparkle=pushed homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)" 1
+            echo "GitHub is complete and Sparkle appcast.xml was pushed to origin/master, but public Sparkle feed readback has not verified yet (exit $code). Wait for propagation or inspect $TAG_EXPECTED_FEED_URL and rerun scripts/publish-release.sh." >&2
         else
             record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)"
             echo "Publication incomplete at $STAGE (exit $code). Fix the error and rerun scripts/publish-release.sh; existing assets will be verified." >&2
@@ -359,8 +398,11 @@ PY_FEED_RANGE
 
 # Verify appcast.xml baseline against the verified release tag (normal mode) or current origin/master
 # (--feed-only recovery after an already-published GitHub release when origin/master moved later, B16-01).
+# B22-31: Capture ONE verified manifest snapshot (path, raw byte digest, and parsed fields) directly
+# from release-manifest.py verify --print-snapshot so later stages and checkpoints bind identically.
 PREFLIGHT_HEAD_OID=$(git rev-parse --verify HEAD)
 TMP_BASELINE=$(mktemp)
+MANIFEST_SNAPSHOT_JSON=""
 if [ "$FEED_ONLY" -eq 1 ]; then
     FEED_BASE_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
     if [ -z "$FEED_BASE_OID" ] || ! [[ "$FEED_BASE_OID" =~ ^[0-9a-f]{40}$ ]]; then
@@ -380,28 +422,22 @@ if [ "$FEED_ONLY" -eq 1 ]; then
         echo "❌ Refusing --feed-only recovery: tag $TAG ($TAG_COMMIT_OID) is not an ancestor of HEAD." >&2
         exit 1
     fi
-    python3 "$SCRIPT_DIR/release-manifest.py" verify --history-commit "$TAG_COMMIT_OID" --feed-base "$FEED_BASE_OID"
+    MANIFEST_SNAPSHOT_JSON=$(python3 "$SCRIPT_DIR/release-manifest.py" verify --history-commit "$TAG_COMMIT_OID" --feed-base "$FEED_BASE_OID" --print-snapshot)
     verify_feed_only_commit_range "$FEED_BASE_OID" "$PREFLIGHT_HEAD_OID"
 else
     git show "refs/tags/${TAG}:appcast.xml" > "$TMP_BASELINE"
     python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" appcast.xml "$NEW_FULL_VERSION"
     # B18-06: Validate explicit PREFLIGHT_HEAD_OID (including outgoing macports/Portfile and full
     # post-tag history) BEFORE any GitHub draft creation, upload, or promotion!
-    python3 "$SCRIPT_DIR/release-manifest.py" verify --target-commit "$PREFLIGHT_HEAD_OID"
+    MANIFEST_SNAPSHOT_JSON=$(python3 "$SCRIPT_DIR/release-manifest.py" verify --target-commit "$PREFLIGHT_HEAD_OID" --print-snapshot)
 fi
 
-# Freeze manifest digests and expected commit in memory before any network operation.
-MANIFEST_PATH="build/artifacts/release-manifest-v${NEW_FULL_VERSION}.json"
-if [ ! -f "$MANIFEST_PATH" ]; then
-    MANIFEST_PATH="build/artifacts/release-manifest.json"
-fi
-MANIFEST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$MANIFEST_PATH")
-MANIFEST_EXPORTS=$(python3 - "$MANIFEST_PATH" "$DMG_PATH" "$MACPORTS_TARBALL" "$RELEASE_NOTES_FILE" <<'PY'
+MANIFEST_EXPORTS=$(python3 - "$MANIFEST_SNAPSHOT_JSON" "$DMG_PATH" "$MACPORTS_TARBALL" "$RELEASE_NOTES_FILE" <<'PY'
 import json, shlex, sys
-from pathlib import Path
 
-manifest = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+snap = json.loads(sys.argv[1])
 dmg, tar, notes = sys.argv[2:5]
+manifest = snap['manifest']
 sha = manifest['sha256']
 bound_dmg = manifest.get('dmg_path')
 if not bound_dmg:
@@ -410,6 +446,8 @@ if not bound_dmg:
             bound_dmg = k
             break
 dmg = bound_dmg or dmg
+print(f"MANIFEST_PATH={shlex.quote(snap['manifest_path'])}")
+print(f"MANIFEST_SHA256={shlex.quote(snap['manifest_sha256'])}")
 print(f"DMG_PATH={shlex.quote(dmg)}")
 print(f"FROZEN_COMMIT={shlex.quote(manifest['commit'])}")
 print(f"FROZEN_TAG_OID={shlex.quote(str(manifest.get('tag_oid') or ''))}")
@@ -419,6 +457,21 @@ print(f"FROZEN_NOTES_SHA256={shlex.quote(sha[notes])}")
 PY
 )
 eval "$MANIFEST_EXPORTS"
+load_existing_checkpoint "$MANIFEST_SHA256"
+
+verify_pinned_manifest_snapshot() {
+    local target_oid="$1"
+    if [ "$FEED_ONLY" -eq 1 ]; then
+        python3 "$SCRIPT_DIR/release-manifest.py" verify \
+            --history-commit "$EXPECTED_COMMIT" \
+            --feed-base "$FEED_BASE_OID" \
+            --expected-manifest-sha256 "$MANIFEST_SHA256"
+    else
+        python3 "$SCRIPT_DIR/release-manifest.py" verify \
+            --target-commit "$target_oid" \
+            --expected-manifest-sha256 "$MANIFEST_SHA256"
+    fi
+}
 
 # Require exact local refs/tags/$TAG^{commit} and exact tag object OID when bound (B11-29).
 EXPECTED_TAG_OID=$(git rev-parse --verify "refs/tags/$TAG")
@@ -431,6 +484,42 @@ if [ -n "$FROZEN_TAG_OID" ] && [ "$EXPECTED_TAG_OID" != "$FROZEN_TAG_OID" ]; the
     echo "❌ Local tag object refs/tags/$TAG ($EXPECTED_TAG_OID) differs from frozen manifest tag_oid ($FROZEN_TAG_OID)" >&2
     exit 1
 fi
+
+# B22-33: Resolve the expected Sparkle configuration ONCE from the verified release tag so
+# verify-release-entitlements.sh, generate-appcast.sh, Ed25519 verification, and public feed
+# readback all validate against the exact tagged configuration rather than a later master checkout.
+EXPECTED_CANONICAL_FEED_URL="https://raw.githubusercontent.com/${TARGET_REPO}/master/appcast.xml"
+TAG_PLIST_BYTES_TMP=$(mktemp)
+if ! git show "refs/tags/${TAG}:Sources/Markdown/Info.plist" > "$TAG_PLIST_BYTES_TMP" 2>/dev/null || [ ! -s "$TAG_PLIST_BYTES_TMP" ]; then
+    rm -f "$TAG_PLIST_BYTES_TMP"
+    echo "❌ Missing Sources/Markdown/Info.plist in verified tag refs/tags/$TAG; cannot resolve expected Sparkle configuration." >&2
+    exit 1
+fi
+TAG_SPARKLE_EXPORTS=$(python3 - "$TAG_PLIST_BYTES_TMP" "$EXPECTED_CANONICAL_FEED_URL" <<'PY_TAG_SPARKLE'
+import base64, plistlib, shlex, sys
+from pathlib import Path
+
+plist_path = Path(sys.argv[1])
+canonical_feed = sys.argv[2]
+info = plistlib.loads(plist_path.read_bytes())
+pub_key = info.get("SUPublicEDKey")
+feed_url = info.get("SUFeedURL")
+if not isinstance(pub_key, str) or not pub_key.strip() or pub_key == "SPARKLE_PUBLIC_KEY_PLACEHOLDER":
+    sys.exit(f"❌ Missing or placeholder SUPublicEDKey in tagged Sources/Markdown/Info.plist: {pub_key!r}")
+try:
+    decoded = base64.b64decode(pub_key, validate=True)
+except Exception as exc:
+    sys.exit(f"❌ Invalid base64 SUPublicEDKey in tagged Sources/Markdown/Info.plist: {exc}")
+if len(decoded) != 32:
+    sys.exit(f"❌ Tagged SUPublicEDKey must decode to 32 bytes, got {len(decoded)}")
+if not isinstance(feed_url, str) or feed_url != canonical_feed:
+    sys.exit(f"❌ Tagged SUFeedURL mismatch: expected {canonical_feed!r}, got {feed_url!r}")
+print(f"TAG_EXPECTED_SPARKLE_KEY={shlex.quote(pub_key)}")
+print(f"TAG_EXPECTED_FEED_URL={shlex.quote(feed_url)}")
+PY_TAG_SPARKLE
+)
+rm -f "$TAG_PLIST_BYTES_TMP"
+eval "$TAG_SPARKLE_EXPORTS"
 
 verify_remote_tag_matches_commit() {
     local remote_info remote_tag_oid remote_commit
@@ -472,18 +561,36 @@ verify_remote_tag_matches_commit
 verify_remote_master_pushable_for_sparkle
 verify_github_repo_access
 
-./scripts/verify-release-entitlements.sh --expected-version "$NEW_FULL_VERSION" "$DMG_PATH"
-# B20-02: Compute exact expected artifact delivery metadata from the frozen DMG and bind
-# FROZEN_APPCAST_SHA256 to the exact bytes written or matched UNDER the appcast lock during
-# generation (never re-hashing an unlocked live file after generation returns!).
-EXPECTED_DMG_LENGTH=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$DMG_PATH")
+# B22-25: Create a private immutable DMG snapshot verified against FROZEN_DMG_SHA256 and pass
+# ONLY that snapshot through entitlement checks, appcast generation, GitHub upload, and Homebrew!
+PRIVATE_DMG_DIR=$(umask 077 && mktemp -d)
+PRIVATE_DMG_SNAPSHOT="$PRIVATE_DMG_DIR/$(basename "$DMG_PATH")"
+make_private_dmg_snapshot "$DMG_PATH" "$PRIVATE_DMG_SNAPSHOT"
+PRIVATE_DMG_ACTUAL_SHA=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$PRIVATE_DMG_SNAPSHOT")
+if [ "$PRIVATE_DMG_ACTUAL_SHA" != "$FROZEN_DMG_SHA256" ]; then
+    echo "❌ Private DMG snapshot SHA-256 ($PRIVATE_DMG_ACTUAL_SHA) differs from frozen manifest digest ($FROZEN_DMG_SHA256); refusing publication." >&2
+    exit 1
+fi
+
+./scripts/verify-release-entitlements.sh \
+    --expected-version "$NEW_FULL_VERSION" \
+    --expected-sparkle-key "$TAG_EXPECTED_SPARKLE_KEY" \
+    --expected-feed-url "$TAG_EXPECTED_FEED_URL" \
+    "$PRIVATE_DMG_SNAPSHOT"
+# B20-02 & B22-25: Compute exact expected artifact delivery metadata from the verified private DMG
+# snapshot and bind FROZEN_APPCAST_SHA256 to the exact bytes written or matched UNDER the appcast lock!
+EXPECTED_DMG_LENGTH=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$PRIVATE_DMG_SNAPSHOT")
 EXPECTED_BUILD_NUM=$(printf '%s' "$NEW_FULL_VERSION" | cut -d'.' -f3)
 EXPECTED_ENCLOSURE_URL="https://github.com/${TARGET_REPO}/releases/download/${TAG}/FluxMarkdown.dmg"
 EXPECTED_RELEASE_LINK="https://github.com/${TARGET_REPO}/releases/tag/${TAG}"
 TMP_APPCAST_DIGEST=$(mktemp)
 # Fail before making a release public if signing key/packaged key/tag changelog or appcast conflicts occur.
-APPCAST_REQUIRE_PACKAGED_KEY=1 APPCAST_REQUIRE_TAG_CHANGELOG=1 APPCAST_DIGEST_OUT="$TMP_APPCAST_DIGEST" \
-    ./scripts/generate-appcast.sh --from-tag --require-packaged-key "$DMG_PATH"
+FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" \
+EXPECTED_FEED_URL="$TAG_EXPECTED_FEED_URL" \
+APPCAST_REQUIRE_PACKAGED_KEY=1 \
+APPCAST_REQUIRE_TAG_CHANGELOG=1 \
+APPCAST_DIGEST_OUT="$TMP_APPCAST_DIGEST" \
+    ./scripts/generate-appcast.sh --from-tag --require-packaged-key "$PRIVATE_DMG_SNAPSHOT"
 FROZEN_APPCAST_SHA256=$(tr -d '[:space:]' < "$TMP_APPCAST_DIGEST" 2>/dev/null || true)
 if ! [[ "$FROZEN_APPCAST_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
     echo "❌ Appcast generation did not record a verified locked SHA-256 digest ('$FROZEN_APPCAST_SHA256'); refusing publication." >&2
@@ -499,8 +606,53 @@ python3 "$SCRIPT_DIR/write-appcast-item.py" \
     --expected-link "$EXPECTED_RELEASE_LINK" \
     appcast.xml "$NEW_FULL_VERSION"
 
+extract_appcast_target_ed_signature() {
+    local feed_file="$1"
+    local expected_feed_sha="$2"
+    python3 - "$feed_file" "$NEW_FULL_VERSION" "$expected_feed_sha" "$EXPECTED_ENCLOSURE_URL" "$EXPECTED_DMG_LENGTH" <<'PY_EDSIG'
+import hashlib, sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+feed_path, version, expected_sha, expected_url, expected_len = sys.argv[1:6]
+raw = Path(feed_path).read_bytes()
+actual_sha = hashlib.sha256(raw).hexdigest()
+if expected_sha and actual_sha != expected_sha:
+    sys.exit(f"❌ Feed {feed_path} changed during signature extraction (expected {expected_sha}, got {actual_sha})")
+SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+root = ET.fromstring(raw)
+matches = []
+for item in root.findall("./channel/item"):
+    sv = item.find(f"{{{SPARKLE_NS}}}shortVersionString")
+    if sv is not None and (sv.text or "").strip() == version:
+        matches.append(item)
+if len(matches) != 1:
+    sys.exit(f"❌ Expected exactly 1 target item for v{version} in {feed_path}, found {len(matches)}")
+enc = matches[0].find("enclosure")
+if enc is None:
+    sys.exit(f"❌ Missing <enclosure> for v{version} in {feed_path}")
+if (enc.attrib.get("url") or "").strip() != expected_url:
+    sys.exit(f"❌ Enclosure URL mismatch for v{version}: {enc.attrib.get('url')!r}")
+if (enc.attrib.get("length") or "").strip() != expected_len:
+    sys.exit(f"❌ Enclosure length mismatch for v{version}: {enc.attrib.get('length')!r}")
+ed_sig = (enc.attrib.get(f"{{{SPARKLE_NS}}}edSignature") or "").strip()
+if not ed_sig:
+    sys.exit(f"❌ Missing sparkle:edSignature on target enclosure for v{version}")
+print(ed_sig)
+PY_EDSIG
+}
+
+# B22-25: Bind target sparkle:edSignature cryptographically to PRIVATE_DMG_SNAPSHOT (and re-verify
+# against the GitHub-downloaded DMG bytes before committing/pushing appcast.xml).
+FROZEN_ED_SIGNATURE=$(extract_appcast_target_ed_signature appcast.xml "$FROZEN_APPCAST_SHA256")
+if [ ! -f "$SCRIPT_DIR/verify-ed25519.py" ]; then
+    echo "❌ Missing required Ed25519 verifier: $SCRIPT_DIR/verify-ed25519.py" >&2
+    exit 1
+fi
+python3 "$SCRIPT_DIR/verify-ed25519.py" "$PRIVATE_DMG_SNAPSHOT" "$FROZEN_ED_SIGNATURE" "$TAG_EXPECTED_SPARKLE_KEY"
+
 STAGE=github
-ASSETS=("$DMG_PATH" "$MACPORTS_TARBALL")
+ASSETS=("$PRIVATE_DMG_SNAPSHOT" "$MACPORTS_TARBALL")
 VERIFY_DIR=$(mktemp -d)
 FROZEN_ASSET_SNAPSHOT=""
 
@@ -551,7 +703,9 @@ def normalize_outer_blank_lines(text: str) -> str:
     return "\n".join(lines)
 
 
-raw_remote_body = data.get("body") or ""
+if "body" not in data or (data["body"] is not None and not isinstance(data["body"], str)):
+    sys.exit(f"❌ Release response missing valid body field: {data.get('body')!r}")
+raw_remote_body = data["body"] or ""
 expected_body = normalize_outer_blank_lines(notes_bytes.decode("utf-8"))
 remote_body = normalize_outer_blank_lines(raw_remote_body)
 if expected_mode in ("draft", "just-published"):
@@ -581,7 +735,14 @@ else:
                 if line.strip() and line not in remote_lines:
                     sys.exit("❌ Published release body is missing frozen release-note content; manual review required")
 
-raw_assets = [a for a in (data.get("assets") or []) if isinstance(a, dict) and a.get("name")]
+assets_field = data.get("assets")
+if not isinstance(assets_field, list):
+    sys.exit(f"❌ Release response missing valid assets list: {assets_field!r}")
+raw_assets = []
+for idx, entry in enumerate(assets_field):
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"].strip():
+        sys.exit(f"❌ Release response contains malformed asset entry at index {idx}: {entry!r}")
+    raw_assets.append(entry)
 remote_names = [a["name"] for a in raw_assets]
 if len(remote_names) != len(set(remote_names)):
     sys.exit(f"❌ Duplicate remote asset names detected: {remote_names!r}")
@@ -646,7 +807,7 @@ verify_release_by_id_and_downloads() {
     for asset in "${ASSETS[@]}"; do
         local name expected_sha actual_sha asset_id
         name=$(basename "$asset")
-        if [ "$asset" = "$DMG_PATH" ]; then
+        if [ "$asset" = "$PRIVATE_DMG_SNAPSHOT" ]; then
             expected_sha="$FROZEN_DMG_SHA256"
         else
             expected_sha="$FROZEN_TARBALL_SHA256"
@@ -704,26 +865,43 @@ if [ "$GH_VIEW_RC" -ne 0 ]; then
 fi
 
 # Inspect existing or newly created release uniformly by immutable databaseId.
+# B22-28: Require complete typed draft/published metadata (explicit body key with str|None and
+# validated asset list) BEFORE authorizing any PATCH or POST repair mutation!
 RELEASE_ACTIONS=$(python3 - "$GH_RELEASE_JSON" "$TAG" "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "${ASSETS[@]}" <<'PY'
 import hashlib, json, os, shlex, sys
 from pathlib import Path
 
 data = json.loads(sys.argv[1])
+if not isinstance(data, dict):
+    sys.exit(f"❌ Unexpected release metadata JSON type: {type(data).__name__}")
 tag, notes_path, frozen_notes_sha = sys.argv[2:5]
 expected_assets = [os.path.basename(p) for p in sys.argv[5:]]
 expected_set = set(expected_assets)
 
 release_id = data.get("databaseId")
-if not isinstance(release_id, int) or release_id <= 0:
+if type(release_id) is not int or release_id <= 0:
     sys.exit(f"❌ Missing immutable databaseId for release {tag}: {release_id!r}")
 if data.get("tagName") != tag:
     sys.exit(f"❌ Release tagName mismatch: expected {tag}, got {data.get('tagName')!r}")
-is_draft = bool(data.get("isDraft", False))
-is_prerelease = bool(data.get("isPrerelease", False))
+is_draft = data.get("isDraft")
+if type(is_draft) is not bool:
+    sys.exit(f"❌ Missing or non-boolean isDraft in release response: {is_draft!r}")
+is_prerelease = data.get("isPrerelease")
+if type(is_prerelease) is not bool:
+    sys.exit(f"❌ Missing or non-boolean isPrerelease in release response: {is_prerelease!r}")
 if is_prerelease:
     sys.exit("❌ Existing GitHub release is marked prerelease; refusing publication")
-
-remote_assets = [a["name"] for a in (data.get("assets") or []) if isinstance(a, dict) and a.get("name")]
+if "body" not in data or (data["body"] is not None and not isinstance(data["body"], str)):
+    sys.exit(f"❌ Incomplete release metadata: missing or invalid 'body' field ({data.get('body')!r}); refusing mutation")
+if "assets" not in data or not isinstance(data["assets"], list):
+    sys.exit(f"❌ Incomplete release metadata: missing or non-list 'assets' field ({data.get('assets')!r}); refusing mutation")
+remote_assets = []
+for idx, entry in enumerate(data["assets"]):
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"].strip():
+        sys.exit(f"❌ Incomplete release metadata: malformed asset entry at index {idx} ({entry!r}); refusing mutation")
+    remote_assets.append(entry["name"])
+if len(remote_assets) != len(set(remote_assets)):
+    sys.exit(f"❌ Duplicate remote asset names detected in release response: {remote_assets!r}")
 remote_set = set(remote_assets)
 
 if is_draft:
@@ -741,7 +919,7 @@ if is_draft:
             ls.pop()
         return "\n".join(ls)
     expected_body = _norm_outer_blanks(notes_bytes.decode("utf-8"))
-    remote_body = _norm_outer_blanks(data.get("body") or "")
+    remote_body = _norm_outer_blanks(data["body"] or "")
     need_notes = "no"
     if not remote_body.strip():
         need_notes = "yes"
@@ -769,32 +947,48 @@ if [ "$FEED_ONLY" -eq 1 ] && [ "$MODE" != "published" ]; then
     exit 1
 fi
 
-# B11-12: Re-verify immutable RELEASE_ID, tag, draft flag, and still-missing target field immediately
-# before EVERY repair mutation, and address both notes edits and asset uploads to immutable RELEASE_ID.
+# B11-12 & B22-28: Re-verify immutable RELEASE_ID, tag, draft flag, complete typed body/assets, and
+# still-missing target field immediately before EVERY repair mutation!
 recheck_draft_before_repair() {
     local expected_repair="$1" # notes | asset:<name>
     local cur_json
     cur_json=$(gh api "repos/$TARGET_REPO/releases/$RELEASE_ID")
-    python3 - "$cur_json" "$RELEASE_ID" "$TAG" "$expected_repair" <<'PY_DRAFT_GUARD'
-import json, sys
+    python3 - "$cur_json" "$RELEASE_ID" "$TAG" "$expected_repair" "${ASSETS[@]}" <<'PY_DRAFT_GUARD'
+import json, os, sys
 
 data = json.loads(sys.argv[1])
+if not isinstance(data, dict):
+    sys.exit(f"❌ Draft repair aborted: unexpected release JSON type {type(data).__name__}")
 expected_id, expected_tag, repair = int(sys.argv[2]), sys.argv[3], sys.argv[4]
+expected_set = {os.path.basename(p) for p in sys.argv[5:]}
 if data.get("id") != expected_id:
     sys.exit(f"❌ Draft repair aborted: release ID mismatch (expected {expected_id}, got {data.get('id')!r})")
 if data.get("tag_name") != expected_tag:
     sys.exit(f"❌ Draft repair aborted: tag_name mismatch (expected {expected_tag}, got {data.get('tag_name')!r})")
 if data.get("draft") is not True:
     sys.exit(f"❌ Draft repair aborted: release id={expected_id} is no longer a draft (draft={data.get('draft')!r})")
-if data.get("prerelease") is True:
-    sys.exit(f"❌ Draft repair aborted: release id={expected_id} is marked prerelease")
+if data.get("prerelease") is not False:
+    sys.exit(f"❌ Draft repair aborted: release id={expected_id} has invalid/true prerelease flag ({data.get('prerelease')!r})")
+if "body" not in data or (data["body"] is not None and not isinstance(data["body"], str)):
+    sys.exit(f"❌ Draft repair aborted: incomplete release metadata (missing/invalid 'body': {data.get('body')!r})")
+if "assets" not in data or not isinstance(data["assets"], list):
+    sys.exit(f"❌ Draft repair aborted: incomplete release metadata (missing/invalid 'assets': {data.get('assets')!r})")
+remote_names = []
+for idx, entry in enumerate(data["assets"]):
+    if not isinstance(entry, dict) or not isinstance(entry.get("name"), str) or not entry["name"].strip():
+        sys.exit(f"❌ Draft repair aborted: malformed asset entry at index {idx} ({entry!r})")
+    remote_names.append(entry["name"])
+if len(remote_names) != len(set(remote_names)):
+    sys.exit(f"❌ Draft repair aborted: duplicate remote asset names {remote_names!r}")
+extra = sorted(set(remote_names) - expected_set)
+if extra:
+    sys.exit(f"❌ Draft repair aborted: draft contains unexpected assets {extra!r}")
 if repair == "notes":
-    if (data.get("body") or "").strip():
+    if (data["body"] or "").strip():
         sys.exit(f"❌ Draft repair aborted: release id={expected_id} body is no longer empty")
 elif repair.startswith("asset:"):
     asset_name = repair.split(":", 1)[1]
-    remote_names = {a.get("name") for a in (data.get("assets") or []) if isinstance(a, dict)}
-    if asset_name in remote_names:
+    if asset_name in set(remote_names):
         sys.exit(f"❌ Draft repair aborted: asset {asset_name} already exists on release id={expected_id}")
 PY_DRAFT_GUARD
 }
@@ -845,6 +1039,7 @@ if [ "$MODE" = "draft" ]; then
         echo "❌ Local HEAD moved since preflight validation (expected $PREFLIGHT_HEAD_OID, got $(git rev-parse --verify HEAD)); refusing GitHub promotion." >&2
         exit 1
     fi
+    verify_pinned_manifest_snapshot "$PREFLIGHT_HEAD_OID"
     verify_remote_tag_matches_commit
     verify_remote_master_pushable_for_sparkle
     verify_release_metadata_by_id "$RELEASE_ID" "draft" "$FROZEN_ASSET_SNAPSHOT" >/dev/null
@@ -869,6 +1064,29 @@ GITHUB_CHANNEL_STATUS="complete"
 record "github=complete sparkle=pending homebrew=pending (v$NEW_FULL_VERSION)" 1
 
 STAGE=sparkle
+# B22-25: Re-verify the exact GitHub-downloaded DMG bytes against FROZEN_DMG_SHA256,
+# EXPECTED_DMG_LENGTH, and FROZEN_ED_SIGNATURE + TAG_EXPECTED_SPARKLE_KEY BEFORE committing/pushing!
+DOWNLOADED_DMG_FILE="$VERIFY_DIR/$(basename "$DMG_PATH")"
+if [ ! -f "$DOWNLOADED_DMG_FILE" ]; then
+    echo "❌ Verified GitHub-downloaded DMG missing at $DOWNLOADED_DMG_FILE; refusing Sparkle publication." >&2
+    exit 1
+fi
+DOWNLOADED_DMG_CHECK=$(python3 - "$DOWNLOADED_DMG_FILE" "$FROZEN_DMG_SHA256" "$EXPECTED_DMG_LENGTH" <<'PY_DL_DMG'
+import hashlib, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+expected_sha, expected_len = sys.argv[2], int(sys.argv[3])
+raw = p.read_bytes()
+actual_sha = hashlib.sha256(raw).hexdigest()
+if actual_sha != expected_sha:
+    sys.exit(f"❌ Downloaded DMG digest ({actual_sha}) differs from frozen manifest digest ({expected_sha})")
+if len(raw) != expected_len:
+    sys.exit(f"❌ Downloaded DMG size ({len(raw)}) differs from appcast enclosure length ({expected_len})")
+print("ok")
+PY_DL_DMG
+)
+python3 "$SCRIPT_DIR/verify-ed25519.py" "$DOWNLOADED_DMG_FILE" "$FROZEN_ED_SIGNATURE" "$TAG_EXPECTED_SPARKLE_KEY"
+
 CURRENT_APPCAST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' appcast.xml)
 if [ "$CURRENT_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
     echo "❌ appcast.xml changed after preflight validation (expected $FROZEN_APPCAST_SHA256, got $CURRENT_APPCAST_SHA256); refusing commit/push." >&2
@@ -900,18 +1118,16 @@ if ! git diff --quiet -- appcast.xml || ! git diff --cached --quiet -- appcast.x
     git commit --only -m "chore(sparkle): update appcast.xml for $TAG" -- appcast.xml
 fi
 # Pin the exact publication commit OID ONCE, validate appcast.xml, macports/Portfile, and post-tag
-# history at that immutable OID, push ONLY that OID, and verify remote origin/master readback (P2-04, B10-05).
+# history at that immutable OID, push ONLY that OID, and verify remote origin/master readback (P2-04, B10-05, B22-31).
 SPARKLE_PUSH_COMMIT=$(git rev-parse --verify HEAD)
 PINNED_APPCAST_SHA256=$(git show "${SPARKLE_PUSH_COMMIT}:appcast.xml" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
 if [ "$PINNED_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
     echo "❌ Committed ${SPARKLE_PUSH_COMMIT}:appcast.xml ($PINNED_APPCAST_SHA256) differs from frozen preflight digest ($FROZEN_APPCAST_SHA256); refusing push." >&2
     exit 1
 fi
+verify_pinned_manifest_snapshot "$SPARKLE_PUSH_COMMIT"
 if [ "$FEED_ONLY" -eq 1 ]; then
-    python3 "$SCRIPT_DIR/release-manifest.py" verify --history-commit "$EXPECTED_COMMIT" --feed-base "$FEED_BASE_OID"
     verify_feed_only_commit_range "$FEED_BASE_OID" "$SPARKLE_PUSH_COMMIT"
-else
-    python3 "$SCRIPT_DIR/release-manifest.py" verify --target-commit "$SPARKLE_PUSH_COMMIT"
 fi
 # B13-20: Re-verify remote tag object AND peeled commit immediately before pushing Sparkle appcast!
 verify_remote_tag_matches_commit
@@ -921,16 +1137,106 @@ if [ -z "$REMOTE_MASTER_OID" ] || [ "$REMOTE_MASTER_OID" != "$SPARKLE_PUSH_COMMI
     echo "❌ Remote origin/master (${REMOTE_MASTER_OID:-<empty>}) does not match pushed Sparkle commit ($SPARKLE_PUSH_COMMIT)." >&2
     exit 1
 fi
-# B13-20: Re-verify remote tag object AND peeled commit in post-push readback before recording completion!
+# B13-20: Re-verify remote tag object AND peeled commit in post-push readback!
 verify_remote_tag_matches_commit
+
+# B22-32: Separate Git push ('pushed') from client-visible public feed verification ('complete').
+# Record durable sparkle=pushed first, then read back TAG_EXPECTED_FEED_URL under bounded timeouts
+# and validate the exact version, enclosure, signature, baseline diff, and frozen appcast digest!
+SPARKLE_CHANNEL_STATUS="pushed"
+record "github=complete sparkle=pushed homebrew=pending (v$NEW_FULL_VERSION)" 1
+
+verify_public_sparkle_feed_readback() {
+    local feed_cfg
+    feed_cfg=$(python3 - "${FLUX_SPARKLE_FEED_CONNECT_TIMEOUT:-15}" "${FLUX_SPARKLE_FEED_MAX_TIME:-30}" "${FLUX_SPARKLE_FEED_RETRIES:-3}" "${FLUX_SPARKLE_FEED_RETRY_DELAY:-2}" <<'PY_FEED_CFG'
+import math, shlex, sys
+def parse_pos(raw, name, hi):
+    try:
+        val = float(raw)
+    except Exception:
+        sys.exit(f"❌ Invalid {name}: {raw!r}")
+    if not math.isfinite(val) or val <= 0 or val > hi:
+        sys.exit(f"❌ {name} must be finite in (0, {hi}], got {raw!r}")
+    return str(val)
+def parse_nonneg(raw, name, hi):
+    try:
+        val = float(raw)
+    except Exception:
+        sys.exit(f"❌ Invalid {name}: {raw!r}")
+    if not math.isfinite(val) or val < 0 or val > hi:
+        sys.exit(f"❌ {name} must be finite in [0, {hi}], got {raw!r}")
+    return str(val)
+ct = parse_pos(sys.argv[1], "FLUX_SPARKLE_FEED_CONNECT_TIMEOUT", 120)
+mt = parse_pos(sys.argv[2], "FLUX_SPARKLE_FEED_MAX_TIME", 300)
+try:
+    retries = int(sys.argv[3])
+except Exception:
+    sys.exit(f"❌ Invalid FLUX_SPARKLE_FEED_RETRIES: {sys.argv[3]!r}")
+if retries < 1 or retries > 10:
+    sys.exit(f"❌ FLUX_SPARKLE_FEED_RETRIES must be an integer in [1, 10], got {retries}")
+delay = parse_nonneg(sys.argv[4], "FLUX_SPARKLE_FEED_RETRY_DELAY", 30)
+print(f"FEED_CONNECT_TIMEOUT={shlex.quote(ct)}")
+print(f"FEED_MAX_TIME={shlex.quote(mt)}")
+print(f"FEED_RETRIES={retries}")
+print(f"FEED_RETRY_DELAY={shlex.quote(delay)}")
+PY_FEED_CFG
+    )
+    eval "$feed_cfg"
+
+    TMP_PUBLIC_FEED=$(mktemp)
+    local attempt=1 last_err=""
+    while [ "$attempt" -le "$FEED_RETRIES" ]; do
+        local curl_err
+        curl_err=$(mktemp)
+        if curl -fsSL --connect-timeout "$FEED_CONNECT_TIMEOUT" --max-time "$FEED_MAX_TIME" -- "$TAG_EXPECTED_FEED_URL" > "$TMP_PUBLIC_FEED" 2>"$curl_err"; then
+            rm -f "$curl_err"
+            local verify_err
+            verify_err=$(mktemp)
+            if python3 "$SCRIPT_DIR/write-appcast-item.py" \
+                --verify-baseline "$TMP_BASELINE" \
+                --require-target \
+                --expected-sha256 "$FROZEN_APPCAST_SHA256" \
+                --expected-enclosure-url "$EXPECTED_ENCLOSURE_URL" \
+                --expected-enclosure-length "$EXPECTED_DMG_LENGTH" \
+                --expected-build "$EXPECTED_BUILD_NUM" \
+                --expected-link "$EXPECTED_RELEASE_LINK" \
+                "$TMP_PUBLIC_FEED" "$NEW_FULL_VERSION" 2>"$verify_err"; then
+                local pub_sig=""
+                if pub_sig=$(extract_appcast_target_ed_signature "$TMP_PUBLIC_FEED" "$FROZEN_APPCAST_SHA256" 2>>"$verify_err") && [ "$pub_sig" = "$FROZEN_ED_SIGNATURE" ]; then
+                    rm -f "$verify_err"
+                    rm -f "$TMP_PUBLIC_FEED"
+                    TMP_PUBLIC_FEED=""
+                    return 0
+                fi
+                last_err="Public Sparkle feed edSignature mismatch or extraction error: $(cat "$verify_err")"
+            else
+                last_err="Public Sparkle feed validation failed: $(cat "$verify_err")"
+            fi
+            rm -f "$verify_err"
+        else
+            last_err="Public Sparkle feed fetch failed at $TAG_EXPECTED_FEED_URL: $(cat "$curl_err")"
+            rm -f "$curl_err"
+        fi
+        if [ "$attempt" -lt "$FEED_RETRIES" ] && [ "$FEED_RETRY_DELAY" != "0" ] && [ "$FEED_RETRY_DELAY" != "0.0" ]; then
+            sleep "$FEED_RETRY_DELAY"
+        fi
+        attempt=$((attempt + 1))
+    done
+    rm -f "$TMP_PUBLIC_FEED"
+    TMP_PUBLIC_FEED=""
+    echo "❌ Public Sparkle feed readback failed after ${FEED_RETRIES} attempt(s): $last_err" >&2
+    return 1
+}
+
+verify_public_sparkle_feed_readback
 SPARKLE_CHANNEL_STATUS="complete"
 record "github=complete sparkle=complete homebrew=pending (v$NEW_FULL_VERSION)" 1
 
 STAGE=homebrew
-# Pin canonical tap identity and reject local-origin bypasses; pass frozen manifest DMG path & SHA-256 (B7-04, B10-04, B11-15).
+# Pin canonical tap identity and reject local-origin bypasses; pass frozen private DMG snapshot & SHA-256 (B7-04, B10-04, B11-15, B22-25).
 HOMEBREW_TAP_REPO="$CANONICAL_HOMEBREW_TAP_REPO" \
 FLUX_ALLOW_LOCAL_TAP_ORIGIN=0 \
-FLUX_DMG_PATH="$DMG_PATH" \
+FLUX_DMG_PATH="$PRIVATE_DMG_SNAPSHOT" \
 FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" \
     ./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
 HOMEBREW_CHANNEL_STATUS="complete"

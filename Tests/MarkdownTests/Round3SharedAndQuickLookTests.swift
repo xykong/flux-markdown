@@ -105,8 +105,21 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         proc.arguments = ["-c", pythonScript, lockPath, plistURL.path]
         proc.standardOutput = signalPipe
+        proc.standardError = FileHandle.nullDevice
         try proc.run()
         signalPipe.fileHandleForWriting.closeFile()
+        // B22-71: Guarantee child termination & reaping before temp dir cleanup even on timeout/assertion failure!
+        defer {
+            releaseA.signal()
+            if proc.isRunning {
+                proc.terminate()
+                let td = Date().addingTimeInterval(1.0)
+                while proc.isRunning && Date() < td { Thread.sleep(forTimeInterval: 0.02) }
+                if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+                proc.waitUntilExit()
+            }
+            try? signalPipe.fileHandleForReading.close()
+        }
 
         // Wait deterministically on the pipe until the child reports real EWOULDBLOCK contention (bounded 5s timeout).
         let contendedSem = DispatchSemaphore(value: 0)
@@ -221,22 +234,22 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
             expectedRevision: job.effectiveRevision
         ) { current in
             // While inside CAS mutate closure, a separate OS process trying LOCK_EX | LOCK_NB MUST see EWOULDBLOCK!
-            let probe = Process()
-            probe.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            probe.arguments = ["-c", """
-            import fcntl, os, sys
-            fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                sys.exit(0)
-            except BlockingIOError:
-                sys.exit(42)
-            finally:
-                os.close(fd)
-            """, lockPath]
-            try probe.run()
-            probe.waitUntilExit()
-            childSawBusyLock = (probe.terminationStatus == 42)
+            let probeRes = try runBoundedSubprocess(
+                executable: "/usr/bin/python3",
+                arguments: ["-c", """
+                import fcntl, os, sys
+                fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    sys.exit(0)
+                except BlockingIOError:
+                    sys.exit(42)
+                finally:
+                    os.close(fd)
+                """, lockPath],
+                timeout: 10.0
+            )
+            childSawBusyLock = (!probeRes.timedOut && probeRes.terminationStatus == 42)
             current.opened = true
             return true
         }

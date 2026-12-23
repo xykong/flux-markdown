@@ -90,6 +90,161 @@ fi
 LOCK_ACQUIRED=1
 
 HAVE_EXISTING=0
+ACTIVATION_INTENT_FILE="$KEYS_DIR/.activation-intent.json"
+
+# B22-22: Reconcile any incomplete Sparkle key-pair activation left by a hard stop (SIGKILL/power loss)
+# under FD 8 lock BEFORE inspecting existing keys or starting a new generation!
+python3 - "$ACTIVATION_INTENT_FILE" "$PRIVATE_KEY_FILE" "$PUBLIC_KEY_FILE" "$KEYS_DIR/active-generation.json" <<'PY_RECONCILE_INTENT'
+from __future__ import annotations
+
+import hashlib, json, os, shutil, sys, tempfile
+from pathlib import Path
+
+intent_path = Path(sys.argv[1])
+priv_target = Path(sys.argv[2])
+pub_target = Path(sys.argv[3])
+active_gen_path = Path(sys.argv[4])
+
+if not os.path.lexists(intent_path):
+    raise SystemExit(0)
+if intent_path.is_symlink() or not intent_path.is_file():
+    sys.exit(f"❌ Invalid Sparkle activation intent path {intent_path}; inspect and recover manually.")
+
+try:
+    intent = json.loads(intent_path.read_text(encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"❌ Corrupt Sparkle activation intent {intent_path} ({exc}); inspect and recover manually.")
+if not isinstance(intent, dict):
+    sys.exit(f"❌ Malformed Sparkle activation intent {intent_path}; inspect manually.")
+
+def sha256_or_none(p: Path) -> str | None:
+    if not p.is_file() or p.is_symlink():
+        return None
+    return hashlib.sha256(p.read_bytes()).hexdigest()
+
+def atomic_write(target: Path, payload: bytes, mode: int) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+new_priv_sha = intent.get("new_priv_sha256")
+new_pub_sha = intent.get("new_pub_sha256")
+old_priv_sha = intent.get("old_priv_sha256")
+old_pub_sha = intent.get("old_pub_sha256")
+had_existing = intent.get("had_existing")
+backup_dir = Path(intent["backup_dir"]) if isinstance(intent.get("backup_dir"), str) and intent.get("backup_dir") else None
+stage_priv = Path(intent["staging_priv"]) if isinstance(intent.get("staging_priv"), str) and intent.get("staging_priv") else None
+stage_pub = Path(intent["staging_pub"]) if isinstance(intent.get("staging_pub"), str) and intent.get("staging_pub") else None
+gen_id = intent.get("generation")
+
+if not isinstance(new_priv_sha, str) or not isinstance(new_pub_sha, str) or type(had_existing) is not bool or not isinstance(gen_id, str):
+    sys.exit(f"❌ Incomplete Sparkle activation intent {intent_path}; inspect and recover manually.")
+
+cur_priv_sha = sha256_or_none(priv_target)
+cur_pub_sha = sha256_or_none(pub_target)
+
+# Case 1: Both active files ALREADY equal the complete new generation -> finish active-generation.json & retire intent!
+if cur_priv_sha == new_priv_sha and cur_pub_sha == new_pub_sha:
+    gen_meta = json.dumps({
+        "generation": gen_id,
+        "private_sha256": new_priv_sha,
+        "public_sha256": new_pub_sha,
+        "backup_dir": str(backup_dir) if backup_dir else None,
+    }, indent=2, sort_keys=True) + "\n"
+    atomic_write(active_gen_path, gen_meta.encode("utf-8"), 0o600)
+    intent_path.unlink(missing_ok=True)
+    if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
+        shutil.rmtree(stage_priv.parent, ignore_errors=True)
+    sys.stderr.write(f"ℹ️  Completed interrupted Sparkle key generation record ({gen_id}) from intent.\n")
+    raise SystemExit(0)
+
+# Case 2: Both active files ALREADY match the complete pre-activation state -> clean staging & retire intent!
+if (not had_existing and cur_priv_sha is None and cur_pub_sha is None) or (
+    had_existing and cur_priv_sha == old_priv_sha and cur_pub_sha == old_pub_sha
+):
+    intent_path.unlink(missing_ok=True)
+    if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
+        shutil.rmtree(stage_priv.parent, ignore_errors=True)
+    sys.stderr.write("ℹ️  Cleaned incomplete Sparkle activation intent; previous key generation remained intact.\n")
+    raise SystemExit(0)
+
+# Case 3: Interrupted mid-activation (mixed pair or single key on initial setup).
+# Prefer rolling back to the verified pre-activation generation so previous backups stay untouched
+# and active files are guaranteed 100% old (or absent on initial setup); if backup is unavailable
+# but staged new files are intact, roll forward to the complete verified new generation.
+if not had_existing:
+    for p in (priv_target, pub_target):
+        if os.path.lexists(p):
+            p.unlink()
+    if os.path.lexists(priv_target) or os.path.lexists(pub_target):
+        sys.exit(f"❌ Failed to roll back partial initial Sparkle key pair from {intent_path}.")
+    intent_path.unlink(missing_ok=True)
+    if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
+        shutil.rmtree(stage_priv.parent, ignore_errors=True)
+    sys.stderr.write("ℹ️  Rolled back incomplete initial Sparkle key pair activation cleanly.\n")
+    raise SystemExit(0)
+
+if backup_dir is not None and backup_dir.is_dir():
+    bak_priv = backup_dir / priv_target.name
+    bak_pub = backup_dir / pub_target.name
+    if sha256_or_none(bak_priv) == old_priv_sha and sha256_or_none(bak_pub) == old_pub_sha:
+        if old_priv_sha is not None:
+            atomic_write(priv_target, bak_priv.read_bytes(), 0o600)
+        elif os.path.lexists(priv_target):
+            priv_target.unlink()
+        if old_pub_sha is not None:
+            atomic_write(pub_target, bak_pub.read_bytes(), 0o644)
+        elif os.path.lexists(pub_target):
+            pub_target.unlink()
+        if sha256_or_none(priv_target) != old_priv_sha or sha256_or_none(pub_target) != old_pub_sha:
+            sys.exit(f"❌ Post-rollback verification failed for Sparkle keys from {backup_dir}.")
+        intent_path.unlink(missing_ok=True)
+        if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
+            shutil.rmtree(stage_priv.parent, ignore_errors=True)
+        sys.stderr.write(f"ℹ️  Restored consistent previous Sparkle key pair from {backup_dir} after interrupted activation.\n")
+        raise SystemExit(0)
+
+if (
+    stage_priv is not None and stage_pub is not None
+    and (cur_priv_sha == new_priv_sha or sha256_or_none(stage_priv) == new_priv_sha)
+    and (cur_pub_sha == new_pub_sha or sha256_or_none(stage_pub) == new_pub_sha)
+):
+    if cur_priv_sha != new_priv_sha:
+        atomic_write(priv_target, stage_priv.read_bytes(), 0o600)
+    if cur_pub_sha != new_pub_sha:
+        atomic_write(pub_target, stage_pub.read_bytes(), 0o644)
+    if sha256_or_none(priv_target) != new_priv_sha or sha256_or_none(pub_target) != new_pub_sha:
+        sys.exit(f"❌ Failed to roll forward interrupted Sparkle activation from {intent_path}.")
+    gen_meta = json.dumps({
+        "generation": gen_id,
+        "private_sha256": new_priv_sha,
+        "public_sha256": new_pub_sha,
+        "backup_dir": str(backup_dir) if backup_dir else None,
+    }, indent=2, sort_keys=True) + "\n"
+    atomic_write(active_gen_path, gen_meta.encode("utf-8"), 0o600)
+    intent_path.unlink(missing_ok=True)
+    if stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
+        shutil.rmtree(stage_priv.parent, ignore_errors=True)
+    sys.stderr.write(f"ℹ️  Rolled forward interrupted Sparkle activation to consistent generation {gen_id}.\n")
+    raise SystemExit(0)
+
+sys.exit(
+    f"❌ Cannot automatically reconcile interrupted Sparkle key activation ({intent_path}); "
+    f"inspect active keys and backup {backup_dir or '<none>'} manually."
+)
+PY_RECONCILE_INTENT
+
 if [ -e "$PUBLIC_KEY_FILE" ] || [ -e "$PRIVATE_KEY_FILE" ]; then
     HAVE_EXISTING=1
     echo "⚠️  Existing Sparkle key file(s) found in $KEYS_DIR:" >&2
@@ -164,28 +319,36 @@ if [ "$HAVE_EXISTING" -eq 1 ]; then
     echo "📦 Previous keys backed up to: $BACKUP_DIR"
 fi
 
-# Switch active key pair cleanly inside a single signal-shielded Python transaction that
-# verifies actual disk contents of BOTH files on any error or interruption so the active pair
-# is strictly 100% old or 100% new (P2-07, P2-09, B5-10).
-python3 - "$STAGE_PRIV" "$STAGE_PUB" "$PRIVATE_KEY_FILE" "$PUBLIC_KEY_FILE" "$BACKUP_DIR" <<'PY'
+# Switch active key pair cleanly inside a single signal-shielded Python transaction backed by
+# a durable restartable activation intent (P2-07, P2-09, B5-10, B22-22).
+python3 - "$STAGE_PRIV" "$STAGE_PUB" "$PRIVATE_KEY_FILE" "$PUBLIC_KEY_FILE" "$BACKUP_DIR" "$ACTIVATION_INTENT_FILE" <<'PY'
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 from pathlib import Path
 import signal
 import sys
 import tempfile
+import time
 
 stage_priv = Path(sys.argv[1])
 stage_pub = Path(sys.argv[2])
 priv_target = Path(sys.argv[3])
 pub_target = Path(sys.argv[4])
 backup_dir = Path(sys.argv[5]) if sys.argv[5] else None
+intent_path = Path(sys.argv[6])
 
 new_priv_bytes = stage_priv.read_bytes()
 new_pub_bytes = stage_pub.read_bytes()
 old_priv_bytes = priv_target.read_bytes() if priv_target.exists() else None
 old_pub_bytes = pub_target.read_bytes() if pub_target.exists() else None
+new_priv_sha = hashlib.sha256(new_priv_bytes).hexdigest()
+new_pub_sha = hashlib.sha256(new_pub_bytes).hexdigest()
+old_priv_sha = hashlib.sha256(old_priv_bytes).hexdigest() if old_priv_bytes is not None else None
+old_pub_sha = hashlib.sha256(old_pub_bytes).hexdigest() if old_pub_bytes is not None else None
+gen_id = f"{int(time.time())}-{new_pub_sha[:12]}"
 
 
 def atomic_write(target: Path, payload: bytes, mode: int) -> None:
@@ -252,7 +415,27 @@ try:
         sys.stderr.write("❌ Interrupted before activating candidate key pair; existing keys preserved.\n")
         raise SystemExit(128 + deferred_sig[0])
 
-    os.replace(stage_priv, priv_target)
+    # B22-22: Persist restartable activation intent BEFORE replacing either active key!
+    intent_payload = json.dumps({
+        "schema_version": 1,
+        "state": "activating",
+        "generation": gen_id,
+        "staging_priv": str(stage_priv),
+        "staging_pub": str(stage_pub),
+        "new_priv_sha256": new_priv_sha,
+        "new_pub_sha256": new_pub_sha,
+        "had_existing": (old_priv_bytes is not None or old_pub_bytes is not None),
+        "old_priv_sha256": old_priv_sha,
+        "old_pub_sha256": old_pub_sha,
+        "backup_dir": str(backup_dir) if backup_dir else None,
+    }, indent=2, sort_keys=True) + "\n"
+    atomic_write(intent_path, intent_payload.encode("utf-8"), 0o600)
+
+    # Copy-write via atomic_write instead of destructive os.replace on stage_priv/stage_pub so staged
+    # files remain available if a hard stop hits mid-activation (B22-22).
+    atomic_write(priv_target, new_priv_bytes, 0o600)
+    if os.environ.get("FLUX_TEST_KILL_AFTER_PRIV_ACTIVATE") == "1":
+        os._exit(137)
     if deferred_sig:
         sys.stderr.write("⚠️  Interrupted between private and public key activation; rolling back both keys...\n")
         if not restore_both():
@@ -261,31 +444,33 @@ try:
                 f"recover consistent keys from backup: {backup_dir or '<no backup>'}\n"
             )
             raise SystemExit(1)
+        intent_path.unlink(missing_ok=True)
         raise SystemExit(128 + deferred_sig[0])
 
-    os.replace(stage_pub, pub_target)
-    os.chmod(priv_target, 0o600)
-    os.chmod(pub_target, 0o644)
+    atomic_write(pub_target, new_pub_bytes, 0o644)
+    if os.environ.get("FLUX_TEST_KILL_AFTER_PUB_ACTIVATE") == "1":
+        os._exit(137)
 
     # Record immutable generation metadata atomically after both keys verify identical on disk (B7-12).
     if priv_target.read_bytes() != new_priv_bytes or pub_target.read_bytes() != new_pub_bytes:
         raise RuntimeError("Post-activation disk verification failed for candidate key pair")
     gen_dir = priv_target.parent / "generations"
     gen_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    import hashlib, json, time
-    gen_id = f"{int(time.time())}-{hashlib.sha256(new_pub_bytes).hexdigest()[:12]}"
     gen_meta = json.dumps({
         "generation": gen_id,
-        "private_sha256": hashlib.sha256(new_priv_bytes).hexdigest(),
-        "public_sha256": hashlib.sha256(new_pub_bytes).hexdigest(),
+        "private_sha256": new_priv_sha,
+        "public_sha256": new_pub_sha,
         "backup_dir": str(backup_dir) if backup_dir else None,
     }, indent=2, sort_keys=True) + "\n"
     atomic_write(priv_target.parent / "active-generation.json", gen_meta.encode("utf-8"), 0o600)
+    intent_path.unlink(missing_ok=True)
 except SystemExit:
     raise
 except BaseException as exc:
     sys.stderr.write(f"❌ Failed to activate candidate key pair ({exc}); restoring previous key pair...\n")
-    if not restore_both():
+    if restore_both():
+        intent_path.unlink(missing_ok=True)
+    else:
         sys.stderr.write(f"❌ Key pair rollback incomplete; recover both keys from: {backup_dir or '<no backup>'}\n")
     raise SystemExit(1)
 finally:

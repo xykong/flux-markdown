@@ -66,9 +66,30 @@ def validate_layout_matrix(cases: list[dict]) -> dict:
         eff_w_f = _require_finite_number(eff_w, "effectiveWidth", idx)
         eff_z_f = _require_finite_number(eff_z, "effectiveZoom", idx)
         css_width_f = _require_finite_number(css_width, "width", idx)
-        for opt_name in ("viewportPoints", "zoom", "firstFormulaWidth"):
-            if opt_name in row and row[opt_name] is not None:
-                _require_finite_number(row[opt_name], opt_name, idx)
+        # B22-52: Require viewportPoints, zoom, firstFormulaWidth, computedDirection, and copyControls
+        # to be PRESENT and mutually consistent with the producer schema!
+        viewport_pts_f = _require_finite_number(row.get("viewportPoints"), "viewportPoints", idx)
+        zoom_f = _require_finite_number(row.get("zoom"), "zoom", idx)
+        first_formula_w_f = _require_finite_number(row.get("firstFormulaWidth"), "firstFormulaWidth", idx)
+
+        if context not in EXPECTED_CONTEXTS:
+            raise ValueError(f"Case #{idx} invalid context: {context!r}")
+        if first_formula_w_f <= 0.0:
+            raise ValueError(f"Case #{idx} firstFormulaWidth must be positive, got {first_formula_w_f!r}")
+        if abs(zoom_f - eff_z_f) > 1e-3:
+            raise ValueError(
+                f"Case #{idx} zoom ({zoom_f}) disagrees with effectiveZoom ({eff_z})"
+            )
+        if abs(viewport_pts_f - css_width_f * eff_z_f) > 1.0 or abs(viewport_pts_f - req_w_f) > 2.5:
+            raise ValueError(
+                f"Case #{idx} viewportPoints ({viewport_pts_f}) disagrees with width*effectiveZoom ({css_width_f * eff_z_f}) / requestedWidth ({req_w})"
+            )
+        copy_controls = row.get("copyControls")
+        expected_copy_controls = 0 if context == "finder" else 13
+        if isinstance(copy_controls, bool) or not isinstance(copy_controls, int) or copy_controls != expected_copy_controls:
+            raise ValueError(
+                f"Case #{idx} copyControls ({copy_controls!r}) disagrees with expected {expected_copy_controls} for context={context!r}"
+            )
 
         if abs(eff_z_f - req_z_f) > 1e-3:
             raise ValueError(
@@ -94,7 +115,7 @@ def validate_layout_matrix(cases: list[dict]) -> dict:
             )
         if row.get("theme") != req_t:
             raise ValueError(f"Case #{idx} rendered theme ({row.get('theme')!r}) disagrees with requestedTheme ({req_t!r})")
-        # B20-20: Validate the actual computed containing-block direction independently against uiLanguage!
+        # B20-20 & B22-52: Require BOTH documentDirection AND computedDirection present and matching!
         if lang not in EXPECTED_LANGUAGES:
             raise ValueError(f"Case #{idx} invalid uiLanguage: {lang!r}")
         expected_dir = "rtl" if lang == "ar" else "ltr"
@@ -103,9 +124,10 @@ def validate_layout_matrix(cases: list[dict]) -> dict:
             raise ValueError(
                 f"Case #{idx} documentDirection ({doc_dir!r}) disagrees with expected {expected_dir!r} for uiLanguage={lang!r}"
             )
-        if "computedDirection" in row and row.get("computedDirection") != expected_dir:
+        computed_dir = row.get("computedDirection")
+        if computed_dir != expected_dir:
             raise ValueError(
-                f"Case #{idx} computedDirection ({row.get('computedDirection')!r}) disagrees with expected {expected_dir!r} for uiLanguage={lang!r}"
+                f"Case #{idx} computedDirection ({computed_dir!r}) disagrees with expected {expected_dir!r} for uiLanguage={lang!r}"
             )
         if row.get("formulas") != 13 or row.get("localScroll") is not True or row.get("referenceValid") is not True:
             raise ValueError(f"Case #{idx} failed layout invariants: {row!r}")

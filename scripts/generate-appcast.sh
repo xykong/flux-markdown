@@ -109,13 +109,18 @@ if [ "$REQUIRE_PACKAGED_KEY" = "1" ] && [ "${SPARKLE_SKIP_KEY_VERIFY:-0}" = "1" 
     exit 1
 fi
 
-# B21-13: Validate digest output path BEFORE any mutation so it can never alias the appcast feed,
-# its lock file, the input DMG, changelog, or Info.plist!
+# B21-13 & B22-27: Resolve ALL effective inputs (including implicit default Sources/Markdown/Info.plist!)
+# and reject APPCAST_DIGEST_OUT aliasing ANY input or existing unrelated non-empty file BEFORE touching anything!
+SOURCE_INFO_PLIST="$PROJECT_ROOT/Sources/Markdown/Info.plist"
 if [ -n "$OUTPUT_SHA256_FILE" ]; then
-    python3 - "$OUTPUT_SHA256_FILE" "$APPCAST_FILE" "${APPCAST_FILE}.lock" "$DMG_FILE" "${CHANGELOG_FILE_OVERRIDE:-}" "${PACKAGED_INFO_PLIST_OVERRIDE:-}" "$PROJECT_ROOT/CHANGELOG.md" "$PROJECT_ROOT/.version" <<'PY_CHECK_OUT_ALIAS'
-import os, sys
+    python3 - "$OUTPUT_SHA256_FILE" "$APPCAST_FILE" "${APPCAST_FILE}.lock" "$DMG_FILE" "${CHANGELOG_FILE_OVERRIDE:-}" "${PACKAGED_INFO_PLIST_OVERRIDE:-}" "$SOURCE_INFO_PLIST" "$PROJECT_ROOT/CHANGELOG.md" "$PROJECT_ROOT/.version" <<'PY_CHECK_OUT_ALIAS'
+import os, re, sys
+from pathlib import Path
 
 out_raw = sys.argv[1]
+out_p = Path(out_raw)
+if out_p.is_symlink() or out_p.is_dir():
+    sys.exit(f"❌ Refusing to write appcast digest to {out_raw!r}: destination must be a regular file, not a symlink or directory.")
 out_real = os.path.realpath(out_raw)
 protected = [
     ("appcast feed", sys.argv[2]),
@@ -123,12 +128,22 @@ protected = [
     ("DMG input", sys.argv[4]),
     ("changelog input", sys.argv[5]),
     ("packaged Info.plist", sys.argv[6]),
-    ("CHANGELOG.md", sys.argv[7]),
-    (".version", sys.argv[8]),
+    ("default source Info.plist", sys.argv[7]),
+    ("CHANGELOG.md", sys.argv[8]),
+    (".version", sys.argv[9]),
 ]
 for label, cand in protected:
     if cand and out_real == os.path.realpath(cand):
         sys.exit(f"❌ Refusing to write appcast digest to {out_raw!r}: path aliases protected {label} ({cand!r}).")
+# Also guard hidden lock path `.appcast.xml.lock` used by write-appcast-item.py!
+appcast_p = Path(sys.argv[2])
+hidden_lock = os.path.realpath(str(appcast_p.parent / f".{appcast_p.name}.lock"))
+if out_real == hidden_lock:
+    sys.exit(f"❌ Refusing to write appcast digest to {out_raw!r}: path aliases appcast lock ({hidden_lock!r}).")
+if out_p.is_file():
+    existing_raw = out_p.read_bytes()
+    if existing_raw and not re.fullmatch(rb'[0-9a-f]{64}\r?\n?', existing_raw):
+        sys.exit(f"❌ Refusing to overwrite existing unrelated non-empty file {out_raw!r} as APPCAST_DIGEST_OUT.")
 PY_CHECK_OUT_ALIAS
 fi
 
@@ -199,19 +214,32 @@ if ! [[ "$FULL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     exit 1
 fi
 BUILD_NUMBER=$(echo "$FULL_VERSION" | cut -d'.' -f3)
-# Portable byte count across macOS (BSD) and Linux (GNU).
-ACTUAL_SIZE=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$DMG_FILE")
+# B22-25: Snapshot the DMG ONCE into a private 0700 staging directory, verify its digest against
+# FLUX_EXPECTED_DMG_SHA256 when provided, and use THAT EXACT private snapshot for size, sign_update,
+# DMG mounting, and Ed25519 verification so a same-size replacement mid-generation can NEVER split
+# what Sparkle signs from what was verified!
+DMG_SNAPSHOT_DIR=$(umask 077 && mktemp -d)
+DMG_SNAPSHOT="$DMG_SNAPSHOT_DIR/appcast-source.dmg"
+make_private_dmg_snapshot "$DMG_FILE" "$DMG_SNAPSHOT"
+chmod 0444 "$DMG_SNAPSHOT" 2>/dev/null || true
+SNAPSHOT_DMG_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$DMG_SNAPSHOT")
+if [ -n "${FLUX_EXPECTED_DMG_SHA256:-}" ] && [ "$SNAPSHOT_DMG_SHA256" != "$FLUX_EXPECTED_DMG_SHA256" ]; then
+    echo "❌ Error: Private DMG snapshot SHA-256 ($SNAPSHOT_DMG_SHA256) disagrees with expected frozen SHA-256 ($FLUX_EXPECTED_DMG_SHA256); refusing appcast generation." >&2
+    exit 1
+fi
+# Portable byte count across macOS (BSD) and Linux (GNU) on the immutable private snapshot.
+ACTUAL_SIZE=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$DMG_SNAPSHOT")
 
 echo "📝 Generating Sparkle signature for v$FULL_VERSION..."
 echo "   Using: $SIGN_UPDATE"
-echo "   DMG: $DMG_FILE ($ACTUAL_SIZE bytes)"
+echo "   DMG: $DMG_FILE ($ACTUAL_SIZE bytes, sha256=${SNAPSHOT_DMG_SHA256:0:12})"
 echo ""
 
 # Avoid empty-array expansion under macOS /bin/bash 3.2 with set -u.
 if [ -n "${SPARKLE_ACCOUNT:-}" ]; then
-    SIGN_OUTPUT=$("$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" "$DMG_FILE" 2>&1)
+    SIGN_OUTPUT=$("$SIGN_UPDATE" --account "$SPARKLE_ACCOUNT" "$DMG_SNAPSHOT" 2>&1)
 else
-    SIGN_OUTPUT=$("$SIGN_UPDATE" "$DMG_FILE" 2>&1)
+    SIGN_OUTPUT=$("$SIGN_UPDATE" "$DMG_SNAPSHOT" 2>&1)
 fi
 
 ED_SIGNATURE=$(printf '%s\n' "$SIGN_OUTPUT" | grep -o 'sparkle:edSignature="[^"]*"' | head -n 1 | cut -d'"' -f2 || true)
@@ -280,9 +308,6 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
     if [ -n "$PACKAGED_INFO_PLIST_OVERRIDE" ]; then
         VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_INFO_PLIST_OVERRIDE")
     elif [ "$REQUIRE_PACKAGED_KEY" = "1" ]; then
-        DMG_SNAPSHOT_DIR=$(umask 077 && mktemp -d)
-        DMG_SNAPSHOT="$DMG_SNAPSHOT_DIR/appcast-verify.dmg"
-        make_private_dmg_snapshot "$DMG_FILE" "$DMG_SNAPSHOT"
         DMG_MOUNT=$(mktemp -d)
         ATTACH_RC=0
         attach_dmg_mount_bounded "$DMG_SNAPSHOT" "$DMG_MOUNT" "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" || ATTACH_RC=$?
@@ -300,9 +325,6 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
         detach_dmg_mount_verified "${DMG_MOUNT:-}" "${DMG_SNAPSHOT:-}" "${DMG_DEV:-}" || exit 1
         DMG_MOUNT=""
         DMG_DEV=""
-        rm -rf "$DMG_SNAPSHOT_DIR" 2>/dev/null || true
-        DMG_SNAPSHOT_DIR=""
-        DMG_SNAPSHOT=""
     else
         VERIFY_PUBKEY="$APPROVED_SOURCE_KEY"
     fi
@@ -319,7 +341,7 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
 
     VERIFY_RC=0
     VERIFY_OUT=""
-    VERIFY_OUT=$(python3 "$SCRIPT_DIR/verify-ed25519.py" "$DMG_FILE" "$ED_SIGNATURE" "$VERIFY_PUBKEY" 2>&1) || VERIFY_RC=$?
+    VERIFY_OUT=$(python3 "$SCRIPT_DIR/verify-ed25519.py" "$DMG_SNAPSHOT" "$ED_SIGNATURE" "$VERIFY_PUBKEY" 2>&1) || VERIFY_RC=$?
     if [ "$VERIFY_RC" -ne 0 ]; then
         if [ "$VERIFY_RC" -eq 1 ] && printf '%s\n' "$VERIFY_OUT" | grep -q 'VERIFICATION_RESULT=INVALID'; then
             echo "❌ Sparkle signature does NOT verify against packaged SUPublicEDKey. Check your Keychain signing account before publishing." >&2
@@ -364,8 +386,9 @@ fi
 # Render the complete version section with the existing Markdown parser BEFORE checking existing appcast equality.
 CHANGELOG_HTML=$(node "$SCRIPT_DIR/render-release-notes.cjs" "$CHANGELOG_INPUT" "$FULL_VERSION")
 
-# Pin exact input digest AND check existing appcast state under the SAME shared appcast lock
-# so both `identical` preservation and fresh writes record the exact locked SHA-256 (B19-12, B20-02).
+# B19-12, B20-02, B22-29, B22-30: Read appcast.xml ONCE into raw_bytes under the shared appcast lock,
+# hash AND parse ET.fromstring(raw_bytes) from that EXACT SAME buffer, enforce feed-wide version/build
+# uniqueness across ALL items (even on identical shortcut!), and recheck live bytes before writing digest!
 EXISTING_STATE=$(python3 - "$APPCAST_FILE" "$FULL_VERSION" "$BUILD_NUMBER" "$DOWNLOAD_URL" "$RELEASE_URL" "$FILE_SIZE" "$ED_SIGNATURE" "$CHANGELOG_HTML" "$ALLOW_BACKFILL" "$OUTPUT_SHA256_FILE" "${APPCAST_FORCE_REPLACE:-0}" <<'PY'
 import atexit, email.utils, fcntl, hashlib, os, re, sys, tempfile, xml.etree.ElementTree as ET
 from pathlib import Path
@@ -385,18 +408,21 @@ def _release_appcast_lock():
     finally:
         os.close(_lock_fd)
 atexit.register(_release_appcast_lock)
-initial_sha = hashlib.sha256(_appcast_p.read_bytes()).hexdigest()
+raw_bytes = _appcast_p.read_bytes()
+initial_sha = hashlib.sha256(raw_bytes).hexdigest()
 
 NS = {'s': 'http://www.andymatuschak.org/xml-namespaces/sparkle'}
 RFC2822_ENGLISH_RE = re.compile(
     r'^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} [+-]\d{4}$'
 )
-root = ET.parse(path).getroot()
+root = ET.fromstring(raw_bytes)
 items = root.findall('./channel/item')
 
 build_int = int(build)
 max_other_build = 0
 matches = []
+seen_other_versions = set()
+seen_other_builds = {}
 
 SPARKLE_VER_ATTR = f"{{{NS['s']}}}version"
 for idx, item in enumerate(items, start=1):
@@ -410,8 +436,12 @@ for idx, item in enumerate(items, start=1):
     if item_ver == version:
         matches.append(item)
     else:
-        # B14-05 & B15-12: Enumerate ALL direct <sparkle:version> elements and enclosure attributes,
-        # rejecting duplicates, nested child markup, unexpected attributes, or conflicting builds.
+        if item_ver:
+            if item_ver in seen_other_versions:
+                sys.exit(f"❌ Duplicate historical Sparkle version {item_ver!r} in appcast.xml; refusing appcast update")
+            seen_other_versions.add(item_ver)
+        # B14-05, B15-12, B22-30: Enumerate ALL direct <sparkle:version> elements and enclosure attributes,
+        # rejecting duplicates (including historical-vs-historical!), nested child markup, unexpected attributes, or conflicting builds.
         if len(ver_elems) > 1:
             sys.exit(f"❌ Historical appcast item #{idx} ({raw_ver!r}) contains duplicate <sparkle:version> elements ({len(ver_elems)}); refusing appcast update")
         raw_candidates = []
@@ -435,6 +465,12 @@ for idx, item in enumerate(items, start=1):
         other_build_int = next(iter(parsed))
         if other_build_int == build_int:
             sys.exit(f"❌ Duplicate Sparkle build number {build_int}: already used by version {item_ver!r} (raw {raw_candidates[0]!r})")
+        if other_build_int in seen_other_builds:
+            sys.exit(
+                f"❌ Duplicate historical Sparkle build number {other_build_int}: shared by "
+                f"{seen_other_builds[other_build_int]!r} and {item_ver!r}; refusing appcast update"
+            )
+        seen_other_builds[other_build_int] = item_ver
         max_other_build = max(max_other_build, other_build_int)
 
 if not matches:
@@ -519,12 +555,15 @@ if (
     and norm_desc == norm_expected
 ):
     if force_replace != "1" and out_sha_file:
-        # B21-13: Reject digest output aliasing the appcast feed or lock file BEFORE writing!
-        feed_real = os.path.realpath(str(appcast))
-        lock_real = os.path.realpath(str(appcast.parent / f'.{appcast.name}.lock'))
+        # B21-13, B22-27, B22-29: Reject digest output aliasing feed/lock/unrelated non-empty file,
+        # AND re-verify live appcast bytes still equal raw_bytes BEFORE publishing the digest!
+        feed_real = os.path.realpath(str(_appcast_p))
+        lock_real = os.path.realpath(str(_appcast_p.parent / f'.{_appcast_p.name}.lock'))
         dest_real = os.path.realpath(out_sha_file)
         if dest_real == feed_real or dest_real == lock_real:
             sys.exit(f"❌ Refusing --output-sha256-file / APPCAST_DIGEST_OUT aliasing {dest_real}")
+        if _appcast_p.read_bytes() != raw_bytes:
+            sys.exit("❌ Concurrent external replacement of appcast.xml detected before recording identical digest; refusing stale verdict.")
         dest = Path(out_sha_file)
         dest.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=f'.{dest.name}.', suffix='.tmp', dir=str(dest.parent))

@@ -270,7 +270,7 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
                 f'fi\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases/999" ]; then\n'
                 f'  if [ -f "{del_flag}" ]; then printf "HTTP/2.0 404\\r\\n\\r\\n{{\\"status\\":\\"404\\"}}\\n"; echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi\n'
-                f'  echo \'{{"id":999,"tag_name":"v1.0.1","draft":false,"body":"NEW BODY 999","assets":[{{"name":"FluxMarkdown.dmg"}}]}}\'; exit 0\n'
+                f'  echo \'{{"id":999,"tag_name":"v1.0.1","draft":false,"body":"NEW BODY 999","assets":[{{"id":1,"name":"FluxMarkdown.dmg","size":123}}]}}\'; exit 0\n'
                 f'fi\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "-X" ] && [ "$3" = "DELETE" ]; then touch "{del_flag}"; exit 0; fi\n'
                 f'exit 99\n',
@@ -930,7 +930,8 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
             sess_base = next(out_base.glob('flux-update-session.*'))
             sess_base_txt = (sess_base / 'shareable/session.txt').read_text(encoding='utf-8')
             env_txt = (sess_base / 'shareable/environment.txt').read_text(encoding='utf-8')
-            self.assertIn('baselineComplete=yes', sess_base_txt)
+            self.assertIn('baselineFinished=yes', sess_base_txt)
+            self.assertIn('baselineComplete=no', sess_base_txt)
             self.assertIn('recentCrashMetadataRecords=unavailable', env_txt)
             self.assertNotIn('recentCrashMetadataRecords=1', env_txt)
 

@@ -404,7 +404,24 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
     manifest_files[str(index_path.relative_to(root))] = expected_page_sha
     for crop_path in sorted(crop_buffers.keys()):
         manifest_files[str(crop_path.relative_to(root))] = hashlib.sha256(crop_buffers[crop_path]).hexdigest()
-    manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':candidate_commit or 'unknown','candidateProvenance':candidate_provenance,'candidateExecutableSha256':executable_sha or None,'legacyUnverifiedSourceCommit':(legacy_source_commit if (legacy_source_commit and not candidate_commit) else None),'runnerCommit':runner_commit or None,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':manifest_files}
+    # B22-62: Compute a canonical build-binding digest over the reviewed HTML page AND the exact
+    # candidate build/evidence identities so rebuilding the same commit with a new executable or
+    # amended export evidence invalidates prior build sign-off even when visual HTML stays identical!
+    expected_build_binding_sha = hashlib.sha256(
+        json.dumps(
+            {
+                'reviewedPageSha256': expected_page_sha,
+                'candidateCommit': candidate_commit or 'unknown',
+                'candidateProvenance': candidate_provenance,
+                'candidateExecutableSha256': executable_sha or None,
+                'appExportEvidenceSha256': input_digests[evidence_path],
+                'candidatePdfSha256': actual_candidate_sha,
+            },
+            sort_keys=True,
+            separators=(',', ':'),
+        ).encode('utf-8')
+    ).hexdigest()
+    manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':candidate_commit or 'unknown','candidateProvenance':candidate_provenance,'candidateExecutableSha256':executable_sha or None,'legacyUnverifiedSourceCommit':(legacy_source_commit if (legacy_source_commit and not candidate_commit) else None),'runnerCommit':runner_commit or None,'expectedReviewedPageSha256':expected_page_sha,'expectedBuildBindingSha256':expected_build_binding_sha,'reviewerSignOff':False,'visualPageApproved':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':manifest_files}
 
     # B14-21: Atomically invalidate any prior manifest approval BEFORE touching ANY visible file
     # (crops or index.html) so an interruption or unreadable receipt mid-rebuild can NEVER leave
@@ -447,6 +464,7 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
             scope = receipt.get('scope')
             reviewer = receipt.get('reviewer')
             reviewed_at = receipt.get('reviewedAt')
+            receipt_binding = receipt.get('reviewedBuildBindingSha256')
             manifest['reviewScope'] = scope
             if approved is False or decision == 'rejected':
                 manifest['reviewStatus'] = 'rejected'
@@ -458,11 +476,19 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
                 and isinstance(reviewed_at, str)
                 and bool(reviewed_at.strip())
             ):
-                if scope_covers_required_cases(scope):
-                    manifest['reviewerSignOff'] = True
-                    manifest['reviewStatus'] = 'approved'
-                else:
+                if not scope_covers_required_cases(scope):
                     manifest['reviewStatus'] = 'partial'
+                else:
+                    manifest['visualPageApproved'] = True
+                    # B22-62: Require matching reviewedBuildBindingSha256 before granting build-level
+                    # reviewerSignOff=True so a rebuild with a new executable or evidence digest
+                    # cannot silently inherit a previous build's sign-off!
+                    if receipt_binding == expected_build_binding_sha:
+                        manifest['reviewerSignOff'] = True
+                        manifest['reviewStatus'] = 'approved'
+                    else:
+                        manifest['reviewerSignOff'] = False
+                        manifest['reviewStatus'] = 'stale-build-binding'
             else:
                 manifest['reviewStatus'] = 'invalid'
 

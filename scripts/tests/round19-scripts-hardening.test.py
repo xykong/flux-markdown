@@ -1375,11 +1375,15 @@ exit 0
                                 rows.append({
                                     'requestedWidth': w, 'effectiveWidth': w,
                                     'requestedZoom': z, 'effectiveZoom': z,
-                                    'width': w / z, 'requestedTheme': t,
+                                    'viewportPoints': w, 'width': w / z, 'zoom': z,
+                                    'requestedTheme': t,
                                     'effectiveAppearance': t, 'prefersDarkMedia': (t == 'dark'),
                                     'theme': t, 'context': c, 'uiLanguage': l,
                                     'documentDirection': ('rtl' if l == 'ar' else 'ltr'),
-                                    'formulas': 13, 'localScroll': True, 'referenceValid': True,
+                                    'computedDirection': ('rtl' if l == 'ar' else 'ltr'),
+                                    'formulas': 13, 'firstFormulaWidth': 48.0,
+                                    'copyControls': (0 if c == 'finder' else 13),
+                                    'localScroll': True, 'referenceValid': True,
                                 })
             return rows
 
@@ -1686,8 +1690,8 @@ finally:
                 'ctx.beginPDFPage(nil); ctx.endPDFPage()\n'
                 'ctx.beginPDFPage(nil)\n'
                 'ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)\n'
-                'ctx.fill(CGRect(x: 255, y: h - 460, width: 220, height: 18))\n'
-                'ctx.fill(CGRect(x: 174, y: h - 498, width: 14, height: 14))\n'
+                'for dx in stride(from: 260.0, through: 530.0, by: 16.0) { ctx.fill(CGRect(x: dx, y: h - 460, width: 4, height: 18)) }\n'
+                'for dx in [173.0, 179.0, 185.0] { ctx.fill(CGRect(x: dx, y: h - 498, width: 2, height: 14)) }\n'
                 'let annRect = CGRect(x: x0, y: h - y1Top, width: x1 - x0, height: y1Top - y0Top)\n'
                 'ctx.addDestination("eq-target" as CFString, at: CGPoint(x: destX, y: h - destYTop))\n'
                 'ctx.setDestination("eq-target" as CFString, for: annRect)\n'

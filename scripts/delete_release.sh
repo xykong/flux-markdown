@@ -285,6 +285,8 @@ PY
     python3 - "$RECHECK_JSON" "$RELEASE_ID" "$TAG" "$RELEASE_DRAFT" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
+if not isinstance(data, dict):
+    sys.exit("❌ Release metadata response is not a JSON object; aborting before deletion")
 rid, tag, expected_draft = int(sys.argv[2]), sys.argv[3], sys.argv[4]
 raw_draft = data.get('draft')
 expected_draft_bool = (expected_draft == 'true')
@@ -299,6 +301,26 @@ if (
         f"(expected id={rid}, tag={tag}, draft={expected_draft_bool}; "
         f"got id={data.get('id')!r}, tag={data.get('tag_name')!r}, draft={raw_draft!r}); aborting"
     )
+# B22-34: Require complete, typed recovery metadata (explicit body field with null/str semantics
+# and strictly typed assets list) BEFORE writing initial recovery plan or issuing irreversible DELETE!
+if 'body' not in data:
+    sys.exit(f"❌ Incomplete release metadata for id={rid}: missing required 'body' field; refusing irreversible deletion.")
+if data['body'] is not None and not isinstance(data['body'], str):
+    sys.exit(f"❌ Malformed release metadata for id={rid}: 'body' must be string or null (got {type(data['body']).__name__}); refusing deletion.")
+if 'assets' not in data or not isinstance(data['assets'], list):
+    sys.exit(f"❌ Incomplete release metadata for id={rid}: missing or non-list 'assets' field; refusing irreversible deletion.")
+for idx, asset in enumerate(data['assets']):
+    if not isinstance(asset, dict):
+        sys.exit(f"❌ Malformed asset entry #{idx} for release id={rid}: expected object; refusing deletion.")
+    aid = asset.get('id')
+    aname = asset.get('name')
+    asize = asset.get('size')
+    if type(aid) is not int or aid <= 0:
+        sys.exit(f"❌ Malformed asset entry #{idx} for release id={rid}: invalid id={aid!r}; refusing deletion.")
+    if not isinstance(aname, str) or not aname.strip():
+        sys.exit(f"❌ Malformed asset entry #{idx} for release id={rid}: invalid name={aname!r}; refusing deletion.")
+    if type(asize) is not int or asize < 0:
+        sys.exit(f"❌ Malformed asset entry #{idx} for release id={rid}: invalid size={asize!r}; refusing deletion.")
 PY
 fi
 
@@ -365,14 +387,23 @@ assets = []
 if rel_json:
     try:
         parsed = json.loads(rel_json)
-        body = parsed.get("body") or ""
-        assets = [
-            {"id": a.get("id"), "name": a.get("name"), "size": a.get("size")}
-            for a in (parsed.get("assets") or [])
-            if isinstance(a, dict)
-        ]
-    except Exception:
-        pass
+    except Exception as exc:
+        sys.exit(f"❌ Could not decode release metadata JSON for recovery snapshot ({exc}); refusing deletion.")
+    if not isinstance(parsed, dict) or "body" not in parsed or (parsed["body"] is not None and not isinstance(parsed["body"], str)):
+        sys.exit("❌ Incomplete or malformed release 'body' in recovery snapshot metadata; refusing deletion.")
+    raw_assets = parsed.get("assets")
+    if not isinstance(raw_assets, list):
+        sys.exit("❌ Incomplete or non-list release 'assets' in recovery snapshot metadata; refusing deletion.")
+    body = parsed["body"] if parsed["body"] is not None else ""
+    for idx, a in enumerate(raw_assets):
+        if (
+            not isinstance(a, dict)
+            or type(a.get("id")) is not int or a["id"] <= 0
+            or not isinstance(a.get("name"), str) or not a["name"].strip()
+            or type(a.get("size")) is not int or a["size"] < 0
+        ):
+            sys.exit(f"❌ Malformed asset #{idx} in recovery snapshot metadata ({a!r}); refusing deletion.")
+        assets.append({"id": a["id"], "name": a["name"], "size": a["size"]})
 
 cur_release_id = int(rid) if rid.isdigit() else None
 cur_release_draft = (draft == "true") if draft in ("true", "false") else None
@@ -525,15 +556,23 @@ if existing is not None:
     final_local_commit = first_non_null(existing.get("local_tag_commit"), initial_snapshot.get("local_tag_commit"), cur_local_commit)
 
     prior_steps = existing.get("steps") if isinstance(existing.get("steps"), dict) else {}
-    # Never let a later "skipped" turn an unresolved ("pending"/"unknown"/"still-present") or
-    # already "deleted" GitHub step into "skipped" (B8-02, B11-20).
+    # Never let a later "skipped" turn an unresolved ("pending"/"unknown"/"still-present"/"moved")
+    # or already "deleted" step outcome into "skipped" (B8-02, B11-20, B22-35).
     prev_gh_st = prior_steps.get("github_release")
     if gh_st == "skipped" and prev_gh_st in ("deleted", "unknown", "pending", "still-present"):
         effective_gh_st = prev_gh_st
     else:
         effective_gh_st = gh_st
-    effective_rt_st = "deleted" if (rt_st == "skipped" and prior_steps.get("remote_tag") == "deleted") else rt_st
-    effective_lt_st = "deleted" if (lt_st == "skipped" and prior_steps.get("local_tag") == "deleted") else lt_st
+    prev_rt_st = prior_steps.get("remote_tag")
+    if rt_st == "skipped" and prev_rt_st in ("deleted", "unknown", "still-present", "moved"):
+        effective_rt_st = prev_rt_st
+    else:
+        effective_rt_st = rt_st
+    prev_lt_st = prior_steps.get("local_tag")
+    if lt_st == "skipped" and prev_lt_st in ("deleted", "unknown", "still-present", "moved"):
+        effective_lt_st = prev_lt_st
+    else:
+        effective_lt_st = lt_st
     transitions = list(existing.get("transitions") or []) if isinstance(existing.get("transitions"), list) else []
 else:
     initial_snapshot = dict(cur_snapshot)
@@ -934,43 +973,106 @@ fi
 
 if [ "$HAS_REMOTE_TAG" = true ]; then
     echo "🗑️  Deleting Remote Tag refs/tags/$TAG (expected oid=$REMOTE_TAG_OID)..."
-    if ! git push --force-with-lease="refs/tags/$TAG:$REMOTE_TAG_OID" origin ":refs/tags/$TAG"; then
-        REMOTE_TAG_STEP_STATUS="failed"
-        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-push-failed"
-        echo "❌ Failed to delete remote tag refs/tags/$TAG; inspect recovery log: $DELETE_RECOVERY_FILE" >&2
-        exit 1
-    fi
-    # B11-19: Confirm remote tag is actually absent on origin before recording deleted or deleting local tag.
-    POST_REMOTE_OUT=$(git ls-remote --tags origin "refs/tags/$TAG" 2>"$GH_ERR_FILE") || {
+    PUSH_RC=0
+    git push --force-with-lease="refs/tags/$TAG:$REMOTE_TAG_OID" origin ":refs/tags/$TAG" || PUSH_RC=$?
+    if [ "$PUSH_RC" -ne 0 ]; then
+        # B22-35: A nonzero push does NOT prove the server ignored the delete (e.g. dropped reply
+        # after deletion, or moved replacement tag!). Record transport uncertainty FIRST, then
+        # reconcile via git ls-remote against the exact expected REMOTE_TAG_OID!
         REMOTE_TAG_STEP_STATUS="unknown"
-        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-postcheck-failed"
-        echo "❌ Failed to confirm remote tag deletion via git ls-remote; stopping before deleting local tag." >&2
-        cat "$GH_ERR_FILE" >&2
-        exit 1
-    }
-    POST_REMOTE_OID=$(printf '%s\n' "$POST_REMOTE_OUT" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' | head -n 1)
-    if [ -n "$POST_REMOTE_OID" ]; then
-        REMOTE_TAG_STEP_STATUS="still-present"
-        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-still-advertised"
-        echo "❌ Remote tag refs/tags/$TAG is still advertised ($POST_REMOTE_OID) after push delete; stopping before deleting local tag. Inspect $DELETE_RECOVERY_FILE" >&2
-        exit 1
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-push-uncertain"
+        POST_REMOTE_OUT=""
+        POST_REMOTE_RC=0
+        POST_REMOTE_OUT=$(git ls-remote --tags origin "refs/tags/$TAG" 2>"$GH_ERR_FILE") || POST_REMOTE_RC=$?
+        if [ "$POST_REMOTE_RC" -ne 0 ]; then
+            update_delete_recovery "$GH_STEP_STATUS" "unknown" "$LOCAL_TAG_STEP_STATUS" "remote-tag-reconcile-failed"
+            echo "❌ Remote tag push failed (rc=$PUSH_RC) and git ls-remote reconciliation failed (rc=$POST_REMOTE_RC); recorded unknown state. Inspect $DELETE_RECOVERY_FILE" >&2
+            cat "$GH_ERR_FILE" >&2
+            exit 1
+        fi
+        POST_REMOTE_OID=$(printf '%s\n' "$POST_REMOTE_OUT" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' | head -n 1)
+        if [ -z "$POST_REMOTE_OID" ]; then
+            REMOTE_TAG_STEP_STATUS="deleted"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-confirmed-absent-after-push-error"
+            echo "   ✅ Remote tag confirmed absent after transport error (deleted on origin)."
+        elif [ "$POST_REMOTE_OID" = "$REMOTE_TAG_OID" ]; then
+            REMOTE_TAG_STEP_STATUS="still-present"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-still-present-after-push-error"
+            echo "❌ Failed to delete remote tag refs/tags/$TAG (still at $POST_REMOTE_OID); inspect recovery log: $DELETE_RECOVERY_FILE" >&2
+            exit 1
+        else
+            REMOTE_TAG_STEP_STATUS="moved"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-moved-to-${POST_REMOTE_OID}"
+            echo "❌ Remote tag refs/tags/$TAG moved from $REMOTE_TAG_OID to replacement $POST_REMOTE_OID; refusing to delete replacement. Inspect $DELETE_RECOVERY_FILE" >&2
+            exit 1
+        fi
+    else
+        # B11-19: Confirm remote tag is actually absent on origin before recording deleted or deleting local tag.
+        POST_REMOTE_OUT=$(git ls-remote --tags origin "refs/tags/$TAG" 2>"$GH_ERR_FILE") || {
+            REMOTE_TAG_STEP_STATUS="unknown"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-postcheck-failed"
+            echo "❌ Failed to confirm remote tag deletion via git ls-remote; stopping before deleting local tag." >&2
+            cat "$GH_ERR_FILE" >&2
+            exit 1
+        }
+        POST_REMOTE_OID=$(printf '%s\n' "$POST_REMOTE_OUT" | awk -v ref="refs/tags/$TAG" '$2 == ref {print $1}' | head -n 1)
+        if [ -n "$POST_REMOTE_OID" ]; then
+            if [ "$POST_REMOTE_OID" = "$REMOTE_TAG_OID" ]; then
+                REMOTE_TAG_STEP_STATUS="still-present"
+                update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-still-advertised"
+            else
+                REMOTE_TAG_STEP_STATUS="moved"
+                update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-moved-to-${POST_REMOTE_OID}"
+            fi
+            echo "❌ Remote tag refs/tags/$TAG is still advertised ($POST_REMOTE_OID) after push delete; stopping before deleting local tag. Inspect $DELETE_RECOVERY_FILE" >&2
+            exit 1
+        fi
+        REMOTE_TAG_STEP_STATUS="deleted"
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-confirmed-absent"
+        echo "   ✅ Remote tag deleted."
     fi
-    REMOTE_TAG_STEP_STATUS="deleted"
-    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-confirmed-absent"
-    echo "   ✅ Remote tag deleted."
 else
-    echo "   ⚠️  Remote tag not found (skipping)."
+    # B22-35: If a prior attempt left remote_tag in an unresolved `unknown` state, re-observe origin
+    # and transition cleanly to `deleted` (confirmed absent) instead of silently marking `skipped`!
+    PRIOR_RT_STATUS=$(python3 - "$DELETE_RECOVERY_FILE" <<'PY_PRIOR_RT' 2>/dev/null || true
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if p.is_file():
+    d = json.loads(p.read_text(encoding="utf-8"))
+    print((d.get("steps") or {}).get("remote_tag") or "")
+PY_PRIOR_RT
+    )
+    if [ "$PRIOR_RT_STATUS" = "unknown" ]; then
+        REMOTE_TAG_STEP_STATUS="deleted"
+        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-reconciled-absent"
+        echo "   ✅ Prior unresolved remote tag confirmed absent on origin."
+    else
+        echo "   ⚠️  Remote tag not found (skipping)."
+    fi
 fi
 
 if [ "$HAS_LOCAL_TAG" = true ]; then
     echo "🗑️  Deleting Local Tag refs/tags/$TAG (expected oid=$LOCAL_TAG_OID)..."
-    git update-ref -d "refs/tags/$TAG" "$LOCAL_TAG_OID"
-    if git rev-parse --verify "refs/tags/$TAG" >/dev/null 2>&1; then
-        echo "❌ Local tag refs/tags/$TAG still exists after update-ref -d; inspect $DELETE_RECOVERY_FILE" >&2
+    LOCAL_DEL_RC=0
+    git update-ref -d "refs/tags/$TAG" "$LOCAL_TAG_OID" || LOCAL_DEL_RC=$?
+    POST_LOCAL_OID=$(git rev-parse --verify "refs/tags/$TAG" 2>/dev/null || true)
+    if [ "$LOCAL_DEL_RC" -ne 0 ] || [ -n "$POST_LOCAL_OID" ]; then
+        if [ -z "$POST_LOCAL_OID" ]; then
+            LOCAL_TAG_STEP_STATUS="unknown"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-update-ref-error-now-absent"
+        elif [ "$POST_LOCAL_OID" = "$LOCAL_TAG_OID" ]; then
+            LOCAL_TAG_STEP_STATUS="still-present"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-still-present"
+        else
+            LOCAL_TAG_STEP_STATUS="moved"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-moved-to-${POST_LOCAL_OID}"
+        fi
+        echo "❌ Local tag refs/tags/$TAG deletion failed (rc=$LOCAL_DEL_RC, current oid=${POST_LOCAL_OID:-absent}); inspect $DELETE_RECOVERY_FILE" >&2
         exit 1
     fi
     LOCAL_TAG_STEP_STATUS="deleted"
-    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS"
+    update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-confirmed-absent"
     echo "   ✅ Local tag deleted (pointed to $LOCAL_TAG_COMMIT)."
 else
     echo "   ⚠️  Local tag not found (skipping)."

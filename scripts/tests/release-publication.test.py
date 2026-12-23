@@ -1,15 +1,30 @@
 """Publication, manifest, tag, repo-guard, and deletion tests using real scripts in isolated git fixtures."""
+import base64
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+
+RFC8032_V2_MSG = bytes.fromhex('72')
+RFC8032_V2_PUB_B64 = base64.b64encode(
+    bytes.fromhex('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c')
+).decode('ascii')
+RFC8032_V2_SIG_B64 = base64.b64encode(
+    bytes.fromhex(
+        '92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da'
+        '085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00'
+    )
+).decode('ascii')
 
 
 def clean_git_env(base=None, **overrides):
@@ -45,6 +60,7 @@ class PublicationTests(unittest.TestCase):
             'release-repo-guard.sh',
             'release-manifest.py',
             'write-appcast-item.py',
+            'verify-ed25519.py',
             'release.sh',
             'delete_release.sh',
         ]:
@@ -62,7 +78,7 @@ class PublicationTests(unittest.TestCase):
         git_run(self.root, 'config', 'user.name', 'Test Maintainer')
         git_run(self.root, 'remote', 'add', 'origin', 'https://github.com/xykong/flux-markdown.git')
 
-        (self.root / 'build/artifacts/FluxMarkdown.dmg').write_bytes(b'dmg-bytes')
+        (self.root / 'build/artifacts/FluxMarkdown.dmg').write_bytes(RFC8032_V2_MSG)
         tar_bytes = b'tar-bytes'
         (self.root / 'build/artifacts/FluxMarkdown-1.0.1-macports-source.tar.gz').write_bytes(tar_bytes)
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -75,6 +91,11 @@ class PublicationTests(unittest.TestCase):
             f'          size {len(tar_bytes)}\n',
             encoding='utf-8',
         )
+        (self.root / 'Sources/Markdown').mkdir(parents=True, exist_ok=True)
+        (self.root / 'Sources/Markdown/Info.plist').write_bytes(plistlib.dumps({
+            'SUPublicEDKey': RFC8032_V2_PUB_B64,
+            'SUFeedURL': 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml',
+        }))
         (self.root / '.version').write_text('1.0.1\n')
         (self.root / 'CHANGELOG.md').write_text('## [Unreleased]\n_无待发布的变更_\n\n## [1.0.1] - 2026-11-08\n- Fix\n')
         (self.root / 'appcast.xml').write_text(
@@ -84,7 +105,7 @@ class PublicationTests(unittest.TestCase):
             '<sparkle:shortVersionString>1.0.0</sparkle:shortVersionString></item>\n'
             '</channel></rss>\n'
         )
-        git_run(self.root, 'add', '.version', 'CHANGELOG.md', 'appcast.xml', 'macports/Portfile')
+        git_run(self.root, 'add', '.version', 'CHANGELOG.md', 'appcast.xml', 'macports/Portfile', 'Sources/Markdown/Info.plist')
         git_run(self.root, 'commit', '-m', 'chore(release): bump version to 1.0.1')
         git_run(self.root, 'tag', 'v1.0.1')
         self.tag_commit = git(self.root, 'rev-parse', 'refs/tags/v1.0.1^{commit}')
@@ -109,7 +130,7 @@ class PublicationTests(unittest.TestCase):
         # Use REAL write-appcast-item.py in the generate-appcast mock so commits, retry dedup & baseline checks run for real (P3-14, B7-10).
         self.write_script('scripts/generate-appcast.sh', f'''
 VER=$(tr -d '[:space:]' < .version)
-ITEM="<item><title>Version $VER</title><link>https://github.com/xykong/flux-markdown/releases/tag/v$VER</link><pubDate>Mon, 08 Nov 2026 00:00:00 +0000</pubDate><description><![CDATA[<p>notes</p>]]></description><sparkle:version>1</sparkle:version><sparkle:shortVersionString>$VER</sparkle:shortVersionString><sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion><enclosure url=\\"https://github.com/xykong/flux-markdown/releases/download/v$VER/FluxMarkdown.dmg\\" length=\\"9\\" type=\\"application/octet-stream\\" sparkle:edSignature=\\"sig\\"/></item>"
+ITEM="<item><title>Version $VER</title><link>https://github.com/xykong/flux-markdown/releases/tag/v$VER</link><pubDate>Mon, 08 Nov 2026 00:00:00 +0000</pubDate><description><![CDATA[<p>notes</p>]]></description><sparkle:version>1</sparkle:version><sparkle:shortVersionString>$VER</sparkle:shortVersionString><sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion><enclosure url=\\"https://github.com/xykong/flux-markdown/releases/download/v$VER/FluxMarkdown.dmg\\" length=\\"{len(RFC8032_V2_MSG)}\\" type=\\"application/octet-stream\\" sparkle:edSignature=\\"{RFC8032_V2_SIG_B64}\\"/></item>"
 printf '%s' "$ITEM" | "{sys.executable}" scripts/write-appcast-item.py appcast.xml "$VER"
 ''')
 
@@ -420,7 +441,48 @@ raise SystemExit(99)
 ''', encoding='utf-8')
         mock_gh_py.chmod(0o755)
         self.write_script('bin/gh', f'exec "{sys.executable}" "{mock_gh_py}" "$@"')
-        self.env = clean_git_env(PATH=str(self.root / 'bin') + ':' + os.environ['PATH'])
+        # Loopback HTTP server serving pushed master:appcast.xml for B22-32 public Sparkle feed readback.
+        root_ref = self.root
+        tag_ref = self.tag_commit
+        class _FeedHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                oid_file = root_ref / 'mock_remote_master_oid'
+                ref = oid_file.read_text(encoding='utf-8').strip() if oid_file.is_file() else tag_ref
+                try:
+                    body = subprocess.check_output(['git', 'show', f'{ref}:appcast.xml'], cwd=root_ref, env=clean_git_env())
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/xml')
+                    self.send_header('Content-Length', str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except Exception:
+                    self.send_response(404)
+                    self.end_headers()
+            def log_message(self, *args):
+                pass
+        self._feed_server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _FeedHandler)
+        self._feed_server.daemon_threads = True
+        self._feed_thread = threading.Thread(target=self._feed_server.serve_forever, daemon=True)
+        self._feed_thread.start()
+        self.addCleanup(self._feed_server.server_close)
+        self.addCleanup(self._feed_server.shutdown)
+        feed_port = self._feed_server.server_address[1]
+        self.write_script('bin/curl', f'''
+args=()
+for a in "$@"; do
+  if [ "$a" = "https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml" ]; then
+    args+=("http://127.0.0.1:{feed_port}/appcast.xml")
+  else
+    args+=("$a")
+  fi
+done
+exec /usr/bin/curl "${{args[@]}}"
+''')
+        self.env = clean_git_env(
+            PATH=str(self.root / 'bin') + ':' + os.environ['PATH'],
+            FLUX_SPARKLE_FEED_RETRIES='1',
+            FLUX_SPARKLE_FEED_RETRY_DELAY='0',
+        )
 
     def seed_mock_release(self, *, release_id=777, draft=True, assets=None):
         assets = list(assets or [])
@@ -523,6 +585,7 @@ raise SystemExit(99)
         prep['tag_oid'] = annotated_oid
         prep_path.write_text(json.dumps(prep, indent=2) + '\n', encoding='utf-8')
         (self.root / 'build/artifacts/release-manifest-v1.0.1.json').unlink()
+        (self.root / 'build/artifacts/release-manifest.json').unlink()
         subprocess.run([sys.executable, 'scripts/release-manifest.py', 'write'], cwd=self.root, env=clean_git_env(), check=True)
 
         mismatched = self.run_publish({'ANNOTATED_REMOTE_TAG': '1', 'ANNOTATED_REMOTE_TAG_OID': 'b' * 40})

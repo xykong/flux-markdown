@@ -1605,6 +1605,7 @@ finally:
                     "finally:\n"
                     + pf_src[pf_src.index("        # Ignore secondary signals"):pf_src.index("if terminated_signum is not None:")]
                 )
+                confirmed_dead = set()
                 try:
                     r = subprocess.run(
                         [sys.executable, '-c', driver_code],
@@ -1614,16 +1615,45 @@ finally:
                     self.assertNotEqual(r.returncode, 0)
                     ppid = int(probe_pid_f.read_text(encoding='utf-8').strip())
                     cpid = int(child_pid_f.read_text(encoding='utf-8').strip())
-                    self.assertTrue(wait_for_dead(ppid, timeout=3.0), f'B20-18 ({mode}): probe leader must be dead')
-                    self.assertTrue(wait_for_dead(cpid, timeout=3.0), f'B20-18 ({mode}): probe worker must be dead')
+                    probe_dead = wait_for_dead(ppid, timeout=3.0)
+                    if probe_dead:
+                        confirmed_dead.add(ppid)
+                    child_dead = wait_for_dead(cpid, timeout=3.0)
+                    if child_dead:
+                        confirmed_dead.add(cpid)
+                    self.assertTrue(probe_dead, f'B20-18 ({mode}): probe leader must be dead')
+                    self.assertTrue(child_dead, f'B20-18 ({mode}): probe worker must be dead')
                 finally:
+                    # B22-68: Never blindly SIGKILL numeric PIDs after confirmed exit; verify launch
+                    # identity (lstart/pgid) from probe-launch.json before any emergency signal!
+                    recorded_lstart = ''
+                    recorded_pgid = None
+                    launch_rec = out / 'probe-launch.json'
+                    if launch_rec.is_file():
+                        try:
+                            lj = json.loads(launch_rec.read_text(encoding='utf-8'))
+                            recorded_lstart = ' '.join(str(lj.get('probeStartedAt') or '').split())
+                            recorded_pgid = int(lj.get('probePgid') or 0) or None
+                        except Exception:
+                            pass
                     for pf in (probe_pid_f, child_pid_f):
-                        if pf.is_file():
-                            try:
-                                pid_v = int(pf.read_text(encoding='utf-8').strip())
+                        if not pf.is_file():
+                            continue
+                        try:
+                            pid_v = int(pf.read_text(encoding='utf-8').strip())
+                        except (OSError, ValueError):
+                            continue
+                        if pid_v in confirmed_dead:
+                            continue
+                        try:
+                            cur_pg = subprocess.run(['/bin/ps', '-o', 'pgid=', '-p', str(pid_v)], capture_output=True, text=True, timeout=3)
+                            cur_ls = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid_v)], capture_output=True, text=True, timeout=3)
+                            cur_pg_int = int(cur_pg.stdout.strip()) if cur_pg.returncode == 0 and cur_pg.stdout.strip().isdigit() else None
+                            cur_ls_str = ' '.join(cur_ls.stdout.split()) if cur_ls.returncode == 0 else ''
+                            if (recorded_pgid and cur_pg_int == recorded_pgid) and (not recorded_lstart or cur_ls_str == recorded_lstart):
                                 os.kill(pid_v, signal.SIGKILL)
-                            except OSError:
-                                pass
+                        except OSError:
+                            pass
 
     # MARK: - B20-19, B20-20, B20-21 (P2): Issue 64 visible PDF check, RTL direction, lazy chunk closure
 
@@ -1650,7 +1680,7 @@ func makeCase(path: String, drawM10: String, drawM09: String) {
     ctx.beginPDFPage(nil)
     if drawM10 == "vector" {
         ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
-        ctx.fill(CGRect(x: 174, y: 294, width: 14, height: 14))
+        for dx in [173.0, 179.0, 185.0] { ctx.fill(CGRect(x: dx, y: 294, width: 2, height: 14)) }
     } else if drawM10 == "text" {
         let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
         NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = nsCtx
@@ -1659,7 +1689,7 @@ func makeCase(path: String, drawM10: String, drawM09: String) {
     }
     if drawM09 == "vector" {
         ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
-        ctx.fill(CGRect(x: 255, y: 335, width: 220, height: 18))
+        for dx in stride(from: 248.0, through: 460.0, by: 16.0) { ctx.fill(CGRect(x: dx, y: 335, width: 4, height: 18)) }
     } else if drawM09 == "text" {
         let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
         NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = nsCtx
@@ -1700,12 +1730,15 @@ makeCase(path: out + "/text-ok.pdf", drawM10: "text", drawM09: "text")
             {
                 'requestedWidth': w, 'effectiveWidth': w,
                 'requestedZoom': z, 'effectiveZoom': z,
-                'width': w / z, 'requestedTheme': t,
+                'viewportPoints': w, 'width': w / z, 'zoom': z,
+                'requestedTheme': t,
                 'effectiveAppearance': t, 'prefersDarkMedia': (t == 'dark'),
                 'theme': t, 'context': c, 'uiLanguage': l,
                 'documentDirection': ('rtl' if l == 'ar' else 'ltr'),
                 'computedDirection': ('rtl' if l == 'ar' else 'ltr'),
-                'formulas': 13, 'localScroll': True, 'referenceValid': True,
+                'formulas': 13, 'firstFormulaWidth': 48.0,
+                'copyControls': (0 if c == 'finder' else 13),
+                'localScroll': True, 'referenceValid': True,
             }
             for w in (320, 600, 960) for z in (1, 2) for t in ('light', 'dark')
             for c in ('app', 'quicklook', 'finder') for l in ('en', 'ar')

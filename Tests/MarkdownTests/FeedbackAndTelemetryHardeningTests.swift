@@ -458,20 +458,18 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
         await fulfillment(of: [postStarted], timeout: 3)
 
         // Start a concurrent revoke and synchronize on ACTUAL admission to the coordinator's
-        // pending waiter queue while POST is still blocked (B10-39).
+        // pending waiter queue while POST is still blocked (B10-39, B22-75: clear hook in awaited teardown!).
         let revokeQueued = expectation(description: "revoke queued on coordinator behind active upload")
         await FeedbackAttachmentCoordinator.shared.setOnAcquireWaiterQueuedForTesting { incidentID in
             if incidentID == job.incident.id {
                 revokeQueued.fulfill()
             }
         }
-        defer {
-            Task { await FeedbackAttachmentCoordinator.shared.setOnAcquireWaiterQueuedForTesting(nil) }
-        }
         let revokeTask = Task {
             return try await FeedbackAttachmentCoordinator.shared.revoke(incident: job.incident.id, client: revokeClient)
         }
         await fulfillment(of: [revokeQueued], timeout: 3)
+        await FeedbackAttachmentCoordinator.shared.setOnAcquireWaiterQueuedForTesting(nil)
 
         // Confirm DELETE has NOT started while POST is still blocked behind the gate.
         SerializedAttachmentProtocol.lock.lock()

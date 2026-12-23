@@ -211,9 +211,11 @@ def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stder
         return 124, '', 'shared remote release build deadline exceeded'
     stdout_target = subprocess.PIPE if capture_stdout else (sys.stderr if stream_to_stderr else subprocess.DEVNULL)
     stderr_target = subprocess.PIPE if capture_stdout else sys.stderr
-    # B19-18: Defer signals across Popen spawn so a signal cannot orphan an unbound child PGID!
-    _defer_signals = True
+    # B19-18 & B22-18: Reset _deferred_sig BEFORE enabling deferral, and wrap Popen, unmasking,
+    # communicate, and ALL BaseException exits (including UnicodeDecodeError) in ONE ownership scope!
+    proc: subprocess.Popen | None = None
     _deferred_sig = None
+    _defer_signals = True
     try:
         proc = subprocess.Popen(
             argv,
@@ -222,9 +224,7 @@ def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stder
             text=True,
             start_new_session=True,
         )
-    finally:
         _defer_signals = False
-    try:
         if _deferred_sig is not None:
             sig_hit = _deferred_sig
             _deferred_sig = None
@@ -247,27 +247,35 @@ def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stder
                     return 125, (out or ''), (err or '') + '\nsubprocess group left surviving descendants'
         return proc.returncode, (out or ''), (err or '')
     except subprocess.TimeoutExpired:
+        assert proc is not None
         reaped = _terminate_and_reap_group(proc)
         if not reaped:
             sys.stderr.write(f'❌ Timed-out subprocess group pgid={proc.pid} could not be confirmed quiescent.\n')
             return 125, '', 'subprocess group failed to terminate cleanly'
         return 124, '', ''
     except (_InterruptedSignal, KeyboardInterrupt) as exc:
-        # B17-16 & B19-18: Terminate and reap only our owned local process group with repeat signals
+        # B17-16, B19-18, B22-18: Terminate and reap our owned local process group with repeat signals
         # ignored during cleanup, verifying group quiescence while preserving run_state_path!
-        reaped = _terminate_and_reap_group(proc, restore_handlers=False)
         sig_num = exc.signum if isinstance(exc, _InterruptedSignal) else signal.SIGINT
-        if reaped:
-            sys.stderr.write(
-                f'❌ Remote release build waiter interrupted (signal={sig_num}); '
-                f'reaped local subprocess group and preserved resumable run state at {run_state_path}.\n'
-            )
-        else:
-            sys.stderr.write(
-                f'❌ Remote release build waiter interrupted (signal={sig_num}); '
-                f'WARNING: subprocess group pgid={proc.pid} did not confirm quiescence; preserved state at {run_state_path}.\n'
-            )
+        if proc is not None:
+            reaped = _terminate_and_reap_group(proc, restore_handlers=False)
+            if reaped:
+                sys.stderr.write(
+                    f'❌ Remote release build waiter interrupted (signal={sig_num}); '
+                    f'reaped local subprocess group and preserved resumable run state at {run_state_path}.\n'
+                )
+            else:
+                sys.stderr.write(
+                    f'❌ Remote release build waiter interrupted (signal={sig_num}); '
+                    f'WARNING: subprocess group pgid={proc.pid} did not confirm quiescence; preserved state at {run_state_path}.\n'
+                )
         raise SystemExit(128 + sig_num)
+    except BaseException:
+        if proc is not None and (proc.poll() is None or _group_alive(proc.pid)):
+            _terminate_and_reap_group(proc)
+        raise
+    finally:
+        _defer_signals = False
 
 
 def _is_definitive_not_found(err_text: str) -> bool:
@@ -300,6 +308,11 @@ def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
         return 'transient-error', None, f'Incomplete or invalid JSON from gh run view for run {run_id}: {exc}'
     if not isinstance(info, dict):
         return 'transient-error', None, f'Unexpected non-object JSON from gh run view for run {run_id}'
+    # B22-17: Require exact databaseId match, known terminal conclusion enums, non-empty artifact
+    # page vector, strictly typed artifact items, and matching total_count before retiring a run!
+    db_id = info.get('databaseId')
+    if type(db_id) is not int or str(db_id) != str(run_id):
+        return 'transient-error', None, f'Mismatched or missing databaseId ({db_id!r}) from gh run view for run {run_id}'
     head_sha = str(info.get('headSha') or '').strip()
     status = str(info.get('status') or '').strip().lower()
     conclusion = str(info.get('conclusion') or '').strip().lower()
@@ -310,12 +323,18 @@ def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
     if status in ('queued', 'in_progress', 'waiting', 'pending', 'requested'):
         return 'rejoin', info, ''
     if status == 'completed':
-        # B19-17: Never retire a completed run when GitHub returns an empty/null conclusion!
+        # B19-17 & B22-17: Never retire on empty OR unrecognized conclusion values!
         if not conclusion:
             return 'transient-error', None, f'Saved run {run_id} reports status=completed with empty conclusion; waiting for definitive outcome'
+        known_terminal_non_success = {
+            'failure', 'cancelled', 'timed_out', 'action_required',
+            'skipped', 'stale', 'startup_failure', 'neutral',
+        }
         if conclusion != 'success':
-            return 'terminal-retire', None, f'Saved run {run_id} completed with conclusion={conclusion}'
-        # B17-14: Verify exact available non-expired `release-app` artifact BEFORE reusing a completed run!
+            if conclusion in known_terminal_non_success:
+                return 'terminal-retire', None, f'Saved run {run_id} completed with conclusion={conclusion}'
+            return 'transient-error', None, f'Unrecognized completed conclusion {conclusion!r} for run {run_id}; preserving resumable state'
+        # B17-14 & B22-17: Verify complete, non-empty, typed artifact inventory & consistent total_count!
         art_rc, art_out, art_err = run_bounded(['gh', 'api', '--paginate', '--slurp', f'repos/{target_repo}/actions/runs/{run_id}/artifacts'])
         if art_rc == 124:
             return 'timeout', None, f'Timed out checking release-app artifact availability for run {run_id}'
@@ -328,10 +347,28 @@ def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
         except Exception as exc:
             return 'transient-error', None, f'Invalid artifact inventory JSON for run {run_id}: {exc}'
         pages = art_parsed if isinstance(art_parsed, list) else ([art_parsed] if isinstance(art_parsed, dict) else None)
-        if pages is None or not all(isinstance(p, dict) and isinstance(p.get('artifacts'), list) for p in pages):
-            return 'transient-error', None, f'Malformed artifact inventory schema for run {run_id}'
-        artifacts = [a for p in pages for a in p['artifacts'] if isinstance(a, dict)]
-        has_live_artifact = any(a.get('name') == 'release-app' and a.get('expired') is False for a in artifacts)
+        if not pages or not all(isinstance(p, dict) and isinstance(p.get('artifacts'), list) for p in pages):
+            return 'transient-error', None, f'Empty or malformed artifact inventory schema for run {run_id}'
+        artifacts: list[dict] = []
+        reported_totals: set[int] = set()
+        for page in pages:
+            if 'total_count' in page:
+                tc = page['total_count']
+                if type(tc) is not int or tc < 0:
+                    return 'transient-error', None, f'Invalid artifact total_count ({tc!r}) for run {run_id}'
+                reported_totals.add(tc)
+            for item in page['artifacts']:
+                if not isinstance(item, dict) or not isinstance(item.get('name'), str) or type(item.get('expired')) is not bool:
+                    return 'transient-error', None, f'Malformed artifact item in inventory for run {run_id}: {item!r}'
+                artifacts.append(item)
+        if len(reported_totals) > 1:
+            return 'transient-error', None, f'Inconsistent artifact total_count across pages ({sorted(reported_totals)}) for run {run_id}'
+        if len(reported_totals) == 1 and len(artifacts) != next(iter(reported_totals)):
+            return 'transient-error', None, (
+                f'Incomplete artifact inventory for run {run_id}: expected total_count={next(iter(reported_totals))}, '
+                f'got {len(artifacts)}'
+            )
+        has_live_artifact = any(a['name'] == 'release-app' and a['expired'] is False for a in artifacts)
         if has_live_artifact:
             return 'rejoin', info, ''
         return 'terminal-retire', None, f'Saved run {run_id} no longer has an unexpired release-app artifact'
@@ -794,9 +831,11 @@ def _run_remote_build() -> None:
             raise SystemExit(rc or 1)
 
         # Publish the freshly verified extraction cleanly into build/remote-release-<run_id>,
-        # replacing any stale prior extraction directory without ever mixing files!
+        # replacing any stale prior extraction directory without ever discarding the previous
+        # verified bundle on double failure (B22-16)!
         output_dir = build_root / f'remote-release-{run_id}'
         stale_dir: Path | None = None
+        restored_prev = False
         if output_dir.exists() or output_dir.is_symlink():
             stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
             stale_target = stale_dir / 'prev'
@@ -805,14 +844,24 @@ def _run_remote_build() -> None:
             os.replace(extract_dir, output_dir)
             published_extract = True
         except BaseException:
-            if stale_dir is not None and (stale_dir / 'prev').exists() and not output_dir.exists():
-                try:
-                    os.replace(stale_dir / 'prev', output_dir)
-                except OSError:
-                    pass
+            if stale_dir is not None and (stale_dir / 'prev').exists():
+                if not output_dir.exists() and not output_dir.is_symlink():
+                    try:
+                        os.replace(stale_dir / 'prev', output_dir)
+                        restored_prev = output_dir.exists() and not (stale_dir / 'prev').exists()
+                    except OSError as restore_exc:
+                        sys.stderr.write(
+                            f'⚠️  Failed to restore previous remote extraction to {output_dir} ({restore_exc}); '
+                            f'preserving previous bundle at {stale_dir / "prev"}.\n'
+                        )
+                else:
+                    sys.stderr.write(
+                        f'⚠️  Destination {output_dir} is now occupied after failed promotion; '
+                        f'preserving previous bundle untouched at {stale_dir / "prev"}.\n'
+                    )
             raise
         finally:
-            if stale_dir is not None:
+            if stale_dir is not None and (published_extract or restored_prev):
                 shutil.rmtree(stale_dir, ignore_errors=True)
         print(str(output_dir / 'FluxMarkdown.app'))
     finally:

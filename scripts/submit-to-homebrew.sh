@@ -199,9 +199,30 @@ echo "✅ Cask style check passed"
 
 echo ""
 echo "🔐 Verifying public download URL, SHA256, bundle identity, Apple Developer ID signing, and notarization for v$CASK_VERSION..."
+# B22-39: Validate finite connect and transfer deadlines for the public DMG download and remove
+# partial downloads cleanly on error/timeout so a stalled endpoint never holds submission indefinitely!
+CURL_CONNECT_TIMEOUT="${FLUX_HOMEBREW_DOWNLOAD_CONNECT_TIMEOUT:-30}"
+CURL_MAX_TIME="${FLUX_HOMEBREW_DOWNLOAD_MAX_TIME:-300}"
+python3 - "$CURL_CONNECT_TIMEOUT" "$CURL_MAX_TIME" <<'PY_CURL_TIMEOUT'
+import math, sys
+for label, raw, cap in (
+    ("FLUX_HOMEBREW_DOWNLOAD_CONNECT_TIMEOUT", sys.argv[1], 300.0),
+    ("FLUX_HOMEBREW_DOWNLOAD_MAX_TIME", sys.argv[2], 3600.0),
+):
+    try:
+        v = float(raw)
+    except ValueError:
+        sys.exit(f"❌ Invalid {label}: {raw!r} (expected finite positive number <= {cap:g})")
+    if not math.isfinite(v) or v <= 0 or v > cap:
+        sys.exit(f"❌ Out-of-range {label}: {raw!r} (expected finite positive number <= {cap:g})")
+PY_CURL_TIMEOUT
 DMG_FILE="$WORK_DIR/FluxMarkdown.dmg"
-echo "   Downloading public release DMG: $CASK_URL"
-curl -fsSL "$CASK_URL" -o "$DMG_FILE"
+echo "   Downloading public release DMG: $CASK_URL (connect<=${CURL_CONNECT_TIMEOUT}s, total<=${CURL_MAX_TIME}s)"
+if ! curl -fsSL --connect-timeout "$CURL_CONNECT_TIMEOUT" --max-time "$CURL_MAX_TIME" "$CASK_URL" -o "$DMG_FILE"; then
+    rm -f "$DMG_FILE" || true
+    echo "❌ Error: Failed or timed out downloading public release DMG from $CASK_URL (connect<=${CURL_CONNECT_TIMEOUT}s, total<=${CURL_MAX_TIME}s); partial download removed." >&2
+    exit 1
+fi
 DOWNLOADED_SHA=$(shasum -a 256 "$DMG_FILE" | awk '{print $1}')
 if [ "$DOWNLOADED_SHA" != "$CASK_SHA256" ]; then
     echo "❌ Error: Downloaded DMG SHA256 ($DOWNLOADED_SHA) does not match cask ($CASK_SHA256)." >&2
@@ -412,7 +433,9 @@ except Exception as exc:
 if not isinstance(pr, dict):
     sys.exit(f"❌ Unresolved Homebrew PR #{expected_num}: unexpected gh pr view response shape; inspect manually.")
 
-url = str(pr.get("url") or known_url or f"https://github.com/Homebrew/homebrew-cask/pull/{expected_num}").strip()
+expected_canonical_url = f"https://github.com/Homebrew/homebrew-cask/pull/{expected_num}"
+raw_url = pr.get("url")
+url = raw_url.strip() if isinstance(raw_url, str) else ""
 num = pr.get("number")
 state = str(pr.get("state") or "").strip().upper()
 base = str(pr.get("baseRefName") or "").strip()
@@ -421,9 +444,12 @@ head_oid = str(pr.get("headRefOid") or "").strip()
 owner_obj = pr.get("headRepositoryOwner")
 head_owner = str(owner_obj.get("login") if isinstance(owner_obj, dict) else (owner_obj or "")).strip()
 
+# B22-38: Require exact positive integer number == expected_num AND exact canonical upstream PR URL!
 problems = []
-if num is not None and num != expected_num:
-    problems.append(f"number={num!r} (expected {expected_num})")
+if type(num) is not int or num != expected_num:
+    problems.append(f"number={num!r} (expected integer {expected_num})")
+if url != expected_canonical_url:
+    problems.append(f"url={raw_url!r} (expected {expected_canonical_url!r})")
 if state != "OPEN":
     problems.append(f"state={state!r} (expected 'OPEN')")
 if base != "master":
@@ -436,8 +462,9 @@ if not re.fullmatch(r"[0-9a-f]{40}", head_oid) or head_oid != expected_oid:
     problems.append(f"headRefOid={head_oid!r} (expected verified commit {expected_oid!r})")
 
 if problems:
+    display_url = url or known_url or expected_canonical_url
     sys.exit(
-        f"❌ Unresolved Homebrew PR {url}: live readback disagrees with verified submission "
+        f"❌ Unresolved Homebrew PR {display_url}: live readback disagrees with verified submission "
         f"({'; '.join(problems)}). Inspect or update that existing PR manually without creating a duplicate PR."
     )
 PY_VERIFY_LIVE_PR

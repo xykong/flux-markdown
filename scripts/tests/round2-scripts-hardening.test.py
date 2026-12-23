@@ -389,9 +389,10 @@ exit 99
     # ------------------------------------------------------------------
     def test_update_homebrew_cask_preflight_and_commit_flag_order(self):
         script = (ROOT / 'scripts/update-homebrew-cask.sh').read_text(encoding='utf-8')
-        # Verify -m comes BEFORE -- in both command and printed manual command
+        # Verify -m comes BEFORE -- in both interactive commit and guarded --resume-manual continuation
         self.assertIn('git commit --only -m "$COMMIT_MSG" -- "${CHANGED_FILES[@]}"', script)
-        self.assertIn("git commit --only -m %q --", script)
+        self.assertIn('git commit --only -m "$COMMIT_MSG" -- "${UNCOMMITTED_TARGET[@]}"', script)
+        self.assertIn('--resume-manual', script)
         self.assertNotIn('-- "${CHANGED_FILES[@]}" -m', script)
 
         with tempfile.TemporaryDirectory(prefix='flux-tap-test-') as d:
@@ -976,7 +977,7 @@ exit 99
 
         # P3-25: Real native probe focus-loss message classifies as blocked-environment!
         import re
-        m = re.search(r"python3 - \"\$ISSUE64_RUN\" \"\$ISSUE64_NATIVE_STATUS\" \"\$FROZEN_DIST\" <<'PYNATIVE'\n(.*?)\nPYNATIVE", math_sh, re.S)
+        m = re.search(r"python3 - \"\$ISSUE64_RUN\" \"\$ISSUE64_NATIVE_STATUS\" \"\$FROZEN_DIST\" \"\$FROZEN_VALIDATION_DIR\" <<'PYNATIVE'\n(.*?)\nPYNATIVE", math_sh, re.S)
         self.assertIsNotNone(m)
         with tempfile.TemporaryDirectory(prefix='flux-focus-') as d:
             tmp_focus = Path(d)
@@ -995,6 +996,8 @@ exit 99
             frozen_dist.mkdir()
             (frozen_dist / 'index.html').write_text('<html></html>', encoding='utf-8')
             dist_tree = hashlib.sha256(json.dumps({'index.html': hashlib.sha256(b'<html></html>').hexdigest()}, sort_keys=True).encode('utf-8')).hexdigest()
+            frozen_val = tmp_focus / 'frozen-val'
+            frozen_val.mkdir()
             run_dir = tmp_focus / 'run'
             run_dir.mkdir()
             (repo_dir / 'web-renderer').mkdir(exist_ok=True)
@@ -1008,7 +1011,7 @@ exit 99
             (run_dir / 'report.json').write_text(json.dumps({'nativeInteractiveSuite': 'pending'}), encoding='utf-8')
             (run_dir / 'native-suite.log').write_text('Error: Foreground WebKit document did not receive focus\n', encoding='utf-8')
             r = subprocess.run(
-                [sys.executable, '-c', m.group(1), str(run_dir), 'failed', str(frozen_dist)],
+                [sys.executable, '-c', m.group(1), str(run_dir), 'failed', str(frozen_dist), str(frozen_val)],
                 cwd=repo_dir, env=git_env, capture_output=True, text=True,
             )
             self.assertEqual(r.returncode, 0, r.stderr)

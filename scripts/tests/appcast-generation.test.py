@@ -77,14 +77,20 @@ class AppcastTests(unittest.TestCase):
 
     def test_system_bash_handles_default_and_explicit_sparkle_account(self):
         # Default mode (SPARKLE_ACCOUNT unset) must NOT fail on macOS /bin/bash 3.2 set -u.
+        # B22-25: generate-appcast.sh signs a private immutable DMG snapshot (appcast-source.dmg).
         res1 = self.generate()
         self.assertEqual(res1.returncode, 0, res1.stdout + res1.stderr)
-        self.assertEqual((self.root / 'sign_args.log').read_text().strip(), 'test.dmg')
+        sign_args1 = (self.root / 'sign_args.log').read_text().strip().split()
+        self.assertEqual(len(sign_args1), 1, sign_args1)
+        self.assertTrue(sign_args1[0].endswith('/appcast-source.dmg'), sign_args1)
 
         # Explicit SPARKLE_ACCOUNT passes --account.
         res2 = self.generate(extra_env={'SPARKLE_ACCOUNT': 'release-key'})
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
-        self.assertEqual((self.root / 'sign_args.log').read_text().strip(), '--account release-key test.dmg')
+        sign_args2 = (self.root / 'sign_args.log').read_text().strip().split()
+        self.assertEqual(sign_args2[:2], ['--account', 'release-key'], sign_args2)
+        self.assertEqual(len(sign_args2), 3, sign_args2)
+        self.assertTrue(sign_args2[2].endswith('/appcast-source.dmg'), sign_args2)
 
     def test_ed25519_verifier_checks_rfc8032_vector_and_distinguishes_tool_error(self):
         payload = self.root / 'rfc.bin'

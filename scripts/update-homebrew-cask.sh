@@ -14,8 +14,10 @@ OFFICIAL_REL="Drafts/flux-markdown-official.rb"
 CASK_FILE="$TAP_DIR/$CASK_REL"
 OFFICIAL_CASK_FILE="$TAP_DIR/$OFFICIAL_REL"
 ALLOW_DIRTY=0
+RESUME_MANUAL=0
 VERSION_ARG_PROVIDED=0
 REQUESTED_VERSION=""
+SCRIPT_ABS_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -23,8 +25,12 @@ while [ "$#" -gt 0 ]; do
             ALLOW_DIRTY=1
             shift
             ;;
+        --resume-manual)
+            RESUME_MANUAL=1
+            shift
+            ;;
         -h|--help)
-            echo "Usage: $0 [--allow-dirty] [VERSION]"
+            echo "Usage: $0 [--allow-dirty] [--resume-manual] [VERSION]"
             exit 0
             ;;
         -*)
@@ -151,10 +157,12 @@ PY_HB_MF
 )
 eval "$MANIFEST_DMG_META"
 
+if [ "$RESUME_MANUAL" -ne 1 ]; then
 if [ ! -f "$DMG_PATH" ]; then
     echo "❌ Error: DMG not found at $DMG_PATH" >&2
     echo "Please build the DMG first with: make dmg" >&2
     exit 1
+fi
 fi
 
 # 1. Preflight tap repository and acquire an exclusive cross-process flock BEFORE checking
@@ -173,16 +181,36 @@ OFFICIAL_CASK_FILE="$TAP_DIR/$OFFICIAL_REL"
 TAP_LOCK_FILE="$TAP_DIR/.flux-cask-update.flock"
 TAP_LOCK_ACQUIRED=false
 TAP_LOCK_TIMEOUT="${FLUX_HOMEBREW_LOCK_TIMEOUT:-60}"
+# B22-12: Clear ALL cleanup-tracked variables BEFORE installing EXIT traps and track (dev:ino)
+# ownership so inherited shell variables can NEVER authorize deletion of a parent's files!
 verify_mount=""
 verify_mount_dev=""
+DMG_SNAPSHOT=""
 DMG_SNAPSHOT_DIR=""
+DMG_SNAPSHOT_DIR_ID=""
 DIGESTS_FILE=""
+DIGESTS_FILE_ID=""
+PREFLIGHT_OFFICIAL_SNAP=""
+PREFLIGHT_OFFICIAL_SNAP_ID=""
 
 release_tap_lock() {
     if [ "$TAP_LOCK_ACQUIRED" = true ]; then
         /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 7) && flock($fh, LOCK_UN);' 2>/dev/null || true
         { exec 7>&-; } 2>/dev/null || true
         TAP_LOCK_ACQUIRED=false
+    fi
+}
+
+_remove_owned_file_verified() {
+    local fpath="$1" expected_id="$2"
+    [ -n "$fpath" ] && [ -n "$expected_id" ] || return 0
+    if [ -f "$fpath" ] && [ ! -L "$fpath" ]; then
+        local cid="" cuid=""
+        cid=$(/usr/bin/stat -f '%d:%i' "$fpath" 2>/dev/null || true)
+        cuid=$(/usr/bin/stat -f '%u' "$fpath" 2>/dev/null || true)
+        if [ "$cid" = "$expected_id" ] && [ "$cuid" = "$(id -u)" ]; then
+            rm -f "$fpath" 2>/dev/null || true
+        fi
     fi
 }
 
@@ -196,23 +224,27 @@ unmount_dmg() {
             detach_ok=false
         fi
     fi
-    # Remove snapshot ONLY after detach is confirmed so an active mount never loses its backing file (B10-29, B13-19, B15-16).
-    if [ "$detach_ok" = true ] && [ -n "${DMG_SNAPSHOT_DIR:-}" ] && [ -d "$DMG_SNAPSHOT_DIR" ]; then
-        rm -rf "$DMG_SNAPSHOT_DIR" 2>/dev/null || true
+    # Remove snapshot ONLY after detach is confirmed AND directory identity/ownership match (B10-29, B13-19, B15-16, B22-12).
+    if [ "$detach_ok" = true ] && [ -n "${DMG_SNAPSHOT_DIR:-}" ] && [ -n "${DMG_SNAPSHOT_DIR_ID:-}" ] && [ -d "$DMG_SNAPSHOT_DIR" ] && [ ! -L "$DMG_SNAPSHOT_DIR" ]; then
+        local cur_sd_id="" cur_sd_uid=""
+        cur_sd_id=$(/usr/bin/stat -f '%d:%i' "$DMG_SNAPSHOT_DIR" 2>/dev/null || true)
+        cur_sd_uid=$(/usr/bin/stat -f '%u' "$DMG_SNAPSHOT_DIR" 2>/dev/null || true)
+        if [ "$cur_sd_id" = "$DMG_SNAPSHOT_DIR_ID" ] && [ "$cur_sd_uid" = "$(id -u)" ]; then
+            rm -rf "$DMG_SNAPSHOT_DIR" 2>/dev/null || true
+        fi
         DMG_SNAPSHOT_DIR=""
+        DMG_SNAPSHOT_DIR_ID=""
     fi
     [ "$detach_ok" = true ]
 }
 
 cleanup_all() {
-    if [ -n "${DIGESTS_FILE:-}" ] && [ -f "$DIGESTS_FILE" ]; then
-        rm -f "$DIGESTS_FILE" 2>/dev/null || true
-        DIGESTS_FILE=""
-    fi
-    if [ -n "${PREFLIGHT_OFFICIAL_SNAP:-}" ] && [ -f "$PREFLIGHT_OFFICIAL_SNAP" ]; then
-        rm -f "$PREFLIGHT_OFFICIAL_SNAP" 2>/dev/null || true
-        PREFLIGHT_OFFICIAL_SNAP=""
-    fi
+    _remove_owned_file_verified "${DIGESTS_FILE:-}" "${DIGESTS_FILE_ID:-}"
+    DIGESTS_FILE=""
+    DIGESTS_FILE_ID=""
+    _remove_owned_file_verified "${PREFLIGHT_OFFICIAL_SNAP:-}" "${PREFLIGHT_OFFICIAL_SNAP_ID:-}"
+    PREFLIGHT_OFFICIAL_SNAP=""
+    PREFLIGHT_OFFICIAL_SNAP_ID=""
     unmount_dmg
     release_tap_lock
 }
@@ -265,12 +297,163 @@ for rel in "$CASK_REL" "$OFFICIAL_REL"; do
     fi
 done
 
+PENDING_MANUAL_FILE="$TAP_DIR/.flux-cask-pending-v${VERSION}.json"
+
+# B22-37: Guarded manual continuation path (`--resume-manual`) that rechecks the exact working tree,
+# expected base commit, committed blobs, outgoing commits, and remote origin/master readback!
+if [ "$RESUME_MANUAL" -eq 1 ]; then
+    if [ -L "$PENDING_MANUAL_FILE" ] || [ ! -f "$PENDING_MANUAL_FILE" ]; then
+        echo "❌ Error: No pending manual Homebrew cask handoff record found at $PENDING_MANUAL_FILE." >&2
+        exit 1
+    fi
+    PENDING_EXPORTS=$(python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$CASK_REL" "$OFFICIAL_REL" <<'PY_READ_PENDING'
+import json, re, shlex, sys
+from pathlib import Path
+p, expected_ver, cask_rel, off_rel = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+try:
+    data = json.loads(p.read_text(encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"❌ Corrupt pending manual handoff record {p}: {exc}")
+if not isinstance(data, dict) or data.get("schema_version") != 1:
+    sys.exit(f"❌ Malformed pending manual handoff record {p}")
+if data.get("version") != expected_ver:
+    sys.exit(f"❌ Pending manual handoff record version ({data.get('version')!r}) does not match {expected_ver}")
+base_oid = data.get("expected_base_oid")
+tap_sha = data.get("rendered_tap_sha256")
+off_sha = data.get("rendered_official_sha256")
+commit_msg = data.get("commit_msg")
+has_origin = data.get("tap_has_origin")
+changed = data.get("changed_files")
+if not (isinstance(base_oid, str) and re.fullmatch(r"[0-9a-f]{40}", base_oid)):
+    sys.exit(f"❌ Invalid expected_base_oid in {p}")
+if not (isinstance(tap_sha, str) and re.fullmatch(r"[0-9a-f]{64}", tap_sha)):
+    sys.exit(f"❌ Invalid rendered_tap_sha256 in {p}")
+if not (isinstance(off_sha, str) and re.fullmatch(r"[0-9a-f]{64}", off_sha)):
+    sys.exit(f"❌ Invalid rendered_official_sha256 in {p}")
+if not isinstance(commit_msg, str) or not commit_msg.strip():
+    sys.exit(f"❌ Invalid commit_msg in {p}")
+if type(has_origin) is not bool:
+    sys.exit(f"❌ Invalid tap_has_origin in {p}")
+if not isinstance(changed, list) or not changed or not all(isinstance(x, str) and x in (cask_rel, off_rel) for x in changed):
+    sys.exit(f"❌ Invalid changed_files in {p}")
+print(f"EXPECTED_BASE_OID={shlex.quote(base_oid)}")
+print(f"RENDERED_TAP_SHA256={shlex.quote(tap_sha)}")
+print(f"RENDERED_OFFICIAL_SHA256={shlex.quote(off_sha)}")
+print(f"COMMIT_MSG={shlex.quote(commit_msg)}")
+print(f"TAP_HAS_ORIGIN={'1' if has_origin else '0'}")
+print("CHANGED_FILES=(" + " ".join(shlex.quote(x) for x in changed) + ")")
+PY_READ_PENDING
+    )
+    eval "$PENDING_EXPORTS"
+    cd "$TAP_DIR"
+    CUR_TAP_SHA=$(shasum -a 256 "$TAP_DIR/$CASK_REL" | awk '{print $1}')
+    CUR_OFF_SHA=$(shasum -a 256 "$TAP_DIR/$OFFICIAL_REL" | awk '{print $1}')
+    if [ "$CUR_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$CUR_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
+        echo "❌ Cask files changed after manual handoff (expected tap=$RENDERED_TAP_SHA256 official=$RENDERED_OFFICIAL_SHA256, got tap=$CUR_TAP_SHA official=$CUR_OFF_SHA); refusing guarded commit/push." >&2
+        exit 1
+    fi
+    CUR_HEAD_OID=$(git rev-parse --verify HEAD)
+    if [ "$TAP_HAS_ORIGIN" -eq 1 ]; then
+        git fetch origin master
+        REMOTE_MASTER_PRE=$(git rev-parse --verify FETCH_HEAD)
+        if [ "$REMOTE_MASTER_PRE" != "$EXPECTED_BASE_OID" ]; then
+            REM_PRE_TAP=$(git show "${REMOTE_MASTER_PRE}:$CASK_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
+            REM_PRE_OFF=$(git show "${REMOTE_MASTER_PRE}:$OFFICIAL_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
+            if [ "$REM_PRE_TAP" != "$RENDERED_TAP_SHA256" ] || [ "$REM_PRE_OFF" != "$RENDERED_OFFICIAL_SHA256" ]; then
+                echo "❌ Remote origin/master moved (${REMOTE_MASTER_PRE} != expected base ${EXPECTED_BASE_OID}) without matching v$VERSION digests; refusing guarded resume." >&2
+                exit 4
+            fi
+        fi
+    fi
+    # Reject any unrelated tracked working-tree modifications outside the two cask files!
+    EXTRA_DIRTY=$(python3 - "$TAP_DIR" "$CASK_REL" "$OFFICIAL_REL" <<'PY_EXTRA_DIRTY'
+import subprocess, sys
+tap_dir, c_rel, o_rel = sys.argv[1:4]
+allowed = {c_rel, o_rel}
+for line in subprocess.check_output(["git", "-C", tap_dir, "status", "--porcelain", "--untracked-files=no"], text=True).splitlines():
+    if not line.strip():
+        continue
+    path = line[3:].strip()
+    if path not in allowed:
+        print(line)
+PY_EXTRA_DIRTY
+    )
+    if [ -n "$EXTRA_DIRTY" ]; then
+        echo "❌ Unrelated tracked changes exist in homebrew-tap; refusing guarded resume:" >&2
+        printf '%s\n' "$EXTRA_DIRTY" >&2
+        exit 1
+    fi
+    UNCOMMITTED_TARGET=()
+    for f in "$CASK_REL" "$OFFICIAL_REL"; do
+        if ! git diff --quiet -- "$f" || ! git diff --cached --quiet -- "$f"; then
+            UNCOMMITTED_TARGET+=("$f")
+        fi
+    done
+    if [ "${#UNCOMMITTED_TARGET[@]}" -gt 0 ]; then
+        if [ "$CUR_HEAD_OID" != "$EXPECTED_BASE_OID" ]; then
+            echo "❌ Local homebrew-tap HEAD ($CUR_HEAD_OID) moved past expected manual-handoff base ($EXPECTED_BASE_OID); refusing to mix intervening commits." >&2
+            exit 1
+        fi
+        git add -- "${UNCOMMITTED_TARGET[@]}"
+        git commit --only -m "$COMMIT_MSG" -- "${UNCOMMITTED_TARGET[@]}"
+        COMMITTED_TAP_OID=$(git rev-parse --verify HEAD)
+    else
+        COMMITTED_TAP_OID="$CUR_HEAD_OID"
+    fi
+    COMMITTED_TAP_SHA=$(git show "${COMMITTED_TAP_OID}:$CASK_REL" | shasum -a 256 | awk '{print $1}')
+    COMMITTED_OFF_SHA=$(git show "${COMMITTED_TAP_OID}:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
+    if [ "$COMMITTED_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$COMMITTED_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
+        echo "❌ Committed tap blobs at ${COMMITTED_TAP_OID} differ from rendered digests; refusing push." >&2
+        exit 1
+    fi
+    if [ "$TAP_HAS_ORIGIN" -eq 1 ]; then
+        if ! git merge-base --is-ancestor "$EXPECTED_BASE_OID" "$COMMITTED_TAP_OID" 2>/dev/null; then
+            echo "❌ Local tap HEAD ($COMMITTED_TAP_OID) does not descend from expected base ($EXPECTED_BASE_OID); refusing push." >&2
+            exit 4
+        fi
+        python3 - "$EXPECTED_BASE_OID" "$COMMITTED_TAP_OID" "$CASK_REL" "$OFFICIAL_REL" <<'PY_RESUME_OUTGOING'
+import subprocess, sys
+base_oid, tip_oid, cask_rel, official_rel = sys.argv[1:5]
+allowed = {cask_rel.encode('utf-8'), official_rel.encode('utf-8')}
+merges = [c for c in subprocess.check_output(['git', 'rev-list', '--merges', f'{base_oid}..{tip_oid}'], text=True).splitlines() if c]
+if merges:
+    sys.exit(f"❌ Refusing tap push: unpushed merge commit(s) found ({', '.join(merges[:3])}).")
+commits = [c for c in subprocess.check_output(['git', 'rev-list', f'{base_oid}..{tip_oid}'], text=True).splitlines() if c]
+for c in commits:
+    raw = subprocess.check_output(['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', c])
+    changed = {p for p in raw.split(b'\0') if p}
+    extra = sorted(changed - allowed)
+    if extra:
+        rendered = ', '.join(repr(p.decode('utf-8', 'surrogateescape')) for p in extra)
+        sys.exit(f"❌ Refusing tap push: commit {c[:12]} touches unrelated path(s) ({rendered}).")
+PY_RESUME_OUTGOING
+        git push origin "${COMMITTED_TAP_OID}:refs/heads/master"
+        git fetch origin master
+        REMOTE_MASTER_NOW=$(git rev-parse --verify FETCH_HEAD)
+        REMOTE_TAP_SHA=$(git show "${REMOTE_MASTER_NOW}:$CASK_REL" | shasum -a 256 | awk '{print $1}')
+        REMOTE_OFF_SHA=$(git show "${REMOTE_MASTER_NOW}:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
+        if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
+            echo "❌ Remote published tap cask blobs on origin/master (${REMOTE_MASTER_NOW}) diverge from rendered v$VERSION digests." >&2
+            exit 4
+        fi
+        ADVERTISED_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
+        if [ -z "$ADVERTISED_MASTER_OID" ] || [ "$ADVERTISED_MASTER_OID" != "$REMOTE_MASTER_NOW" ]; then
+            echo "❌ Remote origin/master advertised OID (${ADVERTISED_MASTER_OID:-<empty>}) moved away from verified commit (${REMOTE_MASTER_NOW})." >&2
+            exit 4
+        fi
+    fi
+    rm -f "$PENDING_MANUAL_FILE" || true
+    echo "✅ Guarded manual Homebrew tap commit/push completed and verified on origin/master."
+    exit 0
+fi
+
 echo "🍺 Updating Homebrew Cask for v$VERSION..."
 echo ""
 
 # Snapshot the DMG into a private read-only copy so hashing and mounting inspect the exact same
 # immutable bytes, and bind against FLUX_EXPECTED_DMG_SHA256 (or versioned release manifest) (B7-04).
 DMG_SNAPSHOT_DIR=$(mktemp -d)
+DMG_SNAPSHOT_DIR_ID=$(/usr/bin/stat -f '%d:%i' "$DMG_SNAPSHOT_DIR" 2>/dev/null || true)
 DMG_SNAPSHOT="$DMG_SNAPSHOT_DIR/FluxMarkdown.dmg"
 cp "$DMG_PATH" "$DMG_SNAPSHOT"
 chmod 0444 "$DMG_SNAPSHOT"
@@ -330,6 +513,7 @@ fi
 PREFLIGHT_TAP_SHA=$(shasum -a 256 "$CASK_FILE" | awk '{print $1}')
 PREFLIGHT_OFFICIAL_SHA=$(shasum -a 256 "$OFFICIAL_CASK_FILE" | awk '{print $1}')
 PREFLIGHT_OFFICIAL_SNAP=$(mktemp)
+PREFLIGHT_OFFICIAL_SNAP_ID=$(/usr/bin/stat -f '%d:%i' "$PREFLIGHT_OFFICIAL_SNAP" 2>/dev/null || true)
 cp "$OFFICIAL_CASK_FILE" "$PREFLIGHT_OFFICIAL_SNAP"
 
 IMAGEINFO_RC=0
@@ -391,6 +575,7 @@ fi
 # 2. Render AND strictly validate BOTH cask files from preflight baseline BEFORE atomic exchange (B15-07).
 echo "🔧 Rendering, validating, and converging BOTH tap cask and official cask draft..."
 DIGESTS_FILE=$(mktemp)
+DIGESTS_FILE_ID=$(/usr/bin/stat -f '%d:%i' "$DIGESTS_FILE" 2>/dev/null || true)
 python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" "$DIGESTS_FILE" "$TAP_HAS_ORIGIN" "$TAP_PRE_UPDATE_HEAD" "$TAP_REMOTE_BASE_OID" "$TAP_DIR" "$TAP_PREFLIGHT_HEAD" "$PREFLIGHT_TAP_SHA" "$PREFLIGHT_OFFICIAL_SHA" "$PREFLIGHT_OFFICIAL_SNAP" "$ALLOW_DIRTY" "$PREFLIGHT_HALF_UPDATE" "$CASK_REL" <<'PY_CASK'
 from __future__ import annotations
 
@@ -887,17 +1072,48 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
     COMMIT_MSG="chore(cask): update flux-markdown to v$VERSION"
     COMMIT_CMD=(git commit --only -m "$COMMIT_MSG" -- "${CHANGED_FILES[@]}")
 
+    persist_pending_manual_handoff() {
+        local base_oid="$TAP_PRE_UPDATE_HEAD"
+        if [ "$TAP_HAS_ORIGIN" -eq 1 ] && [ -n "${TAP_REMOTE_BASE_OID:-}" ]; then
+            base_oid="$TAP_REMOTE_BASE_OID"
+        fi
+        python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$base_oid" "$TAP_HAS_ORIGIN" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$COMMIT_MSG" "${CHANGED_FILES[@]}" <<'PY_SAVE_PENDING'
+import json, os, sys, tempfile
+from pathlib import Path
+out_p = Path(sys.argv[1])
+payload = {
+    "schema_version": 1,
+    "version": sys.argv[2],
+    "expected_base_oid": sys.argv[3],
+    "tap_has_origin": (sys.argv[4] == "1"),
+    "rendered_tap_sha256": sys.argv[5],
+    "rendered_official_sha256": sys.argv[6],
+    "commit_msg": sys.argv[7],
+    "changed_files": list(sys.argv[8:]),
+}
+fd, tmp = tempfile.mkstemp(prefix=".flux-cask-pending-", suffix=".tmp", dir=str(out_p.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, out_p)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY_SAVE_PENDING
+    }
+
     print_manual_commands() {
-        local quoted_dir
-        quoted_dir=$(printf '%q' "$(pwd)")
-        printf '   cd %s && \\\n' "$quoted_dir"
-        printf '   git add --'
-        printf ' %q' "${CHANGED_FILES[@]}"
-        printf ' && \\\n'
-        printf '   git commit --only -m %q --' "$COMMIT_MSG"
-        printf ' %q' "${CHANGED_FILES[@]}"
-        printf ' && \\\n'
-        echo "   COMMIT_OID=\$(git rev-parse --verify HEAD) && git push origin \"\${COMMIT_OID}:refs/heads/master\""
+        local quoted_dir quoted_script quoted_ver
+        quoted_dir=$(printf '%q' "$TAP_DIR")
+        quoted_script=$(printf '%q' "$SCRIPT_ABS_PATH")
+        quoted_ver=$(printf '%q' "$VERSION")
+        printf '   # Guarded commit/push continuation (verifies base commit, rendered digests, committed blobs, and remote readback):\n'
+        printf '   HOMEBREW_TAP_DIR=%s %s --resume-manual %s\n' "$quoted_dir" "$quoted_script" "$quoted_ver"
     }
 
     echo "📝 Changes detected in: ${CHANGED_FILES[*]}"
@@ -906,7 +1122,8 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
     echo ""
 
     if [ -n "${CI:-}" ] || [ ! -t 0 ]; then
-        echo "⚠️  Non-interactive mode: skipping commit/push. Please commit manually:"
+        persist_pending_manual_handoff
+        echo "⚠️  Non-interactive mode: skipping commit/push. Complete guarded commit and push with:"
         print_manual_commands
         exit 2
     else
@@ -933,9 +1150,11 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
                 verify_outgoing_tap_commits_allowed "$TAP_REMOTE_BASE_OID" "$COMMITTED_TAP_OID" 0
             fi
             git push origin "${COMMITTED_TAP_OID}:refs/heads/master"
+            rm -f "$PENDING_MANUAL_FILE" || true
             echo "✅ Changes committed and pushed to homebrew-tap"
         else
-            echo "⚠️  Changes not committed. Please commit manually:"
+            persist_pending_manual_handoff
+            echo "⚠️  Changes not committed. Complete guarded commit and push with:"
             print_manual_commands
             exit 2
         fi

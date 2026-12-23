@@ -1520,11 +1520,31 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         // Block external http:// and https:// network requests by default during offline WebKit
         // integration runs so protocol-relative / srcset remote URL assertions never trigger real
         // DNS or HTTP traffic (B9-48).
+        // B22-73: Arm an independent background-queue DispatchSourceTimer watchdog BEFORE rule-store
+        // compilation and WebView launch so a missing completion callback or blocked main queue
+        // can NEVER hang the native integration probe!
+        let timeoutSeconds: Double = {
+            if let raw = ProcessInfo.processInfo.environment["FLUX_WEBKIT_TIMEOUT_SECONDS"],
+               let val = Double(raw), val.isFinite, val > 0, val <= 600 {
+                return val
+            }
+            return 240.0
+        }()
+        let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        watchdog.schedule(deadline: .now() + timeoutSeconds)
+        watchdog.setEventHandler {
+            fputs("FAIL integration timeout (watchdog \(timeoutSeconds)s)\n", stderr)
+            fflush(stderr)
+            _exit(1)
+        }
+        watchdog.resume()
+        self.integrationWatchdog = watchdog
+
         let launchWebView: () -> Void = {
             self.webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
             self.webView.load(URLRequest(url: RendererBundleSchemeHandler.rendererURL()))
             // The 2 MiB Follow and progressive-commit cases take about 70 s on a shared CI runner.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 240) { fputs("FAIL integration timeout\n", stderr); self.exitProbe(1) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) { fputs("FAIL integration timeout\n", stderr); self.exitProbe(1) }
         }
         if ProcessInfo.processInfo.environment["FLUX_WEBKIT_ALLOW_NETWORK"] == "1" {
             launchWebView()
@@ -1558,6 +1578,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             }
         }
     }
+    private var integrationWatchdog: DispatchSourceTimer?
     private var contentRuleListStore: WKContentRuleListStore?
     private var workflowDiagramArtifacts: [(id: String, action: String, status: String, destination: URL)] = []
     private var caseAcquiredFocus = false

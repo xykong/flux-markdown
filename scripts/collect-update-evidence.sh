@@ -174,37 +174,45 @@ capture() {
       }
     }
     close($r);
+    my $unresolved_group = 0;
     {
       local @SIG{qw(HUP INT TERM)} = ("IGNORE", "IGNORE", "IGNORE");
-      if (!$reaped || kill(0, -$cpid)) {
+      my $group_alive = sub {
+        $! = 0;
+        my $r = kill(0, -$cpid);
+        return ($r > 0 || $! == POSIX::EPERM) ? 1 : 0;
+      };
+      if (!$reaped || $group_alive->()) {
         kill("TERM", -$cpid); kill("TERM", $cpid);
         my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
-        while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+        while ((!$reaped || $group_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $td) {
           if (!$reaped) {
             my $wp = waitpid($cpid, WNOHANG);
             if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
           }
-          last if $reaped && !kill(0, -$cpid);
+          last if $reaped && !$group_alive->();
           sleep 0.02;
         }
-        if (!$reaped || kill(0, -$cpid)) {
+        if (!$reaped || $group_alive->()) {
           kill("KILL", -$cpid); kill("KILL", $cpid);
           my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
-          while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+          while ((!$reaped || $group_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
             if (!$reaped) {
               my $wp = waitpid($cpid, WNOHANG);
               if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
             }
-            last if $reaped && !kill(0, -$cpid);
+            last if $reaped && !$group_alive->();
             sleep 0.02;
           }
         }
       }
+      # B22-45: Explicitly check final leader reaping AND process-group quiescence after cleanup!
+      $unresolved_group = (!$reaped || $group_alive->()) ? 1 : 0;
     }
     if ($got_sig) {
       close($ofh);
       unlink($meta_file);
-      exit(128 + $got_sig);
+      exit($unresolved_group ? 125 : (128 + $got_sig));
     }
     if (!close($ofh)) {
       $io_err = 1;
@@ -216,12 +224,12 @@ capture() {
     if ($lbl ne "" && ($ENV{FLUX_TEST_INJECT_EVIDENCE_META_FAIL_LABEL} // "") eq $lbl) {
       exit 98;
     }
-    my $exit_code = $timed_out ? 124 : ($truncated ? 141 : (($st & 127) ? (128 + ($st & 127)) : ($st >> 8)));
+    my $exit_code = $unresolved_group ? 125 : ($timed_out ? 124 : ($truncated ? 141 : (($st & 127) ? (128 + ($st & 127)) : ($st >> 8))));
     my $mf;
     if (!open($mf, ">", $meta_file)) {
       exit 98;
     }
-    if (!(printf $mf "%d %s %s %s\n", $exit_code, ($timed_out ? "true" : "false"), ($truncated ? "true" : "false"), ($io_err ? "true" : "false"))) {
+    if (!(printf $mf "%d %s %s %s %s\n", $exit_code, ($timed_out ? "true" : "false"), ($truncated ? "true" : "false"), ($io_err ? "true" : "false"), ($unresolved_group ? "true" : "false"))) {
       close($mf);
       unlink($meta_file);
       exit 98;
@@ -230,7 +238,7 @@ capture() {
       unlink($meta_file);
       exit 98;
     }
-    exit($io_err ? 97 : 0);
+    exit($unresolved_group ? 125 : ($io_err ? 97 : 0));
   ' -- "$cmd_timeout_sec" "$max_output_bytes" "$out_file" "$meta_file" "$@" &
   local launched_pid=$!
   if [ -n "${FLUX_TEST_COLLECT_BEFORE_PID_READY_FILE:-}" ] && [ "${FLUX_TEST_COLLECT_BEFORE_PID_LABEL:-$label}" = "$label" ]; then
@@ -258,21 +266,27 @@ capture() {
   if [ "$perl_rc" -ge 128 ] && [ "$perl_rc" -le 159 ]; then
     exit "$perl_rc"
   fi
-  local meta_parsed=false
+  local meta_parsed=false unresolved_group=false
   if [ -f "$meta_file" ]; then
-    local raw_st="" raw_to="" raw_tr="" raw_io=""
-    if read -r raw_st raw_to raw_tr raw_io < "$meta_file"; then
-      if [[ "$raw_st" =~ ^[0-9]+$ ]] && [[ "$raw_to" =~ ^(true|false)$ ]] && [[ "$raw_tr" =~ ^(true|false)$ ]] && [[ "$raw_io" =~ ^(true|false)$ ]]; then
+    local raw_st="" raw_to="" raw_tr="" raw_io="" raw_ug=""
+    if read -r raw_st raw_to raw_tr raw_io raw_ug < "$meta_file"; then
+      if [[ "$raw_st" =~ ^[0-9]+$ ]] && [[ "$raw_to" =~ ^(true|false)$ ]] && [[ "$raw_tr" =~ ^(true|false)$ ]] && [[ "$raw_io" =~ ^(true|false)$ ]] && [[ "$raw_ug" =~ ^(true|false)$ ]]; then
         status="$raw_st"
         timed_out="$raw_to"
         truncated="$raw_tr"
         io_err="$raw_io"
+        unresolved_group="$raw_ug"
         meta_parsed=true
       fi
     fi
     rm -f "$meta_file" || true
   fi
-  if [ "$perl_rc" -ne 0 ] || [ "$meta_parsed" != true ] || [ "$io_err" = true ]; then
+  if [ "$unresolved_group" = true ] || [ "$perl_rc" -eq 125 ]; then
+    collector_error=true
+    COLLECTOR_HAD_ERROR=1
+    status=125
+    printf '%s exit=%s timedOut=%s truncated=%s unresolvedGroup=true collectorError=true\n' "$label" "$status" "$timed_out" "$truncated" >> "$output_dir/checks.txt"
+  elif [ "$perl_rc" -ne 0 ] || [ "$meta_parsed" != true ] || [ "$io_err" = true ]; then
     collector_error=true
     COLLECTOR_HAD_ERROR=1
     if [ "$meta_parsed" != true ]; then

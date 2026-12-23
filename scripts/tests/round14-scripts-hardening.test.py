@@ -1362,6 +1362,7 @@ console.log('OK_B14_07_08');
                 # First build + approve receipt -> manifest says reviewerSignOff=True!
                 idx_path = mod.build_review_packet(root)
                 page_v1_sha = hashlib.sha256(idx_path.read_bytes()).hexdigest()
+                m0 = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
                 receipt_path = out / 'human-review.json'
                 receipt_path.write_text(json.dumps({
                     'approved': True,
@@ -1370,6 +1371,7 @@ console.log('OK_B14_07_08');
                     'reviewer': 'qa',
                     'reviewedAt': '2026-12-23T00:00:00Z',
                     'reviewedPageSha256': page_v1_sha,
+                    'reviewedBuildBindingSha256': m0['expectedBuildBindingSha256'],
                 }), encoding='utf-8')
                 mod.build_review_packet(root)
                 m1 = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))

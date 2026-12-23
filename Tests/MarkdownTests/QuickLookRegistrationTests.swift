@@ -6,7 +6,7 @@ final class QuickLookRegistrationTests: XCTestCase {
         let app = directory.appendingPathComponent("FluxMarkdown.app")
         try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex"), withIntermediateDirectories: true)
         defer {
-            QuickLookRegistration.defaultLedgerURLForTesting = nil
+            // B22-75: Do not clobber QuickLookRegistration.defaultLedgerURLForTesting when passing explicit ledgerURL!
             try? FileManager.default.removeItem(at: directory)
         }
         let ledgerURL = directory.appendingPathComponent("ql-ledger.json")
@@ -28,7 +28,7 @@ final class QuickLookRegistrationTests: XCTestCase {
         let ext = app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
         try FileManager.default.createDirectory(at: ext, withIntermediateDirectories: true)
         defer {
-            QuickLookRegistration.defaultLedgerURLForTesting = nil
+            // B22-75: Do not clobber QuickLookRegistration.defaultLedgerURLForTesting when passing explicit ledgerURL!
             try? FileManager.default.removeItem(at: directory)
         }
         let ledgerURL = directory.appendingPathComponent("ql-ledger.json")

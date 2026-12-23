@@ -57,6 +57,21 @@ function run(args){
     if(!uuid.test(cfg.selfToken)||!uuid.test(cfg.finderToken)||cfg.selfToken===cfg.finderToken||!canonical(cfg.expectedExecutable))throw Error('Invalid session identity');
     function empty(){return {status:'unconfirmed',lastStage:null,identityMismatches:0,actualHost:'not-verified',attempts:[],events:[]};}
     var out={schema:1,selfTest:empty(),finder:empty(),observed:choice(cfg.observed,['rendered','plain-text','blank','error','not-checked'],'not-reported'),capture:{stream:choice(cfg.stream,['completed','stopped','unavailable','exited-early','output-limit'],'unknown'),logRead:input.state,invalidRecords:invalid,ignoredHeaderLines:ignoredHeaderLines,eventLimitReached:records.length>1000,selfTestCommand:choice(cfg.selfTest,['rendered','unconfirmed','failed','timed-out','skipped'],'unknown')},visibleOutcomeMismatch:false,visibleOutcomeCorrelation:'uncorrelated-no-rendered-full-attempt',absenceIsNotProof:true,systemCandidateRecords:0};
+    var streamExitOk=true;
+    if(cfg.streamExit!==undefined&&cfg.streamExit!==null&&String(cfg.streamExit)!==''){
+        if(/^\d{1,5}$/.test(String(cfg.streamExit))){
+            out.capture.streamExit=Number(cfg.streamExit);
+            streamExitOk=(out.capture.streamExit===0);
+        }else{
+            out.capture.streamExit=String(cfg.streamExit);
+            streamExitOk=false;
+        }
+    }
+    var streamQuiescedOk=true;
+    if(cfg.streamQuiesced!==undefined&&cfg.streamQuiesced!==null&&String(cfg.streamQuiesced)!==''){
+        streamQuiescedOk=(cfg.streamQuiesced===true||cfg.streamQuiesced==='true'||cfg.streamQuiesced==='yes');
+        out.capture.streamQuiesced=streamQuiescedOk;
+    }
     var stages=['prepared','fileRead','fileReadFailed','handshake','handshakeTimeout','renderStarted','rendered','rendererFailed','renderUnverified','sourceMode'];
     var re=/^FluxQuickLookStage schema=2 token=([A-F0-9-]{36}) version=([A-Za-z0-9._-]{1,64}) build=([A-Za-z0-9._-]{1,32}) attempt=([A-F0-9-]{36}) context=(compact|quicklook|unknown) stage=([A-Za-z]+) error=(none|NSCocoaErrorDomain|NSPOSIXErrorDomain|NSURLErrorDomain|WKErrorDomain|other) code=(-?\d{1,10})$/;
     records.slice(0,1000).forEach(function(e){
@@ -85,32 +100,55 @@ function run(args){
         var target=m[1]===cfg.selfToken?out.selfTest:m[1]===cfg.finderToken?out.finder:null;
         if(!target)return;
         if(canonical(e.processImagePath)!==canonical(cfg.expectedExecutable)||m[2]!==cfg.version||m[3]!==cfg.build){target.identityMismatches++;return;}
-        var verifiedStatus=m[6]==='rendered'?'rendered':m[6]==='renderUnverified'?'render-unverified':/Failed$|Timeout$/.test(m[6])?'explicit-failure':'unconfirmed';
+        var verifiedStatus=m[6]==='rendered'?'rendered':m[6]==='renderUnverified'?'render-unverified':m[6]==='sourceMode'?'source-mode':/Failed$|Timeout$/.test(m[6])?'explicit-failure':'unconfirmed';
         target.lastStage=m[6];target.status=verifiedStatus;
         var attempt=target.attempts.filter(function(a){return a.id===m[4];})[0];
-        if(!attempt && target.attempts.length<20){attempt={id:m[4],contexts:[]};target.attempts.push(attempt);}
+        if(!attempt && target.attempts.length<20){attempt={id:m[4],contexts:[],terminalOutcomes:[],outOfOrder:false};target.attempts.push(attempt);}
         if(attempt){
             if(attempt.contexts.indexOf(m[5])<0)attempt.contexts.push(m[5]);
             attempt.context=attempt.contexts.length===1?attempt.contexts[0]:'mixed';
             attempt.lastStage=m[6];
-            attempt.status=verifiedStatus;
+            if(verifiedStatus!=='unconfirmed'){
+                if(attempt.terminalOutcomes.indexOf(verifiedStatus)<0){
+                    attempt.terminalOutcomes.push(verifiedStatus);
+                }
+            }else if(attempt.terminalOutcomes.length>0){
+                // A non-terminal lifecycle stage arriving after a terminal stage on the same attempt
+                // indicates out-of-order delivery or restarted attempt; never claim rendered (B22-43).
+                attempt.outOfOrder=true;
+            }
+            attempt.status=attempt.terminalOutcomes.length>1?'conflicting-terminal-events':(attempt.outOfOrder?'unresolved-order':(attempt.terminalOutcomes.length===1?attempt.terminalOutcomes[0]:'unconfirmed'));
         }
         else out.capture.eventLimitReached=true;
         if(target.events.length<80)target.events.push({attempt:m[4],context:m[5],stage:m[6],errorDomain:m[7],errorCode:Number(m[8]),pid:Number.isInteger(e.processID)&&e.processID>0?e.processID:null});
         else out.capture.eventLimitReached=true;
     });
-    // B18-24: Derive aggregate identity verdict and status deterministically AFTER all events
-    // so log arrival order never flips `status` between `rendered` and `identity-mismatch`!
+    // B18-24 & B22-43: Derive aggregate identity & terminal-outcome verdicts deterministically AFTER
+    // all events so arrival order never flips `status` or hides conflicting terminal stages!
     [out.selfTest,out.finder].forEach(function(t){
+        t.attempts.forEach(function(a){
+            if(a.terminalOutcomes&&a.terminalOutcomes.length>1){
+                a.terminalOutcomes.sort();
+                a.status='conflicting-terminal-events';
+            }else if(a.outOfOrder){
+                a.status='unresolved-order';
+            }else if(a.terminalOutcomes&&a.terminalOutcomes.length===1){
+                a.status=a.terminalOutcomes[0];
+            }else{
+                a.status='unconfirmed';
+            }
+        });
         if(t.identityMismatches>0){
             t.identityStatus=t.attempts.length>0?'mixed-identity':'identity-mismatch';
             t.status=t.identityStatus;
         }else{
             t.identityStatus=t.attempts.length>0?'verified':'none';
             if(t.attempts.length>1)t.status='multiple-attempts';
+            else if(t.attempts.length===1)t.status=t.attempts[0].status;
+            else t.status='unconfirmed';
         }
     });
-    var streamComplete=!out.capture.eventLimitReached&&input.state==='read'&&(out.capture.stream==='completed'||out.capture.stream==='stopped');
+    var streamComplete=!out.capture.eventLimitReached&&input.state==='read'&&(out.capture.stream==='completed'||out.capture.stream==='stopped')&&streamExitOk&&streamQuiescedOk;
     if(!streamComplete){
         [out.selfTest,out.finder].forEach(function(t){if(t.status==='rendered')t.status='unconfirmed-incomplete-capture';});
     }
@@ -122,6 +160,8 @@ function run(args){
     var fullAttempts=out.finder.attempts.filter(function(a){return a.contexts&&a.contexts.length===1&&a.contexts[0]==='quicklook';});
     var compactAttempts=out.finder.attempts.filter(function(a){return a.contexts&&a.contexts.length===1&&a.contexts[0]==='compact';});
     var mixedContextAttempts=out.finder.attempts.filter(function(a){return a.contexts&&a.contexts.length>1;});
+    var conflictingAttempts=out.finder.attempts.filter(function(a){return a.status==='conflicting-terminal-events';});
+    var outOfOrderAttempts=out.finder.attempts.filter(function(a){return a.status==='unresolved-order';});
     if(!correlationCaptureComplete){
         out.visibleOutcomeCorrelation='uncorrelated-incomplete-capture';
         out.visibleOutcomeMismatch=false;
@@ -130,6 +170,12 @@ function run(args){
         out.visibleOutcomeMismatch=false;
     }else if(out.finder.identityMismatches>0){
         out.visibleOutcomeCorrelation='uncorrelated-identity-mismatch';
+        out.visibleOutcomeMismatch=false;
+    }else if(conflictingAttempts.length>0){
+        out.visibleOutcomeCorrelation='uncorrelated-conflicting-terminal-events';
+        out.visibleOutcomeMismatch=false;
+    }else if(outOfOrderAttempts.length>0){
+        out.visibleOutcomeCorrelation='uncorrelated-unresolved-order';
         out.visibleOutcomeMismatch=false;
     }else if(out.finder.attempts.length===1 && fullAttempts.length===1 && fullAttempts[0].status==='rendered'){
         out.visibleOutcomeCorrelation=negativeObserved?'correlated-mismatch':'correlated';
@@ -411,7 +457,7 @@ wait_bounded_ms(){
      my $fl = fcntl($r, F_GETFL, 0);
      fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
      my $ps_dl = clock_gettime(CLOCK_MONOTONIC) + $ps_budget;
-     my ($reaped, $eof, $out) = (0, 0, "");
+     my ($reaped, $eof, $out, $ps_status) = (0, 0, "", 1 << 8);
      while (!$reaped || !$eof) {
       last if $int_hit;
       my $ps_rem = $ps_dl - clock_gettime(CLOCK_MONOTONIC);
@@ -432,7 +478,8 @@ wait_bounded_ms(){
       }
       if (!$reaped) {
        my $wp = waitpid($ps_pid, WNOHANG);
-       if ($wp == $ps_pid || $wp < 0) { $reaped = 1; }
+       if ($wp == $ps_pid) { $ps_status = $?; $reaped = 1; }
+       elsif ($wp < 0) { $ps_status = 1 << 8; $reaped = 1; }
       }
      }
      if (!$reaped || !$eof || $int_hit) {
@@ -443,16 +490,17 @@ wait_bounded_ms(){
        if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
        sleep 0.01;
       }
-     } else {
+     } elsif ($ps_status == 0) {
+      # B22-41: Accept zombie state ONLY from a zero-exit, complete, well-formed ps status token.
       $out =~ s/\s+//g;
-      $stat = $out;
+      $stat = $out if $out =~ /\AZ[A-Za-z+<Ls]*\z/;
      }
     }
     $ps_pid = undef;
     close($r);
    }
    exit $int_hit if $int_hit;
-   exit 0 if length($stat) && substr($stat, 0, 1) eq "Z";
+   exit 0 if length($stat);
    $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
    exit 124 if $rem <= 0;
    my $sl = $rem < 0.2 ? $rem : 0.2;
@@ -776,14 +824,24 @@ start_supervised_bg(){
   }
   POSIX::setpgid($cpid, $cpid);
   my $dl = clock_gettime(CLOCK_MONOTONIC) + $max_life;
-  my ($reaped, $st) = (0, 0);
+  my $quiesced_file = $stop_file . ".quiesced";
+  my ($reaped, $st, $stop_trigger) = (0, 0, "");
   while (!$reaped) {
    my $wp = waitpid($cpid, WNOHANG);
    if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
    if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
-   if ($stop_req || -e $stop_file || getppid() != $orig_ppid || clock_gettime(CLOCK_MONOTONIC) >= $dl) { last; }
+   if (-e $stop_file) { $stop_trigger = "stop-file"; last; }
+   if ($stop_req) { $stop_trigger = "signal"; last; }
+   if (getppid() != $orig_ppid) { $stop_trigger = "parent-lost"; last; }
+   if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $stop_trigger = "timeout"; last; }
    sleep 0.05;
   }
+  my $write_quiesced = sub {
+   if (open(my $qfh, ">", $quiesced_file)) {
+    print $qfh "quiesced=true\n";
+    close($qfh);
+   }
+  };
   if (!$reaped) {
    kill("TERM", -$cpid); kill("TERM", $cpid);
    my $td = clock_gettime(CLOCK_MONOTONIC) + 1.0;
@@ -808,7 +866,10 @@ start_supervised_bg(){
     }
    }
    exit 125 if !$reaped || kill(0, -$cpid);
-   exit 0;
+   $write_quiesced->();
+   exit 0 if $stop_trigger eq "stop-file";
+   exit 124 if $stop_trigger eq "timeout";
+   exit 143;
   }
   # B21-19: Always check same-group descendants after leader exits early, draining with bounded
   # TERM -> KILL waits and exiting 125 if cleanup cannot confirm group quiescence!
@@ -827,6 +888,7 @@ start_supervised_bg(){
    }
    exit 125 if kill(0, -$cpid);
   }
+  $write_quiesced->();
   exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
  ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "$@" &
 }
@@ -972,41 +1034,67 @@ finish(){
  if [ -n "$samples_pid" ];then
   sample_state=stopped;kill -0 "$samples_pid" 2>/dev/null || sample_state=exited-early
   : > "$raw/samples.stop"
-  [ -n "$samples_lstart" ] && stop_tree "$samples_pid" "$samples_lstart" "$$"
-  wait_bounded "$samples_pid" 15 || :
+  # B22-40: Wait the supervisor's full drain window (TERM 1.0s + KILL 1.5s + margin = 3.5s) before
+  # escalating to stop_tree so the supervisor finishes draining its owned process group!
+  wait_bounded_ms "$samples_pid" 3500 || :
+  if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+   [ -n "$samples_lstart" ] && stop_tree "$samples_pid" "$samples_lstart" "$$"
+   wait_bounded_ms "$samples_pid" 1500 || :
+  fi
   # Separate true cleanup deadline expiration from intentional SIGTERM/SIGKILL exit codes (B8-12).
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
    sample_state=cleanup-timeout
+   printf 'samples-cleanup-unresolved=yes\n' >> "$safe/collection-health.txt"
+  elif [ ! -f "$raw/samples.stop.quiesced" ] || [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+   sample_state=cleanup-unresolved
+   printf 'samples-cleanup-unresolved=yes\n' >> "$safe/collection-health.txt"
   elif [ "$sample_state" = exited-early ] && [ "$WAIT_EXIT_CODE" != 0 ]; then
    sample_state=exited-error
   fi
   samples_pid=;samples_lstart=
   printf 'process-sampling=%s\n' "$sample_state" >> "$safe/collection-health.txt"
  fi
+ local stream_exit="" stream_quiesced="no"
  if [ -n "$stream_pid" ];then
   if kill -0 "$stream_pid" 2>/dev/null;then
    : > "$raw/stream.stop"
-   [ -n "$stream_lstart" ] && stop_tree "$stream_pid" "$stream_lstart" "$$"
    stream_state=stopped
   else
    stream_state=exited-early
   fi
-  wait_bounded "$stream_pid" 15 || :
+  # B22-40: Give the supervisor its full group drain window (3.5s) before stop_tree escalation!
+  wait_bounded_ms "$stream_pid" 3500 || :
+  if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+   [ -n "$stream_lstart" ] && stop_tree "$stream_pid" "$stream_lstart" "$$"
+   wait_bounded_ms "$stream_pid" 1500 || :
+  fi
   stream_exit="$WAIT_EXIT_CODE"
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
    stream_exit=124
    stream_state=unavailable
-   printf 'stream-cleanup-timeout=yes\n' >> "$safe/collection-health.txt"
+   stream_quiesced="no"
+   printf 'stream-cleanup-timeout=yes\nstream-cleanup-unresolved=yes\n' >> "$safe/collection-health.txt"
+  elif [ -f "$raw/stream.stop.quiesced" ] && [ "$stream_exit" != 125 ]; then
+   stream_quiesced="yes"
+  else
+   stream_quiesced="no"
+   stream_state=unavailable
+   printf 'stream-cleanup-unresolved=yes\n' >> "$safe/collection-health.txt"
   fi
   stream_pid=;stream_lstart=
-  if [ "$stream_state" = exited-early ] && [ "$stream_exit" != 0 ];then stream_state=unavailable;fi
-  [ "$stream_exit" != 153 ] || stream_state=output-limit
-  printf 'stream exit=%s\n' "$stream_exit" >> "$safe/collection-health.txt"
+  # B22-42: Require confirmed zero supervisor exit AND quiescence receipt for complete capture;
+  # propagate nonzero supervisor exits (e.g. 125, 124, 143, or child failure) into stream_state & config!
+  if [ "$stream_exit" = 153 ]; then
+   stream_state=output-limit
+  elif [ "$stream_exit" != 0 ]; then
+   stream_state=unavailable
+  fi
+  printf 'stream exit=%s quiesced=%s\n' "$stream_exit" "$stream_quiesced" >> "$safe/collection-health.txt"
  fi
  [ -f "$raw/events.jsonl" ] || : > "$raw/events.jsonl"
  bytes=$(/usr/bin/stat -f %z "$raw/events.jsonl" 2>/dev/null || echo 0)
  [ "$bytes" -lt 4194304 ] || stream_state=output-limit
- capture config 8 /usr/bin/osascript -l JavaScript -e 'function run(a){return JSON.stringify({expectedExecutable:a[0],version:a[1],build:a[2],selfToken:a[3],finderToken:a[4],observed:a[5],stream:a[6],selfTest:a[7],baselinePath:a[8],samplesPath:a[9],macOS:a[10],architecture:a[11],baselineState:a[12],baselineExit:a[13]});}' "$ext" "$version" "$build" "$self_token" "$finder_token" "$observed" "$stream_state" "$self_state" "$raw/baseline.txt" "$raw/processes.txt" "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/uname -m)" "$baseline_state" "$baseline_exit" || :
+ capture config 8 /usr/bin/osascript -l JavaScript -e 'function run(a){return JSON.stringify({expectedExecutable:a[0],version:a[1],build:a[2],selfToken:a[3],finderToken:a[4],observed:a[5],stream:a[6],selfTest:a[7],baselinePath:a[8],samplesPath:a[9],macOS:a[10],architecture:a[11],baselineState:a[12],baselineExit:a[13],streamExit:a[14],streamQuiesced:a[15]});}' "$ext" "$version" "$build" "$self_token" "$finder_token" "$observed" "$stream_state" "$self_state" "$raw/baseline.txt" "$raw/processes.txt" "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/uname -m)" "$baseline_state" "$baseline_exit" "$stream_exit" "$stream_quiesced" || :
  if capture summary 10 /bin/bash "$0" --summarize "$raw/events.jsonl" "$raw/config.txt";then
   /bin/cp "$raw/summary.txt" "$safe/report.json"
  else

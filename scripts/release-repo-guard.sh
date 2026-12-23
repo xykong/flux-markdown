@@ -22,17 +22,58 @@ resolve_canonical_release_repo() {
 }
 
 # Bounded hdiutil runner: executes hdiutil in its own process group with a strict monotonic
-# timeout, HUP/INT/TERM interception from before launch through reaping, and verified PGID
-# quiescence so an interrupted or stalled disk utility never outlives cleanup (B16-06, B17-02, B18-09).
+# timeout or absolute monotonic deadline (`--deadline <mono>`), HUP/INT/TERM interception from
+# before launch through reaping, and verified PGID quiescence so an interrupted, stalled, or
+# surviving disk utility group never masquerades as success (B16-06, B17-02, B18-09, B22-20, B22-21).
 _run_bounded_hdiutil() {
-    local timeout_secs="$1"
-    shift
-    python3 - "$timeout_secs" "$@" <<'PY_HDIUTIL'
+    local mode="relative"
+    local deadline_arg=""
+    local timeout_secs=""
+    if [ "${1:-}" = "--deadline" ]; then
+        mode="deadline"
+        deadline_arg="$2"
+        timeout_secs="$3"
+        shift 3
+    else
+        timeout_secs="$1"
+        shift
+    fi
+    python3 - "$mode" "$deadline_arg" "$timeout_secs" "$@" <<'PY_HDIUTIL'
 from __future__ import annotations
-import errno, os, signal, subprocess, sys, time
+import errno, math, os, signal, subprocess, sys, time
 
-timeout = max(0.05, float(sys.argv[1]))
-argv = sys.argv[2:]
+mode, dl_raw, cap_raw = sys.argv[1:4]
+argv = sys.argv[4:]
+
+def _parse_finite_positive(raw: str, label: str, max_val: float = 3600.0) -> float:
+    try:
+        v = float(raw)
+    except ValueError:
+        sys.stderr.write(f"❌ Invalid {label}: {raw!r} (expected finite positive number <= {max_val:g})\n")
+        raise SystemExit(2)
+    if not math.isfinite(v) or v <= 0 or v > max_val:
+        sys.stderr.write(f"❌ Out-of-range {label}: {raw!r} (expected finite positive number <= {max_val:g})\n")
+        raise SystemExit(2)
+    return v
+
+cap_secs = _parse_finite_positive(cap_raw, "hdiutil command timeout")
+if mode == "deadline":
+    try:
+        abs_dl = float(dl_raw)
+    except ValueError:
+        sys.stderr.write(f"❌ Invalid monotonic deadline: {dl_raw!r}\n")
+        raise SystemExit(2)
+    if not math.isfinite(abs_dl):
+        sys.stderr.write(f"❌ Non-finite monotonic deadline: {dl_raw!r}\n")
+        raise SystemExit(2)
+    # B22-21: Recheck remaining budget right before spawn without 50ms inflation!
+    rem_before_spawn = abs_dl - time.monotonic()
+    if rem_before_spawn <= 0:
+        raise SystemExit(124)
+    timeout = min(cap_secs, rem_before_spawn)
+else:
+    abs_dl = time.monotonic() + cap_secs
+    timeout = cap_secs
 
 
 class _InterruptedSignal(BaseException):
@@ -109,6 +150,8 @@ def _quiesce_group(proc: subprocess.Popen) -> bool:
 
 proc: subprocess.Popen | None = None
 try:
+    if mode == "deadline" and time.monotonic() >= abs_dl:
+        raise SystemExit(124)
     _launching = True
     proc = subprocess.Popen(
         argv,
@@ -119,7 +162,21 @@ try:
     _launching = False
     if _deferred_sig is not None:
         raise _InterruptedSignal(_deferred_sig)
-    out, _ = proc.communicate(timeout=timeout)
+    rem_comm = min(timeout, abs_dl - time.monotonic())
+    if rem_comm <= 0:
+        quiesced = _quiesce_group(proc)
+        raise SystemExit(124 if quiesced else 125)
+    out, _ = proc.communicate(timeout=rem_comm)
+    # B22-20: Verify complete process-group quiescence BEFORE returning leader status;
+    # if surviving descendants cannot be quiesced, return 125 (unresolved), NEVER 0!
+    if _group_alive(proc.pid):
+        nat_dl = time.monotonic() + min(0.15, max(0.0, abs_dl - time.monotonic()))
+        while _group_alive(proc.pid) and time.monotonic() < nat_dl:
+            time.sleep(0.02)
+        if _group_alive(proc.pid):
+            quiesced = _quiesce_group(proc)
+            if not quiesced:
+                raise SystemExit(125)
     if out:
         sys.stdout.buffer.write(out)
         sys.stdout.buffer.flush()
@@ -134,9 +191,11 @@ except _InterruptedSignal as sig_exc:
         if not quiesced:
             raise SystemExit(125)
     raise SystemExit(128 + sig_exc.signum)
-except BaseException:
-    if proc is not None and (proc.poll() is None or _group_alive(proc.pid)):
-        _quiesce_group(proc)
+except BaseException as exc:
+    if not isinstance(exc, SystemExit):
+        if proc is not None and (proc.poll() is None or _group_alive(proc.pid)):
+            if not _quiesce_group(proc):
+                raise SystemExit(125)
     raise
 PY_HDIUTIL
 }
@@ -190,21 +249,43 @@ _hdiutil_remaining_budget() {
     local deadline_mono="${1:-}"
     local cmd_cap="${2:-${FLUX_HDIUTIL_CMD_TIMEOUT:-30}}"
     python3 - "$deadline_mono" "$cmd_cap" <<'PY_REM'
-import sys, time
+import math, sys, time
 dl_raw, cap_raw = sys.argv[1:3]
-cap = max(0.1, float(cap_raw))
+try:
+    cap = float(cap_raw)
+except ValueError:
+    raise SystemExit(2)
+if not math.isfinite(cap) or cap <= 0 or cap > 3600.0:
+    raise SystemExit(2)
 if not dl_raw:
-    print(f"{cap:.3f}")
+    print(f"{cap:.6f}")
     raise SystemExit(0)
-rem = float(dl_raw) - time.monotonic()
+try:
+    dl = float(dl_raw)
+except ValueError:
+    raise SystemExit(2)
+if not math.isfinite(dl):
+    raise SystemExit(2)
+rem = dl - time.monotonic()
 if rem <= 0:
     raise SystemExit(1)
-print(f"{min(cap, rem):.3f}")
+print(f"{min(cap, rem):.6f}")
 PY_REM
 }
 
-# Query actual attachment state for a DMG mountpoint AND/OR backing image device (B13-19, B15-16, B16-06):
-# Prints one of: absent | not-attached | attached | unknown
+_run_hdiutil_with_deadline() {
+    local deadline_mono="${1:-}"
+    local cmd_cap="${2:-${FLUX_HDIUTIL_CMD_TIMEOUT:-30}}"
+    shift 2
+    if [ -n "$deadline_mono" ]; then
+        _run_bounded_hdiutil --deadline "$deadline_mono" "$cmd_cap" "$@"
+    else
+        _run_bounded_hdiutil "$cmd_cap" "$@"
+    fi
+}
+
+# Query actual attachment state for a DMG mountpoint AND/OR backing image device (B13-19, B15-16, B16-06, B22-20):
+# Prints one of: absent | not-attached | attached | unknown | unresolved
 # Inspects hdiutil info -plist under a finite deadline by backing image path and device entries
 # INDEPENDENTLY of whether mount_point exists, so an unmounted-but-still-attached disk device is detected!
 _query_dmg_mount_state() {
@@ -216,13 +297,12 @@ _query_dmg_mount_state() {
         printf 'absent\n'
         return 0
     fi
-    local cmd_budget=""
-    if ! cmd_budget=$(_hdiutil_remaining_budget "$deadline_mono" "${FLUX_HDIUTIL_CMD_TIMEOUT:-30}"); then
-        printf 'unknown\n'
+    local info_plist="" info_rc=0
+    info_plist=$(_run_hdiutil_with_deadline "$deadline_mono" "${FLUX_HDIUTIL_CMD_TIMEOUT:-30}" hdiutil info -plist) || info_rc=$?
+    if [ "$info_rc" -eq 125 ]; then
+        printf 'unresolved\n'
         return 0
     fi
-    local info_plist="" info_rc=0
-    info_plist=$(_run_bounded_hdiutil "$cmd_budget" hdiutil info -plist) || info_rc=$?
     if [ "$info_rc" -eq 124 ]; then
         printf 'unknown\n'
         return 0
@@ -336,12 +416,11 @@ _list_owned_dmg_devices() {
     local backing_image="${2:-}"
     local captured_dev="${3:-}"
     local deadline_mono="${4:-}"
-    local cmd_budget=""
-    if ! cmd_budget=$(_hdiutil_remaining_budget "$deadline_mono" "${FLUX_HDIUTIL_CMD_TIMEOUT:-30}"); then
-        return 0
-    fi
     local info_plist="" info_rc=0
-    info_plist=$(_run_bounded_hdiutil "$cmd_budget" hdiutil info -plist) || info_rc=$?
+    info_plist=$(_run_hdiutil_with_deadline "$deadline_mono" "${FLUX_HDIUTIL_CMD_TIMEOUT:-30}" hdiutil info -plist) || info_rc=$?
+    if [ "$info_rc" -eq 125 ]; then
+        return 125
+    fi
     [ "$info_rc" -eq 0 ] || return 0
     python3 - "$mount_point" "$backing_image" "$captured_dev" "$info_plist" <<'PY_LIST_DEVS'
 import os, plistlib, sys
@@ -406,13 +485,12 @@ _verify_dmg_target_ownership() {
     local backing_image="${3:-}"
     local captured_dev="${4:-}"
     local deadline_mono="${5:-}"
-    local cmd_budget=""
-    if ! cmd_budget=$(_hdiutil_remaining_budget "$deadline_mono" "${FLUX_HDIUTIL_CMD_TIMEOUT:-15}"); then
-        printf 'unknown\n'
+    local info_plist="" info_rc=0
+    info_plist=$(_run_hdiutil_with_deadline "$deadline_mono" "${FLUX_HDIUTIL_CMD_TIMEOUT:-15}" hdiutil info -plist) || info_rc=$?
+    if [ "$info_rc" -eq 125 ]; then
+        printf 'unresolved\n'
         return 0
     fi
-    local info_plist="" info_rc=0
-    info_plist=$(_run_bounded_hdiutil "$cmd_budget" hdiutil info -plist) || info_rc=$?
     if [ "$info_rc" -ne 0 ]; then
         printf 'unknown\n'
         return 0
@@ -485,19 +563,39 @@ detach_dmg_mount_verified() {
     local mount_point="${1:-}"
     local backing_image="${2:-}"
     local captured_dev="${3:-}"
-    if [ -z "$mount_point" ] && [ -z "$backing_image" ] && [ -z "$captured_dev" ]; then
-        return 0
-    fi
     local total_budget="${FLUX_DMG_DETACH_BUDGET:-45}"
     local cmd_cap="${FLUX_HDIUTIL_CMD_TIMEOUT:-15}"
     local deadline_mono=""
-    deadline_mono=$(python3 - "$total_budget" <<'PY_DL'
-import sys, time
-print(f"{time.monotonic() + max(0.2, float(sys.argv[1])):.6f}")
+    # B22-21: Strictly validate finite positive bounds for BOTH budget and per-command timeout
+    # BEFORE any early return so invalid configuration never silently passes!
+    if ! deadline_mono=$(python3 - "$total_budget" "$cmd_cap" <<'PY_DL'
+import math, sys, time
+try:
+    b = float(sys.argv[1])
+    c = float(sys.argv[2])
+except ValueError:
+    sys.stderr.write("❌ Invalid non-numeric FLUX_DMG_DETACH_BUDGET or FLUX_HDIUTIL_CMD_TIMEOUT.\n")
+    raise SystemExit(2)
+if not math.isfinite(b) or b <= 0 or b > 3600.0:
+    sys.stderr.write(f"❌ Invalid FLUX_DMG_DETACH_BUDGET: {sys.argv[1]!r} (expected finite positive number <= 3600).\n")
+    raise SystemExit(2)
+if not math.isfinite(c) or c <= 0 or c > 3600.0:
+    sys.stderr.write(f"❌ Invalid FLUX_HDIUTIL_CMD_TIMEOUT: {sys.argv[2]!r} (expected finite positive number <= 3600).\n")
+    raise SystemExit(2)
+print(f"{time.monotonic() + b:.6f}")
 PY_DL
-    )
+    ); then
+        return 2
+    fi
+    if [ -z "$mount_point" ] && [ -z "$backing_image" ] && [ -z "$captured_dev" ]; then
+        return 0
+    fi
     local state
     state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+    if [ "$state" = "unresolved" ]; then
+        echo "⚠️  hdiutil process group remained unresolved while querying DMG attachment state for ${mount_point:-$backing_image}; preserving backing image ${backing_image:-$mount_point}." >&2
+        return 125
+    fi
     if [ "$state" = "absent" ]; then
         return 0
     fi
@@ -525,13 +623,23 @@ PY_DL
     if [ -n "$mount_point" ] && [ -e "$mount_point" ]; then
         detach_targets+=("$mount_point")
     fi
+    local owned_devs_out="" list_rc=0
+    owned_devs_out=$(_list_owned_dmg_devices "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono") || list_rc=$?
+    if [ "$list_rc" -eq 125 ]; then
+        echo "⚠️  hdiutil process group remained unresolved while listing DMG devices; preserving backing image ${backing_image:-$mount_point}." >&2
+        return 125
+    fi
     local owned_dev=""
     while IFS= read -r owned_dev; do
         [ -n "$owned_dev" ] && detach_targets+=("$owned_dev")
-    done < <(_list_owned_dmg_devices "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+    done <<< "$owned_devs_out"
     if [ "${#detach_targets[@]}" -eq 0 ] && [ -n "$captured_dev" ] && [ -z "$backing_image" ]; then
         local cap_own=""
         cap_own=$(_verify_dmg_target_ownership "$captured_dev" "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+        if [ "$cap_own" = "unresolved" ]; then
+            echo "⚠️  hdiutil process group remained unresolved while verifying device ownership; preserving backing image ${backing_image:-$mount_point}." >&2
+            return 125
+        fi
         if [ "$cap_own" = "owned" ]; then
             detach_targets+=("$captured_dev")
         fi
@@ -541,22 +649,26 @@ PY_DL
         return 1
     fi
 
-    local target="" attempt=1 step_budget="" detach_rc=0 own_state=""
+    local target="" attempt=1 detach_rc=0 own_state="" sleep_secs=""
     for target in "${detach_targets[@]}"; do
         attempt=1
         while [ "$attempt" -le 5 ]; do
             own_state=$(_verify_dmg_target_ownership "$target" "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
-            if [ "$own_state" = "not-owned" ]; then
+            if [ "$own_state" = "unresolved" ]; then
+                echo "⚠️  hdiutil process group remained unresolved while revalidating $target; stopping and preserving backing image." >&2
+                return 125
+            elif [ "$own_state" = "not-owned" ]; then
                 break
             elif [ "$own_state" = "unknown" ]; then
                 echo "⚠️  Lost verifiable ownership inventory while detaching $target; stopping without forced detach." >&2
                 break 2
             fi
-            if ! step_budget=$(_hdiutil_remaining_budget "$deadline_mono" "$cmd_cap"); then
-                break 2
-            fi
             detach_rc=0
-            _run_bounded_hdiutil "$step_budget" hdiutil detach "$target" -quiet >/dev/null || detach_rc=$?
+            _run_hdiutil_with_deadline "$deadline_mono" "$cmd_cap" hdiutil detach "$target" -quiet >/dev/null || detach_rc=$?
+            if [ "$detach_rc" -eq 125 ]; then
+                echo "⚠️  hdiutil detach left an unresolved utility group for $target; stopping retries and preserving backing image." >&2
+                return 125
+            fi
             if [ "$detach_rc" -eq 0 ]; then
                 break
             fi
@@ -564,14 +676,19 @@ PY_DL
                 echo "⚠️  hdiutil detach timed out for $target; reaped utility subprocess." >&2
                 break
             fi
-            if ! _hdiutil_remaining_budget "$deadline_mono" "$cmd_cap" >/dev/null; then
+            # B22-21: Cap retry sleep strictly to remaining deadline budget (never sleep past budget!).
+            if ! sleep_secs=$(_hdiutil_remaining_budget "$deadline_mono" "0.4"); then
                 break 2
             fi
-            sleep 0.4
+            python3 -c 'import sys, time; s = float(sys.argv[1]); time.sleep(s) if s > 0 else None' "$sleep_secs"
             attempt=$((attempt + 1))
         done
         local mid_state
         mid_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+        if [ "$mid_state" = "unresolved" ]; then
+            echo "⚠️  hdiutil process group remained unresolved after detach of $target; preserving backing image." >&2
+            return 125
+        fi
         if [ "$mid_state" = "absent" ] || [ "$mid_state" = "not-attached" ]; then
             break
         fi
@@ -580,6 +697,10 @@ PY_DL
         fi
         # B19-04 (P1): Revalidate ownership of THIS exact target right before `-force`!
         own_state=$(_verify_dmg_target_ownership "$target" "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+        if [ "$own_state" = "unresolved" ]; then
+            echo "⚠️  hdiutil process group remained unresolved before forced detach of $target; preserving backing image." >&2
+            return 125
+        fi
         if [ "$own_state" != "owned" ]; then
             if [ "$own_state" = "unknown" ]; then
                 echo "⚠️  Could not revalidate ownership of $target before forced detach; stopping." >&2
@@ -587,15 +708,20 @@ PY_DL
             fi
             continue
         fi
-        if ! step_budget=$(_hdiutil_remaining_budget "$deadline_mono" "$cmd_cap"); then
-            break
-        fi
         detach_rc=0
-        _run_bounded_hdiutil "$step_budget" hdiutil detach -force "$target" -quiet >/dev/null || detach_rc=$?
+        _run_hdiutil_with_deadline "$deadline_mono" "$cmd_cap" hdiutil detach -force "$target" -quiet >/dev/null || detach_rc=$?
+        if [ "$detach_rc" -eq 125 ]; then
+            echo "⚠️  hdiutil detach -force left an unresolved utility group for $target; stopping retries and preserving backing image." >&2
+            return 125
+        fi
         if [ "$detach_rc" -eq 124 ]; then
             echo "⚠️  hdiutil detach -force timed out for $target; reaped utility subprocess." >&2
         fi
         mid_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+        if [ "$mid_state" = "unresolved" ]; then
+            echo "⚠️  hdiutil process group remained unresolved after forced detach of $target; preserving backing image." >&2
+            return 125
+        fi
         if [ "$mid_state" = "absent" ] || [ "$mid_state" = "not-attached" ] || [ "$mid_state" = "unknown" ]; then
             break
         fi
@@ -603,6 +729,10 @@ PY_DL
 
     local post_state
     post_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+    if [ "$post_state" = "unresolved" ]; then
+        echo "⚠️  hdiutil process group remained unresolved during final verification for ${mount_point:-$backing_image}; preserving backing image ${backing_image:-$mount_point}." >&2
+        return 125
+    fi
     if [ "$post_state" = "absent" ]; then
         return 0
     fi

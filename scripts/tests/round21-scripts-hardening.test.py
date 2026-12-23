@@ -239,6 +239,7 @@ def make_layout_matrix_rows() -> list[dict]:
             'documentDirection': ('rtl' if l == 'ar' else 'ltr'),
             'computedDirection': ('rtl' if l == 'ar' else 'ltr'),
             'formulas': 13,
+            'copyControls': (0 if c == 'finder' else 13),
             'localScroll': True,
             'referenceValid': True,
         }
@@ -1345,9 +1346,9 @@ func makeTinted(path: String, bg: (CGFloat, CGFloat, CGFloat), fg: (CGFloat, CGF
     ctx.fill(rect)
     // Always draw real M10 `(1)` source with contrasting color
     ctx.setFillColor(red: fg.0, green: fg.1, blue: fg.2, alpha: 1)
-    ctx.fill(CGRect(x: 174, y: 294, width: 14, height: 14))
+    for dx in [173.0, 179.0, 185.0] { ctx.fill(CGRect(x: dx, y: 294, width: 2, height: 14)) }
     if drawM09 {
-        ctx.fill(CGRect(x: 260, y: 336, width: 200, height: 14))
+        for dx in stride(from: 260.0, through: 440.0, by: 16.0) { ctx.fill(CGRect(x: dx, y: 336, width: 4, height: 14)) }
     }
     ctx.addDestination("eq-target" as CFString, at: CGPoint(x: 392, y: 344))
     ctx.setDestination("eq-target" as CFString, for: CGRect(x: 170, y: 289, width: 24, height: 24))
@@ -1410,15 +1411,16 @@ makeTinted(path: out + "/dark-drawn.pdf", bg: darkBg, fg: (1, 1, 1), drawM09: tr
             for name, labels in (('reference', manifest['labelsExpected']), ('identities', manifest['identityLabelsExpected'])):
                 aux_lines = [f'\\newlabel{{{k}}}{{{{{v}}}{{1}}}}' for k, v in labels.items()]
                 (tmp / f'{name}.aux').write_text('\n'.join(aux_lines) + '\n', encoding='utf-8')
-            clean_log = 'This is XeTeX\nOutput written on reference.pdf (2 pages).\nTranscript written on reference.log.\n'
+            clean_ref_log = 'This is XeTeX\nOutput written on reference.pdf (2 pages).\nTranscript written on reference.log.\n'
+            clean_id_log = 'This is XeTeX\nOutput written on identities.pdf (2 pages).\nTranscript written on identities.log.\n'
             for label, ref_log, expect_ok in (
                 ('empty_log', '', False),
                 ('emergency_stop', '! Emergency stop.\nNo pages of output.\n', False),
                 ('missing_completion_marker', 'This is XeTeX\n(some partial lines without output)\n', False),
-                ('clean_complete', clean_log, True),
+                ('clean_complete', clean_ref_log, True),
             ):
                 (tmp / 'reference.log').write_text(ref_log, encoding='utf-8')
-                (tmp / 'identities.log').write_text(clean_log, encoding='utf-8')
+                (tmp / 'identities.log').write_text(clean_id_log, encoding='utf-8')
                 r_or = subprocess.run(
                     [sys.executable, str(ROOT / 'scripts/research/issue64-math/verify-oracle.py'), str(tmp)],
                     capture_output=True, text=True, timeout=10,

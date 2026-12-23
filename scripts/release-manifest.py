@@ -409,10 +409,12 @@ def main(argv=None) -> int:
     versioned_record = Path(f'build/artifacts/release-manifest-v{version}.json')
     latest_record = Path('build/artifacts/release-manifest.json')
 
-    def parse_commit_flags(flag_args: list[str]) -> tuple[str | None, str | None, str | None]:
+    def parse_commit_flags(flag_args: list[str]) -> tuple[str | None, str | None, str | None, bool, str | None]:
         t_commit = None
         pf_commit = None
         feed_base = None
+        print_snapshot = False
+        expected_manifest_sha = None
         i = 0
         while i < len(flag_args):
             tok = flag_args[i]
@@ -425,17 +427,26 @@ def main(argv=None) -> int:
             elif tok == '--feed-base' and i + 1 < len(flag_args):
                 feed_base = git_text('rev-parse', '--verify', flag_args[i + 1])
                 i += 2
+            elif tok == '--print-snapshot':
+                print_snapshot = True
+                i += 1
+            elif tok == '--expected-manifest-sha256' and i + 1 < len(flag_args):
+                expected_manifest_sha = flag_args[i + 1].strip().lower()
+                if not re.fullmatch(r'[0-9a-f]{64}', expected_manifest_sha):
+                    sys.exit(f'Invalid --expected-manifest-sha256 value: {flag_args[i + 1]!r}')
+                i += 2
             else:
                 sys.exit(
                     'Usage: release-manifest.py write|verify [--target-commit OID] [--history-commit OID] '
-                    '[--portfile-commit OID] [--feed-base OID] | verify-history <tag-commit> [target-commit]'
+                    '[--portfile-commit OID] [--feed-base OID] [--print-snapshot] [--expected-manifest-sha256 SHA] '
+                    '| verify-history <tag-commit> [target-commit]'
                 )
-        return t_commit, pf_commit, feed_base
+        return t_commit, pf_commit, feed_base, print_snapshot, expected_manifest_sha
 
     if args and args[0] == 'write':
-        target_commit, portfile_commit, feed_base = parse_commit_flags(args[1:])
-        if feed_base is not None:
-            sys.exit('--feed-base is only valid with verify')
+        target_commit, portfile_commit, feed_base, print_snapshot, expected_manifest_sha = parse_commit_flags(args[1:])
+        if feed_base is not None or print_snapshot or expected_manifest_sha is not None:
+            sys.exit('--feed-base, --print-snapshot, and --expected-manifest-sha256 are only valid with verify')
         tag_commit = git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
         # B19-10: Whenever a commit-bound `portfile_commit` will be recorded in a newly written
         # manifest (from explicit `--portfile-commit` or `--target-commit`), guarantee it satisfies
@@ -484,33 +495,88 @@ def main(argv=None) -> int:
             verify_post_tag_history(tag_commit, derived_pf, prep_only=True)
             resolved_write_pf = derived_pf
 
-        # Formal manifest creation MUST bind to a verified prep-v<version>.json record (B7-05)
-        # and refuses non-identical overwrite of an existing versioned manifest (B7-01).
-        manifest = build_manifest(
-            version,
-            require_prep=True,
-            target_commit=target_commit,
-            portfile_commit=resolved_write_pf,
-        )
-        if 'portfile_commit' in manifest:
-            verify_post_tag_history(tag_commit, manifest['portfile_commit'], prep_only=True)
-        if versioned_record.is_file():
-            existing = json.loads(versioned_record.read_text(encoding='utf-8'))
-            if existing != manifest:
-                sys.exit(
-                    f'Existing {versioned_record} differs from newly built manifest; '
-                    'refusing to overwrite frozen release evidence'
-                )
-        payload = json.dumps(manifest, indent=2, sort_keys=True) + '\n'
-        _atomic_write_text(versioned_record, payload)
-        _atomic_write_text(latest_record, payload)
+        # B22-13: Acquire an exclusive writer lock BEFORE inspecting versioned or latest records
+        # and publishing, so concurrent direct writes and latest-only frozen records can never
+        # silently overwrite earlier evidence!
+        import fcntl
+        versioned_record.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = versioned_record.parent / '.release-manifest.lock'
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            # Formal manifest creation MUST bind to a verified prep-v<version>.json record (B7-05)
+            # and refuses non-identical overwrite of EITHER an existing versioned manifest OR a
+            # latest-only manifest for the same version (B7-01, B22-13).
+            manifest = build_manifest(
+                version,
+                require_prep=True,
+                target_commit=target_commit,
+                portfile_commit=resolved_write_pf,
+            )
+            if 'portfile_commit' in manifest:
+                verify_post_tag_history(tag_commit, manifest['portfile_commit'], prep_only=True)
+            if versioned_record.is_symlink():
+                sys.exit(f'Refusing symlinked manifest record {versioned_record}')
+            if latest_record.is_symlink():
+                sys.exit(f'Refusing symlinked manifest record {latest_record}')
+            if versioned_record.is_file():
+                existing = json.loads(versioned_record.read_text(encoding='utf-8'))
+                if existing != manifest:
+                    sys.exit(
+                        f'Existing {versioned_record} differs from newly built manifest; '
+                        'refusing to overwrite frozen release evidence'
+                    )
+            if latest_record.is_file():
+                existing_latest = json.loads(latest_record.read_text(encoding='utf-8'))
+                if isinstance(existing_latest, dict) and existing_latest.get('version') == version and existing_latest != manifest:
+                    sys.exit(
+                        f'Existing {latest_record} for v{version} differs from newly built manifest; '
+                        'refusing to overwrite frozen release evidence'
+                    )
+            payload = json.dumps(manifest, indent=2, sort_keys=True) + '\n'
+            if not versioned_record.exists():
+                # Exclusive creation of new versioned manifest via temp + hard-link (O_EXCL semantics).
+                fd_tmp, tmp_name = tempfile.mkstemp(prefix='.release-manifest-', suffix='.tmp', dir=str(versioned_record.parent))
+                try:
+                    with os.fdopen(fd_tmp, 'w', encoding='utf-8') as fh_tmp:
+                        fh_tmp.write(payload)
+                        fh_tmp.flush()
+                        os.fsync(fh_tmp.fileno())
+                    try:
+                        os.link(tmp_name, versioned_record)
+                    except FileExistsError:
+                        existing = json.loads(versioned_record.read_text(encoding='utf-8'))
+                        if existing != manifest:
+                            sys.exit(
+                                f'Existing {versioned_record} differs from newly built manifest; '
+                                'refusing to overwrite frozen release evidence'
+                            )
+                finally:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+            _atomic_write_text(latest_record, payload)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
         return 0
     if args and args[0] == 'verify':
-        target_commit, portfile_commit, feed_base = parse_commit_flags(args[1:])
+        target_commit, portfile_commit, feed_base, print_snapshot, expected_manifest_sha = parse_commit_flags(args[1:])
         record = versioned_record if versioned_record.is_file() else latest_record
-        if not record.is_file():
+        if not record.is_file() or record.is_symlink():
             sys.exit(f'Missing {versioned_record} (and {latest_record})')
-        stored = json.loads(record.read_text(encoding='utf-8'))
+        # B22-31: Read raw manifest bytes ONCE and reuse exact digest + parsed dict everywhere!
+        raw_record_bytes = record.read_bytes()
+        record_sha256 = hashlib.sha256(raw_record_bytes).hexdigest()
+        if expected_manifest_sha and record_sha256 != expected_manifest_sha:
+            sys.exit(
+                f'Manifest {record} bytes changed (expected sha256={expected_manifest_sha}, '
+                f'got {record_sha256}); refusing publication'
+            )
+        stored = json.loads(raw_record_bytes.decode('utf-8'))
         require_prep = ('prep_notes_sha256' in stored) or ('prep_changelog_sha256' in stored)
         stored_dmg_path = stored.get('dmg_path')
         if not stored_dmg_path:
@@ -522,11 +588,23 @@ def main(argv=None) -> int:
         effective_target_commit = target_commit
         resolved_pf_commit = portfile_commit
         if resolved_pf_commit is not None:
-            # B21-10: Apply the same preparation history and ancestry checks to explicit
-            # `--portfile-commit` verification inputs as the write and implicit paths
-            # (preserving the separately verified `--feed-base` recovery mode when given).
+            # B21-10 & B22-15: Apply preparation history AND ancestry checks consistently whether
+            # --feed-base is absent OR supplied (explicit --portfile-commit + --feed-base MUST verify
+            # feed-base ancestry and agree with _resolve_portfile_commit_for_feed_only!).
             verify_post_tag_history(tag_commit, resolved_pf_commit, prep_only=True)
-            if feed_base is None:
+            if feed_base is not None:
+                if subprocess.run(['git', 'merge-base', '--is-ancestor', resolved_pf_commit, feed_base]).returncode != 0:
+                    sys.exit(
+                        f'Explicit --portfile-commit {resolved_pf_commit[:12]} is not an ancestor of '
+                        f'--feed-base {feed_base[:12]}; refusing manifest verification'
+                    )
+                expected_feed_pf = _resolve_portfile_commit_for_feed_only(tag_commit, feed_base, stored)
+                if resolved_pf_commit != expected_feed_pf:
+                    sys.exit(
+                        f'Explicit --portfile-commit {resolved_pf_commit[:12]} disagrees with resolved '
+                        f'feed-base Portfile commit {expected_feed_pf[:12]}; refusing manifest verification'
+                    )
+            else:
                 head_bound = effective_target_commit or git_text('rev-parse', 'HEAD')
                 if subprocess.run(['git', 'merge-base', '--is-ancestor', resolved_pf_commit, head_bound]).returncode != 0:
                     sys.exit(
@@ -576,10 +654,17 @@ def main(argv=None) -> int:
             latest_stored = json.loads(latest_record.read_text(encoding='utf-8'))
             if latest_stored.get('version') == version and latest_stored != manifest:
                 sys.exit('Shared release-manifest.json disagrees with versioned manifest')
+        if print_snapshot:
+            print(json.dumps({
+                'manifest_path': str(record),
+                'manifest_sha256': record_sha256,
+                'manifest': stored,
+            }, sort_keys=True))
         return 0
     sys.exit(
         'Usage: release-manifest.py write|verify [--target-commit OID] [--history-commit OID] '
-        '[--portfile-commit OID] [--feed-base OID] | verify-history <tag-commit> [target-commit]'
+        '[--portfile-commit OID] [--feed-base OID] [--print-snapshot] [--expected-manifest-sha256 SHA] '
+        '| verify-history <tag-commit> [target-commit]'
     )
 
 

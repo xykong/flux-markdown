@@ -48,7 +48,19 @@ check(bundle.entries.contains { $0.name == "image.png" }, "relative resource lay
 let zip = root.appendingPathComponent("report.zip")
 try bundle.writeZIP(to: zip)
 let unzip = Process(); unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip"); unzip.arguments = ["-t", zip.path]
-unzip.standardOutput = Pipe(); unzip.standardError = Pipe(); try unzip.run(); unzip.waitUntilExit()
+unzip.standardOutput = FileHandle.nullDevice; unzip.standardError = FileHandle.nullDevice
+try unzip.run()
+let unzipDeadline = Date().addingTimeInterval(15.0)
+while unzip.isRunning && Date() < unzipDeadline { Thread.sleep(forTimeInterval: 0.02) }
+if unzip.isRunning {
+    unzip.terminate()
+    let td = Date().addingTimeInterval(1.0)
+    while unzip.isRunning && Date() < td { Thread.sleep(forTimeInterval: 0.02) }
+    if unzip.isRunning { kill(unzip.processIdentifier, SIGKILL) }
+    unzip.waitUntilExit()
+    fatalError("unzip -t timed out")
+}
+unzip.waitUntilExit()
 check(unzip.terminationStatus == 0, "ZIP passes system unzip CRC and directory verification")
 let zipData = try Data(contentsOf: zip)
 check(zipData.prefix(2) == Data([0x50,0x4b]), "valid ZIP header")

@@ -942,14 +942,14 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             # Reset back to origin/master for B11-32 and B11-17
             git_run(tap, 'reset', '--hard', base_oid)
 
-            # 3. B11-32: Non-interactive exit 2 prints properly %q-quoted & &&-chained commands for space+apostrophe dir!
+            # 3. B11-32 & B22-37: Non-interactive exit 2 prints properly %q-quoted guarded continuation command for space+apostrophe dir!
             r_ci = subprocess.run(['/bin/bash', 'scripts/update-homebrew-cask.sh', '1.2.3'], cwd=repo, env=dict(base_env, CI='1'), capture_output=True, text=True, timeout=20)
             self.assertEqual(r_ci.returncode, 2, r_ci.stdout + r_ci.stderr)
-            cd_lines = [ln.strip() for ln in r_ci.stdout.splitlines() if ln.strip().startswith('cd ')]
-            self.assertEqual(len(cd_lines), 1, f'Expected manual cd line in: {r_ci.stdout}')
-            self.assertIn('&&', cd_lines[0])
+            resume_lines = [ln.strip() for ln in r_ci.stdout.splitlines() if '--resume-manual' in ln]
+            self.assertEqual(len(resume_lines), 1, f'Expected manual --resume-manual line in: {r_ci.stdout}')
+            self.assertIn('HOMEBREW_TAP_DIR=', resume_lines[0])
             # Parse printed shell snippet with `bash -n` to prove valid syntax!
-            manual_idx = r_ci.stdout.index(cd_lines[0])
+            manual_idx = r_ci.stdout.index(resume_lines[0])
             chk_syntax = subprocess.run(['/bin/bash', '-n'], input=r_ci.stdout[manual_idx:], text=True, capture_output=True)
             self.assertEqual(chk_syntax.returncode, 0, f'Printed manual commands have shell syntax error: {chk_syntax.stderr}')
 

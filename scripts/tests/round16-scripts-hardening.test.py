@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import signal
 import subprocess
@@ -138,8 +139,13 @@ class Round16ScriptsHardeningTests(unittest.TestCase):
             git_run(repo, 'remote', 'add', 'origin', 'https://github.com/xykong/flux-markdown.git')
 
             (repo / 'scripts').mkdir()
-            for name in ('publish-release.sh', 'release-repo-guard.sh', 'release-manifest.py', 'write-appcast-item.py', 'render-release-notes.cjs'):
+            for name in ('publish-release.sh', 'release-repo-guard.sh', 'release-manifest.py', 'write-appcast-item.py', 'verify-ed25519.py', 'render-release-notes.cjs'):
                 shutil.copy2(ROOT / 'scripts' / name, repo / 'scripts' / name)
+            (repo / 'Sources/Markdown').mkdir(parents=True, exist_ok=True)
+            (repo / 'Sources/Markdown/Info.plist').write_bytes(plistlib.dumps({
+                'SUPublicEDKey': 'PUAXw+hDiVqStwqnTRt+vJyYLM8uxJaMwM1V8Sr0Zgw=',
+                'SUFeedURL': 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml',
+            }))
             (repo / '.version').write_text('1.0.1\n', encoding='utf-8')
             (repo / 'CHANGELOG.md').write_text('# Changelog\n\n## [1.0.1] - 2026-12-23\n\n- Fix B16-01\n', encoding='utf-8')
             (repo / 'appcast.xml').write_text(
@@ -1118,8 +1124,11 @@ const watch = require({str(ROOT / 'scripts/feishu-upstream-watch.cjs')!r});
             )
             subprocess.run([sys.executable, '-c', driver], env=env, check=True)
             page_sha = hashlib.sha256((root / 'output/pdf/issue64-review/index.html').read_bytes()).hexdigest()
+            m0 = json.loads((root / 'output/pdf/issue64-review/manifest.json').read_text())
             (root / 'output/pdf/issue64-review/human-review.json').write_text(json.dumps({
-                'reviewedPageSha256': page_sha, 'approved': True, 'decision': 'approved',
+                'reviewedPageSha256': page_sha,
+                'reviewedBuildBindingSha256': m0['expectedBuildBindingSha256'],
+                'approved': True, 'decision': 'approved',
                 'scope': 'M01-M13', 'reviewer': 'tester', 'reviewedAt': '2026-12-23T00:00:00Z',
             }), encoding='utf-8')
             subprocess.run([sys.executable, '-c', driver], env=env, check=True)

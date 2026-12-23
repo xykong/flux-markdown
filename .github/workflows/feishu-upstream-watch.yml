@@ -117,18 +117,45 @@ jobs:
               core,
             });
       # Record authoritative pending generation outside the evictable Actions Cache BEFORE sending
-      # any webhook so a later stale prefix-cache restore is detected and blocked from replaying (B10-22).
+      # any webhook so a later stale prefix-cache restore is detected and blocked from replaying (B10-22, B22-77).
+      # Stage the verified snapshot at a non-dot path, fail on missing files, and verify BOTH a positive
+      # artifact-id AND authoritative Actions API readback BEFORE allowing webhook delivery!
+      - name: Stage verified pending snapshot at non-dot artifact path
+        if: steps.prepare.outputs.has_pending == 'true' && steps.confirm-pending-save.outcome == 'success'
+        run: |
+          mkdir -p upstream-watch-artifact
+          cp .upstream-watch/state.json upstream-watch-artifact/state.json
       - id: record-pending-generation
         name: Record authoritative pending generation outside evictable cache
         if: steps.prepare.outputs.has_pending == 'true' && steps.confirm-pending-save.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upstream-5412-gen-${{ steps.prepare.outputs.generation }}-pending-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .upstream-watch/state.json
+          path: upstream-watch-artifact/state.json
+          if-no-files-found: error
           retention-days: 90
+      - id: confirm-pending-generation
+        name: Verify authoritative pending generation artifact readback
+        if: steps.prepare.outputs.has_pending == 'true' && steps.confirm-pending-save.outcome == 'success' && steps.record-pending-generation.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          UPSTREAM_ARTIFACT_ID: ${{ steps.record-pending-generation.outputs.artifact-id }}
+          UPSTREAM_ARTIFACT_NAME: upstream-5412-gen-${{ steps.prepare.outputs.generation }}-pending-${{ github.run_id }}-${{ github.run_attempt }}
+          UPSTREAM_EXPECTED_GENERATION: ${{ steps.prepare.outputs.generation }}
+        with:
+          script: |
+            await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).verifyAuthoritativeGenerationUpload({
+              phase: 'pending',
+              artifactId: process.env.UPSTREAM_ARTIFACT_ID,
+              expectedArtifactName: process.env.UPSTREAM_ARTIFACT_NAME,
+              expectedGeneration: process.env.UPSTREAM_EXPECTED_GENERATION,
+              github,
+              context,
+              core,
+            });
       - id: deliver
         name: Deliver remotely-checkpointed Feishu notification
-        if: steps.prepare.outputs.has_pending == 'true' && steps.confirm-pending-save.outcome == 'success' && steps.record-pending-generation.outcome == 'success'
+        if: steps.prepare.outputs.has_pending == 'true' && steps.confirm-pending-save.outcome == 'success' && steps.record-pending-generation.outcome == 'success' && steps.confirm-pending-generation.outcome == 'success'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
@@ -177,11 +204,36 @@ jobs:
               expectedKey: process.env.UPSTREAM_VERIFY_EXPECTED_KEY,
               core,
             });
+      - name: Stage verified committed snapshot at non-dot artifact path
+        if: steps.confirm-committed-save.outcome == 'success'
+        run: |
+          mkdir -p upstream-watch-artifact
+          cp .upstream-watch/state.json upstream-watch-artifact/state.json
       - id: record-committed-generation
         name: Record authoritative committed generation outside evictable cache
         if: steps.confirm-committed-save.outcome == 'success'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: upstream-5412-gen-${{ steps.deliver.outputs.generation || steps.prepare.outputs.generation }}-committed-${{ github.run_id }}-${{ github.run_attempt }}
-          path: .upstream-watch/state.json
+          path: upstream-watch-artifact/state.json
+          if-no-files-found: error
           retention-days: 90
+      - id: confirm-committed-generation
+        name: Verify authoritative committed generation artifact readback
+        if: steps.confirm-committed-save.outcome == 'success' && steps.record-committed-generation.outcome == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          UPSTREAM_ARTIFACT_ID: ${{ steps.record-committed-generation.outputs.artifact-id }}
+          UPSTREAM_ARTIFACT_NAME: upstream-5412-gen-${{ steps.deliver.outputs.generation || steps.prepare.outputs.generation }}-committed-${{ github.run_id }}-${{ github.run_attempt }}
+          UPSTREAM_EXPECTED_GENERATION: ${{ steps.deliver.outputs.generation || steps.prepare.outputs.generation }}
+        with:
+          script: |
+            await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).verifyAuthoritativeGenerationUpload({
+              phase: 'committed',
+              artifactId: process.env.UPSTREAM_ARTIFACT_ID,
+              expectedArtifactName: process.env.UPSTREAM_ARTIFACT_NAME,
+              expectedGeneration: process.env.UPSTREAM_EXPECTED_GENERATION,
+              github,
+              context,
+              core,
+            });

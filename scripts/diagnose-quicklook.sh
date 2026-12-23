@@ -24,9 +24,103 @@ fi
 ACTIVE_TMP_OUT=""
 ACTIVE_TMP_ERR=""
 ACTIVE_SUPERVISOR_PID=""
+ACTIVE_SUPERVISOR_LSTART=""
+ACTIVE_WATCHDOG_PID=""
 
 SIGNAL_EXIT=0
 CLEANUP_DONE=0
+_bounded_diag_lstart() {
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -MFcntl -e '
+        my ($pid, $ps_bin) = @ARGV;
+        exit 0 unless defined $pid && $pid =~ /^\d+$/;
+        if (pipe(my $r, my $w)) {
+            my $p = fork();
+            if (defined $p && $p == 0) {
+                close($r); POSIX::setpgid(0, 0);
+                open(STDOUT, ">&", $w) or exit 127; open(STDERR, ">", "/dev/null");
+                exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "lstart="); exit 127;
+            }
+            close($w);
+            if (defined $p) {
+                POSIX::setpgid($p, $p);
+                my $fl = fcntl($r, F_GETFL, 0); fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
+                my $dl = clock_gettime(CLOCK_MONOTONIC) + 0.4;
+                my ($reaped, $eof, $out, $st) = (0, 0, "", 1 << 8);
+                while ((!$reaped || !$eof) && clock_gettime(CLOCK_MONOTONIC) < $dl) {
+                    if (!$eof) {
+                        my $rin = ""; vec($rin, fileno($r), 1) = 1;
+                        if (select($rin, undef, undef, 0.02) > 0) {
+                            my $buf = ""; my $n = sysread($r, $buf, 256);
+                            if (!defined $n || $n == 0) { $eof = 1; } else { $out .= $buf; }
+                        }
+                    } else { sleep 0.01; }
+                    if (!$reaped) { my $w2 = waitpid($p, WNOHANG); if ($w2 == $p) { $st = $?; $reaped = 1; } elsif ($w2 < 0) { $reaped = 1; } }
+                }
+                if (!$reaped) { kill("KILL", -$p); kill("KILL", $p); waitpid($p, WNOHANG); }
+                elsif ($st == 0) { $out =~ s/^\s+|\s+$//g; $out =~ s/\s+/ /g; print $out; }
+            }
+            close($r);
+        }
+    ' -- "$1" "${PS_BIN:-/bin/ps}" 2>/dev/null || true
+}
+_poll_supervisor_perl='
+my ($pid, $budget_ms, $ps_bin) = @ARGV;
+my $orig_ppid = getppid();
+my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+while (kill(0, $pid)) {
+    exit 0 if getppid() != $orig_ppid;
+    my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
+    exit 124 if $rem <= 0;
+    my $is_z = 0;
+    if (pipe(my $r, my $w)) {
+        my $p = fork();
+        if (defined $p && $p == 0) {
+            close($r); POSIX::setpgid(0, 0);
+            open(STDOUT, ">&", $w) or exit 127; open(STDERR, ">", "/dev/null");
+            exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "stat="); exit 127;
+        }
+        close($w);
+        if (defined $p) {
+            POSIX::setpgid($p, $p);
+            my $fl = fcntl($r, F_GETFL, 0); fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
+            my $pdl = clock_gettime(CLOCK_MONOTONIC) + ($rem < 0.3 ? $rem : 0.3);
+            my ($reaped, $eof, $out, $st) = (0, 0, "", 1 << 8);
+            while ((!$reaped || !$eof) && clock_gettime(CLOCK_MONOTONIC) < $pdl) {
+                if (!$eof) {
+                    my $rin = ""; vec($rin, fileno($r), 1) = 1;
+                    if (select($rin, undef, undef, 0.02) > 0) {
+                        my $buf = ""; my $n = sysread($r, $buf, 256);
+                        if (!defined $n || $n == 0) { $eof = 1; } else { $out .= $buf; }
+                    }
+                } else { sleep 0.01; }
+                if (!$reaped) { my $w2 = waitpid($p, WNOHANG); if ($w2 == $p) { $st = $?; $reaped = 1; } elsif ($w2 < 0) { $reaped = 1; } }
+            }
+            if (!$reaped) { kill("KILL", -$p); kill("KILL", $p); waitpid($p, WNOHANG); }
+            elsif ($eof && $st == 0) { $out =~ s/\s+//g; $is_z = 1 if $out =~ /\AZ[A-Za-z+<Ls]*\z/; }
+        }
+        close($r);
+    }
+    exit 0 if $is_z;
+    $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
+    exit 124 if $rem <= 0;
+    sleep($rem < 0.05 ? $rem : 0.05);
+}
+exit 0;
+'
+_wait_supervisor_bounded() {
+    local sup_pid="$1" sup_lstart="${2:-}" budget_ms="${3:-3500}" interruptible="${4:-0}"
+    local poll_rc=0
+    if [ "$interruptible" -eq 1 ]; then
+        # Run poller in background and wait with shell builtin so HUP/INT/TERM traps fire immediately!
+        /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -MFcntl -e "$_poll_supervisor_perl" -- "$sup_pid" "$budget_ms" "${PS_BIN:-/bin/ps}" &
+        ACTIVE_WATCHDOG_PID=$!
+        wait "$ACTIVE_WATCHDOG_PID" 2>/dev/null || poll_rc=$?
+        ACTIVE_WATCHDOG_PID=""
+    else
+        /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -MFcntl -e "$_poll_supervisor_perl" -- "$sup_pid" "$budget_ms" "${PS_BIN:-/bin/ps}" || poll_rc=$?
+    fi
+    return "$poll_rc"
+}
 cleanup_diag() {
     local code=$?
     set +e
@@ -34,14 +128,40 @@ cleanup_diag() {
     trap - EXIT
     if [ "$CLEANUP_DONE" -eq 0 ]; then
         CLEANUP_DONE=1
+        if [ -n "$ACTIVE_WATCHDOG_PID" ]; then
+            kill -KILL "$ACTIVE_WATCHDOG_PID" 2>/dev/null || true
+            wait "$ACTIVE_WATCHDOG_PID" 2>/dev/null || true
+            ACTIVE_WATCHDOG_PID=""
+        fi
         local sup_pid="$ACTIVE_SUPERVISOR_PID"
+        local sup_lstart="$ACTIVE_SUPERVISOR_LSTART"
         if [ -z "$sup_pid" ]; then
             sup_pid=$(jobs -p 2>/dev/null | head -n 1 || true)
         fi
         if [ -n "$sup_pid" ]; then
+            # B22-46: Bound cleanup wait on the supervisor with a finite monotonic deadline and
+            # ownership-safe escalation so a stalled supervisor can never hang shell exit!
             kill -TERM "$sup_pid" 2>/dev/null || true
-            wait "$sup_pid" 2>/dev/null || true
+            if _wait_supervisor_bounded "$sup_pid" "$sup_lstart" "${FLUX_DIAG_CLEANUP_WAIT_MS:-3000}" 0; then
+                wait "$sup_pid" 2>/dev/null || true
+            else
+                local cur_lstart="" cur_ppid=""
+                cur_lstart=$(_bounded_diag_lstart "$sup_pid")
+                cur_ppid=$(/usr/bin/perl -e 'my $p = shift; my $ps = shift; my $o = `$ps -p $p -o ppid= 2>/dev/null`; $o =~ s/\s+//g if defined $o; print($o // "");' -- "$sup_pid" "${PS_BIN:-/bin/ps}" 2>/dev/null || true)
+                if [ "$cur_ppid" = "$$" ] && { [ -z "$sup_lstart" ] || [ "$cur_lstart" = "$sup_lstart" ]; }; then
+                    kill -KILL "$sup_pid" 2>/dev/null || true
+                    if _wait_supervisor_bounded "$sup_pid" "$sup_lstart" 1000 0; then
+                        wait "$sup_pid" 2>/dev/null || true
+                    fi
+                fi
+                if kill -0 "$sup_pid" 2>/dev/null; then
+                    printf 'unresolved_probe_ownership=true\n'
+                    printf '❌ Diagnostic supervisor (pid=%s) did not terminate within cleanup budget.\n' "$sup_pid" >&2
+                    [ "$code" -eq 0 ] && [ "$SIGNAL_EXIT" -eq 0 ] && code=125
+                fi
+            fi
             ACTIVE_SUPERVISOR_PID=""
+            ACTIVE_SUPERVISOR_LSTART=""
         fi
         [ -n "$ACTIVE_TMP_OUT" ] && rm -f "$ACTIVE_TMP_OUT"
         [ -n "$ACTIVE_TMP_ERR" ] && rm -f "$ACTIVE_TMP_ERR"
@@ -152,9 +272,10 @@ if (!$reaped || $group_alive->()) {
             }
         }
     }
+    # B22-46: Prioritize unresolved ownership (exit 125) over ordinary timeout (124) and interruption!
+    if (!$reaped || $group_alive->()) { exit 125; }
     if ($interrupted_sig) { exit(128 + $interrupted_sig); }
     if ($timed_out) { exit 124; }
-    if (!$reaped || $group_alive->()) { exit 125; }
 }
 exit(128 + $interrupted_sig) if $interrupted_sig;
 if (($status & 127) != 0) {
@@ -174,8 +295,28 @@ run_bounded_into() {
     ACTIVE_TMP_ERR="$err_file"
     /usr/bin/perl -e "$PERL_DIAG_SUPERVISOR" -- "$CMD_TIMEOUT" "$out_file" "$err_file" "$@" &
     ACTIVE_SUPERVISOR_PID=$!
-    wait "$ACTIVE_SUPERVISOR_PID" || rc=$?
+    ACTIVE_SUPERVISOR_LSTART=$(_bounded_diag_lstart "$ACTIVE_SUPERVISOR_PID")
+    local outer_budget_ms=$(( CMD_TIMEOUT * 1000 + 4500 ))
+    if _wait_supervisor_bounded "$ACTIVE_SUPERVISOR_PID" "$ACTIVE_SUPERVISOR_LSTART" "$outer_budget_ms" 1; then
+        wait "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || rc=$?
+    else
+        kill -TERM "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || true
+        if _wait_supervisor_bounded "$ACTIVE_SUPERVISOR_PID" "$ACTIVE_SUPERVISOR_LSTART" 1500 0; then
+            wait "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || true
+        else
+            local cur_lstart=""
+            cur_lstart=$(_bounded_diag_lstart "$ACTIVE_SUPERVISOR_PID")
+            if [ -z "$ACTIVE_SUPERVISOR_LSTART" ] || [ "$cur_lstart" = "$ACTIVE_SUPERVISOR_LSTART" ]; then
+                kill -KILL "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || true
+                if _wait_supervisor_bounded "$ACTIVE_SUPERVISOR_PID" "$ACTIVE_SUPERVISOR_LSTART" 1000 0; then
+                    wait "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || true
+                fi
+            fi
+        fi
+        rc=125
+    fi
     ACTIVE_SUPERVISOR_PID=""
+    ACTIVE_SUPERVISOR_LSTART=""
     if [ "$rc" -eq 0 ]; then
         local captured=""
         captured=$(/bin/cat "$out_file" 2>/dev/null || true)
@@ -184,6 +325,11 @@ run_bounded_into() {
     rm -f "$out_file" "$err_file"
     ACTIVE_TMP_OUT=""
     ACTIVE_TMP_ERR=""
+    if [ "$rc" -eq 125 ]; then
+        printf 'unresolved_probe_ownership=true\n'
+        printf '❌ Diagnostic probe left an unresolved process group (exit 125); stopping further probes.\n' >&2
+        exit 125
+    fi
     if [ "$rc" -eq 129 ] || [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
         SIGNAL_EXIT="$rc"
         exit "$rc"
@@ -195,8 +341,33 @@ run_bounded_status() {
     local rc=0
     /usr/bin/perl -e "$PERL_DIAG_SUPERVISOR" -- "$CMD_TIMEOUT" "/dev/null" "/dev/null" "$@" &
     ACTIVE_SUPERVISOR_PID=$!
-    wait "$ACTIVE_SUPERVISOR_PID" || rc=$?
+    ACTIVE_SUPERVISOR_LSTART=$(_bounded_diag_lstart "$ACTIVE_SUPERVISOR_PID")
+    local outer_budget_ms=$(( CMD_TIMEOUT * 1000 + 4500 ))
+    if _wait_supervisor_bounded "$ACTIVE_SUPERVISOR_PID" "$ACTIVE_SUPERVISOR_LSTART" "$outer_budget_ms" 1; then
+        wait "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || rc=$?
+    else
+        kill -TERM "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || true
+        if _wait_supervisor_bounded "$ACTIVE_SUPERVISOR_PID" "$ACTIVE_SUPERVISOR_LSTART" 1500 0; then
+            wait "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || true
+        else
+            local cur_lstart=""
+            cur_lstart=$(_bounded_diag_lstart "$ACTIVE_SUPERVISOR_PID")
+            if [ -z "$ACTIVE_SUPERVISOR_LSTART" ] || [ "$cur_lstart" = "$ACTIVE_SUPERVISOR_LSTART" ]; then
+                kill -KILL "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || true
+                if _wait_supervisor_bounded "$ACTIVE_SUPERVISOR_PID" "$ACTIVE_SUPERVISOR_LSTART" 1000 0; then
+                    wait "$ACTIVE_SUPERVISOR_PID" 2>/dev/null || true
+                fi
+            fi
+        fi
+        rc=125
+    fi
     ACTIVE_SUPERVISOR_PID=""
+    ACTIVE_SUPERVISOR_LSTART=""
+    if [ "$rc" -eq 125 ]; then
+        printf 'unresolved_probe_ownership=true\n'
+        printf '❌ Diagnostic probe left an unresolved process group (exit 125); stopping further probes.\n' >&2
+        exit 125
+    fi
     if [ "$rc" -eq 129 ] || [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
         SIGNAL_EXIT="$rc"
         exit "$rc"

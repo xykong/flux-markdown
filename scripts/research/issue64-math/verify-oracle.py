@@ -5,31 +5,112 @@ import re
 import sys
 import xml.etree.ElementTree as ET
 
+
 def require(condition, message):
     if not condition:
         raise SystemExit(f'Oracle verification failed: {message}')
 
+
+def _read_brace_group(text: str, start: int) -> tuple[str, int]:
+    """Read one balanced `{...}` group starting at `start` and return (inner_text, next_index)."""
+    if start >= len(text) or text[start] != '{':
+        raise ValueError(f'Expected "{{" at index {start} in {text!r}')
+    depth = 0
+    out = []
+    idx = start
+    while idx < len(text):
+        ch = text[idx]
+        if ch == '{':
+            if depth > 0:
+                out.append(ch)
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return ''.join(out), idx + 1
+            out.append(ch)
+        else:
+            out.append(ch)
+        idx += 1
+    raise ValueError(f'Unbalanced braces in {text!r}')
+
+
+def parse_aux_newlabels(aux_text: str, filename: str) -> dict[str, str]:
+    """B22-63: Parse full balanced `\\newlabel{key}{{num}{page}...}` structure and reject duplicates."""
+    labels: dict[str, str] = {}
+    for lineno, raw_line in enumerate(aux_text.splitlines(), start=1):
+        line = raw_line.strip()
+        if not line.startswith(r'\newlabel'):
+            continue
+        rest_start = len(r'\newlabel')
+        try:
+            key, pos = _read_brace_group(line, rest_start)
+            outer_payload, pos = _read_brace_group(line, pos)
+            if line[pos:].strip():
+                raise ValueError(f'Unexpected trailing tokens after \\newlabel: {line[pos:]!r}')
+            first_group, _ = _read_brace_group(outer_payload.strip(), 0)
+            # Some LaTeX formats wrap the label number in an extra brace group `{{num}}`.
+            num_text = first_group.strip()
+            if num_text.startswith('{') and num_text.endswith('}'):
+                inner, end_pos = _read_brace_group(num_text, 0)
+                if end_pos == len(num_text):
+                    num_text = inner.strip()
+        except ValueError as exc:
+            require(False, f'Malformed \\newlabel in {filename}.aux line {lineno}: {exc}')
+        require(bool(key), f'Empty \\newlabel key in {filename}.aux line {lineno}')
+        require(key not in labels, f'Duplicate \\newlabel key {key!r} in {filename}.aux line {lineno}')
+        labels[key] = num_text
+    return labels
+
+
+def normalize_mathml_tree(elem: ET.Element):
+    """B22-64: Build an exact ordered normalized MathML tree preserving arity and operand order."""
+    tag = elem.tag.split('}', 1)[-1] if '}' in elem.tag else elem.tag
+    children = [normalize_mathml_tree(child) for child in list(elem)]
+    text = (elem.text or '').strip()
+    if children:
+        # Reject unexpected stray non-whitespace text mixed between child elements.
+        require(not text, f'Unexpected mixed text {text!r} inside MathML <{tag}>')
+        for child in list(elem):
+            tail = (child.tail or '').strip()
+            require(not tail, f'Unexpected trailing text {tail!r} inside MathML <{tag}>')
+        return (tag, '', children)
+    return (tag, text, [])
+
+
+EXPECTED_M13_TREE = (
+    'math',
+    '',
+    [
+        (
+            'mrow',
+            '',
+            [
+                ('msup', '', [('mi', 'x', []), ('mn', '2', [])]),
+                ('mo', '+', []),
+                ('msup', '', [('mi', 'y', []), ('mn', '2', [])]),
+                ('mo', '=', []),
+                ('msup', '', [('mi', 'z', []), ('mn', '2', [])]),
+            ],
+        )
+    ],
+)
 
 project = Path(__file__).resolve().parents[3]
 oracle = Path(sys.argv[1])
 manifest = json.loads((project / 'docs/research/issue64/oracle/manifest.json').read_text())
 for filename, expected in [('reference', manifest['labelsExpected']),
                            ('identities', manifest['identityLabelsExpected'])]:
-    labels = {}
-    for line in (oracle / (filename + '.aux')).read_text().splitlines():
-        if not line.startswith(r'\newlabel'):
-            continue
-        key = line.split('{', 1)[1].split('}', 1)[0]
-        payload = line.split('}{{', 1)[1]
-        labels[key] = (payload[1:] if payload.startswith('{') else payload).split('}', 1)[0]
+    labels = parse_aux_newlabels((oracle / (filename + '.aux')).read_text(), filename)
     require(labels == expected, f'{filename}.aux labels mismatch: {labels!r}')
     log = (oracle / (filename + '.log')).read_text()
-    # B21-30: Require BOTH a positive TeX/Tectonic completion marker AND absence of fatal TeX
-    # errors or warnings so an empty, truncated, or Emergency-stopped compilation NEVER passes!
+    # B21-30 & B22-63: Require job-specific `Output written on <filename>.pdf` confirmation
+    # (never accepting transcript-only logs or swapped job logs) AND zero fatal TeX errors/warnings!
     require(bool(log.strip()), f'{filename}.log is empty')
+    output_re = re.compile(rf'(?m)^Output written on\s+(?:\./)?{re.escape(filename)}\.pdf\b')
     require(
-        bool(re.search(r'(?m)^(?:Output written on\b|Transcript written on\b)', log)),
-        f'{filename}.log missing TeX completion marker (Output/Transcript written on)'
+        bool(output_re.search(log)),
+        f'{filename}.log missing job-specific PDF output confirmation ("Output written on {filename}.pdf")',
     )
     require(
         not re.search(
@@ -40,9 +121,7 @@ for filename, expected in [('reference', manifest['labelsExpected']),
     )
 cases = json.loads((project / 'docs/research/issue64/math-cases.json').read_text())
 root = ET.fromstring(next(case['tex'] for case in cases if case['id'] == 'M13'))
-ns = {'m': 'http://www.w3.org/1998/Math/MathML'}
-powers = root.findall('m:mrow/m:msup', ns)
-require([node.find('m:mi', ns).text for node in powers] == ['x', 'y', 'z'], 'Unexpected M13 MathML bases')
-require([node.find('m:mn', ns).text for node in powers] == ['2', '2', '2'], 'Unexpected M13 MathML exponents')
-require([node.text for node in root.findall('m:mrow/m:mo', ns)] == ['+', '='], 'Unexpected M13 MathML operators')
+require(root.tag == '{http://www.w3.org/1998/Math/MathML}math', f'Unexpected M13 MathML root tag: {root.tag!r}')
+actual_tree = normalize_mathml_tree(root)
+require(actual_tree == EXPECTED_M13_TREE, f'Unexpected M13 MathML ordered tree: {actual_tree!r}')
 print('Independent TeX labels/log and original MathML structure passed.')

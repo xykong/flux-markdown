@@ -692,14 +692,26 @@ final class Round9HostAppTests: XCTestCase {
             Darwin.close(fd)
         }
 
+        // B22-70: Use independent bounded XCTestExpectations + once-only guards instead of
+        // unbounded withCheckedContinuation, and always release holdSem + flock in defer so a
+        // timeout regression fails boundedly instead of hanging the entire XCTest suite!
         let start = Date()
-        let prefResult = await withCheckedContinuation { cont in
-            pref.flushSharedPreferencesAsync(timeout: 0.2) { ok in
-                cont.resume(returning: ok)
-            }
+        let prefDone = XCTestExpectation(description: "shared preference flush timed out boundedly")
+        let prefLock = NSLock()
+        var prefCallbackCount = 0
+        var prefResult: Bool?
+        pref.flushSharedPreferencesAsync(timeout: 0.2) { ok in
+            prefLock.lock()
+            prefCallbackCount += 1
+            let isFirst = (prefCallbackCount == 1)
+            if isFirst { prefResult = ok }
+            prefLock.unlock()
+            if isFirst { prefDone.fulfill() }
         }
+        await fulfillment(of: [prefDone], timeout: 3.0)
         let elapsed = Date().timeIntervalSince(start)
-        XCTAssertFalse(prefResult, "Held interprocess lock must return false after bounded timeout instead of hanging quit")
+        XCTAssertEqual(prefCallbackCount, 1, "Shared preference flush callback must fire exactly once")
+        XCTAssertEqual(prefResult, false, "Held interprocess lock must return false after bounded timeout instead of hanging quit")
         XCTAssertLessThan(elapsed, 1.5)
 
         // Follow-up termination flush waits cleanly for accepted in-flight write and returns false on timeout!
@@ -707,6 +719,14 @@ final class Round9HostAppTests: XCTestCase {
         let (session, _) = makeMockSession()
         let controller = FeedbackFollowUpController(file: followUpFile, session: session, defaults: makeIsolatedDefaults())
         let holdSem = DispatchSemaphore(value: 0)
+        var holdReleased = false
+        let releaseHoldOnce: () -> Void = {
+            if !holdReleased {
+                holdReleased = true
+                holdSem.signal()
+            }
+        }
+        defer { releaseHoldOnce() }
         let hitHook = XCTestExpectation(description: "hit persist hook")
         var didHold = false
         controller.beforePersistWriteHook = {
@@ -721,12 +741,21 @@ final class Round9HostAppTests: XCTestCase {
         await fulfillment(of: [hitHook], timeout: 3.0)
         XCTAssertTrue(controller.hasPendingTerminationPersistence)
 
-        let timedOut = await withCheckedContinuation { cont in
-            controller.flushPendingPersistenceForTermination(timeout: 0.15) { ok in
-                cont.resume(returning: ok)
-            }
+        let timeoutDone = XCTestExpectation(description: "follow-up termination flush timed out boundedly")
+        let timeoutLock = NSLock()
+        var timeoutCallbackCount = 0
+        var timedOut: Bool?
+        controller.flushPendingPersistenceForTermination(timeout: 0.15) { ok in
+            timeoutLock.lock()
+            timeoutCallbackCount += 1
+            let isFirst = (timeoutCallbackCount == 1)
+            if isFirst { timedOut = ok }
+            timeoutLock.unlock()
+            if isFirst { timeoutDone.fulfill() }
         }
-        XCTAssertFalse(timedOut, "Stalled follow-up save must time out boundedly without blocking main actor")
+        await fulfillment(of: [timeoutDone], timeout: 3.0)
+        XCTAssertEqual(timeoutCallbackCount, 1, "Termination flush callback must fire exactly once")
+        XCTAssertEqual(timedOut, false, "Stalled follow-up save must time out boundedly without blocking main actor")
 
         // Release write and verify flush completes true and file contains inc!
         let flushed = XCTestExpectation(description: "flushed")
@@ -735,7 +764,7 @@ final class Round9HostAppTests: XCTestCase {
             flushOK = ok
             flushed.fulfill()
         }
-        holdSem.signal()
+        releaseHoldOnce()
         await fulfillment(of: [flushed], timeout: 3.0)
         XCTAssertTrue(flushOK)
         let saved = try FeedbackFollowUpState.load(from: followUpFile)

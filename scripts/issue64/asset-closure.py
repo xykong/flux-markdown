@@ -6,6 +6,7 @@ import re
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import urljoin, urlsplit
 
 HOST_ONLY_TYPST_PATTERNS = [
     re.compile(r'^assets/typst_ts_.*_bg-.*\.wasm$'),
@@ -69,10 +70,26 @@ MANDATORY_MATHJAX_GLYPH_MODULES = frozenset({
 })
 
 
-def _normalize_rel(ref: str) -> str:
-    clean = ref.split('#', 1)[0].split('?', 1)[0].lstrip('/')
-    if clean.startswith('./'):
-        clean = clean[2:]
+_SYNTHETIC_ORIGIN = 'https://flux-bundle.local'
+_SYNTHETIC_BASE = _SYNTHETIC_ORIGIN + '/index.html'
+
+
+def _normalize_rel(ref: str, *, base_url: str = _SYNTHETIC_BASE) -> str:
+    raw = (ref or '').strip()
+    if not raw:
+        return ''
+    # B22-51: Reject protocol-relative references (`//host/...`) and external/non-local schemes BEFORE resolution!
+    if raw.startswith('//'):
+        raise ValueError(f'Protocol-relative reference with external authority is not allowed in index.html: {ref}')
+    parsed_raw = urlsplit(raw)
+    if parsed_raw.scheme:
+        raise ValueError(f'Unexpected external or scheme-qualified reference in index.html: {ref}')
+    resolved = urlsplit(urljoin(base_url, raw))
+    if resolved.scheme != 'https' or resolved.netloc != 'flux-bundle.local':
+        raise ValueError(f'Reference escapes local bundle origin in index.html: {ref} -> {resolved.geturl()}')
+    clean = resolved.path.lstrip('/')
+    if not clean or clean.startswith('..') or '/../' in f'/{clean}/':
+        raise ValueError(f'Escaping relative reference in index.html: {ref}')
     return clean
 
 
@@ -82,18 +99,23 @@ class EntryAssetParser(HTMLParser):
         self.refs = []
         self.module_scripts = []
         self.stylesheets = []
-        # B21-27: Ignore inert `<template>` (and `<noscript>`) subtrees so non-executing markup
-        # can NEVER satisfy active entry module or stylesheet requirements!
-        self._inert_depth = 0
+        self.base_href = None
+        # B21-27 & B22-51: Track BOTH `<template>` AND `<noscript>` as inert in a scripting-enabled
+        # WebKit context so non-executing markup can NEVER satisfy active module/stylesheet requirements!
+        self._inert_stack = []
 
     def handle_starttag(self, tag, attrs):
         tag_l = tag.lower()
-        if tag_l == 'template':
-            self._inert_depth += 1
+        if tag_l in ('template', 'noscript'):
+            self._inert_stack.append(tag_l)
             return
-        if self._inert_depth > 0:
+        if self._inert_stack:
             return
-        attr_map = dict(attrs)
+        attr_map = {k.lower(): v for k, v in attrs}
+        if tag_l == 'base' and 'href' in attr_map and attr_map['href'] is not None:
+            if self.base_href is None:
+                self.base_href = attr_map['href']
+            return
         if tag_l == 'script' and attr_map.get('src'):
             src = attr_map['src']
             self.refs.append(src)
@@ -102,19 +124,33 @@ class EntryAssetParser(HTMLParser):
         elif tag_l == 'link' and attr_map.get('href'):
             rel_tokens = set((attr_map.get('rel') or '').lower().split())
             if rel_tokens & {'stylesheet', 'modulepreload', 'preload', 'icon'}:
+                # B22-51: Disabled stylesheets are not active in WebKit and must not satisfy closure!
+                if 'stylesheet' in rel_tokens and 'disabled' in attr_map:
+                    return
                 href = attr_map['href']
                 self.refs.append(href)
                 if 'stylesheet' in rel_tokens:
                     self.stylesheets.append(href)
 
     def handle_endtag(self, tag):
-        if tag.lower() == 'template' and self._inert_depth > 0:
-            self._inert_depth -= 1
+        tag_l = tag.lower()
+        if tag_l in ('template', 'noscript') and self._inert_stack:
+            # Pop matching inert tag (tolerate minor nesting mismatch safely)
+            for idx in range(len(self._inert_stack) - 1, -1, -1):
+                if self._inert_stack[idx] == tag_l:
+                    del self._inert_stack[idx:]
+                    break
 
 
 def is_host_only_typst_asset(rel_path: str) -> bool:
     normalized = rel_path.lstrip('./')
-    return any(pattern.match(normalized) for pattern in HOST_ONLY_TYPST_PATTERNS)
+    if any(pattern.match(normalized) for pattern in HOST_ONLY_TYPST_PATTERNS):
+        return True
+    # B22-24: Also match nested subdirectories under assets/ (e.g. assets/nested/typst-native-*.js).
+    if normalized.startswith('assets/'):
+        basename_rel = 'assets/' + Path(normalized).name
+        return any(pattern.match(basename_rel) for pattern in HOST_ONLY_TYPST_PATTERNS)
+    return False
 
 
 def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False):
@@ -129,16 +165,23 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
             raise ValueError(f'Missing or escaping bundled resource: {name}')
         return path
 
-    # 1. Verify actual emitted index.html and every script/link asset it references.
+    # 1. Verify actual emitted index.html and every active script/link asset it references (B22-51).
     index_path = bundled_file('index.html')
     index_html = index_path.read_text(encoding='utf-8')
     parser = EntryAssetParser()
     parser.feed(index_html)
+    effective_base = _SYNTHETIC_BASE
+    if parser.base_href is not None:
+        raw_base = parser.base_href.strip()
+        if raw_base.startswith('//') or urlsplit(raw_base).scheme:
+            raise ValueError(f'Unexpected external or scheme-qualified <base href> in index.html: {raw_base!r}')
+        resolved_base = urlsplit(urljoin(_SYNTHETIC_BASE, raw_base))
+        if resolved_base.scheme != 'https' or resolved_base.netloc != 'flux-bundle.local':
+            raise ValueError(f'<base href> escapes local bundle origin: {raw_base!r}')
+        effective_base = resolved_base.geturl()
     entry_refs = []
     for ref in parser.refs:
-        if re.match(r'^(?:https?:|data:|blob:)', ref, re.I):
-            raise ValueError(f'Unexpected external reference in index.html: {ref}')
-        clean_ref = _normalize_rel(ref)
+        clean_ref = _normalize_rel(ref, base_url=effective_base)
         if clean_ref:
             bundled_file(clean_ref)
             entry_refs.append(clean_ref)
@@ -153,14 +196,14 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
     bootstrap = manifest['index.html']
 
     expected_entry_script = _normalize_rel(bootstrap['file'])
-    parsed_module_scripts = [_normalize_rel(s) for s in parser.module_scripts]
+    parsed_module_scripts = [_normalize_rel(s, base_url=effective_base) for s in parser.module_scripts]
     if expected_entry_script not in parsed_module_scripts:
         raise ValueError(
             f'index.html is missing required <script type="module" src="..."> for entry {expected_entry_script!r} '
             f'(found module scripts: {parsed_module_scripts!r})'
         )
 
-    parsed_stylesheets = set(_normalize_rel(s) for s in parser.stylesheets)
+    parsed_stylesheets = set(_normalize_rel(s, base_url=effective_base) for s in parser.stylesheets)
     for css_file in bootstrap.get('css', []):
         norm_css = _normalize_rel(css_file)
         if norm_css not in parsed_stylesheets:
@@ -237,18 +280,34 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
                         f'Typst chunk {dep!r}; only optional dynamicImports may target stripped host-only chunks'
                     )
                 q.extend(manifest[dep].get('imports', []))
-        # Also scan assets/ directly so unmanifested Typst WASM/fonts cannot sneak into the extension.
+        # B22-24: Scan assets/ RECURSIVELY so unmanifested Typst WASM/fonts in nested subdirectories
+        # cannot sneak into the Quick Look extension bundle!
         assets_dir = bundle / 'assets'
         if assets_dir.is_dir():
-            for child in assets_dir.iterdir():
-                rel = f'assets/{child.name}'
+            for child in sorted(assets_dir.rglob('*')):
+                if not child.is_file() and not child.is_symlink():
+                    continue
+                rel = child.relative_to(bundle).as_posix()
                 if is_host_only_typst_asset(rel):
                     raise ValueError(f'Host-only Typst asset present in QuickLook extension assets: {rel}')
         if not stripped_verified:
             raise ValueError('Extension bundle check expected at least one stripped host-only Typst asset in manifest')
 
-    # 3. Verify all upstream dynamic MathJax SVG glyph modules are present in the source inventory
-    # AND bundled in the Vite manifest (B21-28: enforce pinned 40-module inventory independently!).
+    # 3. Verify all upstream dynamic MathJax SVG glyph modules are present in the source inventory,
+    # bundled in the Vite manifest as DISTINCT (unaliased) chunks, and REACHABLE from index.html
+    # through static/dynamic manifest edges (B21-28, B22-50)!
+    reachable_keys = set()
+    rstack = ['index.html']
+    while rstack:
+        rkey = rstack.pop()
+        if rkey in reachable_keys:
+            continue
+        if rkey not in manifest:
+            continue
+        reachable_keys.add(rkey)
+        for dep in manifest[rkey].get('imports', []) + manifest[rkey].get('dynamicImports', []):
+            rstack.append(dep)
+
     dynamic = renderer / 'node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic'
     if not dynamic.is_dir():
         raise ValueError(f'Missing upstream dynamic glyph directory: {dynamic}')
@@ -261,14 +320,26 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
         )
     expected_glyph_names = sorted(present_glyph_names | MANDATORY_MATHJAX_GLYPH_MODULES)
     modules = []
+    glyph_module_map = {}
+    seen_glyph_files = {}
     for glyph_name in expected_glyph_names:
         key = f'node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic/{glyph_name}'
         if key not in manifest:
             raise ValueError(f'Unbundled SVG glyph module: {key}')
-        bundled_file(manifest[key]['file'])
-        modules.append(manifest[key]['file'])
-    if len(modules) < len(MANDATORY_MATHJAX_GLYPH_MODULES):
-        raise ValueError('Incomplete upstream dynamic glyph modules inventory')
+        if key not in reachable_keys:
+            raise ValueError(f'Unreachable SVG glyph module (no inbound edge from index.html): {glyph_name} ({key})')
+        emitted_file = _normalize_rel(manifest[key]['file'])
+        bundled_file(emitted_file)
+        prev_glyph = seen_glyph_files.get(emitted_file)
+        if prev_glyph is not None:
+            raise ValueError(
+                f'Aliased SVG glyph chunk detected for {glyph_name}: {emitted_file!r} is already mapped to {prev_glyph}'
+            )
+        seen_glyph_files[emitted_file] = glyph_name
+        glyph_module_map[glyph_name] = emitted_file
+        modules.append(emitted_file)
+    if len(modules) < len(MANDATORY_MATHJAX_GLYPH_MODULES) or len(seen_glyph_files) != len(expected_glyph_names):
+        raise ValueError('Incomplete or aliased upstream dynamic glyph modules inventory')
 
     # 4. Verify all mandatory notices AND every file in web-renderer/public/licenses/ are bundled verbatim.
     public_licenses_dir = renderer / 'public/licenses'
@@ -293,8 +364,10 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
         'entryScript': expected_entry_script,
         'entryRefs': entry_refs,
         'eagerManifestEntries': len(eager_keys),
+        'reachableManifestEntries': len(reachable_keys),
         'modules': modules,
         'glyphModuleNames': expected_glyph_names,
+        'glyphModuleMap': glyph_module_map,
         'manifestEntries': len(manifest),
         'licenses': licenses,
         'strippedHostOnlyAssets': sorted(set(stripped_verified)),
@@ -312,7 +385,18 @@ def main(argv=None):
     host_bundle = Path(args.bundle) if args.bundle else renderer / 'dist'
     result = verify_bundle(host_bundle, renderer, extension_mode=False)
     if args.extension_bundle:
-        result['extension'] = verify_bundle(Path(args.extension_bundle), renderer, extension_mode=True)
+        ext_bundle = Path(args.extension_bundle).resolve()
+        # B22-24: Reject conflicting simultaneous `dist` and `WebRenderer` roots inside the same
+        # extension Resources directory so host-only Typst files cannot hide in a second tree!
+        if ext_bundle.name in ('dist', 'WebRenderer'):
+            sibling_name = 'WebRenderer' if ext_bundle.name == 'dist' else 'dist'
+            sibling = ext_bundle.parent / sibling_name
+            if sibling.exists():
+                raise ValueError(
+                    f'Conflicting QuickLook extension renderer roots found under {ext_bundle.parent}: '
+                    f'both {ext_bundle.name!r} and {sibling_name!r} exist'
+                )
+        result['extension'] = verify_bundle(ext_bundle, renderer, extension_mode=True)
     print(json.dumps(result, indent=2))
 
 

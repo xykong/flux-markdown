@@ -182,18 +182,73 @@ try:
                     pass
             return proc.poll() is not None and not _group_alive(pgid)
 
+        monitor_life_w: int | None = None
         try:
             lifetime_fd_raw = os.environ.get('FLUX_DRIVER_LIFETIME_FD', '').strip()
             lifetime_fd = int(lifetime_fd_raw) if lifetime_fd_raw.isdigit() else None
             probe_exec = str(Path(sys.argv[1]).resolve())
+            # B22-65: Establish a direct OS lifetime pipe from monitor-memory.py (and driver if set)
+            # into a lightweight probe-group trampoline so if monitor-memory.py dies abruptly during
+            # its very first process_lstart lookup (when probeStartedAt is still empty!), the probe's
+            # own session leader immediately observes EOF and drains its own process group without
+            # any caller ever signaling an unverified numeric PID!
+            monitor_life_r, monitor_life_w = os.pipe()
+            os.set_inheritable(monitor_life_r, True)
+            watch_fds = [monitor_life_r]
+            if lifetime_fd is not None:
+                try:
+                    os.set_inheritable(lifetime_fd, True)
+                    watch_fds.append(lifetime_fd)
+                except OSError:
+                    pass
+            trampoline_code = (
+                "import os, select, signal, subprocess, sys, threading, time\n"
+                "fds = [int(x) for x in sys.argv[1].split(',') if x]\n"
+                "cmd = sys.argv[2:]\n"
+                "child = subprocess.Popen(cmd)\n"
+                "done = threading.Event()\n"
+                "def _kill_group():\n"
+                "    pgid = os.getpgrp()\n"
+                "    try: os.killpg(pgid, signal.SIGTERM)\n"
+                "    except OSError: pass\n"
+                "    dl = time.monotonic() + 0.5\n"
+                "    while time.monotonic() < dl and child.poll() is None: time.sleep(0.02)\n"
+                "    if child.poll() is None:\n"
+                "        try: os.killpg(pgid, signal.SIGKILL)\n"
+                "        except OSError: pass\n"
+                "def _watch():\n"
+                "    while not done.is_set():\n"
+                "        try:\n"
+                "            r, _, _ = select.select(fds, [], [], 0.1)\n"
+                "        except OSError:\n"
+                "            _kill_group(); return\n"
+                "        for fd in r:\n"
+                "            try:\n"
+                "                if os.read(fd, 1) == b'':\n"
+                "                    _kill_group(); return\n"
+                "            except OSError:\n"
+                "                _kill_group(); return\n"
+                "threading.Thread(target=_watch, daemon=True).start()\n"
+                "rc = child.wait()\n"
+                "done.set()\n"
+                "sys.exit(128 - rc if rc < 0 else rc)\n"
+            )
+            probe_cmd = [
+                sys.executable, '-c', trampoline_code,
+                ','.join(str(fd) for fd in watch_fds),
+                sys.argv[1], 'flux-renderer://bundle/index.html', str(bundle), str(workload),
+                str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), str(max_probe_seconds),
+            ]
             in_launch_critical_section = True
             try:
-                # B16-15 & B20-18: Launch probe in its own session/process group AND publish
-                # probe-launch.json IMMEDIATELY (before process_lstart) so a monitor suspended
-                # during the initial lookup or killed abruptly still leaves a verified launch record!
-                p = subprocess.Popen([sys.argv[1], 'flux-renderer://bundle/index.html', str(bundle), str(workload),
-                                      str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), str(max_probe_seconds)],
-                                     stdout=stdout, stderr=stderr, env=env, start_new_session=True)
+                # B16-15, B20-18 & B22-65: Launch probe under its death-watched session trampoline AND
+                # publish probe-launch.json IMMEDIATELY before process_lstart!
+                p = subprocess.Popen(
+                    probe_cmd,
+                    stdout=stdout, stderr=stderr, env=env,
+                    start_new_session=True,
+                    pass_fds=tuple(watch_fds),
+                )
                 probe_pgid = p.pid
                 write_json_atomic(out / 'probe-launch.json', {
                     'runId': run_id,
@@ -205,6 +260,10 @@ try:
                 })
             finally:
                 in_launch_critical_section = False
+                try:
+                    os.close(monitor_life_r)
+                except OSError:
+                    pass
             if deferred_signal is not None:
                 raise SystemExit(128 + deferred_signal)
             remaining = monitor_deadline - time.monotonic()
@@ -372,6 +431,12 @@ try:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            if monitor_life_w is not None:
+                try:
+                    os.close(monitor_life_w)
+                except OSError:
+                    pass
+                monitor_life_w = None
             if p is not None:
                 if probe_pgid is not None:
                     _quiesce_probe_group(p, probe_pgid, allow_grace=False)

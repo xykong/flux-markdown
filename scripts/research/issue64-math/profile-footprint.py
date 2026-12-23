@@ -82,6 +82,17 @@ with (out / 'monitor.log').open('w') as log:
         raise SystemExit(
             f'Invalid FLUX_FOOTPRINT_SETTLE_SECONDS={raw_settle!r}: expected finite number in [0, 3600]'
         )
+    # B22-66: Parse and bound FLUX_PROFILE_MONITOR_TERM_GRACE_SEC BEFORE spawning monitor so invalid
+    # strings, NaN, Inf, or huge values can never break or hang cleanup inside `finally`!
+    raw_grace = os.environ.get('FLUX_PROFILE_MONITOR_TERM_GRACE_SEC', '15')
+    try:
+        monitor_term_grace = float(raw_grace)
+    except ValueError:
+        monitor_term_grace = float('nan')
+    if not math.isfinite(monitor_term_grace) or monitor_term_grace <= 0.0 or monitor_term_grace > 300.0:
+        raise SystemExit(
+            f'Invalid FLUX_PROFILE_MONITOR_TERM_GRACE_SEC={raw_grace!r}: expected finite number in (0, 300]'
+        )
     try:
         if _TERMINATION_SIGNAL is not None:
             raise _DriverTerminationSignal(_TERMINATION_SIGNAL)
@@ -306,12 +317,23 @@ with (out / 'monitor.log').open('w') as log:
                 # Signal monitor-memory.py with SIGTERM first; its signal handler cleanly terminates,
                 # waits, and reaps the child probe even when process-identity.json was never written (B5-31).
                 monitor.terminate()
+                import math as _math
+                _raw_grace = globals().get('monitor_term_grace')
+                if _raw_grace is None:
+                    try:
+                        _raw_grace = float(os.environ.get('FLUX_PROFILE_MONITOR_TERM_GRACE_SEC', '15.0'))
+                    except ValueError:
+                        _raw_grace = 15.0
+                wait_grace = _raw_grace if (_math.isfinite(_raw_grace) and 0.0 < _raw_grace <= 300.0) else 15.0
                 try:
-                    monitor.wait(timeout=float(os.environ.get('FLUX_PROFILE_MONITOR_TERM_GRACE_SEC', '15')))
+                    monitor.wait(timeout=wait_grace)
                 except subprocess.TimeoutExpired:
                     _cleanup_verified_probe_group(monitor.pid, monitor_exited=False)
                     monitor.kill()
-                    monitor.wait(timeout=5)
+                    try:
+                        monitor.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        pass
                 else:
                     # Monitor exited after TERM; still verify no orphaned probe remains if it died abnormally!
                     if monitor.returncode != 0:

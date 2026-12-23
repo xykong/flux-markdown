@@ -34,18 +34,27 @@ if chk.returncode != 0:
     )
     raise SystemExit(2)
 PY_CHK_OUT
-# B18-19: Resolve candidate app, adjacent provenance, and any explicit provenance path against the
-# CALLER's working directory BEFORE creating the output directory or `cd "$PROJECT_ROOT"`!
-RESOLVED_CALLER_PATHS=$(python3 - "$ISSUE64_APP_RAW" "${FLUX_CANDIDATE_PROVENANCE_JSON:-}" <<'PY_RESOLVE_CALLER'
+# B18-19 & B22-57: Resolve candidate app, output directory, and explicit provenance against the
+# CALLER's working directory BEFORE mkdir or `cd "$PROJECT_ROOT"`, and reject output equal to or
+# beneath the canonical candidate application bundle (including through symlinked parents)!
+RESOLVED_CALLER_PATHS=$(python3 - "$ISSUE64_APP_RAW" "$ISSUE64_EXPORT" "${FLUX_CANDIDATE_PROVENANCE_JSON:-}" <<'PY_RESOLVE_CALLER'
 import os, shlex, sys
 from pathlib import Path
 
-raw_app, raw_prov = sys.argv[1:3]
+raw_app, raw_out, raw_prov = sys.argv[1:4]
 cwd = Path.cwd()
 app_p = Path(raw_app).expanduser()
 abs_app = (app_p if app_p.is_absolute() else (cwd / app_p)).resolve()
 if not abs_app.is_dir():
     sys.stderr.write(f"❌ Candidate app bundle not found at caller-resolved path: {abs_app} (input={raw_app!r})\n")
+    raise SystemExit(2)
+out_p = Path(raw_out).expanduser()
+abs_out = (out_p if out_p.is_absolute() else (cwd / out_p)).resolve()
+if abs_out == abs_app or abs_app in abs_out.parents:
+    sys.stderr.write(
+        f"❌ Output directory '{raw_out}' ({abs_out}) overlaps candidate application bundle '{abs_app}'; "
+        f"refusing to write evidence inside the candidate app.\n"
+    )
     raise SystemExit(2)
 abs_prov = ""
 if raw_prov.strip():
@@ -294,14 +303,21 @@ test ! -e "$ISSUE64_EXPORT/invalid.pdf"
 
 ISSUE64_INVALID_REASON=$(python3 - "$ISSUE64_EXPORT/invalid.log" <<'PY'
 from pathlib import Path
-import sys
+import re, sys
 log = Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace')
 blocker_lines = [line.strip().lower() for line in log.splitlines() if line.strip().lower().startswith('rendering blocker:')]
 if blocker_lines:
     if set(blocker_lines) != {'rendering blocker: math'}:
         sys.exit(f'Invalid PDF export reported non-math rendering blocker ({blocker_lines!r}):\n' + log)
-elif 'export blocked by mathematics rendering error' not in log.lower():
-    sys.exit('Invalid PDF export did not report a mathematics rendering blocker:\n' + log)
+else:
+    # B22-59: Legacy fallback accepts ONLY a standalone affirmative diagnostic line (never negated,
+    # quoted, or historical context lines such as "Previous message was not Export blocked by...").
+    affirmative_legacy = re.compile(
+        r'^(?:❌\s*|error:\s*|export failed:\s*)?export blocked by mathematics rendering error(?:\s*[.!:]|\s*$)',
+        re.IGNORECASE,
+    )
+    if not any(affirmative_legacy.match(line.strip()) for line in log.splitlines()):
+        sys.exit('Invalid PDF export did not report an affirmative mathematics rendering blocker:\n' + log)
 stage_lines = [line.strip().lower() for line in log.splitlines() if line.strip().lower().startswith('stage:')]
 if not stage_lines or set(stage_lines) != {'stage: prepare-export'}:
     sys.exit(f'Invalid PDF export must report exact "Stage: prepare-export" (found {stage_lines!r}):\n' + log)
@@ -365,49 +381,115 @@ if end_runner_status_sha != start_runner_status_sha:
         'Runner checkout working-tree status changed during Issue 64 export validation; refusing mixed-state report.'
     )
 
-# Separate checkout runnerCommit from candidate binary provenance (B8-17): only record a
-# candidateCommit when an explicit build provenance record binds that commit to the exact
-# candidate executableSha256; otherwise mark candidate provenance unknown instead of stamping
-# the checkout's current HEAD onto an older or rebuilt host binary.
+# B8-17 & B22-61: Separate checkout runnerCommit from candidate binary provenance AND reconcile
+# ALL supplied applicable provenance records! Require strict typed string aliases (rejecting
+# differing commit vs candidateCommit aliases or two matching records binding different commits),
+# and record the selected provenance record's SHA-256!
 candidate_commit = None
 candidate_provenance = 'unknown'
+candidate_provenance_sha256 = None
 provenance_candidates = []
+seen_prov_paths = set()
 env_prov = os.environ.get('FLUX_CANDIDATE_PROVENANCE_JSON', '').strip()
 if env_prov:
-    provenance_candidates.append(Path(env_prov))
-provenance_candidates.append(Path(str(app) + '.provenance.json'))
+    ep = Path(env_prov).resolve()
+    provenance_candidates.append(ep)
+    seen_prov_paths.add(ep)
+adj_prov = Path(str(app) + '.provenance.json').resolve()
+if adj_prov not in seen_prov_paths:
+    provenance_candidates.append(adj_prov)
+    seen_prov_paths.add(adj_prov)
+
+matched_records = []
+provenance_conflict = False
 for prov_path in provenance_candidates:
     if not prov_path.is_file():
         continue
     try:
-        prov = json.loads(prov_path.read_text(encoding='utf-8'))
+        raw_prov_bytes = prov_path.read_bytes()
+        prov = json.loads(raw_prov_bytes.decode('utf-8'))
     except Exception:
         continue
-    prov_sha = str(prov.get('executableSha256') or '').strip().lower()
-    prov_commit = str(prov.get('commit') or prov.get('candidateCommit') or '').strip().lower()
-    if prov_sha == executable_sha and re.fullmatch(r'[0-9a-f]{40}', prov_commit):
-        import urllib.parse
-        encoded_name = urllib.parse.quote(prov_path.name, safe='A-Za-z0-9._-')
-        if encoded_name and re.fullmatch(r'(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})+', encoded_name):
-            candidate_commit = prov_commit
-            candidate_provenance = f'verified-build-record:{encoded_name}'
-            break
+    if not isinstance(prov, dict):
+        continue
+    raw_sha = prov.get('executableSha256')
+    if not isinstance(raw_sha, str) or raw_sha.strip().lower() != executable_sha:
+        continue
+    # Applicable record matching this candidate executableSha256: validate strict typed aliases!
+    has_commit = 'commit' in prov and prov['commit'] is not None
+    has_cand_commit = 'candidateCommit' in prov and prov['candidateCommit'] is not None
+    c_val = None
+    cc_val = None
+    if has_commit:
+        if not isinstance(prov['commit'], str) or not re.fullmatch(r'[0-9a-f]{40}', prov['commit'].strip().lower()):
+            provenance_conflict = True
+            continue
+        c_val = prov['commit'].strip().lower()
+    if has_cand_commit:
+        if not isinstance(prov['candidateCommit'], str) or not re.fullmatch(r'[0-9a-f]{40}', prov['candidateCommit'].strip().lower()):
+            provenance_conflict = True
+            continue
+        cc_val = prov['candidateCommit'].strip().lower()
+    if c_val is not None and cc_val is not None and c_val != cc_val:
+        provenance_conflict = True
+        continue
+    resolved_commit = c_val or cc_val
+    if resolved_commit is None:
+        provenance_conflict = True
+        continue
+    import urllib.parse
+    encoded_name = urllib.parse.quote(prov_path.name, safe='A-Za-z0-9._-')
+    if not encoded_name or not re.fullmatch(r'(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})+', encoded_name):
+        provenance_conflict = True
+        continue
+    matched_records.append((resolved_commit, encoded_name, hashlib.sha256(raw_prov_bytes).hexdigest()))
 
-# B14-20: Bind structural inspection JSON strictly to the final delivered valid.pdf and recovery.pdf bytes!
+if provenance_conflict:
+    candidate_commit = None
+    candidate_provenance = 'conflicting-build-records'
+elif matched_records:
+    distinct_commits = {rec[0] for rec in matched_records}
+    if len(distinct_commits) != 1:
+        candidate_commit = None
+        candidate_provenance = 'conflicting-build-records'
+    else:
+        candidate_commit, chosen_name, candidate_provenance_sha256 = matched_records[0]
+        candidate_provenance = f'verified-build-record:{chosen_name}'
+
+# B14-20 & B22-60: Bind BOTH structural inspection JSONs strictly to the final delivered valid.pdf
+# and recovery.pdf bytes AND validate the full typed inspector contract (pages >= 2, non-empty
+# internalLinks with strict boolean destinationVerified=True)!
+def validate_inspector_structure(struct: object, expected_pdf_sha: str, label: str) -> dict:
+    if not isinstance(struct, dict):
+        raise SystemExit(f'{label} structure JSON is not an object')
+    inspected_sha = str(struct.get('pdfSha256') or '').strip().lower()
+    if inspected_sha != expected_pdf_sha:
+        raise SystemExit(
+            f'{label}.pdf bytes changed after structural inspection (inspected={inspected_sha!r}, final={expected_pdf_sha!r})'
+        )
+    pages = struct.get('pages')
+    if type(pages) is not int or pages < 2:
+        raise SystemExit(f'{label} structure failed page-count contract (expected int >= 2, got {pages!r})')
+    links = struct.get('internalLinks')
+    if not isinstance(links, list) or len(links) < 1:
+        raise SystemExit(f'{label} structure missing required internalLinks (got {links!r})')
+    for idx, link in enumerate(links):
+        if not isinstance(link, dict):
+            raise SystemExit(f'{label} internalLinks[{idx}] is not an object: {link!r}')
+        if link.get('destinationVerified') is not True:
+            raise SystemExit(
+                f'{label} internalLinks[{idx}] failed destinationVerified contract (got {link.get("destinationVerified")!r})'
+            )
+    return struct
+
 valid_pdf_sha = digest(out / 'valid.pdf')
 recovery_pdf_sha = digest(out / 'recovery.pdf')
-valid_structure = json.loads((out / 'structure.json').read_text(encoding='utf-8'))
-recovery_structure = json.loads((out / 'recovery-structure.json').read_text(encoding='utf-8'))
-inspected_valid_sha = str(valid_structure.get('pdfSha256') or '').strip().lower()
-inspected_recovery_sha = str(recovery_structure.get('pdfSha256') or '').strip().lower()
-if inspected_valid_sha != valid_pdf_sha:
-    raise SystemExit(
-        f'valid.pdf bytes changed after structural inspection (inspected={inspected_valid_sha!r}, final={valid_pdf_sha!r})'
-    )
-if inspected_recovery_sha != recovery_pdf_sha:
-    raise SystemExit(
-        f'recovery.pdf bytes changed after structural inspection (inspected={inspected_recovery_sha!r}, final={recovery_pdf_sha!r})'
-    )
+valid_structure = validate_inspector_structure(
+    json.loads((out / 'structure.json').read_text(encoding='utf-8')), valid_pdf_sha, 'valid'
+)
+recovery_structure = validate_inspector_structure(
+    json.loads((out / 'recovery-structure.json').read_text(encoding='utf-8')), recovery_pdf_sha, 'recovery'
+)
 
 r = {
     'runnerCommit': start_runner_commit,
@@ -418,6 +500,7 @@ r = {
     'worktreeDirty': runner_dirty,
     'candidateCommit': candidate_commit,
     'candidateProvenance': candidate_provenance,
+    'candidateProvenanceSha256': candidate_provenance_sha256,
     'sourceCommit': candidate_commit,
     'platform': subprocess.check_output(['sw_vers', '-productVersion'], text=True).strip(),
     'architecture': subprocess.check_output(['uname', '-m'], text=True).strip(),

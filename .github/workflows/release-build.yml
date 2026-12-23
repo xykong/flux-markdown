@@ -53,6 +53,14 @@ jobs:
             -destination 'generic/platform=macOS' ARCHS='arm64 x86_64' ONLY_ACTIVE_ARCH=NO \
             CONFIGURATION_BUILD_DIR="$PWD/build/release" CODE_SIGN_IDENTITY=- -quiet
           scripts/verify-release-entitlements.sh --expected-version "$(cat .version)" build/release/FluxMarkdown.app
+          for res_root in \
+            build/release/FluxMarkdown.app/Contents/Resources \
+            build/release/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/Resources; do
+            if [ -d "$res_root/dist" ] && [ -d "$res_root/WebRenderer" ]; then
+              echo "::error::Conflicting renderer resource trees (dist and WebRenderer) in $res_root" >&2
+              exit 1
+            fi
+          done
           python3 scripts/issue64/asset-closure.py \
             build/release/FluxMarkdown.app/Contents/Resources/dist \
             --extension-bundle build/release/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/Resources/dist

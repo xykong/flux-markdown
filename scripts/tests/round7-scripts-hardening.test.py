@@ -2,7 +2,9 @@
 """Comprehensive regression suite for Round 7 Codex audit build, release, installer, CI, and diagnostic fixes (B7-01..B7-34)."""
 from __future__ import annotations
 
+import base64
 import hashlib
+import http.server
 import json
 import os
 from pathlib import Path
@@ -12,9 +14,13 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+RFC8032_V2_MSG = bytes.fromhex('72')
+RFC8032_V2_PUB_B64 = base64.b64encode(bytes.fromhex('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c')).decode('ascii')
+RFC8032_V2_SIG_B64 = base64.b64encode(bytes.fromhex('92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00')).decode('ascii')
 
 
 import atexit
@@ -49,6 +55,7 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             'publish-release.sh',
             'release-repo-guard.sh',
             'write-appcast-item.py',
+            'verify-ed25519.py',
             'delete_release.sh',
             'release.sh',
         ):
@@ -58,7 +65,7 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
         git_run(root, 'config', 'user.email', 'test@example.com')
         git_run(root, 'config', 'user.name', 'Test Maintainer')
         git_run(root, 'remote', 'add', 'origin', 'https://github.com/xykong/flux-markdown.git')
-        (root / 'build/artifacts/FluxMarkdown.dmg').write_bytes(b'dmg-v1')
+        (root / 'build/artifacts/FluxMarkdown.dmg').write_bytes(RFC8032_V2_MSG)
         tar_bytes = b'tar-v1'
         (root / f'build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz').write_bytes(tar_bytes)
         tar_sha = hashlib.sha256(tar_bytes).hexdigest()
@@ -70,6 +77,11 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             f'          size {len(tar_bytes)}\n',
             encoding='utf-8',
         )
+        (root / 'Sources/Markdown').mkdir(parents=True, exist_ok=True)
+        (root / 'Sources/Markdown/Info.plist').write_bytes(plistlib.dumps({
+            'SUPublicEDKey': RFC8032_V2_PUB_B64,
+            'SUFeedURL': 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml',
+        }))
         (root / '.version').write_text(version + '\n', encoding='utf-8')
         (root / 'CHANGELOG.md').write_text(f'## [Unreleased]\n_无待发布的变更_\n\n## [{version}] - 2026-12-22\n- Fix\n', encoding='utf-8')
         (root / 'appcast.xml').write_text(
@@ -80,7 +92,7 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             '</channel></rss>\n',
             encoding='utf-8',
         )
-        git_run(root, 'add', '.version', 'CHANGELOG.md', 'appcast.xml', 'macports/Portfile')
+        git_run(root, 'add', '.version', 'CHANGELOG.md', 'appcast.xml', 'macports/Portfile', 'Sources/Markdown/Info.plist')
         git_run(root, 'commit', '-m', f'chore(release): bump version to {version}')
         git_run(root, 'tag', f'v{version}')
         tag_commit = git_run(root, 'rev-parse', f'refs/tags/v{version}^{{commit}}').stdout.strip()
@@ -161,7 +173,7 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
                 f'<pubDate>Mon, 22 Dec 2026 00:00:00 +0000</pubDate><description><![CDATA[<p>notes</p>]]></description>'
                 f'<sparkle:version>1</sparkle:version><sparkle:shortVersionString>$VER</sparkle:shortVersionString>'
                 f'<sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>'
-                f'<enclosure url=\\"https://github.com/xykong/flux-markdown/releases/download/v$VER/FluxMarkdown.dmg\\" length=\\"6\\" type=\\"application/octet-stream\\" sparkle:edSignature=\\"sig\\"/></item>"\n'
+                f'<enclosure url=\\"https://github.com/xykong/flux-markdown/releases/download/v$VER/FluxMarkdown.dmg\\" length=\\"{len(RFC8032_V2_MSG)}\\" type=\\"application/octet-stream\\" sparkle:edSignature=\\"{RFC8032_V2_SIG_B64}\\"/></item>"\n'
                 f'printf "%s" "$ITEM" | "{sys.executable}" scripts/write-appcast-item.py appcast.xml "$VER"\n',
                 encoding='utf-8',
             )
@@ -207,27 +219,63 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             (root / 'bin/gh').chmod(0o755)
 
             base_assets = [
-                {'id': 10, 'name': 'FluxMarkdown.dmg', 'state': 'uploaded', 'size': 6, 'updated_at': '2026-12-22T00:00:00Z'},
+                {'id': 10, 'name': 'FluxMarkdown.dmg', 'state': 'uploaded', 'size': len(RFC8032_V2_MSG), 'updated_at': '2026-12-22T00:00:00Z'},
                 {'id': 11, 'name': 'FluxMarkdown-1.0.1-macports-source.tar.gz', 'state': 'uploaded', 'size': 6, 'updated_at': '2026-12-22T00:00:00Z'},
             ]
-            # 1. B7-02: Same-name asset ID swap (10 -> 1000) after download MUST abort BEFORE PATCH draft=false!
-            state_path.write_text(json.dumps({'id': 777, 'tag_name': 'v1.0.1', 'draft': True, 'prerelease': False, 'target_commitish': 'master', 'body': 'Release notes\n', 'assets': base_assets}))
-            env = clean_git_env(PATH=f'{root / "bin"}:{os.environ["PATH"]}')
-            r_swap = subprocess.run(['/bin/bash', 'scripts/publish-release.sh'], cwd=root, env=dict(env, SWAP_ASSET_ID_AFTER_DOWNLOAD='1'), capture_output=True, text=True)
-            self.assertNotEqual(r_swap.returncode, 0, 'Asset ID swap before promotion must abort publish-release.sh')
-            self.assertNotIn('-X PATCH', gh_log.read_text(encoding='utf-8'))
+            # Loopback feed server for B22-32 public Sparkle feed readback
+            class _FeedHandler(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    oid_f = root / 'mock_remote_master_oid'
+                    ref = oid_f.read_text(encoding='utf-8').strip() if oid_f.is_file() else tag_commit
+                    try:
+                        body = subprocess.check_output(['git', 'show', f'{ref}:appcast.xml'], cwd=root, env=clean_git_env())
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'application/xml')
+                        self.send_header('Content-Length', str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except Exception:
+                        self.send_response(404)
+                        self.end_headers()
+                def log_message(self, *args):
+                    pass
+            httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _FeedHandler)
+            httpd.daemon_threads = True
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            fport = httpd.server_address[1]
+            (root / 'bin/curl').write_text(
+                '#!/bin/bash\nargs=()\nfor a in "$@"; do\n'
+                f'  if [ "$a" = "https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml" ]; then args+=("http://127.0.0.1:{fport}/appcast.xml"); else args+=("$a"); fi\n'
+                'done\nexec /usr/bin/curl "${args[@]}"\n',
+                encoding='utf-8',
+            )
+            (root / 'bin/curl').chmod(0o755)
+            try:
+                # 1. B7-02: Same-name asset ID swap (10 -> 1000) after download MUST abort BEFORE PATCH draft=false!
+                state_path.write_text(json.dumps({'id': 777, 'tag_name': 'v1.0.1', 'draft': True, 'prerelease': False, 'target_commitish': 'master', 'body': 'Release notes\n', 'assets': base_assets}))
+                env = clean_git_env(
+                    PATH=f'{root / "bin"}:{os.environ["PATH"]}',
+                    FLUX_SPARKLE_FEED_RETRIES='1',
+                    FLUX_SPARKLE_FEED_RETRY_DELAY='0',
+                )
+                r_swap = subprocess.run(['/bin/bash', 'scripts/publish-release.sh'], cwd=root, env=dict(env, SWAP_ASSET_ID_AFTER_DOWNLOAD='1'), capture_output=True, text=True)
+                self.assertNotEqual(r_swap.returncode, 0, 'Asset ID swap before promotion must abort publish-release.sh')
+                self.assertNotIn('-X PATCH', gh_log.read_text(encoding='utf-8'))
 
-            # 2. B7-07 + B7-08: Published release with extra celebration .webp artwork succeeds through Sparkle,
-            # and when Homebrew exits 2, status preserves github=complete sparkle=complete homebrew=pending-manual-commit!
-            gh_log.write_text('', encoding='utf-8')
-            pub_assets = base_assets + [{'id': 12, 'name': 'flux-markdown-v1.0.1-celebration.webp', 'state': 'uploaded', 'size': 1234, 'updated_at': '2026-12-22T00:01:00Z'}]
-            state_path.write_text(json.dumps({'id': 777, 'tag_name': 'v1.0.1', 'draft': False, 'prerelease': False, 'target_commitish': 'master', 'body': 'Release notes\n', 'assets': pub_assets}))
-            r_webp = subprocess.run(['/bin/bash', 'scripts/publish-release.sh'], cwd=root, env=env, capture_output=True, text=True)
-            self.assertEqual(r_webp.returncode, 2, r_webp.stdout + r_webp.stderr)
-            status_txt = (root / 'build/artifacts/publication-status-v1.0.1.txt').read_text(encoding='utf-8')
-            self.assertIn('github=complete', status_txt)
-            self.assertIn('sparkle=complete', status_txt)
-            self.assertIn('homebrew=pending-manual-commit', status_txt)
+                # 2. B7-07 + B7-08: Published release with extra celebration .webp artwork succeeds through Sparkle,
+                # and when Homebrew exits 2, status preserves github=complete sparkle=complete homebrew=pending-manual-commit!
+                gh_log.write_text('', encoding='utf-8')
+                pub_assets = base_assets + [{'id': 12, 'name': 'flux-markdown-v1.0.1-celebration.webp', 'state': 'uploaded', 'size': 1234, 'updated_at': '2026-12-22T00:01:00Z'}]
+                state_path.write_text(json.dumps({'id': 777, 'tag_name': 'v1.0.1', 'draft': False, 'prerelease': False, 'target_commitish': 'master', 'body': 'Release notes\n', 'assets': pub_assets}))
+                r_webp = subprocess.run(['/bin/bash', 'scripts/publish-release.sh'], cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(r_webp.returncode, 2, r_webp.stdout + r_webp.stderr)
+                status_txt = (root / 'build/artifacts/publication-status-v1.0.1.txt').read_text(encoding='utf-8')
+                self.assertIn('github=complete', status_txt)
+                self.assertIn('sparkle=complete', status_txt)
+                self.assertIn('homebrew=pending-manual-commit', status_txt)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
     def test_b7_04_homebrew_cask_rejects_dmg_digest_mismatch(self):
         with tempfile.TemporaryDirectory(prefix='flux-r7-hb-') as d:
@@ -287,7 +335,7 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
                 f'fi\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown/releases/888" ]; then\n'
                 f'  if [ -f "{del_flag}" ]; then printf "HTTP/2.0 404\\r\\n\\r\\n{{\\"message\\":\\"Not Found\\",\\"status\\":\\"404\\"}}\\n"; echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi\n'
-                f'  echo \'{{"id":888,"tag_name":"v1.0.1","draft":false,"body":"Saved body","assets":[{{"name":"FluxMarkdown.dmg"}}]}}\'; exit 0\n'
+                f'  echo \'{{"id":888,"tag_name":"v1.0.1","draft":false,"body":"Saved body","assets":[{{"id":1,"name":"FluxMarkdown.dmg","size":123}}]}}\'; exit 0\n'
                 f'fi\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "-X" ] && [ "$3" = "DELETE" ]; then touch "{del_flag}"; exit 0; fi\n'
                 f'exit 99\n',
@@ -302,7 +350,7 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             rec = json.loads(rec_path.read_text(encoding='utf-8'))
             self.assertEqual(rec['release_id'], 888)
             self.assertEqual(rec['steps']['github_release'], 'deleted')
-            self.assertEqual(rec['steps']['remote_tag'], 'failed')
+            self.assertIn(rec['steps']['remote_tag'], ('failed', 'still-present'))
             self.assertEqual(rec['steps']['local_tag'], 'pending')
             self.assertEqual(rec['release_body'], 'Saved body')
 

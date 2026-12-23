@@ -54,18 +54,14 @@ final class ReleaseEntitlementsTests: XCTestCase {
         let validator = root.appendingPathComponent("scripts/verify-entitlements-plist.py").path
         func runValidator(role: String, plist: [String: Any]) throws -> Int32 {
             let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            proc.arguments = [validator, role, "arm64"]
-            let inPipe = Pipe()
-            proc.standardInput = inPipe
-            proc.standardOutput = Pipe()
-            proc.standardError = Pipe()
-            try proc.run()
-            inPipe.fileHandleForWriting.write(data)
-            inPipe.fileHandleForWriting.closeFile()
-            proc.waitUntilExit()
-            return proc.terminationStatus
+            let res = try runBoundedSubprocess(
+                executable: "/usr/bin/python3",
+                arguments: [validator, role, "arm64"],
+                stdinData: data,
+                timeout: 15.0
+            )
+            XCTAssertFalse(res.timedOut, "verify-entitlements-plist.py timed out for role \(role)")
+            return res.terminationStatus
         }
 
         let validApp: [String: Any] = [

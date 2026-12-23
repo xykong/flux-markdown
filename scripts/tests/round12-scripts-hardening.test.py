@@ -352,7 +352,14 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
             pk_group_shim.chmod(0o755)
 
             lock_file = apps / '.flux-install.flock'
-            observed = {'checked': False, 'worker_alive': None, 'wpid': None, 'leader_pid': None, 'error': None}
+            def _ps_lstart(pid_val):
+                try:
+                    rp = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid_val)], capture_output=True, text=True, timeout=3)
+                    return ' '.join(rp.stdout.split()) if rp.returncode == 0 else ''
+                except Exception:
+                    return ''
+
+            observed = {'checked': False, 'worker_alive': None, 'wpid': None, 'worker_lstart': '', 'leader_pid': None, 'error': None}
 
             def competitor():
                 try:
@@ -365,6 +372,7 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
                     wpid = int(worker_pid_file.read_text(encoding='utf-8').strip())
                     lpid = int(leader_pid_file.read_text(encoding='utf-8').strip())
                     observed['wpid'] = wpid
+                    observed['worker_lstart'] = _ps_lstart(wpid)
                     observed['leader_pid'] = lpid
                     with lock_file.open('a+b') as fh:
                         fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -395,11 +403,15 @@ class Round12ScriptsHardeningTests(unittest.TestCase):
                 )
             finally:
                 t.join(timeout=5)
-                if worker_pid_file.is_file():
-                    try:
-                        os.kill(int(worker_pid_file.read_text(encoding='utf-8').strip()), signal.SIGKILL)
-                    except (OSError, ValueError):
-                        pass
+                # B22-68: Retire PID on confirmed exit and verify launch lstart before any emergency signal!
+                wpid_clean = observed.get('wpid')
+                wlstart = observed.get('worker_lstart') or ''
+                if wpid_clean and observed.get('worker_alive') is not False and wlstart:
+                    if _ps_lstart(wpid_clean) == wlstart:
+                        try:
+                            os.kill(wpid_clean, signal.SIGKILL)
+                        except OSError:
+                            pass
             self.assertEqual(r.returncode, 44, r.stderr)
             self.assertIsNone(observed['error'])
             self.assertTrue(observed['checked'])
@@ -731,7 +743,7 @@ assert.ok(ext.notesMarkdown.includes('line1\n\n\nline2'), 'Interior blank lines 
             spec_pkt.loader.exec_module(pkt_mod)
 
             prod_src = (ROOT / 'scripts/test-issue64-product-export.sh').read_text(encoding='utf-8')
-            m_prod = re.search(r"candidate_commit = None[\s\S]*?break\n", prod_src)
+            m_prod = re.search(r"candidate_commit = None[\s\S]*?candidate_provenance = f'verified-build-record:\{chosen_name\}'\n", prod_src)
             self.assertIsNotNone(m_prod, 'Producer provenance normalization block must exist in test-issue64-product-export.sh')
             prov_file = tmp / 'my build record.provenance.json'
             prov_file.write_text(json.dumps({
@@ -739,7 +751,7 @@ assert.ok(ext.notesMarkdown.includes('line1\n\n\nline2'), 'Interior blank lines 
                 'candidateCommit': 'A' * 40,
             }), encoding='utf-8')
             ns_prod = {
-                'Path': Path, 'json': json, 'os': os, 're': re,
+                'Path': Path, 'json': json, 'os': os, 're': re, 'hashlib': hashlib,
                 'app': tmp / 'Dummy.app',
                 'executable_sha': 'b' * 64,
             }

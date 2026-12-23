@@ -444,40 +444,73 @@ elif cmd == "delete":
             FLUX_LSREGISTER_BIN=str(self.noop_shim),
             FLUX_PLUGINKIT_BIN=str(self.noop_shim),
         )
+        # B22-69: Keep release & bounded shutdown of the separately grouped surviving worker inside
+        # an outer try/finally so any earlier assertion failure never strands the worker while
+        # teardown deletes its temporary directory; also assert the exact ownership conflict!
         proc = subprocess.Popen(
             ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(hanging_src), '--appdir', str(self.apps)],
             env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True
         )
+        owner_marker = self.apps / '.flux-install.unresolved-owner'
         try:
-            deadline = time.time() + 10
-            while not entered.exists() and time.time() < deadline:
-                time.sleep(0.02)
-            self.assertTrue(entered.exists())
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait(timeout=5)
-        finally:
-            if proc.poll() is None:
+            try:
+                deadline = time.time() + 10
+                while not entered.exists() and time.time() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(entered.exists())
                 os.killpg(proc.pid, signal.SIGKILL)
                 proc.wait(timeout=5)
-            if proc.stdout:
-                proc.stdout.close()
-            if proc.stderr:
-                proc.stderr.close()
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait(timeout=5)
+                if proc.stdout:
+                    proc.stdout.close()
+                if proc.stderr:
+                    proc.stderr.close()
 
-        # B13-04: Because the first installer was SIGKILLed while its detached repair worker was
-        # still alive in its own process group, the pre-exec ownership marker MUST block an
-        # overlapping second install until the surviving worker exits!
-        good_src = self.app(self.base / 'src-after-kill', 'recovered')
-        blocked = self.invoke(good_src, extra_env={'FLUX_INSTALL_LOCK_TIMEOUT': '0.5'})
-        self.assertNotEqual(blocked.returncode, 0, 'Overlapping install must block while SIGKILL-orphaned worker is still active')
+            # B13-04 & B22-69: Because the first installer was SIGKILLed while its detached repair
+            # worker was still alive in its own process group, the pre-exec ownership marker MUST
+            # block an overlapping second install with an explicit ownership-conflict diagnostic and
+            # ZERO second-run writes!
+            good_src = self.app(self.base / 'src-after-kill', 'recovered')
+            blocked = self.invoke(good_src, extra_env={'FLUX_INSTALL_LOCK_TIMEOUT': '0.5'})
+            self.assertNotEqual(blocked.returncode, 0, 'Overlapping install must block while SIGKILL-orphaned worker is still active')
+            self.assertRegex(
+                blocked.stderr,
+                r'(?i)(still running|unresolved|ownership marker|active helper|timed out waiting for)',
+                f'Expected explicit ownership-conflict error message, got: {blocked.stderr!r}',
+            )
+            marker_file = self.apps / 'FluxMarkdown.app/Contents/Resources/marker'
+            if marker_file.exists():
+                self.assertNotEqual(marker_file.read_text(), 'recovered', 'Blocked second install must not write target bundle')
 
-        # Release the surviving worker so its process group exits cleanly; next install must now
-        # retire the ownership marker and succeed immediately!
-        never_release.write_text('release', encoding='utf-8')
-        res = self.invoke(good_src, extra_env={'FLUX_INSTALL_LOCK_TIMEOUT': '5'})
-        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-        self.assertEqual((self.apps / 'FluxMarkdown.app/Contents/Resources/marker').read_text(), 'recovered')
-        self.assertFalse((self.apps / '.flux-install.unresolved-owner').exists())
+            # Release the surviving worker so its process group exits cleanly; next install must now
+            # retire the ownership marker and succeed immediately!
+            never_release.write_text('release', encoding='utf-8')
+            res = self.invoke(good_src, extra_env={'FLUX_INSTALL_LOCK_TIMEOUT': '5'})
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual((self.apps / 'FluxMarkdown.app/Contents/Resources/marker').read_text(), 'recovered')
+            self.assertFalse(owner_marker.exists())
+        finally:
+            try:
+                never_release.write_text('release', encoding='utf-8')
+            except OSError:
+                pass
+            if owner_marker.is_file():
+                try:
+                    raw_pgid = owner_marker.read_text(encoding='utf-8').strip()
+                    if raw_pgid.isdigit() and int(raw_pgid) > 0:
+                        pgid = int(raw_pgid)
+                        dl = time.monotonic() + 3.0
+                        while time.monotonic() < dl:
+                            try:
+                                os.killpg(pgid, 0)
+                                time.sleep(0.02)
+                            except ProcessLookupError:
+                                break
+                except OSError:
+                    pass
 
     def test_failed_fresh_install_leaves_no_application(self):
         source = self.app(self.base / 'source', 'new', True)

@@ -211,8 +211,17 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
             # Use canonical origin URL validation bypass via local bare origin? No, test publish-release.sh via release-manifest + write-appcast + full script?
             # Verify BOTH release-manifest.py verify --history-commit <tag> --feed-base <origin/master> AND publish-release.sh --feed-only!
             (repo / 'scripts').mkdir()
-            for name in ('release-manifest.py', 'write-appcast-item.py', 'release-repo-guard.sh', 'publish-release.sh'):
+            for name in ('release-manifest.py', 'write-appcast-item.py', 'verify-ed25519.py', 'release-repo-guard.sh', 'publish-release.sh'):
                 shutil.copy2(ROOT / 'scripts' / name, repo / 'scripts' / name)
+            import base64 as _b64, http.server as _hs, threading as _th
+            _rfc_msg = bytes.fromhex('72')
+            _rfc_pub = _b64.b64encode(bytes.fromhex('3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c')).decode('ascii')
+            _rfc_sig = _b64.b64encode(bytes.fromhex('92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00')).decode('ascii')
+            (repo / 'Sources/Markdown').mkdir(parents=True, exist_ok=True)
+            (repo / 'Sources/Markdown/Info.plist').write_bytes(plistlib.dumps({
+                'SUPublicEDKey': _rfc_pub,
+                'SUFeedURL': 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml',
+            }))
             # Patch canonical origin URL check BEFORE committing so repo stays clean for publish-release.sh!
             guard_p = repo / 'scripts/release-repo-guard.sh'
             guard_p.write_text(
@@ -237,7 +246,7 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                 '      <sparkle:version>3</sparkle:version>\n'
                 '      <sparkle:shortVersionString>1.2.3</sparkle:shortVersionString>\n'
                 '      <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>\n'
-                '      <enclosure url="https://github.com/xykong/flux-markdown/releases/download/v1.2.3/FluxMarkdown.dmg" length="13" type="application/octet-stream" sparkle:edSignature="sig=="/>\n'
+                f'      <enclosure url="https://github.com/xykong/flux-markdown/releases/download/v1.2.3/FluxMarkdown.dmg" length="{len(_rfc_msg)}" type="application/octet-stream" sparkle:edSignature="{_rfc_sig}"/>\n'
                 '    </item>\n'
                 'XML\n',
                 encoding='utf-8',
@@ -275,7 +284,7 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
             art = repo / 'build/artifacts/v1.2.3'
             art.mkdir(parents=True)
             dmg = art / 'FluxMarkdown.dmg'
-            dmg.write_bytes(b'DMG-BYTES-123')
+            dmg.write_bytes(_rfc_msg)
             tar = repo / 'build/artifacts/FluxMarkdown-1.2.3-macports-source.tar.gz'
             tar_bytes = b'TARBALL-BYTES-123'
             tar.write_bytes(tar_bytes)
@@ -330,7 +339,7 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
             # Run full publish-release.sh --feed-only with mock gh!
             tools = tmp / 'tools'
             tools.mkdir()
-            dmg_sha = hashlib.sha256(b'DMG-BYTES-123').hexdigest()
+            dmg_sha = hashlib.sha256(_rfc_msg).hexdigest()
             rel_api_json = json.dumps({
                 'id': 555,
                 'tag_name': 'v1.2.3',
@@ -338,7 +347,7 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                 'prerelease': False,
                 'body': '## 1.2.3\n- Fix feed-only\n',
                 'assets': [
-                    {'id': 101, 'name': 'FluxMarkdown.dmg', 'state': 'uploaded', 'size': len(b'DMG-BYTES-123'), 'digest': f'sha256:{dmg_sha}'},
+                    {'id': 101, 'name': 'FluxMarkdown.dmg', 'state': 'uploaded', 'size': len(_rfc_msg), 'digest': f'sha256:{dmg_sha}'},
                     {'id': 102, 'name': 'FluxMarkdown-1.2.3-macports-source.tar.gz', 'state': 'uploaded', 'size': len(tar_bytes), 'digest': f'sha256:{tar_sha}'},
                 ],
             })
@@ -359,12 +368,45 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                 encoding='utf-8',
             )
             (tools / 'gh').chmod(0o755)
-            r_pub = subprocess.run(
-                ['/bin/bash', 'scripts/publish-release.sh', '--feed-only'],
-                cwd=repo,
-                env=clean_git_env(PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin'),
-                capture_output=True, text=True, timeout=25,
+            class _OriginFeedHandler(_hs.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    try:
+                        body = subprocess.check_output(['git', 'show', 'refs/heads/master:appcast.xml'], cwd=origin, env=clean_git_env())
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'application/xml')
+                        self.send_header('Content-Length', str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body)
+                    except Exception:
+                        self.send_response(404)
+                        self.end_headers()
+                def log_message(self, *args):
+                    pass
+            _httpd = _hs.ThreadingHTTPServer(('127.0.0.1', 0), _OriginFeedHandler)
+            _httpd.daemon_threads = True
+            _th.Thread(target=_httpd.serve_forever, daemon=True).start()
+            _fport = _httpd.server_address[1]
+            (tools / 'curl').write_text(
+                '#!/bin/bash\nargs=()\nfor a in "$@"; do\n'
+                f'  if [ "$a" = "https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml" ]; then args+=("http://127.0.0.1:{_fport}/appcast.xml"); else args+=("$a"); fi\n'
+                'done\nexec /usr/bin/curl "${args[@]}"\n',
+                encoding='utf-8',
             )
+            (tools / 'curl').chmod(0o755)
+            try:
+                r_pub = subprocess.run(
+                    ['/bin/bash', 'scripts/publish-release.sh', '--feed-only'],
+                    cwd=repo,
+                    env=clean_git_env(
+                        PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin',
+                        FLUX_SPARKLE_FEED_RETRIES='1',
+                        FLUX_SPARKLE_FEED_RETRY_DELAY='0',
+                    ),
+                    capture_output=True, text=True, timeout=25,
+                )
+            finally:
+                _httpd.shutdown()
+                _httpd.server_close()
             self.assertEqual(r_pub.returncode, 0, f'B17-01: publish-release.sh --feed-only must succeed:\n{r_pub.stdout}\n{r_pub.stderr}')
             remote_head = git_run(origin, 'rev-parse', 'refs/heads/master')
             self.assertNotEqual(remote_head, unrelated_head, 'Sparkle appcast commit must have been pushed to origin/master')
@@ -1681,8 +1723,8 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                 'ctx.beginPDFPage(nil); ctx.endPDFPage()\n'
                 'ctx.beginPDFPage(nil)\n'
                 'ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)\n'
-                'ctx.fill(CGRect(x: 255, y: h - 460, width: 220, height: 18))\n'
-                'ctx.fill(CGRect(x: 174, y: h - 498, width: 14, height: 14))\n'
+                'for dx in stride(from: 260.0, through: 440.0, by: 16.0) { ctx.fill(CGRect(x: dx, y: h - 460, width: 4, height: 18)) }\n'
+                'for dx in [173.0, 179.0, 185.0] { ctx.fill(CGRect(x: dx, y: h - 498, width: 2, height: 14)) }\n'
                 'let annRect = CGRect(x: x0, y: h - y1Top, width: x1 - x0, height: y1Top - y0Top)\n'
                 'ctx.addDestination("eq-target" as CFString, at: CGPoint(x: 340, y: h - 445))\n'
                 'ctx.setDestination("eq-target" as CFString, for: annRect)\n'
@@ -1720,7 +1762,10 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                                     'requestedTheme': t, 'effectiveAppearance': t,
                                     'prefersDarkMedia': (t == 'dark'),
                                     'documentDirection': ('rtl' if l == 'ar' else 'ltr'),
-                                    'width': w / z, 'zoom': z, 'formulas': 13,
+                                    'computedDirection': ('rtl' if l == 'ar' else 'ltr'),
+                                    'viewportPoints': w, 'width': w / z, 'zoom': z,
+                                    'formulas': 13, 'firstFormulaWidth': 48.0,
+                                    'copyControls': (0 if c == 'finder' else 13),
                                     'localScroll': True, 'referenceValid': True,
                                 })
             self.assertEqual(mlm.validate_layout_matrix(valid_cases)['totalCases'], 72)
@@ -1829,7 +1874,9 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                 self.assertIn(rel_key, m_init['files'], f'B17-26: Missing review input {rel_key} in manifest files')
             page_sha = m_init['files']['output/pdf/issue64-review/index.html']
             receipt_p.write_text(json.dumps({
-                'reviewedPageSha256': page_sha, 'approved': True, 'decision': 'approved',
+                'reviewedPageSha256': page_sha,
+                'reviewedBuildBindingSha256': m_init['expectedBuildBindingSha256'],
+                'approved': True, 'decision': 'approved',
                 'scope': 'M01-M13', 'reviewer': 'tester', 'reviewedAt': '2026-12-23T00:00:00Z',
             }), encoding='utf-8')
 

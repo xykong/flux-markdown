@@ -8,6 +8,7 @@ async function render(items) {
   if([...document.fonts].some(f=>f.status==='loading'))throw new Error('Font loading did not settle');
   const elapsed=performance.now()-start;
   if(root.querySelectorAll('mjx-container').length!==items.length)throw new Error('Mathematical items were lost during benchmarking');
+  if(root.querySelectorAll('mjx-assistive-mml math').length!==items.length)throw new Error('Assistive MathML was lost during benchmarking');
   const errors=root.querySelectorAll('[data-mml-node="merror"],mjx-merror').length;
   if(errors!==items.filter(item=>item.expect==='error').length)throw new Error('Unexpected math error count during benchmarking');
   return elapsed;

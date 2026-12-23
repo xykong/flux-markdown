@@ -167,14 +167,14 @@ from pathlib import Path
 allow_host_arch = allow_host_arch_raw == "1"
 
 bundles = [
-    ("FluxMarkdown.app", Path(app_path) / "Contents/Info.plist", "com.xykong.Markdown"),
-    ("MarkdownPreview.appex", Path(appex_path) / "Contents/Info.plist", "com.xykong.Markdown.QuickLook"),
-    ("FluxMarkdownSearchLauncher.xpc", Path(launcher_path) / "Contents/Info.plist", "com.xykong.Markdown.SearchLauncher"),
+    ("FluxMarkdown.app", Path(app_path) / "Contents/Info.plist", "com.xykong.Markdown", "FluxMarkdown"),
+    ("MarkdownPreview.appex", Path(appex_path) / "Contents/Info.plist", "com.xykong.Markdown.QuickLook", "MarkdownPreview"),
+    ("FluxMarkdownSearchLauncher.xpc", Path(launcher_path) / "Contents/Info.plist", "com.xykong.Markdown.SearchLauncher", "FluxMarkdownSearchLauncher"),
 ]
 versions = set()
 builds = set()
 app_info = None
-for label, plist_path, expected_id in bundles:
+for label, plist_path, expected_id, expected_exec in bundles:
     if not plist_path.is_file():
         sys.exit(f"Missing Info.plist for {label}: {plist_path}")
     info = plistlib.loads(plist_path.read_bytes())
@@ -183,6 +183,14 @@ for label, plist_path, expected_id in bundles:
     bundle_id = info.get("CFBundleIdentifier")
     if bundle_id != expected_id:
         sys.exit(f"{label} CFBundleIdentifier mismatch: expected {expected_id}, got {bundle_id!r}")
+    # B22-19: Bind CFBundleExecutable to the exact expected bundle binary layout so lipo/vtool
+    # can NEVER inspect an unused file while Info.plist declares a different executable!
+    bundle_exec = info.get("CFBundleExecutable")
+    if not isinstance(bundle_exec, str) or bundle_exec != expected_exec or "/" in bundle_exec or "\\" in bundle_exec:
+        sys.exit(f"{label} CFBundleExecutable mismatch: expected {expected_exec!r}, got {bundle_exec!r}")
+    exec_path = plist_path.parent / "MacOS" / bundle_exec
+    if not exec_path.is_file() or exec_path.is_symlink():
+        sys.exit(f"{label} declared CFBundleExecutable missing or symlinked: {exec_path}")
     if "FMDisplayVersion" in info:
         sys.exit(f"{label} contains development FMDisplayVersion marker; refusing release validation")
     short_v = str(info.get("CFBundleShortVersionString") or "")
@@ -261,10 +269,13 @@ if not expected_sparkle_key and source_info_plist:
 PY
 
 echo "🔐 Verifying exact architectures and per-slice macOS 11.0 minimum deployment target..."
+APP_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Contents/Info.plist")
+APPEX_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APPEX_PATH/Contents/Info.plist")
+LAUNCHER_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$LAUNCHER_PATH/Contents/Info.plist")
 BINARIES=(
-    "$APP_PATH/Contents/MacOS/FluxMarkdown"
-    "$APPEX_PATH/Contents/MacOS/MarkdownPreview"
-    "$LAUNCHER_PATH/Contents/MacOS/FluxMarkdownSearchLauncher"
+    "$APP_PATH/Contents/MacOS/$APP_EXEC"
+    "$APPEX_PATH/Contents/MacOS/$APPEX_EXEC"
+    "$LAUNCHER_PATH/Contents/MacOS/$LAUNCHER_EXEC"
 )
 if [ "$ALLOW_HOST_ARCH" -eq 1 ]; then
     REQUIRED_ARCHS=("$(uname -m)")

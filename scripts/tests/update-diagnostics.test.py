@@ -115,7 +115,7 @@ unknown arbitrary text password=hunter2
 
     def test_live_job_evidence_and_private_bundle(self):
         out = self.run_session()
-        self.assertIn('baselineComplete=yes', out, 'All-fast baseline checks must finish promptly instead of sleeping through every watchdog')
+        self.assertIn('baselineFinished=yes', out, 'All-fast baseline checks must finish promptly instead of sleeping through every watchdog')
         self.assertIn('job=progress pid=123', out)
         self.assertIn('agentConnectionTimeout', out)
         self.assertIn('stop=duration', out)

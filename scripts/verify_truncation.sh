@@ -184,7 +184,7 @@ wait_bounded() {
                     my $fl = fcntl($r, F_GETFL, 0);
                     fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
                     my $ps_dl = clock_gettime(CLOCK_MONOTONIC) + $ps_budget;
-                    my ($reaped, $eof, $out) = (0, 0, "");
+                    my ($reaped, $eof, $out, $ps_status) = (0, 0, "", 1 << 8);
                     while (!$reaped || !$eof) {
                         my $ps_rem = $ps_dl - clock_gettime(CLOCK_MONOTONIC);
                         last if $ps_rem <= 0;
@@ -204,7 +204,8 @@ wait_bounded() {
                         }
                         if (!$reaped) {
                             my $wp = waitpid($ps_pid, WNOHANG);
-                            if ($wp == $ps_pid || $wp < 0) { $reaped = 1; }
+                            if ($wp == $ps_pid) { $ps_status = $?; $reaped = 1; }
+                            elsif ($wp < 0) { $ps_status = 1 << 8; $reaped = 1; }
                         }
                     }
                     if (!$reaped || !$eof) {
@@ -215,14 +216,15 @@ wait_bounded() {
                             if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
                             sleep 0.01;
                         }
-                    } else {
+                    } elsif ($ps_status == 0) {
+                        # B22-41: Accept zombie state ONLY from a zero-exit, complete, well-formed ps status token.
                         $out =~ s/\s+//g;
-                        $stat = $out;
+                        $stat = $out if $out =~ /\AZ[A-Za-z+<Ls]*\z/;
                     }
                 }
                 close($r);
             }
-            exit 0 if length($stat) && substr($stat, 0, 1) eq "Z";
+            exit 0 if length($stat);
             $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
             exit 124 if $rem <= 0;
             my $sl = $rem < 0.2 ? $rem : 0.2;
@@ -271,7 +273,7 @@ start_supervised_child() {
     local stop_file=$1 max_life_sec=$2 out_file=$3 err_file=$4
     shift 4
     /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
-        my ($stop_file, $max_life, $out_file, $err_file, @cmd) = @ARGV;
+        my ($stop_file, $max_life, $out_file, $err_file, $ps_bin, @cmd) = @ARGV;
         $max_life = 20 unless defined $max_life && $max_life =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $max_life > 0;
         my $orig_ppid = getppid();
         my $stop_req = 0;
@@ -289,6 +291,28 @@ start_supervised_child() {
             exit 127;
         }
         POSIX::setpgid($cpid, $cpid);
+        # B22-47: Record worker PGID + verified lstart for independent bounded cleanup if supervisor dies,
+        # and emit a quiescence receipt ONLY after confirming full leader reaping + group quiescence!
+        my $worker_file = $stop_file . ".worker";
+        my $quiesced_file = $stop_file . ".quiesced";
+        my $wlstart = "";
+        if (open(my $pfh, "-|", $ps_bin, "-p", $cpid, "-o", "lstart=")) {
+            local $/ = undef;
+            $wlstart = <$pfh> // "";
+            close($pfh);
+            $wlstart =~ s/^\s+|\s+$//g;
+            $wlstart =~ s/\s+/ /g;
+        }
+        if (open(my $wfh, ">", $worker_file)) {
+            print $wfh "$cpid|$wlstart\n";
+            close($wfh);
+        }
+        my $write_quiesced = sub {
+            if (open(my $qfh, ">", $quiesced_file)) {
+                print $qfh "quiesced=true\n";
+                close($qfh);
+            }
+        };
         my $dl = clock_gettime(CLOCK_MONOTONIC) + $max_life;
         my ($reaped, $st, $stopped_clean, $timed_out) = (0, 0, 0, 0);
         while (!$reaped) {
@@ -331,6 +355,7 @@ start_supervised_child() {
                 # exit codes, and accept ONLY expected shutdown signals actually sent (SIGTERM/SIGKILL),
                 # propagating unexpected crash signals such as SIGABRT (6) or SIGSEGV (11)!
                 exit 125 if !$reaped || kill(0, -$cpid);
+                $write_quiesced->();
                 my $sig = $st & 127;
                 if ($sig == 0) {
                     exit($st >> 8);
@@ -341,6 +366,7 @@ start_supervised_child() {
                 exit(128 + $sig);
             }
             exit 125 if !$reaped || kill(0, -$cpid);
+            $write_quiesced->();
             exit($timed_out ? 124 : 143);
         }
         if (kill(0, -$cpid)) {
@@ -358,8 +384,31 @@ start_supervised_child() {
             }
             exit 125 if kill(0, -$cpid);
         }
+        $write_quiesced->();
         exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
-    ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "$@" </dev/null >/dev/null 2>&1 &
+    ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "${PS_BIN:-/bin/ps}" "$@" </dev/null >/dev/null 2>&1 &
+}
+
+# B22-47: Bounded verified worker-group cleanup used when a supervisor died without writing .quiesced.
+cleanup_recorded_worker_group() {
+    local worker_file="$1"
+    [ -f "$worker_file" ] || return 1
+    local rec wpid wlstart cur_lstart
+    rec=$(cat "$worker_file" 2>/dev/null || true)
+    wpid="${rec%%|*}"
+    wlstart="${rec#*|}"
+    [[ "$wpid" =~ ^[0-9]+$ ]] && [ -n "$wlstart" ] || return 1
+    cur_lstart=$(pid_lstart "$wpid" 400)
+    if [ -n "$cur_lstart" ] && [ "$cur_lstart" = "$wlstart" ]; then
+        kill -TERM -- "-$wpid" 2>/dev/null || kill -TERM "$wpid" 2>/dev/null || true
+        sleep 0.3
+        cur_lstart=$(pid_lstart "$wpid" 400)
+        if [ -n "$cur_lstart" ] && [ "$cur_lstart" = "$wlstart" ]; then
+            kill -KILL -- "-$wpid" 2>/dev/null || kill -KILL "$wpid" 2>/dev/null || true
+            sleep 0.2
+        fi
+    fi
+    return 0
 }
 
 QL_STOP_FILE="$WORK_DIR/ql.stop"
@@ -385,6 +434,9 @@ cleanup() {
         else
             echo "⚠️  qlmanage (pid=$QL_PID) remains alive with unverified identity; not signaling mismatched PID." >&2
         fi
+        if [ ! -f "${QL_STOP_FILE}.quiesced" ]; then
+            cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || true
+        fi
     fi
     if [ -n "$LOG_PID" ]; then
         : > "$LOG_STOP_FILE" 2>/dev/null || true
@@ -400,6 +452,9 @@ cleanup() {
             fi
         else
             echo "⚠️  log stream (pid=$LOG_PID) remains alive with unverified identity; not signaling mismatched PID." >&2
+        fi
+        if [ ! -f "${LOG_STOP_FILE}.quiesced" ]; then
+            cleanup_recorded_worker_group "${LOG_STOP_FILE}.worker" || true
         fi
     fi
     [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ] && rm -rf "$WORK_DIR"
@@ -442,32 +497,44 @@ echo "Waiting for preview generation..."
 sleep "${FLUX_TRUNCATION_PREVIEW_WAIT:-5}"
 
 QL_RC=0
-QL_STOP_SIGNAL=""
+QL_FORCED_SUPERVISOR_KILL=0
 if kill -0 "$QL_PID" 2>/dev/null; then
     # Stop via supervisor stop-file channel (independent of ps identity availability — B17-08)!
     : > "$QL_STOP_FILE"
     wait_bounded "$QL_PID" 25 || true
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
         if safe_stop_owned "$QL_PID" "$QL_LSTART"; then
-            QL_STOP_SIGNAL="$SAFE_STOP_SIGNAL"
+            QL_FORCED_SUPERVISOR_KILL=1
             wait_bounded "$QL_PID" 10 || true
         fi
     fi
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
         # B13-33: Keep QL_PID/QL_LSTART intact so EXIT trap can revalidate once more if ps recovers!
+        cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || true
         echo "❌ qlmanage did not terminate within cleanup deadline; aborting without blocking." >&2
         exit 1
     fi
-    # Always propagate reaped status; allow ONLY expected signal exit statuses caused by our own stop signal (B10-20).
     QL_RC="$WAIT_EXIT_CODE"
-    if [ "$QL_RC" -eq 143 ] && { [ "$QL_STOP_SIGNAL" = "TERM" ] || [ "$QL_STOP_SIGNAL" = "KILL" ]; }; then
-        QL_RC=0
-    elif [ "$QL_RC" -eq 137 ] && [ "$QL_STOP_SIGNAL" = "KILL" ]; then
-        QL_RC=0
+    # B22-47: NEVER map forced supervisor death (143/137) to 0 without a verified worker shutdown
+    # receipt! If the supervisor died without confirming worker group quiescence, clean up the
+    # recorded worker group and fail verification explicitly.
+    if [ ! -f "${QL_STOP_FILE}.quiesced" ] || [ "$QL_FORCED_SUPERVISOR_KILL" -eq 1 ]; then
+        cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || true
+        echo "❌ qlmanage supervisor terminated without verified worker shutdown receipt (rc=$QL_RC, unresolved cleanup); refusing verification." >&2
+        QL_PID=""
+        QL_LSTART=""
+        exit 1
     fi
 else
     wait_bounded "$QL_PID" 15 || true
     QL_RC="$WAIT_EXIT_CODE"
+    if [ ! -f "${QL_STOP_FILE}.quiesced" ]; then
+        cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || true
+        echo "❌ qlmanage supervisor exited without verified worker shutdown receipt (rc=$QL_RC, unresolved cleanup); refusing verification." >&2
+        QL_PID=""
+        QL_LSTART=""
+        exit 1
+    fi
 fi
 QL_PID=""
 QL_LSTART=""

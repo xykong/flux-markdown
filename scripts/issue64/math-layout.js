@@ -49,14 +49,17 @@ for (const context of ['app','quicklook','finder']) for (const uiLanguage of ['e
         return latex.includes('a^2+b^2=c^2')||(text.includes('a2+b2=c2')&&text.includes('(1)'));
     });
     assert(pythagoreanContainers.length===1,'Expected unique Pythagorean equation container');
-    const pythagoreanHost=pythagoreanContainers[0].closest('.flux-math-source')||pythagoreanContainers[0];
+    const eqContainer=pythagoreanContainers[0];
+    const rawHost=eqContainer.closest('.flux-math-source');
+    const pythagoreanHost=(rawHost && rawHost.querySelectorAll('mjx-container').length===1)?rawHost:eqContainer;
     const refHref=link.getAttribute('href')||'';
     assert(refHref.startsWith('#')&&refHref.length>1,'Numbered reference missing fragment href');
     const refTargetId=decodeURIComponent(refHref.slice(1));
     const refTargets=[...document.querySelectorAll('[id]')].filter(el=>el.id===refTargetId);
     assert(refTargets.length===1,'Numbered reference target ID must be unique');
     const refTarget=refTargets[0];
-    assert(refTarget!==root&&(refTarget===pythagoreanHost||refTarget===pythagoreanContainers[0]||pythagoreanHost.contains(refTarget)),'Numbered reference points outside Pythagorean equation');
+    const targetNearestContainer=refTarget.closest('mjx-container');
+    assert(refTarget!==root&&refTarget!==link&&!link.contains(refTarget)&&(!targetNearestContainer||targetNearestContainer===eqContainer)&&(refTarget===pythagoreanHost||refTarget===eqContainer||pythagoreanHost.contains(refTarget)),'Numbered reference points outside Pythagorean equation');
     for(const formula of formulas) {
         const svg=formula.querySelector('svg');
         const rect=svg.getBoundingClientRect();

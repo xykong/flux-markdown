@@ -1,10 +1,63 @@
 const { buildMessage, sendMessage } = require('./feishu-notify.cjs');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
 const clean = value => String(value || '').replace(/</g, '＜').replace(/>/g, '＞');
 const metadata = issue => JSON.stringify([issue.title, issue.state, issue.state_reason, issue.labels.map(l => l.name).sort()]);
 const ISO8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function commentContentDigest(comment) {
+  const payload = JSON.stringify([
+    String(comment?.user?.login || 'GitHub'),
+    String(comment?.body || ''),
+    String(comment?.html_url || ''),
+  ]);
+  return crypto.createHash('sha256').update(payload, 'utf8').digest('hex');
+}
+
+/**
+ * B22-76: Validate restored cursor structure strictly BEFORE preparing or delivering any webhook.
+ * Rejects non-plain-object `comments` / `commentDigests` (such as JSON arrays that silently drop
+ * non-index comment IDs during JSON serialization) and malformed entries!
+ */
+function validateRestoredCursorState(state) {
+  if (!isPlainObject(state)) {
+    throw new Error('Malformed upstream watch state: root state must be a plain JSON object.');
+  }
+  if (state.comments !== undefined) {
+    if (!isPlainObject(state.comments)) {
+      throw new Error(
+        `Malformed upstream watch state: 'comments' must be a plain object mapping comment IDs to timestamps (got ${Array.isArray(state.comments) ? 'array' : typeof state.comments}).`
+      );
+    }
+    for (const [cid, ts] of Object.entries(state.comments)) {
+      if (!/^[1-9]\d*$/.test(cid) || typeof ts !== 'string' || !ts.trim()) {
+        throw new Error(`Malformed comment cursor entry for key ${JSON.stringify(cid)}: ${JSON.stringify(ts)}`);
+      }
+      normalizeIsoTimestamp(ts, `state.comments[${cid}]`);
+    }
+  }
+  if (state.commentDigests !== undefined) {
+    if (!isPlainObject(state.commentDigests)) {
+      throw new Error(
+        `Malformed upstream watch state: 'commentDigests' must be a plain object mapping comment IDs to SHA-256 digests (got ${Array.isArray(state.commentDigests) ? 'array' : typeof state.commentDigests}).`
+      );
+    }
+    for (const [cid, dg] of Object.entries(state.commentDigests)) {
+      if (!/^[1-9]\d*$/.test(cid) || typeof dg !== 'string' || !SHA256_HEX_RE.test(dg)) {
+        throw new Error(`Malformed comment digest entry for key ${JSON.stringify(cid)}: ${JSON.stringify(dg)}`);
+      }
+    }
+  }
+}
 
 function parseCanonicalMetadataCursor(rawJson) {
   let parsed;
@@ -137,9 +190,14 @@ function parseCanonicalCursorTransition(pending) {
   const urlMatch = target.match(/#issuecomment-([1-9]\d*)$/);
   if (!urlMatch || urlMatch[1] !== rawCommentId) return null;
   if (typeof ns.updatedAt !== 'string' || !ns.updatedAt.trim()) return null;
+  let contentSha256 = null;
+  if (ns.contentSha256 !== undefined && ns.contentSha256 !== null) {
+    if (typeof ns.contentSha256 !== 'string' || !SHA256_HEX_RE.test(ns.contentSha256.trim())) return null;
+    contentSha256 = ns.contentSha256.trim();
+  }
   try {
     const canonicalUpdatedAt = normalizeIsoTimestamp(ns.updatedAt.trim(), target || 'pending');
-    return { kind: 'comment', commentId: rawCommentId, updatedAt: canonicalUpdatedAt };
+    return { kind: 'comment', commentId: rawCommentId, updatedAt: canonicalUpdatedAt, contentSha256 };
   } catch {
     return null;
   }
@@ -165,8 +223,12 @@ function resolvePendingIfRequested(state, issue, comments, save, resolvePending,
       if (canonicalTransition.kind === 'metadata') {
         state.metadata = canonicalTransition.metadata;
       } else {
-        if (!state.comments || typeof state.comments !== 'object') state.comments = {};
+        if (!isPlainObject(state.comments)) state.comments = {};
         state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
+        if (canonicalTransition.contentSha256) {
+          if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
+          state.commentDigests[canonicalTransition.commentId] = canonicalTransition.contentSha256;
+        }
       }
       delete state.pending;
       save();
@@ -214,8 +276,12 @@ function resolvePendingIfRequested(state, issue, comments, save, resolvePending,
         );
       }
       const confirmedUpdatedAt = validateIsoTimestamp(cursor.slice(prefix.length).trim(), target);
-      if (!state.comments || typeof state.comments !== 'object') state.comments = {};
+      if (!isPlainObject(state.comments)) state.comments = {};
       state.comments[commentId] = confirmedUpdatedAt;
+      if (liveComment && sameTimestampInstant(liveComment.updated_at, confirmedUpdatedAt)) {
+        if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
+        state.commentDigests[commentId] = commentContentDigest(liveComment);
+      }
       delete state.pending;
       save();
       return 'cleared';
@@ -372,6 +438,79 @@ async function queryAuthoritativeMaxGeneration({ github, context }) {
   }
 }
 
+/**
+ * B22-77: Verify that an `actions/upload-artifact` step actually created a positive artifact ID
+ * AND that authoritative Actions artifact readback confirms the uploaded generation artifact exists
+ * with matching ID and generation floor BEFORE allowing delivery or acknowledging completion!
+ */
+async function verifyAuthoritativeGenerationUpload({
+  phase,
+  artifactId,
+  expectedArtifactName,
+  expectedGeneration,
+  github,
+  context,
+  core,
+}) {
+  const rawId = String(artifactId ?? '').trim();
+  const expName = String(expectedArtifactName ?? '').trim();
+  const expGen = Number.parseInt(String(expectedGeneration ?? ''), 10);
+  const fail = (detail) => {
+    if (core && typeof core.setFailed === 'function') core.setFailed(detail);
+    throw new Error(detail);
+  };
+  if (!/^[1-9]\d*$/.test(rawId)) {
+    fail(
+      `Authoritative ${phase} generation artifact upload did not return a positive artifact-id ` +
+      `(got ${JSON.stringify(artifactId)}, expected artifact ${expName}); refusing to proceed.`
+    );
+  }
+  const numericId = Number(rawId);
+  if (!expName || !Number.isInteger(expGen) || expGen <= 0) {
+    fail(`Invalid expected generation artifact verification inputs (name=${expName}, gen=${expectedGeneration}).`);
+  }
+  if (!github?.rest?.actions?.listArtifactsForRepo || !context?.repo?.owner || !context?.repo?.repo) {
+    fail(`Cannot read back authoritative ${phase} generation artifact ${expName}: GitHub Actions artifacts API unavailable.`);
+  }
+  const listFn = github.rest.actions.listArtifactsForRepo;
+  let artifacts = [];
+  if (typeof github.paginate === 'function') {
+    artifacts = await github.paginate(listFn, {
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      per_page: 100,
+    });
+  } else {
+    const resp = await listFn({
+      owner: context.repo.owner,
+      repo: context.repo.repo,
+      per_page: 100,
+    });
+    artifacts = resp?.data?.artifacts || [];
+  }
+  const matched = artifacts.find(
+    a => a && !a.expired && Number(a.id) === numericId && String(a.name || '') === expName
+  );
+  if (!matched) {
+    fail(
+      `Authoritative ${phase} generation artifact readback failed: active artifact id=${numericId} ` +
+      `name=${expName} was not found in repository artifacts; refusing to proceed.`
+    );
+  }
+  const m = String(matched.name || '').match(GENERATION_ARTIFACT_RE);
+  const observedGen = m ? Number.parseInt(m[1], 10) : 0;
+  if (!Number.isInteger(observedGen) || observedGen < expGen) {
+    fail(
+      `Authoritative ${phase} generation artifact ${expName} parsed generation (${observedGen}) ` +
+      `does not meet expected generation (${expGen}); refusing to proceed.`
+    );
+  }
+  if (core && typeof core.info === 'function') {
+    core.info(`Verified authoritative ${phase} generation artifact id=${numericId} (${expName}, generation=${observedGen}).`);
+  }
+  return { verified: true, phase, artifactId: numericId, artifactName: expName, generation: observedGen };
+}
+
 function advanceGeneration(state, floor = 0) {
   const cur = Number.isInteger(state.generation) && state.generation >= 0 ? state.generation : 0;
   const base = Math.max(cur, Number.isInteger(floor) && floor >= 0 ? floor : 0);
@@ -386,6 +525,9 @@ function advanceGeneration(state, floor = 0) {
  * sends the webhook, so runner loss or stale prefix-cache restores never double-send (B10-22).
  */
 function prepareNextDelivery(state, issue, comments, save, options = {}) {
+  // B22-76: Fail closed on malformed restored state (e.g., array-shaped `comments` or invalid entries)
+  // BEFORE computing deltas, queuing pending work, or preparing any send!
+  validateRestoredCursorState(state);
   const explicitBaselineInit = options.allowBaselineInit === true;
   const allowBaselineInit = options.allowBaselineInit !== undefined ? Boolean(options.allowBaselineInit) : true;
   const reconcileV1Migration = Boolean(options.reconcileV1Migration);
@@ -412,8 +554,13 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   }
 
   // Compute unseen delta summary for diagnostic clarity when refusing unverified v1 migration (B15-36).
-  const unseenCommentIds = (state && state.version && state.comments && typeof state.comments === 'object')
-    ? comments.filter(c => state.comments[c.id] !== c.updated_at).map(c => c.id)
+  const unseenCommentIds = (state && state.version && isPlainObject(state.comments))
+    ? comments.filter(c => {
+      const storedTs = state.comments[c.id];
+      if (!sameTimestampInstant(storedTs, c.updated_at)) return true;
+      const storedDg = isPlainObject(state.commentDigests) ? state.commentDigests[c.id] : undefined;
+      return Boolean(storedDg && storedDg !== commentContentDigest(c));
+    }).map(c => c.id)
     : [];
   const unseenMetadataChanged = Boolean(state && state.version && state.metadata && state.metadata !== metadata(issue));
 
@@ -494,7 +641,8 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       version: 1,
       generation: advanceGeneration(state, effectiveFloor),
       metadata: metadata(issue),
-      comments: Object.fromEntries(comments.map(c => [c.id, c.updated_at])),
+      comments: Object.fromEntries(comments.map(c => [String(c.id), c.updated_at])),
+      commentDigests: Object.fromEntries(comments.map(c => [String(c.id), commentContentDigest(c)])),
     });
     save();
     return { status: 'baseline-initialized', hasPending: false, generation: state.generation };
@@ -524,7 +672,8 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       version: 1,
       generation: advanceGeneration(state, effectiveFloor),
       metadata: metadata(issue),
-      comments: Object.fromEntries(comments.map(c => [c.id, c.updated_at])),
+      comments: Object.fromEntries(comments.map(c => [String(c.id), c.updated_at])),
+      commentDigests: Object.fromEntries(comments.map(c => [String(c.id), commentContentDigest(c)])),
     });
     save();
     return { status: 'baseline-initialized', hasPending: false, generation: state.generation };
@@ -576,9 +725,29 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     return { status: 'pending-prepared', hasPending: true, url: issue.html_url, generation: state.generation };
   }
 
+  if (!isPlainObject(state.comments)) state.comments = {};
+  let migratedCommentDigests = false;
   for (const c of comments) {
-    if (sameTimestampInstant(state.comments[c.id], c.updated_at)) continue;
-    const isEdit = Boolean(state.comments[c.id]);
+    const cid = String(c.id);
+    const curDigest = commentContentDigest(c);
+    const storedTs = state.comments[cid];
+    const hasStoredTs = Boolean(storedTs);
+    const tsMatches = sameTimestampInstant(storedTs, c.updated_at);
+    const storedDigest = isPlainObject(state.commentDigests) ? state.commentDigests[cid] : undefined;
+    if (tsMatches) {
+      if (storedDigest === curDigest) continue;
+      if (storedDigest === undefined) {
+        // B22-76: Explicit migration of legacy timestamp-only cursor entries: record the current
+        // content digest without re-sending an already-seen comment, so future same-timestamp
+        // edits ARE detected!
+        if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
+        state.commentDigests[cid] = curDigest;
+        migratedCommentDigests = true;
+        continue;
+      }
+      // Same timestamp, DIFFERENT content digest -> genuine same-second comment edit!
+    }
+    const isEdit = hasStoredTs;
     const bodyOnly = clean(`Parameter Foundry 上游申请 · ${isEdit ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${String(c.body || '').slice(0, 700)}`);
     advanceGeneration(state, effectiveFloor);
     state.pending = {
@@ -589,10 +758,13 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       body: bodyOnly,
       text: clean(`${bodyOnly}\n${c.html_url}`),
       issueTitle: issue.title,
-      nextState: { commentId: String(c.id), updatedAt: c.updated_at },
+      nextState: { commentId: cid, updatedAt: c.updated_at, contentSha256: curDigest },
     };
     save();
     return { status: 'pending-prepared', hasPending: true, url: c.html_url, generation: state.generation };
+  }
+  if (migratedCommentDigests && !restoredFromV1 && pendingAction !== 'resolved' && pendingAction !== 'cleared') {
+    save();
   }
 
   if (restoredFromV1 || pendingAction === 'resolved' || pendingAction === 'cleared') {
@@ -628,6 +800,9 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
  * Phase 2 (Deliver): Send the already remotely-checkpointed `state.pending` item and advance the cursor.
  */
 async function deliverPending(state, send, save) {
+  // B22-76: Validate restored cursor structure BEFORE sending webhook so an array-shaped `comments`
+  // field can never cause silent comment-ID loss on save and indefinite resends!
+  validateRestoredCursorState(state);
   if (!state.pending || typeof state.pending !== 'object' || !state.pending.text) {
     throw new Error('No prepared pending delivery found');
   }
@@ -643,8 +818,12 @@ async function deliverPending(state, send, save) {
   if (canonicalTransition.kind === 'metadata') {
     state.metadata = canonicalTransition.metadata;
   } else {
-    if (!state.comments || typeof state.comments !== 'object') state.comments = {};
+    if (!isPlainObject(state.comments)) state.comments = {};
     state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
+    if (canonicalTransition.contentSha256) {
+      if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
+      state.commentDigests[canonicalTransition.commentId] = canonicalTransition.contentSha256;
+    }
   }
   delete state.pending;
   advanceGeneration(state);
@@ -824,7 +1003,10 @@ module.exports = {
   prepareNextDelivery,
   deliverPending,
   verifyRemoteCheckpoint,
+  verifyAuthoritativeGenerationUpload,
   queryAuthoritativeMaxGeneration,
+  validateRestoredCursorState,
+  commentContentDigest,
   reconcile,
   buildUpstreamMessage,
   makeSender,

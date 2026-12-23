@@ -42,8 +42,11 @@ final class Round8HostAppTests: XCTestCase {
 
     private func makeIsolatedDefaults() -> UserDefaults {
         let suite = "flux.test.r8host.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            preconditionFailure("Failed to create isolated UserDefaults suite \(suite); refusing fallback to shared process domain")
+        }
         extraDefaultSuites.append(suite)
-        return UserDefaults(suiteName: suite) ?? UserDefaults()
+        return defaults
     }
 
     override func setUp() {

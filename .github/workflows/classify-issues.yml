@@ -134,15 +134,39 @@ jobs:
                 throw new Error('No assistant output_text found in Responses API payload');
               }
 
+              // B22-79: Parse the ENTIRE trimmed response strictly as JSON (no regex extraction out of
+              // surrounding prose) and validate the complete schema (required valid type + array-typed
+              // components & platforms of strings) BEFORE comparing candidates or writing ANY labels!
               const parseClassificationPayload = (text) => {
-                const jsonMatch = text.match(/\{[\s\S]*\}/);
-                if (!jsonMatch) throw new Error('No JSON in response: ' + text);
-                return JSON.parse(jsonMatch[0]);
+                const trimmed = String(text || '').trim();
+                let parsed;
+                try {
+                  parsed = JSON.parse(trimmed);
+                } catch (parseErr) {
+                  throw new Error('Response is not strict standalone JSON: ' + trimmed);
+                }
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                  throw new Error('Classification JSON must be a plain object: ' + trimmed);
+                }
+                if (typeof parsed.type !== 'string' || !ALLOWED_TYPES.has(parsed.type)) {
+                  throw new Error('Classification JSON has missing or unrecognized required type: ' + JSON.stringify(parsed.type));
+                }
+                if (!Array.isArray(parsed.components) || !parsed.components.every(c => typeof c === 'string')) {
+                  throw new Error('Classification JSON components must be an array of strings: ' + JSON.stringify(parsed.components));
+                }
+                if (!Array.isArray(parsed.platforms) || !parsed.platforms.every(p => typeof p === 'string')) {
+                  throw new Error('Classification JSON platforms must be an array of strings: ' + JSON.stringify(parsed.platforms));
+                }
+                return {
+                  type: parsed.type,
+                  components: parsed.components,
+                  platforms: parsed.platforms,
+                };
               };
               const canonicalize = (obj) => JSON.stringify({
-                type: typeof obj?.type === 'string' ? obj.type : null,
-                components: Array.isArray(obj?.components) ? [...obj.components].sort() : [],
-                platforms: Array.isArray(obj?.platforms) ? [...obj.platforms].sort() : [],
+                type: obj.type,
+                components: [...obj.components].sort(),
+                platforms: [...obj.platforms].sort(),
               });
 
               const parsedCandidates = messageTexts.map(parseClassificationPayload);
