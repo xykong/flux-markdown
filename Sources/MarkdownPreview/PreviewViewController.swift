@@ -4593,9 +4593,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.followState.paused = paused
                 self.updateFollowButton()
                 // Recheck pending unstable-resample ownership and busy state at callback delivery so
-                // a delayed status reply can never cancel an owned manual reload retry (Q20-05).
-                guard self.pendingUnstableResampleWorkItem == nil, !self.isRenderBusy, !self.isFileReadInFlight else { return }
+                // a delayed status reply can never cancel an owned manual reload retry (Q20-05),
+                // while still allowing the lightweight paused waiting-lines probe when paused (Q12-05).
+                guard self.pendingUnstableResampleWorkItem == nil, !self.isRenderBusy else { return }
                 if !paused && state["selected"] as? Bool != true && state["copying"] as? Bool != true {
+                    guard !self.isFileReadInFlight else { return }
                     self.reloadFromDisk(onlyIfChanged: true)
                 } else { self.checkForWaitingLines() }
             }
