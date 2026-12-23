@@ -1036,6 +1036,7 @@ enum PreviewLimitNotice {
     static let headStatus = "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end."
     static let limitedHeadStatus = "Showing the first %1$@ of %2$@."
     static let tailStatus = "Showing the last %1$@ of %2$@."
+    static let tailPendingStatus = "Showing %1$@ of %2$@; newer changes are waiting."
 }
 
 /// Chooses where a window that must start at or after `cut` begins: a line outside a

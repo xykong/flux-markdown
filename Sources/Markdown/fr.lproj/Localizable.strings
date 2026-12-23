@@ -87,7 +87,7 @@
 
 /* === Toast Messages === */
 "QuickLook preview does not support link navigation" = "L’aperçu QuickLook ne prend pas en charge la navigation par liens";
-"Double-click .md file to open in main app for full functionality" = "Double-cliquez sur le fichier .md pour l’ouvrir dans l’application principale et accéder à toutes les fonctionnalités";
+"Use Open in FluxMarkdown above to open this document and follow links." = "Utilisez « Ouvrir dans FluxMarkdown » ci-dessus pour ouvrir ce document et suivre les liens.";
 
 /* === Feedback and diagnostics === */
 "Suggest a Feature…" = "Proposer une fonctionnalité…";
@@ -144,6 +144,11 @@
 
 "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end." = "Affichage des premiers %1$@ sur %2$@ ; la suite n’est pas affichée. Cliquez sur « Suivre les modifications » pour voir la fin.";
 "Showing the last %1$@ of %2$@." = "Affichage des derniers %1$@ sur %2$@.";
+"Showing %1$@ of %2$@; newer changes are waiting." = "Affichage de %1$@ sur %2$@ ; des modifications plus récentes attendent.";
+"Live updates stopped" = "Mises à jour en direct interrompues";
+"FluxMarkdown could not confirm live update status, so Follow Changes was paused. Your current preview is still visible. Restart Follow Changes or reload the document." = "FluxMarkdown n’a pas pu confirmer l’état des mises à jour en direct ; « Suivre les modifications » a donc été mis en pause. Votre aperçu actuel reste visible. Relancez « Suivre les modifications » ou rechargez le document.";
+"FluxMarkdown did not confirm opening this document in time. If the window does not appear, reveal the file in Finder to open it manually." = "FluxMarkdown n’a pas confirmé l’ouverture de ce document à temps. Si la fenêtre n’apparaît pas, affichez le fichier dans le Finder pour l’ouvrir manuellement.";
+"FluxMarkdown did not confirm opening search in time. If the window does not appear, double-click the file and press ⌘F." = "FluxMarkdown n’a pas confirmé l’ouverture de la recherche à temps. Si la fenêtre n’apparaît pas, double-cliquez sur le fichier et appuyez sur ⌘F.";
 "Test Quick Look" = "Tester Quick Look";
 "Quick Look preview verified" = "Aperçu Quick Look vérifié";
 "Quick Look preview not confirmed" = "Aperçu Quick Look non confirmé";

@@ -55,13 +55,19 @@ struct QuickLookFollowState {
     /// Report once after bounded retries; normal refresh reports its first failure.
     /// Explicit manual retries (`manual: true`) always report their failure so the user
     /// keeps an actionable recovery and feedback entry even after prior auto-poll suppression (S5-15).
-    mutating func failedAttempt(manual: Bool = false) -> Bool {
+    /// When `distinctFromSuppressed` is true, a genuinely different failure after a dismissed
+    /// error breaks suppression instead of staying silently hidden (Q18-13).
+    mutating func failedAttempt(manual: Bool = false, distinctFromSuppressed: Bool = false) -> Bool {
         if manual {
             failures += 1
             stop(); suspended = true
             return true
         }
-        guard !suspended else { return false }
+        if suspended {
+            guard distinctFromSuppressed else { return false }
+            suspended = false
+            failures = 0
+        }
         failures += 1
         guard !enabled || failures >= 3 else { return false }
         stop(); suspended = true

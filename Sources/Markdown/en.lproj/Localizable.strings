@@ -87,7 +87,7 @@
 
 /* === Toast Messages === */
 "QuickLook preview does not support link navigation" = "QuickLook preview does not support link navigation";
-"Double-click .md file to open in main app for full functionality" = "Double-click .md file to open in main app for full functionality";
+"Use Open in FluxMarkdown above to open this document and follow links." = "Use Open in FluxMarkdown above to open this document and follow links.";
 
 /* === Feedback and diagnostics === */
 "Suggest a Feature…" = "Suggest a Feature…";
@@ -144,6 +144,11 @@
 
 "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end." = "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end.";
 "Showing the last %1$@ of %2$@." = "Showing the last %1$@ of %2$@.";
+"Showing %1$@ of %2$@; newer changes are waiting." = "Showing %1$@ of %2$@; newer changes are waiting.";
+"Live updates stopped" = "Live updates stopped";
+"FluxMarkdown could not confirm live update status, so Follow Changes was paused. Your current preview is still visible. Restart Follow Changes or reload the document." = "FluxMarkdown could not confirm live update status, so Follow Changes was paused. Your current preview is still visible. Restart Follow Changes or reload the document.";
+"FluxMarkdown did not confirm opening this document in time. If the window does not appear, reveal the file in Finder to open it manually." = "FluxMarkdown did not confirm opening this document in time. If the window does not appear, reveal the file in Finder to open it manually.";
+"FluxMarkdown did not confirm opening search in time. If the window does not appear, double-click the file and press ⌘F." = "FluxMarkdown did not confirm opening search in time. If the window does not appear, double-click the file and press ⌘F.";
 "Test Quick Look" = "Test Quick Look";
 "Quick Look preview verified" = "Quick Look preview verified";
 "Quick Look preview not confirmed" = "Quick Look preview not confirmed";

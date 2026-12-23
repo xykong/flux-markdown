@@ -87,7 +87,7 @@
 
 /* === Toast Messages === */
 "QuickLook preview does not support link navigation" = "QuickLook 预览模式不支持链接跳转";
-"Double-click .md file to open in main app for full functionality" = "请双击 .md 文件用主应用打开以使用完整功能";
+"Use Open in FluxMarkdown above to open this document and follow links." = "点击上方的“用 FluxMarkdown 打开”以打开此文档并跟进链接。";
 
 /* === Feedback and diagnostics === */
 "Suggest a Feature…" = "建议新功能…";
@@ -144,6 +144,11 @@
 
 "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end." = "正在显示 %2$@ 中的前 %1$@，其余内容未显示。点击“跟随更改”查看结尾。";
 "Showing the last %1$@ of %2$@." = "正在显示 %2$@ 中的最后 %1$@。";
+"Showing %1$@ of %2$@; newer changes are waiting." = "正在显示 %2$@ 中的 %1$@；有新更改等待显示。";
+"Live updates stopped" = "实时更新已停止";
+"FluxMarkdown could not confirm live update status, so Follow Changes was paused. Your current preview is still visible. Restart Follow Changes or reload the document." = "FluxMarkdown 无法确认实时更新状态，已暂停“跟随更改”。当前预览仍可见。请重新开启“跟随更改”或重新加载文档。";
+"FluxMarkdown did not confirm opening this document in time. If the window does not appear, reveal the file in Finder to open it manually." = "FluxMarkdown 未能在规定时间内确认已打开此文档。如果窗口未出现，请在访达中显示该文件并手动打开。";
+"FluxMarkdown did not confirm opening search in time. If the window does not appear, double-click the file and press ⌘F." = "FluxMarkdown 未能在规定时间内确认已打开搜索。如果窗口未出现，请双击该文件并按 ⌘F。";
 "Test Quick Look" = "验证快速预览";
 "Quick Look preview verified" = "快速预览验证通过";
 "Quick Look preview not confirmed" = "尚未确认快速预览正常";

@@ -1161,29 +1161,128 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         refresh()
     }
 
-    /// Consumes ID-only pending Quick Look direct-form registration markers idempotently,
-    /// discarding them when reply tracking is disabled and never marking them submitted until
-    /// GitHub discovery matches the exact incident UUID (Q16-11).
-    func consumePendingDirectRegistrations(now: Date? = nil) {
-        let records = PendingDirectFeedbackRegistration.consumeAll(
-            in: directRegistrationDirectory,
-            now: now ?? self.now()
-        )
-        guard !records.isEmpty else { return }
-        guard effectiveEnabled else { return }
-        var addedAny = false
-        for record in records {
-            guard !pendingUntrackedIncidents.contains(record.incidentID),
-                  !state.reports.contains(where: { $0.incident == record.incidentID }) else { continue }
-            loadedFromDiskIncidents.remove(record.incidentID)
-            persistedLinkedIssueByIncident.removeValue(forKey: record.incidentID)
-            state.register(incident: record.incidentID, date: record.date)
-            persistRevision &+= 1
-            locallyRegisteredRevision[record.incidentID] = persistRevision
-            addedAny = true
+    private let directRegistrationQueue = DispatchQueue(label: "com.xykong.Markdown.DirectRegistrationDrain", qos: .utility)
+    private var isDrainingDirectRegistrations = false
+    private var pendingDirectRegistrationDrain = false
+    private var pendingDirectRegistrationNow: Date?
+    private var directRegistrationDrainWaiters: [() -> Void] = []
+    private(set) var directRegistrationDrainExecutionsForTesting: Int = 0
+
+    func waitForDirectRegistrationDrainForTesting() async {
+        if !isDrainingDirectRegistrations && !pendingDirectRegistrationDrain {
+            return
         }
-        if addedAny {
-            persistAsync()
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if !isDrainingDirectRegistrations && !pendingDirectRegistrationDrain {
+                continuation.resume()
+            } else {
+                directRegistrationDrainWaiters.append { continuation.resume() }
+            }
+        }
+    }
+
+    private func finishDirectRegistrationDrainCycle() {
+        isDrainingDirectRegistrations = false
+        if pendingDirectRegistrationDrain && !freezingMergesForTermination {
+            let nextNow = pendingDirectRegistrationNow
+            pendingDirectRegistrationDrain = false
+            pendingDirectRegistrationNow = nil
+            consumePendingDirectRegistrations(now: nextNow)
+            return
+        }
+        pendingDirectRegistrationDrain = false
+        pendingDirectRegistrationNow = nil
+        let waiters = directRegistrationDrainWaiters
+        directRegistrationDrainWaiters.removeAll()
+        for waiter in waiters { waiter() }
+    }
+
+    /// Coalesces ID-only pending Quick Look direct-form registration drains onto a dedicated serial
+    /// background I/O queue so shared transfer-directory lock contention never stalls `@MainActor`,
+    /// acknowledging markers ONLY after durable history persistence or explicit tracking opt-out (Q16-11, Q18-07, H18-09, H18-10).
+    func consumePendingDirectRegistrations(now: Date? = nil) {
+        guard !freezingMergesForTermination else { return }
+        if isDrainingDirectRegistrations {
+            pendingDirectRegistrationDrain = true
+            if let now { pendingDirectRegistrationNow = now }
+            return
+        }
+        isDrainingDirectRegistrations = true
+        let directory = directRegistrationDirectory
+        let effectiveNow = now ?? self.now()
+        directRegistrationQueue.async { [weak self] in
+            let batch = PendingDirectFeedbackRegistration.peekAll(in: directory, now: effectiveNow)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.directRegistrationDrainExecutionsForTesting += 1
+                guard !self.freezingMergesForTermination else {
+                    self.finishDirectRegistrationDrainCycle()
+                    return
+                }
+                guard !batch.records.isEmpty else {
+                    self.finishDirectRegistrationDrainCycle()
+                    return
+                }
+                if !self.effectiveEnabled {
+                    let ids = Set(batch.records.map(\.incidentID))
+                    self.directRegistrationQueue.async { [weak self] in
+                        PendingDirectFeedbackRegistration.acknowledge(ids, in: directory)
+                        Task { @MainActor [weak self] in
+                            self?.finishDirectRegistrationDrainCycle()
+                        }
+                    }
+                    return
+                }
+                var newlyAddedIDs = Set<UUID>()
+                var alreadyDurableIDs = Set<UUID>()
+                for record in batch.records {
+                    if self.pendingUntrackedIncidents.contains(record.incidentID) {
+                        if !self.hasUnsavedSessionChanges {
+                            alreadyDurableIDs.insert(record.incidentID)
+                        }
+                        continue
+                    }
+                    if self.state.reports.contains(where: { $0.incident == record.incidentID }) {
+                        if self.loadedFromDiskIncidents.contains(record.incidentID) {
+                            alreadyDurableIDs.insert(record.incidentID)
+                        }
+                        continue
+                    }
+                    self.loadedFromDiskIncidents.remove(record.incidentID)
+                    self.persistedLinkedIssueByIncident.removeValue(forKey: record.incidentID)
+                    self.state.register(incident: record.incidentID, date: record.date)
+                    self.persistRevision &+= 1
+                    self.locallyRegisteredRevision[record.incidentID] = self.persistRevision
+                    newlyAddedIDs.insert(record.incidentID)
+                }
+                if !newlyAddedIDs.isEmpty {
+                    let toAck = newlyAddedIDs.union(alreadyDurableIDs)
+                    self.persistAsync { [weak self] saved in
+                        guard let self else { return }
+                        if saved {
+                            self.directRegistrationQueue.async { [weak self] in
+                                PendingDirectFeedbackRegistration.acknowledge(toAck, in: directory)
+                                Task { @MainActor [weak self] in
+                                    self?.finishDirectRegistrationDrainCycle()
+                                }
+                            }
+                        } else {
+                            // Keep markers on disk until history persistence succeeds (H18-10).
+                            self.finishDirectRegistrationDrainCycle()
+                        }
+                    }
+                } else if !alreadyDurableIDs.isEmpty {
+                    let toAck = alreadyDurableIDs
+                    self.directRegistrationQueue.async { [weak self] in
+                        PendingDirectFeedbackRegistration.acknowledge(toAck, in: directory)
+                        Task { @MainActor [weak self] in
+                            self?.finishDirectRegistrationDrainCycle()
+                        }
+                    }
+                } else {
+                    self.finishDirectRegistrationDrainCycle()
+                }
+            }
         }
     }
 

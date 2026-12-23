@@ -1058,7 +1058,7 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
         // While Find is pending, user clicks an unsupported local link -> mounts link toast.
         vc.triggerLinkClickForTesting("other.md")
         XCTAssertTrue(waitUntil(timeout: 2.0) {
-            vc.lastToastHintForTesting?.contains("Double-click") == true
+            vc.lastToastHintForTesting?.contains("Open in FluxMarkdown") == true
         })
         let linkHint = vc.lastToastHintForTesting
 

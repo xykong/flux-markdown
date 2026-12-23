@@ -545,7 +545,56 @@ enum MarkdownImageDataCollector {
         let masked: String
         let blockMaskedUnits: [UInt16]
         let maskedUnits: [UInt16]
+        let blockquoteMarkerIndices: [Int]
         let operations: Int
+    }
+
+    /// Consumes indentation columns up to `targetCol`, expanding tabs to 4-column stops and
+    /// carrying leftover columns from a tab that straddles `targetCol` in `virtualSpaces` so
+    /// CommonMark tab continuation inside lists/blockquotes keeps original UTF-16 offsets (Q18-03).
+    private static func consumeContainerColumns(
+        units: [UInt16],
+        lineEnd: Int,
+        pos: inout Int,
+        col: inout Int,
+        virtualSpaces: inout Int,
+        targetCol: Int
+    ) -> Bool {
+        let space: UInt16 = 0x20
+        let tab: UInt16 = 0x09
+        var probe = pos
+        var probeCol = col
+        var probeVirtual = virtualSpaces
+        if probeVirtual > 0 && probeCol < targetCol {
+            let take = min(probeVirtual, targetCol - probeCol)
+            probeVirtual -= take
+            probeCol += take
+        }
+        while probe < lineEnd && probeCol < targetCol && (units[probe] == space || units[probe] == tab) {
+            if units[probe] == space {
+                probeCol += 1
+                probe += 1
+            } else {
+                let adv = 4 - (probeCol % 4)
+                if probeCol + adv <= targetCol {
+                    probeCol += adv
+                    probe += 1
+                } else {
+                    probeVirtual += (probeCol + adv) - targetCol
+                    probeCol = targetCol
+                    probe += 1
+                    break
+                }
+            }
+        }
+        let restBlank = (probe == lineEnd) || (probe + 1 == lineEnd && units[probe] == 0x0D)
+        if probeCol >= targetCol || restBlank {
+            pos = probe
+            col = probeCol
+            virtualSpaces = probeVirtual
+            return true
+        }
+        return false
     }
 
     private static func maskCodeAndCommentsWithStats(_ content: String, shouldCancel: (() -> Bool)?) -> MaskResult {
@@ -719,6 +768,9 @@ enum MarkdownImageDataCollector {
         var inlineRegions: [Range<Int>] = []
         var activeInlineRegionStart: Int? = nil
         var activeInlineRegionEnd = 0
+        // Track structural blockquote `>` marker indices recognized by Pass 1 so HTML tag
+        // tokenization skips continuation-line `>` prefixes without closing multiline tags (Q18-04).
+        var blockquoteMarkerIndices: [Int] = []
         @inline(__always) func flushInlineRegion() {
             if let start = activeInlineRegionStart {
                 if activeInlineRegionEnd > start {
@@ -744,43 +796,50 @@ enum MarkdownImageDataCollector {
             // Match existing open containers from outermost to innermost.
             var p = lineStart
             var col = 0
+            var virtualSpaces = 0
             var matchedDepth = 0
             while matchedDepth < containers.count {
                 switch containers[matchedDepth] {
                 case .blockquote:
                     var probe = p
-                    var spaces = 0
-                    var probeCol = col
-                    while probe < lineEnd && (units[probe] == space || units[probe] == tab) {
-                        let adv = units[probe] == tab ? (4 - (probeCol % 4)) : 1
-                        if spaces + adv > 3 { break }
-                        spaces += adv
-                        probeCol += adv
-                        probe += 1
-                    }
-                    if probe < lineEnd && units[probe] == gt {
-                        p = probe + 1
-                        col = probeCol + 1
-                        if p < lineEnd && (units[p] == space || units[p] == tab) {
-                            col += units[p] == tab ? (4 - (col % 4)) : 1
-                            p += 1
+                    var spaces = virtualSpaces
+                    var probeCol = col + virtualSpaces
+                    var probeVirtual = 0
+                    if spaces <= 3 {
+                        while probe < lineEnd && (units[probe] == space || units[probe] == tab) {
+                            let adv = units[probe] == tab ? (4 - (probeCol % 4)) : 1
+                            if spaces + adv > 3 { break }
+                            spaces += adv
+                            probeCol += adv
+                            probe += 1
                         }
-                        matchedDepth += 1
-                        continue
+                        if probe < lineEnd && units[probe] == gt {
+                            blockquoteMarkerIndices.append(probe)
+                            p = probe + 1
+                            col = probeCol + 1
+                            if p < lineEnd && units[p] == space {
+                                col += 1
+                                p += 1
+                            } else if p < lineEnd && units[p] == tab {
+                                let adv = 4 - (col % 4)
+                                col += 1
+                                probeVirtual = max(0, adv - 1)
+                                p += 1
+                            }
+                            virtualSpaces = probeVirtual
+                            matchedDepth += 1
+                            continue
+                        }
                     }
                 case .list(let contentCol), .footnoteDef(let contentCol):
-                    var probe = p
-                    var probeCol = col
-                    while probe < lineEnd && probeCol < contentCol && (units[probe] == space || units[probe] == tab) {
-                        let adv = units[probe] == tab ? (4 - (probeCol % 4)) : 1
-                        if probeCol + adv > contentCol { break }
-                        probeCol += adv
-                        probe += 1
-                    }
-                    let restBlank = (probe == lineEnd) || (probe + 1 == lineEnd && units[probe] == cr)
-                    if probeCol >= contentCol || restBlank {
-                        p = probe
-                        col = probeCol
+                    if consumeContainerColumns(
+                        units: units,
+                        lineEnd: lineEnd,
+                        pos: &p,
+                        col: &col,
+                        virtualSpaces: &virtualSpaces,
+                        targetCol: contentCol
+                    ) {
                         matchedDepth += 1
                         continue
                     }
@@ -800,11 +859,11 @@ enum MarkdownImageDataCollector {
                 blockCommentContainerDepth = 0
             }
 
-            // Measure indentation remaining inside matched containers.
-            func measureRemainingIndent(from pos: Int, startCol: Int) -> (indentCols: Int, contentStart: Int, endCol: Int) {
+            // Measure indentation remaining inside matched containers (including carried tab virtualSpaces).
+            func measureRemainingIndent(from pos: Int, startCol: Int, startVirtual: Int) -> (indentCols: Int, contentStart: Int, endCol: Int) {
                 var c = pos
-                var curCol = startCol
-                var ind = 0
+                var curCol = startCol + startVirtual
+                var ind = startVirtual
                 while c < lineEnd {
                     let u = units[c]
                     if u == space {
@@ -822,8 +881,9 @@ enum MarkdownImageDataCollector {
             // While inside a fence or block comment, do NOT open new nested containers.
             if inFence {
                 flushInlineRegion()
-                let (_, contentStart, _) = measureRemainingIndent(from: p, startCol: col)
-                let indentCols = measureRemainingIndent(from: p, startCol: col).indentCols
+                let fenceIndent = measureRemainingIndent(from: p, startCol: col, startVirtual: virtualSpaces)
+                let indentCols = fenceIndent.indentCols
+                let contentStart = fenceIndent.contentStart
                 var closes = false
                 if indentCols <= 3 && contentStart < lineEnd && units[contentStart] == fenceChar {
                     var run = 0
@@ -866,7 +926,7 @@ enum MarkdownImageDataCollector {
                 continue
             }
 
-            let initialCheck = measureRemainingIndent(from: p, startCol: col)
+            let initialCheck = measureRemainingIndent(from: p, startCol: col, startVirtual: virtualSpaces)
             let isBlankLine = (initialCheck.contentStart == lineEnd) || (initialCheck.contentStart + 1 == lineEnd && units[initialCheck.contentStart] == cr)
 
             if isBlankLine {
@@ -896,14 +956,21 @@ enum MarkdownImageDataCollector {
             // Open any new nested blockquotes or list items on this line (<= 3 spaces indent).
             var openedContainer = false
             while true {
-                let m = measureRemainingIndent(from: p, startCol: col)
+                let m = measureRemainingIndent(from: p, startCol: col, startVirtual: virtualSpaces)
                 guard m.indentCols <= 3, m.contentStart < lineEnd else { break }
                 if units[m.contentStart] == gt {
+                    blockquoteMarkerIndices.append(m.contentStart)
                     containers.append(.blockquote)
                     p = m.contentStart + 1
                     col = m.endCol + 1
-                    if p < lineEnd && (units[p] == space || units[p] == tab) {
-                        col += units[p] == tab ? (4 - (col % 4)) : 1
+                    virtualSpaces = 0
+                    if p < lineEnd && units[p] == space {
+                        col += 1
+                        p += 1
+                    } else if p < lineEnd && units[p] == tab {
+                        let adv = 4 - (col % 4)
+                        col += 1
+                        virtualSpaces = max(0, adv - 1)
                         p += 1
                     }
                     openedContainer = true
@@ -920,6 +987,7 @@ enum MarkdownImageDataCollector {
                     containers.append(.list(contentCol: listInfo.contentCol))
                     p = listInfo.nextPos
                     col = listInfo.contentCol
+                    virtualSpaces = 0
                     openedContainer = true
                     continue
                 }
@@ -931,6 +999,7 @@ enum MarkdownImageDataCollector {
                     containers.append(.footnoteDef(contentCol: footnoteInfo.containerCol))
                     p = footnoteInfo.nextPos
                     col = footnoteInfo.lineCol
+                    virtualSpaces = 0
                     openedContainer = true
                     continue
                 }
@@ -942,7 +1011,7 @@ enum MarkdownImageDataCollector {
                 inIndentedCode = false
             }
 
-            let finalIndent = measureRemainingIndent(from: p, startCol: col)
+            let finalIndent = measureRemainingIndent(from: p, startCol: col, startVirtual: virtualSpaces)
             let indentCols = finalIndent.indentCols
             let contentStart = finalIndent.contentStart
 
@@ -1072,9 +1141,14 @@ enum MarkdownImageDataCollector {
             u == space || u == tab || u == lf || u == cr
         }
 
+        let bqMarkerSet = Set(blockquoteMarkerIndices)
+        func isHTMLSpaceOrBQMarker(_ idx: Int) -> Bool {
+            isHTMLSpace(units[idx]) || bqMarkerSet.contains(idx)
+        }
+
         /// Matches a CommonMark raw HTML open/closing tag starting at `start` (`<`) within `[start..<limit]`,
         /// returning the index immediately after `>` so backticks inside quoted HTML attributes never open
-        /// a Markdown code span (S2-08).
+        /// a Markdown code span (S2-08, Q18-04).
         func matchRawHTMLTagEnd(from start: Int, limit: Int) -> Int? {
             guard start + 2 < limit, units[start] == lt else { return nil }
             var p = start + 1
@@ -1083,8 +1157,8 @@ enum MarkdownImageDataCollector {
                 guard p < limit, isHTMLTagNameStart(units[p]) else { return nil }
                 p += 1
                 while p < limit && isHTMLTagNameChar(units[p]) { p += 1 }
-                while p < limit && isHTMLSpace(units[p]) { p += 1 }
-                guard p < limit && units[p] == gtUnit else { return nil }
+                while p < limit && isHTMLSpaceOrBQMarker(p) { p += 1 }
+                guard p < limit && units[p] == gtUnit && !bqMarkerSet.contains(p) else { return nil }
                 return p + 1
             }
             guard isHTMLTagNameStart(units[p]) else { return nil }
@@ -1092,20 +1166,20 @@ enum MarkdownImageDataCollector {
             while p < limit && isHTMLTagNameChar(units[p]) { p += 1 }
             while p < limit {
                 let wsStart = p
-                while p < limit && isHTMLSpace(units[p]) { p += 1 }
+                while p < limit && isHTMLSpaceOrBQMarker(p) { p += 1 }
                 guard p < limit else { return nil }
-                if units[p] == gtUnit { return p + 1 }
+                if units[p] == gtUnit && !bqMarkerSet.contains(p) { return p + 1 }
                 if units[p] == slashUnit {
-                    return (p + 1 < limit && units[p + 1] == gtUnit) ? (p + 2) : nil
+                    return (p + 1 < limit && units[p + 1] == gtUnit && !bqMarkerSet.contains(p + 1)) ? (p + 2) : nil
                 }
                 guard p > wsStart, isHTMLAttrNameStart(units[p]) else { return nil }
                 p += 1
                 while p < limit && isHTMLAttrNameChar(units[p]) { p += 1 }
                 let afterName = p
-                while p < limit && isHTMLSpace(units[p]) { p += 1 }
+                while p < limit && isHTMLSpaceOrBQMarker(p) { p += 1 }
                 if p < limit && units[p] == eqUnit {
                     p += 1
-                    while p < limit && isHTMLSpace(units[p]) { p += 1 }
+                    while p < limit && isHTMLSpaceOrBQMarker(p) { p += 1 }
                     guard p < limit else { return nil }
                     let v = units[p]
                     if v == dQuoteUnit || v == sQuoteUnit {
@@ -1115,7 +1189,7 @@ enum MarkdownImageDataCollector {
                         p += 1
                     } else {
                         let valStart = p
-                        while p < limit && !isHTMLSpace(units[p]) && units[p] != dQuoteUnit && units[p] != sQuoteUnit
+                        while p < limit && !isHTMLSpaceOrBQMarker(p) && units[p] != dQuoteUnit && units[p] != sQuoteUnit
                             && units[p] != eqUnit && units[p] != lt && units[p] != gtUnit && units[p] != backtick {
                             p += 1
                         }
@@ -1128,12 +1202,16 @@ enum MarkdownImageDataCollector {
             return nil
         }
 
-        var maskedThrough = 0
         for region in inlineRegions {
             if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
-            let paraStart = max(region.lowerBound, maskedThrough)
+            let paraStart = region.lowerBound
             let paraEnd = region.upperBound
             guard paraEnd > paraStart else { continue }
+
+            // Bound inline HTML comment matching and caching strictly to the current inline region
+            // so an unclosed `<!--` mid-paragraph never masks later Markdown paragraphs (Q18-05).
+            var regionCommentClose = -1
+            var noMoreRegionCommentClose = false
 
             if paraEnd > paraStart {
                 // Collect ALL backtick runs inside [paraStart..<paraEnd] (including ones after '\',
@@ -1183,28 +1261,25 @@ enum MarkdownImageDataCollector {
                         continue
                     }
 
-                    if !noMoreInlineCommentClose
-                        && i + 3 < count
+                    if !noMoreRegionCommentClose
+                        && i + 3 < paraEnd
                         && units[i] == lt && units[i + 1] == bang && units[i + 2] == dash && units[i + 3] == dash {
                         let closeEnd: Int?
-                        if lastKnownCommentClose > i + 3 {
-                            closeEnd = lastKnownCommentClose
+                        if regionCommentClose > i + 3 {
+                            closeEnd = regionCommentClose
                         } else {
-                            let found = findCommentClose(from: i + 4, limit: count)
+                            let found = findCommentClose(from: i + 4, limit: paraEnd)
                             if let found {
-                                lastKnownCommentClose = found
+                                regionCommentClose = found
                                 closeEnd = found
                             } else {
-                                noMoreInlineCommentClose = true
+                                noMoreRegionCommentClose = true
                                 closeEnd = nil
                             }
                         }
                         if let end = closeEnd {
                             maskRange(i, end)
-                            i = min(end, paraEnd)
-                            if end > paraEnd {
-                                maskedThrough = max(maskedThrough, end)
-                            }
+                            i = end
                             continue
                         }
                     }
@@ -1225,6 +1300,7 @@ enum MarkdownImageDataCollector {
             masked: String(utf16CodeUnits: units, count: units.count),
             blockMaskedUnits: blockMaskedUnits,
             maskedUnits: units,
+            blockquoteMarkerIndices: blockquoteMarkerIndices,
             operations: ops
         )
     }
@@ -1394,27 +1470,36 @@ enum MarkdownImageDataCollector {
         var col = 0
         var opened = false
         var bqDepth = 0
+        var virtualSpaces = 0
 
         // 1. Strip outer blockquote prefixes; only increasing depth opens a new container so
         // continuing `> paragraph\n> [x]: old.png` keeps paragraph state intact (Q9-12).
         while p < lineEnd {
             var q = p
-            var spaces = 0
-            var qCol = col
-            while q < lineEnd && (units[q] == space || units[q] == tab) {
-                let adv = units[q] == tab ? (4 - (qCol % 4)) : 1
-                if spaces + adv > 3 { break }
-                spaces += adv; qCol += adv; q += 1
-            }
-            if q < lineEnd && units[q] == gt {
-                p = q + 1
-                col = qCol + 1
-                if p < lineEnd && (units[p] == space || units[p] == tab) {
-                    col += units[p] == tab ? (4 - (col % 4)) : 1
-                    p += 1
+            var spaces = virtualSpaces
+            var qCol = col + virtualSpaces
+            if spaces <= 3 {
+                while q < lineEnd && (units[q] == space || units[q] == tab) {
+                    let adv = units[q] == tab ? (4 - (qCol % 4)) : 1
+                    if spaces + adv > 3 { break }
+                    spaces += adv; qCol += adv; q += 1
                 }
-                bqDepth += 1
-                continue
+                if q < lineEnd && units[q] == gt {
+                    p = q + 1
+                    col = qCol + 1
+                    virtualSpaces = 0
+                    if p < lineEnd && units[p] == space {
+                        col += 1
+                        p += 1
+                    } else if p < lineEnd && units[p] == tab {
+                        let adv = 4 - (col % 4)
+                        col += 1
+                        virtualSpaces = max(0, adv - 1)
+                        p += 1
+                    }
+                    bqDepth += 1
+                    continue
+                }
             }
             break
         }
@@ -1434,19 +1519,17 @@ enum MarkdownImageDataCollector {
             return (lineEnd, 0, bqDepth, opened, true)
         }
 
-        // 2. Match active nested list indentation columns.
+        // 2. Match active nested list indentation columns using shared column-aware tab handling (Q18-03).
         var matchedLists = 0
         for contentCol in activeListCols {
-            var probe = p
-            var probeCol = col
-            while probe < lineEnd && probeCol < contentCol && (units[probe] == space || units[probe] == tab) {
-                let adv = units[probe] == tab ? (4 - (probeCol % 4)) : 1
-                if probeCol + adv > contentCol { break }
-                probeCol += adv; probe += 1
-            }
-            if probeCol >= contentCol {
-                p = probe
-                col = probeCol
+            if consumeContainerColumns(
+                units: units,
+                lineEnd: lineEnd,
+                pos: &p,
+                col: &col,
+                virtualSpaces: &virtualSpaces,
+                targetCol: contentCol
+            ) {
                 matchedLists += 1
             } else {
                 break
@@ -1459,8 +1542,8 @@ enum MarkdownImageDataCollector {
         // 3. Open any new nested blockquotes or list items (within <= 3 spaces of active container).
         while p < lineEnd {
             var q = p
-            var ind = 0
-            var qCol = col
+            var ind = virtualSpaces
+            var qCol = col + virtualSpaces
             while q < lineEnd && (units[q] == space || units[q] == tab) {
                 let adv = units[q] == tab ? (4 - (qCol % 4)) : 1
                 ind += adv; qCol += adv; q += 1
@@ -1472,8 +1555,14 @@ enum MarkdownImageDataCollector {
             if ch == gt {
                 p = q + 1
                 col = qCol + 1
-                if p < lineEnd && (units[p] == space || units[p] == tab) {
-                    col += units[p] == tab ? (4 - (col % 4)) : 1
+                virtualSpaces = 0
+                if p < lineEnd && units[p] == space {
+                    col += 1
+                    p += 1
+                } else if p < lineEnd && units[p] == tab {
+                    let adv = 4 - (col % 4)
+                    col += 1
+                    virtualSpaces = max(0, adv - 1)
                     p += 1
                 }
                 bqDepth += 1
@@ -1496,6 +1585,7 @@ enum MarkdownImageDataCollector {
                 activeListCols.append(contentCol)
                 p = wsPos
                 col = contentCol
+                virtualSpaces = 0
                 opened = true
                 continue
             }
@@ -2024,16 +2114,24 @@ enum MarkdownImageDataCollector {
         }
 
         // Single-pass O(N) HTML tag & attribute tokenizer for `<img src/srcset>`, `<source srcset>`, and SVG `<image href/xlink:href>`.
-        extractHTMLImageAttributes(units: units, into: &pathMatches, ops: &ops, shouldCancel: shouldCancel)
+        extractHTMLImageAttributes(
+            units: units,
+            blockquoteMarkerIndices: maskResult.blockquoteMarkerIndices,
+            into: &pathMatches,
+            ops: &ops,
+            shouldCancel: shouldCancel
+        )
 
         return ScanStats(matches: pathMatches, operations: ops)
     }
 
     /// Proper single-pass HTML start-tag attribute tokenizer.
-    /// Correctly handles `>` inside quoted attribute values (`alt="a > b"`) and matches only
-    /// exact attribute names (`src`, `srcset` — never `data-src` or `data-srcset`).
+    /// Correctly handles `>` inside quoted attribute values (`alt="a > b"`), skips structural
+    /// blockquote `>` markers on continuation lines without prematurely closing multiline tags
+    /// (Q18-04), and matches only exact attribute names (`src`, `srcset` — never `data-src`).
     private static func extractHTMLImageAttributes(
         units: [UInt16],
+        blockquoteMarkerIndices: [Int],
         into matches: inout [(location: Int, path: String)],
         ops: inout Int,
         shouldCancel: (() -> Bool)?
@@ -2045,9 +2143,29 @@ enum MarkdownImageDataCollector {
         let eq: UInt16 = 0x3D
         let dQuote: UInt16 = 0x22
         let sQuote: UInt16 = 0x27
+        let bqMarkers = Set(blockquoteMarkerIndices)
 
         func isASCIIWS(_ u: UInt16) -> Bool {
             u == 0x20 || u == 0x09 || u == 0x0A || u == 0x0C || u == 0x0D
+        }
+        func isWSOrBQMarker(_ idx: Int) -> Bool {
+            isASCIIWS(units[idx]) || bqMarkers.contains(idx)
+        }
+        func extractAttrString(from start: Int, to end: Int) -> String {
+            guard end > start else { return "" }
+            if bqMarkers.isEmpty {
+                return String(utf16CodeUnits: Array(units[start..<end]), count: end - start)
+            }
+            var filtered: [UInt16] = []
+            filtered.reserveCapacity(end - start)
+            var idx = start
+            while idx < end {
+                if !bqMarkers.contains(idx) {
+                    filtered.append(units[idx])
+                }
+                idx += 1
+            }
+            return String(utf16CodeUnits: filtered, count: filtered.count)
         }
         func lowerASCII(_ u: UInt16) -> UInt16 {
             (u >= 0x41 && u <= 0x5A) ? (u + 32) : u
@@ -2105,7 +2223,7 @@ enum MarkdownImageDataCollector {
             while k < len {
                 ops += 1
                 if (ops & 0x3FFF) == 0, shouldCancel?() == true { return len }
-                if units[k] == gt {
+                if units[k] == gt && !bqMarkers.contains(k) {
                     cachedGT = k
                     return k
                 }
@@ -2151,9 +2269,9 @@ enum MarkdownImageDataCollector {
             while p < tagLimit {
                 if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
                 ops += 1
-                while p < tagLimit && (isASCIIWS(units[p]) || units[p] == slash) { p += 1; ops += 1 }
+                while p < tagLimit && (isWSOrBQMarker(p) || units[p] == slash) { p += 1; ops += 1 }
                 guard p < tagLimit else { break }
-                if units[p] == gt {
+                if units[p] == gt && !bqMarkers.contains(p) {
                     closed = true
                     p += 1
                     break
@@ -2173,13 +2291,13 @@ enum MarkdownImageDataCollector {
                     continue
                 }
 
-                while p < tagLimit && isASCIIWS(units[p]) { p += 1; ops += 1 }
+                while p < tagLimit && isWSOrBQMarker(p) { p += 1; ops += 1 }
                 guard p < tagLimit && units[p] == eq else {
                     // Boolean attribute without value.
                     continue
                 }
                 p += 1 // skip '='
-                while p < tagLimit && isASCIIWS(units[p]) { p += 1; ops += 1 }
+                while p < tagLimit && isWSOrBQMarker(p) { p += 1; ops += 1 }
                 guard p < tagLimit else { break }
                 if units[p] == lt {
                     restartedAtLT = p
@@ -2201,7 +2319,7 @@ enum MarkdownImageDataCollector {
                     if p < tagLimit && units[p] == quote { p += 1 }
                 } else {
                     valStart = p
-                    while p < tagLimit && !isASCIIWS(units[p]) && units[p] != gt && units[p] != lt {
+                    while p < tagLimit && !isWSOrBQMarker(p) && units[p] != gt && units[p] != lt {
                         if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
                         p += 1
                         ops += 1
@@ -2234,11 +2352,11 @@ enum MarkdownImageDataCollector {
                     if isHref && !hasHrefAttr {
                         hasHrefAttr = true
                         if valLen > 0 && valLen <= maxCandidateUnits {
-                            foundHref = String(utf16CodeUnits: Array(units[valStart..<valEnd]), count: valLen)
+                            foundHref = extractAttrString(from: valStart, to: valEnd)
                         }
                     } else if isXlinkHref && foundXlinkHref == nil {
                         if valLen > 0 && valLen <= maxCandidateUnits {
-                            foundXlinkHref = String(utf16CodeUnits: Array(units[valStart..<valEnd]), count: valLen)
+                            foundXlinkHref = extractAttrString(from: valStart, to: valEnd)
                         }
                     }
                 } else if valLen > 0 && valLen <= maxCandidateUnits {
@@ -2247,7 +2365,7 @@ enum MarkdownImageDataCollector {
                         && lowerASCII(units[nameStart + 1]) == 0x72
                         && lowerASCII(units[nameStart + 2]) == 0x63 {
                         if tagKind == 1 && foundSrc == nil {
-                            foundSrc = String(utf16CodeUnits: Array(units[valStart..<valEnd]), count: valLen)
+                            foundSrc = extractAttrString(from: valStart, to: valEnd)
                         }
                     } else if nameLen == 6
                         && lowerASCII(units[nameStart]) == 0x73
@@ -2257,7 +2375,7 @@ enum MarkdownImageDataCollector {
                         && lowerASCII(units[nameStart + 4]) == 0x65
                         && lowerASCII(units[nameStart + 5]) == 0x74 {
                         if (tagKind == 1 || tagKind == 2) && foundSrcset == nil {
-                            foundSrcset = String(utf16CodeUnits: Array(units[valStart..<valEnd]), count: valLen)
+                            foundSrcset = extractAttrString(from: valStart, to: valEnd)
                         }
                     }
                 }

@@ -848,6 +848,7 @@ final class Round16SharedAndQuickLookTests: XCTestCase {
             sharedPreference: prefs
         )
         controller.consumePendingDirectRegistrations()
+        await controller.waitForDirectRegistrationDrainForTesting()
         XCTAssertEqual(controller.state.reports.map(\.incident), [incidentA.id])
         XCTAssertNil(controller.state.reports.first?.issue, "Unpublished direct form must stay pending, never marked submitted")
 
@@ -901,6 +902,7 @@ final class Round16SharedAndQuickLookTests: XCTestCase {
         // Even if a stale marker existed on disk, disabled host tracking must discard it without recording.
         _ = try PendingDirectFeedbackRegistration(incidentID: incidentB.id, date: incidentB.date, createdAt: Date()).persist(in: regDir)
         controller.consumePendingDirectRegistrations()
+        await controller.waitForDirectRegistrationDrainForTesting()
         XCTAssertFalse(controller.state.reports.contains(where: { $0.incident == incidentB.id }))
     }
 
@@ -1282,7 +1284,7 @@ final class Round16SharedAndQuickLookTests: XCTestCase {
         wait(for: [smallPrep], timeout: 5.0)
 
         vcSmall.triggerLinkClickForTesting("other.md")
-        XCTAssertTrue(waitUntil(timeout: 2.0) { vcSmall.lastToastHintForTesting?.contains("Double-click") == true })
+        XCTAssertTrue(waitUntil(timeout: 2.0) { vcSmall.lastToastHintForTesting?.contains("Open in FluxMarkdown") == true })
         let smallNotice = vcSmall.view.subviews.compactMap({ $0 as? IncidentNotice }).last { $0.failureKind == .link }
         XCTAssertTrue(
             smallNotice?.allTextFieldStringsForTesting.contains(where: { $0.contains("QuickLook preview does not support link navigation") }) == true

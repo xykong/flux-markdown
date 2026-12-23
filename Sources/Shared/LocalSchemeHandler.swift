@@ -143,15 +143,17 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private func tryAcquirePhysicalReadSlotLocked(for generation: Int) -> Bool {
         guard resourceGeneration == generation else { return false }
-        // Allow up to `maxConcurrentPhysicalReads` concurrent physical reads globally, PLUS reserve
-        // 1 overflow slot for the active generation if all global slots are occupied by stalled reads
-        // from retired generations so a replacement render is never blocked by dead reads (Q13-10, Q17-08).
+        // Allow up to `maxConcurrentPhysicalReads` (4) concurrent physical reads globally, PLUS
+        // at most 1 reserve slot (hard ceiling = maxConcurrentPhysicalReads + 1 = 5) for the active
+        // generation when all 4 normal slots are occupied by stalled retired reads so repeated
+        // generation rotations can never accumulate unbounded physical workers (Q13-10, Q17-08, Q18-08).
         if activePhysicalReadCount < maxConcurrentPhysicalReads {
             activePhysicalReadCount += 1
             activeCurrentGenerationReadCount += 1
             return true
         }
-        if activeCurrentGenerationReadCount == 0 {
+        let absolutePhysicalCeiling = maxConcurrentPhysicalReads + 1
+        if activeCurrentGenerationReadCount == 0 && activePhysicalReadCount < absolutePhysicalCeiling {
             activePhysicalReadCount += 1
             activeCurrentGenerationReadCount += 1
             return true

@@ -162,7 +162,7 @@ struct ErrorIncident: Codable {
         "attachment-delete", "attachment-review", "attachment-scan",
         "material-read", "material-validate", "material-package", "material-discard",
         "material-zip-verify", "material-plain-save", "material-spill-restore", "material-spill-save",
-        "validate-input", "read-input", "load-renderer", "render-markdown",
+        "validate-input", "read-input", "load-renderer", "render-markdown", "follow-status",
         "prepare-export", "write-html", "print-pdf", "commit-pdf", "timeout",
         "export-diagram", "export-image", "export-image-remote", "export-image-embedded", "export-timeout",
         "open-document", "open-download-page", "copy-download-link", "finder-copy-path"
@@ -260,12 +260,18 @@ struct ErrorIncident: Codable {
         if kind == .relaunch && stage == "preference-save" {
             return "Preference could not be saved"
         }
+        if kind == .renderer && stage == "follow-status" {
+            return "Live updates stopped"
+        }
         return kind.title
     }
 
     var guidance: String {
         if kind == .relaunch && stage == "preference-save" {
             return "Could not save your preference. Keep FluxMarkdown open and try again, or check disk space and permissions."
+        }
+        if kind == .renderer && stage == "follow-status" {
+            return "FluxMarkdown could not confirm live update status, so Follow Changes was paused. Your current preview is still visible. Restart Follow Changes or reload the document."
         }
         if kind == .usageSettings && stage == "usage-enable" {
             return "FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again."
@@ -1058,7 +1064,7 @@ final class FeedbackHandoffBrokerCoordinator {
     static let shared = FeedbackHandoffBrokerCoordinator()
 
     private enum State {
-        case inFlight(attemptID: UUID, startedAt: Date, waiters: [(Bool) -> Void], leaseTimer: DispatchWorkItem?)
+        case inFlight(attemptID: UUID, startedAt: Date, waiters: [(BrokerLaunchStatus) -> Void], leaseTimer: DispatchWorkItem?)
         case unconfirmedExpired(attemptID: UUID, expiredAt: Date)
         case succeeded(Date)
     }
@@ -1089,8 +1095,21 @@ final class FeedbackHandoffBrokerCoordinator {
         reply: @escaping (Bool) -> Void,
         perform: (@escaping (Bool) -> Void) -> Void
     ) {
+        dispatchWithStatus(operationID: operationID, reply: { status in
+            reply(status == .confirmed)
+        }, perform: perform)
+    }
+
+    /// Coordinates feedback handoffs with three-state delivery confirmation so broker lease expiry
+    /// and retries during an unconfirmed window reply `.unconfirmed` rather than definitive `.failed`,
+    /// preserving operationID deduplication until late settlement confirms or TTL expires (Q18-06).
+    func dispatchWithStatus(
+        operationID: UUID?,
+        reply: @escaping (BrokerLaunchStatus) -> Void,
+        perform: (@escaping (Bool) -> Void) -> Void
+    ) {
         guard let operationID else {
-            perform(reply)
+            perform { ok in reply(ok ? .confirmed : .failed) }
             return
         }
         let now = Date()
@@ -1099,19 +1118,19 @@ final class FeedbackHandoffBrokerCoordinator {
         if let existing = states[operationID] {
             switch existing {
             case .inFlight(let attemptID, let startedAt, var waiters, let timer):
-                // Bound waiter retention and expire overdue in-flight attempts cleanly (Q17-11).
+                // Bound waiter retention and expire overdue in-flight attempts cleanly (Q17-11, Q18-06).
                 if now.timeIntervalSince(startedAt) >= inFlightLeaseTimeout {
                     timer?.cancel()
                     states[operationID] = .unconfirmedExpired(attemptID: attemptID, expiredAt: now)
                     pruneExpiredLocked(now: now)
                     lock.unlock()
-                    for waiter in waiters { waiter(false) }
-                    reply(false)
+                    for waiter in waiters { waiter(.unconfirmed) }
+                    reply(.unconfirmed)
                     return
                 }
                 guard waiters.count < maxWaitersPerOperation else {
                     lock.unlock()
-                    reply(false)
+                    reply(.unconfirmed)
                     return
                 }
                 waiters.append(reply)
@@ -1120,13 +1139,13 @@ final class FeedbackHandoffBrokerCoordinator {
                 return
             case .unconfirmedExpired(_, let expiredAt) where now.timeIntervalSince(expiredAt) <= ttl:
                 // Bounded deduplication record after an unanswered launch: never auto-relaunch a
-                // potentially duplicated host open, and never retain waiting closures (Q17-11).
+                // potentially duplicated host open, and report `.unconfirmed` so caller keeps opID (Q17-11, Q18-06).
                 lock.unlock()
-                reply(false)
+                reply(.unconfirmed)
                 return
             case .succeeded(let completedAt) where now.timeIntervalSince(completedAt) <= ttl:
                 lock.unlock()
-                reply(true)
+                reply(.confirmed)
                 return
             case .unconfirmedExpired, .succeeded:
                 states.removeValue(forKey: operationID)
@@ -1159,8 +1178,9 @@ final class FeedbackHandoffBrokerCoordinator {
                     self.states.removeValue(forKey: operationID)
                 }
                 self.lock.unlock()
+                let status: BrokerLaunchStatus = ok ? .confirmed : .failed
                 for waiter in pending {
-                    waiter(ok)
+                    waiter(status)
                 }
             case .unconfirmedExpired(let expiredAttemptID, _) where expiredAttemptID == attemptID:
                 // Late settlement for an already-retired attempt: promote only on confirmed success
@@ -1190,7 +1210,7 @@ final class FeedbackHandoffBrokerCoordinator {
         pruneExpiredLocked(now: now)
         lock.unlock()
         for waiter in waiters {
-            waiter(false)
+            waiter(.unconfirmed)
         }
     }
 
@@ -1680,39 +1700,126 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
         }
     }
 
-    /// Atomically claims and removes all pending direct-registration markers in `directory`,
-    /// returning only valid unexpired records (idempotent even across concurrent or repeated drains).
-    static func consumeAll(in directory: URL = IncidentDocumentTransfer.directory, now: Date = Date()) -> [Self] {
-        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
-        let claimed: [(fd: Int32, stat: stat)] = (try? IncidentDocumentTransfer.withDirectoryLock(in: directory) {
+    struct PeekBatch {
+        let records: [PendingDirectFeedbackRegistration]
+        let hadTransientFailure: Bool
+    }
+
+    /// Test seam to inject transient read errors after opening a registration marker (H18-10).
+    static var readFileDataForTesting: ((Int32, stat) throws -> Data)?
+
+    /// Reads valid unexpired registration markers WITHOUT unlinking them first so transient I/O
+    /// errors or interrupted host history saves never lose the only tracking marker (H18-10).
+    /// Permanently expired or corrupt markers are cleaned up under the lock; valid markers remain
+    /// on disk until `acknowledge(_:in:)` is called after durable merge (or explicit opt-out).
+    static func peekAll(in directory: URL = IncidentDocumentTransfer.directory, now: Date = Date()) -> PeekBatch {
+        guard FileManager.default.fileExists(atPath: directory.path) else {
+            return PeekBatch(records: [], hadTransientFailure: false)
+        }
+        var opened: [(file: URL, fd: Int32, stat: stat)] = []
+        var hadTransient = false
+        let lockResult: Void? = try? IncidentDocumentTransfer.withDirectoryLock(in: directory) {
             IncidentDocumentTransfer.sweepExpiredUnlocked(in: directory, now: now)
             guard let files = try? FileManager.default.contentsOfDirectory(
                 at: directory,
                 includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
-            ) else { return [] }
-            var opened: [(Int32, stat)] = []
+            ) else {
+                hadTransient = true
+                return
+            }
             for file in files where file.pathExtension == "json" {
                 let name = file.deletingPathExtension().lastPathComponent
                 guard name.hasPrefix(Self.prefix),
                       UUID(uuidString: String(name.dropFirst(Self.prefix.count))) != nil else { continue }
-                if let pair = try? IncidentDocumentTransfer.openAndUnlinkPrivateFileLocked(file, maxAge: Self.ttl, now: now) {
-                    opened.append(pair)
+                let fd: Int32 = file.withUnsafeFileSystemRepresentation { path -> Int32 in
+                    guard let path else { errno = EINVAL; return -1 }
+                    return Darwin.open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
                 }
+                guard fd >= 0 else {
+                    if errno != ENOENT && errno != ELOOP { hadTransient = true }
+                    continue
+                }
+                var st = stat()
+                guard Darwin.fstat(fd, &st) == 0,
+                      (st.st_mode & S_IFMT) == S_IFREG,
+                      st.st_uid == getuid(),
+                      (st.st_mode & 0o777) == 0o600 else {
+                    Darwin.close(fd)
+                    continue
+                }
+                let mtime = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0)
+                guard mtime > now.addingTimeInterval(-Self.ttl) else {
+                    Darwin.close(fd)
+                    _ = file.withUnsafeFileSystemRepresentation { p in p.map { Darwin.unlink($0) } ?? -1 }
+                    continue
+                }
+                opened.append((file, fd, st))
             }
-            return opened
-        }) ?? []
+        }
+        if lockResult == nil {
+            return PeekBatch(records: [], hadTransientFailure: true)
+        }
 
         var records: [Self] = []
         var seen = Set<UUID>()
-        for (fd, st) in claimed {
+        var corruptFiles: [URL] = []
+        let reader = Self.readFileDataForTesting
+        for (file, fd, st) in opened {
             defer { Darwin.close(fd) }
-            guard let raw = try? BoundedFileReader.read(fromFileDescriptor: fd, stat: st, maxBytes: Self.maxBytes),
-                  let record = try? JSONDecoder().decode(Self.self, from: raw),
+            let raw: Data
+            do {
+                if let reader {
+                    raw = try reader(fd, st)
+                } else {
+                    raw = try BoundedFileReader.read(fromFileDescriptor: fd, stat: st, maxBytes: Self.maxBytes)
+                }
+            } catch {
+                // Retain the marker on disk so a transient I/O error retries on the next drain (H18-10).
+                hadTransient = true
+                continue
+            }
+            guard let record = try? JSONDecoder().decode(Self.self, from: raw),
                   record.createdAt > now.addingTimeInterval(-Self.ttl),
-                  record.createdAt <= now.addingTimeInterval(60),
-                  seen.insert(record.incidentID).inserted else { continue }
-            records.append(record)
+                  record.createdAt <= now.addingTimeInterval(60) else {
+                corruptFiles.append(file)
+                continue
+            }
+            if seen.insert(record.incidentID).inserted {
+                records.append(record)
+            }
         }
-        return records
+        if !corruptFiles.isEmpty {
+            _ = try? IncidentDocumentTransfer.withDirectoryLock(in: directory) {
+                for file in corruptFiles {
+                    if (try? IncidentDocumentTransfer.verifyPrivateRegularFile(file)) != nil {
+                        _ = file.withUnsafeFileSystemRepresentation { p in p.map { Darwin.unlink($0) } ?? -1 }
+                    }
+                }
+            }
+        }
+        return PeekBatch(records: records, hadTransientFailure: hadTransient)
+    }
+
+    /// Removes acknowledged direct-registration marker files under the shared directory lock (H18-10).
+    static func acknowledge(_ incidentIDs: Set<UUID>, in directory: URL = IncidentDocumentTransfer.directory) {
+        guard !incidentIDs.isEmpty, FileManager.default.fileExists(atPath: directory.path) else { return }
+        _ = try? IncidentDocumentTransfer.withDirectoryLock(in: directory) {
+            for id in incidentIDs {
+                let file = directory.appendingPathComponent(Self.prefix + id.uuidString + ".json")
+                if (try? IncidentDocumentTransfer.verifyPrivateRegularFile(file)) != nil {
+                    _ = file.withUnsafeFileSystemRepresentation { p in p.map { Darwin.unlink($0) } ?? -1 }
+                }
+            }
+        }
+    }
+
+    /// Reads valid unexpired direct-registration markers and acknowledges ONLY those successfully
+    /// decoded, preserving any marker whose read hit a transient I/O error (H18-10).
+    static func consumeAll(in directory: URL = IncidentDocumentTransfer.directory, now: Date = Date()) -> [Self] {
+        let batch = peekAll(in: directory, now: now)
+        if !batch.records.isEmpty {
+            acknowledge(Set(batch.records.map(\.incidentID)), in: directory)
+        }
+        return batch.records
     }
 }

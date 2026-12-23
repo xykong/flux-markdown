@@ -87,7 +87,7 @@
 
 /* === Toast Messages === */
 "QuickLook preview does not support link navigation" = "La vista previa de QuickLook no admite navegación de enlaces";
-"Double-click .md file to open in main app for full functionality" = "Haz doble clic en el archivo .md para abrirlo en la app principal y acceder a toda la funcionalidad";
+"Use Open in FluxMarkdown above to open this document and follow links." = "Usa «Abrir en FluxMarkdown» arriba para abrir este documento y seguir los enlaces.";
 
 /* === Feedback and diagnostics === */
 "Suggest a Feature…" = "Sugerir una función…";
@@ -144,6 +144,11 @@
 
 "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end." = "Mostrando los primeros %1$@ de %2$@; el resto no se muestra. Haz clic en «Seguir cambios» para ver el final.";
 "Showing the last %1$@ of %2$@." = "Mostrando los últimos %1$@ de %2$@.";
+"Showing %1$@ of %2$@; newer changes are waiting." = "Mostrando %1$@ de %2$@; hay cambios más recientes esperando.";
+"Live updates stopped" = "Se detuvieron las actualizaciones en vivo";
+"FluxMarkdown could not confirm live update status, so Follow Changes was paused. Your current preview is still visible. Restart Follow Changes or reload the document." = "FluxMarkdown no pudo confirmar el estado de las actualizaciones en vivo, por lo que se pausó «Seguir cambios». Tu vista previa actual sigue visible. Reinicia «Seguir cambios» o vuelve a cargar el documento.";
+"FluxMarkdown did not confirm opening this document in time. If the window does not appear, reveal the file in Finder to open it manually." = "FluxMarkdown no confirmó a tiempo la apertura de este documento. Si la ventana no aparece, muestra el archivo en Finder para abrirlo manualmente.";
+"FluxMarkdown did not confirm opening search in time. If the window does not appear, double-click the file and press ⌘F." = "FluxMarkdown no confirmó a tiempo la apertura de la búsqueda. Si la ventana no aparece, haz doble clic en el archivo y pulsa ⌘F.";
 "Test Quick Look" = "Probar Quick Look";
 "Quick Look preview verified" = "Vista previa Quick Look verificada";
 "Quick Look preview not confirmed" = "Vista previa Quick Look sin confirmar";

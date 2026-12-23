@@ -15,9 +15,14 @@
 
 "Could not open GitHub" = "GitHub konnte nicht geöffnet werden";
 "QuickLook preview does not support link navigation" = "Die QuickLook-Vorschau unterstützt keine Link-Navigation";
-"Double-click .md file to open in main app for full functionality" = "Doppelklicke die .md-Datei, um sie in der Hauptanwendung mit vollem Funktionsumfang zu öffnen";
+"Use Open in FluxMarkdown above to open this document and follow links." = "Klicke oben auf „In FluxMarkdown öffnen“, um dieses Dokument zu öffnen und Links zu folgen.";
 "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end." = "Angezeigt werden die ersten %1$@ von %2$@; der Rest wird nicht angezeigt. Klicke auf „Änderungen folgen“, um das Ende zu sehen.";
 "Showing the last %1$@ of %2$@." = "Angezeigt werden die letzten %1$@ von %2$@.";
+"Showing %1$@ of %2$@; newer changes are waiting." = "Angezeigt werden %1$@ von %2$@; neuere Änderungen warten.";
+"Live updates stopped" = "Live-Aktualisierung angehalten";
+"FluxMarkdown could not confirm live update status, so Follow Changes was paused. Your current preview is still visible. Restart Follow Changes or reload the document." = "FluxMarkdown konnte den Status der Live-Aktualisierung nicht bestätigen, daher wurde „Änderungen folgen“ pausiert. Deine aktuelle Vorschau bleibt sichtbar. Starte „Änderungen folgen“ neu oder lade das Dokument neu.";
+"FluxMarkdown did not confirm opening this document in time. If the window does not appear, reveal the file in Finder to open it manually." = "FluxMarkdown hat das Öffnen dieses Dokuments nicht rechtzeitig bestätigt. Wenn das Fenster nicht erscheint, zeige die Datei im Finder an, um sie manuell zu öffnen.";
+"FluxMarkdown did not confirm opening search in time. If the window does not appear, double-click the file and press ⌘F." = "FluxMarkdown hat das Öffnen der Suche nicht rechtzeitig bestätigt. Wenn das Fenster nicht erscheint, doppelklicke die Datei und drücke ⌘F.";
 "Some local images could not be read. Use Open with FluxMarkdown above to view the document." = "Einige lokale Bilder konnten nicht gelesen werden. Öffne das Dokument oben mit FluxMarkdown.";
 "Reload File (⌘R)" = "Datei neu laden (⌘R)";
 "Zoom Out" = "Verkleinern";

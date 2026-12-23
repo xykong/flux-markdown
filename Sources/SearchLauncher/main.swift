@@ -76,10 +76,12 @@ private final class Launcher: NSObject, SearchLaunchServing {
             NSWorkspace.shared.open([url], withApplicationAt: appURL, configuration: configuration) { _, error in reply(error == nil) }
         }
     }
-    func reportDocumentError(_ data: Data, reply: @escaping (Bool) -> Void) {
+    func reportDocumentError(_ data: Data, reply: @escaping (Int) -> Void) {
         guard Bundle(url: appURL)?.bundleIdentifier == "com.xykong.Markdown",
-              let transfer = IncidentDocumentTransfer.decode(data) else { reply(false); return }
-        FeedbackHandoffBrokerCoordinator.shared.dispatch(operationID: transfer.request.operationID, reply: reply) { settle in
+              let transfer = IncidentDocumentTransfer.decode(data) else { reply(BrokerLaunchStatus.failed.rawValue); return }
+        FeedbackHandoffBrokerCoordinator.shared.dispatchWithStatus(operationID: transfer.request.operationID, reply: { status in
+            reply(status.rawValue)
+        }) { settle in
             do {
                 let token = try transfer.persist()
                 var request = transfer.request
@@ -90,12 +92,14 @@ private final class Launcher: NSObject, SearchLaunchServing {
             }
         }
     }
-    func reportError(_ data: Data, reply: @escaping (Bool) -> Void) {
+    func reportError(_ data: Data, reply: @escaping (Int) -> Void) {
         guard Bundle(url: appURL)?.bundleIdentifier == "com.xykong.Markdown",
-              var request = IncidentFeedbackRequest.decode(data) else { reply(false); return }
+              var request = IncidentFeedbackRequest.decode(data) else { reply(BrokerLaunchStatus.failed.rawValue); return }
         // Only reportDocumentError mints and attaches a document transfer token.
         request.transferToken = nil
-        FeedbackHandoffBrokerCoordinator.shared.dispatch(operationID: request.operationID, reply: reply) { settle in
+        FeedbackHandoffBrokerCoordinator.shared.dispatchWithStatus(operationID: request.operationID, reply: { status in
+            reply(status.rawValue)
+        }) { settle in
             self.deliverFeedbackRequest(request, cleanupTransferToken: nil, reply: settle)
         }
     }

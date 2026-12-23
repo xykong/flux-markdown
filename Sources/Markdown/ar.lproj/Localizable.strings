@@ -87,7 +87,7 @@
 
 /* === Toast Messages === */
 "QuickLook preview does not support link navigation" = "لا تدعم معاينة نظرة سريعة التنقل عبر الروابط";
-"Double-click .md file to open in main app for full functionality" = "انقر نقرًا مزدوجًا على ملف ‎.md‎ لفتحه في التطبيق الرئيسي بكل الوظائف";
+"Use Open in FluxMarkdown above to open this document and follow links." = "استخدم «فتح في FluxMarkdown» أعلاه لفتح هذا المستند ومتابعة الروابط.";
 
 /* === Feedback and diagnostics === */
 "Suggest a Feature…" = "اقتراح ميزة…";
@@ -144,6 +144,11 @@
 
 "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end." = "عرض أول %1$@ من %2$@؛ الباقي غير معروض. انقر «متابعة التغييرات» لرؤية النهاية.";
 "Showing the last %1$@ of %2$@." = "عرض آخر %1$@ من %2$@.";
+"Showing %1$@ of %2$@; newer changes are waiting." = "عرض %1$@ من %2$@؛ توجد تغييرات أحدث بانتظار العرض.";
+"Live updates stopped" = "توقفت التحديثات المباشرة";
+"FluxMarkdown could not confirm live update status, so Follow Changes was paused. Your current preview is still visible. Restart Follow Changes or reload the document." = "تعذر على FluxMarkdown تأكيد حالة التحديثات المباشرة، لذلك تم إيقاف «متابعة التغييرات» مؤقتًا. لا تزال المعاينة الحالية مرئية. أعد تشغيل «متابعة التغييرات» أو أعد تحميل المستند.";
+"FluxMarkdown did not confirm opening this document in time. If the window does not appear, reveal the file in Finder to open it manually." = "لم يؤكد FluxMarkdown فتح هذا المستند في الوقت المناسب. إذا لم تظهر النافذة، فأظهر الملف في Finder لفتحه يدويًا.";
+"FluxMarkdown did not confirm opening search in time. If the window does not appear, double-click the file and press ⌘F." = "لم يؤكد FluxMarkdown فتح البحث في الوقت المناسب. إذا لم تظهر النافذة، فانقر نقرًا مزدوجًا على الملف واضغط ⌘F.";
 "Test Quick Look" = "اختبار نظرة سريعة";
 "Quick Look preview verified" = "تم التحقق من معاينة نظرة سريعة";
 "Quick Look preview not confirmed" = "لم يتم تأكيد معاينة نظرة سريعة";

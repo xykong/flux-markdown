@@ -817,15 +817,17 @@ final class IncidentNotice: NSView {
         return notice
     }
 
-    /// Dedicated failure notice when handing a document off to FluxMarkdown fails in Quick Look (S5-31, S2-12),
-    /// preserving the original incident's Report action and offering Reveal in Finder without falsely
-    /// attributing non-oversized failures to file size.
+    /// Dedicated failure notice when handing a document off to FluxMarkdown fails or times out
+    /// without confirmation in Quick Look (S5-31, S2-12, Q18-14), preserving the original
+    /// incident's Report action and offering Reveal in Finder without falsely claiming definitive
+    /// refusal on unconfirmed timeouts or blaming file size for non-oversized failures.
     @discardableResult
     static func attachDocumentHandoffFailure(
         to view: NSView,
         incident: ErrorIncident,
         fileURL: URL?,
         isOversized: Bool = false,
+        unconfirmed: Bool = false,
         retryOpen: (() -> Void)? = nil
     ) -> IncidentNotice {
         let guidance: String
@@ -834,7 +836,9 @@ final class IncidentNotice: NSView {
         if let fileURL {
             guidance = isOversized
                 ? PreviewLimitNotice.revealGuidance
-                : "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually."
+                : unconfirmed
+                    ? "FluxMarkdown did not confirm opening this document in time. If the window does not appear, reveal the file in Finder to open it manually."
+                    : "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually."
             recoveryTitle = PreviewLimitNotice.revealTitle
             recovery = { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
         } else {
