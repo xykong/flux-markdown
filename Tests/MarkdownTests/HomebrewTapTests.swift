@@ -24,7 +24,12 @@ final class HomebrewTapTests: XCTestCase {
         // depending on an unpinned sibling checkout (B9-62).
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("flux-hb-test-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        var preserveTempRoot = false
+        defer {
+            if !preserveTempRoot {
+                try? FileManager.default.removeItem(at: tempRoot)
+            }
+        }
         let repo = tempRoot.appendingPathComponent("repo", isDirectory: true)
         let tap = tempRoot.appendingPathComponent("homebrew-tap", isDirectory: true)
         try FileManager.default.createDirectory(at: repo.appendingPathComponent("scripts/homebrew"), withIntermediateDirectories: true)
@@ -72,6 +77,9 @@ final class HomebrewTapTests: XCTestCase {
             ],
             timeout: 60.0
         )
+        if dmgRes.unresolvedOwnership { preserveTempRoot = true }
+        XCTAssertFalse(dmgRes.unresolvedOwnership, "DMG creation left unresolved child group")
+        XCTAssertFalse(dmgRes.killedSurvivingDescendants, "DMG creation left surviving descendants")
         XCTAssertFalse(dmgRes.timedOut, "Timed out creating disposable test DMG")
         XCTAssertEqual(dmgRes.terminationStatus, 0, "Failed to create disposable test DMG: \(dmgRes.stderrString)")
         let officialSeed = """
@@ -136,6 +144,9 @@ final class HomebrewTapTests: XCTestCase {
                 environment: sanitizedEnvironment(),
                 timeout: 30.0
             )
+            if res.unresolvedOwnership { preserveTempRoot = true }
+            XCTAssertFalse(res.unresolvedOwnership, "git \(args.joined(separator: " ")) left unresolved child group")
+            XCTAssertFalse(res.killedSurvivingDescendants, "git \(args.joined(separator: " ")) left surviving descendants")
             XCTAssertFalse(res.timedOut, "git \(args.joined(separator: " ")) timed out")
             XCTAssertEqual(
                 res.terminationStatus,
@@ -171,6 +182,9 @@ final class HomebrewTapTests: XCTestCase {
             arguments: ["-a", "256", repo.appendingPathComponent("build/artifacts/FluxMarkdown.dmg").path],
             timeout: 30.0
         )
+        if shaRes.unresolvedOwnership { preserveTempRoot = true }
+        XCTAssertFalse(shaRes.unresolvedOwnership)
+        XCTAssertFalse(shaRes.killedSurvivingDescendants)
         XCTAssertFalse(shaRes.timedOut)
         XCTAssertEqual(shaRes.terminationStatus, 0)
         let expectedSHA256 = try XCTUnwrap(shaRes.stdoutString.split(separator: " ").first.map(String.init))
@@ -193,6 +207,9 @@ final class HomebrewTapTests: XCTestCase {
         let outputText = procRes.stdoutString + procRes.stderrString
         // B17-29: Non-interactive update MUST return exact exit code 2 (pending manual commit),
         // print pending-commit guidance, leave local HEAD and bare remote ref untouched, and write exact sha256!
+        if procRes.unresolvedOwnership { preserveTempRoot = true }
+        XCTAssertFalse(procRes.unresolvedOwnership, "Non-interactive CI update left unresolved process group:\n\(outputText)")
+        XCTAssertFalse(procRes.killedSurvivingDescendants, "Non-interactive CI update left surviving descendants:\n\(outputText)")
         XCTAssertFalse(procRes.timedOut, "Non-interactive CI update timed out:\n\(outputText)")
         XCTAssertEqual(procRes.terminationStatus, 2, "Non-interactive CI update must return exit 2 (pending commit); output:\n\(outputText)")
         XCTAssertTrue(
@@ -235,6 +252,60 @@ final class HomebrewTapTests: XCTestCase {
             }
         }
         try testOfficialCaskDraftIsGeneratedOutsideTapCasksDirectoryInIsolatedTempTap()
+    }
+
+    func testRunBoundedSubprocessTerminatesDelayedDescendantsOnZeroExitAndTimeout() throws {
+        // B23-37: Verify both a zero-exit leader AND a timed-out leader that spawn a delayed
+        // TERM-ignoring child have their entire process group terminated and reaped before
+        // runBoundedSubprocess returns, so the delayed child never writes a sentinel file!
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-b23-37-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let zeroSentinel = tempRoot.appendingPathComponent("zero-exit-sentinel")
+        let zeroRes = try runBoundedSubprocess(
+            executable: "/bin/bash",
+            arguments: [
+                "-c",
+                "(trap '' TERM; sleep 0.6; printf leaked > \"$1\") >/dev/null 2>&1 & exit 0",
+                "_",
+                zeroSentinel.path,
+            ],
+            timeout: 5.0,
+            termGrace: 0.2,
+            killGrace: 1.0
+        )
+        XCTAssertFalse(zeroRes.timedOut)
+        XCTAssertFalse(zeroRes.unresolvedOwnership)
+        XCTAssertTrue(zeroRes.killedSurvivingDescendants, "Zero-exit leader's surviving child group must be detected and terminated")
+        Thread.sleep(forTimeInterval: 0.8)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: zeroSentinel.path),
+            "Delayed child from zero-exit leader must never write sentinel after runBoundedSubprocess returns"
+        )
+
+        let timeoutSentinel = tempRoot.appendingPathComponent("timeout-sentinel")
+        let timeoutRes = try runBoundedSubprocess(
+            executable: "/bin/bash",
+            arguments: [
+                "-c",
+                "trap '' TERM; (trap '' TERM; sleep 0.7; printf leaked > \"$1\") >/dev/null 2>&1 & sleep 10",
+                "_",
+                timeoutSentinel.path,
+            ],
+            timeout: 0.25,
+            termGrace: 0.2,
+            killGrace: 1.0
+        )
+        XCTAssertTrue(timeoutRes.timedOut)
+        XCTAssertEqual(timeoutRes.terminationStatus, 124)
+        XCTAssertFalse(timeoutRes.unresolvedOwnership)
+        Thread.sleep(forTimeInterval: 0.9)
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: timeoutSentinel.path),
+            "Delayed child from timed-out leader must never write sentinel after runBoundedSubprocess returns"
+        )
     }
 
     func testLiveAdjacentHomebrewTapLayoutWhenExplicitlyEnabled() throws {

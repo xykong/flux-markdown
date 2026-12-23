@@ -32,6 +32,7 @@ SKIP_SOURCE_KEY_MATCH=0
 EXPECTED_VERSION="${EXPECTED_VERSION:-}"
 EXPECTED_SPARKLE_KEY="${EXPECTED_SPARKLE_KEY:-}"
 EXPECTED_FEED_URL="${EXPECTED_FEED_URL:-https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml}"
+EXPECTED_INSTALLER_SHA256="${EXPECTED_INSTALLER_SHA256:-}"
 TARGET_PATH=""
 
 while [ "$#" -gt 0 ]; do
@@ -49,6 +50,11 @@ while [ "$#" -gt 0 ]; do
         --expected-feed-url)
             [ "$#" -ge 2 ] || { echo "Missing value for --expected-feed-url" >&2; exit 2; }
             EXPECTED_FEED_URL="$2"
+            shift 2
+            ;;
+        --expected-installer-sha256)
+            [ "$#" -ge 2 ] || { echo "Missing value for --expected-installer-sha256" >&2; exit 2; }
+            EXPECTED_INSTALLER_SHA256="$2"
             shift 2
             ;;
         --allow-host-arch)
@@ -133,6 +139,18 @@ if [[ "$TARGET_PATH" == *.dmg ]]; then
         fail "Failed to attach DMG for release verification (rc=$attach_rc): $TARGET_PATH"
     fi
     APP_PATH="$cleanup_mount/$APP_NAME"
+    # B23-01: When publishing/verifying a release DMG, also verify the mounted vendor installer
+    # script exists as an executable regular file matching the pinned release commit's blob digest!
+    if [ -n "$EXPECTED_INSTALLER_SHA256" ]; then
+        MOUNTED_INSTALLER="$cleanup_mount/install-flux-markdown.sh"
+        if [ -L "$MOUNTED_INSTALLER" ] || [ ! -f "$MOUNTED_INSTALLER" ] || [ ! -x "$MOUNTED_INSTALLER" ]; then
+            fail "Mounted DMG is missing executable regular file install-flux-markdown.sh: $TARGET_PATH"
+        fi
+        ACTUAL_INSTALLER_SHA=$(shasum -a 256 "$MOUNTED_INSTALLER" | awk '{print $1}')
+        if [ "$ACTUAL_INSTALLER_SHA" != "$EXPECTED_INSTALLER_SHA256" ]; then
+            fail "Mounted DMG install-flux-markdown.sh SHA-256 ($ACTUAL_INSTALLER_SHA) does not match pinned release commit ($EXPECTED_INSTALLER_SHA256)"
+        fi
+    fi
 else
     APP_PATH="$TARGET_PATH"
 fi

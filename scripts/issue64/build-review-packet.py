@@ -166,11 +166,21 @@ def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -
                     f"recoveryExport.pdfSha256 mismatch (recovery={rec_sha_raw.strip()!r}, structure={rec_struct_sha_raw.strip()!r})"
                 )
 
-    raw_candidate_commit = str(export_evidence.get('candidateCommit') or '').strip()
-    legacy_source_commit = str(export_evidence.get('sourceCommit') or '').strip()
-    raw_provenance = str(export_evidence.get('candidateProvenance') or '').strip()
+    # B23-42: Strictly require string types BEFORE trimming/validating candidate identity fields
+    # (rejecting JSON integers such as 40-digit candidateCommit or 64-digit executableSha256!).
+    def _require_optional_str(field: str) -> str:
+        val = export_evidence.get(field)
+        if val is None:
+            return ''
+        if not isinstance(val, str):
+            raise ValueError(f'Malformed {field} in app-export-evidence.json (expected string, got {type(val).__name__})')
+        return val.strip()
+
+    raw_candidate_commit = _require_optional_str('candidateCommit')
+    legacy_source_commit = _require_optional_str('sourceCommit')
+    raw_provenance = _require_optional_str('candidateProvenance')
     runner_commit = next(iter(runner_fields.values()), '')
-    executable_sha = str(export_evidence.get('executableSha256') or '').strip()
+    executable_sha = _require_optional_str('executableSha256')
 
     # B11-40: Apply the same strict 40-hex commit, 64-hex executable digest, and non-empty record-ID
     # validation to imported evidence that the exporter applies when producing build records.
@@ -276,6 +286,7 @@ def _build_review_packet_locked(root: Path, out: Path, os, time) -> Path:
         rebuilding_stub = {
             'layout': 'one item per row; reference / actual output / feedback',
             'reviewerSignOff': False,
+            'visualPageApproved': False,
             'reviewStatus': 'rebuilding',
         }
         _atomic_write_bytes(manifest_path, (json.dumps(rebuilding_stub, indent=2) + '\n').encode('utf-8'))
@@ -289,6 +300,7 @@ def _build_review_packet_locked(root: Path, out: Path, os, time) -> Path:
         failed_stub = {
             'layout': 'one item per row; reference / actual output / feedback',
             'reviewerSignOff': False,
+            'visualPageApproved': False,
             'reviewStatus': 'failed',
             'failureReason': str(exc),
         }
@@ -434,6 +446,7 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
             'candidateExecutableSha256': manifest['candidateExecutableSha256'],
             'runnerCommit': manifest['runnerCommit'],
             'reviewerSignOff': False,
+            'visualPageApproved': False,
             'reviewStatus': 'rebuilding',
         }
         _atomic_write_bytes(manifest_path, (json.dumps(rebuilding_manifest, indent=2) + '\n').encode('utf-8'))
@@ -502,11 +515,10 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
         while time.monotonic() < dl and not Path(pause_release).exists():
             time.sleep(0.02)
 
-    # B15-33 & B17-26: Re-verify ALL review inputs AND outputs (index, crops, receipt) on disk
-    # immediately before publishing approval so a concurrent replacement of candidate.pdf,
-    # numbering-contracts.pdf, app-export-evidence.json, reference PDF, or math-cases.json can NEVER
-    # leave `reviewerSignOff: true` alongside stale inputs!
-    if manifest['reviewerSignOff']:
+    # B15-33, B17-26, B23-43: Re-verify ALL review inputs AND outputs (index, crops, receipt) on disk
+    # immediately before publishing ANY positive approval flag (`reviewerSignOff` OR `visualPageApproved`)
+    # so a withdrawn review or replaced input during a same-page rebuild can NEVER publish positive approval!
+    if manifest['reviewerSignOff'] or manifest['visualPageApproved']:
         for input_path, expected_digest in input_digests.items():
             if not input_path.is_file() or hashlib.sha256(input_path.read_bytes()).hexdigest() != expected_digest:
                 raise SystemExit(

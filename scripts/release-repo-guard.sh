@@ -368,15 +368,22 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
                     ent_mp = ent.get("mount-point")
                     ent_dev = str(ent.get("dev-entry") or "").strip()
                     if mp_raw and ent_mp and (ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real):
-                        # B19-04: Never classify a mountpoint owned by a conflicting backing image as ours!
-                        print("unknown" if img_explicit_conflict else "attached")
+                        # B19-04 & B23-15: Never classify a mountpoint owned by a conflicting or
+                        # missing backing image (when img_real was required) as unambiguously ours!
+                        if img_explicit_conflict or (img_real and not img_matched):
+                            print("unknown")
+                        else:
+                            print("attached")
                         raise SystemExit(0)
                     if cap_dev and ent_dev and (ent_dev == cap_dev or ent_dev.startswith(cap_dev + "s")):
-                        # B19-04 (P1): If backing_image was supplied and this device now belongs to a
-                        # DIFFERENT backing image path (device reuse after external detach!), NEVER
-                        # classify the unrelated image as owned!
+                        # B19-04 & B23-15: If backing_image was supplied, require affirmative
+                        # image-path match! A missing image-path on a matching device number is
+                        # incomplete evidence -> classify as unknown (NOT owned/attached)!
                         if img_explicit_conflict:
                             continue
+                        if img_real and not img_matched:
+                            print("unknown")
+                            raise SystemExit(0)
                         print("attached")
                         raise SystemExit(0)
                     if img_matched and (ent_dev or ent_mp):
@@ -452,7 +459,9 @@ for image in parsed["images"]:
         elif ent_img:
             img_explicit_conflict = True
     matched = img_matched
-    if not matched and not img_explicit_conflict and (mp_raw or cap_dev):
+    # B23-15: When backing_image (img_real) was supplied, NEVER adopt a device solely from
+    # cap_dev or mount-point when image-path is missing or unmatched!
+    if not matched and not img_explicit_conflict and not img_real and (mp_raw or cap_dev):
         for ent in ents:
             ent_mp = ent.get("mount-point")
             ent_dev = str(ent.get("dev-entry") or "").strip()
@@ -543,6 +552,11 @@ for image in parsed["images"]:
             raise SystemExit(0)
         if img_matched:
             print("owned")
+            raise SystemExit(0)
+        # B23-15: When backing_image (img_real) was supplied, missing image-path on a matching
+        # device/mountpoint MUST return "unknown" (NEVER "owned") so unrelated reused devices are never detached!
+        if img_real:
+            print("unknown")
             raise SystemExit(0)
         if target_hits_mp and mp_raw and (ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real):
             print("owned")

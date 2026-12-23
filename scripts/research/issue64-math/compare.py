@@ -23,6 +23,38 @@ def _require_finite(val, name: str, label: str) -> float:
     return float(val)
 
 
+def _verify_font_status(font_status, expected_engine: str, label: str) -> None:
+    """B23-47: Reject error/loading/missing/malformed FontFace status records, require every
+    referenced/used font family to reach 'loaded', and allow unused unloaded faces."""
+    if not isinstance(font_status, list):
+        raise SystemExit(f'Missing or malformed fontStatus list in {label}: {font_status!r}')
+    valid_statuses = {'loaded', 'unloaded'}
+    used_families: dict[str, set[str]] = {}
+    loaded_count = 0
+    for idx, entry in enumerate(font_status):
+        if not isinstance(entry, dict):
+            raise SystemExit(f'Malformed fontStatus[{idx}] in {label}: {entry!r}')
+        family = entry.get('family')
+        status = entry.get('status')
+        if not isinstance(family, str) or not family.strip():
+            raise SystemExit(f'Missing or invalid font family in fontStatus[{idx}] of {label}: {entry!r}')
+        if not isinstance(status, str) or status not in valid_statuses:
+            raise SystemExit(f'Invalid or failed FontFace status in fontStatus[{idx}] of {label}: {entry!r}')
+        if status == 'loaded':
+            loaded_count += 1
+        used = entry.get('used')
+        if used is not None and not isinstance(used, bool):
+            raise SystemExit(f'Invalid used flag in fontStatus[{idx}] of {label}: {entry!r}')
+        if used:
+            norm = family.strip().strip('"\'').lower()
+            used_families.setdefault(norm, set()).add(status)
+    for norm_family, statuses in sorted(used_families.items()):
+        if 'loaded' not in statuses:
+            raise SystemExit(f'Referenced font family {norm_family!r} did not load in {label}: {sorted(statuses)!r}')
+    if expected_engine == 'chtml' and font_status and loaded_count == 0:
+        raise SystemExit(f'CHTML run in {label} loaded zero fonts from fontStatus: {font_status!r}')
+
+
 def verify_sample_payload(payload: dict, expected_engine: str, label: str, *, require_warm: bool = False) -> None:
     if not isinstance(payload, dict):
         raise SystemExit(f'Payload in {label} is not a JSON object')
@@ -46,9 +78,7 @@ def verify_sample_payload(payload: dict, expected_engine: str, label: str, *, re
         raise SystemExit(f'Missing sample object in {label}')
     if not (sample.get('assistiveCount') == 13 and sample.get('mathCount') == 13 and sample.get('errors') == 1):
         raise SystemExit(f'Unexpected math sample counts in {label}: {sample!r}')
-    font_status = sample.get('fontStatus')
-    if not isinstance(font_status, list) or any(not isinstance(f, dict) or f.get('status') == 'loading' for f in font_status):
-        raise SystemExit(f'Fonts still loading or malformed fontStatus in {label}: {font_status!r}')
+    _verify_font_status(sample.get('fontStatus'), expected_engine, f'{label} sample')
     if require_warm:
         measurements = payload.get('measurements')
         if not isinstance(measurements, dict):
@@ -65,6 +95,7 @@ def verify_sample_payload(payload: dict, expected_engine: str, label: str, *, re
             dom_bytes = _require_finite(entry.get('domBytes'), f'measurements[{size_key}].domBytes', label)
             if dom_bytes <= 0:
                 raise SystemExit(f'Non-positive domBytes for size {size_key!r} in {label}: {dom_bytes!r}')
+            _verify_font_status(entry.get('fontStatus'), expected_engine, f'{label} warm[{size_key}]')
 
 
 def main() -> int:

@@ -337,9 +337,38 @@ def prune_items(xml_text, max_items):
 
 
 def _normalized_short_version(node: ET.Element) -> str:
-    """Canonical trimmed shortVersionString reader used consistently across preflight,
-    removal, baseline diff, and final feed uniqueness checks (B16-08)."""
-    return (node.findtext(f'{{{SPARKLE}}}shortVersionString') or '').strip()
+    """Canonical shortVersionString reader (B16-08, B23-20): inspects BOTH item-level
+    <sparkle:shortVersionString> elements AND legacy <enclosure sparkle:shortVersionString="...">
+    attributes, rejecting multiple shortVersionString elements, nested children/attributes, or
+    contradictory element vs enclosure values!"""
+    short_tag = f'{{{SPARKLE}}}shortVersionString'
+    elems = node.findall(short_tag)
+    if len(elems) > 1:
+        raise ValueError(f'Appcast <item> contains duplicate <sparkle:shortVersionString> elements ({len(elems)})')
+    candidates: list[str] = []
+    for elem in elems:
+        if list(elem):
+            raise ValueError('Appcast <item> <sparkle:shortVersionString> contains nested XML children')
+        if elem.attrib:
+            raise ValueError(
+                f'Appcast <item> <sparkle:shortVersionString> contains unexpected attributes: {sorted(elem.attrib.keys())!r}'
+            )
+        candidates.append((elem.text or '').strip())
+    enclosures = node.findall('enclosure')
+    if len(enclosures) > 1:
+        raise ValueError(f'Appcast <item> contains multiple <enclosure> elements ({len(enclosures)})')
+    for enc in enclosures:
+        if short_tag in enc.attrib:
+            candidates.append((enc.attrib[short_tag] or '').strip())
+    if not candidates:
+        return ''
+    unique = set(candidates)
+    if len(unique) > 1:
+        raise ValueError(f'Appcast <item> has conflicting sparkle:shortVersionString values: {candidates!r}')
+    val = next(iter(unique))
+    if not val:
+        raise ValueError('Appcast <item> has empty sparkle:shortVersionString')
+    return val
 
 
 def _extract_item_blocks(xml_text: str):

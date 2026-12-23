@@ -135,8 +135,12 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix='flux-b22-inst-') as d:
             tmp = Path(d)
+            fake_home = tmp / 'fake-home'
+            (fake_home / 'Library/Caches').mkdir(parents=True)
+            (fake_home / 'Library/Application Support').mkdir(parents=True)
             lock_dir = tmp / 'user-locks'
             lock_dir.mkdir()
+            lock_file = lock_dir / 'ql-user.lock'
             noop = tmp / 'noop'
             noop.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
             noop.chmod(0o755)
@@ -149,8 +153,9 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
                 r = subprocess.run(
                     ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(apps)],
                     env=clean_git_env(
+                        HOME=str(fake_home),
                         FLUX_INSTALL_LOCK_TIMEOUT=bad_timeout,
-                        FLUX_QL_USER_LOCK_DIR=str(lock_dir),
+                        FLUX_QL_USER_LOCK_FILE=str(lock_file),
                         FLUX_LSREGISTER_BIN=str(noop),
                         FLUX_PLUGINKIT_BIN=str(noop),
                         FLUX_DEFAULTS_BIN=str(noop),
@@ -183,7 +188,7 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
             }) + '\n', encoding='utf-8')
             r6 = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(apps6)],
-                env=clean_git_env(FLUX_QL_USER_LOCK_DIR=str(lock_dir), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(noop)),
+                env=clean_git_env(HOME=str(fake_home), FLUX_QL_USER_LOCK_FILE=str(lock_file), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(noop)),
                 capture_output=True, text=True, timeout=15,
             )
             self.assertNotEqual(r6.returncode, 0, 'B22-06: missing required v2 boolean must fail closed')
@@ -213,7 +218,7 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
             }) + '\n', encoding='utf-8')
             r7 = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(apps6)],
-                env=clean_git_env(FLUX_QL_USER_LOCK_DIR=str(lock_dir), FLUX_LSREGISTER_BIN=str(ls_spy), FLUX_PLUGINKIT_BIN=str(noop)),
+                env=clean_git_env(HOME=str(fake_home), FLUX_QL_USER_LOCK_FILE=str(lock_file), FLUX_LSREGISTER_BIN=str(ls_spy), FLUX_PLUGINKIT_BIN=str(noop)),
                 capture_output=True, text=True, timeout=15,
             )
             self.assertNotEqual(r7.returncode, 0, 'B22-07: cross-user rollback with reregister_pending must fail closed')
@@ -246,11 +251,12 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
                 encoding='utf-8',
             )
             defaults_stub.chmod(0o755)
-            # First commit a newer install into Apps2B -> advances shared commit_seq to 1!
+            # First commit a newer install into Apps2B -> advances shared commit_seq from 0 to 1!
             r_commit = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src_good), '--appdir', str(apps2b)],
                 env=clean_git_env(
-                    FLUX_QL_USER_LOCK_DIR=str(lock_dir),
+                    HOME=str(fake_home),
+                    FLUX_QL_USER_LOCK_FILE=str(lock_file),
                     FLUX_LSREGISTER_BIN=str(noop),
                     FLUX_PLUGINKIT_BIN=str(noop),
                     FLUX_DEFAULTS_BIN=str(defaults_stub),
@@ -258,6 +264,10 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
                 capture_output=True, text=True, timeout=20,
             )
             self.assertEqual(r_commit.returncode, 0, r_commit.stderr)
+            state_file = Path(str(lock_file) + '.ql-commit-state.json')
+            self.assertTrue(state_file.is_file(), 'B23-04: commit must advance isolated user commit state file')
+            state_obj = json.loads(state_file.read_text(encoding='utf-8'))
+            self.assertEqual(state_obj.get('commit_seq'), 1, f'B23-04: expected commit_seq == 1, got {state_obj}')
             # Now seed an OLDER rollback txn in Apps2A with ql_base_commit_seq=0 and election rollback pending:
             old_a = make_disposable_app(apps2a / 'FluxMarkdown.app', marker='old2a')
             st_a = os.lstat(old_a)
@@ -293,7 +303,8 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
             r_rec = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src_good), '--appdir', str(apps2a)],
                 env=clean_git_env(
-                    FLUX_QL_USER_LOCK_DIR=str(lock_dir),
+                    HOME=str(fake_home),
+                    FLUX_QL_USER_LOCK_FILE=str(lock_file),
                     FLUX_LSREGISTER_BIN=str(noop),
                     FLUX_PLUGINKIT_BIN=str(pk_spy),
                     FLUX_DEFAULTS_BIN=str(defaults_stub),
@@ -1158,7 +1169,7 @@ makeFixture(path: out + "/outlined-dark.pdf", bg: (0.12, 0.12, 0.12), fg: (1, 1,
                 'startupMs': 10.0,
                 'firstMs': 5.0,
                 'sample': {'assistiveCount': 13, 'mathCount': 13, 'errors': 1, 'fontStatus': [{'family': 'NewCM', 'status': 'loaded'}]},
-                'measurements': {sz: {'samplesMs': [1.0] * 30, 'domBytes': 1000} for sz in ('13', '100', '1000')},
+                'measurements': {sz: {'samplesMs': [1.0] * 30, 'domBytes': 1000, 'fontStatus': [{'family': 'NewCM', 'status': 'loaded', 'used': True}]} for sz in ('13', '100', '1000')},
             }
             cmp_mod.verify_sample_payload(base_payload, 'svg', 'ok', require_warm=True)
             for label, bad in (

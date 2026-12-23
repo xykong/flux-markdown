@@ -259,17 +259,102 @@ FROZEN_FIXTURE_DIR="$SNAPSHOT_DIR/fixture"
 /usr/bin/ditto "$PROJECT_ROOT/docs/research/issue64" "$FROZEN_FIXTURE_DIR"
 FROZEN_FIXTURE="$FROZEN_FIXTURE_DIR/valid-original-syntax.md"
 [ -f "$FROZEN_FIXTURE" ] || { printf 'Missing frozen Issue 64 fixture: %s\n' "$FROZEN_FIXTURE" >&2; exit 1; }
+# B23-36: Resolve the single packaged renderer root (dist OR WebRenderer, rejecting both or neither)!
+FROZEN_RENDERER_ROOT=$(python3 - "$FROZEN_APP/Contents/Resources" <<'PY_RES_ROOT'
+from pathlib import Path
+import sys
+res = Path(sys.argv[1])
+found = [p for p in (res / 'dist', res / 'WebRenderer') if p.exists() or p.is_symlink()]
+if len(found) > 1:
+    sys.exit(f"Conflicting renderer roots under {res}: both 'dist' and 'WebRenderer' exist")
+if len(found) != 1 or not found[0].is_dir() or found[0].is_symlink():
+    sys.exit(f"Missing single non-symlink renderer root (dist or WebRenderer) under {res}")
+print(found[0].resolve())
+PY_RES_ROOT
+)
 INITIAL_EXE_SHA=$(/usr/bin/shasum -a 256 "$FROZEN_APP/Contents/MacOS/FluxMarkdown" | /usr/bin/awk '{print $1}')
-INITIAL_INDEX_SHA=$(/usr/bin/shasum -a 256 "$FROZEN_APP/Contents/Resources/dist/index.html" | /usr/bin/awk '{print $1}')
+INITIAL_INDEX_SHA=$(/usr/bin/shasum -a 256 "$FROZEN_RENDERER_ROOT/index.html" | /usr/bin/awk '{print $1}')
 INITIAL_FIXTURE_SHA=$(/usr/bin/shasum -a 256 "$FROZEN_FIXTURE" | /usr/bin/awk '{print $1}')
 
+# B23-40: Freeze a complete relative-path SHA-256 inventory of ALL candidate app files (including
+# every non-entry JS chunk, glyph module, CSS, and asset) AND all fixture attachments BEFORE any
+# export, and re-verify that exact inventory after every export step!
+FROZEN_INVENTORY_FILE="$SNAPSHOT_DIR/frozen-inventory.json"
+python3 - "$FROZEN_APP" "$FROZEN_FIXTURE_DIR" "$FROZEN_INVENTORY_FILE" <<'PY_FREEZE_INV'
+import hashlib, json, os, sys
+from pathlib import Path
+
+app_root, fix_root, out_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+def tree_inventory(base: Path) -> dict[str, str]:
+    inv: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        dp = Path(dirpath)
+        for name in filenames + dirnames:
+            p = dp / name
+            rel = p.relative_to(base).as_posix()
+            if p.is_symlink():
+                inv[rel] = 'symlink:' + os.readlink(p)
+            elif p.is_file():
+                inv[rel] = 'file:' + hashlib.sha256(p.read_bytes()).hexdigest()
+            elif p.is_dir():
+                inv[rel] = 'dir'
+    return inv
+
+payload = {
+    'app': tree_inventory(app_root),
+    'fixture': tree_inventory(fix_root),
+}
+out_path.write_text(json.dumps(payload, sort_keys=True), encoding='utf-8')
+PY_FREEZE_INV
+
+verify_frozen_inventory() {
+    local stage_label="$1"
+    python3 - "$FROZEN_APP" "$FROZEN_FIXTURE_DIR" "$FROZEN_INVENTORY_FILE" "$stage_label" <<'PY_CHK_INV'
+import hashlib, json, os, sys
+from pathlib import Path
+
+app_root, fix_root, inv_path, stage = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]
+expected = json.loads(inv_path.read_text(encoding='utf-8'))
+
+def tree_inventory(base: Path) -> dict[str, str]:
+    inv: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        dp = Path(dirpath)
+        for name in filenames + dirnames:
+            p = dp / name
+            rel = p.relative_to(base).as_posix()
+            if p.is_symlink():
+                inv[rel] = 'symlink:' + os.readlink(p)
+            elif p.is_file():
+                inv[rel] = 'file:' + hashlib.sha256(p.read_bytes()).hexdigest()
+            elif p.is_dir():
+                inv[rel] = 'dir'
+    return inv
+
+for label, base in (('app', app_root), ('fixture', fix_root)):
+    actual = tree_inventory(base)
+    if actual != expected[label]:
+        added = sorted(set(actual) - set(expected[label]))
+        removed = sorted(set(expected[label]) - set(actual))
+        changed = sorted(k for k in set(actual) & set(expected[label]) if actual[k] != expected[label][k])
+        raise SystemExit(
+            f'Frozen {label} inventory mutated during {stage} '
+            f'(added={added[:5]!r}, removed={removed[:5]!r}, changed={changed[:5]!r}); refusing report.'
+        )
+PY_CHK_INV
+}
+
 codesign --verify --deep --strict "$FROZEN_APP" > "$ISSUE64_EXPORT/signature.log" 2>&1
-cmp web-renderer/dist/index.html "$FROZEN_APP/Contents/Resources/dist/index.html"
-python3 "$FROZEN_ASSET_CLOSURE" --renderer-dir "$PROJECT_ROOT/web-renderer" "$FROZEN_APP/Contents/Resources/dist" > "$ISSUE64_EXPORT/asset-closure.json"
-python3 - "$FROZEN_APP" <<'PY'
+cmp web-renderer/dist/index.html "$FROZEN_RENDERER_ROOT/index.html"
+python3 "$FROZEN_ASSET_CLOSURE" --renderer-dir "$PROJECT_ROOT/web-renderer" "$FROZEN_RENDERER_ROOT" > "$ISSUE64_EXPORT/asset-closure.json"
+python3 - "$FROZEN_RENDERER_ROOT" <<'PY'
 from pathlib import Path
 import json,sys
-current=Path('web-renderer/dist');packaged=Path(sys.argv[1])/'Contents/Resources/dist'
+current=Path('web-renderer/dist');packaged=Path(sys.argv[1])
 manifest=json.loads((current/'.vite/manifest.json').read_text())
 files={'index.html','.vite/manifest.json'}
 for entry in manifest.values():
@@ -282,6 +367,7 @@ PY
 # 1. Valid PDF export + PDF inspection (frozen fixture & frozen inspector, bounded deadlines — B13-35, B14-20, B14-27, B14-28)
 run_supervised_step valid-export "$STEP_TIMEOUT" "$ISSUE64_EXPORT/valid.log" "$ISSUE64_EXPORT/valid.log" \
     "$FROZEN_APP/Contents/MacOS/FluxMarkdown" --export-pdf "$FROZEN_FIXTURE" "$ISSUE64_EXPORT/valid.pdf"
+verify_frozen_inventory valid-export
 run_supervised_step valid-inspect "$INSPECTOR_TIMEOUT" "$ISSUE64_EXPORT/structure.json" "$ISSUE64_EXPORT/valid-inspect.stderr" \
     "$SWIFT_BIN" "$FROZEN_INSPECTOR" "$ISSUE64_EXPORT/valid.pdf"
 
@@ -295,6 +381,7 @@ if run_supervised_step invalid-export "$STEP_TIMEOUT" "$ISSUE64_EXPORT/invalid.l
 else
     ISSUE64_INVALID_EXIT=$?
 fi
+verify_frozen_inventory invalid-export
 if [ "$ISSUE64_INVALID_EXIT" -ne 1 ]; then
     printf 'Invalid formula export exited with unexpected code %s (expected 1; timeouts and crashes/signals are rejected)\n' "$ISSUE64_INVALID_EXIT" >&2
     exit 1
@@ -310,10 +397,10 @@ if blocker_lines:
     if set(blocker_lines) != {'rendering blocker: math'}:
         sys.exit(f'Invalid PDF export reported non-math rendering blocker ({blocker_lines!r}):\n' + log)
 else:
-    # B22-59: Legacy fallback accepts ONLY a standalone affirmative diagnostic line (never negated,
-    # quoted, or historical context lines such as "Previous message was not Export blocked by...").
+    # B22-59 & B23-41: Legacy fallback requires an exact full-line affirmative diagnostic (rejecting
+    # negated tails such as "Export blocked by mathematics rendering error: false"!).
     affirmative_legacy = re.compile(
-        r'^(?:❌\s*|error:\s*|export failed:\s*)?export blocked by mathematics rendering error(?:\s*[.!:]|\s*$)',
+        r'^(?:❌\s*|error:\s*|export failed:\s*)?export blocked by mathematics rendering error(?:\s*[.!]+)?\s*$',
         re.IGNORECASE,
     )
     if not any(affirmative_legacy.match(line.strip()) for line in log.splitlines()):
@@ -328,12 +415,15 @@ PY
 # 3. Verify clean recovery with a subsequent valid PDF export using the SAME frozen fixture & frozen inspector (B13-35, B14-27, B14-28)
 run_supervised_step recovery-export "$STEP_TIMEOUT" "$ISSUE64_EXPORT/recovery.log" "$ISSUE64_EXPORT/recovery.log" \
     "$FROZEN_APP/Contents/MacOS/FluxMarkdown" --export-pdf "$FROZEN_FIXTURE" "$ISSUE64_EXPORT/recovery.pdf"
+verify_frozen_inventory recovery-export
+# B23-40: Re-verify bundle signature AFTER all exports complete before recording signatureVerified: true!
+codesign --verify --deep --strict "$FROZEN_APP" > "$ISSUE64_EXPORT/signature-final.log" 2>&1
 run_supervised_step recovery-inspect "$INSPECTOR_TIMEOUT" "$ISSUE64_EXPORT/recovery-structure.json" "$ISSUE64_EXPORT/recovery-inspect.stderr" \
     "$SWIFT_BIN" "$FROZEN_INSPECTOR" "$ISSUE64_EXPORT/recovery.pdf"
 
 python3 - "$ISSUE64_EXPORT" "$FROZEN_APP" "$ISSUE64_INVALID_EXIT" "$ISSUE64_INVALID_REASON" \
     "$INITIAL_EXE_SHA" "$INITIAL_INDEX_SHA" "$FROZEN_FIXTURE" "$INITIAL_FIXTURE_SHA" \
-    "$START_RUNNER_COMMIT" "$START_RUNNER_STATUS_SHA" "$START_RUNNER_DIRTY" "$FROZEN_INSPECTOR" "$INITIAL_INSPECTOR_SHA" <<'PY'
+    "$START_RUNNER_COMMIT" "$START_RUNNER_STATUS_SHA" "$START_RUNNER_DIRTY" "$FROZEN_INSPECTOR" "$INITIAL_INSPECTOR_SHA" "$FROZEN_RENDERER_ROOT" <<'PY'
 from pathlib import Path
 import hashlib, json, os, re, subprocess, sys
 
@@ -348,9 +438,10 @@ start_runner_status_sha = sys.argv[10].strip().lower()
 runner_dirty = (sys.argv[11].strip() == '1')
 frozen_inspector = Path(sys.argv[12])
 initial_inspector_sha = sys.argv[13].strip().lower()
+frozen_renderer_root = Path(sys.argv[14]) if len(sys.argv) > 14 else (app / 'Contents/Resources/dist')
 digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 executable_sha = digest(app / 'Contents/MacOS/FluxMarkdown')
-index_sha = digest(app / 'Contents/Resources/dist/index.html')
+index_sha = digest(frozen_renderer_root / 'index.html')
 fixture_sha = digest(frozen_fixture)
 inspector_sha = digest(frozen_inspector)
 if executable_sha != initial_exe_sha:

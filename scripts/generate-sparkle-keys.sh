@@ -142,6 +142,8 @@ new_priv_sha = intent.get("new_priv_sha256")
 new_pub_sha = intent.get("new_pub_sha256")
 old_priv_sha = intent.get("old_priv_sha256")
 old_pub_sha = intent.get("old_pub_sha256")
+old_gen_sha = intent.get("old_active_generation_sha256")
+old_gen_backup = Path(intent["old_active_generation_backup"]) if isinstance(intent.get("old_active_generation_backup"), str) and intent.get("old_active_generation_backup") else None
 had_existing = intent.get("had_existing")
 backup_dir = Path(intent["backup_dir"]) if isinstance(intent.get("backup_dir"), str) and intent.get("backup_dir") else None
 stage_priv = Path(intent["staging_priv"]) if isinstance(intent.get("staging_priv"), str) and intent.get("staging_priv") else None
@@ -150,6 +152,22 @@ gen_id = intent.get("generation")
 
 if not isinstance(new_priv_sha, str) or not isinstance(new_pub_sha, str) or type(had_existing) is not bool or not isinstance(gen_id, str):
     sys.exit(f"❌ Incomplete Sparkle activation intent {intent_path}; inspect and recover manually.")
+
+def restore_prior_generation_metadata() -> None:
+    """B23-19: Ensure active-generation.json matches the restored pre-activation pair and never
+    advertises a rolled-back generation (or a generation whose files do not exist)."""
+    if not active_gen_path.exists() and not active_gen_path.is_symlink():
+        return
+    try:
+        cur_meta = json.loads(active_gen_path.read_text(encoding="utf-8"))
+    except Exception:
+        cur_meta = None
+    if not isinstance(cur_meta, dict) or cur_meta.get("generation") != gen_id:
+        return
+    if old_gen_backup is not None and old_gen_backup.is_file() and (not old_gen_sha or sha256_or_none(old_gen_backup) == old_gen_sha):
+        atomic_write(active_gen_path, old_gen_backup.read_bytes(), 0o600)
+    else:
+        active_gen_path.unlink(missing_ok=True)
 
 cur_priv_sha = sha256_or_none(priv_target)
 cur_pub_sha = sha256_or_none(pub_target)
@@ -169,10 +187,11 @@ if cur_priv_sha == new_priv_sha and cur_pub_sha == new_pub_sha:
     sys.stderr.write(f"ℹ️  Completed interrupted Sparkle key generation record ({gen_id}) from intent.\n")
     raise SystemExit(0)
 
-# Case 2: Both active files ALREADY match the complete pre-activation state -> clean staging & retire intent!
+# Case 2: Both active files ALREADY match the complete pre-activation state -> repair metadata if stale, clean staging & retire intent!
 if (not had_existing and cur_priv_sha is None and cur_pub_sha is None) or (
     had_existing and cur_priv_sha == old_priv_sha and cur_pub_sha == old_pub_sha
 ):
+    restore_prior_generation_metadata()
     intent_path.unlink(missing_ok=True)
     if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
         shutil.rmtree(stage_priv.parent, ignore_errors=True)
@@ -189,6 +208,7 @@ if not had_existing:
             p.unlink()
     if os.path.lexists(priv_target) or os.path.lexists(pub_target):
         sys.exit(f"❌ Failed to roll back partial initial Sparkle key pair from {intent_path}.")
+    restore_prior_generation_metadata()
     intent_path.unlink(missing_ok=True)
     if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
         shutil.rmtree(stage_priv.parent, ignore_errors=True)
@@ -209,6 +229,7 @@ if backup_dir is not None and backup_dir.is_dir():
             pub_target.unlink()
         if sha256_or_none(priv_target) != old_priv_sha or sha256_or_none(pub_target) != old_pub_sha:
             sys.exit(f"❌ Post-rollback verification failed for Sparkle keys from {backup_dir}.")
+        restore_prior_generation_metadata()
         intent_path.unlink(missing_ok=True)
         if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
             shutil.rmtree(stage_priv.parent, ignore_errors=True)
@@ -316,6 +337,7 @@ if [ "$HAVE_EXISTING" -eq 1 ]; then
     chmod 700 "$BACKUP_DIR"
     [ -e "$PRIVATE_KEY_FILE" ] && cp -p "$PRIVATE_KEY_FILE" "$BACKUP_DIR/"
     [ -e "$PUBLIC_KEY_FILE" ] && cp -p "$PUBLIC_KEY_FILE" "$BACKUP_DIR/"
+    [ -e "$KEYS_DIR/active-generation.json" ] && cp -p "$KEYS_DIR/active-generation.json" "$BACKUP_DIR/"
     echo "📦 Previous keys backed up to: $BACKUP_DIR"
 fi
 
@@ -340,15 +362,20 @@ pub_target = Path(sys.argv[4])
 backup_dir = Path(sys.argv[5]) if sys.argv[5] else None
 intent_path = Path(sys.argv[6])
 
+active_gen_path = priv_target.parent / "active-generation.json"
 new_priv_bytes = stage_priv.read_bytes()
 new_pub_bytes = stage_pub.read_bytes()
 old_priv_bytes = priv_target.read_bytes() if priv_target.exists() else None
 old_pub_bytes = pub_target.read_bytes() if pub_target.exists() else None
+old_gen_bytes = active_gen_path.read_bytes() if active_gen_path.exists() else None
+old_gen_sha = hashlib.sha256(old_gen_bytes).hexdigest() if old_gen_bytes is not None else None
+old_gen_backup = (backup_dir / "active-generation.json") if (backup_dir is not None and (backup_dir / "active-generation.json").is_file()) else None
 new_priv_sha = hashlib.sha256(new_priv_bytes).hexdigest()
 new_pub_sha = hashlib.sha256(new_pub_bytes).hexdigest()
 old_priv_sha = hashlib.sha256(old_priv_bytes).hexdigest() if old_priv_bytes is not None else None
 old_pub_sha = hashlib.sha256(old_pub_bytes).hexdigest() if old_pub_bytes is not None else None
 gen_id = f"{int(time.time())}-{new_pub_sha[:12]}"
+committed = False
 
 
 def atomic_write(target: Path, payload: bytes, mode: int) -> None:
@@ -373,6 +400,7 @@ def restore_both() -> bool:
     for target, old_bytes, mode in (
         (priv_target, old_priv_bytes, 0o600),
         (pub_target, old_pub_bytes, 0o644),
+        (active_gen_path, old_gen_bytes, 0o600),
     ):
         try:
             if old_bytes is not None:
@@ -384,8 +412,8 @@ def restore_both() -> bool:
         except OSError as exc:
             ok = False
             sys.stderr.write(f"❌ Failed to restore {target}: {exc}\n")
-    # Verify final disk state matches exact pre-transaction state on both files.
-    for target, old_bytes in ((priv_target, old_priv_bytes), (pub_target, old_pub_bytes)):
+    # Verify final disk state matches exact pre-transaction state on all files including active-generation.json!
+    for target, old_bytes in ((priv_target, old_priv_bytes), (pub_target, old_pub_bytes), (active_gen_path, old_gen_bytes)):
         try:
             if old_bytes is None:
                 if target.exists():
@@ -427,6 +455,8 @@ try:
         "had_existing": (old_priv_bytes is not None or old_pub_bytes is not None),
         "old_priv_sha256": old_priv_sha,
         "old_pub_sha256": old_pub_sha,
+        "old_active_generation_sha256": old_gen_sha,
+        "old_active_generation_backup": str(old_gen_backup) if old_gen_backup else None,
         "backup_dir": str(backup_dir) if backup_dir else None,
     }, indent=2, sort_keys=True) + "\n"
     atomic_write(intent_path, intent_payload.encode("utf-8"), 0o600)
@@ -462,17 +492,34 @@ try:
         "public_sha256": new_pub_sha,
         "backup_dir": str(backup_dir) if backup_dir else None,
     }, indent=2, sort_keys=True) + "\n"
-    atomic_write(priv_target.parent / "active-generation.json", gen_meta.encode("utf-8"), 0o600)
-    intent_path.unlink(missing_ok=True)
+    atomic_write(active_gen_path, gen_meta.encode("utf-8"), 0o600)
+    # B23-19: active-generation.json publication is the commit point! Once committed, treat
+    # intent cleanup failure as retryable cleanup — NEVER roll back committed active keys!
+    committed = True
+    try:
+        if os.environ.get("FLUX_TEST_FAIL_SPARKLE_INTENT_UNLINK") == "1":
+            raise OSError("injected Sparkle activation intent unlink failure")
+        intent_path.unlink(missing_ok=True)
+    except OSError as unlink_err:
+        sys.stderr.write(
+            f"⚠️  New Sparkle key generation ({gen_id}) is active and committed, but retiring "
+            f"intent {intent_path} failed ({unlink_err}); next invocation will clean up the intent.\n"
+        )
 except SystemExit:
     raise
 except BaseException as exc:
-    sys.stderr.write(f"❌ Failed to activate candidate key pair ({exc}); restoring previous key pair...\n")
-    if restore_both():
-        intent_path.unlink(missing_ok=True)
+    if committed:
+        sys.stderr.write(f"⚠️  New Sparkle key generation ({gen_id}) already committed; ignoring post-commit cleanup error ({exc}).\n")
     else:
-        sys.stderr.write(f"❌ Key pair rollback incomplete; recover both keys from: {backup_dir or '<no backup>'}\n")
-    raise SystemExit(1)
+        sys.stderr.write(f"❌ Failed to activate candidate key pair ({exc}); restoring previous key pair...\n")
+        if restore_both():
+            try:
+                intent_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            sys.stderr.write(f"❌ Key pair rollback incomplete; recover both keys from: {backup_dir or '<no backup>'}\n")
+        raise SystemExit(1)
 finally:
     for sig, handler in prev_handlers.items():
         signal.signal(sig, handler)

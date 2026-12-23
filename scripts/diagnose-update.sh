@@ -643,6 +643,8 @@ start_supervised_stream() {
       sleep 0.05;
     }
     if (!$reaped) {
+      my ($sent_term, $sent_kill) = (0, 0);
+      $sent_term = 1;
       kill("TERM", -$cpid); kill("TERM", $cpid);
       my $td = clock_gettime(CLOCK_MONOTONIC) + 1.0;
       while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
@@ -654,6 +656,7 @@ start_supervised_stream() {
         sleep 0.05;
       }
       if (!$reaped || kill(0, -$cpid)) {
+        $sent_kill = 1;
         kill("KILL", -$cpid); kill("KILL", $cpid);
         my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.5;
         while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
@@ -667,7 +670,19 @@ start_supervised_stream() {
       }
       exit 125 if !$reaped || kill(0, -$cpid);
       $write_quiesced->();
-      exit 0 if $stop_trigger eq "stop-file";
+      # B23-29: On stop-file shutdown, inspect the worker actual wait status! Accept ONLY
+      # clean exit 0 or the exact shutdown signal actually sent; propagate nonzero exits (e.g.
+      # I/O flush failure exit 7) or crash signals so a crashing collector is NEVER hidden!
+      if ($stop_trigger eq "stop-file") {
+        my $sig = $st & 127;
+        if ($sig == 0) {
+          exit($st >> 8);
+        }
+        if (($sig == 15 && $sent_term) || ($sig == 9 && $sent_kill)) {
+          exit 0;
+        }
+        exit(128 + $sig);
+      }
       exit 124 if $stop_trigger eq "timeout";
       exit 143;
     }
@@ -921,16 +936,19 @@ capture() {
   pid=$!
   active_capture_pid="$pid"
   local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
+  local timed_out_flag=0 unresolved_flag=0
   wait_bounded_ms "$pid" "$fast_ms" || :
   if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
     local completed_ms
     completed_ms=$(mono_now_ms)
-    if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
-      status=124
-      : > "$raw/$label.timeout"
-    else
-      status="$WAIT_EXIT_CODE"
+    if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+      unresolved_flag=1
     fi
+    if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+      timed_out_flag=1
+      : > "$raw/$label.timeout"
+    fi
+    status="$WAIT_EXIT_CODE"
     active_capture_pid=; active_capture_lstart=
   else
   rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
@@ -960,15 +978,19 @@ capture() {
     local completed_ms
     completed_ms=$(mono_now_ms)
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
-      status=124
+      timed_out_flag=1
       : > "$raw/$label.timeout"
       # B14-16: Retain timed-out capture identity for final cleanup instead of forgetting it!
       unresolved_captures+=("${pid}|${pid_start}|${self_pid}|${label}")
-    elif [ "$completed_ms" -gt "$cap_deadline_ms" ]; then
-      # B15-23: Completion past original monotonic deadline is ALWAYS marked timed out!
-      status=124
-      : > "$raw/$label.timeout"
     else
+      if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+        unresolved_flag=1
+      fi
+      if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+        # B15-23 & B23-28: Record timeout independently without hiding exit 125 unresolved ownership!
+        timed_out_flag=1
+        : > "$raw/$label.timeout"
+      fi
       status="$WAIT_EXIT_CODE"
     fi
     active_capture_pid=; active_capture_lstart=
@@ -986,21 +1008,33 @@ capture() {
     local completed_ms
     completed_ms=$(mono_now_ms)
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
-      status=124
+      timed_out_flag=1
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
       unresolved_captures+=("${pid}||${self_pid}|${label}")
-    elif [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
-      status=124
-      : > "$raw/$label.timeout"
-      printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
     else
+      if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+        unresolved_flag=1
+      fi
+      if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+        timed_out_flag=1
+        : > "$raw/$label.timeout"
+        printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
+      fi
       status="$WAIT_EXIT_CODE"
     fi
     active_capture_pid=; active_capture_lstart=
   fi
   fi
-  [ ! -f "$raw/$label.timeout" ] || status=124
+  # B23-28: Prioritize unresolved worker ownership (125) OVER timeout (124) while preserving BOTH health signals!
+  [ ! -f "$raw/$label.timeout" ] || timed_out_flag=1
+  if [ "$unresolved_flag" -eq 1 ]; then
+    status=125
+    printf '%s unresolvedOwner=true timedOut=%s\n' "$label" "$([ "$timed_out_flag" -eq 1 ] && echo true || echo false)" >> "$safe/checks.txt"
+    echo 'unresolvedCaptureSurvivor=true' >> "$safe/session.txt"
+  elif [ "$timed_out_flag" -eq 1 ]; then
+    status=124
+  fi
   [ -f "$raw/$label.txt" ] || : > "$raw/$label.txt"
   printf '%s exit=%s elapsed=%s bytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" >> "$raw/checks.txt"
   # Labels are internal constants only. No arbitrary command output enters the manifest.
@@ -1026,16 +1060,19 @@ capture_stdout_only() {
   pid=$!
   active_capture_pid="$pid"
   local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
+  local timed_out_flag=0 unresolved_flag=0
   wait_bounded_ms "$pid" "$fast_ms" || :
   if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
     local completed_ms
     completed_ms=$(mono_now_ms)
-    if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
-      status=124
-      : > "$raw/$label.timeout"
-    else
-      status="$WAIT_EXIT_CODE"
+    if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+      unresolved_flag=1
     fi
+    if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+      timed_out_flag=1
+      : > "$raw/$label.timeout"
+    fi
+    status="$WAIT_EXIT_CODE"
     active_capture_pid=; active_capture_lstart=
   else
   rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
@@ -1065,13 +1102,17 @@ capture_stdout_only() {
     local completed_ms
     completed_ms=$(mono_now_ms)
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
-      status=124
+      timed_out_flag=1
       : > "$raw/$label.timeout"
       unresolved_captures+=("${pid}|${pid_start}|${self_pid}|${label}")
-    elif [ "$completed_ms" -gt "$cap_deadline_ms" ]; then
-      status=124
-      : > "$raw/$label.timeout"
     else
+      if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+        unresolved_flag=1
+      fi
+      if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+        timed_out_flag=1
+        : > "$raw/$label.timeout"
+      fi
       status="$WAIT_EXIT_CODE"
     fi
     active_capture_pid=; active_capture_lstart=
@@ -1087,21 +1128,32 @@ capture_stdout_only() {
     local completed_ms
     completed_ms=$(mono_now_ms)
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
-      status=124
+      timed_out_flag=1
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
       unresolved_captures+=("${pid}||${self_pid}|${label}")
-    elif [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
-      status=124
-      : > "$raw/$label.timeout"
-      printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
     else
+      if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+        unresolved_flag=1
+      fi
+      if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+        timed_out_flag=1
+        : > "$raw/$label.timeout"
+        printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
+      fi
       status="$WAIT_EXIT_CODE"
     fi
     active_capture_pid=; active_capture_lstart=
   fi
   fi
-  [ ! -f "$raw/$label.timeout" ] || status=124
+  [ ! -f "$raw/$label.timeout" ] || timed_out_flag=1
+  if [ "$unresolved_flag" -eq 1 ]; then
+    status=125
+    printf '%s unresolvedOwner=true timedOut=%s\n' "$label" "$([ "$timed_out_flag" -eq 1 ] && echo true || echo false)" >> "$safe/checks.txt"
+    echo 'unresolvedCaptureSurvivor=true' >> "$safe/session.txt"
+  elif [ "$timed_out_flag" -eq 1 ]; then
+    status=124
+  fi
   [ -f "$raw/$label.txt" ] || : > "$raw/$label.txt"
   [ -f "$raw/$label.stderr" ] || : > "$raw/$label.stderr"
   printf '%s exit=%s elapsed=%s bytes=%s stderrBytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" "$(/usr/bin/stat -f %z "$raw/$label.stderr")" >> "$raw/checks.txt"
@@ -1309,13 +1361,16 @@ finalize() {
       fi
       wait_bounded_ms "$stream_pid" 1500 || :
     fi
-    # Separate true cleanup timeout from intentional SIGKILL/SIGTERM exit codes (B8-12, B22-40).
+    # Separate true cleanup timeout from intentional SIGKILL/SIGTERM exit codes, AND preserve
+    # worker flush/crash failures returned during stop-file shutdown (B8-12, B22-40, B23-29).
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       echo 'streamCleanupTimeout=true' >> "$safe/session.txt"
       echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
     elif [ ! -f "$raw/stream.stop.quiesced" ] || [ "$WAIT_EXIT_CODE" -eq 125 ]; then
       echo 'streamCleanupUnresolved=true' >> "$safe/session.txt"
       echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+    elif [ "$WAIT_EXIT_CODE" -ne 0 ]; then
+      printf 'streamExit=%s\nstreamIncomplete=true\n' "$WAIT_EXIT_CODE" >> "$safe/session.txt"
     fi
   fi
   stream_pid=; stream_lstart=
@@ -1458,9 +1513,9 @@ Only attach shareable.zip. Raw evidence requires a separate deliberate review/ex
 NOTE
   # Explicitly label the private evidence directory; it is never in the zip.
   printf 'PRIVATE RAW DATA — do not attach by default. May contain paths, URLs and unrelated activity.\n' > "$raw/README.txt"
-  # B15-26 & B20-16: Freeze the expected shareable/ relative file inventory before packaging, then
-  # supervise ditto creation, unzip -tq integrity test, exact member-set / duplicate-member check,
-  # and byte-for-byte payload comparison under ONE shared monotonic deadline!
+  # B15-26, B20-16, B23-27: Build shareable.zip from a private staging directory copying ONLY the
+  # explicit closed allowlist of generated diagnostic filenames (excluding/rejecting any unexpected
+  # files, hidden files, symlinks, or subdirectories placed in shareable/ during collection!).
   local zip_tmp="$output/shareable.zip.tmp"
   local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
   local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
@@ -1468,27 +1523,51 @@ NOTE
   local expected_list="$raw/zip-expected.txt"
   local members_raw="$raw/zip-members.raw"
   local extracted_tmp="$raw/zip-member.tmp"
+  local zip_stage_root="$raw/.zip-stage-$$"
+  local zip_stage_dir="$zip_stage_root/shareable"
+  /bin/rm -rf "$zip_stage_root"
   /bin/rm -f "$zip_tmp" "$expected_list" "$members_raw" "$extracted_tmp"
-  if ! /usr/bin/perl -MFile::Find -e '
-    my ($safe_dir, $out_file) = @ARGV;
-    my @rels;
-    find({ wanted => sub {
-      return unless -f $_ && !-l $_;
-      my $p = $File::Find::name;
-      $p =~ s/^\Q$safe_dir\E\/?// or return;
-      push @rels, $p if length($p);
-    }, no_chdir => 1 }, $safe_dir);
-    my %have = map { $_ => 1 } @rels;
-    for my $req (qw(README.txt checks.txt events.txt session.txt)) {
+  if ! /usr/bin/perl -MFile::Copy -e '
+    my ($safe_dir, $stage_dir, $out_file) = @ARGV;
+    my @required = qw(README.txt checks.txt events.txt session.txt);
+    my @allowlist = qw(
+      README.txt
+      artifacts.txt
+      checks.txt
+      crashes.txt
+      environment.txt
+      events.txt
+      incidents.json
+      jobs.txt
+      processes.txt
+      session.txt
+      signatures.txt
+    );
+    my %allowed = map { $_ => 1 } @allowlist;
+    my $stage_root = $stage_dir;
+    $stage_root =~ s{/shareable$}{};
+    mkdir($stage_root, 0700) or exit 1;
+    mkdir($stage_dir, 0700) or exit 1;
+    my @staged;
+    for my $name (@allowlist) {
+      my $src = "$safe_dir/$name";
+      next unless -e $src || -l $src;
+      exit 1 if -l $src || !-f $src;
+      my $dst = "$stage_dir/$name";
+      File::Copy::copy($src, $dst) or exit 1;
+      push @staged, $name;
+    }
+    my %have = map { $_ => 1 } @staged;
+    for my $req (@required) {
       exit 1 unless $have{$req};
     }
-    @rels = sort @rels;
+    @staged = sort @staged;
     open(my $fh, ">", $out_file) or exit 1;
-    for my $r (@rels) { print $fh "$r\n" or exit 1; }
+    for my $r (@staged) { print $fh "$r\n" or exit 1; }
     close($fh) or exit 1;
-  ' -- "$safe" "$expected_list"; then
+  ' -- "$safe" "$zip_stage_dir" "$expected_list"; then
     pkg_stage="freeze-expected"
-  elif ! run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_DITTO_BIN:-/usr/bin/ditto}" --norsrc --noextattr -c -k --keepParent "$safe" "$zip_tmp"; then
+  elif ! run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_DITTO_BIN:-/usr/bin/ditto}" --norsrc --noextattr -c -k --keepParent "$zip_stage_dir" "$zip_tmp"; then
     pkg_stage="create-zip"
   elif ! run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -tq "$zip_tmp"; then
     pkg_stage="verify-zip"
@@ -1508,9 +1587,10 @@ NOTE
       next if $e eq "";
       exit 1 if $seen{$e}++; # reject duplicate ZIP entries
       if ($e =~ m{/$}) {
-        exit 1 unless $e eq "shareable/" || $e =~ m{^shareable/[^/]+/$};
+        exit 1 unless $e eq "shareable/";
         next;
       }
+      exit 1 unless $e =~ m{^shareable/[^/]+$};
       push @files, $e;
     }
     @files = sort @files;
@@ -1529,7 +1609,7 @@ NOTE
         pkg_stage="extract-zip-member"
         break
       fi
-      if ! run_packaging_step_bounded "$pkg_dl_ms" /usr/bin/cmp -s "$extracted_tmp" "$safe/$rel_entry"; then
+      if ! run_packaging_step_bounded "$pkg_dl_ms" /usr/bin/cmp -s "$extracted_tmp" "$zip_stage_dir/$rel_entry"; then
         pkg_stage="verify-zip-bytes"
         break
       fi
@@ -1540,6 +1620,7 @@ NOTE
       fi
     fi
   fi
+  /bin/rm -rf "$zip_stage_root"
   /bin/rm -f "$expected_list" "$members_raw" "$extracted_tmp"
   # B15-20: Drain any lingering captures AFTER packaging too, recording outside frozen shareable/.
   drain_unresolved_captures "$raw/packaging-survivors.txt" ""
@@ -1636,7 +1717,23 @@ while true; do
       CAPTURE_BUDGET_SEC="$rem_sec" capture_stdout_only "sample-$sample-$domain-$job" "${FLUX_LAUNCHCTL_BIN:-/bin/launchctl}" print "$domain/$uid/com.xykong.Markdown-sparkle-$job" || job_rc=$?
       if [ "$job_rc" -eq 0 ] && [ "$(/usr/bin/stat -f %z "$raw/sample-$sample-$domain-$job.txt")" -lt 32768 ]; then
         /usr/bin/awk -v sample="$sample" -v domain="$domain" -v job="$job" '
-          $1 == "state" && $2 == "=" && $3 ~ /^(running|waiting|exited|spawn|not|pending)$/ { print "sample=" sample " domain=" domain " job=" job " state=" $3 }
+          $1 == "state" && $2 == "=" {
+            raw = $0
+            sub(/^[[:space:]]*state[[:space:]]*=[[:space:]]*/, "", raw)
+            sub(/[[:space:]]+$/, "", raw)
+            gsub(/[[:space:]]+/, " ", raw)
+            norm = "unknown"
+            if (raw == "running") norm = "running"
+            else if (raw == "waiting") norm = "waiting"
+            else if (raw == "exited") norm = "exited"
+            else if (raw == "not running") norm = "not_running"
+            else if (raw == "spawn scheduled") norm = "spawn_scheduled"
+            else if (raw == "pending") norm = "pending"
+            else if (raw == "pending spawn") norm = "pending_spawn"
+            else if (raw == "active") norm = "active"
+            else if (raw == "inactive") norm = "inactive"
+            print "sample=" sample " domain=" domain " job=" job " state=" norm
+          }
           $1 == "pid" && $2 == "=" && $3 ~ /^[0-9]+$/ { print $3 >> pids; print "sample=" sample " domain=" domain " job=" job " pid=" $3 }
           $1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=" && $5 ~ /^-?[0-9]+$/ { print "sample=" sample " domain=" domain " job=" job " lastExit=" $5 }
         ' pids="$raw/pids.txt" "$raw/sample-$sample-$domain-$job.txt" >> "$safe/jobs.txt"

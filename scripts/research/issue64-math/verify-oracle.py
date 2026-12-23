@@ -63,9 +63,19 @@ def parse_aux_newlabels(aux_text: str, filename: str) -> dict[str, str]:
     return labels
 
 
+MATHML_NS = 'http://www.w3.org/1998/Math/MathML'
+MATHML_PREFIX = f'{{{MATHML_NS}}}'
+
+
 def normalize_mathml_tree(elem: ET.Element):
-    """B22-64: Build an exact ordered normalized MathML tree preserving arity and operand order."""
-    tag = elem.tag.split('}', 1)[-1] if '}' in elem.tag else elem.tag
+    """B22-64 & B23-48: Build an exact ordered normalized MathML tree preserving arity, operand
+    order, AND verifying the exact expanded MathML namespace `{http://www.w3.org/1998/Math/MathML}`
+    on EVERY element recursively (rejecting namespace resets and foreign-namespace descendants)."""
+    require(
+        elem.tag.startswith(MATHML_PREFIX) and len(elem.tag) > len(MATHML_PREFIX),
+        f'Element is not in MathML namespace {MATHML_NS!r}: {elem.tag!r}',
+    )
+    tag = elem.tag[len(MATHML_PREFIX):]
     children = [normalize_mathml_tree(child) for child in list(elem)]
     text = (elem.text or '').strip()
     if children:
@@ -74,54 +84,61 @@ def normalize_mathml_tree(elem: ET.Element):
         for child in list(elem):
             tail = (child.tail or '').strip()
             require(not tail, f'Unexpected trailing text {tail!r} inside MathML <{tag}>')
-        return (tag, '', children)
-    return (tag, text, [])
+        return (elem.tag, '', children)
+    return (elem.tag, text, [])
 
 
 EXPECTED_M13_TREE = (
-    'math',
+    f'{MATHML_PREFIX}math',
     '',
     [
         (
-            'mrow',
+            f'{MATHML_PREFIX}mrow',
             '',
             [
-                ('msup', '', [('mi', 'x', []), ('mn', '2', [])]),
-                ('mo', '+', []),
-                ('msup', '', [('mi', 'y', []), ('mn', '2', [])]),
-                ('mo', '=', []),
-                ('msup', '', [('mi', 'z', []), ('mn', '2', [])]),
+                (f'{MATHML_PREFIX}msup', '', [(f'{MATHML_PREFIX}mi', 'x', []), (f'{MATHML_PREFIX}mn', '2', [])]),
+                (f'{MATHML_PREFIX}mo', '+', []),
+                (f'{MATHML_PREFIX}msup', '', [(f'{MATHML_PREFIX}mi', 'y', []), (f'{MATHML_PREFIX}mn', '2', [])]),
+                (f'{MATHML_PREFIX}mo', '=', []),
+                (f'{MATHML_PREFIX}msup', '', [(f'{MATHML_PREFIX}mi', 'z', []), (f'{MATHML_PREFIX}mn', '2', [])]),
             ],
         )
     ],
 )
 
+
 project = Path(__file__).resolve().parents[3]
-oracle = Path(sys.argv[1])
-manifest = json.loads((project / 'docs/research/issue64/oracle/manifest.json').read_text())
-for filename, expected in [('reference', manifest['labelsExpected']),
-                           ('identities', manifest['identityLabelsExpected'])]:
-    labels = parse_aux_newlabels((oracle / (filename + '.aux')).read_text(), filename)
-    require(labels == expected, f'{filename}.aux labels mismatch: {labels!r}')
-    log = (oracle / (filename + '.log')).read_text()
-    # B21-30 & B22-63: Require job-specific `Output written on <filename>.pdf` confirmation
-    # (never accepting transcript-only logs or swapped job logs) AND zero fatal TeX errors/warnings!
-    require(bool(log.strip()), f'{filename}.log is empty')
-    output_re = re.compile(rf'(?m)^Output written on\s+(?:\./)?{re.escape(filename)}\.pdf\b')
-    require(
-        bool(output_re.search(log)),
-        f'{filename}.log missing job-specific PDF output confirmation ("Output written on {filename}.pdf")',
-    )
-    require(
-        not re.search(
-            r'(?m)(?:^!\s+|Emergency stop\.|Fatal error|LaTeX Error:|Undefined control sequence|No pages of output\.|Missing character|LaTeX Warning:|Overfull|Underfull)',
-            log,
-        ),
-        f'{filename}.log contains TeX warnings/errors',
-    )
-cases = json.loads((project / 'docs/research/issue64/math-cases.json').read_text())
-root = ET.fromstring(next(case['tex'] for case in cases if case['id'] == 'M13'))
-require(root.tag == '{http://www.w3.org/1998/Math/MathML}math', f'Unexpected M13 MathML root tag: {root.tag!r}')
-actual_tree = normalize_mathml_tree(root)
-require(actual_tree == EXPECTED_M13_TREE, f'Unexpected M13 MathML ordered tree: {actual_tree!r}')
-print('Independent TeX labels/log and original MathML structure passed.')
+
+
+def verify_oracle(oracle: Path) -> None:
+    manifest = json.loads((project / 'docs/research/issue64/oracle/manifest.json').read_text())
+    for filename, expected in [('reference', manifest['labelsExpected']),
+                               ('identities', manifest['identityLabelsExpected'])]:
+        labels = parse_aux_newlabels((oracle / (filename + '.aux')).read_text(), filename)
+        require(labels == expected, f'{filename}.aux labels mismatch: {labels!r}')
+        log = (oracle / (filename + '.log')).read_text()
+        # B21-30 & B22-63: Require job-specific `Output written on <filename>.pdf` confirmation
+        # (never accepting transcript-only logs or swapped job logs) AND zero fatal TeX errors/warnings!
+        require(bool(log.strip()), f'{filename}.log is empty')
+        output_re = re.compile(rf'(?m)^Output written on\s+(?:\./)?{re.escape(filename)}\.pdf\b')
+        require(
+            bool(output_re.search(log)),
+            f'{filename}.log missing job-specific PDF output confirmation ("Output written on {filename}.pdf")',
+        )
+        require(
+            not re.search(
+                r'(?m)(?:^!\s+|Emergency stop\.|Fatal error|LaTeX Error:|Undefined control sequence|No pages of output\.|Missing character|LaTeX Warning:|Overfull|Underfull)',
+                log,
+            ),
+            f'{filename}.log contains TeX warnings/errors',
+        )
+    cases = json.loads((project / 'docs/research/issue64/math-cases.json').read_text())
+    root = ET.fromstring(next(case['tex'] for case in cases if case['id'] == 'M13'))
+    require(root.tag == f'{MATHML_PREFIX}math', f'Unexpected M13 MathML root tag: {root.tag!r}')
+    actual_tree = normalize_mathml_tree(root)
+    require(actual_tree == EXPECTED_M13_TREE, f'Unexpected M13 MathML ordered tree: {actual_tree!r}')
+    print('Independent TeX labels/log and original MathML structure passed.')
+
+
+if __name__ == '__main__':
+    verify_oracle(Path(sys.argv[1]))

@@ -254,10 +254,29 @@ with (out / 'monitor.log').open('w') as log:
             except Exception:
                 return ''
 
+        def _quiesce_pgid(probe_pgid: int) -> None:
+            if probe_pgid <= 0 or probe_pgid == os.getpgid(0):
+                return
+            try:
+                os.killpg(probe_pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            grace_dl = time.monotonic() + 1.0
+            while time.monotonic() < grace_dl and _group_alive(probe_pgid):
+                time.sleep(0.05)
+            if _group_alive(probe_pgid):
+                try:
+                    os.killpg(probe_pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                kill_dl = time.monotonic() + 2.0
+                while time.monotonic() < kill_dl and _group_alive(probe_pgid):
+                    time.sleep(0.05)
+
         def _cleanup_verified_probe_group(mon_pid: int, monitor_exited: bool) -> None:
-            # B19-22 & B20-18: Consult probe-launch.json (published immediately after Popen, even
-            # before process_lstart completes) and process-identity.json; verify identity for BOTH
-            # live/suspended monitor AND abruptly exited monitor (where probe was reparented to PID 1)!
+            # B19-22, B20-18 & B23-46: Consult probe-launch.json and process-identity.json; verify
+            # identity for BOTH watcher (`probePid`/`probePgid`) AND separate worker group
+            # (`workerPid`/`workerPgid`) across live/suspended AND abruptly exited monitor states!
             for rec_file in (out / 'probe-launch.json', out / 'process-identity.json'):
                 if not rec_file.exists():
                     continue
@@ -267,6 +286,10 @@ with (out / 'monitor.log').open('w') as log:
                     probe_pgid = int(saved.get('probePgid') or probe_pid)
                     probe_start = normalize_lstart(saved.get('probeStartedAt'))
                     probe_exec = str(saved.get('probeExecutable') or '').strip()
+                    raw_worker_pid = saved.get('workerPid')
+                    worker_pid = int(raw_worker_pid) if raw_worker_pid is not None else None
+                    worker_pgid = int(saved.get('workerPgid') or worker_pid) if worker_pid is not None else None
+                    worker_start = normalize_lstart(saved.get('workerStartedAt'))
                     rec_monitor_pid = saved.get('monitorPid')
                     monitor_matches = (rec_monitor_pid is None) or (int(rec_monitor_pid) == mon_pid)
                     if not (monitor_matches and probe_pgid > 0 and probe_pgid != os.getpgid(0)):
@@ -274,40 +297,45 @@ with (out / 'monitor.log').open('w') as log:
                     cur_ppid = process_ppid(probe_pid)
                     cur_pgid = _process_pgid(probe_pid)
                     cur_lstart = process_lstart(probe_pid)
-                    identity_ok = False
+                    watcher_ok = False
                     if probe_start:
-                        # Standard verified case: lstart matches AND either monitor still owns probe
-                        # OR monitor exited abruptly and probe was reparented to init/launchd (ppid==1)
-                        # while remaining leader of probe_pgid!
                         if cur_lstart == probe_start and (
                             cur_ppid == mon_pid
                             or (monitor_exited and cur_ppid == 1 and cur_pgid == probe_pgid)
                         ):
-                            identity_ok = True
+                            watcher_ok = True
                     elif not monitor_exited and cur_ppid == mon_pid and cur_pgid == probe_pgid:
-                        # Monitor suspended/stalled right after Popen BEFORE process_lstart returned:
-                        # live child directly parented by our suspended monitor with exact probe_pgid!
                         if not probe_exec:
-                            identity_ok = True
+                            watcher_ok = True
                         else:
                             cmd = _process_command(probe_pid)
-                            identity_ok = (probe_exec in cmd) or (Path(probe_exec).name in cmd)
-                    if identity_ok:
-                        try:
-                            os.killpg(probe_pgid, signal.SIGTERM)
-                        except ProcessLookupError:
-                            pass
-                        grace_dl = time.monotonic() + 1.0
-                        while time.monotonic() < grace_dl and _group_alive(probe_pgid):
-                            time.sleep(0.05)
-                        if _group_alive(probe_pgid):
-                            try:
-                                os.killpg(probe_pgid, signal.SIGKILL)
-                            except ProcessLookupError:
-                                pass
-                            kill_dl = time.monotonic() + 2.0
-                            while time.monotonic() < kill_dl and _group_alive(probe_pgid):
-                                time.sleep(0.05)
+                            watcher_ok = (probe_exec in cmd) or (Path(probe_exec).name in cmd)
+
+                    worker_ok = False
+                    if worker_pid is not None and worker_pgid is not None and worker_pgid > 0 and worker_pgid != os.getpgid(0):
+                        w_ppid = process_ppid(worker_pid)
+                        w_pgid = _process_pgid(worker_pid)
+                        w_lstart = process_lstart(worker_pid)
+                        if worker_start:
+                            if w_lstart == worker_start and w_pgid == worker_pgid and (
+                                w_ppid == probe_pid or w_ppid == 1
+                            ):
+                                worker_ok = True
+                        elif watcher_ok and w_ppid == probe_pid and w_pgid == worker_pgid:
+                            if not probe_exec:
+                                worker_ok = True
+                            else:
+                                w_cmd = _process_command(worker_pid)
+                                worker_ok = (probe_exec in w_cmd) or (Path(probe_exec).name in w_cmd)
+
+                    cleaned_any = False
+                    if worker_ok and worker_pgid is not None:
+                        _quiesce_pgid(worker_pgid)
+                        cleaned_any = True
+                    if watcher_ok:
+                        _quiesce_pgid(probe_pgid)
+                        cleaned_any = True
+                    if cleaned_any:
                         break
                 except (OSError, KeyError, TypeError, ValueError):
                     pass

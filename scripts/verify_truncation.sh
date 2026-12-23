@@ -265,14 +265,13 @@ safe_stop_owned() {
     return 1
 }
 
-# B17-08: Supervise background helpers (qlmanage / log stream) in a direct child-owning PGID
-# supervisor with an explicit stop-file channel AND an independent monotonic lifetime ceiling so
-# stopping & reaping works even when initial `ps` identity probes return empty, while NEVER signaling
-# a reused PID!
+# B17-08, B23-32: Supervise background helpers (qlmanage / log stream) in a direct child-owning PGID
+# supervisor with an explicit stop-file channel, a pipe gate that starts the deadline and publishes
+# bounded worker ownership BEFORE releasing the child to exec, and an independent monotonic ceiling!
 start_supervised_child() {
     local stop_file=$1 max_life_sec=$2 out_file=$3 err_file=$4
     shift 4
-    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl -e '
         my ($stop_file, $max_life, $out_file, $err_file, $ps_bin, @cmd) = @ARGV;
         $max_life = 20 unless defined $max_life && $max_life =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $max_life > 0;
         my $orig_ppid = getppid();
@@ -280,32 +279,78 @@ start_supervised_child() {
         $SIG{TERM} = sub { $stop_req = 1; };
         $SIG{INT}  = sub { $stop_req = 1; };
         $SIG{HUP}  = sub { $stop_req = 1; };
+        my $group_alive = sub {
+            my ($pg) = @_;
+            $! = 0;
+            return kill(0, -$pg) > 0 || $! == POSIX::EPERM;
+        };
+        # B23-32: Start the monotonic lifetime deadline BEFORE fork/identity probe and gate worker exec!
+        my $dl = clock_gettime(CLOCK_MONOTONIC) + $max_life;
+        pipe(my $gate_r, my $gate_w) or exit 1;
         my $cpid = fork();
         exit 1 unless defined $cpid;
         if ($cpid == 0) {
+            close($gate_w);
             POSIX::setpgid(0, 0);
+            my $buf = "";
+            my $nr = POSIX::read(fileno($gate_r), $buf, 1);
+            close($gate_r);
+            exit 126 if !defined($nr) || $nr != 1 || $buf ne "G";
             open(STDIN, "<", "/dev/null");
             open(STDOUT, ">", $out_file) or exit 127;
             open(STDERR, ">", $err_file) or exit 127;
             exec { $cmd[0] } @cmd;
             exit 127;
         }
+        close($gate_r);
         POSIX::setpgid($cpid, $cpid);
-        # B22-47: Record worker PGID + verified lstart for independent bounded cleanup if supervisor dies,
-        # and emit a quiescence receipt ONLY after confirming full leader reaping + group quiescence!
+        # B22-47 & B23-32: Bounded worker lstart probe + durable .worker ownership write BEFORE opening gate!
         my $worker_file = $stop_file . ".worker";
         my $quiesced_file = $stop_file . ".quiesced";
         my $wlstart = "";
-        if (open(my $pfh, "-|", $ps_bin, "-p", $cpid, "-o", "lstart=")) {
-            local $/ = undef;
-            $wlstart = <$pfh> // "";
-            close($pfh);
-            $wlstart =~ s/^\s+|\s+$//g;
-            $wlstart =~ s/\s+/ /g;
-        }
-        if (open(my $wfh, ">", $worker_file)) {
-            print $wfh "$cpid|$wlstart\n";
-            close($wfh);
+        my $probe_rem = $dl - clock_gettime(CLOCK_MONOTONIC);
+        if ($probe_rem > 0 && !$stop_req && !-e $stop_file && getppid() == $orig_ppid) {
+            my $probe_budget = $probe_rem < 0.4 ? $probe_rem : 0.4;
+            if (pipe(my $pr, my $pw)) {
+                my $pp = fork();
+                if (defined $pp && $pp == 0) {
+                    close($pr); close($gate_w); POSIX::setpgid(0, 0);
+                    open(STDOUT, ">&", $pw) or exit 127; open(STDERR, ">", "/dev/null");
+                    exec { $ps_bin } ($ps_bin, "-p", $cpid, "-o", "lstart="); exit 127;
+                }
+                close($pw);
+                if (defined $pp) {
+                    POSIX::setpgid($pp, $pp);
+                    my $fl = fcntl($pr, F_GETFL, 0); fcntl($pr, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
+                    my $pdl = clock_gettime(CLOCK_MONOTONIC) + $probe_budget;
+                    my ($preaped, $peof, $pout, $pst) = (0, 0, "", 1 << 8);
+                    while ((!$preaped || !$peof) && clock_gettime(CLOCK_MONOTONIC) < $pdl && !$stop_req && !-e $stop_file) {
+                        if (!$peof) {
+                            my $rin = ""; vec($rin, fileno($pr), 1) = 1;
+                            if (select($rin, undef, undef, 0.02) > 0) {
+                                my $b = ""; my $n = sysread($pr, $b, 256);
+                                if (!defined $n || $n == 0) { $peof = 1; } else { $pout .= $b; }
+                            }
+                        } else { sleep 0.01; }
+                        if (!$preaped) { my $w2 = waitpid($pp, WNOHANG); if ($w2 == $pp) { $pst = $?; $preaped = 1; } elsif ($w2 < 0) { $preaped = 1; } }
+                    }
+                    close($pr);
+                    if (!$preaped || $group_alive->($pp)) {
+                        kill("KILL", -$pp); kill("KILL", $pp) if !$preaped;
+                        my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.3;
+                        while ((!$preaped || $group_alive->($pp)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                            if (!$preaped) { my $w2 = waitpid($pp, WNOHANG); if ($w2 == $pp || $w2 < 0) { $preaped = 1; } }
+                            last if $preaped && !$group_alive->($pp);
+                            sleep 0.01;
+                        }
+                    }
+                    if ($preaped && $peof && $pst == 0) {
+                        $pout =~ s/^\s+|\s+$//g; $pout =~ s/\s+/ /g; $wlstart = $pout;
+                    }
+                } else {
+                    close($pr);
+                }
+            }
         }
         my $write_quiesced = sub {
             if (open(my $qfh, ">", $quiesced_file)) {
@@ -313,7 +358,38 @@ start_supervised_child() {
                 close($qfh);
             }
         };
-        my $dl = clock_gettime(CLOCK_MONOTONIC) + $max_life;
+        if (open(my $wfh, ">", $worker_file)) {
+            print $wfh "$cpid|$wlstart\n";
+            close($wfh);
+        }
+        my $abort_pre_gate = sub {
+            my ($exit_code) = @_;
+            close($gate_w);
+            kill("KILL", -$cpid); kill("KILL", $cpid);
+            my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+            my $r_done = 0;
+            while (clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                if (!$r_done) { my $wp = waitpid($cpid, WNOHANG); if ($wp == $cpid || $wp < 0) { $r_done = 1; } }
+                last if $r_done && !$group_alive->($cpid);
+                sleep 0.02;
+            }
+            if ($r_done && !$group_alive->($cpid)) {
+                $write_quiesced->();
+                exit $exit_code;
+            }
+            exit 125;
+        };
+        if ($stop_req || -e $stop_file || getppid() != $orig_ppid) {
+            $abort_pre_gate->(-e $stop_file ? 0 : 143);
+        }
+        if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+            $abort_pre_gate->(124);
+        }
+        my $nw = POSIX::write(fileno($gate_w), "G", 1);
+        close($gate_w);
+        if (!defined($nw) || $nw != 1) {
+            $abort_pre_gate->(125);
+        }
         my ($reaped, $st, $stopped_clean, $timed_out) = (0, 0, 0, 0);
         while (!$reaped) {
             my $wp = waitpid($cpid, WNOHANG);
@@ -389,7 +465,11 @@ start_supervised_child() {
     ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "${PS_BIN:-/bin/ps}" "$@" </dev/null >/dev/null 2>&1 &
 }
 
-# B22-47: Bounded verified worker-group cleanup used when a supervisor died without writing .quiesced.
+# B22-47 & B23-34: Bounded verified worker-group cleanup used when a supervisor died without
+# writing .quiesced. Establishes ownership of PGID via recorded lstart (or confirms group already
+# empty), then tracks process-group liveness (`kill(0, -$wpid)`) SEPARATELY from leader lstart so
+# a TERM-sensitive leader leaving a TERM-ignoring child STILL escalates to SIGKILL against `-$wpid`
+# and returns nonzero whenever group emptiness or ownership cannot be confirmed!
 cleanup_recorded_worker_group() {
     local worker_file="$1"
     [ -f "$worker_file" ] || return 1
@@ -397,28 +477,50 @@ cleanup_recorded_worker_group() {
     rec=$(cat "$worker_file" 2>/dev/null || true)
     wpid="${rec%%|*}"
     wlstart="${rec#*|}"
-    [[ "$wpid" =~ ^[0-9]+$ ]] && [ -n "$wlstart" ] || return 1
-    cur_lstart=$(pid_lstart "$wpid" 400)
-    if [ -n "$cur_lstart" ] && [ "$cur_lstart" = "$wlstart" ]; then
-        kill -TERM -- "-$wpid" 2>/dev/null || kill -TERM "$wpid" 2>/dev/null || true
-        sleep 0.3
-        cur_lstart=$(pid_lstart "$wpid" 400)
-        if [ -n "$cur_lstart" ] && [ "$cur_lstart" = "$wlstart" ]; then
-            kill -KILL -- "-$wpid" 2>/dev/null || kill -KILL "$wpid" 2>/dev/null || true
-            sleep 0.2
-        fi
+    [[ "$wpid" =~ ^[0-9]+$ ]] || return 1
+    # Check if group is already empty first:
+    if /usr/bin/perl -MPOSIX=:errno_h -e 'my $pg = shift; $! = 0; exit((kill(0, -$pg) > 0 || $! == POSIX::EPERM) ? 1 : 0);' -- "$wpid"; then
+        return 0
     fi
-    return 0
+    if [ -z "$wlstart" ]; then
+        echo "⚠️  Worker group pgid=$wpid is still alive without recorded lstart; ownership unverified (retaining evidence)." >&2
+        return 1
+    fi
+    cur_lstart=$(pid_lstart "$wpid" 400)
+    if [ -z "$cur_lstart" ] || [ "$cur_lstart" != "$wlstart" ]; then
+        echo "⚠️  Worker group pgid=$wpid is still alive but leader identity did not match recorded lstart; ownership unverified (retaining evidence)." >&2
+        return 1
+    fi
+    # Leader identity verified -> we own process group -$wpid! Send TERM, then check GROUP liveness
+    # independently of whether the leader exited on TERM, escalating to SIGKILL on -$wpid if needed!
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
+        my ($pg) = @ARGV;
+        my $alive = sub {
+            $! = 0;
+            return kill(0, -$pg) > 0 || $! == POSIX::EPERM;
+        };
+        kill("TERM", -$pg); kill("TERM", $pg);
+        my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+        while ($alive->() && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
+        if ($alive->()) {
+            kill("KILL", -$pg); kill("KILL", $pg);
+            my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.5;
+            while ($alive->() && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
+        }
+        exit($alive->() ? 1 : 0);
+    ' -- "$wpid"
 }
 
 QL_STOP_FILE="$WORK_DIR/ql.stop"
 LOG_STOP_FILE="$WORK_DIR/log.stop"
+UNRESOLVED_CLEANUP=0
 
 cleanup() {
+    local code=$?
     set +e
-    # B13-33 & B17-08: Signal supervised helpers via their private stop-file channels FIRST
-    # (independent of `ps` identity lookup!), then reap with bounded waits and fall back to
-    # verified safe_stop_owned only when lstart matches!
+    # B13-33, B17-08, B23-33, B23-34: Signal supervised helpers via their private stop-file channels
+    # FIRST, reap with bounded waits, AND ALWAYS check BOTH ql and log quiescence receipts
+    # independently of whether QL_PID / LOG_PID was cleared! Retain $WORK_DIR if any group remains unresolved!
     if [ -n "$QL_PID" ]; then
         : > "$QL_STOP_FILE" 2>/dev/null || true
         wait_bounded "$QL_PID" 15 || true
@@ -429,13 +531,20 @@ cleanup() {
             if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
                 QL_PID=""; QL_LSTART=""
             else
+                UNRESOLVED_CLEANUP=1
                 echo "⚠️  qlmanage (pid=$QL_PID) did not exit after trap cleanup." >&2
             fi
         else
+            UNRESOLVED_CLEANUP=1
             echo "⚠️  qlmanage (pid=$QL_PID) remains alive with unverified identity; not signaling mismatched PID." >&2
         fi
-        if [ ! -f "${QL_STOP_FILE}.quiesced" ]; then
-            cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || true
+    fi
+    if [ -f "${QL_STOP_FILE}.worker" ] && [ ! -f "${QL_STOP_FILE}.quiesced" ]; then
+        if cleanup_recorded_worker_group "${QL_STOP_FILE}.worker"; then
+            printf 'quiesced=true\n' > "${QL_STOP_FILE}.quiesced" 2>/dev/null || true
+        else
+            UNRESOLVED_CLEANUP=1
+            echo "⚠️  qlmanage worker group could not be confirmed quiescent (unresolved cleanup); retaining $WORK_DIR." >&2
         fi
     fi
     if [ -n "$LOG_PID" ]; then
@@ -448,16 +557,28 @@ cleanup() {
             if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
                 LOG_PID=""; LOG_LSTART=""
             else
+                UNRESOLVED_CLEANUP=1
                 echo "⚠️  log stream (pid=$LOG_PID) did not exit after trap cleanup." >&2
             fi
         else
+            UNRESOLVED_CLEANUP=1
             echo "⚠️  log stream (pid=$LOG_PID) remains alive with unverified identity; not signaling mismatched PID." >&2
         fi
-        if [ ! -f "${LOG_STOP_FILE}.quiesced" ]; then
-            cleanup_recorded_worker_group "${LOG_STOP_FILE}.worker" || true
+    fi
+    if [ -f "${LOG_STOP_FILE}.worker" ] && [ ! -f "${LOG_STOP_FILE}.quiesced" ]; then
+        if cleanup_recorded_worker_group "${LOG_STOP_FILE}.worker"; then
+            printf 'quiesced=true\n' > "${LOG_STOP_FILE}.quiesced" 2>/dev/null || true
+        else
+            UNRESOLVED_CLEANUP=1
+            echo "⚠️  log stream worker group could not be confirmed quiescent (unresolved cleanup); retaining $WORK_DIR." >&2
         fi
     fi
-    [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ] && rm -rf "$WORK_DIR"
+    if [ "$UNRESOLVED_CLEANUP" -eq 0 ] && [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR"
+    fi
+    if [ "$UNRESOLVED_CLEANUP" -ne 0 ] && [ "$code" -eq 0 ]; then
+        exit 125
+    fi
 }
 trap cleanup EXIT
 
@@ -559,6 +680,10 @@ fi
 LOG_RC="$WAIT_EXIT_CODE"
 LOG_PID=""
 LOG_LSTART=""
+if [ ! -f "${LOG_STOP_FILE}.quiesced" ]; then
+    echo "❌ Log stream supervisor terminated without verified worker shutdown receipt (rc=$LOG_RC, unresolved cleanup)." >&2
+    exit 1
+fi
 if [ "$LOG_RC" -ne 0 ]; then
     echo "❌ Log capture failed (rc=$LOG_RC): $(cat "$LOG_ERR" 2>/dev/null || true)" >&2
     exit 1

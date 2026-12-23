@@ -148,31 +148,48 @@ try:
             except OSError as exc:
                 return exc.errno != errno.ESRCH
 
-        def _quiesce_probe_group(proc, pgid: int, *, allow_grace: bool) -> bool:
-            """Reap leader AND confirm entire owned probe session/process group is quiescent (B16-15)."""
-            if allow_grace and _group_alive(pgid):
+        def _quiesce_probe_group(proc, pgid: int, *, worker_pgid: int | None = None, allow_grace: bool) -> bool:
+            """Reap leader AND confirm entire owned watcher + worker process groups are quiescent (B16-15, B23-46)."""
+            def _both_quiet() -> bool:
+                if proc.poll() is None or _group_alive(pgid):
+                    return False
+                if worker_pgid is not None and worker_pgid > 0 and _group_alive(worker_pgid):
+                    return False
+                return True
+
+            if allow_grace and not _both_quiet():
                 gd = time.monotonic() + 0.25
-                while time.monotonic() < gd and _group_alive(pgid):
+                while time.monotonic() < gd and not _both_quiet():
                     time.sleep(0.02)
-            if proc.poll() is not None and not _group_alive(pgid):
+            if _both_quiet():
                 return True
             try:
                 os.killpg(pgid, signal.SIGTERM)
             except ProcessLookupError:
                 pass
+            if worker_pgid is not None and worker_pgid > 0 and worker_pgid != pgid:
+                try:
+                    os.killpg(worker_pgid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
             td = time.monotonic() + 5.0
             while time.monotonic() < td:
-                if proc.poll() is not None and not _group_alive(pgid):
+                if _both_quiet():
                     return True
                 time.sleep(0.05)
-            if proc.poll() is None or _group_alive(pgid):
+            if not _both_quiet():
+                if worker_pgid is not None and worker_pgid > 0 and worker_pgid != pgid:
+                    try:
+                        os.killpg(worker_pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                 try:
                     os.killpg(pgid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 kd = time.monotonic() + 5.0
                 while time.monotonic() < kd:
-                    if proc.poll() is not None and not _group_alive(pgid):
+                    if _both_quiet():
                         return True
                     time.sleep(0.05)
             if proc.poll() is None:
@@ -180,20 +197,25 @@ try:
                     proc.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     pass
-            return proc.poll() is not None and not _group_alive(pgid)
+            return _both_quiet()
 
         monitor_life_w: int | None = None
+        worker_pid: int | None = None
+        worker_pgid: int | None = None
+        worker_started_at: str = ''
         try:
             lifetime_fd_raw = os.environ.get('FLUX_DRIVER_LIFETIME_FD', '').strip()
             lifetime_fd = int(lifetime_fd_raw) if lifetime_fd_raw.isdigit() else None
             probe_exec = str(Path(sys.argv[1]).resolve())
-            # B22-65: Establish a direct OS lifetime pipe from monitor-memory.py (and driver if set)
-            # into a lightweight probe-group trampoline so if monitor-memory.py dies abruptly during
-            # its very first process_lstart lookup (when probeStartedAt is still empty!), the probe's
-            # own session leader immediately observes EOF and drains its own process group without
-            # any caller ever signaling an unverified numeric PID!
+            # B22-65 & B23-46: Establish a direct OS lifetime pipe from monitor-memory.py (and driver if set)
+            # into an out-of-group watcher trampoline. The watcher spawns the actual probe in its OWN
+            # separate process group (`start_new_session=True` -> `child_pgid = child.pid`) and installs
+            # a safe SIGTERM handler, so signaling `-child_pgid` NEVER terminates the watcher before
+            # escalating TERM -> KILL against surviving children and grandchildren and verifying emptiness!
             monitor_life_r, monitor_life_w = os.pipe()
+            meta_r, meta_w = os.pipe()
             os.set_inheritable(monitor_life_r, True)
+            os.set_inheritable(meta_w, True)
             watch_fds = [monitor_life_r]
             if lifetime_fd is not None:
                 try:
@@ -201,53 +223,124 @@ try:
                     watch_fds.append(lifetime_fd)
                 except OSError:
                     pass
+            pass_fds = tuple(watch_fds + [meta_w])
             trampoline_code = (
                 "import os, select, signal, subprocess, sys, threading, time\n"
                 "fds = [int(x) for x in sys.argv[1].split(',') if x]\n"
-                "cmd = sys.argv[2:]\n"
-                "child = subprocess.Popen(cmd)\n"
+                "meta_w = int(sys.argv[2])\n"
+                "cmd = sys.argv[3:]\n"
+                "child = subprocess.Popen(cmd, start_new_session=True)\n"
+                "child_pgid = child.pid\n"
+                "try:\n"
+                "    os.write(meta_w, f'{child.pid}\\n'.encode('ascii'))\n"
+                "except OSError:\n"
+                "    pass\n"
+                "try:\n"
+                "    os.close(meta_w)\n"
+                "except OSError:\n"
+                "    pass\n"
                 "done = threading.Event()\n"
-                "def _kill_group():\n"
-                "    pgid = os.getpgrp()\n"
-                "    try: os.killpg(pgid, signal.SIGTERM)\n"
-                "    except OSError: pass\n"
-                "    dl = time.monotonic() + 0.5\n"
-                "    while time.monotonic() < dl and child.poll() is None: time.sleep(0.02)\n"
-                "    if child.poll() is None:\n"
-                "        try: os.killpg(pgid, signal.SIGKILL)\n"
+                "stop_req = threading.Event()\n"
+                "kill_lock = threading.Lock()\n"
+                "wake_r, wake_w = os.pipe()\n"
+                "def _grp_alive():\n"
+                "    try:\n"
+                "        os.killpg(child_pgid, 0)\n"
+                "        return True\n"
+                "    except ProcessLookupError:\n"
+                "        return False\n"
+                "    except PermissionError:\n"
+                "        return True\n"
+                "    except OSError:\n"
+                "        return False\n"
+                "def _kill_worker_group():\n"
+                "    with kill_lock:\n"
+                "        if child.poll() is not None and not _grp_alive():\n"
+                "            return True\n"
+                "        try: os.killpg(child_pgid, signal.SIGTERM)\n"
                 "        except OSError: pass\n"
+                "        dl = time.monotonic() + 0.5\n"
+                "        while time.monotonic() < dl and (child.poll() is None or _grp_alive()):\n"
+                "            time.sleep(0.02)\n"
+                "        if child.poll() is None or _grp_alive():\n"
+                "            try: os.killpg(child_pgid, signal.SIGKILL)\n"
+                "            except OSError: pass\n"
+                "            kdl = time.monotonic() + 2.0\n"
+                "            while time.monotonic() < kdl and (child.poll() is None or _grp_alive()):\n"
+                "                time.sleep(0.02)\n"
+                "        if child.poll() is None:\n"
+                "            try: child.wait(timeout=0.5)\n"
+                "            except Exception: pass\n"
+                "        return child.poll() is not None and not _grp_alive()\n"
+                "def _on_term(_signum, _frame):\n"
+                "    stop_req.set()\n"
+                "    try: os.write(wake_w, b'1')\n"
+                "    except OSError: pass\n"
+                "signal.signal(signal.SIGTERM, _on_term)\n"
                 "def _watch():\n"
+                "    sel_fds = fds + [wake_r]\n"
                 "    while not done.is_set():\n"
+                "        if stop_req.is_set():\n"
+                "            _kill_worker_group(); return\n"
                 "        try:\n"
-                "            r, _, _ = select.select(fds, [], [], 0.1)\n"
+                "            r, _, _ = select.select(sel_fds, [], [], 0.1)\n"
                 "        except OSError:\n"
-                "            _kill_group(); return\n"
+                "            stop_req.set(); _kill_worker_group(); return\n"
+                "        if wake_r in r:\n"
+                "            try: os.read(wake_r, 64)\n"
+                "            except OSError: pass\n"
+                "            if stop_req.is_set():\n"
+                "                _kill_worker_group(); return\n"
+                "            if done.is_set():\n"
+                "                return\n"
                 "        for fd in r:\n"
+                "            if fd == wake_r: continue\n"
                 "            try:\n"
                 "                if os.read(fd, 1) == b'':\n"
-                "                    _kill_group(); return\n"
+                "                    stop_req.set(); _kill_worker_group(); return\n"
                 "            except OSError:\n"
-                "                _kill_group(); return\n"
-                "threading.Thread(target=_watch, daemon=True).start()\n"
+                "                stop_req.set(); _kill_worker_group(); return\n"
+                "wt = threading.Thread(target=_watch, daemon=True)\n"
+                "wt.start()\n"
                 "rc = child.wait()\n"
+                "forced_descendant = False\n"
+                "if not stop_req.is_set() and _grp_alive():\n"
+                "    gd = time.monotonic() + 0.25\n"
+                "    while time.monotonic() < gd and _grp_alive(): time.sleep(0.02)\n"
+                "    if _grp_alive():\n"
+                "        forced_descendant = True\n"
+                "        _kill_worker_group()\n"
+                "elif stop_req.is_set():\n"
+                "    _kill_worker_group()\n"
                 "done.set()\n"
+                "try: os.write(wake_w, b'1')\n"
+                "except OSError: pass\n"
+                "wt.join(timeout=1.0)\n"
+                "for _wfd in (wake_r, wake_w):\n"
+                "    try: os.close(_wfd)\n"
+                "    except OSError: pass\n"
+                "if _grp_alive():\n"
+                "    _kill_worker_group()\n"
+                "if _grp_alive() or forced_descendant:\n"
+                "    sys.exit(125)\n"
                 "sys.exit(128 - rc if rc < 0 else rc)\n"
             )
             probe_cmd = [
                 sys.executable, '-c', trampoline_code,
                 ','.join(str(fd) for fd in watch_fds),
+                str(meta_w),
                 sys.argv[1], 'flux-renderer://bundle/index.html', str(bundle), str(workload),
                 str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), str(max_probe_seconds),
             ]
             in_launch_critical_section = True
             try:
-                # B16-15, B20-18 & B22-65: Launch probe under its death-watched session trampoline AND
-                # publish probe-launch.json IMMEDIATELY before process_lstart!
+                # B16-15, B20-18, B22-65 & B23-46: Launch probe under its out-of-group death-watched
+                # trampoline AND publish probe-launch.json IMMEDIATELY before process_lstart!
                 p = subprocess.Popen(
                     probe_cmd,
                     stdout=stdout, stderr=stderr, env=env,
                     start_new_session=True,
-                    pass_fds=tuple(watch_fds),
+                    pass_fds=pass_fds,
                 )
                 probe_pgid = p.pid
                 write_json_atomic(out / 'probe-launch.json', {
@@ -255,13 +348,43 @@ try:
                     'monitorPid': os.getpid(),
                     'probePid': p.pid,
                     'probePgid': probe_pgid,
+                    'workerPid': None,
+                    'workerPgid': None,
                     'probeExecutable': probe_exec,
                     'probeStartedAt': '',
+                    'workerStartedAt': '',
                 })
             finally:
                 in_launch_critical_section = False
+                for _fd in (monitor_life_r, meta_w):
+                    try:
+                        os.close(_fd)
+                    except OSError:
+                        pass
+            try:
+                import select as _meta_sel
+                meta_buf = b''
+                meta_dl = min(monitor_deadline, time.monotonic() + 2.0)
+                while time.monotonic() < meta_dl and b'\n' not in meta_buf:
+                    rem = max(0.01, meta_dl - time.monotonic())
+                    r_m, _, _ = _meta_sel.select([meta_r], [], [], min(0.05, rem))
+                    if not r_m:
+                        if p.poll() is not None:
+                            break
+                        continue
+                    chunk = os.read(meta_r, 64)
+                    if not chunk:
+                        break
+                    meta_buf += chunk
+                meta_txt = meta_buf.decode('ascii', errors='replace').strip().splitlines()
+                if meta_txt and meta_txt[0].strip().isdigit():
+                    worker_pid = int(meta_txt[0].strip())
+                    worker_pgid = worker_pid
+            except OSError:
+                pass
+            finally:
                 try:
-                    os.close(monitor_life_r)
+                    os.close(meta_r)
                 except OSError:
                     pass
             if deferred_signal is not None:
@@ -270,13 +393,20 @@ try:
             if remaining <= 0:
                 raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
             probe_started_at = process_lstart(p.pid, timeout=min(5.0, remaining))
+            if worker_pid is not None and p.poll() is None:
+                rem_w = monitor_deadline - time.monotonic()
+                if rem_w > 0:
+                    worker_started_at = process_lstart(worker_pid, timeout=min(5.0, rem_w))
             write_json_atomic(out / 'probe-launch.json', {
                 'runId': run_id,
                 'monitorPid': os.getpid(),
                 'probePid': p.pid,
                 'probePgid': probe_pgid,
+                'workerPid': worker_pid,
+                'workerPgid': worker_pgid,
                 'probeExecutable': probe_exec,
                 'probeStartedAt': probe_started_at,
+                'workerStartedAt': worker_started_at,
             })
             if monitor_deadline - time.monotonic() <= 0:
                 raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
@@ -378,15 +508,18 @@ try:
             if wait_remaining <= 0:
                 raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
             exit_code = p.wait(timeout=min(5.0, wait_remaining))
-            # B16-15: Verify entire owned probe session/process group is quiescent after normal leader exit!
-            if probe_pgid is not None and _group_alive(probe_pgid):
+            # B16-15 & B23-46: Verify BOTH watcher and worker process groups are quiescent after normal leader exit!
+            if (probe_pgid is not None and _group_alive(probe_pgid)) or (worker_pgid is not None and _group_alive(worker_pgid)):
                 gd = time.monotonic() + 0.25
-                while time.monotonic() < gd and _group_alive(probe_pgid):
+                while time.monotonic() < gd and (
+                    (probe_pgid is not None and _group_alive(probe_pgid))
+                    or (worker_pgid is not None and _group_alive(worker_pgid))
+                ):
                     time.sleep(0.02)
-                if _group_alive(probe_pgid):
-                    quiesced = _quiesce_probe_group(p, probe_pgid, allow_grace=False)
+                if (probe_pgid is not None and _group_alive(probe_pgid)) or (worker_pgid is not None and _group_alive(worker_pgid)):
+                    quiesced = _quiesce_probe_group(p, probe_pgid, worker_pgid=worker_pgid, allow_grace=False)
                     raise RuntimeError(
-                        f'Probe leader exited (rc={exit_code}) while descendant process group pgid={probe_pgid} remained running (groupQuiesced={quiesced})'
+                        f'Probe leader exited (rc={exit_code}) while descendant process group pgid={probe_pgid}/{worker_pgid} remained running (groupQuiesced={quiesced})'
                     )
             final_trace = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
             final_reported = web_content_pid(final_trace)
@@ -439,7 +572,7 @@ try:
                 monitor_life_w = None
             if p is not None:
                 if probe_pgid is not None:
-                    _quiesce_probe_group(p, probe_pgid, allow_grace=False)
+                    _quiesce_probe_group(p, probe_pgid, worker_pgid=worker_pgid, allow_grace=False)
                 elif p.poll() is None:
                     p.terminate()
                     try:

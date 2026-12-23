@@ -382,11 +382,14 @@ VERIFY_MOUNT=""
 VERIFY_DEV=""
 VERIFY_MOUNT=""
 
-# B12-35 & B13-18: Verify staged file identity AND SHA-256 still match the pre-attach snapshot
-# BEFORE atomic os.replace, and re-verify destination dev:ino after placement!
-python3 - "$TMP_DMG" "$DMG_OUTPUT" "$STAGED_DMG_SNAPSHOT" <<'PY_PUB_DMG'
-import hashlib, json, os, stat, sys
-src, dst, snap_raw = sys.argv[1:4]
+# B12-35, B13-18, B23-01: Verify staged file identity AND SHA-256 still match the pre-attach snapshot
+# BEFORE atomic os.replace, re-verify destination dev:ino after placement, and optionally emit
+# the verified SHA-256 + path to FLUX_DMG_DIGEST_OUT so release.sh pins the exact checked DMG!
+DMG_DIGEST_OUT="${FLUX_DMG_DIGEST_OUT:-}"
+python3 - "$TMP_DMG" "$DMG_OUTPUT" "$STAGED_DMG_SNAPSHOT" "$DMG_DIGEST_OUT" <<'PY_PUB_DMG'
+import hashlib, json, os, stat, sys, tempfile
+from pathlib import Path
+src, dst, snap_raw, digest_out = sys.argv[1:5]
 expected = json.loads(snap_raw)
 st_src = os.lstat(src)
 if not stat.S_ISREG(st_src.st_mode):
@@ -409,10 +412,31 @@ if (
     )
 if os.path.isdir(dst) and not os.path.islink(dst):
     sys.exit(f"❌ Refusing to publish DMG onto directory destination: {dst}")
+if digest_out:
+    dp = Path(digest_out)
+    if os.path.realpath(str(dp)) == os.path.realpath(dst):
+        sys.exit(f"❌ FLUX_DMG_DIGEST_OUT ({digest_out}) collides with DMG output path ({dst})")
 os.replace(src, dst)
 st_dst = os.lstat(dst)
 if not stat.S_ISREG(st_dst.st_mode) or (st_dst.st_dev, st_dst.st_ino) != (st_src.st_dev, st_src.st_ino):
     sys.exit(f"❌ Published DMG at {dst} does not match staged file identity")
+if digest_out:
+    dp = Path(digest_out)
+    dp.parent.mkdir(parents=True, exist_ok=True)
+    dfd, dtmp = tempfile.mkstemp(prefix=".dmg-sha.", suffix=".tmp", dir=str(dp.parent))
+    try:
+        payload = json.dumps({"dmg_path": dst, "sha256": actual_sha, "size": expected["size"]}, sort_keys=True) + "\n"
+        with os.fdopen(dfd, "w", encoding="utf-8") as dh:
+            dh.write(payload)
+            dh.flush()
+            os.fsync(dh.fileno())
+        os.replace(dtmp, dp)
+    except BaseException:
+        try:
+            os.unlink(dtmp)
+        except OSError:
+            pass
+        raise
 PY_PUB_DMG
 TMP_DMG=""
 rmdir "$TMP_DMG_STAGE_DIR" 2>/dev/null || true

@@ -208,11 +208,13 @@ def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stder
     global _defer_signals, _deferred_sig
     rem = remaining_budget()
     if rem <= 0:
-        return 124, '', 'shared remote release build deadline exceeded'
+        # B23-12: Return distinct status 126 when deadline expired BEFORE Popen starts so callers
+        # know zero subprocess was spawned (and can safely retire pre-launch dispatch intent!).
+        return 126, '', 'shared remote release build deadline exceeded before launch'
     stdout_target = subprocess.PIPE if capture_stdout else (sys.stderr if stream_to_stderr else subprocess.DEVNULL)
     stderr_target = subprocess.PIPE if capture_stdout else sys.stderr
-    # B19-18 & B22-18: Reset _deferred_sig BEFORE enabling deferral, and wrap Popen, unmasking,
-    # communicate, and ALL BaseException exits (including UnicodeDecodeError) in ONE ownership scope!
+    # B19-18, B22-18, B23-13: Reset _deferred_sig BEFORE enabling deferral, recompute remaining
+    # monotonic wait budget immediately AFTER Popen, and recheck deadline after child cleanup!
     proc: subprocess.Popen | None = None
     _deferred_sig = None
     _defer_signals = True
@@ -229,7 +231,14 @@ def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stder
             sig_hit = _deferred_sig
             _deferred_sig = None
             raise _InterruptedSignal(sig_hit)
-        out, err = proc.communicate(timeout=rem)
+        post_rem = remaining_budget()
+        if post_rem <= 0:
+            reaped = _terminate_and_reap_group(proc)
+            if not reaped:
+                sys.stderr.write(f'❌ Timed-out subprocess group pgid={proc.pid} could not be confirmed quiescent.\n')
+                return 125, '', 'subprocess group failed to terminate cleanly'
+            return 124, '', 'shared remote release build deadline exceeded during launch'
+        out, err = proc.communicate(timeout=post_rem)
         # B21-19: Always check process-group liveness AFTER leader exit (including inherited-stream
         # calls where communicate() returns while same-group descendants are still alive!), drain
         # surviving descendants with bounded TERM/KILL waits, and fail with 125 if unresolved.
@@ -245,6 +254,9 @@ def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stder
                         'and could not be confirmed quiescent.\n'
                     )
                     return 125, (out or ''), (err or '') + '\nsubprocess group left surviving descendants'
+        # B23-13: Reject completion observed past the absolute monotonic deadline!
+        if remaining_budget() <= 0:
+            return 124, (out or ''), (err or '') + '\nshared remote release build deadline exceeded'
         return proc.returncode, (out or ''), (err or '')
     except subprocess.TimeoutExpired:
         assert proc is not None
@@ -669,6 +681,16 @@ def _run_remote_build() -> None:
             '--repo', target_repo, '--ref', ref,
             '-f', f'dispatch_token={dispatch_token}',
         ])
+        if rc == 126:
+            # B23-12: Deadline expired BEFORE Popen started `gh` — zero remote dispatch happened!
+            # Atomically clear ONLY this identity's dispatching entry while preserving all sibling identities!
+            records.pop(cur_key, None)
+            _persist_partitioned_state(run_state_path, records)
+            sys.stderr.write(
+                f'❌ Remote release build deadline expired before dispatching workflow for {expected_commit[:12]}; '
+                'cleared unlaunched dispatch intent for this commit only.\n'
+            )
+            raise SystemExit(124)
         if rc == 124:
             sys.stderr.write(
                 f'❌ Timed out dispatching remote release build after {timeout_total:.1f}s '
@@ -824,31 +846,82 @@ def _run_remote_build() -> None:
             raise SystemExit(1)
 
         rc, _, _ = run_bounded([verify_script, '--expected-version', expected_version, str(staged_app_path)], capture_stdout=False, stream_to_stderr=True)
-        if rc == 124:
+        if rc in (124, 126):
             sys.stderr.write(f'❌ Timed out verifying remote release entitlements/signatures for run {run_id}; recorded resumable run at {run_state_path}.\n')
             raise SystemExit(124)
         if rc != 0:
             raise SystemExit(rc or 1)
+        # B23-13: Final monotonic deadline check immediately BEFORE promoting the extracted app!
+        if remaining_budget() <= 0:
+            sys.stderr.write(f'❌ Shared remote release build deadline exceeded after final verification for run {run_id}; preserving previous extraction.\n')
+            raise SystemExit(124)
 
-        # Publish the freshly verified extraction cleanly into build/remote-release-<run_id>,
-        # replacing any stale prior extraction directory without ever discarding the previous
-        # verified bundle on double failure (B22-16)!
+        # B23-14: Recover any previously interrupted two-rename promotion sidecar BEFORE promoting,
+        # and prefer atomic macOS renameatx_np(RENAME_SWAP) when replacing an existing output_dir!
+        # If fallback two-rename is used, persist the displaced previous path in a durable recovery
+        # sidecar and defer signals across both renames so SIGTERM NEVER leaves output_dir hidden!
+        import ctypes as _ctypes
         output_dir = build_root / f'remote-release-{run_id}'
+        promo_state_path = build_root / f'.remote-release-{run_id}.promotion.json'
+        if promo_state_path.is_file() and not promo_state_path.is_symlink():
+            try:
+                pstate = json.loads(promo_state_path.read_text(encoding='utf-8'))
+                prev_loc = Path(str(pstate.get('displaced_prev') or ''))
+                if not output_dir.exists() and not output_dir.is_symlink() and prev_loc.exists():
+                    os.replace(prev_loc, output_dir)
+                promo_state_path.unlink(missing_ok=True)
+                if prev_loc.parent.name.startswith(f'.remote-release-{run_id}-stale-'):
+                    shutil.rmtree(prev_loc.parent, ignore_errors=True)
+            except Exception:
+                pass
+
+        def _atomic_swap_dirs(src_dir: Path, dst_dir: Path) -> bool:
+            if os.environ.get('FLUX_TEST_DISABLE_RENAME_SWAP') == '1':
+                return False
+            try:
+                libc = _ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+                libc.renameatx_np.argtypes = [_ctypes.c_int, _ctypes.c_char_p, _ctypes.c_int, _ctypes.c_char_p, _ctypes.c_uint]
+                libc.renameatx_np.restype = _ctypes.c_int
+                return libc.renameatx_np(-2, os.fsencode(str(src_dir)), -2, os.fsencode(str(dst_dir)), 0x00000002) == 0
+            except Exception:
+                return False
+
+        global _defer_signals, _deferred_sig
         stale_dir: Path | None = None
         restored_prev = False
-        if output_dir.exists() or output_dir.is_symlink():
-            stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
-            stale_target = stale_dir / 'prev'
-            os.replace(output_dir, stale_target)
+        _deferred_sig = None
+        _defer_signals = True
         try:
-            os.replace(extract_dir, output_dir)
-            published_extract = True
+            if output_dir.exists() or output_dir.is_symlink():
+                if _atomic_swap_dirs(extract_dir, output_dir):
+                    published_extract = True
+                    # Old output_dir now lives at extract_dir and is cleaned up in finally!
+                    shutil.rmtree(extract_dir, ignore_errors=True)
+                else:
+                    stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
+                    stale_target = stale_dir / 'prev'
+                    atomic_write_json(promo_state_path, {
+                        'run_id': run_id,
+                        'output_dir': str(output_dir),
+                        'displaced_prev': str(stale_target),
+                    })
+                    os.replace(output_dir, stale_target)
+                    if os.environ.get('FLUX_TEST_REMOTE_PROMOTE_SIGNAL_AFTER_FIRST_RENAME') == '1':
+                        os.kill(os.getpid(), signal.SIGTERM)
+                    os.replace(extract_dir, output_dir)
+                    published_extract = True
+                    promo_state_path.unlink(missing_ok=True)
+            else:
+                os.replace(extract_dir, output_dir)
+                published_extract = True
         except BaseException:
             if stale_dir is not None and (stale_dir / 'prev').exists():
                 if not output_dir.exists() and not output_dir.is_symlink():
                     try:
                         os.replace(stale_dir / 'prev', output_dir)
                         restored_prev = output_dir.exists() and not (stale_dir / 'prev').exists()
+                        if restored_prev:
+                            promo_state_path.unlink(missing_ok=True)
                     except OSError as restore_exc:
                         sys.stderr.write(
                             f'⚠️  Failed to restore previous remote extraction to {output_dir} ({restore_exc}); '
@@ -861,8 +934,13 @@ def _run_remote_build() -> None:
                     )
             raise
         finally:
+            _defer_signals = False
             if stale_dir is not None and (published_extract or restored_prev):
                 shutil.rmtree(stale_dir, ignore_errors=True)
+        if _deferred_sig is not None:
+            sig_hit = _deferred_sig
+            _deferred_sig = None
+            raise _InterruptedSignal(sig_hit)
         print(str(output_dir / 'FluxMarkdown.app'))
     finally:
         shutil.rmtree(dl_dir, ignore_errors=True)

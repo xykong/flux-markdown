@@ -561,22 +561,50 @@ verify_remote_tag_matches_commit
 verify_remote_master_pushable_for_sparkle
 verify_github_repo_access
 
-# B22-25: Create a private immutable DMG snapshot verified against FROZEN_DMG_SHA256 and pass
-# ONLY that snapshot through entitlement checks, appcast generation, GitHub upload, and Homebrew!
+# B22-25 & B23-18: Create private immutable snapshots of ALL THREE release inputs (DMG, MacPorts
+# tarball, and release_notes_tmp.md) verified ONCE against the frozen manifest digests and pass
+# ONLY those frozen snapshot paths through entitlement checks, appcast, draft creation, repair,
+# readback verification, and Homebrew!
 PRIVATE_DMG_DIR=$(umask 077 && mktemp -d)
 PRIVATE_DMG_SNAPSHOT="$PRIVATE_DMG_DIR/$(basename "$DMG_PATH")"
+PRIVATE_TARBALL_SNAPSHOT="$PRIVATE_DMG_DIR/$(basename "$MACPORTS_TARBALL")"
+PRIVATE_NOTES_SNAPSHOT="$PRIVATE_DMG_DIR/release_notes_tmp.md"
 make_private_dmg_snapshot "$DMG_PATH" "$PRIVATE_DMG_SNAPSHOT"
-PRIVATE_DMG_ACTUAL_SHA=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$PRIVATE_DMG_SNAPSHOT")
-if [ "$PRIVATE_DMG_ACTUAL_SHA" != "$FROZEN_DMG_SHA256" ]; then
-    echo "❌ Private DMG snapshot SHA-256 ($PRIVATE_DMG_ACTUAL_SHA) differs from frozen manifest digest ($FROZEN_DMG_SHA256); refusing publication." >&2
-    exit 1
+make_private_dmg_snapshot "$MACPORTS_TARBALL" "$PRIVATE_TARBALL_SNAPSHOT"
+make_private_dmg_snapshot "$RELEASE_NOTES_FILE" "$PRIVATE_NOTES_SNAPSHOT"
+chmod 400 "$PRIVATE_DMG_SNAPSHOT" "$PRIVATE_TARBALL_SNAPSHOT" "$PRIVATE_NOTES_SNAPSHOT" 2>/dev/null || true
+python3 - "$PRIVATE_DMG_SNAPSHOT" "$FROZEN_DMG_SHA256" "$PRIVATE_TARBALL_SNAPSHOT" "$FROZEN_TARBALL_SHA256" "$PRIVATE_NOTES_SNAPSHOT" "$FROZEN_NOTES_SHA256" <<'PY_VERIFY_SNAPS'
+import hashlib, sys
+from pathlib import Path
+pairs = [
+    ("DMG snapshot", Path(sys.argv[1]), sys.argv[2]),
+    ("MacPorts tarball snapshot", Path(sys.argv[3]), sys.argv[4]),
+    ("release notes snapshot", Path(sys.argv[5]), sys.argv[6]),
+]
+for label, path, expected in pairs:
+    if path.is_symlink() or not path.is_file():
+        sys.exit(f"❌ Private {label} missing or invalid: {path}")
+    actual = hashlib.sha256(path.read_bytes()).hexdigest()
+    if actual != expected:
+        sys.exit(f"❌ Private {label} SHA-256 ({actual}) differs from frozen manifest digest ({expected}); refusing publication.")
+PY_VERIFY_SNAPS
+
+# B23-01: Resolve expected install-flux-markdown.sh blob digest from pinned release commit and
+# verify the mounted DMG installer script against it during publication entitlement verification!
+TAG_EXPECTED_INSTALLER_SHA=""
+if git cat-file -e "${EXPECTED_COMMIT}:scripts/install-flux-markdown.sh" 2>/dev/null; then
+    TAG_EXPECTED_INSTALLER_SHA=$(git show "${EXPECTED_COMMIT}:scripts/install-flux-markdown.sh" | shasum -a 256 | awk '{print $1}')
 fi
 
-./scripts/verify-release-entitlements.sh \
-    --expected-version "$NEW_FULL_VERSION" \
-    --expected-sparkle-key "$TAG_EXPECTED_SPARKLE_KEY" \
-    --expected-feed-url "$TAG_EXPECTED_FEED_URL" \
-    "$PRIVATE_DMG_SNAPSHOT"
+VERIFY_ENT_ARGS=(
+    --expected-version "$NEW_FULL_VERSION"
+    --expected-sparkle-key "$TAG_EXPECTED_SPARKLE_KEY"
+    --expected-feed-url "$TAG_EXPECTED_FEED_URL"
+)
+if [ -n "$TAG_EXPECTED_INSTALLER_SHA" ]; then
+    VERIFY_ENT_ARGS+=(--expected-installer-sha256 "$TAG_EXPECTED_INSTALLER_SHA")
+fi
+./scripts/verify-release-entitlements.sh "${VERIFY_ENT_ARGS[@]}" "$PRIVATE_DMG_SNAPSHOT"
 # B20-02 & B22-25: Compute exact expected artifact delivery metadata from the verified private DMG
 # snapshot and bind FROZEN_APPCAST_SHA256 to the exact bytes written or matched UNDER the appcast lock!
 EXPECTED_DMG_LENGTH=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$PRIVATE_DMG_SNAPSHOT")
@@ -652,7 +680,7 @@ fi
 python3 "$SCRIPT_DIR/verify-ed25519.py" "$PRIVATE_DMG_SNAPSHOT" "$FROZEN_ED_SIGNATURE" "$TAG_EXPECTED_SPARKLE_KEY"
 
 STAGE=github
-ASSETS=("$PRIVATE_DMG_SNAPSHOT" "$MACPORTS_TARBALL")
+ASSETS=("$PRIVATE_DMG_SNAPSHOT" "$PRIVATE_TARBALL_SNAPSHOT")
 VERIFY_DIR=$(mktemp -d)
 FROZEN_ASSET_SNAPSHOT=""
 
@@ -662,7 +690,7 @@ verify_release_metadata_by_id() {
     local expected_snapshot="${3:-}"
     local rel_json
     rel_json=$(gh api "repos/$TARGET_REPO/releases/$release_id")
-    python3 - "$rel_json" "$release_id" "$TAG" "$expected_mode" "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "$expected_snapshot" "$SCRIPT_DIR/render-release-notes.cjs" "$NEW_FULL_VERSION" "${ASSETS[@]}" <<'PY'
+    python3 - "$rel_json" "$release_id" "$TAG" "$expected_mode" "$PRIVATE_NOTES_SNAPSHOT" "$FROZEN_NOTES_SHA256" "$expected_snapshot" "$SCRIPT_DIR/render-release-notes.cjs" "$NEW_FULL_VERSION" "${ASSETS[@]}" <<'PY'
 import hashlib, json, os, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -856,7 +884,7 @@ if [ "$GH_VIEW_RC" -ne 0 ]; then
             exit 1
         fi
         gh release create "$TAG" "${ASSETS[@]}" --repo "$TARGET_REPO" --verify-tag \
-            --title "$TAG" --notes-file "$RELEASE_NOTES_FILE" --draft --prerelease=false
+            --title "$TAG" --notes-file "$PRIVATE_NOTES_SNAPSHOT" --draft --prerelease=false
         GH_RELEASE_JSON=$(gh release view "$TAG" --repo "$TARGET_REPO" --json databaseId,tagName,isDraft,isPrerelease,body,assets)
     else
         echo "❌ Failed to query GitHub release $TAG on $TARGET_REPO: $GH_ERR_TEXT" >&2
@@ -867,7 +895,7 @@ fi
 # Inspect existing or newly created release uniformly by immutable databaseId.
 # B22-28: Require complete typed draft/published metadata (explicit body key with str|None and
 # validated asset list) BEFORE authorizing any PATCH or POST repair mutation!
-RELEASE_ACTIONS=$(python3 - "$GH_RELEASE_JSON" "$TAG" "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "${ASSETS[@]}" <<'PY'
+RELEASE_ACTIONS=$(python3 - "$GH_RELEASE_JSON" "$TAG" "$PRIVATE_NOTES_SNAPSHOT" "$FROZEN_NOTES_SHA256" "${ASSETS[@]}" <<'PY'
 import hashlib, json, os, shlex, sys
 from pathlib import Path
 
@@ -996,7 +1024,7 @@ PY_DRAFT_GUARD
 if [ "$MODE" = "draft" ] && [ "$NEED_NOTES" = "yes" ]; then
     recheck_draft_before_repair "notes"
     TMP_NOTES_PATCH=$(mktemp)
-    python3 - "$RELEASE_NOTES_FILE" "$FROZEN_NOTES_SHA256" "$TMP_NOTES_PATCH" <<'PY_NOTES_JSON'
+    python3 - "$PRIVATE_NOTES_SNAPSHOT" "$FROZEN_NOTES_SHA256" "$TMP_NOTES_PATCH" <<'PY_NOTES_JSON'
 import hashlib, json, sys
 from pathlib import Path
 notes_bytes = Path(sys.argv[1]).read_bytes()

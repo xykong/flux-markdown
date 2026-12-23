@@ -425,12 +425,32 @@ seen_other_versions = set()
 seen_other_builds = {}
 
 SPARKLE_VER_ATTR = f"{{{NS['s']}}}version"
+SPARKLE_SHORT_ATTR = f"{{{NS['s']}}}shortVersionString"
 for idx, item in enumerate(items, start=1):
     enclosures = item.findall('enclosure')
     if len(enclosures) > 1:
-        sys.exit(f"❌ Appcast item {item.findtext('s:shortVersionString', namespaces=NS)!r} contains multiple <enclosure> elements")
-    raw_ver = item.findtext('s:shortVersionString', namespaces=NS)
-    item_ver = (raw_ver or '').strip()
+        sys.exit(f"❌ Appcast item #{idx} contains multiple <enclosure> elements")
+    # B23-20: Canonical shortVersionString reader inspecting BOTH item-level elements and legacy
+    # enclosure attributes, rejecting multiplicity, nested children/attrs, or conflicting values!
+    sv_elems = item.findall('s:shortVersionString', namespaces=NS)
+    if len(sv_elems) > 1:
+        sys.exit(f"❌ Appcast item #{idx} contains duplicate <sparkle:shortVersionString> elements ({len(sv_elems)}); refusing appcast update")
+    sv_candidates = []
+    for sve in sv_elems:
+        if list(sve):
+            sys.exit(f"❌ Appcast item #{idx} <sparkle:shortVersionString> contains nested XML children; refusing appcast update")
+        if sve.attrib:
+            sys.exit(f"❌ Appcast item #{idx} <sparkle:shortVersionString> contains unexpected attributes; refusing appcast update")
+        sv_candidates.append((sve.text or '').strip())
+    for enc in enclosures:
+        if SPARKLE_SHORT_ATTR in enc.attrib:
+            sv_candidates.append((enc.attrib[SPARKLE_SHORT_ATTR] or '').strip())
+    if len(set(sv_candidates)) > 1:
+        sys.exit(f"❌ Appcast item #{idx} has conflicting sparkle:shortVersionString values ({sv_candidates!r}); refusing appcast update")
+    if sv_candidates and not sv_candidates[0]:
+        sys.exit(f"❌ Appcast item #{idx} has empty sparkle:shortVersionString; refusing appcast update")
+    raw_ver = sv_candidates[0] if sv_candidates else None
+    item_ver = raw_ver or ''
     ver_elems = item.findall('s:version', namespaces=NS)
     attr_vals = [e.attrib[SPARKLE_VER_ATTR] for e in enclosures if SPARKLE_VER_ATTR in e.attrib]
     if item_ver == version:

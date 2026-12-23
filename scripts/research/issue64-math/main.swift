@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import WebKit
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
@@ -20,12 +21,27 @@ final class ProbeSchemeHandler: NSObject, WKURLSchemeHandler {
 final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var view: WKWebView!
     var hostWindow: NSWindow?
+    var watchdogTimer: DispatchSourceTimer?
     var requestedWidth: Double = 960
     var requestedZoom: Double = 1
     var requestedTheme: String = "system"
     let script = try! String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)
     let source = try! String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
     func start() {
+        // B23-38: Arm an off-main-queue monotonic watchdog BEFORE WebKit initialization or view.load
+        // so a blocked main queue or hung startup callback can never defeat the probe deadline.
+        let timeout = CommandLine.arguments.count > 5 ? (Double(CommandLine.arguments[5]) ?? 45) : 45
+        let clampedTimeout = (timeout.isFinite && timeout > 0) ? timeout : 45
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + clampedTimeout)
+        timer.setEventHandler {
+            let msg = "Probe timeout\n"
+            _ = msg.withCString { Darwin.write(STDERR_FILENO, $0, strlen($0)) }
+            Darwin._exit(2)
+        }
+        timer.resume()
+        watchdogTimer = timer
+
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.userContentController.add(self, name: "trace")
@@ -83,8 +99,6 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             hostWindow = window
         }
         view.load(URLRequest(url: URL(string: CommandLine.arguments[1])!))
-        let timeout = CommandLine.arguments.count > 5 ? Double(CommandLine.arguments[5]) ?? 45 : 45
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { fputs("Probe timeout\n", stderr); exit(2) }
     }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "errorFeedback" {

@@ -213,6 +213,7 @@ def build_manifest(
     target_commit=None,
     preferred_dmg_path=None,
     portfile_commit=None,
+    expected_dmg_sha256=None,
 ) -> dict:
     tag = 'v' + version
     tag_oid = git_text('rev-parse', '--verify', f'refs/tags/{tag}')
@@ -230,6 +231,8 @@ def build_manifest(
     shared_dmg_path = 'build/artifacts/FluxMarkdown.dmg'
     if preferred_dmg_path:
         dmg_path = preferred_dmg_path
+        if not Path(dmg_path).is_file() or Path(dmg_path).is_symlink():
+            sys.exit(f'Required pinned DMG path missing or invalid: {dmg_path}')
     elif Path(versioned_dmg_path).is_file():
         dmg_path = versioned_dmg_path
     else:
@@ -237,9 +240,14 @@ def build_manifest(
     notes_path = 'release_notes_tmp.md'
 
     # Read each artifact ONCE into memory and reuse its exact digest everywhere so concurrent
-    # replacements between Portfile verification and manifest hashing can never mix inputs (B7-01, B10-04).
+    # replacements between Portfile verification and manifest hashing can never mix inputs (B7-01, B10-04, B23-01).
     dmg_bytes = Path(dmg_path).read_bytes()
     dmg_sha256 = hashlib.sha256(dmg_bytes).hexdigest()
+    if expected_dmg_sha256 and dmg_sha256 != expected_dmg_sha256:
+        sys.exit(
+            f'DMG {dmg_path} SHA-256 ({dmg_sha256}) disagrees with verified packaging digest '
+            f'({expected_dmg_sha256}); refusing manifest creation'
+        )
     tarball_bytes = Path(tarball_path).read_bytes()
     tarball_sha256 = hashlib.sha256(tarball_bytes).hexdigest()
     tarball_rmd160 = compute_rmd160(tarball_bytes)
@@ -415,6 +423,8 @@ def main(argv=None) -> int:
         feed_base = None
         print_snapshot = False
         expected_manifest_sha = None
+        expected_dmg_path = None
+        expected_dmg_sha = None
         i = 0
         while i < len(flag_args):
             tok = flag_args[i]
@@ -435,16 +445,27 @@ def main(argv=None) -> int:
                 if not re.fullmatch(r'[0-9a-f]{64}', expected_manifest_sha):
                     sys.exit(f'Invalid --expected-manifest-sha256 value: {flag_args[i + 1]!r}')
                 i += 2
+            elif tok == '--expected-dmg-path' and i + 1 < len(flag_args):
+                expected_dmg_path = flag_args[i + 1].strip()
+                if not expected_dmg_path:
+                    sys.exit('Invalid empty --expected-dmg-path value')
+                i += 2
+            elif tok == '--expected-dmg-sha256' and i + 1 < len(flag_args):
+                expected_dmg_sha = flag_args[i + 1].strip().lower()
+                if not re.fullmatch(r'[0-9a-f]{64}', expected_dmg_sha):
+                    sys.exit(f'Invalid --expected-dmg-sha256 value: {flag_args[i + 1]!r}')
+                i += 2
             else:
                 sys.exit(
                     'Usage: release-manifest.py write|verify [--target-commit OID] [--history-commit OID] '
                     '[--portfile-commit OID] [--feed-base OID] [--print-snapshot] [--expected-manifest-sha256 SHA] '
+                    '[--expected-dmg-path PATH] [--expected-dmg-sha256 SHA] '
                     '| verify-history <tag-commit> [target-commit]'
                 )
-        return t_commit, pf_commit, feed_base, print_snapshot, expected_manifest_sha
+        return t_commit, pf_commit, feed_base, print_snapshot, expected_manifest_sha, expected_dmg_path, expected_dmg_sha
 
     if args and args[0] == 'write':
-        target_commit, portfile_commit, feed_base, print_snapshot, expected_manifest_sha = parse_commit_flags(args[1:])
+        target_commit, portfile_commit, feed_base, print_snapshot, expected_manifest_sha, expected_dmg_path, expected_dmg_sha = parse_commit_flags(args[1:])
         if feed_base is not None or print_snapshot or expected_manifest_sha is not None:
             sys.exit('--feed-base, --print-snapshot, and --expected-manifest-sha256 are only valid with verify')
         tag_commit = git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
@@ -511,7 +532,9 @@ def main(argv=None) -> int:
                 version,
                 require_prep=True,
                 target_commit=target_commit,
+                preferred_dmg_path=expected_dmg_path,
                 portfile_commit=resolved_write_pf,
+                expected_dmg_sha256=expected_dmg_sha,
             )
             if 'portfile_commit' in manifest:
                 verify_post_tag_history(tag_commit, manifest['portfile_commit'], prep_only=True)
@@ -564,7 +587,9 @@ def main(argv=None) -> int:
                 os.close(lock_fd)
         return 0
     if args and args[0] == 'verify':
-        target_commit, portfile_commit, feed_base, print_snapshot, expected_manifest_sha = parse_commit_flags(args[1:])
+        target_commit, portfile_commit, feed_base, print_snapshot, expected_manifest_sha, expected_dmg_path, expected_dmg_sha = parse_commit_flags(args[1:])
+        if expected_dmg_path is not None or expected_dmg_sha is not None:
+            sys.exit('--expected-dmg-path and --expected-dmg-sha256 are only valid with write')
         record = versioned_record if versioned_record.is_file() else latest_record
         if not record.is_file() or record.is_symlink():
             sys.exit(f'Missing {versioned_record} (and {latest_record})')

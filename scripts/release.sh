@@ -435,15 +435,22 @@ if dirty_paths == {'macports/Portfile'}:
             staged_tar_sha = str(exp_intent.get('staged_tarball_sha256') or '')
             staged_tar_raw = str(exp_intent.get('staged_tarball_path') or '')
             staged_tar_p = Path(staged_tar_raw) if staged_tar_raw else None
-            # Locate the verified tarball matching this export intent (already replaced OR still staged).
+            # B23-16: Read the candidate tarball bytes ONCE, validate immutable bytes against
+            # staged_tar_sha and derived Portfile, install validated immutable bytes into a temp
+            # file beside tarball_path and atomically replace, then re-verify final tarball_path
+            # SHA-256 against staged_tar_sha BEFORE writing receipt, retiring intent/evidence, or committing!
             tar_bytes = None
             need_install_tar = False
-            if tarball_path.is_file() and hashlib.sha256(tarball_path.read_bytes()).hexdigest() == staged_tar_sha:
-                tar_bytes = tarball_path.read_bytes()
-            elif staged_tar_p is not None and staged_tar_p.is_file() and hashlib.sha256(staged_tar_p.read_bytes()).hexdigest() == staged_tar_sha:
-                tar_bytes = staged_tar_p.read_bytes()
-                need_install_tar = True
-            else:
+            if tarball_path.is_file() and not tarball_path.is_symlink():
+                cand_final = tarball_path.read_bytes()
+                if hashlib.sha256(cand_final).hexdigest() == staged_tar_sha:
+                    tar_bytes = cand_final
+            if tar_bytes is None and staged_tar_p is not None and staged_tar_p.is_file() and not staged_tar_p.is_symlink():
+                cand_staged = staged_tar_p.read_bytes()
+                if hashlib.sha256(cand_staged).hexdigest() == staged_tar_sha:
+                    tar_bytes = cand_staged
+                    need_install_tar = True
+            if tar_bytes is None:
                 sys.exit('❌ Neither final nor staged MacPorts tarball matches interrupted export intent; resolve manually.')
             exp_sha256 = hashlib.sha256(tar_bytes).hexdigest()
             exp_size = len(tar_bytes)
@@ -451,8 +458,35 @@ if dirty_paths == {'macports/Portfile'}:
             derived_bytes = rm_mod.derive_expected_portfile_bytes(tag_commit, cur_ver, exp_rmd160, exp_sha256, exp_size)
             if derived_bytes != pf_bytes:
                 sys.exit('❌ Working macports/Portfile does not match independently derived Portfile bytes from tag + tarball; preserving edits and aborting --resume.')
+            # Optional deterministic test hook between derivation and installation (B23-16).
+            if os.environ.get('FLUX_TEST_MACPORTS_RESUME_READY_FILE'):
+                Path(os.environ['FLUX_TEST_MACPORTS_RESUME_READY_FILE']).write_text('ready\n', encoding='utf-8')
+            if os.environ.get('FLUX_TEST_MACPORTS_RESUME_RELEASE_FILE'):
+                import time as _t_res
+                _dl_res = _t_res.monotonic() + 10.0
+                while _t_res.monotonic() < _dl_res and not Path(os.environ['FLUX_TEST_MACPORTS_RESUME_RELEASE_FILE']).exists():
+                    _t_res.sleep(0.02)
             if need_install_tar:
-                os.replace(staged_tar_p, tarball_path)
+                # Verify staged file on disk STILL matches staged_tar_sha (reject concurrent swap!),
+                # then install immutable bytes atomically and verify final tarball SHA-256!
+                if not staged_tar_p.is_file() or staged_tar_p.is_symlink() or hashlib.sha256(staged_tar_p.read_bytes()).hexdigest() != staged_tar_sha:
+                    sys.exit('❌ Staged MacPorts tarball changed between derivation and installation; preserving intent and recovery copies untouched.')
+                tarball_path.parent.mkdir(parents=True, exist_ok=True)
+                tfd, ttmp = tempfile.mkstemp(prefix='.mp-resume-tar.', suffix='.tmp', dir=str(tarball_path.parent))
+                try:
+                    with os.fdopen(tfd, 'wb') as tfh:
+                        tfh.write(tar_bytes)
+                        tfh.flush()
+                        os.fsync(tfh.fileno())
+                    os.replace(ttmp, tarball_path)
+                except BaseException:
+                    try:
+                        os.unlink(ttmp)
+                    except OSError:
+                        pass
+                    raise
+            if not tarball_path.is_file() or tarball_path.is_symlink() or hashlib.sha256(tarball_path.read_bytes()).hexdigest() != staged_tar_sha:
+                sys.exit('❌ Final installed MacPorts tarball failed post-install SHA-256 verification; preserving intent and recovery copies untouched.')
             write_receipt_atomic(receipt_path, actual_sha)
             # B19-09: Retire export_intent_path BEFORE unlinking displaced_portfile_path so a
             # second crash after deleting the displaced proof never strands --resume on the
@@ -1379,16 +1413,41 @@ else
 fi
 
 # Package directly into a private version-specific DMG path from pinned release commit inputs so
-# standalone `make dmg` or uncommitted working-tree installer edits can never taint the release DMG (B10-04, B10-07).
+# standalone `make dmg` or uncommitted working-tree installer edits can never taint the release DMG (B10-04, B10-07, B23-01).
 VERSIONED_ARTIFACT_DIR="build/artifacts/v${NEW_FULL_VERSION}"
 mkdir -p "$VERSIONED_ARTIFACT_DIR"
 VERSIONED_DMG_PATH="${VERSIONED_ARTIFACT_DIR}/FluxMarkdown.dmg"
-RELEASE_HOLDING_LOCK=1 RELEASE_PACKAGE_COMMIT="$TAG_COMMIT" RELEASE_APP_COMMIT="$TAG_COMMIT" RELEASE_DMG_OUTPUT="$VERSIONED_DMG_PATH" ./scripts/create_dmg.sh
+DMG_DIGEST_FILE="build/artifacts/.dmg-verified-v${NEW_FULL_VERSION}.json"
+rm -f "$DMG_DIGEST_FILE" || true
+RELEASE_HOLDING_LOCK=1 RELEASE_PACKAGE_COMMIT="$TAG_COMMIT" RELEASE_APP_COMMIT="$TAG_COMMIT" RELEASE_DMG_OUTPUT="$VERSIONED_DMG_PATH" FLUX_DMG_DIGEST_OUT="$DMG_DIGEST_FILE" ./scripts/create_dmg.sh
 
 if [ ! -f "$VERSIONED_DMG_PATH" ]; then
     echo "❌ Error: Versioned DMG not found at $VERSIONED_DMG_PATH" >&2
     exit 1
 fi
+# B23-01: Read the exact verified packaging digest from FLUX_DMG_DIGEST_OUT (fail closed if missing/mismatched)
+# and pass it into release-manifest.py write so an intervening swap before manifest creation is rejected!
+VERIFIED_DMG_SHA256=$(python3 - "$DMG_DIGEST_FILE" "$VERSIONED_DMG_PATH" <<'PY_READ_DMG_SHA'
+import hashlib, json, os, re, sys
+from pathlib import Path
+dp, expected_path = Path(sys.argv[1]), sys.argv[2]
+if not dp.is_file() or dp.is_symlink():
+    sys.exit(f"❌ Missing verified DMG digest file {dp}; refusing manifest creation.")
+rec = json.loads(dp.read_text(encoding="utf-8"))
+if not isinstance(rec, dict):
+    sys.exit(f"❌ Malformed verified DMG digest file {dp}")
+sha = str(rec.get("sha256") or "").strip().lower()
+rec_path = str(rec.get("dmg_path") or "").strip()
+if not re.fullmatch(r"[0-9a-f]{64}", sha):
+    sys.exit(f"❌ Invalid SHA-256 in {dp}: {sha!r}")
+if os.path.realpath(rec_path) != os.path.realpath(expected_path):
+    sys.exit(f"❌ Verified DMG digest path {rec_path!r} does not match expected {expected_path!r}")
+actual_sha = hashlib.sha256(Path(expected_path).read_bytes()).hexdigest()
+if actual_sha != sha:
+    sys.exit(f"❌ Versioned DMG {expected_path} changed immediately after packaging ({actual_sha} != {sha})")
+print(sha)
+PY_READ_DMG_SHA
+)
 # Refresh convenience copy atomically while the manifest binds strictly to $VERSIONED_DMG_PATH (B10-04).
 TMP_SHARED_DMG=$(mktemp "build/artifacts/.FluxMarkdown.dmg.XXXXXX")
 cp -f "$VERSIONED_DMG_PATH" "$TMP_SHARED_DMG"
@@ -1455,8 +1514,11 @@ else
     exit 1
 fi
 
-python3 scripts/release-manifest.py write --target-commit "$PORTFILE_PUSH_COMMIT"
-rm -f "$PORTFILE_DIGEST_FILE" || true
+python3 scripts/release-manifest.py write \
+    --target-commit "$PORTFILE_PUSH_COMMIT" \
+    --expected-dmg-path "$VERSIONED_DMG_PATH" \
+    --expected-dmg-sha256 "$VERIFIED_DMG_SHA256"
+rm -f "$PORTFILE_DIGEST_FILE" "$DMG_DIGEST_FILE" || true
 # Default to prepare-only so final artifacts are always verified before public release.
 if [ "${RELEASE_PREPARE_ONLY:-1}" != 0 ]; then
     echo "Release artifacts prepared. Validate installation, then run scripts/publish-release.sh."

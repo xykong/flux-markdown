@@ -124,9 +124,21 @@ class EntryAssetParser(HTMLParser):
         elif tag_l == 'link' and attr_map.get('href'):
             rel_tokens = set((attr_map.get('rel') or '').lower().split())
             if rel_tokens & {'stylesheet', 'modulepreload', 'preload', 'icon'}:
-                # B22-51: Disabled stylesheets are not active in WebKit and must not satisfy closure!
-                if 'stylesheet' in rel_tokens and 'disabled' in attr_map:
-                    return
+                if 'stylesheet' in rel_tokens:
+                    # B22-51 & B23-44: Disabled stylesheets, unselected alternate stylesheets, and
+                    # non-screen media queries (e.g. media="print" or media="not all") are NOT
+                    # active screen stylesheets in WebKit and must never satisfy entry CSS closure!
+                    if 'disabled' in attr_map or 'alternate' in rel_tokens:
+                        return
+                    media_raw = (attr_map.get('media') or '').strip().lower()
+                    if media_raw:
+                        media_parts = [
+                            ' '.join(part.strip().split())
+                            for part in media_raw.split(',')
+                            if part.strip()
+                        ]
+                        if not any(part in ('all', 'screen', 'only all', 'only screen') for part in media_parts):
+                            return
                 href = attr_map['href']
                 self.refs.append(href)
                 if 'stylesheet' in rel_tokens:
@@ -374,28 +386,63 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
     }
 
 
+def resolve_renderer_root(candidate: Path) -> Path:
+    """B23-36: Resolve exactly ONE renderer root (`dist` or `WebRenderer`) from either an
+    `.app`/`.appex` bundle, a `Contents/Resources` directory, or an explicit root path, rejecting
+    conflicting dual roots (`dist` AND `WebRenderer`) and missing roots!"""
+    cand = candidate.resolve()
+    if not cand.is_dir():
+        raise ValueError(f'Renderer bundle or Resources directory not found: {candidate}')
+    if (cand / 'Contents/Resources').is_dir():
+        res_dir = (cand / 'Contents/Resources').resolve()
+    elif cand.name in ('dist', 'WebRenderer'):
+        sibling_name = 'WebRenderer' if cand.name == 'dist' else 'dist'
+        sibling = cand.parent / sibling_name
+        if sibling.exists():
+            raise ValueError(
+                f'Conflicting renderer roots found under {cand.parent}: '
+                f'both {cand.name!r} and {sibling_name!r} exist'
+            )
+        return cand
+    elif (cand / 'index.html').is_file() and (cand / '.vite/manifest.json').is_file():
+        return cand
+    else:
+        res_dir = cand
+
+    dist_dir = res_dir / 'dist'
+    web_dir = res_dir / 'WebRenderer'
+    has_dist = dist_dir.exists()
+    has_web = web_dir.exists()
+    if has_dist and has_web:
+        raise ValueError(
+            f'Conflicting renderer roots found under {res_dir}: both \'dist\' and \'WebRenderer\' exist'
+        )
+    if has_dist and dist_dir.is_dir():
+        return dist_dir.resolve()
+    if has_web and web_dir.is_dir():
+        return web_dir.resolve()
+    raise ValueError(
+        f'Missing renderer root under {res_dir}: neither \'dist\' nor \'WebRenderer\' exists'
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Verify production renderer asset closure.')
-    parser.add_argument('bundle', nargs='?', help='Path to dist or host WebRenderer directory')
-    parser.add_argument('--extension-bundle', help='Optional path to QuickLook extension WebRenderer directory')
+    parser.add_argument('bundle', nargs='?', help='Path to dist, WebRenderer, Contents/Resources, or .app bundle')
+    parser.add_argument('--extension-bundle', help='Optional path to QuickLook extension WebRenderer, Contents/Resources, or .appex bundle')
     parser.add_argument('--renderer-dir', help='Explicit path to web-renderer source directory (for snapshotted invocations)')
+    parser.add_argument('--resolve-root-only', action='store_true', help='Print resolved single renderer root path and exit')
     args = parser.parse_args(argv)
 
     renderer = Path(args.renderer_dir) if args.renderer_dir else Path(__file__).resolve().parents[2] / 'web-renderer'
-    host_bundle = Path(args.bundle) if args.bundle else renderer / 'dist'
+    host_input = Path(args.bundle) if args.bundle else renderer / 'dist'
+    host_bundle = resolve_renderer_root(host_input)
+    if args.resolve_root_only:
+        print(str(host_bundle))
+        return
     result = verify_bundle(host_bundle, renderer, extension_mode=False)
     if args.extension_bundle:
-        ext_bundle = Path(args.extension_bundle).resolve()
-        # B22-24: Reject conflicting simultaneous `dist` and `WebRenderer` roots inside the same
-        # extension Resources directory so host-only Typst files cannot hide in a second tree!
-        if ext_bundle.name in ('dist', 'WebRenderer'):
-            sibling_name = 'WebRenderer' if ext_bundle.name == 'dist' else 'dist'
-            sibling = ext_bundle.parent / sibling_name
-            if sibling.exists():
-                raise ValueError(
-                    f'Conflicting QuickLook extension renderer roots found under {ext_bundle.parent}: '
-                    f'both {ext_bundle.name!r} and {sibling_name!r} exist'
-                )
+        ext_bundle = resolve_renderer_root(Path(args.extension_bundle))
         result['extension'] = verify_bundle(ext_bundle, renderer, extension_mode=True)
     print(json.dumps(result, indent=2))
 

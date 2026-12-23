@@ -626,7 +626,7 @@ global.window = {
         m = re.search(
             r"python3 - \"\$ISSUE64_EXPORT\" \"\$FROZEN_APP\" \"\$ISSUE64_INVALID_EXIT\" \"\$ISSUE64_INVALID_REASON\" \\\n"
             r"    \"\$INITIAL_EXE_SHA\" \"\$INITIAL_INDEX_SHA\" \"\$FROZEN_FIXTURE\" \"\$INITIAL_FIXTURE_SHA\" \\\n"
-            r"    \"\$START_RUNNER_COMMIT\" \"\$START_RUNNER_STATUS_SHA\" \"\$START_RUNNER_DIRTY\" \"\$FROZEN_INSPECTOR\" \"\$INITIAL_INSPECTOR_SHA\" <<'PY'\n(.*?)\nPY",
+            r"    \"\$START_RUNNER_COMMIT\" \"\$START_RUNNER_STATUS_SHA\" \"\$START_RUNNER_DIRTY\" \"\$FROZEN_INSPECTOR\" \"\$INITIAL_INSPECTOR_SHA\"(?: \"\$FROZEN_RENDERER_ROOT\")? <<'PY'\n(.*?)\nPY",
             script_text,
             re.S,
         )

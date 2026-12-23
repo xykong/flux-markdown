@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 
@@ -130,17 +131,80 @@ final class TestEnvironmentIsolationGuard {
     }
 }
 
-/// B22-71: Shared bounded subprocess helper that captures stdout/stderr via disposable temp files
-/// (avoiding pipe-buffer deadlocks), feeds optional stdin from a file, enforces a finite monotonic
-/// deadline, and terminates + reaps timed-out children before removing temporary files.
+/// B22-71 & B23-37: Shared bounded subprocess helper that captures stdout/stderr via disposable
+/// temp files (avoiding pipe-buffer deadlocks), feeds optional stdin from a file, launches the
+/// child in its own POSIX process group (`POSIX_SPAWN_SETPGROUP`), enforces a finite monotonic
+/// deadline (`DispatchTime.now().uptimeNanoseconds`), escalates bounded TERM -> KILL -> reap
+/// against the entire process group (including surviving descendants after a zero-exit leader),
+/// and preserves unresolved evidence on disk without deleting the workspace if cleanup cannot
+/// confirm group emptiness.
 struct BoundedSubprocessResult {
     let terminationStatus: Int32
     let timedOut: Bool
     let stdout: Data
     let stderr: Data
+    let killedSurvivingDescendants: Bool
+    let unresolvedOwnership: Bool
+    let preservedEvidenceDirectory: URL?
+
+    init(
+        terminationStatus: Int32,
+        timedOut: Bool,
+        stdout: Data,
+        stderr: Data,
+        killedSurvivingDescendants: Bool = false,
+        unresolvedOwnership: Bool = false,
+        preservedEvidenceDirectory: URL? = nil
+    ) {
+        self.terminationStatus = terminationStatus
+        self.timedOut = timedOut
+        self.stdout = stdout
+        self.stderr = stderr
+        self.killedSurvivingDescendants = killedSurvivingDescendants
+        self.unresolvedOwnership = unresolvedOwnership
+        self.preservedEvidenceDirectory = preservedEvidenceDirectory
+    }
 
     var stdoutString: String { String(decoding: stdout, as: UTF8.self) }
     var stderrString: String { String(decoding: stderr, as: UTF8.self) }
+}
+
+private func monotonicDeadlineNanos(after seconds: TimeInterval) -> UInt64 {
+    let clamped = max(0.01, seconds.isFinite ? seconds : 0.01)
+    let deltaNanos = UInt64(clamped * 1_000_000_000.0)
+    let (deadline, overflow) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(deltaNanos)
+    return overflow ? UInt64.max : deadline
+}
+
+private func processGroupIsAlive(_ pgid: pid_t) -> Bool {
+    guard pgid > 0 else { return false }
+    if kill(-pgid, 0) == 0 { return true }
+    return errno == EPERM
+}
+
+private func pollLeaderReaped(_ pid: pid_t, reaped: inout Bool, rawStatus: inout Int32) -> Bool {
+    if reaped { return true }
+    let wp = waitpid(pid, &rawStatus, WNOHANG)
+    if wp == pid {
+        reaped = true
+        return true
+    }
+    if wp == -1 && errno == ECHILD {
+        reaped = true
+        return true
+    }
+    return false
+}
+
+private func decodeWaitStatus(_ rawStatus: Int32) -> Int32 {
+    let low7 = rawStatus & 0x7f
+    if low7 == 0 {
+        return (rawStatus >> 8) & 0xff
+    }
+    if low7 != 0x7f {
+        return 128 + low7
+    }
+    return 1
 }
 
 func runBoundedSubprocess(
@@ -149,7 +213,9 @@ func runBoundedSubprocess(
     currentDirectory: URL? = nil,
     environment: [String: String]? = nil,
     stdinData: Data? = nil,
-    timeout: TimeInterval = 30.0
+    timeout: TimeInterval = 30.0,
+    termGrace: TimeInterval = 1.0,
+    killGrace: TimeInterval = 1.5
 ) throws -> BoundedSubprocessResult {
     let tmpDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("flux-subproc-\(UUID().uuidString)", isDirectory: true)
@@ -159,69 +225,151 @@ func runBoundedSubprocess(
     let inURL = tmpDir.appendingPathComponent("stdin.bin")
     FileManager.default.createFile(atPath: outURL.path, contents: Data())
     FileManager.default.createFile(atPath: errURL.path, contents: Data())
-    let outHandle = try FileHandle(forWritingTo: outURL)
-    let errHandle = try FileHandle(forWritingTo: errURL)
-    var inHandle: FileHandle?
+    let stdinPath: String
     if let stdinData {
         try stdinData.write(to: inURL)
-        inHandle = try FileHandle(forReadingFrom: inURL)
+        stdinPath = inURL.path
+    } else {
+        stdinPath = "/dev/null"
     }
 
-    let proc = Process()
-    proc.executableURL = URL(fileURLWithPath: executable)
-    proc.arguments = arguments
-    if let currentDirectory { proc.currentDirectoryURL = currentDirectory }
-    if let environment { proc.environment = environment }
-    proc.standardOutput = outHandle
-    proc.standardError = errHandle
-    proc.standardInput = inHandle ?? FileHandle.nullDevice
-
-    var timedOut = false
-    defer {
-        try? outHandle.close()
-        try? errHandle.close()
-        try? inHandle?.close()
-        if proc.isRunning {
-            proc.terminate()
-            let termDeadline = Date().addingTimeInterval(1.0)
-            while proc.isRunning && Date() < termDeadline {
-                Thread.sleep(forTimeInterval: 0.02)
-            }
-            if proc.isRunning {
-                kill(proc.processIdentifier, SIGKILL)
-            }
-            proc.waitUntilExit()
-        }
+    var fileActions: posix_spawn_file_actions_t?
+    guard posix_spawn_file_actions_init(&fileActions) == 0 else {
         try? FileManager.default.removeItem(at: tmpDir)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    defer { posix_spawn_file_actions_destroy(&fileActions) }
+
+    let openInRc = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, stdinPath, O_RDONLY, 0)
+    let openOutRc = posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, outURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+    let openErrRc = posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, errURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+    if openInRc != 0 || openOutRc != 0 || openErrRc != 0 {
+        try? FileManager.default.removeItem(at: tmpDir)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(openInRc != 0 ? openInRc : (openOutRc != 0 ? openOutRc : openErrRc)))
+    }
+    if let currentDirectory {
+        let chdirRc = posix_spawn_file_actions_addchdir_np(&fileActions, currentDirectory.path)
+        if chdirRc != 0 {
+            try? FileManager.default.removeItem(at: tmpDir)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(chdirRc))
+        }
     }
 
-    try proc.run()
-    let deadline = Date().addingTimeInterval(max(0.05, timeout))
-    while proc.isRunning && Date() < deadline {
-        Thread.sleep(forTimeInterval: 0.02)
+    var spawnAttr: posix_spawnattr_t?
+    guard posix_spawnattr_init(&spawnAttr) == 0 else {
+        try? FileManager.default.removeItem(at: tmpDir)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
-    if proc.isRunning {
+    defer { posix_spawnattr_destroy(&spawnAttr) }
+
+    let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+    _ = posix_spawnattr_setflags(&spawnAttr, flags)
+    _ = posix_spawnattr_setpgroup(&spawnAttr, 0)
+
+    let argvStrings = [executable] + arguments
+    var argvPointers: [UnsafeMutablePointer<CChar>?] = argvStrings.map { strdup($0) }
+    argvPointers.append(nil)
+    defer {
+        for ptr in argvPointers { if let ptr { free(ptr) } }
+    }
+
+    let envMap = environment ?? ProcessInfo.processInfo.environment
+    var envPointers: [UnsafeMutablePointer<CChar>?] = envMap.map { strdup("\($0.key)=\($0.value)") }
+    envPointers.append(nil)
+    defer {
+        for ptr in envPointers { if let ptr { free(ptr) } }
+    }
+
+    var childPid: pid_t = 0
+    let spawnRc = posix_spawn(&childPid, executable, &fileActions, &spawnAttr, &argvPointers, &envPointers)
+    guard spawnRc == 0, childPid > 0 else {
+        try? FileManager.default.removeItem(at: tmpDir)
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(spawnRc))
+    }
+
+    var leaderReaped = false
+    var rawStatus: Int32 = 0
+    var timedOut = false
+    var killedSurvivingDescendants = false
+    var unresolvedOwnership = false
+
+    let mainDeadline = monotonicDeadlineNanos(after: max(0.05, timeout))
+    while !pollLeaderReaped(childPid, reaped: &leaderReaped, rawStatus: &rawStatus)
+        && DispatchTime.now().uptimeNanoseconds < mainDeadline {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    if !leaderReaped {
         timedOut = true
-        proc.terminate()
-        let termDeadline = Date().addingTimeInterval(1.5)
-        while proc.isRunning && Date() < termDeadline {
-            Thread.sleep(forTimeInterval: 0.02)
+    }
+
+    // If the leader exited before deadline, give a brief monotonic grace for normal kernel group
+    // teardown; any process still alive in `-childPid` is an unsupervised descendant and MUST be
+    // terminated and reaped before returning so delayed children cannot mutate fixtures afterwards!
+    if leaderReaped && !timedOut && processGroupIsAlive(childPid) {
+        let exitTeardownGrace = monotonicDeadlineNanos(after: 0.02)
+        while processGroupIsAlive(childPid) && DispatchTime.now().uptimeNanoseconds < exitTeardownGrace {
+            Thread.sleep(forTimeInterval: 0.005)
         }
-        if proc.isRunning {
-            kill(proc.processIdentifier, SIGKILL)
+        if processGroupIsAlive(childPid) {
+            killedSurvivingDescendants = true
         }
     }
-    proc.waitUntilExit()
-    try? outHandle.close()
-    try? errHandle.close()
-    try? inHandle?.close()
+
+    if !leaderReaped || processGroupIsAlive(childPid) {
+        _ = kill(-childPid, SIGTERM)
+        let termDeadline = monotonicDeadlineNanos(after: max(0.05, termGrace))
+        while (!pollLeaderReaped(childPid, reaped: &leaderReaped, rawStatus: &rawStatus) || processGroupIsAlive(childPid))
+            && DispatchTime.now().uptimeNanoseconds < termDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if !leaderReaped || processGroupIsAlive(childPid) {
+            _ = kill(-childPid, SIGKILL)
+            let killDeadline = monotonicDeadlineNanos(after: max(0.05, killGrace))
+            while (!pollLeaderReaped(childPid, reaped: &leaderReaped, rawStatus: &rawStatus) || processGroupIsAlive(childPid))
+                && DispatchTime.now().uptimeNanoseconds < killDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+        if !leaderReaped || processGroupIsAlive(childPid) {
+            unresolvedOwnership = true
+        }
+    }
 
     let outData = (try? Data(contentsOf: outURL)) ?? Data()
     let errData = (try? Data(contentsOf: errURL)) ?? Data()
+
+    if unresolvedOwnership {
+        let record: [String: Any] = [
+            "executable": executable,
+            "pid": Int(childPid),
+            "pgid": Int(childPid),
+            "timedOut": timedOut,
+            "leaderReaped": leaderReaped,
+            "groupAlive": processGroupIsAlive(childPid),
+        ]
+        if let jsonData = try? JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]) {
+            try? jsonData.write(to: tmpDir.appendingPathComponent("unresolved-ownership.json"))
+        }
+        return BoundedSubprocessResult(
+            terminationStatus: 125,
+            timedOut: timedOut,
+            stdout: outData,
+            stderr: errData,
+            killedSurvivingDescendants: killedSurvivingDescendants,
+            unresolvedOwnership: true,
+            preservedEvidenceDirectory: tmpDir
+        )
+    }
+
+    try? FileManager.default.removeItem(at: tmpDir)
+    let exitCode: Int32 = timedOut ? 124 : decodeWaitStatus(rawStatus)
     return BoundedSubprocessResult(
-        terminationStatus: timedOut ? 124 : proc.terminationStatus,
+        terminationStatus: exitCode,
         timedOut: timedOut,
         stdout: outData,
-        stderr: errData
+        stderr: errData,
+        killedSurvivingDescendants: killedSurvivingDescendants,
+        unresolvedOwnership: false,
+        preservedEvidenceDirectory: nil
     )
 }

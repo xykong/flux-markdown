@@ -3,30 +3,198 @@ const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 
+const EXECUTABLE_JS_SCRIPT_MIME_TYPES = new Set([
+  'application/ecmascript',
+  'application/javascript',
+  'application/x-ecmascript',
+  'application/x-javascript',
+  'text/ecmascript',
+  'text/javascript',
+  'text/javascript1.0',
+  'text/javascript1.1',
+  'text/javascript1.2',
+  'text/javascript1.3',
+  'text/javascript1.4',
+  'text/javascript1.5',
+  'text/jscript',
+  'text/livescript',
+  'text/x-ecmascript',
+  'text/x-javascript',
+]);
+
+function isAsciiSpace(ch) {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
 /**
- * B22-80: Parse the actual shipping HTML entry (`go/index.html`), validate active local
- * `<script src="...">` references (rejecting missing, renamed/absent, external, or duplicate
- * script tags and ignoring comments / `<template>` / `<noscript>`), and return resolved script paths.
+ * Minimal zero-dependency HTML5 start-tag/attribute parser tailored for active `<script>`
+ * extraction: properly skips comments, DOCTYPE, and nested inert `<template>`/`<noscript>`
+ * containers, parses exact attribute names (never matching `data-src` for `src`), consumes
+ * `<script>` rawtext bodies up to `</script>`, and enforces classic executable script types.
+ */
+function parseActiveScriptTags(html, htmlPath) {
+  const scripts = [];
+  const n = html.length;
+  let i = 0;
+  let templateDepth = 0;
+  let noscriptDepth = 0;
+
+  while (i < n) {
+    const lt = html.indexOf('<', i);
+    if (lt < 0) break;
+    i = lt;
+
+    // HTML comment: <!-- ... -->
+    if (html.startsWith('<!--', i)) {
+      const endComment = html.indexOf('-->', i + 4);
+      if (endComment < 0) break;
+      i = endComment + 3;
+      continue;
+    }
+
+    // Declaration / DOCTYPE / bogus comment: <! ... >
+    if (html.startsWith('<!', i) || html.startsWith('<?', i)) {
+      const gt = html.indexOf('>', i + 2);
+      if (gt < 0) break;
+      i = gt + 1;
+      continue;
+    }
+
+    // Closing tag: </name ...>
+    if (html.startsWith('</', i)) {
+      let j = i + 2;
+      while (j < n && isAsciiSpace(html[j])) j++;
+      const nameStart = j;
+      while (j < n && /[A-Za-z0-9:-]/.test(html[j])) j++;
+      const closeName = html.slice(nameStart, j).toLowerCase();
+      const gt = html.indexOf('>', j);
+      if (gt < 0) break;
+      if (closeName === 'template' && templateDepth > 0) templateDepth--;
+      if (closeName === 'noscript' && noscriptDepth > 0) noscriptDepth--;
+      i = gt + 1;
+      continue;
+    }
+
+    // Start tag: <name ...>
+    let j = i + 1;
+    if (j >= n || !/[A-Za-z]/.test(html[j])) {
+      i = j;
+      continue;
+    }
+    const nameStart = j;
+    while (j < n && /[A-Za-z0-9:-]/.test(html[j])) j++;
+    const tagName = html.slice(nameStart, j).toLowerCase();
+
+    const attrs = new Map();
+    let selfClosing = false;
+    while (j < n) {
+      while (j < n && isAsciiSpace(html[j])) j++;
+      if (j >= n) break;
+      if (html[j] === '>') {
+        j++;
+        break;
+      }
+      if (html[j] === '/' && html[j + 1] === '>') {
+        selfClosing = true;
+        j += 2;
+        break;
+      }
+      // Read exact attribute name up to whitespace, '=', '>', or '/'.
+      const attrStart = j;
+      while (j < n && !isAsciiSpace(html[j]) && html[j] !== '=' && html[j] !== '>' && html[j] !== '/') {
+        j++;
+      }
+      const attrName = html.slice(attrStart, j).toLowerCase();
+      if (!attrName) {
+        j++;
+        continue;
+      }
+      while (j < n && isAsciiSpace(html[j])) j++;
+      let attrValue = '';
+      if (j < n && html[j] === '=') {
+        j++;
+        while (j < n && isAsciiSpace(html[j])) j++;
+        if (j < n && (html[j] === '"' || html[j] === "'")) {
+          const quote = html[j++];
+          const valStart = j;
+          while (j < n && html[j] !== quote) j++;
+          attrValue = html.slice(valStart, j);
+          if (j < n && html[j] === quote) j++;
+        } else {
+          const valStart = j;
+          while (j < n && !isAsciiSpace(html[j]) && html[j] !== '>') j++;
+          attrValue = html.slice(valStart, j);
+        }
+      }
+      // HTML5 spec: first occurrence of an attribute wins.
+      if (!attrs.has(attrName)) {
+        attrs.set(attrName, attrValue);
+      }
+    }
+
+    if (tagName === 'template' && !selfClosing) {
+      templateDepth++;
+      i = j;
+      continue;
+    }
+    if (tagName === 'noscript' && !selfClosing) {
+      noscriptDepth++;
+      i = j;
+      continue;
+    }
+
+    if (tagName === 'script') {
+      // Consume rawtext body up to </script> (HTML5 script data state).
+      const rest = html.slice(j);
+      const closeMatch = rest.match(/<\/script(?:\s[^>]*)?>/i);
+      if (!closeMatch) {
+        throw new Error(`Unclosed <script> tag in ${htmlPath}`);
+      }
+      const body = rest.slice(0, closeMatch.index);
+      i = j + closeMatch.index + closeMatch[0].length;
+      if (templateDepth === 0 && noscriptDepth === 0) {
+        scripts.push({ attrs, body });
+      }
+      continue;
+    }
+
+    i = j;
+  }
+
+  return scripts;
+}
+
+/**
+ * B22-80 & B23-52: Parse the actual shipping HTML entry (`go/index.html`) with a strict HTML
+ * tokenizer, select ONLY real executable `<script>` elements with exact `src` attributes (rejecting
+ * `data-src`-only tags, inert/unsupported `type` attributes such as `application/json` or
+ * `text/plain`, `nomodule`, inline/src-less scripts, missing/external/duplicate files), and return
+ * the resolved local script paths.
  */
 function extractActiveLocalScripts(htmlPath) {
   const dir = path.dirname(path.resolve(htmlPath));
   const rawHtml = fs.readFileSync(htmlPath, 'utf8');
-  // Strip HTML comments and inert `<template>` / `<noscript>` blocks before parsing active script tags.
-  const activeHtml = rawHtml
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<(template|noscript)\b[^>]*>[\s\S]*?<\/\1>/gi, '');
-
-  const scriptTagRe = /<script\b([^>]*)>/gi;
+  const scriptTags = parseActiveScriptTags(rawHtml, htmlPath);
   const resolvedPaths = [];
   const seenResolved = new Set();
-  let match;
-  while ((match = scriptTagRe.exec(activeHtml)) !== null) {
-    const attrs = match[1];
-    const srcMatch = attrs.match(/\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i);
-    if (!srcMatch) {
+
+  for (const tag of scriptTags) {
+    if (tag.attrs.has('nomodule')) {
+      throw new Error(`Inert nomodule <script> tag is not allowed in ${htmlPath}`);
+    }
+    if (tag.attrs.has('type')) {
+      const rawType = String(tag.attrs.get('type') || '').trim();
+      if (rawType !== '') {
+        const mimeEssence = rawType.split(';', 1)[0].trim().toLowerCase();
+        if (!EXECUTABLE_JS_SCRIPT_MIME_TYPES.has(mimeEssence)) {
+          throw new Error(`Unsupported or inert <script type="${rawType}"> is not allowed in ${htmlPath}`);
+        }
+      }
+    }
+    if (!tag.attrs.has('src')) {
       throw new Error(`Inline or src-less <script> tag is not allowed in ${htmlPath}`);
     }
-    const rawSrc = (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? '').trim();
+    const rawSrc = String(tag.attrs.get('src') || '').trim();
     if (!rawSrc) {
       throw new Error(`Empty script src in ${htmlPath}`);
     }
@@ -48,8 +216,9 @@ function extractActiveLocalScripts(htmlPath) {
     seenResolved.add(fullPath);
     resolvedPaths.push(fullPath);
   }
+
   if (resolvedPaths.length === 0) {
-    throw new Error(`No active local <script src="..."> tag found in ${htmlPath}`);
+    throw new Error(`No active executable local <script src="..."> tag found in ${htmlPath}`);
   }
   return resolvedPaths;
 }
@@ -99,4 +268,4 @@ if (require.main === module) {
   console.log('PASS: shipping HTML script check, fixed numeric mapping, unknown/duplicate rejection, no open redirect, exact call-list verification');
 }
 
-module.exports = { extractActiveLocalScripts, runRedirectCodes, runRedirect, verifyRedirectPage };
+module.exports = { parseActiveScriptTags, extractActiveLocalScripts, runRedirectCodes, runRedirect, verifyRedirectPage };

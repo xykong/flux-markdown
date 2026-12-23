@@ -704,17 +704,19 @@ capture(){
   exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
  ' -- "$cap_deadline_ms" "$raw/$name.txt" "$raw/$name.stderr" "$raw/$name.timeout" "$@" </dev/null >/dev/null 2>&1 & capture_pid=$!
  local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
+ local unresolved_owner=0
  wait_bounded_ms "$capture_pid" "$fast_ms" || :
  if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
   local completed_ms
   completed_ms=$(mono_now_ms)
+  if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+   unresolved_owner=1
+  fi
   if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
-   status=124
    wait_timed_out=1
    touch "$raw/$name.timeout"
-  else
-   status="$WAIT_EXIT_CODE"
   fi
+  status="$WAIT_EXIT_CODE"
  else
  capture_lstart=""
  rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
@@ -739,17 +741,19 @@ capture(){
   local completed_ms
   completed_ms=$(mono_now_ms)
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
-   status=124
    wait_timed_out=1
    touch "$raw/$name.timeout"
    # B14-16: Retain timed-out capture identity for final cleanup instead of forgetting it!
    unresolved_captures+=("${capture_pid}|${capture_lstart}|${self_pid}|${name}")
-  elif [ "$completed_ms" -gt "$cap_deadline_ms" ]; then
-   # B15-23: Completion past original monotonic deadline is ALWAYS marked timed out!
-   status=124
-   wait_timed_out=1
-   touch "$raw/$name.timeout"
   else
+   if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+    unresolved_owner=1
+   fi
+   if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+    # B15-23 & B23-28: Record timeout independently without hiding exit 125 unresolved ownership!
+    wait_timed_out=1
+    touch "$raw/$name.timeout"
+   fi
    status="$WAIT_EXIT_CODE"
   fi
   stop_tree "$watchdog_pid" "$watchdog_lstart" "$self_pid"
@@ -766,31 +770,41 @@ capture(){
   local completed_ms
   completed_ms=$(mono_now_ms)
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
-   status=124
    wait_timed_out=1
    touch "$raw/$name.timeout"
    printf '%s identity-unverified-timeout=yes\n' "$name" >> "$health_file"
    unresolved_captures+=("${capture_pid}||${self_pid}|${name}")
-  elif [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
-   status=124
-   wait_timed_out=1
-   touch "$raw/$name.timeout"
-   printf '%s identity-unverified-timeout=yes\n' "$name" >> "$health_file"
   else
+   if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+    unresolved_owner=1
+   fi
+   if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+    wait_timed_out=1
+    touch "$raw/$name.timeout"
+    printf '%s identity-unverified-timeout=yes\n' "$name" >> "$health_file"
+   fi
    status="$WAIT_EXIT_CODE"
   fi
  fi
  fi
- # B14-16: Derive timeout=yes from BOTH the watchdog marker and wait_bounded timeout!
+ # B14-16 & B23-28: Track timeout and unresolved worker ownership (125) independently, prioritizing
+ # 125 over 124 while preserving BOTH health signals!
  if [ -f "$raw/$name.timeout" ] || [ "$wait_timed_out" -eq 1 ] || [ "$status" -eq 124 ]; then
-  status=124
   timed_out=yes
+ fi
+ if [ "$unresolved_owner" -eq 1 ]; then
+  status=125
+  printf '%s unresolved-owner=yes\n' "$name" >> "$health_file"
+ elif [ "$timed_out" = yes ]; then
+  status=124
  fi
  if [ "$status" = 153 ]; then out_lim=yes; fi
  capture_pid=;capture_lstart=;watchdog_pid=;watchdog_lstart=
  if [ "$name" = baseline ]; then
   baseline_exit="$status"
-  if [ "$timed_out" = yes ] || [ "$status" -eq 124 ]; then
+  if [ "$unresolved_owner" -eq 1 ]; then
+   baseline_state=unresolved
+  elif [ "$timed_out" = yes ] || [ "$status" -eq 124 ]; then
    baseline_state=timed-out
   elif [ "$status" -eq 0 ]; then
    baseline_state=ok
@@ -798,7 +812,7 @@ capture(){
    baseline_state=failed
   fi
  fi
- printf '%s exit=%s timeout=%s output-limit=%s\n' "$name" "$status" "$timed_out" "$out_lim" >> "$health_file"
+ printf '%s exit=%s timeout=%s unresolved-owner=%s output-limit=%s\n' "$name" "$status" "$timed_out" "$([ "$unresolved_owner" -eq 1 ] && echo yes || echo no)" "$out_lim" >> "$health_file"
  return "$status"
 }
 # B15-21: Parent-owned supervisor for open-ended stream & sampler loops with stop channel + lifetime cap!
@@ -843,6 +857,8 @@ start_supervised_bg(){
    }
   };
   if (!$reaped) {
+   my ($sent_term, $sent_kill) = (0, 0);
+   $sent_term = 1;
    kill("TERM", -$cpid); kill("TERM", $cpid);
    my $td = clock_gettime(CLOCK_MONOTONIC) + 1.0;
    while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
@@ -854,6 +870,7 @@ start_supervised_bg(){
     sleep 0.05;
    }
    if (!$reaped || kill(0, -$cpid)) {
+    $sent_kill = 1;
     kill("KILL", -$cpid); kill("KILL", $cpid);
     my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.5;
     while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
@@ -867,7 +884,19 @@ start_supervised_bg(){
    }
    exit 125 if !$reaped || kill(0, -$cpid);
    $write_quiesced->();
-   exit 0 if $stop_trigger eq "stop-file";
+   # B23-29: Inspect actual wait status on stop-file shutdown! Accept ONLY clean exit 0 or the
+   # exact shutdown signal actually sent; propagate nonzero exits (e.g. flush I/O failure exit 7)
+   # or crash signals so a crashing log collector NEVER yields false positive correlation!
+   if ($stop_trigger eq "stop-file") {
+    my $sig = $st & 127;
+    if ($sig == 0) {
+     exit($st >> 8);
+    }
+    if (($sig == 15 && $sent_term) || ($sig == 9 && $sent_kill)) {
+     exit 0;
+    }
+    exit(128 + $sig);
+   }
    exit 124 if $stop_trigger eq "timeout";
    exit 143;
   }

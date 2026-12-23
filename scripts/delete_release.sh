@@ -114,13 +114,32 @@ if [ -n "$REMOTE_TAG_OID" ]; then
     REMOTE_TAG_COMMIT="${REMOTE_TAG_PEELED:-$REMOTE_TAG_OID}"
 fi
 
-# Capture exact local tag object ID AND peeled commit OID.
+# Capture exact local tag object ID AND peeled commit OID, distinguishing confirmed absence
+# from a Git query failure (B23-21).
 HAS_LOCAL_TAG=false
 LOCAL_TAG_OID=""
 LOCAL_TAG_COMMIT=""
-if LOCAL_TAG_OID=$(git rev-parse --verify "refs/tags/$TAG" 2>/dev/null); then
+LOCAL_SHOW_REF_RC=0
+LOCAL_SHOW_REF_OUT=$(git show-ref --verify "refs/tags/$TAG" 2>"$GH_ERR_FILE") || LOCAL_SHOW_REF_RC=$?
+if [ "$LOCAL_SHOW_REF_RC" -eq 0 ]; then
+    LOCAL_TAG_OID=$(printf '%s\n' "$LOCAL_SHOW_REF_OUT" | awk '{print $1}' | head -n 1)
+    if ! [[ "$LOCAL_TAG_OID" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "❌ Error: Unexpected local tag OID from git show-ref: '$LOCAL_TAG_OID'" >&2
+        exit 1
+    fi
     HAS_LOCAL_TAG=true
     LOCAL_TAG_COMMIT=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+elif [ "$LOCAL_SHOW_REF_RC" -ne 1 ] && [ "$LOCAL_SHOW_REF_RC" -ne 128 ]; then
+    echo "❌ Error: Failed to query local tag refs/tags/$TAG (rc=$LOCAL_SHOW_REF_RC):" >&2
+    cat "$GH_ERR_FILE" >&2
+    exit 1
+elif [ "$LOCAL_SHOW_REF_RC" -eq 128 ]; then
+    # git show-ref --verify returns 128 when ref does not exist in some Git versions; verify repo health!
+    if ! git rev-parse --git-dir >/dev/null 2>&1 || ! grep -qi 'not a valid ref' "$GH_ERR_FILE"; then
+        echo "❌ Error: Git query error while checking local tag refs/tags/$TAG:" >&2
+        cat "$GH_ERR_FILE" >&2
+        exit 1
+    fi
 fi
 
 if [ "$HAS_REMOTE_TAG" = true ] && [ "$HAS_LOCAL_TAG" = true ] && [ "$REMOTE_TAG_COMMIT" != "$LOCAL_TAG_COMMIT" ]; then
@@ -1032,8 +1051,8 @@ if [ "$HAS_REMOTE_TAG" = true ]; then
         echo "   ✅ Remote tag deleted."
     fi
 else
-    # B22-35: If a prior attempt left remote_tag in an unresolved `unknown` state, re-observe origin
-    # and transition cleanly to `deleted` (confirmed absent) instead of silently marking `skipped`!
+    # B22-35 & B23-21: If a prior attempt left remote_tag in ANY unresolved state (`unknown`,
+    # `still-present`, `moved`, `pending`), re-observe origin and transition cleanly to `deleted`!
     PRIOR_RT_STATUS=$(python3 - "$DELETE_RECOVERY_FILE" <<'PY_PRIOR_RT' 2>/dev/null || true
 import json, sys
 from pathlib import Path
@@ -1043,40 +1062,111 @@ if p.is_file():
     print((d.get("steps") or {}).get("remote_tag") or "")
 PY_PRIOR_RT
     )
-    if [ "$PRIOR_RT_STATUS" = "unknown" ]; then
-        REMOTE_TAG_STEP_STATUS="deleted"
-        update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-reconciled-absent"
-        echo "   ✅ Prior unresolved remote tag confirmed absent on origin."
-    else
-        echo "   ⚠️  Remote tag not found (skipping)."
-    fi
+    case "$PRIOR_RT_STATUS" in
+        unknown|still-present|moved|pending)
+            REMOTE_TAG_STEP_STATUS="deleted"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "remote-tag-reconciled-absent"
+            echo "   ✅ Prior unresolved remote tag ($PRIOR_RT_STATUS) confirmed absent on origin."
+            ;;
+        *)
+            echo "   ⚠️  Remote tag not found (skipping)."
+            ;;
+    esac
 fi
+
+confirm_local_tag_state() {
+    # Sets LOCAL_PROBE_STATE to: absent | present | error, and LOCAL_PROBE_OID when present.
+    LOCAL_PROBE_STATE="error"
+    LOCAL_PROBE_OID=""
+    local err_f rc=0 out=""
+    err_f=$(mktemp)
+    out=$(git show-ref --verify "refs/tags/$TAG" 2>"$err_f") || rc=$?
+    if [ "$rc" -eq 0 ]; then
+        LOCAL_PROBE_OID=$(printf '%s\n' "$out" | awk '{print $1}' | head -n 1)
+        if [[ "$LOCAL_PROBE_OID" =~ ^[0-9a-f]{40}$ ]]; then
+            LOCAL_PROBE_STATE="present"
+        fi
+    elif [ "$rc" -eq 1 ]; then
+        if git rev-parse --git-dir >/dev/null 2>&1; then
+            LOCAL_PROBE_STATE="absent"
+        fi
+    elif [ "$rc" -eq 128 ]; then
+        if git rev-parse --git-dir >/dev/null 2>&1 && grep -qi 'not a valid ref' "$err_f"; then
+            LOCAL_PROBE_STATE="absent"
+        fi
+    fi
+    rm -f "$err_f"
+}
 
 if [ "$HAS_LOCAL_TAG" = true ]; then
     echo "🗑️  Deleting Local Tag refs/tags/$TAG (expected oid=$LOCAL_TAG_OID)..."
     LOCAL_DEL_RC=0
     git update-ref -d "refs/tags/$TAG" "$LOCAL_TAG_OID" || LOCAL_DEL_RC=$?
-    POST_LOCAL_OID=$(git rev-parse --verify "refs/tags/$TAG" 2>/dev/null || true)
-    if [ "$LOCAL_DEL_RC" -ne 0 ] || [ -n "$POST_LOCAL_OID" ]; then
-        if [ -z "$POST_LOCAL_OID" ]; then
+    confirm_local_tag_state
+    if [ "$LOCAL_DEL_RC" -ne 0 ] || [ "$LOCAL_PROBE_STATE" != "absent" ]; then
+        if [ "$LOCAL_PROBE_STATE" = "error" ]; then
+            LOCAL_TAG_STEP_STATUS="unknown"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-postcheck-git-error"
+        elif [ "$LOCAL_PROBE_STATE" = "absent" ]; then
             LOCAL_TAG_STEP_STATUS="unknown"
             update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-update-ref-error-now-absent"
-        elif [ "$POST_LOCAL_OID" = "$LOCAL_TAG_OID" ]; then
+        elif [ "$LOCAL_PROBE_OID" = "$LOCAL_TAG_OID" ]; then
             LOCAL_TAG_STEP_STATUS="still-present"
             update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-still-present"
         else
             LOCAL_TAG_STEP_STATUS="moved"
-            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-moved-to-${POST_LOCAL_OID}"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-moved-to-${LOCAL_PROBE_OID}"
         fi
-        echo "❌ Local tag refs/tags/$TAG deletion failed (rc=$LOCAL_DEL_RC, current oid=${POST_LOCAL_OID:-absent}); inspect $DELETE_RECOVERY_FILE" >&2
+        echo "❌ Local tag refs/tags/$TAG deletion failed (rc=$LOCAL_DEL_RC, state=$LOCAL_PROBE_STATE, current oid=${LOCAL_PROBE_OID:-absent}); inspect $DELETE_RECOVERY_FILE" >&2
         exit 1
     fi
     LOCAL_TAG_STEP_STATUS="deleted"
     update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-confirmed-absent"
     echo "   ✅ Local tag deleted (pointed to $LOCAL_TAG_COMMIT)."
 else
-    echo "   ⚠️  Local tag not found (skipping)."
+    # B23-21: Explicitly reconcile prior unresolved local_tag status (`unknown`, `still-present`,
+    # `moved`, `pending`) when confirmed absent via clean Git query before reporting success!
+    PRIOR_LT_STATUS=$(python3 - "$DELETE_RECOVERY_FILE" <<'PY_PRIOR_LT' 2>/dev/null || true
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+if p.is_file():
+    d = json.loads(p.read_text(encoding="utf-8"))
+    print((d.get("steps") or {}).get("local_tag") or "")
+PY_PRIOR_LT
+    )
+    case "$PRIOR_LT_STATUS" in
+        unknown|still-present|moved|pending)
+            confirm_local_tag_state
+            if [ "$LOCAL_PROBE_STATE" = "absent" ]; then
+                LOCAL_TAG_STEP_STATUS="deleted"
+                update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-reconciled-absent"
+                echo "   ✅ Prior unresolved local tag ($PRIOR_LT_STATUS) confirmed absent."
+            else
+                echo "❌ Could not confirm absence of prior unresolved local tag refs/tags/$TAG (state=$LOCAL_PROBE_STATE); inspect $DELETE_RECOVERY_FILE" >&2
+                exit 1
+            fi
+            ;;
+        *)
+            echo "   ⚠️  Local tag not found (skipping)."
+            ;;
+    esac
 fi
+
+# B23-21: Verify ALL persisted steps in $DELETE_RECOVERY_FILE are terminally resolved (deleted|skipped)
+# BEFORE announcing completion!
+python3 - "$DELETE_RECOVERY_FILE" <<'PY_VERIFY_COMPLETE'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+data = json.loads(p.read_text(encoding="utf-8"))
+steps = data.get("steps") or {}
+unresolved = {k: v for k, v in steps.items() if v not in ("deleted", "skipped")}
+if unresolved:
+    sys.exit(f"❌ Refusing to report deletion complete while persisted steps remain unresolved: {unresolved!r} ({p})")
+if data.get("unresolved_release_ids"):
+    sys.exit(f"❌ Refusing to report deletion complete while unresolved_release_ids remain: {data['unresolved_release_ids']!r} ({p})")
+PY_VERIFY_COMPLETE
 
 echo ""
 echo "✅ Release $TAG deletion steps completed on $TARGET_REPO (audit log: $DELETE_RECOVERY_FILE)."

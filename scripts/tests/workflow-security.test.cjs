@@ -1008,6 +1008,13 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('This does not fix #12. It also resolves #13.'), [13]);
   assert.deepEqual(await runBody('This does not only fix #12, wait no: does not fix #14 or resolve #15.'), []);
   assert.deepEqual(await runBody('Not only does this fix #21 but it also resolves #22.'), [21, 22]);
+
+  // B23-51: Negated `plan`/`plans`/`planned`/`planning` clauses suppress the negated reference
+  // while preserving sentence boundaries and affirmative plans!
+  assert.deepEqual(await runBody('We do not plan to fix #42. This fixes #43.'), [43]);
+  assert.deepEqual(await runBody('This PR does not plan to resolve #42 and is not planning to close #44. Fixes #45.'), [45]);
+  assert.deepEqual(await runBody('This change was not planned to fix #42; it resolves #46.'), [46]);
+  assert.deepEqual(await runBody('We plan to fix #47.'), [47]);
 });
 
 test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {

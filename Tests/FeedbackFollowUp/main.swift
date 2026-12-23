@@ -1,9 +1,15 @@
+import Darwin
 import Foundation
 
 func check(_ value: @autoclosure () -> Bool, _ message: String) { if !value() { fatalError(message) } }
 let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
 try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-defer { try? FileManager.default.removeItem(at: root) }
+var preserveRoot = false
+defer {
+    if !preserveRoot {
+        try? FileManager.default.removeItem(at: root)
+    }
+}
 let url = root.appendingPathComponent("state.json")
 let incident = UUID()
 let time = Date(timeIntervalSince1970: 100)
@@ -47,21 +53,80 @@ check(bundle.entries.contains { $0.name == "document.md" }, "neutral document fi
 check(bundle.entries.contains { $0.name == "image.png" }, "relative resource layout retained")
 let zip = root.appendingPathComponent("report.zip")
 try bundle.writeZIP(to: zip)
-let unzip = Process(); unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip"); unzip.arguments = ["-t", zip.path]
-unzip.standardOutput = FileHandle.nullDevice; unzip.standardError = FileHandle.nullDevice
-try unzip.run()
-let unzipDeadline = Date().addingTimeInterval(15.0)
-while unzip.isRunning && Date() < unzipDeadline { Thread.sleep(forTimeInterval: 0.02) }
-if unzip.isRunning {
-    unzip.terminate()
-    let td = Date().addingTimeInterval(1.0)
-    while unzip.isRunning && Date() < td { Thread.sleep(forTimeInterval: 0.02) }
-    if unzip.isRunning { kill(unzip.processIdentifier, SIGKILL) }
-    unzip.waitUntilExit()
-    fatalError("unzip -t timed out")
+// B23-37: Verify ZIP via monotonic posix_spawn process-group supervisor with bounded TERM/KILL/reap
+// (never wall-clock Date() or unbounded waitUntilExit()).
+func runBoundedUnzipVerify(zipPath: String, timeout: TimeInterval = 15.0) -> (status: Int32, timedOut: Bool, unresolved: Bool) {
+    func deadlineNanos(_ sec: TimeInterval) -> UInt64 {
+        let (dl, ovf) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(UInt64(max(0.05, sec) * 1_000_000_000.0))
+        return ovf ? UInt64.max : dl
+    }
+    func groupAlive(_ pgid: pid_t) -> Bool {
+        kill(-pgid, 0) == 0 || errno == EPERM
+    }
+    var fa: posix_spawn_file_actions_t?
+    check(posix_spawn_file_actions_init(&fa) == 0, "posix_spawn_file_actions_init failed")
+    defer { posix_spawn_file_actions_destroy(&fa) }
+    check(posix_spawn_file_actions_addopen(&fa, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0, "stdin redirect failed")
+    check(posix_spawn_file_actions_addopen(&fa, STDOUT_FILENO, "/dev/null", O_WRONLY, 0) == 0, "stdout redirect failed")
+    check(posix_spawn_file_actions_addopen(&fa, STDERR_FILENO, "/dev/null", O_WRONLY, 0) == 0, "stderr redirect failed")
+    var attr: posix_spawnattr_t?
+    check(posix_spawnattr_init(&attr) == 0, "posix_spawnattr_init failed")
+    defer { posix_spawnattr_destroy(&attr) }
+    _ = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT))
+    _ = posix_spawnattr_setpgroup(&attr, 0)
+
+    var argv: [UnsafeMutablePointer<CChar>?] = [strdup("/usr/bin/unzip"), strdup("-t"), strdup(zipPath), nil]
+    defer { for p in argv { if let p { free(p) } } }
+    var envp: [UnsafeMutablePointer<CChar>?] = ProcessInfo.processInfo.environment.map { strdup("\($0.key)=\($0.value)") }
+    envp.append(nil)
+    defer { for p in envp { if let p { free(p) } } }
+
+    var pid: pid_t = 0
+    check(posix_spawn(&pid, "/usr/bin/unzip", &fa, &attr, &argv, &envp) == 0 && pid > 0, "posix_spawn unzip failed")
+    var reaped = false
+    var rawStatus: Int32 = 0
+    func poll() -> Bool {
+        if reaped { return true }
+        let wp = waitpid(pid, &rawStatus, WNOHANG)
+        if wp == pid || (wp == -1 && errno == ECHILD) { reaped = true; return true }
+        return false
+    }
+    let mainDl = deadlineNanos(timeout)
+    while !poll() && DispatchTime.now().uptimeNanoseconds < mainDl {
+        Thread.sleep(forTimeInterval: 0.01)
+    }
+    let timedOut = !reaped
+    if !reaped || groupAlive(pid) {
+        _ = kill(-pid, SIGTERM)
+        let termDl = deadlineNanos(1.0)
+        while (!poll() || groupAlive(pid)) && DispatchTime.now().uptimeNanoseconds < termDl {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        if !reaped || groupAlive(pid) {
+            _ = kill(-pid, SIGKILL)
+            let killDl = deadlineNanos(1.5)
+            while (!poll() || groupAlive(pid)) && DispatchTime.now().uptimeNanoseconds < killDl {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+        }
+    }
+    if !reaped || groupAlive(pid) {
+        return (125, timedOut, true)
+    }
+    if timedOut {
+        return (124, true, false)
+    }
+    let low7 = rawStatus & 0x7f
+    let exitCode: Int32 = (low7 == 0) ? ((rawStatus >> 8) & 0xff) : (128 + low7)
+    return (exitCode, false, false)
 }
-unzip.waitUntilExit()
-check(unzip.terminationStatus == 0, "ZIP passes system unzip CRC and directory verification")
+let unzipRes = runBoundedUnzipVerify(zipPath: zip.path)
+if unzipRes.unresolved {
+    preserveRoot = true
+    fatalError("unzip -t left unresolved process group; preserved \(root.path)")
+}
+check(!unzipRes.timedOut, "unzip -t timed out")
+check(unzipRes.status == 0, "ZIP passes system unzip CRC and directory verification")
 let zipData = try Data(contentsOf: zip)
 check(zipData.prefix(2) == Data([0x50,0x4b]), "valid ZIP header")
 let outsider = root.appendingPathComponent("unreferenced.png"); try Data([0]).write(to: outsider)

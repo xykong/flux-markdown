@@ -101,6 +101,42 @@ fi
 TARBALL_NAME="FluxMarkdown-${VERSION}-macports-source.tar.gz"
 OUTPUT_DIR="build/artifacts"
 
+# B23-17: Reject colliding receipt/intent output paths against macports/Portfile, final tarball,
+# or each other BEFORE staging (resolving canonical realpaths including relative aliases/symlinks)!
+python3 - "$OUTPUT_DIR/$TARBALL_NAME" "macports/Portfile" "${FLUX_PORTFILE_DIGEST_OUT:-}" "${FLUX_PORTFILE_INTENT_OUT:-}" "$VERSION" <<'PY_PREFLIGHT_COLLIDE'
+import os, sys
+from pathlib import Path
+
+tarball_raw, portfile_raw, digest_raw, intent_raw, ver = sys.argv[1:6]
+tarball_p = Path(tarball_raw)
+portfile_p = Path(portfile_raw)
+intent_p = Path(intent_raw.strip()) if intent_raw.strip() else (tarball_p.parent / f".portfile-export-intent-v{ver}.json")
+digest_p = Path(digest_raw.strip()) if digest_raw.strip() else None
+
+def canon(p: Path) -> str:
+    parent_real = os.path.realpath(str(p.parent if str(p.parent) else "."))
+    cand = os.path.join(parent_real, p.name)
+    return os.path.realpath(cand) if os.path.lexists(cand) else os.path.normpath(cand)
+
+named = [
+    ("final_tarball", canon(tarball_p), str(tarball_p)),
+    ("macports/Portfile", canon(portfile_p), str(portfile_p)),
+    ("FLUX_PORTFILE_INTENT_OUT", canon(intent_p), str(intent_p)),
+]
+if digest_p is not None:
+    named.append(("FLUX_PORTFILE_DIGEST_OUT", canon(digest_p), str(digest_p)))
+
+for idx in range(len(named)):
+    for jdx in range(idx + 1, len(named)):
+        k1, c1, r1 = named[idx]
+        k2, c2, r2 = named[jdx]
+        if c1 == c2:
+            sys.exit(
+                f"❌ Refusing MacPorts export: {k1} ({r1}) collides with {k2} ({r2}) "
+                f"(canonical path: {c1}). Supply distinct output paths."
+            )
+PY_PREFLIGHT_COLLIDE
+
 echo "📦 Creating MacPorts source tarball for v${VERSION}..."
 
 # ── 0. Prerequisites ──────────────────────────────────────────────────────────

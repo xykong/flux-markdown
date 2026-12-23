@@ -330,6 +330,15 @@ class Round14ScriptsHardeningTests(unittest.TestCase):
                 'mkdir -p build/artifacts/v1.2.3\n'
                 'echo "dummy-dmg" > build/artifacts/v1.2.3/FluxMarkdown.dmg\n'
                 'echo "dummy-dmg" > build/artifacts/FluxMarkdown.dmg\n'
+                'if [ -n "${FLUX_DMG_DIGEST_OUT:-}" ]; then\n'
+                '  python3 - "$FLUX_DMG_DIGEST_OUT" "build/artifacts/v1.2.3/FluxMarkdown.dmg" <<\'PY_D\'\n'
+                'import hashlib, json, os, sys\n'
+                'from pathlib import Path\n'
+                'out, dmg = Path(sys.argv[1]), Path(sys.argv[2])\n'
+                'data = dmg.read_bytes()\n'
+                'out.write_text(json.dumps({"dmg_path": os.path.realpath(dmg), "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}), encoding="utf-8")\n'
+                'PY_D\n'
+                'fi\n'
                 'exit 0\n',
                 encoding='utf-8',
             )

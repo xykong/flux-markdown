@@ -126,14 +126,24 @@ function validateIsoTimestamp(value, target) {
   return normalizeIsoTimestamp(value, target);
 }
 
+function compareTimestampInstants(a, b) {
+  if (!a || !b) return null;
+  try {
+    const msA = Date.parse(normalizeIsoTimestamp(a, 'compare'));
+    const msB = Date.parse(normalizeIsoTimestamp(b, 'compare'));
+    if (Number.isNaN(msA) || Number.isNaN(msB)) return null;
+    if (msA < msB) return -1;
+    if (msA > msB) return 1;
+    return 0;
+  } catch {
+    return null;
+  }
+}
+
 function sameTimestampInstant(a, b) {
   if (!a || !b) return false;
   if (a === b) return true;
-  try {
-    return normalizeIsoTimestamp(a, 'compare') === normalizeIsoTimestamp(b, 'compare');
-  } catch {
-    return false;
-  }
+  return compareTimestampInstants(a, b) === 0;
 }
 
 function writeFileAtomic(file, content) {
@@ -557,7 +567,10 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   const unseenCommentIds = (state && state.version && isPlainObject(state.comments))
     ? comments.filter(c => {
       const storedTs = state.comments[c.id];
-      if (!sameTimestampInstant(storedTs, c.updated_at)) return true;
+      if (!storedTs) return true;
+      const cmp = compareTimestampInstants(c.updated_at, storedTs);
+      if (cmp !== null && cmp < 0) return false;
+      if (cmp !== 0) return true;
       const storedDg = isPlainObject(state.commentDigests) ? state.commentDigests[c.id] : undefined;
       return Boolean(storedDg && storedDg !== commentContentDigest(c));
     }).map(c => c.id)
@@ -727,19 +740,47 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
 
   if (!isPlainObject(state.comments)) state.comments = {};
   let migratedCommentDigests = false;
+  const inconsistentObservations = [];
   for (const c of comments) {
     const cid = String(c.id);
     const curDigest = commentContentDigest(c);
     const storedTs = state.comments[cid];
     const hasStoredTs = Boolean(storedTs);
-    const tsMatches = sameTimestampInstant(storedTs, c.updated_at);
+    const tsCmp = hasStoredTs ? compareTimestampInstants(c.updated_at, storedTs) : 1;
+    if (hasStoredTs && tsCmp === null) {
+      throw new Error(
+        `Invalid ISO-8601 timestamp while comparing comment #${cid} (stored=${storedTs}, upstream=${c.updated_at}).`
+      );
+    }
+    if (hasStoredTs && tsCmp < 0) {
+      // B23-50: Upstream returned a regressed/older timestamp (t1 < t2) for an already delivered
+      // comment. Retain the higher cursor (t2) and its content digest, record the inconsistent
+      // observation for retry, and NEVER roll back or re-deliver the older revision!
+      if (!isPlainObject(state.inconsistentObservations)) state.inconsistentObservations = {};
+      const obs = {
+        commentId: cid,
+        observedUpdatedAt: c.updated_at,
+        retainedUpdatedAt: storedTs,
+        observedSha256: curDigest,
+      };
+      state.inconsistentObservations[cid] = obs;
+      inconsistentObservations.push(obs);
+      continue;
+    }
+    if (isPlainObject(state.inconsistentObservations) && state.inconsistentObservations[cid]) {
+      delete state.inconsistentObservations[cid];
+      if (Object.keys(state.inconsistentObservations).length === 0) {
+        delete state.inconsistentObservations;
+      }
+    }
+    const tsMatches = hasStoredTs && tsCmp === 0;
     const storedDigest = isPlainObject(state.commentDigests) ? state.commentDigests[cid] : undefined;
     if (tsMatches) {
       if (storedDigest === curDigest) continue;
       if (storedDigest === undefined) {
-        // B22-76: Explicit migration of legacy timestamp-only cursor entries: record the current
-        // content digest without re-sending an already-seen comment, so future same-timestamp
-        // edits ARE detected!
+        // B22-76 & B23-49: Explicit migration of legacy timestamp-only cursor entries: record the
+        // current content digest without re-sending an already-seen comment, AND persist the
+        // migrated digests via a bumped generation so CI commits them between runs!
         if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
         state.commentDigests[cid] = curDigest;
         migratedCommentDigests = true;
@@ -763,16 +804,30 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     save();
     return { status: 'pending-prepared', hasPending: true, url: c.html_url, generation: state.generation };
   }
-  if (migratedCommentDigests && !restoredFromV1 && pendingAction !== 'resolved' && pendingAction !== 'cleared') {
-    save();
-  }
 
   if (restoredFromV1 || pendingAction === 'resolved' || pendingAction === 'cleared') {
     advanceGeneration(state, effectiveFloor);
     save();
     if (restoredFromV1) {
-      return { status: 'migrated-v1', hasPending: false, generation: state.generation };
+      return { status: 'migrated-v1', hasPending: false, generation: state.generation, inconsistentObservations };
     }
+  } else if (migratedCommentDigests) {
+    // B23-49: When legacy v2 timestamp-only comment entries were migrated to populate content digests,
+    // bump generation and return a persisted status (`migrated-digests`) so CI commits the migrated
+    // hashes into remote cache & generation artifacts instead of losing them on the next run!
+    advanceGeneration(state, effectiveFloor);
+    save();
+    return { status: 'migrated-digests', hasPending: false, generation: state.generation, inconsistentObservations };
+  }
+
+  if (inconsistentObservations.length > 0) {
+    save();
+    return {
+      status: 'inconsistent-regression',
+      hasPending: false,
+      generation: Number.isInteger(state.generation) ? state.generation : 0,
+      inconsistentObservations,
+    };
   }
 
   // B16-10: Renew the latest verified committed generation artifact well before its 90-day
@@ -819,6 +874,15 @@ async function deliverPending(state, send, save) {
     state.metadata = canonicalTransition.metadata;
   } else {
     if (!isPlainObject(state.comments)) state.comments = {};
+    const prevTs = state.comments[canonicalTransition.commentId];
+    if (prevTs) {
+      const cmp = compareTimestampInstants(canonicalTransition.updatedAt, prevTs);
+      if (cmp !== null && cmp < 0) {
+        throw new Error(
+          `Refusing to roll back comment #${canonicalTransition.commentId} cursor from ${prevTs} to older ${canonicalTransition.updatedAt}`
+        );
+      }
+    }
     state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
     if (canonicalTransition.contentSha256) {
       if (!isPlainObject(state.commentDigests)) state.commentDigests = {};

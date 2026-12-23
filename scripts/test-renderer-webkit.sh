@@ -29,37 +29,57 @@ run_bounded_group() {
             exit 127;
         }
         POSIX::setpgid($cpid, $cpid);
-        my ($reaped, $st, $timed_out) = (0, 0, 0);
+        my ($reaped, $st, $timed_out, $forced_cleanup) = (0, 0, 0, 0);
+        my $group_alive = sub {
+            $! = 0;
+            return kill(0, -$cpid) > 0 || $! == POSIX::EPERM;
+        };
         while (!$reaped) {
             my $wp = waitpid($cpid, WNOHANG);
-            if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
+            if ($wp == $cpid) {
+                $st = $?;
+                $reaped = 1;
+                # B23-39: Recheck absolute deadline when observing leader completion!
+                $timed_out = 1 if clock_gettime(CLOCK_MONOTONIC) > $dl;
+                last;
+            }
             if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
             last if $sig_hit;
             my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
             if ($rem <= 0) { $timed_out = 1; last; }
             sleep($rem < 0.05 ? $rem : 0.05);
         }
-        if (!$reaped || kill(0, -$cpid)) {
+        if ($reaped && !$sig_hit && !$timed_out && $group_alive->()) {
+            # Brief natural teardown grace before treating surviving descendants as a leak!
+            my $nat_dl = clock_gettime(CLOCK_MONOTONIC) + 0.25;
+            while ($group_alive->() && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) {
+                sleep 0.02;
+            }
+            if ($group_alive->()) {
+                $forced_cleanup = 1;
+            }
+        }
+        if (!$reaped || $group_alive->()) {
             $SIG{TERM} = "IGNORE"; $SIG{INT} = "IGNORE"; $SIG{HUP} = "IGNORE";
-            if (!$reaped || kill(0, -$cpid)) {
+            if (!$reaped || $group_alive->()) {
                 kill("TERM", -$cpid); kill("TERM", $cpid) if !$reaped;
                 my $td = clock_gettime(CLOCK_MONOTONIC) + 1.0;
-                while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+                while ((!$reaped || $group_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $td) {
                     if (!$reaped) { my $w = waitpid($cpid, WNOHANG); if ($w == $cpid || $w < 0) { $st = $?; $reaped = 1; } }
-                    last if $reaped && !kill(0, -$cpid);
+                    last if $reaped && !$group_alive->();
                     sleep 0.02;
                 }
             }
-            if (!$reaped || kill(0, -$cpid)) {
+            if (!$reaped || $group_alive->()) {
                 kill("KILL", -$cpid); kill("KILL", $cpid) if !$reaped;
                 my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.5;
-                while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                while ((!$reaped || $group_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
                     if (!$reaped) { my $w = waitpid($cpid, WNOHANG); if ($w == $cpid || $w < 0) { $st = $?; $reaped = 1; } }
-                    last if $reaped && !kill(0, -$cpid);
+                    last if $reaped && !$group_alive->();
                     sleep 0.02;
                 }
             }
-            if (!$reaped || kill(0, -$cpid)) {
+            if (!$reaped || $group_alive->()) {
                 warn "FAIL renderer-webkit outer supervisor: unresolved child group\n";
                 exit 125;
             }
@@ -68,6 +88,11 @@ run_bounded_group() {
         if ($timed_out) {
             warn "FAIL renderer-webkit outer deadline exceeded (${budget}s)\n";
             exit 124;
+        }
+        # B23-39: Treat forced TERM/KILL escalation on surviving descendants after zero-exit leader as failure!
+        if ($forced_cleanup) {
+            warn "FAIL renderer-webkit outer supervisor: surviving descendant processes required forced cleanup\n";
+            exit 125;
         }
         exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
     ' -- "$budget_sec" "$@"

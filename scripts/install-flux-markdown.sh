@@ -27,14 +27,21 @@ defaults_bin="${FLUX_DEFAULTS_BIN:-/usr/bin/defaults}"
 lsregister_bin="${FLUX_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
 pluginkit_bin="${FLUX_PLUGINKIT_BIN:-/usr/bin/pluginkit}"
 lock_timeout="${FLUX_INSTALL_LOCK_TIMEOUT:-60}"
-# B14-11: Shared per-user lock (FD 8) acquired BEFORE destination-directory lock (FD 9) so two
-# installers targeting different APP_DIRs never overlap Quick Look preference/election writes!
-ql_user_lock_file="${FLUX_QL_USER_LOCK_FILE:-${HOME}/Library/Caches/com.xykong.Markdown/ql-transaction.flock}"
+# B14-11 & B23-07: Shared per-user lock (FD 8) and durable Quick Look coordination state
+# stored under Application Support by default (immune to ~/Library/Caches purges!).
+if [ -n "${FLUX_QL_USER_LOCK_FILE:-}" ]; then
+    ql_user_lock_file="$FLUX_QL_USER_LOCK_FILE"
+    ql_user_commit_state_file="${FLUX_QL_USER_COMMIT_STATE_FILE:-${ql_user_lock_file}.ql-commit-state.json}"
+else
+    ql_user_lock_file="${HOME}/Library/Application Support/FluxMarkdown/ql-transaction.flock"
+    ql_user_commit_state_file="${FLUX_QL_USER_COMMIT_STATE_FILE:-${HOME}/Library/Application Support/FluxMarkdown/ql-commit-state.json}"
+fi
 ql_user_unresolved_file="${ql_user_lock_file}.unresolved-owner"
-ql_user_commit_state_file="${ql_user_lock_file}.ql-commit-state.json"
 export FLUX_QL_USER_UNRESOLVED_FILE="$ql_user_unresolved_file"
 ql_user_lock_acquired=false
 ql_base_commit_seq=""
+ql_base_commit_epoch=""
+ql_commit_tx_id=""
 lock_file="$app_dir/.flux-install.flock"
 lock_acquired=false
 txn_file="$app_dir/.flux-install.txn.json"
@@ -460,13 +467,14 @@ snapshot_ql_election() {
     fi
 }
 
-# B22-02: Shared per-user Quick Look commit state under FD 8 lock so a stale destination
-# never rolls back Quick Look preferences or election committed later by another destination.
-read_ql_user_commit_seq() {
+# B22-02, B23-03, B23-07: Shared durable per-user Quick Look coordination state under FD 8 lock
+# with durable epoch UUID and user-wide pending_commit decision so cache purges and cross-destination
+# crashes between local commit and sequence advance can NEVER cause a stale rollback to undo a committed install!
+read_ql_user_commit_state() {
     /usr/bin/perl -MJSON::PP -e '
         my ($path) = @ARGV;
         if (!-e $path && !-l $path) {
-            print "0\n";
+            print "absent\t0\t\n";
             exit 0;
         }
         if (-l $path || !-f $path) {
@@ -486,16 +494,281 @@ read_ql_user_commit_seq() {
             warn "Invalid commit_seq in Quick Look user commit state $path\n";
             exit 1;
         }
-        print "$seq\n";
+        my $epoch = defined($obj->{epoch}) ? $obj->{epoch} : "";
+        if (ref($epoch) || ($epoch ne "" && $epoch !~ /\A[A-Za-z0-9_-]{8,128}\z/)) {
+            warn "Invalid epoch in Quick Look user commit state $path\n";
+            exit 1;
+        }
+        print "present\t$seq\t$epoch\n";
     ' -- "$ql_user_commit_state_file"
+}
+
+read_ql_user_commit_seq() {
+    local st="" seq="" ep=""
+    IFS=$'\t' read -r st seq ep < <(read_ql_user_commit_state) || return 1
+    printf '%s\n' "$seq"
+}
+
+ensure_ql_user_commit_state_initialized() {
+    local state_dir
+    state_dir=$(/usr/bin/dirname "$ql_user_commit_state_file")
+    if [ -L "$state_dir" ]; then
+        printf 'Refusing symlinked Quick Look commit state directory: %s\n' "$state_dir" >&2
+        return 1
+    fi
+    (umask 077 && mkdir -p "$state_dir")
+    if [ -L "$state_dir" ] || [ ! -d "$state_dir" ]; then
+        printf 'Refusing unsafe Quick Look commit state directory: %s\n' "$state_dir" >&2
+        return 1
+    fi
+    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+        my ($path) = @ARGV;
+        my $gen_id = sub {
+            open(my $uf, "<:raw", "/dev/urandom") or die "urandom open failed: $!\n";
+            my $buf = "";
+            my $n = read($uf, $buf, 16);
+            close($uf);
+            die "urandom read failed\n" unless defined($n) && $n == 16;
+            return unpack("H*", $buf);
+        };
+        my ($cur_seq, $epoch, $last_target, $last_writer, $last_tx_id, $pending, $need_write) = (0, "", "", "vendor", "", undef, 0);
+        if (-e $path || -l $path) {
+            die "Invalid Quick Look user commit state path $path\n" if -l $path || !-f $path;
+            open(my $rfh, "<", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
+            my $raw = do { local $/; <$rfh> };
+            close($rfh);
+            my $obj = eval { JSON::PP->new->decode($raw) };
+            die "Corrupt Quick Look user commit state $path\n" unless ref($obj) eq "HASH";
+            my $seq = $obj->{commit_seq};
+            die "Invalid commit_seq in $path\n" unless defined($seq) && !ref($seq) && $seq =~ /\A\d+\z/;
+            $cur_seq = int($seq);
+            $epoch = defined($obj->{epoch}) ? $obj->{epoch} : "";
+            die "Invalid epoch in $path\n" if ref($epoch) || ($epoch ne "" && $epoch !~ /\A[A-Za-z0-9_-]{8,128}\z/);
+            $last_target = defined($obj->{last_target}) && !ref($obj->{last_target}) ? $obj->{last_target} : "";
+            $last_writer = defined($obj->{last_writer}) && !ref($obj->{last_writer}) ? $obj->{last_writer} : "vendor";
+            $last_tx_id = defined($obj->{last_tx_id}) && !ref($obj->{last_tx_id}) ? $obj->{last_tx_id} : "";
+            $pending = $obj->{pending_commit};
+            if ($epoch eq "") {
+                $epoch = $gen_id->();
+                $need_write = 1;
+            }
+        } else {
+            $epoch = $gen_id->();
+            $need_write = 1;
+        }
+        if ($need_write) {
+            my $payload = {
+                schema_version => 2,
+                epoch => $epoch,
+                commit_seq => $cur_seq,
+                last_target => $last_target,
+                last_writer => $last_writer,
+                last_tx_id => $last_tx_id,
+                pending_commit => $pending,
+            };
+            my $json = JSON::PP->new->canonical->encode($payload);
+            my $tmp = "$path.tmp.$$";
+            open(my $fh, ">", $tmp) or die "commit state open failed: $!\n";
+            print $fh "$json\n" or die "commit state write failed: $!\n";
+            $fh->flush() and defined($fh->sync()) or die "commit state fsync failed: $!\n";
+            close($fh) or die "commit state close failed: $!\n";
+            rename($tmp, $path) or do { unlink($tmp); die "commit state rename failed: $!\n"; };
+            open(my $v, "<", $path) or die "commit state readback open failed: $!\n";
+            my $rb = do { local $/; <$v> };
+            close($v);
+            $rb =~ s/\r?\n\z// if defined $rb;
+            die "commit state readback mismatch\n" unless defined($rb) && $rb eq $json;
+        }
+        print "$cur_seq\t$epoch\n";
+    ' -- "$ql_user_commit_state_file"
+}
+
+record_ql_user_pending_commit() {
+    local tx_id="$1"
+    local committed_target="$2"
+    local committed_txn_file="$3"
+    local base_seq="$4"
+    local base_epoch="$5"
+    local owner_uid="$6"
+    if [ "${FLUX_TEST_FAIL_PENDING_COMMIT:-0}" = "1" ]; then
+        return 1
+    fi
+    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+        my ($path, $tx_id, $target, $txn_f, $base_seq, $base_epoch, $uid) = @ARGV;
+        die "Invalid Quick Look user commit state path $path\n" if !-f $path || -l $path;
+        open(my $rfh, "<", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
+        my $raw = do { local $/; <$rfh> };
+        close($rfh);
+        my $obj = eval { JSON::PP->new->decode($raw) };
+        die "Corrupt Quick Look user commit state $path\n" unless ref($obj) eq "HASH";
+        my $seq = $obj->{commit_seq};
+        die "Invalid commit_seq in $path\n" unless defined($seq) && !ref($seq) && $seq =~ /\A\d+\z/;
+        my $epoch = $obj->{epoch} // "";
+        die "Missing or mismatched epoch in $path\n" if $epoch eq "" || ($base_epoch ne "" && $epoch ne $base_epoch);
+        my $payload = {
+            schema_version => 2,
+            epoch => $epoch,
+            commit_seq => int($seq),
+            last_target => (defined($obj->{last_target}) && !ref($obj->{last_target}) ? $obj->{last_target} : ""),
+            last_writer => (defined($obj->{last_writer}) && !ref($obj->{last_writer}) ? $obj->{last_writer} : "vendor"),
+            last_tx_id => (defined($obj->{last_tx_id}) && !ref($obj->{last_tx_id}) ? $obj->{last_tx_id} : ""),
+            pending_commit => {
+                tx_id => $tx_id,
+                target => $target,
+                txn_file => $txn_f,
+                writer => "vendor",
+                user_uid => "$uid",
+                base_commit_seq => int($base_seq),
+                base_commit_epoch => $epoch,
+            },
+        };
+        my $json = JSON::PP->new->canonical->encode($payload);
+        my $tmp = "$path.tmp.$$";
+        open(my $fh, ">", $tmp) or die "pending commit open failed: $!\n";
+        print $fh "$json\n" or die "pending commit write failed: $!\n";
+        $fh->flush() and defined($fh->sync()) or die "pending commit fsync failed: $!\n";
+        close($fh) or die "pending commit close failed: $!\n";
+        rename($tmp, $path) or do { unlink($tmp); die "pending commit rename failed: $!\n"; };
+        open(my $v, "<", $path) or die "pending commit readback open failed: $!\n";
+        my $rb = do { local $/; <$v> };
+        close($v);
+        $rb =~ s/\r?\n\z// if defined $rb;
+        die "pending commit readback mismatch\n" unless defined($rb) && $rb eq $json;
+    ' -- "$ql_user_commit_state_file" "$tx_id" "$committed_target" "$committed_txn_file" "$base_seq" "$base_epoch" "$owner_uid"
+}
+
+clear_ql_user_pending_commit() {
+    local tx_id="$1"
+    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+        my ($path, $tx_id) = @ARGV;
+        exit 0 if !-f $path || -l $path;
+        open(my $rfh, "<", $path) or exit 1;
+        my $raw = do { local $/; <$rfh> };
+        close($rfh);
+        my $obj = eval { JSON::PP->new->decode($raw) };
+        exit 1 unless ref($obj) eq "HASH";
+        my $pc = $obj->{pending_commit};
+        exit 0 unless ref($pc) eq "HASH";
+        exit 0 if $tx_id ne "" && (($pc->{tx_id} // "") ne $tx_id);
+        $obj->{pending_commit} = undef;
+        my $json = JSON::PP->new->canonical->encode($obj);
+        my $tmp = "$path.tmp.$$";
+        open(my $fh, ">", $tmp) or exit 1;
+        print $fh "$json\n" or exit 1;
+        $fh->flush() and defined($fh->sync()) or exit 1;
+        close($fh) or exit 1;
+        rename($tmp, $path) or do { unlink($tmp); exit 1; };
+    ' -- "$ql_user_commit_state_file" "$tx_id" 2>/dev/null || true
+}
+
+reconcile_ql_user_pending_commit() {
+    local cur_uid
+    cur_uid=$(id -u)
+    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+        my ($path, $cur_uid) = @ARGV;
+        exit 0 if !-e $path && !-l $path;
+        die "Invalid Quick Look user commit state path $path\n" if -l $path || !-f $path;
+        open(my $rfh, "<", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
+        my $raw = do { local $/; <$rfh> };
+        close($rfh);
+        my $obj = eval { JSON::PP->new->decode($raw) };
+        die "Corrupt Quick Look user commit state $path\n" unless ref($obj) eq "HASH";
+        my $seq = $obj->{commit_seq};
+        die "Invalid commit_seq in $path\n" unless defined($seq) && !ref($seq) && $seq =~ /\A\d+\z/;
+        my $pc = $obj->{pending_commit};
+        exit 0 if !defined($pc);
+        die "Malformed pending_commit in $path\n" unless ref($pc) eq "HASH";
+        my $pc_tx = $pc->{tx_id};
+        my $pc_target = $pc->{target};
+        my $pc_txn_file = $pc->{txn_file};
+        my $pc_bseq = $pc->{base_commit_seq};
+        my $pc_uid = $pc->{user_uid};
+        my $pc_writer = $pc->{writer} // "vendor";
+        die "Malformed pending_commit fields in $path\n"
+            unless defined($pc_tx) && !ref($pc_tx) && length($pc_tx) > 0
+                && defined($pc_target) && !ref($pc_target) && length($pc_target) > 0
+                && defined($pc_txn_file) && !ref($pc_txn_file) && length($pc_txn_file) > 0
+                && defined($pc_bseq) && !ref($pc_bseq) && $pc_bseq =~ /\A\d+\z/;
+        if (defined($pc_uid) && !ref($pc_uid) && length($pc_uid) > 0 && "$pc_uid" ne "$cur_uid") {
+            die "Pending commit in $path belongs to uid=$pc_uid (current uid=$cur_uid); refusing reconciliation.\n";
+        }
+        if (-l $pc_txn_file || !-f $pc_txn_file) {
+            die "Pending commit destination journal $pc_txn_file is missing or invalid; refusing to admit rollback until reconciled.\n";
+        }
+        open(my $tfh, "<", $pc_txn_file) or die "Could not read pending commit journal $pc_txn_file: $!\n";
+        my $traw = do { local $/; <$tfh> };
+        close($tfh);
+        my $trec = eval { JSON::PP->new->decode($traw) };
+        die "Corrupt pending commit journal $pc_txn_file\n" unless ref($trec) eq "HASH";
+        my $t_target = $trec->{target} // "";
+        my $t_phase = $trec->{phase} // "install";
+        my $t_tx = $trec->{tx_id} // "";
+        die "Pending commit journal $pc_txn_file target mismatch ($t_target != $pc_target)\n" unless $t_target eq $pc_target;
+        my $next_seq = int($seq);
+        my $next_target = defined($obj->{last_target}) && !ref($obj->{last_target}) ? $obj->{last_target} : "";
+        my $next_writer = defined($obj->{last_writer}) && !ref($obj->{last_writer}) ? $obj->{last_writer} : "vendor";
+        my $next_tx_id = defined($obj->{last_tx_id}) && !ref($obj->{last_tx_id}) ? $obj->{last_tx_id} : "";
+        if ($t_phase eq "committed" && ($t_tx eq "" || $t_tx eq $pc_tx)) {
+            if ($next_seq <= int($pc_bseq) && $next_tx_id ne $pc_tx) {
+                $next_seq += 1;
+            }
+            $next_target = $pc_target;
+            $next_writer = $pc_writer;
+            $next_tx_id = $pc_tx;
+            warn "Reconciled pending user-wide Quick Look commit ($pc_tx) from $pc_target (commit_seq=$next_seq).\n";
+        } elsif ($t_phase eq "install" || $t_phase eq "rollback") {
+            warn "Cleared uncommitted user-wide pending commit ($pc_tx) for $pc_target (phase=$t_phase).\n";
+        } else {
+            die "Unrecognized phase $t_phase in pending commit journal $pc_txn_file\n";
+        }
+        my $payload = {
+            schema_version => 2,
+            epoch => (defined($obj->{epoch}) && !ref($obj->{epoch}) ? $obj->{epoch} : ""),
+            commit_seq => $next_seq,
+            last_target => $next_target,
+            last_writer => $next_writer,
+            last_tx_id => $next_tx_id,
+            pending_commit => undef,
+        };
+        my $json = JSON::PP->new->canonical->encode($payload);
+        my $tmp = "$path.tmp.$$";
+        open(my $fh, ">", $tmp) or die "reconcile commit state open failed: $!\n";
+        print $fh "$json\n" or die "reconcile commit state write failed: $!\n";
+        $fh->flush() and defined($fh->sync()) or die "reconcile commit state fsync failed: $!\n";
+        close($fh) or die "reconcile commit state close failed: $!\n";
+        rename($tmp, $path) or do { unlink($tmp); die "reconcile commit state rename failed: $!\n"; };
+        open(my $v, "<", $path) or die "reconcile commit state readback open failed: $!\n";
+        my $rb = do { local $/; <$v> };
+        close($v);
+        $rb =~ s/\r?\n\z// if defined $rb;
+        die "reconcile commit state readback mismatch\n" unless defined($rb) && $rb eq $json;
+    ' -- "$ql_user_commit_state_file" "$cur_uid"
 }
 
 advance_ql_user_commit_seq() {
     local committed_target="$1"
     local min_seq="${2:-}"
+    local tx_id="${3:-}"
+    local expected_epoch="${4:-}"
+    if [ "${FLUX_TEST_FAIL_ADVANCE_COMMIT_SEQ:-0}" = "1" ]; then
+        return 1
+    fi
+    local state_dir
+    state_dir=$(/usr/bin/dirname "$ql_user_commit_state_file")
+    (umask 077 && mkdir -p "$state_dir")
     /usr/bin/perl -MJSON::PP -MIO::Handle -e '
-        my ($path, $target, $min_seq) = @ARGV;
+        my ($path, $target, $min_seq, $tx_id, $exp_epoch) = @ARGV;
+        my $gen_id = sub {
+            open(my $uf, "<:raw", "/dev/urandom") or die "urandom open failed: $!\n";
+            my $buf = "";
+            my $n = read($uf, $buf, 16);
+            close($uf);
+            die "urandom read failed\n" unless defined($n) && $n == 16;
+            return unpack("H*", $buf);
+        };
         my $cur = 0;
+        my $epoch = "";
+        my $last_tx = "";
         if (-e $path || -l $path) {
             die "Invalid Quick Look user commit state path $path\n" if -l $path || !-f $path;
             open(my $rfh, "<", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
@@ -506,16 +779,23 @@ advance_ql_user_commit_seq() {
             my $seq = $obj->{commit_seq};
             die "Invalid commit_seq in $path\n" unless defined($seq) && !ref($seq) && $seq =~ /\A\d+\z/;
             $cur = int($seq);
+            $epoch = defined($obj->{epoch}) && !ref($obj->{epoch}) ? $obj->{epoch} : "";
+            $last_tx = defined($obj->{last_tx_id}) && !ref($obj->{last_tx_id}) ? $obj->{last_tx_id} : "";
         }
+        $epoch = $exp_epoch if $epoch eq "" && $exp_epoch ne "";
+        $epoch = $gen_id->() if $epoch eq "";
         my $next = $cur + 1;
-        if (defined($min_seq) && $min_seq =~ /\A\d+\z/ && $cur > int($min_seq)) {
-            exit 0;
+        if (($tx_id ne "" && $last_tx eq $tx_id) || (defined($min_seq) && $min_seq =~ /\A\d+\z/ && $cur > int($min_seq))) {
+            $next = $cur;
         }
         my $payload = {
-            schema_version => 1,
+            schema_version => 2,
+            epoch => $epoch,
             commit_seq => $next,
             last_target => $target,
             last_writer => "vendor",
+            last_tx_id => ($tx_id ne "" ? $tx_id : $last_tx),
+            pending_commit => undef,
         };
         my $json = JSON::PP->new->canonical->encode($payload);
         my $tmp = "$path.tmp.$$";
@@ -529,21 +809,163 @@ advance_ql_user_commit_seq() {
         close($v);
         $rb =~ s/\r?\n\z// if defined $rb;
         die "commit state readback mismatch\n" unless defined($rb) && $rb eq $json;
-    ' -- "$ql_user_commit_state_file" "$committed_target" "$min_seq"
+    ' -- "$ql_user_commit_state_file" "$committed_target" "$min_seq" "$tx_id" "$expected_epoch"
 }
 
 ql_rollback_superseded_by_later_commit() {
     local base_seq="${1:-}"
-    [ -n "$base_seq" ] || return 1
-    local live_seq=""
-    if ! live_seq=$(read_ql_user_commit_seq); then
+    local base_epoch="${2:-}"
+    [ -n "$base_seq" ] || [ -n "$base_epoch" ] || return 1
+    local live_presence="" live_seq="" live_epoch=""
+    if ! IFS=$'\t' read -r live_presence live_seq live_epoch < <(read_ql_user_commit_state); then
         return 2
     fi
-    if [ "$live_seq" -gt "$base_seq" ] 2>/dev/null; then
-        printf 'Notice: Quick Look preferences/election rollback for %s superseded by a later committed installation (commit_seq %s > %s); preserving later committed values.\n' "$target" "$live_seq" "$base_seq" >&2
-        return 0
+    # B23-07: Detect missing or reset coordination epoch (or missing state when base_seq > 0)
+    # and fail closed (return 2) instead of treating absence as generation 0!
+    if [ -n "$base_epoch" ]; then
+        if [ "$live_presence" != "present" ] || [ -z "$live_epoch" ] || [ "$live_epoch" != "$base_epoch" ]; then
+            printf 'Warning: Quick Look commit coordination epoch mismatch or reset (journal epoch=%s, live=%s/%s); preserving pending rollback without blind writes.\n' "$base_epoch" "$live_presence" "${live_epoch:-absent}" >&2
+            return 2
+        fi
+    elif [ -n "$base_seq" ] && [ "$base_seq" -gt 0 ] 2>/dev/null && [ "$live_presence" != "present" ]; then
+        printf 'Warning: Quick Look commit coordination state missing while journal expects base_seq=%s; preserving pending rollback without blind writes.\n' "$base_seq" >&2
+        return 2
+    fi
+    if [ -n "$base_seq" ]; then
+        if [ "$live_seq" -lt "$base_seq" ] 2>/dev/null; then
+            printf 'Warning: Quick Look commit_seq regressed (%s < %s); preserving pending rollback without blind writes.\n' "$live_seq" "$base_seq" >&2
+            return 2
+        fi
+        if [ "$live_seq" -gt "$base_seq" ] 2>/dev/null; then
+            printf 'Notice: Quick Look preferences/election rollback for %s superseded by a later committed installation (commit_seq %s > %s); preserving later committed values.\n' "$target" "$live_seq" "$base_seq" >&2
+            return 0
+        fi
     fi
     return 1
+}
+
+# B23-02: Quarantine-and-verify bundle deletion helper. NEVER runs rm -rf directly on a shared
+# mutable slot name after checkpoint I/O! Moves candidate via RENAME_EXCL into a private exclusively
+# created quarantine directory inside the verified parent, re-verifies BOTH quarantine parent and moved
+# bundle dev:ino against expected_id BEFORE deleting, and restores/preserves replacement on mismatch!
+# Exit codes: 0 = absent or verified+removed, 2 = identity/parent mismatch (preserved!), 3 = rm failed.
+remove_verified_bundle_quarantined() {
+    local bundle_path="$1"
+    local expected_id="${2:-}"
+    local expected_parent="${3:-}"
+    local expected_parent_id="${4:-}"
+    [ -n "$bundle_path" ] || return 0
+    if [ -n "${FLUX_TEST_ROLLBACK_DELETE_READY_FILE:-}" ]; then
+        printf 'ready\n' > "$FLUX_TEST_ROLLBACK_DELETE_READY_FILE"
+    fi
+    if [ -n "${FLUX_TEST_ROLLBACK_DELETE_RELEASE_FILE:-}" ]; then
+        /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+            my $f = $ARGV[0];
+            my $dl = clock_gettime(CLOCK_MONOTONIC) + 10.0;
+            while (clock_gettime(CLOCK_MONOTONIC) < $dl && !-e $f) { sleep 0.02; }
+        ' -- "$FLUX_TEST_ROLLBACK_DELETE_RELEASE_FILE"
+    fi
+    if [ ! -e "$bundle_path" ] && [ ! -L "$bundle_path" ]; then
+        return 0
+    fi
+    if [ -z "$expected_id" ]; then
+        printf 'Refusing quarantined removal of %s: missing expected bundle identity; preserving untouched.\n' "$bundle_path" >&2
+        return 2
+    fi
+    local parent_dir
+    parent_dir=$(/usr/bin/dirname "$bundle_path")
+    local base_name
+    base_name=$(/usr/bin/basename "$bundle_path")
+    if [ -z "$expected_parent" ]; then
+        expected_parent="$parent_dir"
+    fi
+    local pre_ok=0
+    /usr/bin/perl -MCwd=abs_path -e '
+        my ($bpath, $exp_id, $pdir, $exp_pdir, $exp_pid) = @ARGV;
+        exit 2 if -l $pdir || !-d $pdir;
+        my $ap = abs_path($pdir) // "";
+        my $ep = abs_path($exp_pdir) // "";
+        exit 2 if $ap eq "" || $ap ne $ep;
+        my @pst = lstat($pdir);
+        exit 2 unless @pst && $pst[4] == $<;
+        exit 2 if $exp_pid ne "" && "$pst[0]:$pst[1]" ne $exp_pid;
+        my @bst = lstat($bpath);
+        exit 0 unless @bst;
+        exit 2 if -l $bpath || !-d _;
+        exit 2 if "$bst[0]:$bst[1]" ne $exp_id;
+        exit 0;
+    ' -- "$bundle_path" "$expected_id" "$parent_dir" "$expected_parent" "$expected_parent_id" || pre_ok=$?
+    if [ "$pre_ok" -ne 0 ]; then
+        printf 'Refusing removal of %s: pre-quarantine identity/parent mismatch (expected %s); preserving replacement untouched.\n' "$bundle_path" "$expected_id" >&2
+        return 2
+    fi
+    local qdir=""
+    if ! qdir=$(umask 077 && mktemp -d "$parent_dir/.flux-quarantine.XXXXXX"); then
+        printf 'Failed to create private quarantine directory under %s for %s; preserving untouched.\n' "$parent_dir" "$bundle_path" >&2
+        return 3
+    fi
+    local qdir_id=""
+    qdir_id=$(/usr/bin/stat -f '%d:%i' "$qdir" 2>/dev/null || true)
+    local q_target="$qdir/$base_name"
+    local move_rc=0
+    /usr/bin/osascript -l JavaScript - "$bundle_path" "$q_target" "$expected_id" "$qdir" "$qdir_id" <<'JXA_QUARANTINE_MOVE' >/dev/null 2>&1 || move_rc=$?
+ObjC.import('Foundation');
+ObjC.import('stdlib');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function devIno(path) {
+    var attrs = $.NSFileManager.defaultManager.attributesOfItemAtPathError(path, null);
+    if (!attrs || attrs.isNil()) return '';
+    var d = attrs.objectForKey($.NSFileSystemNumber);
+    var i = attrs.objectForKey($.NSFileSystemFileNumber);
+    if (!d || d.isNil() || !i || i.isNil()) return '';
+    return String(ObjC.unwrap(d)) + ':' + String(ObjC.unwrap(i));
+}
+function run(argv) {
+    var src = argv[0], dst = argv[1], expId = argv[2], qdir = argv[3], expQId = argv[4];
+    if ($.renameatx_np(-2, src, -2, dst, 4) !== 0) $.exit(1);
+    if (devIno(qdir) !== expQId || devIno(dst) !== expId) {
+        if ($.renameatx_np(-2, dst, -2, src, 4) === 0) $.exit(2);
+        $.exit(4);
+    }
+}
+JXA_QUARANTINE_MOVE
+    if [ "$move_rc" -ne 0 ]; then
+        rmdir "$qdir" 2>/dev/null || true
+        printf 'Refusing removal of %s: quarantined move identity verification failed (rc=%s, expected %s); preserving untouched.\n' "$bundle_path" "$move_rc" "$expected_id" >&2
+        return 2
+    fi
+    # Final post-move check (symlink + owner + dev:ino) immediately before deletion!
+    local post_ok=0
+    /usr/bin/perl -e '
+        my ($qdir, $qid, $qtgt, $exp_id) = @ARGV;
+        my @qst = lstat($qdir);
+        exit 2 unless @qst && !-l $qdir && -d _ && $qst[4] == $< && "$qst[0]:$qst[1]" eq $qid;
+        my @tst = lstat($qtgt);
+        exit 2 unless @tst && !-l $qtgt && -d _ && "$tst[0]:$tst[1]" eq $exp_id;
+        exit 0;
+    ' -- "$qdir" "$qdir_id" "$q_target" "$expected_id" || post_ok=$?
+    if [ "$post_ok" -ne 0 ]; then
+        /usr/bin/osascript -l JavaScript - "$q_target" "$bundle_path" <<'JXA_QUARANTINE_UNDO' >/dev/null 2>&1 || true
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) { $.renameatx_np(-2, argv[0], -2, argv[1], 4); }
+JXA_QUARANTINE_UNDO
+        rmdir "$qdir" 2>/dev/null || true
+        printf 'Refusing removal of %s: post-quarantine verification failed; preserving untouched.\n' "$bundle_path" >&2
+        return 2
+    fi
+    if ! rm -rf "$q_target"; then
+        # Restore unremovable bundle to its original slot if unoccupied so caller sees exact leftover path.
+        /usr/bin/osascript -l JavaScript - "$q_target" "$bundle_path" <<'JXA_QUARANTINE_RESTORE' >/dev/null 2>&1 || true
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) { $.renameatx_np(-2, argv[0], -2, argv[1], 4); }
+JXA_QUARANTINE_RESTORE
+        rmdir "$qdir" 2>/dev/null || true
+        return 3
+    fi
+    rmdir "$qdir" 2>/dev/null || rm -rf "$qdir" 2>/dev/null || true
+    return 0
 }
 
 # B22-01 & B22-11: Single ownership/identity/contents-verified staging directory cleanup helper
@@ -617,7 +1039,7 @@ cleanup_verified_vendor_stage_dir() {
             "rollback-recovered.app",
             ".unresolved-child-ownership",
         );
-        $known{"previous.app"} = 1 if $allow_prev eq "1";
+        $known{"previous.app"} = 1 if $allow_prev eq "1" && $bak_id ne "";
         opendir(my $dh, $sdir) or do {
             warn "Could not list staging directory $sdir ($!); retaining untouched.\n";
             exit 3;
@@ -634,7 +1056,8 @@ cleanup_verified_vendor_stage_dir() {
                     exit 2;
                 }
             } elsif ($name eq "previous.app") {
-                if ($allow_prev ne "1" || -l $full || ($bak_id ne "" && $eid ne $bak_id)) {
+                # B23-06: Permit previous.app ONLY for an upgrade with a nonempty matching bak_id!
+                if ($allow_prev ne "1" || -l $full || $bak_id eq "" || $eid ne $bak_id) {
                     warn "Unexpected or unverified backup $full inside $sdir; retaining $sdir untouched.\n";
                     exit 2;
                 }
@@ -673,19 +1096,25 @@ restore_ql_election_if_changed() {
     local active_work="${1:-$work}"
     local ledger_file="${2:-$active_work/ql-changes.json}"
     local base_commit_seq=""
+    local base_commit_epoch=""
     if [ "$#" -ge 3 ]; then
         base_commit_seq="$3"
     else
         base_commit_seq="${ql_base_commit_seq:-}"
+    fi
+    if [ "$#" -ge 4 ]; then
+        base_commit_epoch="$4"
+    else
+        base_commit_epoch="${ql_base_commit_epoch:-}"
     fi
     # Require explicit, typed ledger evidence before reversing Quick Look election so an independent
     # user enable or incomplete legacy record never silently flips election (B11-03, H11-28, B12-07, B12-34).
     if [ ! -f "$ledger_file" ]; then
         return 0
     fi
-    if [ -n "$base_commit_seq" ] && declare -F ql_rollback_superseded_by_later_commit >/dev/null 2>&1; then
+    if { [ -n "$base_commit_seq" ] || [ -n "$base_commit_epoch" ]; } && declare -F ql_rollback_superseded_by_later_commit >/dev/null 2>&1; then
         local sup_rc=0
-        ql_rollback_superseded_by_later_commit "$base_commit_seq" || sup_rc=$?
+        ql_rollback_superseded_by_later_commit "$base_commit_seq" "$base_commit_epoch" || sup_rc=$?
         if [ "$sup_rc" -eq 0 ]; then
             return 0
         elif [ "$sup_rc" -eq 2 ]; then
@@ -800,6 +1229,26 @@ JXA_ELEC
         printf 'Warning: Quick Look extension election readback mismatch after rollback (expected %s, got %s).\n' "$expected_prior" "$verified_state" >&2
         return 1
     fi
+    # B23-08: Retire election in ledger atomically after verified restoration so no retry can replay it!
+    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+        my ($path) = @ARGV;
+        exit 0 unless -f $path && !-l $path;
+        open(my $rfh, "<", $path) or exit 0;
+        my $raw = do { local $/; <$rfh> };
+        close($rfh);
+        my $obj = eval { JSON::PP->new->decode($raw) };
+        exit 0 unless ref($obj) eq "HASH";
+        $obj->{pluginElectionRollbackState} = "retired";
+        my $json = JSON::PP->new->canonical->encode($obj);
+        my $tmp = "$path.elec.tmp.$$";
+        open(my $fh, ">", $tmp) or exit 0;
+        if (print($fh "$json\n") && $fh->flush() && defined($fh->sync()) && close($fh)) {
+            rename($tmp, $path) or unlink($tmp);
+        } else {
+            close($fh);
+            unlink($tmp);
+        }
+    ' -- "$ledger_file" 2>/dev/null || true
     return 0
 }
 
@@ -1004,8 +1453,10 @@ write_install_txn_verified() {
     local repair_in_prog="${11:-false}"
     local ql_reg_intent="${12:-false}"
     local base_commit_seq="${13:-${ql_base_commit_seq:-0}}"
+    local base_commit_epoch="${14:-${ql_base_commit_epoch:-}}"
+    local tx_id="${15:-${ql_commit_tx_id:-}}"
     /usr/bin/perl -MJSON::PP -MIO::Handle -e '
-        my ($txn, $target, $init_state, $backup, $bak_id, $staged, $stg_id, $qw, $ql, $uid, $sdir, $sdir_id, $rip, $qri, $bseq) = @ARGV;
+        my ($txn, $target, $init_state, $backup, $bak_id, $staged, $stg_id, $qw, $ql, $uid, $sdir, $sdir_id, $rip, $qri, $bseq, $bepoch, $tx_id) = @ARGV;
         $bseq = "0" unless defined($bseq) && $bseq =~ /\A\d+\z/;
         my $tmp = "$txn.tmp.$$";
         my $obj = {
@@ -1027,6 +1478,8 @@ write_install_txn_verified() {
             ql_base_commit_seq => int($bseq),
             user_uid => $uid,
         };
+        $obj->{ql_base_commit_epoch} = $bepoch if defined($bepoch) && length($bepoch) > 0;
+        $obj->{tx_id} = $tx_id if defined($tx_id) && length($tx_id) > 0;
         my $json = JSON::PP->new->canonical->encode($obj);
         open(my $fh, ">", $tmp) or die "txn open failed: $!\n";
         print $fh "$json\n" or die "txn write failed: $!\n";
@@ -1038,7 +1491,7 @@ write_install_txn_verified() {
         close($rfh);
         $rb =~ s/\r?\n\z// if defined $rb;
         die "txn readback mismatch\n" unless defined($rb) && $rb eq $json;
-    ' -- "$txn_file" "$target" "$init_state" "$bak_path" "$bak_id" "$staged_path" "$stg_id" "$ql_work" "$ql_ledger" "$owner_uid" "$stage_dir" "$stage_dir_id" "$repair_in_prog" "$ql_reg_intent" "$base_commit_seq" 2>/dev/null
+    ' -- "$txn_file" "$target" "$init_state" "$bak_path" "$bak_id" "$staged_path" "$stg_id" "$ql_work" "$ql_ledger" "$owner_uid" "$stage_dir" "$stage_dir_id" "$repair_in_prog" "$ql_reg_intent" "$base_commit_seq" "$base_commit_epoch" "$tx_id" 2>/dev/null
 }
 
 write_committed_txn_verified() {
@@ -1051,11 +1504,13 @@ write_committed_txn_verified() {
     local stage_dir="${7:-}"
     local stage_dir_id="${8:-}"
     local base_commit_seq="${9:-${ql_base_commit_seq:-0}}"
+    local base_commit_epoch="${10:-${ql_base_commit_epoch:-}}"
+    local tx_id="${11:-${ql_commit_tx_id:-}}"
     if [ "${FLUX_TEST_FAIL_COMMIT_TXN:-0}" = "1" ]; then
         return 1
     fi
     /usr/bin/perl -MJSON::PP -MIO::Handle -e '
-        my ($txn, $target, $init_state, $backup, $bak_id, $staged, $stg_id, $uid, $sdir, $sdir_id, $bseq) = @ARGV;
+        my ($txn, $target, $init_state, $backup, $bak_id, $staged, $stg_id, $uid, $sdir, $sdir_id, $bseq, $bepoch, $tx_id) = @ARGV;
         $bseq = "0" unless defined($bseq) && $bseq =~ /\A\d+\z/;
         my $tmp = "$txn.tmp.$$";
         my $obj = {
@@ -1073,6 +1528,8 @@ write_committed_txn_verified() {
             ql_base_commit_seq => int($bseq),
             user_uid => $uid,
         };
+        $obj->{ql_base_commit_epoch} = $bepoch if defined($bepoch) && length($bepoch) > 0;
+        $obj->{tx_id} = $tx_id if defined($tx_id) && length($tx_id) > 0;
         my $json = JSON::PP->new->canonical->encode($obj);
         open(my $fh, ">", $tmp) or die "txn open failed: $!\n";
         print $fh "$json\n" or die "txn write failed: $!\n";
@@ -1084,10 +1541,14 @@ write_committed_txn_verified() {
         close($rfh);
         $rb =~ s/\r?\n\z// if defined $rb;
         die "txn readback mismatch\n" unless defined($rb) && $rb eq $json;
+        if (($ENV{FLUX_TEST_KILL_AFTER_COMMIT_TXN} // "") eq "1") {
+            kill("KILL", getppid());
+            kill("KILL", $$);
+        }
         if (($ENV{FLUX_TEST_SIGNAL_AFTER_COMMIT_TXN} // "") eq "1") {
             kill("TERM", getppid());
         }
-    ' -- "$txn_file" "$target" "$init_state" "$bak_path" "$bak_id" "$staged_path" "$stg_id" "$owner_uid" "$stage_dir" "$stage_dir_id" "$base_commit_seq" 2>/dev/null
+    ' -- "$txn_file" "$target" "$init_state" "$bak_path" "$bak_id" "$staged_path" "$stg_id" "$owner_uid" "$stage_dir" "$stage_dir_id" "$base_commit_seq" "$base_commit_epoch" "$tx_id" 2>/dev/null
 }
 
 write_rollback_txn_verified() {
@@ -1113,11 +1574,17 @@ write_rollback_txn_verified() {
     else
         base_commit_seq="${ql_base_commit_seq:-}"
     fi
+    local base_commit_epoch=""
+    if [ "$#" -ge 18 ]; then
+        base_commit_epoch="${18}"
+    else
+        base_commit_epoch="${ql_base_commit_epoch:-}"
+    fi
     if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
         return 1
     fi
     /usr/bin/perl -MJSON::PP -MIO::Handle -e '
-        my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id, $bp, $rp, $pp, $ep, $qw, $ql, $uid, $init_state, $sdir, $sdir_id, $staged_p, $rip, $bseq) = @ARGV;
+        my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id, $bp, $rp, $pp, $ep, $qw, $ql, $uid, $init_state, $sdir, $sdir_id, $staged_p, $rip, $bseq, $bepoch) = @ARGV;
         my $tmp = "$txn.tmp.$$";
         my $obj = {
             schema_version => 2,
@@ -1144,6 +1611,9 @@ write_rollback_txn_verified() {
         if (defined($bseq) && $bseq =~ /\A\d+\z/) {
             $obj->{ql_base_commit_seq} = int($bseq);
         }
+        if (defined($bepoch) && length($bepoch) > 0) {
+            $obj->{ql_base_commit_epoch} = $bepoch;
+        }
         my $json = JSON::PP->new->canonical->encode($obj);
         open(my $fh, ">", $tmp) or die "txn open failed: $!\n";
         print $fh "$json\n" or die "txn write failed: $!\n";
@@ -1156,7 +1626,7 @@ write_rollback_txn_verified() {
         $rb =~ s/\r?\n\z// if defined $rb;
         die "txn readback mismatch\n" unless defined($rb) && $rb eq $json;
     ' -- "$txn_file" "$target" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
-         "$bundle_p" "$rereg_p" "$ql_prefs_p" "$ql_elec_p" "$ql_work" "$ql_ledger" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" "$repair_in_prog" "$base_commit_seq" 2>/dev/null
+         "$bundle_p" "$rereg_p" "$ql_prefs_p" "$ql_elec_p" "$ql_work" "$ql_ledger" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" "$repair_in_prog" "$base_commit_seq" "$base_commit_epoch" 2>/dev/null
 }
 
 # B14-10, B15-02, B15-11, B16-03, B17-03, B17-04, B17-05, B17-17: Reconcile any interrupted forward-placement
@@ -1217,6 +1687,18 @@ function run(argv) {
         }
         baseCommitSeq = String(j.ql_base_commit_seq);
     }
+    var baseCommitEpoch = '';
+    if (hasOwn.call(j, 'ql_base_commit_epoch')) {
+        if (typeof j.ql_base_commit_epoch !== 'string' || !/^[A-Za-z0-9_-]{8,128}$/.test(j.ql_base_commit_epoch)) {
+            return 'CORRUPT';
+        }
+        baseCommitEpoch = j.ql_base_commit_epoch;
+    }
+    var txId = '';
+    if (hasOwn.call(j, 'tx_id')) {
+        if (typeof j.tx_id !== 'string') return 'CORRUPT';
+        txId = j.tx_id;
+    }
     var stagedPath = (typeof j.staged === 'string') ? j.staged : '';
     var stagedId = (typeof j.staged_id === 'string') ? j.staged_id : '';
     var rbSlot = (typeof j.rollback_slot === 'string') ? j.rollback_slot : '';
@@ -1231,7 +1713,7 @@ function run(argv) {
     var uid = (typeof j.user_uid === 'string') ? j.user_uid : '';
     var stageDir = (typeof j.stage_dir === 'string' && j.stage_dir.length > 0) ? j.stage_dir : qlWork;
     var stageDirId = (typeof j.stage_dir_id === 'string') ? j.stage_dir_id : '';
-    return [j.target, j.backup, j.backup_id, phase, initState, stagedPath, stagedId, rbSlot, bundleP, reregP, prefsP, elecP, qlWork, qlLedger, uid, stageDir, stageDirId, repairInProg, qlRegIntent, baseCommitSeq].join('\x1f');
+    return [j.target, j.backup, j.backup_id, phase, initState, stagedPath, stagedId, rbSlot, bundleP, reregP, prefsP, elecP, qlWork, qlLedger, uid, stageDir, stageDirId, repairInProg, qlRegIntent, baseCommitSeq, baseCommitEpoch, txId].join('\x1f');
 }
 JXA_TXN
     )
@@ -1251,8 +1733,8 @@ JXA_TXN
     esac
     local rec_target="" rec_backup="" rec_backup_id="" rec_phase="" rec_init_state="" rec_staged_path="" rec_staged_id="" rec_rb_slot=""
     local rec_bundle_p="false" rec_rereg_p="false" rec_prefs_p="false" rec_elec_p="false" rec_ql_work="" rec_ql_ledger="" rec_uid="" rec_stage_dir="" rec_stage_dir_id=""
-    local rec_repair_in_prog="false" rec_ql_reg_intent="unknown" rec_ql_base_seq=""
-    IFS=$'\x1f' read -r rec_target rec_backup rec_backup_id rec_phase rec_init_state rec_staged_path rec_staged_id rec_rb_slot rec_bundle_p rec_rereg_p rec_prefs_p rec_elec_p rec_ql_work rec_ql_ledger rec_uid rec_stage_dir rec_stage_dir_id rec_repair_in_prog rec_ql_reg_intent rec_ql_base_seq <<< "$txn_fields"
+    local rec_repair_in_prog="false" rec_ql_reg_intent="unknown" rec_ql_base_seq="" rec_ql_base_epoch="" rec_tx_id=""
+    IFS=$'\x1f' read -r rec_target rec_backup rec_backup_id rec_phase rec_init_state rec_staged_path rec_staged_id rec_rb_slot rec_bundle_p rec_rereg_p rec_prefs_p rec_elec_p rec_ql_work rec_ql_ledger rec_uid rec_stage_dir rec_stage_dir_id rec_repair_in_prog rec_ql_reg_intent rec_ql_base_seq rec_ql_base_epoch rec_tx_id <<< "$txn_fields"
     if [ "$rec_target" != "$target" ]; then
         printf 'Interrupted-install transaction target mismatch (%s != %s); inspect manually.\n' "$rec_target" "$target" >&2
         return 1
@@ -1263,14 +1745,27 @@ JXA_TXN
         cleanup_verified_vendor_stage_dir "$rec_stage_dir" "$rec_stage_dir_id" "$rec_uid" "$rec_staged_id" "$rec_backup_id" "$allow_prev_backup"
     }
 
-    # B18-02 & B22-02: A durably committed transaction ensures user-wide Quick Look commit_seq
-    # advanced, finishes leftover cleanup, and retires the journal without rolling back!
+    local cur_uid
+    cur_uid=$(id -u)
+
+    # B23-11: Validate recorded UID BEFORE the committed branch performs ANY user-specific
+    # commit_seq update, stage cleanup, or journal removal!
     if [ "$rec_phase" = "committed" ]; then
+        local txn_disk_uid=""
+        txn_disk_uid=$(/usr/bin/stat -f '%u' "$txn_file" 2>/dev/null || true)
+        if { [ -n "$rec_uid" ] && [ "$rec_uid" != "$cur_uid" ]; } || { [ -z "$rec_uid" ] && [ -n "$txn_disk_uid" ] && [ "$txn_disk_uid" != "$cur_uid" ]; }; then
+            printf 'Committed transaction journal %s belongs to uid=%s (current uid=%s); refusing user-specific finalization and preserving %s untouched.\n' "$txn_file" "${rec_uid:-$txn_disk_uid}" "$cur_uid" "$txn_file" >&2
+            return 1
+        fi
         if [ -n "$rec_ql_base_seq" ]; then
-            advance_ql_user_commit_seq "$target" "$rec_ql_base_seq" || return 1
+            advance_ql_user_commit_seq "$target" "$rec_ql_base_seq" "$rec_tx_id" "$rec_ql_base_epoch" || return 1
+        fi
+        local allow_commit_prev=0
+        if [ "$rec_init_state" = "present" ] && [ -n "$rec_backup_id" ]; then
+            allow_commit_prev=1
         fi
         local clean_rc=0
-        _cleanup_verified_vendor_stage_dir 1 || clean_rc=$?
+        _cleanup_verified_vendor_stage_dir "$allow_commit_prev" || clean_rc=$?
         if [ "$clean_rc" -eq 3 ]; then
             printf 'Owned staging cleanup failed for committed transaction %s; retaining cleanup journal.\n' "$txn_file" >&2
             return 1
@@ -1318,9 +1813,10 @@ function run(argv) { if ($.renameatx_np(-2, argv[0], -2, argv[1], 4) !== 0) $.ex
 JXA_ABS_ISO
                 then
                     if [ "$(/usr/bin/stat -f '%d:%i' "$abs_slot" 2>/dev/null || true)" = "$rec_staged_id" ]; then
-                        rm -rf "$abs_slot" || true
-                        bundle_ok=true
-                        printf 'Removed unconfirmed FluxMarkdown bundle from interrupted fresh install.\n' >&2
+                        if remove_verified_bundle_quarantined "$abs_slot" "$rec_staged_id" "$abs_parent" "$( [ "$abs_parent" = "$rec_stage_dir" ] && printf '%s' "$rec_stage_dir_id" || true )"; then
+                            bundle_ok=true
+                            printf 'Removed unconfirmed FluxMarkdown bundle from interrupted fresh install.\n' >&2
+                        fi
                     else
                         /usr/bin/osascript -l JavaScript - "$abs_slot" "$target" <<'JXA_ABS_UNDO' >/dev/null 2>&1 || true
 ObjC.import('Foundation');
@@ -1358,7 +1854,7 @@ JXA_ABS_UNDO
             rec_backup="$bak_src"
             write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                 "$bak_src" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" || return 1
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || return 1
             if /usr/bin/osascript -l JavaScript - "$bak_src" "$target" <<'JXA_TXN_RESTORE'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
@@ -1413,9 +1909,9 @@ JXA_TXN_RESTORE
                 rec_backup="$bak_src"
                 write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                     "$bak_src" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" || return 1
+                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || return 1
                 # Optional deterministic test hook right between verifying backup/staged and
-                # performing the recovery exchange so B18-01 tests can inject third-party bundle C!
+                # performing the recovery exchange so B18-01 / B23-05 tests can inject bundle C!
                 if [ -n "${FLUX_TEST_RECOVERY_READY_FILE:-}" ]; then
                     printf 'ready\n' > "$FLUX_TEST_RECOVERY_READY_FILE"
                 fi
@@ -1442,16 +1938,33 @@ function devIno(path) {
 }
 function run(argv) {
     var bakSrc = argv[0], tgt = argv[1], bakId = argv[2], stgId = argv[3];
+    // B23-05: Re-verify BOTH backup and target identities immediately BEFORE RENAME_SWAP!
+    if (!bakId || !stgId || devIno(bakSrc) !== bakId || devIno(tgt) !== stgId) {
+        $.exit(2);
+    }
+    var postReady = $.NSProcessInfo.processInfo.environment.objectForKey('FLUX_TEST_SWAP_POST_PRECHECK_READY_FILE');
+    if (postReady && !postReady.isNil()) {
+        $.NSString.stringWithString('ready\n').writeToFileAtomicallyEncodingError(ObjC.unwrap(postReady), true, $.NSUTF8StringEncoding, null);
+    }
+    var postRel = $.NSProcessInfo.processInfo.environment.objectForKey('FLUX_TEST_SWAP_POST_PRECHECK_RELEASE_FILE');
+    if (postRel && !postRel.isNil()) {
+        var relPath = ObjC.unwrap(postRel);
+        var fm = $.NSFileManager.defaultManager;
+        var startMs = Date.now();
+        while ((Date.now() - startMs) < 10000 && !fm.fileExistsAtPath(relPath)) {
+            $.NSThread.sleepForTimeInterval(0.02);
+        }
+    }
     if ($.renameatx_np(-2, bakSrc, -2, tgt, 2) !== 0) $.exit(1);
     var newTgtId = devIno(tgt);
     var dispId = devIno(bakSrc);
     if (newTgtId === bakId && stgId.length > 0 && dispId === stgId) {
         return;
     }
-    // B18-01 (P0): Displaced bundle did NOT match staged_id! Undo ONLY while both sides remain
-    // positively identified; NEVER delete bakSrc!
-    if (newTgtId === bakId && dispId.length > 0 && devIno(tgt) === bakId && devIno(bakSrc) === dispId) {
-        if ($.renameatx_np(-2, bakSrc, -2, tgt, 2) === 0 && devIno(tgt) === dispId && devIno(bakSrc) === bakId) {
+    // B18-01 & B23-05: Displaced OR restored side did NOT match expected IDs (e.g. target OR backup
+    // was substituted with C)! Undo symmetrically whenever both sides remain positively identified!
+    if (newTgtId.length > 0 && dispId.length > 0 && devIno(tgt) === newTgtId && devIno(bakSrc) === dispId) {
+        if ($.renameatx_np(-2, bakSrc, -2, tgt, 2) === 0 && devIno(tgt) === dispId && devIno(bakSrc) === newTgtId) {
             $.exit(2);
         }
     }
@@ -1460,11 +1973,19 @@ function run(argv) {
 JXA_TXN_RB_SWAP
                     if [ "$rb_swap_rc" -eq 0 ]; then
                         if [ "$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)" = "$rec_backup_id" ] && [ "$(/usr/bin/stat -f '%d:%i' "$bak_src" 2>/dev/null || true)" = "$rec_staged_id" ]; then
-                            rm -rf "$bak_src" || true
-                            bundle_ok=true
-                            printf 'Recovered previous FluxMarkdown bundle atomically via RENAME_SWAP.\n' >&2
-                            if [ "${FLUX_TEST_KILL_AFTER_RECOVERY_RESTORE:-0}" = "1" ]; then
-                                kill -KILL $$
+                            local bak_parent_dir
+                            bak_parent_dir=$(/usr/bin/dirname "$bak_src")
+                            local bak_parent_id=""
+                            [ "$bak_parent_dir" = "$rec_stage_dir" ] && bak_parent_id="$rec_stage_dir_id"
+                            if remove_verified_bundle_quarantined "$bak_src" "$rec_staged_id" "$bak_parent_dir" "$bak_parent_id"; then
+                                bundle_ok=true
+                                printf 'Recovered previous FluxMarkdown bundle atomically via RENAME_SWAP.\n' >&2
+                                if [ "${FLUX_TEST_KILL_AFTER_RECOVERY_RESTORE:-0}" = "1" ]; then
+                                    kill -KILL $$
+                                fi
+                            else
+                                identity_race_detected=true
+                                printf 'Displaced staged bundle %s failed quarantined deletion verification after rollback swap; preserving %s and %s untouched.\n' "$bak_src" "$bak_src" "$txn_file" >&2
                             fi
                         else
                             identity_race_detected=true
@@ -1472,7 +1993,7 @@ JXA_TXN_RB_SWAP
                         fi
                     elif [ "$rb_swap_rc" -eq 2 ] || [ "$rb_swap_rc" -eq 3 ]; then
                         identity_race_detected=true
-                        printf 'Target %s changed concurrently before rollback swap (rc=%s, expected staged_id=%s); refusing deletion and preserving %s, %s, and %s untouched.\n' "$target" "$rb_swap_rc" "$rec_staged_id" "$target" "$bak_src" "$txn_file" >&2
+                        printf 'Target %s or backup %s changed concurrently before rollback swap (rc=%s, expected bak_id=%s staged_id=%s); refusing deletion and preserving %s, %s, and %s untouched.\n' "$target" "$bak_src" "$rb_swap_rc" "$rec_backup_id" "$rec_staged_id" "$target" "$bak_src" "$txn_file" >&2
                     fi
                 fi
                 if [ "$bundle_ok" != true ] && [ "$identity_race_detected" != true ]; then
@@ -1527,14 +2048,27 @@ JXA_TXN_RB_FB
         fi
     fi
 
-    # B22-03: After confirmed quiescence (enforced by acquire_lock), re-read the repair ledger
-    # whenever repair_in_progress was recorded BEFORE deciding whether post-steps are clear!
+    # B22-03 & B23-08: After confirmed quiescence (enforced by acquire_lock), if repair_in_progress
+    # was recorded and the ledger is now present, validate owner UID first, discover pending flags
+    # ONCE, and immediately persist repair_in_progress=false so subsequent retries NEVER reopen an
+    # already completed election or preference step!
     if [ "$rec_repair_in_prog" = "true" ]; then
         if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
+            if [ -n "$rec_uid" ] && [ "$rec_uid" != "$cur_uid" ]; then
+                printf 'Interrupted rollback journal belongs to uid=%s (current uid=%s); refusing ledger discovery and retaining %s.\n' "$rec_uid" "$cur_uid" "$txn_file" >&2
+                return 1
+            fi
             rec_prefs_p="true"
             rec_elec_p="true"
             if [ "$rec_init_state" = "present" ] && [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
                 rec_rereg_p="true"
+            fi
+            rec_repair_in_prog="false"
+            if ! write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
+                "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
+                printf 'Failed to persist discovered repair ledger recovery state in %s; retaining recovery inputs.\n' "$txn_file" >&2
+                return 1
             fi
         fi
     fi
@@ -1553,13 +2087,20 @@ JXA_TXN_RB_FB
         if [ "$rec_phase" != "rollback" ] || [ "$rec_bundle_p" = "true" ]; then
             if ! write_rollback_txn_verified "false" "false" "false" "false" \
                 "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq"; then
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
                 printf 'Failed to persist terminal rollback completion record %s; retaining %s and replay inputs.\n' "$txn_file" "${rec_stage_dir:-$rec_ql_work}" >&2
                 return 1
             fi
         fi
         if [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
-            rm -rf "$rec_rb_slot" || true
+            local rb_slot_pdir
+            rb_slot_pdir=$(/usr/bin/dirname "$rec_rb_slot")
+            local rb_slot_pid=""
+            [ "$rb_slot_pdir" = "$rec_stage_dir" ] && rb_slot_pid="$rec_stage_dir_id"
+            if ! remove_verified_bundle_quarantined "$rec_rb_slot" "$rec_staged_id" "$rb_slot_pdir" "$rb_slot_pid"; then
+                printf 'Refusing to retire journal %s because rollback slot %s failed quarantined removal verification.\n' "$txn_file" "$rec_rb_slot" >&2
+                return 1
+            fi
         fi
         local clean_rc=0
         _cleanup_verified_vendor_stage_dir 0 || clean_rc=$?
@@ -1582,20 +2123,18 @@ JXA_TXN_RB_FB
     # identity matches rec_staged_id before removal!
     write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
         "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" || true
+        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || true
 
-    local cur_uid
-    cur_uid=$(id -u)
     local all_post_ok=true
 
     if [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
-        local rb_slot_cur_id=""
-        rb_slot_cur_id=$(/usr/bin/stat -f '%d:%i' "$rec_rb_slot" 2>/dev/null || true)
-        if [ ! -L "$rec_rb_slot" ] && [ -n "$rec_staged_id" ] && [ "$rb_slot_cur_id" = "$rec_staged_id" ]; then
-            rm -rf "$rec_rb_slot" || true
-        else
+        local rb_slot_pdir2
+        rb_slot_pdir2=$(/usr/bin/dirname "$rec_rb_slot")
+        local rb_slot_pid2=""
+        [ "$rb_slot_pdir2" = "$rec_stage_dir" ] && rb_slot_pid2="$rec_stage_dir_id"
+        if ! remove_verified_bundle_quarantined "$rec_rb_slot" "$rec_staged_id" "$rb_slot_pdir2" "$rb_slot_pid2"; then
             all_post_ok=false
-            printf 'Refusing to remove rollback slot %s: identity (%s) does not match recorded staged_id (%s); preserving %s and %s untouched.\n' "$rec_rb_slot" "${rb_slot_cur_id:-unknown}" "${rec_staged_id:-empty}" "$rec_rb_slot" "$txn_file" >&2
+            printf 'Refusing to remove rollback slot %s: quarantined identity verification failed (expected staged_id=%s); preserving %s and %s untouched.\n' "$rec_rb_slot" "${rec_staged_id:-empty}" "$rec_rb_slot" "$txn_file" >&2
         fi
     fi
 
@@ -1606,16 +2145,19 @@ JXA_TXN_RB_FB
         return 1
     fi
 
-    # B22-03: If repair_in_progress was still active after quiescence WITHOUT a change ledger,
-    # explicitly verify live Quick Look state against pre-repair snapshot before retiring!
+    # B22-03 & B23-10: If repair_in_progress was still active after quiescence WITHOUT a change ledger,
+    # explicitly verify BOTH live Quick Look preferences AND live Quick Look extension election against
+    # pre-repair snapshots before clearing repair_in_progress!
     if [ "$rec_repair_in_prog" = "true" ] && { [ -z "$rec_ql_ledger" ] || [ ! -f "$rec_ql_ledger" ]; }; then
         local rip_sup_rc=0
-        ql_rollback_superseded_by_later_commit "$rec_ql_base_seq" || rip_sup_rc=$?
+        ql_rollback_superseded_by_later_commit "$rec_ql_base_seq" "$rec_ql_base_epoch" || rip_sup_rc=$?
         if [ "$rip_sup_rc" -eq 0 ]; then
             rec_repair_in_prog="false"
         elif [ "$rip_sup_rc" -eq 2 ]; then
             all_post_ok=false
         elif [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ]; then
+            local rip_prefs_ok=false
+            local rip_elec_ok=false
             local rip_live_plist="$rec_ql_work/ql-domain-after.plist"
             local rip_live_err="$rec_ql_work/ql-domain-after.err"
             local rip_exp_rc=0
@@ -1635,18 +2177,69 @@ function run(argv) {
 }
 JXA_RIP_CMP
                 if [ "$rip_check_rc" -eq 0 ]; then
-                    rec_repair_in_prog="false"
+                    rip_prefs_ok=true
                 else
                     all_post_ok=false
                     printf 'Previous repair helper exited without writing change ledger %s while Quick Look preferences differ from pre-repair snapshot; retaining %s and %s for manual resolution.\n' "${rec_ql_ledger:-<empty>}" "$rec_ql_work" "$txn_file" >&2
                 fi
             elif [ "$rip_exp_rc" -ne 0 ] && [ ! -f "$rec_ql_work/ql-domain-before.plist" ] && [ -f "$rip_live_err" ] && /usr/bin/grep -qi 'does not exist' "$rip_live_err"; then
-                rec_repair_in_prog="false"
+                rip_prefs_ok=true
             else
                 all_post_ok=false
                 printf 'Previous repair helper exited without writing change ledger %s and pre/post Quick Look preference equivalence could not be confirmed (rc=%s); retaining %s and %s.\n' "${rec_ql_ledger:-<empty>}" "$rip_exp_rc" "$rec_ql_work" "$txn_file" >&2
             fi
             rm -f "$rip_live_plist" "$rip_live_err" || true
+
+            # B23-10: Also verify saved ql-election-before.json against live pluginkit election!
+            local rip_elec_snap="$rec_ql_work/ql-election-before.json"
+            if [ -f "$rip_elec_snap" ] && [ ! -L "$rip_elec_snap" ]; then
+                local saved_prior_elec=""
+                saved_prior_elec=$(/usr/bin/perl -MJSON::PP -e '
+                    my ($p) = @ARGV;
+                    open(my $fh, "<", $p) or exit 1;
+                    my $raw = do { local $/; <$fh> };
+                    close($fh);
+                    my $obj = eval { JSON::PP->new->decode($raw) };
+                    exit 1 unless ref($obj) eq "HASH";
+                    my $pe = $obj->{priorElection};
+                    exit 1 unless defined($pe) && !ref($pe);
+                    print $pe;
+                ' -- "$rip_elec_snap" 2>/dev/null || echo 'corrupt')
+                case "$saved_prior_elec" in
+                    enabled|disabled|default|absent)
+                        local rip_pk_file="$rec_ql_work/ql-election-live.out"
+                        local rip_pk_rc=0
+                        run_bounded_cmd "$rip_pk_file" "$pluginkit_bin" -m -A -D -v -i com.xykong.Markdown.QuickLook || rip_pk_rc=$?
+                        local rip_pk_out=""
+                        [ -f "$rip_pk_file" ] && rip_pk_out=$(cat "$rip_pk_file" 2>/dev/null || true)
+                        rm -f "$rip_pk_file" || true
+                        if [ "$rip_pk_rc" -eq 0 ]; then
+                            local rip_live_elec=""
+                            rip_live_elec=$(parse_ql_election_output "$rip_pk_out" "$target/Contents/PlugIns/MarkdownPreview.appex")
+                            if [ "$rip_live_elec" = "$saved_prior_elec" ]; then
+                                rip_elec_ok=true
+                            else
+                                all_post_ok=false
+                                printf 'Previous repair helper exited without writing change ledger %s while Quick Look extension election changed (prior=%s, live=%s); preserving %s and %s without blind election writes.\n' "${rec_ql_ledger:-<empty>}" "$saved_prior_elec" "$rip_live_elec" "$rec_ql_work" "$txn_file" >&2
+                            fi
+                        else
+                            all_post_ok=false
+                            printf 'Previous repair helper exited without writing change ledger %s and live Quick Look extension election could not be queried (rc=%s); retaining %s and %s.\n' "${rec_ql_ledger:-<empty>}" "$rip_pk_rc" "$rec_ql_work" "$txn_file" >&2
+                        fi
+                        ;;
+                    *)
+                        all_post_ok=false
+                        printf 'Previous repair helper exited without writing change ledger %s and saved Quick Look election snapshot %s is inconclusive (%s); retaining %s and %s.\n' "${rec_ql_ledger:-<empty>}" "$rip_elec_snap" "$saved_prior_elec" "$rec_ql_work" "$txn_file" >&2
+                        ;;
+                esac
+            else
+                all_post_ok=false
+                printf 'Previous repair helper exited without writing change ledger %s and Quick Look election snapshot %s is missing; retaining %s and %s.\n' "${rec_ql_ledger:-<empty>}" "$rip_elec_snap" "$rec_ql_work" "$txn_file" >&2
+            fi
+
+            if [ "$rip_prefs_ok" = true ] && [ "$rip_elec_ok" = true ]; then
+                rec_repair_in_prog="false"
+            fi
         else
             all_post_ok=false
             printf 'Previous repair helper left repair_in_progress=true with missing staging evidence (%s); retaining %s.\n' "${rec_ql_work:-<empty>}" "$txn_file" >&2
@@ -1654,7 +2247,7 @@ JXA_RIP_CMP
         if [ "$rec_repair_in_prog" = "false" ]; then
             if ! write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
                 "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq"; then
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
                 all_post_ok=false
             fi
         fi
@@ -1675,7 +2268,7 @@ JXA_RIP_CMP
                 # B22-05: Checkpoint cleared reregister_pending immediately BEFORE starting preference rollback!
                 if ! write_rollback_txn_verified "false" "false" "$rec_prefs_p" "$rec_elec_p" \
                     "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq"; then
+                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
                     all_post_ok=false
                     printf 'Failed to checkpoint completed re-registration in %s; retaining recovery state.\n' "$txn_file" >&2
                 fi
@@ -1687,7 +2280,7 @@ JXA_RIP_CMP
             rec_rereg_p="false"
             write_rollback_txn_verified "false" "false" "$rec_prefs_p" "$rec_elec_p" \
                 "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" || all_post_ok=false
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || all_post_ok=false
         fi
     fi
 
@@ -1698,13 +2291,13 @@ JXA_RIP_CMP
             # announcing recovery success!
             if [ "$rec_prefs_p" = "true" ]; then
                 local kp_rc=0
-                restore_ql_keys_if_changed "$rec_ql_work" "$rec_ql_ledger" "$rec_ql_work/ql-domain-before.plist" "ok" "$rec_ql_base_seq" || kp_rc=$?
+                restore_ql_keys_if_changed "$rec_ql_work" "$rec_ql_ledger" "$rec_ql_work/ql-domain-before.plist" "ok" "$rec_ql_base_seq" "$rec_ql_base_epoch" || kp_rc=$?
                 if [ "$kp_rc" -eq 0 ]; then
                     rec_prefs_p="false"
                     # B22-05: Checkpoint cleared ql_prefs_pending immediately BEFORE election rollback!
                     if ! write_rollback_txn_verified "false" "$rec_rereg_p" "false" "$rec_elec_p" \
                         "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq"; then
+                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
                         all_post_ok=false
                         printf 'Failed to checkpoint completed preference recovery in %s; retaining recovery state.\n' "$txn_file" >&2
                     fi
@@ -1718,15 +2311,12 @@ JXA_RIP_CMP
             fi
             if [ "$rec_elec_p" = "true" ]; then
                 local ep_rc=0
-                restore_ql_election_if_changed "$rec_ql_work" "$rec_ql_ledger" "$rec_ql_base_seq" || ep_rc=$?
+                restore_ql_election_if_changed "$rec_ql_work" "$rec_ql_ledger" "$rec_ql_base_seq" "$rec_ql_base_epoch" || ep_rc=$?
                 if [ "$ep_rc" -eq 0 ]; then
                     rec_elec_p="false"
-                    if [ "$rec_prefs_p" = "false" ]; then
-                        rec_repair_in_prog="false"
-                    fi
                     write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "false" \
                         "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" || all_post_ok=false
+                        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || all_post_ok=false
                 elif [ "$ep_rc" -eq 65 ]; then
                     all_post_ok=false
                     printf 'Interrupted rollback Quick Look election ledger %s is malformed or unusable (rc=65); retaining %s and %s untouched without blind writes.\n' "$rec_ql_ledger" "$rec_ql_work" "$txn_file" >&2
@@ -1746,7 +2336,7 @@ JXA_RIP_CMP
         # BEFORE deleting any staging directory or replay inputs! Retain inputs on persistence failure.
         if ! write_rollback_txn_verified "false" "false" "false" "false" \
             "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-            "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq"; then
+            "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "false" "$rec_ql_base_seq" "$rec_ql_base_epoch"; then
             printf 'Failed to persist terminal rollback completion record %s; retaining %s and replay inputs.\n' "$txn_file" "${rec_stage_dir:-$rec_ql_work}" >&2
             return 1
         fi
@@ -1768,7 +2358,7 @@ JXA_RIP_CMP
     fi
     write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
         "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" || true
+        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" "$rec_repair_in_prog" "$rec_ql_base_seq" "$rec_ql_base_epoch" || true
     return 1
 }
 
@@ -1892,18 +2482,24 @@ restore_ql_keys_if_changed() {
     local active_snap_plist="${3:-${ql_snap_plist:-}}"
     local active_snap_state="${4:-${ql_snapshot_state:-}}"
     local base_commit_seq=""
+    local base_commit_epoch=""
     if [ "$#" -ge 5 ]; then
         base_commit_seq="$5"
     else
         base_commit_seq="${ql_base_commit_seq:-}"
     fi
+    if [ "$#" -ge 6 ]; then
+        base_commit_epoch="$6"
+    else
+        base_commit_epoch="${ql_base_commit_epoch:-}"
+    fi
     if [ "$active_snap_state" != "ok" ] && [ "$active_snap_state" != "absent" ]; then
         printf '%s\n' 'Warning: skipping Quick Look preference rollback because initial snapshot state is unavailable.' >&2
         return 1
     fi
-    if [ -n "$base_commit_seq" ] && declare -F ql_rollback_superseded_by_later_commit >/dev/null 2>&1; then
+    if { [ -n "$base_commit_seq" ] || [ -n "$base_commit_epoch" ]; } && declare -F ql_rollback_superseded_by_later_commit >/dev/null 2>&1; then
         local sup_rc=0
-        ql_rollback_superseded_by_later_commit "$base_commit_seq" || sup_rc=$?
+        ql_rollback_superseded_by_later_commit "$base_commit_seq" "$base_commit_epoch" || sup_rc=$?
         if [ "$sup_rc" -eq 0 ]; then
             return 0
         elif [ "$sup_rc" -eq 2 ]; then
@@ -2482,7 +3078,11 @@ cleanup() {
     elif [ "$install_completed" = true ]; then
         local post_clean_rc=0
         if [ "$keep_work" = false ] && [ -n "$owned_work" ] && { [ -e "$owned_work" ] || [ -L "$owned_work" ]; }; then
-            cleanup_verified_vendor_stage_dir "$owned_work" "$work_dir_id" "$(id -u)" "$staged_object_id" "$initial_target_id" 1 || post_clean_rc=$?
+            local allow_post_prev=0
+            if [ "$initial_target_state" = "present" ] && [ -n "$initial_target_id" ]; then
+                allow_post_prev=1
+            fi
+            cleanup_verified_vendor_stage_dir "$owned_work" "$work_dir_id" "$(id -u)" "$staged_object_id" "$initial_target_id" "$allow_post_prev" || post_clean_rc=$?
             if [ "$post_clean_rc" -eq 0 ]; then
                 owned_work=""
             else
@@ -2621,12 +3221,12 @@ JXA_CLEANUP_MIDSWAP_REV
                 fi
                 local allow_swap_rollback=true
                 if [ "$backup_mismatch_detected" != true ] && [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
-                    if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
-                        # B21-06 (P2): Require verified pre-swap rollback checkpoint whenever pending
-                        # work exists; abort swap and preserve install journal + both bundles on failure!
+                    if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
+                        # B21-06 & B23-09: Carry full recovery state (including rb_repair_in_prog,
+                        # ql_base_commit_seq, ql_base_commit_epoch) in EVERY rollback checkpoint!
                         if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
                             "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
-                            "$work" "$rb_ledger" "$rb_uid"; then
+                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch"; then
                             rb_txn_active=true
                         else
                             allow_swap_rollback=false
@@ -2662,14 +3262,31 @@ function devIno(path) {
 }
 function run(argv) {
     var prevP = argv[0], tgtP = argv[1], expPrev = argv[2], expStg = argv[3];
+    // B23-05: Re-verify BOTH backup and target identities immediately BEFORE RENAME_SWAP!
+    if (!expPrev || !expStg || devIno(prevP) !== expPrev || devIno(tgtP) !== expStg) {
+        $.exit(2);
+    }
+    var postReady = $.NSProcessInfo.processInfo.environment.objectForKey('FLUX_TEST_SWAP_POST_PRECHECK_READY_FILE');
+    if (postReady && !postReady.isNil()) {
+        $.NSString.stringWithString('ready\n').writeToFileAtomicallyEncodingError(ObjC.unwrap(postReady), true, $.NSUTF8StringEncoding, null);
+    }
+    var postRel = $.NSProcessInfo.processInfo.environment.objectForKey('FLUX_TEST_SWAP_POST_PRECHECK_RELEASE_FILE');
+    if (postRel && !postRel.isNil()) {
+        var relPath = ObjC.unwrap(postRel);
+        var fm = $.NSFileManager.defaultManager;
+        var startMs = Date.now();
+        while ((Date.now() - startMs) < 10000 && !fm.fileExistsAtPath(relPath)) {
+            $.NSThread.sleepForTimeInterval(0.02);
+        }
+    }
     if ($.renameatx_np(-2, prevP, -2, tgtP, 2) !== 0) $.exit(1);
     var newTgtId = devIno(tgtP);
     var dispId = devIno(prevP);
     if (newTgtId === expPrev && dispId === expStg) return;
-    // B19-06 (P2): Post-swap identity mismatch (intervening app C)! Reverse verified swap
-    // so C stays at target and original A stays in previous.app without falling through to isolation!
-    if (newTgtId === expPrev && dispId.length > 0 && devIno(tgtP) === expPrev && devIno(prevP) === dispId) {
-        if ($.renameatx_np(-2, prevP, -2, tgtP, 2) === 0 && devIno(tgtP) === dispId && devIno(prevP) === expPrev) {
+    // B19-06 & B23-05: Post-swap identity mismatch (changed target OR changed backup)!
+    // Reverse verified swap symmetrically whenever both sides remain positively identified!
+    if (newTgtId.length > 0 && dispId.length > 0 && devIno(tgtP) === newTgtId && devIno(prevP) === dispId) {
+        if ($.renameatx_np(-2, prevP, -2, tgtP, 2) === 0 && devIno(tgtP) === dispId && devIno(prevP) === newTgtId) {
             $.exit(2);
         }
     }
@@ -2678,36 +3295,46 @@ function run(argv) {
 JXA_RB_SWAP
                     if [ "$rb_swap_rc" -eq 0 ]; then
                         restored_by_swap=true
-                        if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
+                        if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
                             write_rollback_txn_verified "false" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
                                 "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
-                                "$work" "$rb_ledger" "$rb_uid" && rb_txn_active=true || true
-                        else
+                                "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" && rb_txn_active=true || true
+                            if [ "${FLUX_TEST_KILL_AFTER_POST_SWAP_CKPT:-0}" = "1" ]; then
+                                kill -KILL $$
+                            fi
+                        fi
+                        # B23-02: NEVER rm -rf $work/previous.app by name after checkpoint I/O!
+                        # Quarantine + verify identity before deletion; retain journal on mismatch!
+                        local rm_prev_rc=0
+                        remove_verified_bundle_quarantined "$work/previous.app" "$staged_object_id" "$work" "$work_dir_id" || rm_prev_rc=$?
+                        if [ "$rm_prev_rc" -ne 0 ]; then
+                            keep_work=true
+                            if [ "$rm_prev_rc" -eq 2 ]; then
+                                rb_txn_active=true
+                            fi
+                            printf 'Previous %s restored atomically, but failed to remove failed staged bundle at %s/previous.app (rc=%s)\n' "$target" "$work" "$rm_prev_rc" >&2
+                        elif [ "$rb_rereg_pending" != true ] && [ "$rb_prefs_pending" != true ] && [ "$rb_elec_pending" != true ] && [ "${rb_repair_in_prog:-false}" != true ]; then
                             rm -f "$txn_file" || true
                             rb_txn_active=false
-                        fi
-                        if ! rm -rf "$work/previous.app"; then
-                            keep_work=true
-                            printf 'Previous %s restored atomically, but failed to remove failed staged bundle at %s/previous.app\n' "$target" "$work" >&2
                         fi
                     elif [ "$rb_swap_rc" -eq 2 ] || [ "$rb_swap_rc" -eq 3 ]; then
                         rb_swap_mismatch=true
                         keep_work=true
                         can_restore_previous=false
                         if [ "$rb_swap_rc" -eq 2 ]; then
-                            printf 'Target %s ownership changed concurrently before rollback swap; reversed swap so intervening bundle remains at %s, original backup preserved at %s/previous.app, and journal retained at %s.\n' "$target" "$target" "$work" "$txn_file" >&2
+                            printf 'Target %s or backup %s/previous.app changed concurrently before rollback swap; preserved both bundles and journal at %s untouched.\n' "$target" "$work" "$txn_file" >&2
                         else
-                            printf 'Target %s ownership changed concurrently before rollback swap and reversal could not be confirmed; preserving %s, %s/previous.app, and %s untouched.\n' "$target" "$target" "$work" "$txn_file" >&2
+                            printf 'Target %s or backup %s/previous.app changed concurrently before rollback swap and reversal could not be confirmed; preserving %s, %s/previous.app, and %s untouched.\n' "$target" "$work" "$target" "$work" "$txn_file" >&2
                         fi
                     fi
                 fi
                 if [ "$allow_swap_rollback" = true ] && [ "$restored_by_swap" != true ] && [ "$backup_mismatch_detected" != true ] && [ "$rb_swap_mismatch" != true ]; then
                     local allow_fallback_isolate=true
                     if [ "$has_prev_backup" = true ]; then
-                        # B16-02: Require verified rollback-phase TXN write BEFORE moving target on fallback volumes!
+                        # B16-02 & B23-09: Carry full recovery state in fallback rollback checkpoint!
                         if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
                             "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
-                            "$work" "$rb_ledger" "$rb_uid"; then
+                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch"; then
                             rb_txn_active=true
                         else
                             allow_fallback_isolate=false
@@ -2770,12 +3397,11 @@ JXA_RESTORE_INTERVENING
                         printf 'Refusing exclusive restore of %s/previous.app: identity (%s) does not match pinned original target ID (%s); preserving %s and %s untouched.\n' "$work" "${prev_id:-invalid}" "${initial_target_id:-empty}" "$work" "$txn_file" >&2
                     else
                         local allow_excl_restore=true
-                        # B21-07 (P2): Persist pending Quick Look / re-registration rollback checkpoint
-                        # BEFORE exclusive restore when target was absent so interruption never loses it!
-                        if [ "${rb_txn_active:-false}" != true ] && { [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; }; then
+                        # B21-07 & B23-09: Carry full recovery state before exclusive restore!
+                        if [ "${rb_txn_active:-false}" != true ] && { [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; }; then
                             if write_rollback_txn_verified "true" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                                 "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
-                                "$work" "$rb_ledger" "$rb_uid"; then
+                                "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch"; then
                                 rb_txn_active=true
                             else
                                 allow_excl_restore=false
@@ -2797,11 +3423,14 @@ JXA_RESTORE_EXCL
                             then
                                 restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
                                 if [ -n "$initial_target_id" ] && [ "$restored_id" = "$initial_target_id" ]; then
-                                    if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
+                                    if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ] || [ "${rb_repair_in_prog:-false}" = true ]; then
                                         write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                                             "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
-                                            "$work" "$rb_ledger" "$rb_uid" && rb_txn_active=true || true
-                                    else
+                                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" && rb_txn_active=true || true
+                                        if [ "${FLUX_TEST_KILL_AFTER_POST_EXCL_CKPT:-0}" = "1" ]; then
+                                            kill -KILL $$
+                                        fi
+                                    elif [ -z "$pending_cleanup_slot" ]; then
                                         rm -f "$txn_file" || true
                                         rb_txn_active=false
                                     fi
@@ -2823,9 +3452,15 @@ JXA_RESTORE_EXCL
             fi
         fi
         if [ -n "$pending_cleanup_slot" ] && { [ -e "$pending_cleanup_slot" ] || [ -L "$pending_cleanup_slot" ]; }; then
-            if ! rm -rf "$pending_cleanup_slot"; then
+            # B23-02: Quarantine + verify identity of pending_cleanup_slot before deletion!
+            local rm_slot_rc=0
+            remove_verified_bundle_quarantined "$pending_cleanup_slot" "$staged_object_id" "$work" "$work_dir_id" || rm_slot_rc=$?
+            if [ "$rm_slot_rc" -ne 0 ]; then
                 keep_work=true
-                printf 'Failed to remove staged rollback bundle %s; retaining staging directory %s\n' "$pending_cleanup_slot" "$work" >&2
+                if [ "$rm_slot_rc" -eq 2 ]; then
+                    rb_txn_active=true
+                fi
+                printf 'Failed to remove staged rollback bundle %s (rc=%s); retaining staging directory %s\n' "$pending_cleanup_slot" "$rm_slot_rc" "$work" >&2
             fi
         fi
         if [ "$previous_restored_on_disk" = true ]; then
@@ -2871,7 +3506,7 @@ JXA_RESTORE_EXCL
                                 if [ "${rb_txn_active:-false}" = true ] || [ "$txn_owned_by_this_run" = true ]; then
                                     write_rollback_txn_verified "false" "false" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                                         "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
-                                        "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" || true
+                                        "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" || true
                                 fi
                                 printf '%s\n' 'Registration failed; previous application restored.' >&2
                             else
@@ -2893,7 +3528,7 @@ JXA_RESTORE_EXCL
                     if [ "${rb_txn_active:-false}" = true ] || [ "$txn_owned_by_this_run" = true ]; then
                         write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "false" "${rb_elec_pending:-false}" \
                             "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
-                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" || true
+                            "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" || true
                     fi
                 elif [ "$ql_keys_rc" -eq 65 ]; then
                     # Permanently malformed/incomplete ledger schema: preserve evidence in $work
@@ -2960,7 +3595,7 @@ JXA_RESTORE_EXCL
                 if [ -e "$txn_file" ] || [ -L "$txn_file" ]; then
                     if ! write_rollback_txn_verified "false" "false" "false" "false" \
                         "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
-                        "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "false" "$ql_base_commit_seq"; then
+                        "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "false" "$ql_base_commit_seq" "$ql_base_commit_epoch"; then
                         term_txn_ok=false
                         keep_work=true
                         printf 'Failed to persist terminal rollback completion record %s; retaining recovery inputs in %s.\n' "$txn_file" "$work" >&2
@@ -3000,7 +3635,7 @@ JXA_RESTORE_EXCL
                 write_rollback_txn_verified "$( [ "$bundle_restored_on_disk" = true ] && echo false || echo true )" \
                     "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                     "$final_bak_path" "$final_bak_id" "${rollback_slot:-}" "$staged_object_id" \
-                    "$work" "$work/ql-changes.json" "$(id -u)" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" || true
+                    "$work" "$work/ql-changes.json" "$(id -u)" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" "${rb_repair_in_prog:-false}" "$ql_base_commit_seq" "$ql_base_commit_epoch" || true
             fi
         fi
     fi
@@ -3009,7 +3644,11 @@ JXA_RESTORE_EXCL
     fi
     if [ "$keep_work" = false ] && [ -n "$owned_work" ] && { [ -e "$owned_work" ] || [ -L "$owned_work" ]; }; then
         local final_clean_rc=0
-        cleanup_verified_vendor_stage_dir "$owned_work" "$work_dir_id" "$(id -u)" "$staged_object_id" "$initial_target_id" "$( [ "$install_completed" = true ] && echo 1 || echo 0 )" || final_clean_rc=$?
+        local allow_final_prev=0
+        if [ "$install_completed" = true ] && [ "$initial_target_state" = "present" ] && [ -n "$initial_target_id" ]; then
+            allow_final_prev=1
+        fi
+        cleanup_verified_vendor_stage_dir "$owned_work" "$work_dir_id" "$(id -u)" "$staged_object_id" "$initial_target_id" "$allow_final_prev" || final_clean_rc=$?
         if [ "$final_clean_rc" -ne 0 ]; then
             keep_work=true
             printf 'Retaining staging path %s untouched because live cleanup verification failed (rc=%s).\n' "$owned_work" "$final_clean_rc" >&2
@@ -3024,8 +3663,12 @@ trap 'on_signal 15' TERM
 trap cleanup EXIT
 
 acquire_lock
+# B23-03: Reconcile ANY user-wide pending_commit from ANY destination BEFORE admitting rollback!
+reconcile_ql_user_pending_commit
 reconcile_interrupted_install_txn
-ql_base_commit_seq=$(read_ql_user_commit_seq)
+# B23-07: Initialize/read durable per-user commit state (seq + epoch) AFTER reconciling prior journals!
+IFS=$'\t' read -r ql_base_commit_seq ql_base_commit_epoch < <(ensure_ql_user_commit_state_initialized)
+ql_commit_tx_id=$(/usr/bin/perl -e 'open(my $f, "<:raw", "/dev/urandom") or die; read($f, my $b, 16) == 16 or die; print unpack("H*", $b);')
 verify_replaceable_target "$target"
 work=$(umask 077 && mktemp -d "$app_dir/.flux-install.XXXXXX")
 owned_work="$work"
@@ -3067,7 +3710,7 @@ if [ "$initial_target_state" = "present" ]; then
     fwd_bak_id="$initial_target_id"
 fi
 write_install_txn_verified "$initial_target_state" "$fwd_bak_path" "$fwd_bak_id" "$work/FluxMarkdown.app" "$staged_object_id" \
-    "$work" "$work/ql-changes.json" "$(id -u)" "$work" "$work_dir_id" "false" "false" "$ql_base_commit_seq"
+    "$work" "$work/ql-changes.json" "$(id -u)" "$work" "$work_dir_id" "false" "false" "$ql_base_commit_seq" "$ql_base_commit_epoch" "$ql_commit_tx_id"
 txn_owned_by_this_run=true
 if [ "${FLUX_TEST_KILL_AFTER_INSTALL_TXN:-0}" = "1" ]; then
     kill -KILL $$
@@ -3277,7 +3920,7 @@ fi
 # B22-03 & B22-08: Persist repair_in_progress=true AND ql_registration_intent=true BEFORE
 # dispatching --repair-quicklook so unresolved exit 125 or missing-target crash never loses them!
 if ! write_install_txn_verified "$initial_target_state" "$fwd_bak_path" "$fwd_bak_id" "$work/FluxMarkdown.app" "$staged_object_id" \
-    "$work" "$work/ql-changes.json" "$(id -u)" "$work" "$work_dir_id" "true" "true" "$ql_base_commit_seq"; then
+    "$work" "$work/ql-changes.json" "$(id -u)" "$work" "$work_dir_id" "true" "true" "$ql_base_commit_seq" "$ql_base_commit_epoch" "$ql_commit_tx_id"; then
     printf 'Failed to persist pre-repair transaction state %s; aborting before Quick Look repair.\n' "$txn_file" >&2
     exit 1
 fi
@@ -3310,17 +3953,26 @@ if [ "$final_object_id" != "$staged_object_id" ]; then
     exit 1
 fi
 editor_verification=$(printf '%s\n' "$repair_output" | /usr/bin/awk -F= '$1 == "editor_verification" { val = $2 } END { print val }')
-# B18-02, B19-02, B22-01, B22-02: Defer signals across commit persistence, user-wide Quick Look
-# commit_seq advance, and completion flag handoff; verify stage identity before cleanup!
+# B18-02, B19-02, B22-01, B22-02, B23-03: Defer signals across user-wide pending_commit
+# persistence, local commit persistence, user-wide Quick Look commit_seq advance, and completion
+# flag handoff; verify stage identity before cleanup!
 defer_signals=true
-if ! write_committed_txn_verified "$initial_target_state" "$fwd_bak_path" "$fwd_bak_id" "$work/FluxMarkdown.app" "$staged_object_id" "$(id -u)" "$work" "$work_dir_id" "$ql_base_commit_seq"; then
+if ! record_ql_user_pending_commit "$ql_commit_tx_id" "$target" "$txn_file" "$ql_base_commit_seq" "$ql_base_commit_epoch" "$(id -u)"; then
+    commit_txn_failed=true
+    keep_work_on_exit=true
+    defer_signals=false
+    printf 'Installation registered, but could not durably record user-wide pending commit state at %s; retaining recovery materials in %s.\n' "$ql_user_commit_state_file" "$work" >&2
+    exit 1
+fi
+if ! write_committed_txn_verified "$initial_target_state" "$fwd_bak_path" "$fwd_bak_id" "$work/FluxMarkdown.app" "$staged_object_id" "$(id -u)" "$work" "$work_dir_id" "$ql_base_commit_seq" "$ql_base_commit_epoch" "$ql_commit_tx_id"; then
+    clear_ql_user_pending_commit "$ql_commit_tx_id"
     commit_txn_failed=true
     keep_work_on_exit=true
     defer_signals=false
     printf 'Installation registered, but could not durably record committed transaction state at %s; retaining recovery materials in %s.\n' "$txn_file" "$work" >&2
     exit 1
 fi
-if ! advance_ql_user_commit_seq "$target" "$ql_base_commit_seq"; then
+if ! advance_ql_user_commit_seq "$target" "$ql_base_commit_seq" "$ql_commit_tx_id" "$ql_base_commit_epoch"; then
     commit_txn_failed=true
     keep_work_on_exit=true
     defer_signals=false
@@ -3336,7 +3988,11 @@ if [ "$keep_work_on_exit" = false ] && [ -n "$owned_work" ] && { [ -e "$owned_wo
         rm -rf "$owned_work/previous.app" || true
         kill -TERM $$
     fi
-    cleanup_verified_vendor_stage_dir "$owned_work" "$work_dir_id" "$(id -u)" "$staged_object_id" "$fwd_bak_id" 1 || live_clean_rc=$?
+    allow_live_prev=0
+    if [ "$initial_target_state" = "present" ] && [ -n "$fwd_bak_id" ]; then
+        allow_live_prev=1
+    fi
+    cleanup_verified_vendor_stage_dir "$owned_work" "$work_dir_id" "$(id -u)" "$staged_object_id" "$fwd_bak_id" "$allow_live_prev" || live_clean_rc=$?
     if [ "$live_clean_rc" -eq 0 ]; then
         owned_work=""
     else
