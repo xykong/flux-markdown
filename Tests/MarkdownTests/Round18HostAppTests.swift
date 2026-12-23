@@ -390,7 +390,9 @@ final class Round18HostAppTests: XCTestCase {
 
         XCTAssertEqual(offeredCount, 3, "All 3 distinct versions must be offered for selection")
         XCTAssertEqual(win.editorTextForTesting, v2)
-        XCTAssertTrue(waitUntil { !FileManager.default.fileExists(atPath: url2.path) })
+        // H24-04: Chosen restored draft retains its durable disk backing until superseded or explicitly discarded.
+        XCTAssertEqual(win.adoptedBackingFilenameForTesting, url2.lastPathComponent)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: url2.path), "Chosen version 2 must retain its durable disk backing")
         XCTAssertTrue(FileManager.default.fileExists(atPath: url1.path), "Unchosen version 1 must remain on disk")
         XCTAssertTrue(FileManager.default.fileExists(atPath: url3.path), "Unchosen version 3 must remain on disk")
         XCTAssertTrue(win.hasSpillConflictForTesting, "Remaining unchosen versions must stay surfaced for resolution")

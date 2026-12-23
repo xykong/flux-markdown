@@ -256,7 +256,7 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
             imageAssets: { a1: imgA },
             imageAliases: { 's.svg': 'a1' },
         });
-        expect(unchangedResult?.needsFullRender).toBeFalsy();
+        expect(unchangedResult && 'needsFullRender' in unchangedResult && unchangedResult.needsFullRender).toBeFalsy();
         expect(document.querySelector('#markdown-preview img')).toBe(firstImg);
 
         // Changing middle bytes of imgA -> imgB MUST invalidate incremental reuse and request full render.
@@ -267,7 +267,7 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
             imageAssets: { a1: imgB },
             imageAliases: { 's.svg': 'a1' },
         });
-        expect(changedResult?.needsFullRender).toBe(true);
+        expect(changedResult).toEqual({ needsFullRender: true });
 
         await window.renderMarkdown(initialText + '\n\nLine 2\n\nLine 3', {
             context: 'quicklook',

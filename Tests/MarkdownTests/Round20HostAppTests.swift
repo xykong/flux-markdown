@@ -320,9 +320,18 @@ final class Round20HostAppTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillURL.path),
                       "Opening an oversized saved draft must NOT delete its only durable disk copy")
 
-        // Quitting unchanged restored draft needs no rewrite and keeps exact durable bytes intact.
-        XCTAssertNil(FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination())
+        // Quitting unchanged restored draft verifies the backing file off-main (H24-11), performs
+        // NO rewrite, and keeps the exact durable bytes and file revision intact.
+        let beforeRev = PrivateFileWriter.lstatRevision(at: spillURL)
+        let beforeBytes = try Data(contentsOf: spillURL)
+        let verifyBatchID = FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination()
+        XCTAssertNotNil(verifyBatchID, "H24-11: Unchanged restored draft must verify backing file off-main before approving quit")
+        var verifyOK: Bool?
+        FeedbackMaterialWindow.waitForPendingSpillSavesAsync(forBatchID: verifyBatchID, timeout: 5.0) { verifyOK = $0 }
+        XCTAssertTrue(waitUntil(timeout: 5.0) { verifyOK == true && !win2.isSpillSaveInFlightForTesting })
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillURL.path))
+        XCTAssertEqual(PrivateFileWriter.lstatRevision(at: spillURL), beforeRev, "Unchanged backing file must not be rewritten")
+        XCTAssertEqual(try Data(contentsOf: spillURL), beforeBytes)
 
         // 3. Make a NEW dirty edit while open, then request app termination via MarkdownAppDelegate!
         let editedOversized = String(repeating: "B", count: 4096)

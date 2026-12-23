@@ -397,7 +397,7 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
             baseUrl: '/docs',
             renderVersion: 1,
         });
-        expect(sameVer?.needsFullRender).toBeFalsy();
+        expect(sameVer && 'needsFullRender' in sameVer && sameVer.needsFullRender).toBeFalsy();
 
         // Version bumped -> must request full render instead of keeping ?v=1!
         const bumpedVer = await window.renderMarkdown('\n\nLine 3', {
@@ -407,7 +407,7 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
             baseUrl: '/docs',
             renderVersion: 2,
         });
-        expect(bumpedVer?.needsFullRender).toBe(true);
+        expect(bumpedVer).toEqual({ needsFullRender: true });
         window.setQuickLookFollow(false);
     });
 
