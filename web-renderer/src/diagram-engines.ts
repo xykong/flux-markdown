@@ -678,22 +678,29 @@ function isMermaidTextLimitFallbackSVG(root: ParentNode, processedCode: string):
 }
 
 /**
- * Namespaces every `id` inside a mounted Graphviz SVG and rewrites local SVG references atomically
- * so Graphviz node IDs (e.g. `node1`) never collide with document heading IDs (`#node1`) (W14-04).
+ * Collects all surviving document `[id]` and `[data-heading-slug]` values so generated
+ * Mermaid and Graphviz SVG IDs never collide with Markdown headings or anchors (W20-13, W21-06).
  */
-function namespaceGraphvizSVGIds(svg: SVGSVGElement): void {
-    const elementsWithId = Array.from(svg.querySelectorAll('[id]'));
-    if (elementsWithId.length === 0 && !svg.hasAttribute('id')) return;
-    const prefix = `flux-gv-${++graphvizRenderCounter}-`;
-    const idMap = new Map<string, string>();
-    const allNodes: Element[] = svg.hasAttribute('id') ? [svg, ...elementsWithId] : elementsWithId;
-    for (const el of allNodes) {
-        const oldId = el.getAttribute('id');
-        if (!oldId) continue;
-        const newId = `${prefix}${oldId}`;
-        idMap.set(oldId, newId);
-        el.setAttribute('id', newId);
+function collectReservedDocumentIds(roots: readonly Element[]): Set<string> {
+    const reserved = new Set<string>();
+    for (const root of roots) {
+        if (root.hasAttribute('id')) {
+            const rootId = root.getAttribute('id');
+            if (rootId) reserved.add(rootId);
+        }
+        root.querySelectorAll('[id]').forEach(el => {
+            const existingId = el.getAttribute('id');
+            if (existingId) reserved.add(existingId);
+        });
+        root.querySelectorAll('[data-heading-slug]').forEach(el => {
+            const slug = el.getAttribute('data-heading-slug');
+            if (slug) reserved.add(slug);
+        });
     }
+    return reserved;
+}
+
+function rewriteSvgInternalIdReferences(svg: SVGSVGElement, idMap: Map<string, string>): void {
     if (idMap.size === 0) return;
     const rewriteUrlRefs = (val: string): string =>
         val.replace(/url\(\s*(['"]?)#([^)'"]+)\1\s*\)/g, (match, quote: string, refId: string) => {
@@ -705,6 +712,25 @@ function namespaceGraphvizSVGIds(svg: SVGSVGElement): void {
     const XLINK_NS = 'http://www.w3.org/1999/xlink';
     const allDescendants: Element[] = [svg, ...Array.from(svg.querySelectorAll('*'))];
     for (const el of allDescendants) {
+        if (el.tagName.toLowerCase() === 'style' && el.textContent) {
+            let css = el.textContent;
+            let changed = false;
+            for (const [oldId, newId] of idMap.entries()) {
+                const escaped = oldId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                const re = new RegExp(`#${escaped}(?=[^A-Za-z0-9_-]|$)`, 'g');
+                const next = css.replace(re, `#${newId}`);
+                if (next !== css) {
+                    css = next;
+                    changed = true;
+                }
+            }
+            const urlUpdated = rewriteUrlRefs(css);
+            if (urlUpdated !== css) {
+                css = urlUpdated;
+                changed = true;
+            }
+            if (changed) el.textContent = css;
+        }
         for (const attr of Array.from(el.attributes)) {
             const name = attr.name;
             const val = attr.value;
@@ -729,6 +755,65 @@ function namespaceGraphvizSVGIds(svg: SVGSVGElement): void {
             }
         }
     }
+}
+
+/**
+ * Ensures no `[id]` inside a sanitized SVG collides with surviving document IDs, heading aliases,
+ * or earlier staged diagrams in the same batch, remapping internal references consistently (W21-06).
+ */
+function ensureUniqueSvgIds(fragment: DocumentFragment, reservedIds: Set<string>, prefixBase: string): void {
+    const svg = fragment.querySelector('svg');
+    if (!svg) return;
+    const allNodes: Element[] = [
+        ...(svg.hasAttribute('id') ? [svg] : []),
+        ...Array.from(svg.querySelectorAll('[id]')),
+    ];
+    const idMap = new Map<string, string>();
+    const seenInSvg = new Set<string>();
+    for (const el of allNodes) {
+        const oldId = el.getAttribute('id');
+        if (!oldId) continue;
+        if (reservedIds.has(oldId) || seenInSvg.has(oldId) || document.getElementById(oldId)) {
+            let suffix = 2;
+            let candidate = `${prefixBase}-${oldId}`;
+            while (reservedIds.has(candidate) || seenInSvg.has(candidate) || document.getElementById(candidate)) {
+                candidate = `${prefixBase}-${oldId}-${suffix++}`;
+            }
+            idMap.set(oldId, candidate);
+            el.setAttribute('id', candidate);
+            seenInSvg.add(candidate);
+            reservedIds.add(candidate);
+        } else {
+            seenInSvg.add(oldId);
+            reservedIds.add(oldId);
+        }
+    }
+    rewriteSvgInternalIdReferences(svg, idMap);
+}
+
+/**
+ * Namespaces every `id` inside a mounted Graphviz SVG and rewrites local SVG references atomically
+ * so Graphviz node IDs (e.g. `node1` or prefixed names) never collide with document heading IDs (W14-04, W21-06).
+ */
+function namespaceGraphvizSVGIds(svg: SVGSVGElement, reservedIds: Set<string>): void {
+    const elementsWithId = Array.from(svg.querySelectorAll('[id]'));
+    if (elementsWithId.length === 0 && !svg.hasAttribute('id')) return;
+    const prefix = `flux-gv-${++graphvizRenderCounter}-`;
+    const idMap = new Map<string, string>();
+    const allNodes: Element[] = svg.hasAttribute('id') ? [svg, ...elementsWithId] : elementsWithId;
+    for (const el of allNodes) {
+        const oldId = el.getAttribute('id');
+        if (!oldId) continue;
+        let newId = `${prefix}${oldId}`;
+        let suffix = 2;
+        while (reservedIds.has(newId) || document.getElementById(newId)) {
+            newId = `${prefix}${oldId}-${suffix++}`;
+        }
+        reservedIds.add(newId);
+        idMap.set(oldId, newId);
+        el.setAttribute('id', newId);
+    }
+    rewriteSvgInternalIdReferences(svg, idMap);
 }
 
 export async function renderMermaidDiagrams(
@@ -768,24 +853,16 @@ export async function renderMermaidDiagrams(
             }
         }
 
-        // Collect existing document IDs & heading slugs so Mermaid's internal `<svg id>` never
-        // collides with a Markdown heading fragment or explicit anchor (W20-13).
-        const usedIds = new Set<string>();
-        outputDiv.querySelectorAll('[id]').forEach(el => {
-            const existingId = el.getAttribute('id');
-            if (existingId) usedIds.add(existingId);
-        });
-        outputDiv.querySelectorAll('[data-heading-slug]').forEach(el => {
-            const slug = el.getAttribute('data-heading-slug');
-            if (slug) usedIds.add(slug);
-        });
+        // Collect existing document IDs & heading slugs so Mermaid's internal `<svg id>` and
+        // nested SVG IDs never collide with a Markdown heading fragment or explicit anchor (W20-13, W21-06).
+        const focusDialogForMermaid = document.querySelector('body > section#diagram-focus[role="dialog"]');
+        const usedIds = collectReservedDocumentIds(focusDialogForMermaid ? [outputDiv, focusDialogForMermaid] : [outputDiv]);
         const allocateMermaidSvgId = (base: string): string => {
             let candidate = `${base}-svg`;
             let suffix = 1;
             while (usedIds.has(candidate) || document.getElementById(candidate)) {
                 candidate = `${base}-svg-${++suffix}`;
             }
-            usedIds.add(candidate);
             return candidate;
         };
 
@@ -835,7 +912,8 @@ export async function renderMermaidDiagrams(
                 }
                 if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
                 if (!isCurrent()) return;
-                div.innerHTML = sanitized;
+                ensureUniqueSvgIds(verifyTemplate.content, usedIds, svgRenderId);
+                div.innerHTML = verifyTemplate.innerHTML;
                 div.querySelectorAll('.katex-error').forEach(el => markRendererOwned(el, 'error-node'));
                 onDiagramMounted?.(div);
             } catch (renderErr: unknown) {
@@ -1189,6 +1267,7 @@ export async function refreshThemeDependentDiagrams(
                     katexCssFailed = true;
                 }
             }
+            const reservedThemeIds = collectReservedDocumentIds(scopeRoots);
             for (const div of mermaidDivs) {
                 if (!stillActive() || !div.isConnected) return 'stale';
                 const code = originalDiagramSource(div)?.source || '';
@@ -1198,8 +1277,12 @@ export async function refreshThemeDependentDiagrams(
                     break;
                 }
                 const processedCode = preprocessMermaidNewlines(preprocessMermaidGanttTaskColons(code));
-                // Use a fresh unique render ID so Mermaid never removes the live SVG before parsing succeeds.
-                const freshRenderId = `mermaid-theme-${++mermaidRenderCounter}`;
+                // Use a fresh unique render ID that avoids all surviving document IDs, heading
+                // slugs, and previously staged diagrams in this batch (W21-06).
+                let freshRenderId = '';
+                do {
+                    freshRenderId = `mermaid-theme-${++mermaidRenderCounter}`;
+                } while (reservedThemeIds.has(freshRenderId) || document.getElementById(freshRenderId));
                 try {
                     const { svg } = await mermaidInstance.render(freshRenderId, processedCode);
                     if (!stillActive() || !div.isConnected) return 'stale';
@@ -1212,7 +1295,8 @@ export async function refreshThemeDependentDiagrams(
                     if (isMermaidTextLimitFallbackSVG(verifyTemplate.content, processedCode)) {
                         throw new Error(MERMAID_TEXT_LIMIT_SENTINEL);
                     }
-                    stagedMermaid.push({ div, sanitized });
+                    ensureUniqueSvgIds(verifyTemplate.content, reservedThemeIds, freshRenderId);
+                    stagedMermaid.push({ div, sanitized: verifyTemplate.innerHTML });
                 } catch {
                     if (!stillActive()) return 'stale';
                     logToSwift('[Mermaid] Theme refresh failed; preserving previous batch');
@@ -1353,6 +1437,7 @@ export async function renderGraphvizDiagrams(
         }
     }
 
+    const reservedGraphvizIds = collectReservedDocumentIds(outputDiv ? [outputDiv] : roots);
     for (const block of dotBlocks) {
         if (!isCurrent()) return;
         const pre = block.parentElement;
@@ -1399,7 +1484,7 @@ export async function renderGraphvizDiagrams(
                 pre.insertAdjacentElement('afterend', errDiv);
                 continue;
             }
-            namespaceGraphvizSVGIds(gvSvg);
+            namespaceGraphvizSVGIds(gvSvg, reservedGraphvizIds);
             copySourceRange(pre, wrapper);
             pre.replaceWith(wrapper);
             onDiagramMounted?.(wrapper);

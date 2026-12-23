@@ -28,6 +28,7 @@ export function stepFocusedDiagram(delta: number | null): boolean {
     const host=document.querySelector(`${FOCUS_DIALOG_SELECTOR} .mermaid, ${FOCUS_DIALOG_SELECTOR} .svg-image-diagram`);
     const entry=diagramForHost(host);
     if(!entry)return false;
+    clearPendingDiagramZoom();
     entry.controls.setFactor(delta===null?1:entry.controls.factor*Math.pow(1.25,delta*10));return true;
 }
 export function scrollReadingSurface(x:number,y:number): void {
@@ -75,13 +76,14 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     const fit=()=>{
         const current = diagramForHost(host);
         if (!current) return;
+        clearPendingDiagramZoom();
         current.controls.setFactor(1);
         const box=current.drawing.getBoundingClientRect();
         current.controls.setFactor(Math.min(1,(stage.clientWidth-32)/Math.max(1,box.width),(stage.clientHeight-44)/Math.max(1,box.height)));
         stage.scrollTo?.(0,0);
     };
     const close=workflowButton(s.close,()=>closeCurrent?.());
-    toolbar.append(workflowButton(s.fit,fit),workflowButton(s.actual,()=>entry.controls.setFactor(1)));
+    toolbar.append(workflowButton(s.fit,fit),workflowButton(s.actual,()=>{ clearPendingDiagramZoom(); entry.controls.setFactor(1); }));
     const focusExportButtons: HTMLButtonElement[] = [];
     for(const [action,label] of [['copy',s.copy],['png',s.png],['svg',s.svg]]){
         const btn = workflowButton(label,()=>{
@@ -190,6 +192,10 @@ export function openDiagramFocus(host: HTMLElement): boolean {
             const movable = movableDiagramContainer(host);
             if(stage.contains(host) && stage.contains(movable)) placeholder.replaceWith(movable);
             else placeholder.remove();
+        }
+        const linkNotice = dialog.querySelector<HTMLElement>('#flux-link-open-failure-notice');
+        if (linkNotice) {
+            document.body.appendChild(linkNotice);
         }
         entry.controls.setFactor(factor);dialog.remove();document.body.style.overflow=overflow;
         hidden.forEach(({el,value})=>{if(value===null)el.removeAttribute('aria-hidden');else el.setAttribute('aria-hidden',value);});

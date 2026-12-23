@@ -70,6 +70,26 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             const index = Array.prototype.indexOf.call(parent.childNodes, leaf);
             if (range.comparePoint(parent, index) !== 0 || range.comparePoint(parent, index + 1) !== 0) return false;
         }
+        // Require visible textless inline SVGs (shapes/paths without visible text nodes) to be
+        // covered by the selection range before using the raw block-source shortcut (W21-08).
+        for (const svg of node.querySelectorAll('svg')) {
+            if (svg.parentElement?.closest('svg')) continue;
+            if (hasIgnoredAncestor(svg) || getComputedStyle(svg).display === 'none') continue;
+            if (!source && format === 'plain' && isVisibilityHidden(svg)) continue;
+            let hasVisibleSvgText = false;
+            const svgWalker = document.createTreeWalker(svg, NodeFilter.SHOW_TEXT);
+            for (let t = svgWalker.nextNode() as Text | null; t; t = svgWalker.nextNode() as Text | null) {
+                if (!/\S/.test(t.data) || hasIgnoredAncestor(t.parentElement)) continue;
+                if (t.parentElement && getComputedStyle(t.parentElement).display === 'none') continue;
+                if (!source && format === 'plain' && isVisibilityHidden(t.parentElement)) continue;
+                hasVisibleSvgText = true;
+                break;
+            }
+            if (hasVisibleSvgText) continue;
+            const parent = svg.parentNode!;
+            const index = Array.prototype.indexOf.call(parent.childNodes, svg);
+            if (range.comparePoint(parent, index) !== 0 || range.comparePoint(parent, index + 1) !== 0) return false;
+        }
         const texts: Text[] = [];
         const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
         for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {

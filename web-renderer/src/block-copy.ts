@@ -225,6 +225,16 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
                 entry.timer = timer; timers.add(timer);
             } else {
                 const failure = document.createElement(originalMathSource(block) !== undefined && block.tagName === 'SPAN' ? 'span' : 'div'); failure.className = 'block-copy-error';
+                // Carry the failing block's own validated source range without adding a duplicate
+                // `[data-source-line]` gutter target (W21-14).
+                const rawStart = Number(block.getAttribute('data-source-line') ?? block.getAttribute('data-math-first'));
+                const rawEnd = Number(block.getAttribute('data-source-line-end') ?? block.getAttribute('data-math-last') ?? rawStart);
+                if (Number.isInteger(rawStart) && rawStart > 0 && Number.isInteger(rawEnd) && rawEnd >= rawStart) {
+                    failure.setAttribute('data-feedback-line-start', String(rawStart));
+                    failure.setAttribute('data-feedback-line-end', String(rawEnd));
+                } else {
+                    failure.setAttribute('data-feedback-line-absent', 'true');
+                }
                 markRendererOwned(failure, 'error-node');
                 const select = document.createElement('button'); select.type = 'button'; select.textContent = strings[3];
                 select.addEventListener('click', event => {

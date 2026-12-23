@@ -328,6 +328,59 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     }
                 }
             }
+            // Case 4: Immediately preceded by a paired inline HTML opening tag (e.g. `<em>$x$</em>`,
+            // `<strong>$x$</strong>`, `<span>$x$</span>`) that started after `start` and has a matching
+            // closing tag after the complete inner `$...$` (W21-11).
+            if (prev === '>' && candidateClose - 1 > start) {
+                const VOID_HTML_TAGS = new Set([
+                    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+                    'link', 'meta', 'param', 'source', 'track', 'wbr',
+                ]);
+                let tagStart = -1;
+                for (let k = candidateClose - 2; k > start; k--) {
+                    const ch2 = state.src[k];
+                    if (ch2 === '>') break;
+                    if (ch2 === '\n' && state.src[k - 1] === '\n') break;
+                    if (ch2 === '<') {
+                        tagStart = k;
+                        break;
+                    }
+                }
+                if (tagStart > start) {
+                    const tagSlice = state.src.slice(tagStart, candidateClose);
+                    const openMatch = /^<([a-z][a-z0-9-]*)(?:\s[^<>]*)?>$/i.exec(tagSlice);
+                    if (openMatch && !/\/\s*>$/.test(tagSlice)) {
+                        const tagName = openMatch[1].toLowerCase();
+                        if (!VOID_HTML_TAGS.has(tagName)) {
+                            const openTagRe = new RegExp(`^<${tagName}(?=[\\s/>])[^>]*>`, 'i');
+                            const closeTagRe = new RegExp(`^</${tagName}\\s*>`, 'i');
+                            let depth = 1;
+                            let q = innerClose + 1;
+                            while (q < limit) {
+                                const ch2 = state.src[q];
+                                if (ch2 === '\n' && state.src[q + 1] === '\n') break;
+                                if (ch2 === '<') {
+                                    const rem = state.src.slice(q, limit);
+                                    const cm = closeTagRe.exec(rem);
+                                    if (cm) {
+                                        depth--;
+                                        if (depth === 0) return true;
+                                        q += cm[0].length;
+                                        continue;
+                                    }
+                                    const om = openTagRe.exec(rem);
+                                    if (om && !/\/\s*>$/.test(om[0])) {
+                                        depth++;
+                                        q += om[0].length;
+                                        continue;
+                                    }
+                                }
+                                q++;
+                            }
+                        }
+                    }
+                }
+            }
             return false;
         };
 

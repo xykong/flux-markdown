@@ -48,7 +48,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: '搜索与导航',
-                items: ['打开搜索', '下一个匹配', '上一个匹配', '关闭搜索', '右上角目录按钮打开 TOC'],
+                items: ['打开搜索', '下一个匹配', '上一个匹配', '关闭搜索', '目录按钮（顶部工具栏）'],
             },
             zoom: {
                 title: '缩放',
@@ -84,7 +84,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: 'Search & Navigation',
-                items: ['Open search', 'Next match', 'Previous match', 'Close search', 'TOC button (top-right)'],
+                items: ['Open search', 'Next match', 'Previous match', 'Close search', 'Contents button (top toolbar)'],
             },
             zoom: {
                 title: 'Zoom',
@@ -120,7 +120,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: 'Suche & Navigation',
-                items: ['Suche öffnen', 'Nächster Treffer', 'Vorheriger Treffer', 'Suche schließen', 'TOC-Button (oben rechts)'],
+                items: ['Suche öffnen', 'Nächster Treffer', 'Vorheriger Treffer', 'Suche schließen', 'Inhaltsverzeichnis-Button (obere Symbolleiste)'],
             },
             zoom: {
                 title: 'Zoom',
@@ -156,7 +156,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: 'Recherche & Navigation',
-                items: ['Ouvrir la recherche', 'Résultat suivant', 'Résultat précédent', 'Fermer la recherche', 'Bouton TOC (en haut à droite)'],
+                items: ['Ouvrir la recherche', 'Résultat suivant', 'Résultat précédent', 'Fermer la recherche', 'Bouton Sommaire (barre supérieure)'],
             },
             zoom: {
                 title: 'Zoom',
@@ -228,7 +228,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: 'البحث والتنقل',
-                items: ['فتح البحث', 'المطابقة التالية', 'المطابقة السابقة', 'إغلاق البحث', 'زر المحتويات (أعلى اليمين)'],
+                items: ['فتح البحث', 'المطابقة التالية', 'المطابقة السابقة', 'إغلاق البحث', 'زر المحتويات (الشريط العلوي)'],
             },
             zoom: {
                 title: 'التكبير',
@@ -618,9 +618,9 @@ export class HelpOverlay {
     private getFocusableElements(): HTMLElement[] {
         if (!this.overlayEl) return [];
         const candidates = Array.from(
-            this.overlayEl.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), [tabindex]:not([tabindex="-1"])')
+            this.overlayEl.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], input:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])')
         );
-        return candidates.filter(el => !el.hidden && el.getAttribute('aria-hidden') !== 'true');
+        return candidates.filter(el => !el.hidden && !el.closest('[hidden], [aria-hidden="true"], [inert]'));
     }
 
     private shieldBackground(): void {
@@ -667,7 +667,12 @@ export class HelpOverlay {
                 if (active.id === 'help-cmd-hold-checkbox') focusSelector = '#help-cmd-hold-checkbox';
                 else if (active.classList.contains('help-github-star')) focusSelector = '.help-github-star';
             }
+            const hostedLinkNotice = this.overlayEl.querySelector<HTMLElement>('#flux-link-open-failure-notice');
+            hostedLinkNotice?.remove();
             this.overlayEl.innerHTML = this.buildOverlayHTML();
+            if (hostedLinkNotice) {
+                this.overlayEl.appendChild(hostedLinkNotice);
+            }
             this.overlayEl.querySelector('#help-overlay-close')?.addEventListener('click', () => this.hide());
             const checkbox = this.overlayEl.querySelector<HTMLInputElement>('#help-cmd-hold-checkbox');
             checkbox?.addEventListener('change', () => this.setCmdHoldEnabled(checkbox.checked));
@@ -730,6 +735,10 @@ export class HelpOverlay {
 
     public hide(): void {
         if (!this.isVisible || !this.overlayEl) return;
+        const hostedLinkNotice = this.overlayEl.querySelector<HTMLElement>('#flux-link-open-failure-notice');
+        if (hostedLinkNotice) {
+            document.body.appendChild(hostedLinkNotice);
+        }
         this.isVisible = false;
         this.overlayEl.classList.remove('help-overlay-visible');
         this.unshieldBackground();

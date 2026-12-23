@@ -1,6 +1,6 @@
 import { readingRect } from './reading-geometry';
 import { showZoomFeedback } from './reading-workflow-ui';
-import { diagramZoomAt } from './diagram-zoom-controls';
+import { diagramZoomAt, setExplicitDiagramZoomListener } from './diagram-zoom-controls';
 /** Zoom the reading column without scaling application chrome. */
 export interface ZoomPoint { x: number; y: number; gesture?: number; finished?: boolean }
 interface ReadingAnchor {
@@ -169,6 +169,7 @@ export function clearPendingDiagramZoom(): void {
         pending = undefined;
     }
 }
+setExplicitDiagramZoomListener(clearPendingDiagramZoom);
 
 function focusedDiagramZoomAt(point: { x: number; y: number }): DiagramTarget | undefined {
     const diagram = diagramZoomAt(point);

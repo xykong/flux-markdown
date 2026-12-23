@@ -39,6 +39,7 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     tools.setAttribute('role', 'group'); tools.setAttribute('aria-label', strings[0]);
     const status = document.createElement('span'); status.setAttribute('role', 'status');
     let snapshot: Range | null = null, busy = false, disposed = false, dragging = false, revision = 0;
+    let activePointerId: number | null = null;
     let activeFeedback: { kind: 'success' | 'error'; revision: number; range: Range } | null = null;
     let pendingID: string | undefined;
     let suppressPopup = false;
@@ -195,33 +196,40 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
             // Existing block buttons own this gesture. Do not revive a popup
             // from an earlier selection while focus/disabled state changes.
             suppressedSelection = capture(); suppressPopup = true; snapshot = null;
-            ++revision; dragging = false; tools.hidden = true;
+            ++revision; dragging = false; activePointerId = null; tools.hidden = true;
             return;
         }
         suppressPopup = false;
         // A right-click opens the context menu on the current selection; it starts no new one.
         if ((event as PointerEvent).button !== 0) return;
-        ++revision; dragging = true; tools.hidden = true; clearFeedback();
+        const downPointer = event as PointerEvent;
+        ++revision; dragging = true; activePointerId = typeof downPointer.pointerId === 'number' ? downPointer.pointerId : null; tools.hidden = true; clearFeedback();
     });
     listen(window, 'pointerup', event => {
         const pointer = event as PointerEvent;
-        const insideTools = pointer.target instanceof Node && tools.contains(pointer.target);
-        if (insideTools && !dragging) {
-            // Clicking a toolbar control must not schedule a redundant update that tears down
-            // just-mounted failure controls on the next animation frame (W14-09).
+        // Ignore secondary-button releases or pointerup events outside an active primary drag so
+        // right-clicking never relocates the selection toolbar (W21-17).
+        if (!dragging) {
             return;
         }
+        if (typeof pointer.button === 'number' && pointer.button !== 0) {
+            return;
+        }
+        if (activePointerId !== null && typeof pointer.pointerId === 'number' && pointer.pointerId !== activePointerId) {
+            return;
+        }
+        const insideTools = pointer.target instanceof Node && tools.contains(pointer.target);
         if (!insideTools) {
             const { clientX, clientY } = pointer;
             const inside = clientX >= 0 && clientX < innerWidth && clientY >= 0 && clientY < innerHeight;
             pointerEnd = inside ? { pageX: clientX + scrollX, pageY: clientY + scrollY } : null;
         }
-        dragging = false; schedule();
+        dragging = false; activePointerId = null; schedule();
     });
     function cancelDrag(): void {
         if (!dragging) return;
         pointerEnd = null;
-        dragging = false; schedule();
+        dragging = false; activePointerId = null; schedule();
     }
     listen(window, 'pointercancel', cancelDrag);
     listen(window, 'blur', cancelDrag);

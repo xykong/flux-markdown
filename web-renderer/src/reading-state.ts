@@ -1,6 +1,6 @@
 import { readingRect } from './reading-geometry';
 import { cancelPendingReadingZoom, getCurrentReadingZoom, getReadingZoomRevision, hasQueuedDocumentZoom, setReadingZoom } from './reading-zoom';
-import { feedbackGeneration } from './error-feedback';
+import { feedbackGeneration, isFeedbackCommitPending } from './error-feedback';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { isCommandOnly } from './keyboard-shortcuts';
 import { revealCollapsedAncestors } from './blockquote-collapse';
@@ -10,6 +10,7 @@ import { findElementByAnchor, findElementByExactId } from './anchor-navigation';
 
 export interface ReadingState { id: string; hash: string; index: number; top: number; scrollY: number; zoom: number; sourceLine?: number; mode?: 'preview' | 'source' }
 let documentId='';
+let committedDocumentId='';
 let localDocumentIdentity='';
 let history: ReadingState[]=[];
 let cursor=-1;
@@ -296,10 +297,16 @@ export function restoreReadingState(state: ReadingState, options?: { preserveQue
     restoring=false;
     saveReadingState();return true;
 }
+function isHistorySurfaceCommitted(): boolean {
+    if (isFeedbackCommitPending()) return false;
+    if (rendering && documentId !== committedDocumentId) return false;
+    return true;
+}
+
 function post(action: string, extra: Record<string,unknown>={}): boolean {
     const bridge=window.webkit?.messageHandlers.readingJourney;
-    if(!bridge || !documentId)return false;
-    const payload: Record<string, unknown> = { action, generation: feedbackGeneration(), documentId, ...extra };
+    if(!bridge || !committedDocumentId || !isHistorySurfaceCommitted())return false;
+    const payload: Record<string, unknown> = { action, generation: feedbackGeneration(), documentId: committedDocumentId, ...extra };
     if (payload.state && typeof payload.state === 'object') {
         payload.state = sanitizeReadingSnapshot(payload.state as ReadingState);
     }
@@ -381,6 +388,7 @@ export function resetReadingHistory(): void {
     cancelPendingReadingFrames();
     cancelPendingReadingZoom();
     documentId = '';
+    committedDocumentId = '';
     localDocumentIdentity = '';
     history = [];
     cursor = -1;
@@ -392,10 +400,12 @@ export function resetReadingHistory(): void {
 }
 export function abortReadingRender(): void {
     rendering=false;
+    committedDocumentId='';
 }
 export function finishReadingRender(saved?: ReadingState, preserved?: ReadingState, initialZoom?: number): void {
     const capturedZoomRev = renderAnchorZoomRev;
     const hadQueuedZoom = renderAnchorHadQueuedZoom;
+    committedDocumentId = documentId;
     rendering=false;renderAnchor=undefined;renderAnchorZoomRev=undefined;renderAnchorHadQueuedZoom=false;
     // Preserve either a zoom queued right before refresh (W19-04) or a zoom changed while the
     // same-document reload was in progress (W16-09) instead of reverting to the pre-frame CSS zoom.
@@ -428,12 +438,14 @@ function same(a: ReadingState, b: ReadingState): boolean {
     return true;
 }
 export function recordReadingJump(before: ReadingState, after: ReadingState): void {
+    if(!isHistorySurfaceCommitted())return;
     if(same(before,after))return;
     if(post('jump',{before,after}))return;
     if(cursor<0){history=[before];cursor=0;}else history[cursor]=before;
     history.splice(cursor+1);history.push(after);if(history.length>100)history.shift();cursor=history.length-1;updateNavigation();
 }
 export function jumpToReadingTarget(target: Element): boolean {
+    if(!isHistorySurfaceCommitted())return false;
     revealCollapsedAncestors(target,{focus:false});
     const root=shellElementById('markdown-preview');
     if(!isElementVisibleInLayout(target, root))return false;
@@ -455,6 +467,7 @@ export function jumpToReadingTarget(target: Element): boolean {
     return true;
 }
 export function jumpToReadingTop(): boolean {
+    if(!isHistorySurfaceCommitted())return false;
     const root=shellElementById('markdown-preview');
     const list=blocks();
     const before=captureReadingState();
@@ -476,6 +489,7 @@ export function jumpToReadingTop(): boolean {
     return true;
 }
 export function navigateReadingHistory(direction: number): void {
+    if(!isHistorySurfaceCommitted())return;
     if(post('navigate',{direction,state:captureReadingState()}))return;
     const next=cursor+(direction<0?-1:1);
     if(next<0 || next>=history.length)return;

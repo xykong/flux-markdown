@@ -13,6 +13,12 @@ const labels: Record<string, [string, string, string, string, string]> = {
 
 export type DiagramExportUnavailableReason = 'external-svg' | 'formula-error';
 
+let explicitDiagramZoomListener: (() => void) | undefined;
+/** Registers a callback invoked before explicit diagram zoom button clicks (cancels queued pinches, W21-16). */
+export function setExplicitDiagramZoomListener(listener: (() => void) | undefined): void {
+    explicitDiagramZoomListener = listener;
+}
+
 /** Shared interaction, bounds and labels for rendered and referenced diagrams. */
 export function createDiagramZoomControls(className: string, changed: () => void) {
     const strings = labels[currentRendererLanguage()] || labels.en;
@@ -56,6 +62,7 @@ export function createDiagramZoomControls(className: string, changed: () => void
     const handlers = buttons.map((_button, index) => (event: MouseEvent) => {
         event.preventDefault(); event.stopPropagation();
         if (disposed || !ready) return;
+        explicitDiagramZoomListener?.();
         setFactor(index === 1 ? 1 : factor * (index === 0 ? 1 / 1.25 : 1.25));
     });
     buttons.forEach((button, index) => button.addEventListener('click', handlers[index]));

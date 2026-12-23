@@ -8,6 +8,7 @@ const MAX_DISTINCT_INCIDENTS = 90;
 
 let generation = '';
 let pendingGeneration: string | null = null;
+let pendingGenerationRevision = 0;
 let renderCommitPending = false;
 let nextID = 0;
 let allocatedIDsInGeneration = new Set<string>();
@@ -20,6 +21,7 @@ const localRecoveryActions = new WeakMap<Element, () => void>();
 
 export function feedbackGeneration(): string { return generation; }
 export function pendingFeedbackGeneration(): string | null { return pendingGeneration; }
+export function pendingFeedbackGenerationRevision(): number { return pendingGenerationRevision; }
 export function isFeedbackCommitPending(): boolean { return renderCommitPending; }
 
 /** Registers a user-initiated local recovery callback (such as retrying a failed remote image in-place, W11-11). */
@@ -42,6 +44,7 @@ function resetGenerationState(value: string): void {
  */
 export function stagePendingFeedbackGeneration(value: string): void {
     pendingGeneration = value;
+    ++pendingGenerationRevision;
 }
 
 /**
@@ -51,6 +54,7 @@ export function stagePendingFeedbackGeneration(value: string): void {
 export function beginPendingFeedbackGeneration(value: string): void {
     renderCommitPending = true;
     pendingGeneration = value;
+    ++pendingGenerationRevision;
     resetGenerationState('');
     for (const invalidate of activeInvalidators) invalidate();
 }
@@ -58,12 +62,16 @@ export function beginPendingFeedbackGeneration(value: string): void {
 /**
  * Commits the generation once the new document's DOM has been published,
  * allowing error feedback scanning for the newly committed root.
+ * When `capturedPendingRevision` is provided, preserves any newer staged pending generation
+ * that arrived after this render began (W21-02).
  */
-export function commitFeedbackGeneration(value?: string): void {
+export function commitFeedbackGeneration(value?: string, capturedPendingRevision?: number): void {
     const effective = value ?? pendingGeneration ?? generation;
     const prevGeneration = generation;
     renderCommitPending = false;
-    pendingGeneration = null;
+    if (capturedPendingRevision === undefined || capturedPendingRevision === pendingGenerationRevision) {
+        pendingGeneration = null;
+    }
     if (effective) {
         resetGenerationState(effective);
         if (effective !== prevGeneration) {
@@ -76,6 +84,7 @@ export function commitFeedbackGeneration(value?: string): void {
 export function setFeedbackGeneration(value: string): void {
     if (renderCommitPending) {
         pendingGeneration = value;
+        ++pendingGenerationRevision;
         for (const invalidate of activeInvalidators) invalidate();
         return;
     }
@@ -897,10 +906,22 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         claimedErrorElements.add(element);
         const eventGeneration = generation;
 
-        const sourceBlock = element.closest('[data-source-line]');
-        const first = Number(element.getAttribute('data-math-first') ?? sourceBlock?.getAttribute('data-source-line'));
-        const last = Number(element.getAttribute('data-math-last') ?? sourceBlock?.getAttribute('data-source-line-end'));
-        const sourceRange = validateFeedbackSourceRange(first, last);
+        const explicitStart = element.getAttribute('data-feedback-line-start');
+        const explicitEnd = element.getAttribute('data-feedback-line-end');
+        const explicitAbsent = element.getAttribute('data-feedback-line-absent') === 'true';
+        const sourceBlock = explicitAbsent ? null : element.closest('[data-source-line]');
+        const first = Number(
+            explicitStart
+                ?? element.getAttribute('data-math-first')
+                ?? sourceBlock?.getAttribute('data-source-line')
+        );
+        const last = Number(
+            explicitEnd
+                ?? element.getAttribute('data-math-last')
+                ?? sourceBlock?.getAttribute('data-source-line-end')
+                ?? (explicitStart ?? sourceBlock?.getAttribute('data-source-line'))
+        );
+        const sourceRange = explicitAbsent ? {} : validateFeedbackSourceRange(first, last);
 
         // Bound distinct incidents within native registry limits using a category overflow bucket
         // so the 101st failure remains actionable instead of silently becoming a dead button.

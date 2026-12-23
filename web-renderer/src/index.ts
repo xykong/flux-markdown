@@ -72,6 +72,7 @@ import {
     stagePendingFeedbackGeneration,
     feedbackGeneration,
     pendingFeedbackGeneration,
+    pendingFeedbackGenerationRevision,
 } from './error-feedback';
 import { ExportTimeoutError, waitForExportReady, prepareExport, trackSVGImageLoad, verifyCompletedZeroWidthImage } from './export-readiness';
 import { readAnchorHref, sanitizeDocumentFragment } from './safe-html';
@@ -409,9 +410,36 @@ function resolvePreSelectionOffset(pre: HTMLElement, targetOffset: number, skipT
 }
 
 // Unit-indexed preview selection capture/restore counting both visible text characters AND atomic
-// void/replaced elements (`img`, `br`, `hr`) as 1 unit each, so print round-trips preserve selection
-// boundaries ending or starting around images/breaks even after Find highlight stripping (W20-08).
+// void/replaced elements (`img`, `br`, `hr`, and textless inline `<svg>`) as 1 unit each, so print
+// round-trips preserve selection boundaries around images, breaks, and shape-only SVGs (W20-08, W21-09).
 const PREVIEW_SELECTION_ATOMIC_TAGS = new Set(['IMG', 'BR', 'HR']);
+
+function isTextlessAtomicSvg(el: Element, block: HTMLElement): boolean {
+    if (el.tagName.toUpperCase() !== 'SVG') return false;
+    if (el.parentElement?.closest('svg')) return false;
+    if (isTransientPrintControl(el, block)) return false;
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    for (let t = walker.nextNode() as Text | null; t; t = walker.nextNode() as Text | null) {
+        if (!/\S/.test(t.data) || isTransientPrintControl(t, block)) continue;
+        return false;
+    }
+    return true;
+}
+
+function isInsideAtomicSvg(node: Node, block: HTMLElement): boolean {
+    let cur: Element | null = node instanceof Element ? node.parentElement : node.parentElement;
+    while (cur && cur !== block) {
+        if (cur.tagName.toUpperCase() === 'SVG' && isTextlessAtomicSvg(cur, block)) return true;
+        cur = cur.parentElement;
+    }
+    return false;
+}
+
+function isAtomicPreviewSelectionElement(el: Element, block: HTMLElement): boolean {
+    if (isTransientPrintControl(el, block)) return false;
+    if (PREVIEW_SELECTION_ATOMIC_TAGS.has(el.tagName)) return true;
+    return isTextlessAtomicSvg(el, block);
+}
 
 function capturePreviewSelectionOffset(block: HTMLElement, node: Node, offset: number): number | null {
     if (compareDomPoints(node, offset, block, 0) <= 0) return 0;
@@ -420,7 +448,7 @@ function capturePreviewSelectionOffset(block: HTMLElement, node: Node, offset: n
     for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
         if (cur.nodeType === Node.TEXT_NODE) {
             const text = cur as Text;
-            if (isTransientPrintControl(text, block)) continue;
+            if (isTransientPrintControl(text, block) || isInsideAtomicSvg(text, block)) continue;
             if (text === node) {
                 return units + Math.max(0, Math.min(offset, text.data.length));
             }
@@ -433,8 +461,8 @@ function capturePreviewSelectionOffset(block: HTMLElement, node: Node, offset: n
                 // Target boundary is inside this text node (impossible unless node === text).
                 return units;
             }
-        } else if (cur instanceof Element && PREVIEW_SELECTION_ATOMIC_TAGS.has(cur.tagName)) {
-            if (isTransientPrintControl(cur, block)) continue;
+        } else if (cur instanceof Element && isAtomicPreviewSelectionElement(cur, block)) {
+            if (isInsideAtomicSvg(cur, block)) continue;
             const parent = cur.parentNode;
             if (!parent) continue;
             const childIdx = Array.prototype.indexOf.call(parent.childNodes, cur);
@@ -445,7 +473,7 @@ function capturePreviewSelectionOffset(block: HTMLElement, node: Node, offset: n
             if (cmpAfter >= 0) {
                 units += 1;
             } else {
-                // Boundary inside the void element itself maps to before it.
+                // Boundary inside the atomic element itself maps to before it.
                 return units;
             }
         }
@@ -460,14 +488,14 @@ function resolvePreviewSelectionOffset(block: HTMLElement, targetOffset: number)
     for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
         if (cur.nodeType === Node.TEXT_NODE) {
             const text = cur as Text;
-            if (isTransientPrintControl(text, block)) continue;
+            if (isTransientPrintControl(text, block) || isInsideAtomicSvg(text, block)) continue;
             if (remaining <= text.data.length) {
                 return { node: text, offset: remaining };
             }
             remaining -= text.data.length;
             lastPoint = { node: text, offset: text.data.length };
-        } else if (cur instanceof Element && PREVIEW_SELECTION_ATOMIC_TAGS.has(cur.tagName)) {
-            if (isTransientPrintControl(cur, block)) continue;
+        } else if (cur instanceof Element && isAtomicPreviewSelectionElement(cur, block)) {
+            if (isInsideAtomicSvg(cur, block)) continue;
             const parent = cur.parentNode;
             if (!parent) continue;
             const childIdx = Array.prototype.indexOf.call(parent.childNodes, cur);
@@ -674,8 +702,13 @@ window.addEventListener('beforeprint', () => {
                     }
                     return null;
                 };
-                const anchorPt = capturePreviewPoint(sel.anchorNode, sel.anchorOffset);
-                const focusPt = capturePreviewPoint(sel.focusNode, sel.focusOffset);
+                const origAnchorNode = sel.anchorNode;
+                const origAnchorOffset = sel.anchorOffset;
+                const origFocusNode = sel.focusNode;
+                const origFocusOffset = sel.focusOffset;
+                const willStripSearchMarks = !!searchUI?.isSearchVisible();
+                const anchorPt = capturePreviewPoint(origAnchorNode, origAnchorOffset);
+                const focusPt = capturePreviewPoint(origFocusNode, origFocusOffset);
                 if (anchorPt && focusPt && (anchorPt.blockIdx !== focusPt.blockIdx || anchorPt.charOffset !== focusPt.charOffset)) {
                     restoreSelectionPrint = () => {
                         if (!isSamePrintDoc() || userChangedSelectionDuringPrint) return;
@@ -689,6 +722,19 @@ window.addEventListener('beforeprint', () => {
                         const startBlock = resolveBlock(anchorPt);
                         const endBlock = resolveBlock(focusPt);
                         if (!startBlock || !endBlock) return;
+                        const maxOffset = (n: Node) => n.nodeType === Node.TEXT_NODE ? (n as Text).data.length : n.childNodes.length;
+                        if (
+                            !willStripSearchMarks
+                            && origAnchorNode.isConnected && startBlock.contains(origAnchorNode) && origAnchorOffset <= maxOffset(origAnchorNode)
+                            && origFocusNode.isConnected && endBlock.contains(origFocusNode) && origFocusOffset <= maxOffset(origFocusNode)
+                        ) {
+                            applyRestoredSelection(
+                                liveSel,
+                                { node: origAnchorNode, offset: origAnchorOffset },
+                                { node: origFocusNode, offset: origFocusOffset }
+                            );
+                            return;
+                        }
                         applyRestoredSelection(
                             liveSel,
                             resolvePreviewSelectionOffset(startBlock, anchorPt.charOffset),
@@ -786,7 +832,16 @@ window.addEventListener('afterprint', () => {
         pendingClearDiffDuringPrint = false;
         if (applyPendingClear) {
             const root = shellElementById('markdown-preview');
-            if (root) clearOwnedDiffMarks(root);
+            if (root) {
+                clearOwnedDiffMarks(root);
+                const focusedHost = focusedDiagramHostForRoot(root);
+                if (focusedHost && !root.contains(focusedHost)) {
+                    clearOwnedDiffMarks(focusedHost);
+                    if (focusedHost.parentElement?.classList.contains('error-feedback-region') && isRendererOwned(focusedHost.parentElement, 'ui-wrapper')) {
+                        clearOwnedDiffMarks(focusedHost.parentElement);
+                    }
+                }
+            }
         }
         restoreSearchPrint?.(); restoreSearchPrint = undefined;
         restoreFocusPrint?.(); restoreFocusPrint = undefined;
@@ -1757,17 +1812,31 @@ function scheduleFocusAwareSearchRefresh(
     searchUI.refresh({ scroll: false, preserveIndex: resolvePreserve() });
 }
 
-function hideLinkOpenFailureNotice(): void {
+let linkFailurePreviousFocus: HTMLElement | null = null;
+
+function hideLinkOpenFailureNotice(options?: { restoreFocus?: boolean }): void {
+    const previousFocus = linkFailurePreviousFocus;
+    linkFailurePreviousFocus = null;
     disposeLinkFailureFeedback?.();
     disposeLinkFailureFeedback = null;
     if (linkFailureNoticeEl) {
         linkFailureNoticeEl.remove();
         linkFailureNoticeEl = null;
     }
+    if (
+        options?.restoreFocus
+        && previousFocus
+        && previousFocus.isConnected
+        && !previousFocus.closest('[hidden], [aria-hidden="true"], [inert]')
+    ) {
+        previousFocus.focus({ preventScroll: true });
+    }
 }
 
 function showLinkOpenFailureNotice(href: string): void {
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     hideLinkOpenFailureNotice();
+    linkFailurePreviousFocus = previousFocus;
     const labels = rendererLabels();
     const notice = document.createElement('div');
     notice.id = 'flux-link-open-failure-notice';
@@ -1834,13 +1903,20 @@ function showLinkOpenFailureNotice(href: string): void {
     dismissBtn.addEventListener('click', ev => {
         ev.preventDefault();
         ev.stopPropagation();
-        hideLinkOpenFailureNotice();
+        hideLinkOpenFailureNotice({ restoreFocus: true });
     });
     notice.appendChild(status);
     notice.appendChild(dismissBtn);
 
-    document.body.appendChild(notice);
+    // Host link-failure recovery inside the active modal (Help or Diagram Focus) when one owns
+    // keyboard focus so Copy/Report/Review/Dismiss stay inside the modal's Tab loop (W21-13).
+    const activeModal = document.querySelector<HTMLElement>('#help-overlay.help-overlay-visible')
+        ?? document.querySelector<HTMLElement>('body > section#diagram-focus[role="dialog"]');
+    (activeModal ?? document.body).appendChild(notice);
     linkFailureNoticeEl = notice;
+    if (activeModal) {
+        copyBtn.focus({ preventScroll: true });
+    }
 }
 
 document.addEventListener('flux-overlay-changed', () => {
@@ -1986,7 +2062,7 @@ function clearMathStyles(): void {
     clearMathStylesheet();
 }
 
-function publishCommittedFeedbackGeneration(targetGen?: string): void {
+function publishCommittedFeedbackGeneration(targetGen?: string, capturedPendingRev?: number): void {
     const effective = targetGen || pendingFeedbackGeneration() || feedbackGeneration();
     if (effective) {
         try {
@@ -1995,7 +2071,7 @@ function publishCommittedFeedbackGeneration(targetGen?: string): void {
             // Ignore bridge errors in headless/test environments.
         }
     }
-    commitFeedbackGeneration(targetGen);
+    commitFeedbackGeneration(targetGen, capturedPendingRev);
 }
 
 function setViewModeAttribute(mode: 'preview' | 'source'): void {
@@ -2483,6 +2559,11 @@ function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolea
     window.__fluxContext = currentContext;
     document.documentElement.setAttribute('data-context', currentContext);
     document.documentElement.setAttribute('data-can-open-in-host-app', options.canOpenInHostApp === false ? 'false' : 'true');
+    // Compact Finder panes force #search-container hidden in CSS; clear any prior Find session on entry (W21-18).
+    if (currentContext === 'finder') {
+        searchUI?.hide();
+        searchEngine?.clear();
+    }
 
     if (options.contentsSide !== undefined) window.setContentsSide(options.contentsSide);
 
@@ -2575,7 +2656,8 @@ function preflightFollowAppend(
     const sameDocument = renderedDocumentIdentity !== undefined && renderedDocumentIdentity === documentIdentity && renderedViewMode === 'preview';
     const outputRoot = shellElementById('markdown-preview');
     const base = followSnapshot;
-    if (!followCapable || !sameDocument || (outputRoot && followFile && !followFile.owns(outputRoot)) ||
+    if (!followCapable || !sameDocument || renderStatus !== 'completed' || isFeedbackCommitPending() ||
+        (outputRoot && followFile && !followFile.owns(outputRoot)) ||
         followFile?.status().active !== true || !base ||
         base.text.length !== options.followAppendBase || base.key !== followKey(options) ||
         (base.hasSchemeImages && (base.renderVersion ?? undefined) !== (options.renderVersion ?? undefined)) ||
@@ -2646,9 +2728,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         && !!feedbackGeneration();
     if (!keepExistingFeedbackUntilCommit && options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
         beginPendingFeedbackGeneration(options.documentGeneration);
-    } else if (keepExistingFeedbackUntilCommit && targetFeedbackGen && targetFeedbackGen !== feedbackGeneration()) {
+    } else if (keepExistingFeedbackUntilCommit && targetFeedbackGen && targetFeedbackGen !== feedbackGeneration() && targetFeedbackGen !== pendingFeedbackGeneration()) {
         stagePendingFeedbackGeneration(targetFeedbackGen);
     }
+    const capturedPendingFeedbackRev = pendingFeedbackGenerationRevision();
 
     if (!keepExistingFeedbackUntilCommit && !protectSelection) {
         pruneDiagramActions(targetFeedbackGen);
@@ -3212,7 +3295,16 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             }
             return true;
         };
-        let restartHtml = restartNode?.outerHTML;
+        const stableRestartHtml = (el: Element | undefined): string | undefined => {
+            if (!el) return undefined;
+            const clone = el.cloneNode(true) as Element;
+            if (clone.hasAttribute('data-mermaid-render-id')) {
+                clone.removeAttribute('data-mermaid-render-id');
+            }
+            clone.querySelectorAll('[data-mermaid-render-id]').forEach(n => n.removeAttribute('data-mermaid-render-id'));
+            return clone.outerHTML;
+        };
+        let restartHtml = stableRestartHtml(restartNode);
         let restartTypstSources = extractElementTypstSources(restartNode);
         let roots: Element[] = [outputDiv];
         let slices: ChildNode[][] = [];
@@ -3235,12 +3327,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             };
             const first = tempDiv.firstElementChild;
             const firstTypst = extractElementTypstSources(first ?? undefined);
-            // Compare out-of-band Typst placeholder sources alongside HTML so appending to an
-            // unclosed Typst fence on the same line never reuses the stale placeholder (W16-01).
+            // Compare stable HTML (excluding per-call Mermaid render IDs, W21-05) and out-of-band
+            // Typst placeholder sources (W16-01) so unchanged final fences keep their live host/zoom
+            // while edited open fences still re-render.
             const keep = !!first
                 && !cutHasError(cut)
                 && first.getAttribute('data-source-line') === String(previous.restart.line + 1)
-                && first.outerHTML === previous.restart.html
+                && stableRestartHtml(first) === previous.restart.html
                 && typstSourcesEqual(firstTypst, previous.restart.typstSources);
             const added = Array.from(tempDiv.childNodes);
             if (keep && first) {
@@ -3328,7 +3421,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         }
         prepareRenderedImages(roots, options);
         // Commit feedback generation ONLY now that the new DOM is published.
-        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedPendingFeedbackRev);
         // Dispose any standalone diagram action error notices whose hosts were just replaced (W15-15).
         pruneDiagramActions(feedbackGeneration());
         if (previous && disposeSVGZoom) {
@@ -3494,7 +3587,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             followSnapshot = pendingFollowSnapshot;
         }
         if (isCurrent()) {
-            updateDiagramThemeRefreshCache(options, !!outputDiv.querySelector('.mermaid, .vega-diagram'));
+            const focusedHost = focusedDiagramHostForRoot(outputDiv);
+            const hasThemeDiagrams = !!outputDiv.querySelector('.mermaid, .vega-diagram')
+                || !!(focusedHost && (focusedHost.matches('.mermaid, .vega-diagram') || focusedHost.querySelector('.mermaid, .vega-diagram')));
+            updateDiagramThemeRefreshCache(options, hasThemeDiagrams);
         }
         if (!themeReconcileFailed && renderedDiagramThemeRev === themeRevision) {
             committedThemeRevision = themeRevision;
@@ -3514,7 +3610,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         pruneDisconnectedDiffMarks(outputDiv);
         const errNode = outputDiv.querySelector('.render-error');
         if (errNode) markRendererOwned(errNode, 'error-node');
-        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedPendingFeedbackRev);
     } finally {
         releaseFollowCommit?.();
     }
@@ -3545,6 +3641,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         && options.deferForSelection !== false;
     const outputDivAtStart = shellElementById('markdown-preview');
     const targetFeedbackGen = options.documentGeneration || pendingFeedbackGeneration() || feedbackGeneration();
+    let capturedSourcePendingFeedbackRev = pendingFeedbackGenerationRevision();
     const normalizedTheme = (theme === 'light') ? 'default' : theme;
 
     const commitSourceRender = (callId: number, effectiveTheme: string): void => {
@@ -3559,6 +3656,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         clearMathStyles();
         if (options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
             beginPendingFeedbackGeneration(options.documentGeneration);
+            capturedSourcePendingFeedbackRev = pendingFeedbackGenerationRevision();
         }
         pruneDiagramActions(targetFeedbackGen);
         disposeBlockCopy();
@@ -3627,7 +3725,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             pre.textContent = text;
             outputDiv.appendChild(pre);
             pruneDisconnectedDiffMarks(outputDiv);
-            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev);
             pruneDiagramActions(feedbackGeneration());
             blockquoteCollapse?.reset();
             toc?.render([]);
@@ -3654,7 +3752,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             });
             outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, effectiveTheme, unknownLineOffset);
             diffAnimator.attachSourceMarkListeners(outputDiv);
-            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev);
             pruneDiagramActions(feedbackGeneration());
             blockquoteCollapse?.reset();
             updateReadingControlsLayout();
@@ -3753,7 +3851,15 @@ window.clearDiffMarks = function () {
         return;
     }
     const savedIndex = searchUI?.isSearchVisible() && searchEngine ? (searchEngine.getCurrentIndex() - 1) : -1;
-    const removedSearchMarks = clearOwnedDiffMarks(outputDiv);
+    let removedSearchMarks = clearOwnedDiffMarks(outputDiv);
+    // Also clear diff marks on a diagram host currently reparented into Diagram Focus (W21-15).
+    const focusedHost = focusedDiagramHostForRoot(outputDiv);
+    if (focusedHost && !outputDiv.contains(focusedHost)) {
+        removedSearchMarks = clearOwnedDiffMarks(focusedHost) || removedSearchMarks;
+        if (focusedHost.parentElement?.classList.contains('error-feedback-region') && isRendererOwned(focusedHost.parentElement, 'ui-wrapper')) {
+            removedSearchMarks = clearOwnedDiffMarks(focusedHost.parentElement) || removedSearchMarks;
+        }
+    }
     if (removedSearchMarks && searchUI?.isSearchVisible()) {
         searchUI.refresh({ scroll: false, preserveIndex: savedIndex >= 0 ? savedIndex : undefined });
     }
@@ -3783,9 +3889,9 @@ window.updateTheme = function (theme: string) {
             // and re-run search once at commit rather than racing a redundant Find refresh (W12-02).
             currentThemeRefresh = currentRender.then(() => {});
         } else {
-            const focusDialog = document.querySelector('body > section#diagram-focus[role="dialog"]');
+            const focusedHost = focusedDiagramHostForRoot(outputDiv);
             const hasThemeDiagrams = !!outputDiv.querySelector('.mermaid, .vega-diagram')
-                || !!focusDialog?.querySelector('.mermaid, .vega-diagram');
+                || !!(focusedHost && (focusedHost.matches('.mermaid, .vega-diagram') || focusedHost.querySelector('.mermaid, .vega-diagram')));
             if (!hasThemeDiagrams) {
                 // Pure CSS-only theme change: keep existing text nodes, Find highlight spans,
                 // active DOM selections, and pending copy receipts completely intact (W12-02),
@@ -3806,10 +3912,30 @@ window.updateTheme = function (theme: string) {
             }
             const refreshOptions = diagramThemeRefreshOptions;
             const startEpoch = feedbackEpoch;
-            const savedThemeSearchIdx = searchUI?.isSearchVisible() && searchEngine
+            let savedThemeSearchIdx = searchUI?.isSearchVisible() && searchEngine
                 ? (searchEngine.getCurrentIndex() - 1)
                 : -1;
-            const savedThemeSearchRev = searchUI?.getStateRevision() ?? 0;
+            let savedThemeSearchRev = searchUI?.getStateRevision() ?? 0;
+            // Carry over any deferred Find index/revision from an earlier render completed while
+            // Diagram Focus or selection held the refresh, and advance its themeRevision so closing
+            // Focus mid-theme-refresh never drops the active match (W21-07).
+            const pendingSearchForDoc =
+                (deferredSearchRefresh && deferredSearchRefresh.generation === gen && deferredSearchRefresh.feedbackEpoch === startEpoch)
+                    ? deferredSearchRefresh
+                    : (selectionPendingSearchRefresh && selectionPendingSearchRefresh.generation === gen && selectionPendingSearchRefresh.feedbackEpoch === startEpoch)
+                        ? selectionPendingSearchRefresh
+                        : null;
+            if (savedThemeSearchIdx < 0 && pendingSearchForDoc && pendingSearchForDoc.preserveIndex !== undefined && pendingSearchForDoc.preserveIndex >= 0) {
+                if (pendingSearchForDoc.searchRevision === undefined || pendingSearchForDoc.searchRevision === savedThemeSearchRev) {
+                    savedThemeSearchIdx = pendingSearchForDoc.preserveIndex;
+                    if (pendingSearchForDoc.searchRevision !== undefined) {
+                        savedThemeSearchRev = pendingSearchForDoc.searchRevision;
+                    }
+                }
+            }
+            if (deferredSearchRefresh && deferredSearchRefresh.generation === gen && deferredSearchRefresh.feedbackEpoch === startEpoch) {
+                deferredSearchRefresh = { ...deferredSearchRefresh, themeRevision: myThemeRev };
+            }
             currentThemeRefresh = refreshThemeDependentDiagrams(
                 outputDiv,
                 normalizedTheme,
@@ -4047,6 +4173,12 @@ window.waitForSearchAvailable = function (timeoutMs = 60_000): Promise<boolean> 
 };
 
 window.showSearch = function (): boolean {
+    // Finder preview panes hide #search-container in CSS; report unavailable instead of leaving
+    // a stale invisible Find session open (W21-18).
+    if (currentContext === 'finder' || document.documentElement.getAttribute('data-context') === 'finder') {
+        searchUI?.hide();
+        return false;
+    }
     // Do not move focus behind an open modal dialog (Help or Diagram Focus); return false
     // so native callers know the search handoff was deferred rather than silently consumed (H7-08).
     if (window.isSearchBlockedByOverlay()) return false;
@@ -4170,6 +4302,20 @@ const windowBridgeExports: Pick<
             if (deferForSelection) {
                 stagePendingFeedbackGeneration(value);
             } else {
+                // Synchronously retire Follow baseline and previous rendered document identity on
+                // different-document announcements so a late Follow append can never publish the
+                // previous file's text under the new generation (W21-01).
+                deferredSearchRefresh = null;
+                selectionPendingSearchRefresh = null;
+                pendingPreservedSearch = null;
+                hideLinkOpenFailureNotice();
+                followFile?.dispose();
+                followFile = undefined;
+                followSnapshot = undefined;
+                renderedDocumentIdentity = undefined;
+                renderedViewMode = undefined;
+                lastSearchedDocumentIdentity = undefined;
+                setActiveSourceSnapshot(null);
                 ++feedbackEpoch;
                 ++renderGeneration;
                 abortActiveWork(true);

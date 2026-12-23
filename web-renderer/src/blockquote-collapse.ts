@@ -38,6 +38,23 @@ export function collapsedPlaceholderForQuote(target: Element): HTMLButtonElement
     return target instanceof HTMLElement ? collapsedByTarget.get(target)?.placeholder : undefined;
 }
 
+/**
+ * Walks up from `target` to `root` and returns the placeholder for the outermost
+ * renderer-collapsed blockquote covering `target` (W21-10).
+ */
+export function outermostCollapsedPlaceholderForElement(target: Element, root: Element): HTMLButtonElement | undefined {
+    let outermost: HTMLButtonElement | undefined;
+    let cur: Element | null = target;
+    while (cur && cur !== root) {
+        const placeholder = collapsedPlaceholderForQuote(cur);
+        if (placeholder && placeholder.parentNode === cur.parentNode) {
+            outermost = placeholder;
+        }
+        cur = cur.parentElement;
+    }
+    return outermost;
+}
+
 export function originalDisplayForCollapsedQuote(target: Element): string | undefined {
     return target instanceof HTMLElement ? collapsedByTarget.get(target)?.prevDisplay : undefined;
 }
