@@ -602,10 +602,17 @@ final class Round15HostAppTests: XCTestCase {
 
     func testH15_08_BaselineLedgerWriteFailureStopsBeforeAnySystemMutation() throws {
         let (app, _) = try makeFakeApp(in: isolation.rootDirectory)
-        // Point ledger path inside a regular file so directory creation / atomic write fails deterministically!
-        let blockingFile = isolation.rootDirectory.appendingPathComponent("not-a-directory")
-        try Data("block".utf8).write(to: blockingFile)
-        QuickLookRegistration.defaultLedgerURLForTesting = blockingFile.appendingPathComponent("ledger.json")
+        // Pre-create a writable `.lock` file in a directory, then make the directory read-only so
+        // the cross-process lock succeeds (H16-08) while creating the new baseline ledger fails deterministically!
+        let roDir = isolation.rootDirectory.appendingPathComponent("ro-ledger-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: roDir, withIntermediateDirectories: true)
+        let ledgerURL = roDir.appendingPathComponent("ledger.json")
+        let lockURL = URL(fileURLWithPath: ledgerURL.path + ".lock")
+        try Data().write(to: lockURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockURL.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: roDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: roDir.path) }
+        QuickLookRegistration.defaultLedgerURLForTesting = ledgerURL
 
         var observedMutatingCommands: [String] = []
         let result = QuickLookRegistration.repair(

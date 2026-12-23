@@ -1480,6 +1480,10 @@ final class Round8HostAppTests: XCTestCase {
         let draft = IncidentDraft(ErrorIncident(kind: .renderer, source: .app))
         draft.materialContext = FeedbackMaterialContext(document: "# Initial", sample: "sample", originalURL: doc1, provenance: "test", displayName: "first.md", mode: "sample")
         let window = FeedbackMaterialWindow(draft)
+        let probeDeadline = Date().addingTimeInterval(2.0)
+        while !window.hasCompletedInitialSpillProbeForTesting && Date() < probeDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
 
         let enteredRead = DispatchSemaphore(value: 0)
         let releaseRead = DispatchSemaphore(value: 0)

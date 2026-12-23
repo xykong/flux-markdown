@@ -83,6 +83,7 @@ enum FeedbackAttachmentRevokeOutcome: Equatable {
     case absentOnServerDiscarded
     case pendingConfirmation
     case notFound
+    case recoveredValid
     case keyMismatch
 }
 
@@ -1715,29 +1716,38 @@ actor FeedbackAttachmentCoordinator {
         await acquire(incident)
         defer { release(incident) }
 
-        let removed: Bool = try FeedbackAttachmentJournalLock.withLock(root: FeedbackAttachmentJob.root) {
+        enum DiscardInspectOutcome {
+            case removed
+            case absent
+            case recoveredValid
+        }
+        let outcome: DiscardInspectOutcome = try FeedbackAttachmentJournalLock.withLock(root: FeedbackAttachmentJob.root) {
             let folder = FeedbackAttachmentJob.root.appendingPathComponent(incident.uuidString, isDirectory: true)
             switch FeedbackAttachmentJob.inspectMetadata(incident) {
             case .absent:
-                return false
+                return .absent
             case .loaded:
-                // A valid readable job exists; refuse unkeyed deletion!
-                return false
+                // A valid readable job exists; refuse unkeyed deletion and report recovery distinctly (H16-20)!
+                return .recoveredValid
             case .transientIOError:
                 // Never destroy the only local deletion record on a transient I/O or permission error (H10-01)!
                 throw FeedbackAttachmentError.transientReadError
             case .corruptJournal:
-                guard FileManager.default.fileExists(atPath: folder.path) else { return false }
+                guard FileManager.default.fileExists(atPath: folder.path) else { return .absent }
                 try FileManager.default.removeItem(at: folder)
-                return true
+                return .removed
             }
         }
-        if removed {
+        switch outcome {
+        case .removed:
             FeedbackAttachmentJob.postJobsDidChange(incidentID: incident)
             advanceRevocationGeneration(for: incident)
             return .localDiscarded
+        case .recoveredValid:
+            return .recoveredValid
+        case .absent:
+            return .notFound
         }
-        return .notFound
     }
 
     func upload(

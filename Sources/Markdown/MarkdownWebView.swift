@@ -925,7 +925,8 @@ struct MarkdownWebView: NSViewRepresentable {
                     os_log("Position navigation found target=%{public}d", log: self.logger, type: .info, found ? 1 : 0)
                     if !found {
                         // Surface missing heading/line target with Find bound to the mounted file
-                        // so same-file rerenders (which rotate errorRegistry.scope) keep Find working (H11-35, H14-12).
+                        // so same-file rerenders keep Find working; retain the notice until Find
+                        // actually confirms opening (`true`) (H11-35, H14-12, H16-13).
                         self.showFailure(
                             .search,
                             guidance: "The linked heading or line could not be found in this document.",
@@ -935,9 +936,6 @@ struct MarkdownWebView: NSViewRepresentable {
                                       self.currentWebView === webView,
                                       self.currentFileURL == fileURL,
                                       self.isDOMMountedForCurrentURL else { return }
-                                for n in webView.subviews.compactMap({ $0 as? IncidentNotice }) where !n.isFallbackOverlay && n.failureKind == .search {
-                                    n.removeFromSuperview()
-                                }
                                 self.showSearchExplicitly(in: webView)
                             },
                             dismissesOnRecovery: false
@@ -1025,7 +1023,9 @@ struct MarkdownWebView: NSViewRepresentable {
         /// discards only the matching request ID on timeout, error, file replacement, or teardown (H8-01, H8-02).
         internal func showSearchExplicitly(
             in webView: WKWebView,
-            evaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)? = nil
+            allowOverlayWait: Bool = true,
+            evaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)? = nil,
+            waitEvaluator: ((String, @escaping (Result<Any, Error>) -> Void) -> Void)? = nil
         ) {
             let capturedURL = currentFileURL
             let capturedScope = errorRegistry.scope
@@ -1038,17 +1038,58 @@ struct MarkdownWebView: NSViewRepresentable {
             let runEval: (String, @escaping (Any?, Error?) -> Void) -> Void = evaluator ?? { js, cb in
                 webView.evaluateJavaScript(js, completionHandler: cb)
             }
-            webView.window?.makeFirstResponder(webView)
-            runEval("typeof window.showSearch === 'function' ? window.showSearch() : (window.toggleSearch && window.toggleSearch(), true);") { [weak self, weak webView] _, error in
-                guard let error, let self else { return }
-                guard self.latestSearchAttemptID == attemptID,
-                      (self.currentWebView === webView || evaluator != nil),
-                      self.currentFileURL == capturedURL,
-                      self.errorRegistry.scope == capturedScope else { return }
+            func removeSearchNoticesIfCurrent() {
+                for n in webView.subviews.compactMap({ $0 as? IncidentNotice }) where !n.isFallbackOverlay && n.failureKind == .search {
+                    n.removeFromSuperview()
+                }
+            }
+            func presentSearchRetryFailure(error: Error?) {
                 self.showFailure(.search, error: error, recoveryTitle: "Find...", recovery: { [weak self, weak webView] in
                     guard let self, let webView else { return }
-                    self.showSearchExplicitly(in: webView)
-                })
+                    self.showSearchExplicitly(in: webView, allowOverlayWait: true, evaluator: evaluator, waitEvaluator: waitEvaluator)
+                }, dismissesOnRecovery: false)
+            }
+            webView.window?.makeFirstResponder(webView)
+            runEval("typeof window.showSearch === 'function' ? window.showSearch() : (window.toggleSearch && window.toggleSearch(), true);") { [weak self, weak webView] value, error in
+                guard let self, let webView else { return }
+                guard self.latestSearchAttemptID == attemptID,
+                      (self.currentWebView === webView || evaluator != nil || waitEvaluator != nil),
+                      self.currentFileURL == capturedURL,
+                      self.errorRegistry.scope == capturedScope else { return }
+                if let error {
+                    presentSearchRetryFailure(error: error)
+                    return
+                }
+                if (value as? Bool) == true {
+                    removeSearchNoticesIfCurrent()
+                    return
+                }
+                // Renderer returned `false` (e.g. Help or Diagram Focus modal open): keep the
+                // search notice intact, wait boundedly for overlay dismissal, and retry once (H16-13).
+                guard allowOverlayWait else {
+                    if !webView.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { !$0.isFallbackOverlay && $0.failureKind == .search }) {
+                        presentSearchRetryFailure(error: nil)
+                    }
+                    return
+                }
+                let waitJS = "return typeof window.waitForSearchAvailable === 'function' ? window.waitForSearchAvailable(15000) : false;"
+                let runWait: (String, @escaping (Result<Any, Error>) -> Void) -> Void = waitEvaluator ?? { js, cb in
+                    webView.callAsyncJavaScript(js, arguments: [:], in: nil, in: .page, completionHandler: cb)
+                }
+                runWait(waitJS) { [weak self, weak webView] waitOutcome in
+                    DispatchQueue.main.async {
+                        guard let self, let webView,
+                              self.latestSearchAttemptID == attemptID,
+                              (self.currentWebView === webView || evaluator != nil || waitEvaluator != nil),
+                              self.currentFileURL == capturedURL,
+                              self.errorRegistry.scope == capturedScope else { return }
+                        if case .success(let available) = waitOutcome, (available as? Bool) == true {
+                            self.showSearchExplicitly(in: webView, allowOverlayWait: false, evaluator: evaluator, waitEvaluator: waitEvaluator)
+                        } else if !webView.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { !$0.isFallbackOverlay && $0.failureKind == .search }) {
+                            presentSearchRetryFailure(error: nil)
+                        }
+                    }
+                }
             }
         }
 
@@ -3426,8 +3467,12 @@ struct MarkdownWebView: NSViewRepresentable {
             let arbiter = PDFPublicationArbiter()
             let settleLock = NSLock()
             var settled = false
-            var runnerCancel: (() -> Void)?
+            var runnerCancel: ((DestinationPublicationQueue.PublicationOutcome) -> Void)?
             var printTimeoutWorkItem: DispatchWorkItem?
+            final class WeakCommitNoticeBox {
+                weak var notice: IncidentNotice?
+            }
+            let commitWarningBox = WeakCommitNoticeBox()
 
             func claimSettlement() -> Bool {
                 settleLock.lock()
@@ -3443,6 +3488,10 @@ struct MarkdownWebView: NSViewRepresentable {
             let settleOutcome: (Bool, String, PDFCancelDeliveryMode) -> Void = { [weak self] succeeded, stage, mode in
                 guard claimSettlement() else { return }
                 let deliver: () -> Void = {
+                    // Always retire THIS attempt's commit-in-progress warning on terminal settlement,
+                    // even if the window subsequently renamed or switched documents (H16-11).
+                    commitWarningBox.notice?.removeFromSuperview()
+                    commitWarningBox.notice = nil
                     // Only release capture handle / WebView lifecycle if THIS attempt STILL owns
                     // capture; an already-captured attempt A settling later MUST NOT interfere with B (H15-03).
                     if let self, self.activePDFPrintCancel?.id == captureAttemptID {
@@ -3518,7 +3567,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     let cancelFn = runnerCancel
                     runnerCancel = nil
                     settleLock.unlock()
-                    cancelFn?()
+                    cancelFn?(.cancelled)
                     DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: .cancelled)
                     settleOutcome(false, "print-pdf", mode)
                 case .alreadyCompleted(let ok):
@@ -3536,35 +3585,86 @@ struct MarkdownWebView: NSViewRepresentable {
             activePDFPrintCancel = (id: captureAttemptID, cancel: cancelPrintAttempt)
 
             // Host deadline covering preflight + NSPrintOperation so a stalled runner never wedges
-            // `isExportingPDF` or leaks an outstanding destination ticket (H12-05, H14-09, H15-03, H15-12).
+            // `isExportingPDF` or leaks an outstanding destination ticket (H12-05, H14-09, H15-03, H15-12, H16-10, H16-11).
             let timeoutSeconds = pdfPrintTimeoutForTesting ?? 60.0
-            let timeoutItem = DispatchWorkItem { [weak self] in
+            let timeoutItem = DispatchWorkItem { [weak self, weak webView] in
                 switch arbiter.resolveExternalInterrupt() {
                 case .cancelledBeforeCommit:
                     settleLock.lock()
                     let cancelFn = runnerCancel
                     runnerCancel = nil
                     settleLock.unlock()
-                    cancelFn?()
+                    // Pass `.failed` into runner cleanup so the FIRST ticket release records a real
+                    // failure for quit accounting instead of `.cancelled` (H16-10).
+                    cancelFn?(.failed)
                     DestinationPublicationQueue.shared.cancelTicket(destinationTicket, outcome: .failed)
                     settleOutcome(false, "export-timeout", .inline)
                 case .alreadyCompleted(let ok):
                     settleOutcome(ok, "print-pdf", .inline)
                 case .commitInProgress:
                     // Destination commit itself stalled past the deadline: release THIS attempt's WebView
-                    // ownership so rendering and unrelated exports proceed, and surface a bounded unconfirmed notice
-                    // without cancelling or duplicating the in-progress atomic rename (H14-09, H15-03).
+                    // ownership, recheck settlement + document + view + scope using the frozen export
+                    // context, and fall back to detached recovery if the window moved on (H14-09, H15-03, H16-11).
                     DispatchQueue.main.async {
-                        guard let self else { return }
-                        self.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
-                        self.showFailure(
+                        settleLock.lock()
+                        let alreadySettled = settled
+                        settleLock.unlock()
+                        guard !alreadySettled else { return }
+                        self?.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
+                        let guidance = "The PDF export is still waiting on the destination folder. Check whether the file was saved before trying again or choosing another folder."
+                        let incident = ErrorFeedback.capture(
                             .exportPDF,
-                            guidance: "The PDF export is still waiting on the destination folder. Check whether the file was saved before trying again or choosing another folder.",
+                            scope: exportScope,
                             stage: "commit-pdf",
-                            recoveryTitle: "Choose Another Folder",
-                            recovery: { [weak self] in self?.handleExportPDF() },
-                            attemptSequence: attemptSequence
+                            settingsOverrides: frozenSettings
                         )
+                        if let self,
+                           let originatingWebView = webView,
+                           self.currentWebView === originatingWebView,
+                           self.currentFileURL == expectedFileURL,
+                           self.errorRegistry.scope == exportScope {
+                            let attached = IncidentNotice.attach(
+                                to: originatingWebView,
+                                incident: incident,
+                                guidance: guidance,
+                                recoveryTitle: "Choose Another Folder",
+                                recovery: { [weak self] in
+                                    guard let self,
+                                          self.currentFileURL == expectedFileURL,
+                                          self.errorRegistry.scope == exportScope else {
+                                        if let expectedFileURL {
+                                            if let reopenOverride {
+                                                reopenOverride(expectedFileURL)
+                                            } else {
+                                                Self.reopenDocumentWithGuidance(expectedFileURL)
+                                            }
+                                        }
+                                        return
+                                    }
+                                    self.handleExportPDF()
+                                },
+                                attemptSequence: attemptSequence,
+                                noticeGroupKey: "pdf-commit-\(captureAttemptID.uuidString)"
+                            )
+                            commitWarningBox.notice = attached
+                        } else {
+                            let recoveryTitle: String? = expectedFileURL != nil ? "Open in FluxMarkdown" : nil
+                            let recoveryAction: (() -> Void)? = expectedFileURL.map { url in
+                                {
+                                    if let reopenOverride {
+                                        reopenOverride(url)
+                                    } else {
+                                        Self.reopenDocumentWithGuidance(url)
+                                    }
+                                }
+                            }
+                            ErrorFeedback.present(
+                                incident,
+                                guidance: guidance,
+                                recoveryTitle: recoveryTitle,
+                                recovery: recoveryAction
+                            )
+                        }
                     }
                 case .alreadyCancelled:
                     break
@@ -3579,7 +3679,11 @@ struct MarkdownWebView: NSViewRepresentable {
                 self?.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
             }
             if let testRunnerWithHook = pdfPrintOperationRunnerWithCaptureHookForTesting {
-                testRunnerWithHook(destinationURL, destinationTicket, releaseCaptureOwnership) { success in
+                testRunnerWithHook(destinationURL, destinationTicket, {
+                    _ = arbiter.tryBeginCommit()
+                    releaseCaptureOwnership()
+                }) { success in
+                    _ = arbiter.finishCommit(succeeded: success)
                     settleOutcome(success, "print-pdf", .inline)
                 }
                 return
@@ -3602,7 +3706,7 @@ struct MarkdownWebView: NSViewRepresentable {
             }
 
             let protectedURLs = expectedFileURL.map { [$0] } ?? []
-            // Resolve protected input identity off the main thread inside WebRendererHost.exportPDF (H8-06, H11-03, H12-05, H14-09).
+            // Resolve protected input identity off the main thread inside WebRendererHost.exportPDF (H8-06, H11-03, H12-05, H14-09, H16-10).
             _ = WebRendererHost.exportPDF(
                 from: webView,
                 in: window,
@@ -3611,7 +3715,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 protectedInputIdentity: nil,
                 arbiter: arbiter,
                 destinationTicket: destinationTicket,
-                onRunnerCreated: { cancelFn in
+                onRunnerCreatedWithOutcome: { cancelFn in
                     settleLock.lock()
                     let alreadySettled = settled
                     if !alreadySettled {
@@ -3619,7 +3723,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                     settleLock.unlock()
                     if alreadySettled {
-                        cancelFn()
+                        cancelFn(.failed)
                     }
                 },
                 onPrintCaptureCompleted: {

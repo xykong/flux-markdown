@@ -279,6 +279,7 @@ enum WebRendererHost {
                           destinationTicket: DestinationPublicationQueue.Ticket? = nil,
                           beginCommit: (() -> Bool)? = nil,
                           onRunnerCreated: ((@escaping () -> Void) -> Void)? = nil,
+                          onRunnerCreatedWithOutcome: ((@escaping (DestinationPublicationQueue.PublicationOutcome) -> Void) -> Void)? = nil,
                           onPrintCaptureCompleted: (() -> Void)? = nil,
                           onCommitSettledOffMain: ((Bool) -> Void)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
@@ -300,9 +301,13 @@ enum WebRendererHost {
             onCommitSettledOffMain: onCommitSettledOffMain,
             completion: completion
         )
-        let cancel: () -> Void = { runner.cancelAndCleanup() }
+        let cancelWithOutcome: (DestinationPublicationQueue.PublicationOutcome) -> Void = { outcome in
+            runner.cancelAndCleanup(ticketOutcome: outcome)
+        }
+        let cancel: () -> Void = { cancelWithOutcome(.cancelled) }
         // Register cancellation BEFORE starting async preflight/print so an immediate timeout
-        // cannot miss cleanup ownership (H14).
+        // cannot miss cleanup ownership (H14, H16-10).
+        onRunnerCreatedWithOutcome?(cancelWithOutcome)
         onRunnerCreated?(cancel)
         guard !arbiter.isCancelled else {
             cancel()
@@ -600,11 +605,11 @@ final class PDFPrintOperationRunner: NSObject {
     /// Test hook for verifying asynchronous off-main staging removal during PDF cancellation (Q13-12).
     static var removeStagingItemForTesting: ((URL) -> Void)?
 
-    func cancelAndCleanup() {
-        // Claim cancellation and release the unused destination ticket synchronously, then dispatch
-        // staging file deletion off main so a stalled destination volume can never freeze the UI or
-        // delay recovery presentation (H14, H9-18, Q13-12, H13-09).
-        releaseDestinationTicketIfUnused()
+    func cancelAndCleanup(ticketOutcome: DestinationPublicationQueue.PublicationOutcome = .cancelled) {
+        // Claim cancellation and release the unused destination ticket synchronously with the
+        // exact caller outcome (`.failed` on timeout vs `.cancelled` on ordinary cancel), then
+        // dispatch staging file deletion off main (H14, H9-18, Q13-12, H13-09, H16-10).
+        releaseDestinationTicketIfUnused(outcome: ticketOutcome)
         guard arbiter.tryCancelBeforeCommit() || arbiter.isCancelled else { return }
         identityLock.lock()
         let hadStaging = stagingStarted

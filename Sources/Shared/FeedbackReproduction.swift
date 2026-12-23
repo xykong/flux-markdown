@@ -234,10 +234,15 @@ enum FeedbackReproduction {
         return Package(entries: entries, missing: missing)
     }
 
-    /// Computes the exact package input budget including `manifest.json` and selected resources
-    /// using the same schema as `prepare(...)` so oversized-draft prompts never offer a ZIP that
-    /// cannot fit at the exact boundary (H14-14).
-    static func fitsWithinPackageBudget(
+    /// Typed result distinguishing a confirmed 20 MB budget overflow from resource/stat errors
+    /// so UI never misdiagnoses a disk/validation failure as a size limit (H16-17).
+    enum PackageBudgetOutcome: Equatable {
+        case fits
+        case exceedsLimit
+        case indeterminate
+    }
+
+    static func fitsWithinPackageBudgetDetailed(
         source: String,
         mode: String,
         diagnostics: String,
@@ -250,14 +255,15 @@ enum FeedbackReproduction {
         startLineOffset: Int = 0,
         startLineUnknown: Bool = false,
         limit: Int = FeedbackReproduction.inputLimit
-    ) -> Bool {
-        guard ["sample", "document"].contains(mode), resources.count <= 96 else { return false }
+    ) -> PackageBudgetOutcome {
+        guard ["sample", "document"].contains(mode) else { return .indeterminate }
+        guard resources.count <= 96 else { return .exceedsLimit }
         let resolvedFormat = sourceFormat ?? FeedbackDocumentFormat.infer(from: originalURL)
         let primaryName = (mode == "document" ? "document." : "sample.") + resolvedFormat.fileExtension
         let sourceBytes = source.utf8.count
         let diagBytes = diagnostics.utf8.count
         var total = sourceBytes + diagBytes
-        guard total <= limit else { return false }
+        guard total <= limit else { return .exceedsLimit }
 
         var fileEntries: [[String: Any]] = [
             ["name": primaryName, "bytes": sourceBytes],
@@ -270,7 +276,7 @@ enum FeedbackReproduction {
         var includedNormalized = Set<String>(reservedRootNamesLowercased)
 
         for url in resources {
-            guard let rawBase, let canonicalBase, url.isFileURL else { return false }
+            guard let rawBase, let canonicalBase, url.isFileURL else { return .indeterminate }
             let standardizedURL = url.standardizedFileURL
             let canonicalURL = standardizedURL.resolvingSymlinksInPath().standardizedFileURL
             guard let reference = refs.first(where: { ref in
@@ -280,18 +286,18 @@ enum FeedbackReproduction {
                 return rawCandidate == standardizedURL || canonicalCandidate == canonicalURL
             }),
             let name = relativeName(reference) else {
-                return false
+                return .indeterminate
             }
             let normalizedName = name.precomposedStringWithCanonicalMapping.lowercased()
-            guard !included.contains(name), !includedNormalized.contains(normalizedName) else { return false }
+            guard !included.contains(name), !includedNormalized.contains(normalizedName) else { return .indeterminate }
             let components = name.split(separator: "/").map(String.init)
             guard let statInfo = try? BoundedFileReader.statSecureNoFollow(
                 relativeTo: canonicalBase,
                 relativeComponents: components
             ) else {
-                return false
+                return .indeterminate
             }
-            guard statInfo.size <= UInt64(limit - total) else { return false }
+            guard statInfo.size <= UInt64(limit - total) else { return .exceedsLimit }
             let sz = Int(statInfo.size)
             total += sz
             fileEntries.append(["name": name, "bytes": sz])
@@ -318,9 +324,42 @@ enum FeedbackReproduction {
             }
         }
         guard let metadata = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys]) else {
-            return false
+            return .indeterminate
         }
-        return total + metadata.count <= limit
+        return total + metadata.count <= limit ? .fits : .exceedsLimit
+    }
+
+    /// Computes the exact package input budget including `manifest.json` and selected resources
+    /// using the same schema as `prepare(...)` so oversized-draft prompts never offer a ZIP that
+    /// cannot fit at the exact boundary (H14-14).
+    static func fitsWithinPackageBudget(
+        source: String,
+        mode: String,
+        diagnostics: String,
+        incident: UUID,
+        originalURL: URL? = nil,
+        resources: [URL] = [],
+        provenance: String = "selected-at-report-time",
+        sourceFormat: FeedbackDocumentFormat? = nil,
+        windowScope: FeedbackPreviewWindowScope = .full,
+        startLineOffset: Int = 0,
+        startLineUnknown: Bool = false,
+        limit: Int = FeedbackReproduction.inputLimit
+    ) -> Bool {
+        fitsWithinPackageBudgetDetailed(
+            source: source,
+            mode: mode,
+            diagnostics: diagnostics,
+            incident: incident,
+            originalURL: originalURL,
+            resources: resources,
+            provenance: provenance,
+            sourceFormat: sourceFormat,
+            windowScope: windowScope,
+            startLineOffset: startLineOffset,
+            startLineUnknown: startLineUnknown,
+            limit: limit
+        ) == .fits
     }
 }
 

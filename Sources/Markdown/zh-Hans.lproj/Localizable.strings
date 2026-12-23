@@ -485,7 +485,7 @@
 "Usage statistics status could not be read. Try again or turn statistics off explicitly." = "无法读取使用统计状态。请重试，或明确关闭使用统计。";
 "Share a random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. Uploads occur at most hourly while in use." = "共享随机安装标识符、应用/系统版本、CPU 架构、系统时区、每日阅读时长、查看次数以及首次使用统计。不包含文档名称或内容。使用时最多每小时上传一次。";
 "What is shared…" = "共享字段说明…";
-"Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look), and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected." = "包含字段：随机安装 UUID（关闭后重新开启会重置）、应用版本、macOS 版本、CPU 架构、时区、上传时间戳、按来源（主应用或快速查看）统计的每日活跃秒数与查看次数，以及一次性首次使用生命周期事件元数据（事件 ID、时间戳、来源、标识来源）。绝不收集文档路径、标题或内容。";
+"Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look) with a random daily counter ID and update sequence, and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected." = "包含字段：随机安装 UUID（关闭后重新开启会重置）、应用版本、macOS 版本、CPU 架构、时区、上传时间戳、按来源（主应用或快速查看）统计的每日活跃秒数与查看次数（附带随机每日计数器 ID 和更新序号），以及一次性首次使用生命周期事件元数据（事件 ID、时间戳、来源、标识来源）。绝不收集文档路径、标题或内容。";
 "%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files." = "有 %d 个文件无法打开。请检查它们是否为 32 MB 以内的可读 Markdown 文件，或选择其他文件。";
 "Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings." = "使用统计已开启：包含随机安装标识符、应用/系统版本、CPU 架构、系统时区、每日阅读时长、查看次数及首次使用统计，不包含文档名称或内容。您可在“设置”中关闭。";
 "Another window updated this Issue conflict. Review the latest link and choose again." = "另一个窗口已更新此 Issue 冲突。请查看最新关联后重新选择。";
@@ -712,3 +712,20 @@
 "FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "FluxMarkdown 未能及时确认已打开此文档以保存图表。如果尚未打开，您可以改为将此图表复制为 PNG。";
 "Include captured preview excerpt (beginning)" = "附带已捕获的预览片段（开头）";
 "Include captured preview excerpt (end)" = "附带已捕获的预览片段（结尾）";
+
+/* Round 16 Host App */
+"Local attachment record is damaged and cannot delete remote uploads. Recheck the record or discard it locally." = "本地附件记录已损坏，无法删除远程上传的文件。请重新检查该记录，或在本地丢弃它。";
+"GitHub rate limit reached. Checking will resume after %@." = "已达到 GitHub 请求频率上限。将在 %@ 后恢复检查。";
+"Kept all saved versions. Use Switch Saved Draft to switch between retained drafts." = "已保留所有保存的版本。请使用“切换已保存草稿”在保留的草稿之间切换。";
+"Could not save all draft versions together within the local storage limit. Existing files were kept on disk; save or discard a version manually." = "无法在本地存储限额内同时保存所有草稿版本。现有文件已保留在磁盘上；请手动保存或丢弃某个版本。";
+"Discard saved reproduction drafts?" = "丢弃已保存的复现草稿？";
+"This report has unresolved or alternate saved reproduction drafts on disk. Discarding the draft will permanently remove those local files." = "此报告在磁盘上还有未解决或备选的已保存复现草稿。丢弃草稿将永久删除这些本地文件。";
+"Could not remove saved reproduction drafts from disk. Keep this report and try again." = "无法从磁盘删除已保存的复现草稿。请保留此报告并重试。";
+"Reproduction materials could not be saved automatically" = "无法自动保存复现材料";
+"Automatic local storage failed. Save a manual copy, keep this window open, or discard these edits." = "自动本地存储失败。请手动保存副本、保持此窗口打开，或丢弃这些编辑。";
+"Reproduction materials could not be archived automatically" = "无法自动归档复现材料";
+"Automatic archiving could not be verified. Save your draft as plain text, keep this window open, or discard edits." = "无法验证自动归档。请将草稿保存为纯文本、保持此窗口打开，或丢弃编辑。";
+"reproduction materials" = "复现材料";
+"Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can quit now or report this problem." = "您的偏好设置已保存，现有的诊断历史文件已原样保留。您现在可以退出，或报告此问题。";
+"Some changes could not be saved before restarting" = "重启前未能保存部分更改";
+"Still waiting to save: %@. Cancel restarting to keep trying, report this problem, or restart now without waiting." = "仍在等待保存：%@。可取消重启继续保存、报告此问题，或不等待直接重启。";

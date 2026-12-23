@@ -152,6 +152,11 @@ actor FeedbackGitHubClient {
         return force || current >= nextCheck
     }
 
+    func activeRateLimitUntil() -> Date? {
+        let current = now()
+        return current < rateLimitUntil ? rateLimitUntil : nil
+    }
+
     func reserveRefreshAttempt() {
         nextCheck = max(nextCheck, now().addingTimeInterval(60))
     }
@@ -378,6 +383,7 @@ enum FollowUpOperationKey: Hashable {
     case notificationDelivery
     case attachmentScan
     case attachmentUnreadable(UUID)
+    case attachmentDamaged(UUID)
     case attachmentDiscard(UUID)
     case commentSyncLimit(UUID)
     case issueOpen(UUID)
@@ -452,6 +458,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     @Published private(set) var corruptAttachmentIncidentIDs: [UUID] = []
     @Published private(set) var attachmentRootUnavailable = false
     @Published private(set) var scopedFailures: [FollowUpOperationKey: FollowUpFailure] = [:]
+    /// Next eligible refresh time when GitHub returned HTTP 403/429 rate limiting (H16-21).
+    @Published private(set) var rateLimitedUntil: Date? = nil
 
     private let now: () -> Date
     private let file: URL
@@ -648,10 +656,26 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 )
             }
         }
+        // Capture a distinct, deduplicated scan-time incident for damaged attachment records so
+        // users can report or recheck the damage immediately without discarding first (H16-19).
+        for corruptID in scan.corruptIncidentIDs {
+            let opKey = FollowUpOperationKey.attachmentDamaged(corruptID)
+            if scopedFailures[opKey] == nil {
+                recordFailure(
+                    key: opKey,
+                    stage: "attachment-scan",
+                    error: FeedbackAttachmentError.unreadableJournal,
+                    messageKey: "Local attachment record is damaged and cannot delete remote uploads. Recheck the record or discard it locally.",
+                    recoveryTitle: "Retry Reading Attachment"
+                )
+            }
+        }
         let staleRowFailureKeys = scopedFailures.keys.filter { key in
             switch key {
             case .attachmentUnreadable(let id):
                 return !unreadableSet.contains(id)
+            case .attachmentDamaged(let id):
+                return !corruptSet.contains(id)
             case .attachmentDiscard(let id):
                 return !corruptSet.contains(id)
             default:
@@ -1038,9 +1062,22 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             guard let self else { return }
             let opKey = FollowUpOperationKey.attachmentDiscard(incidentID)
             do {
-                _ = try await FeedbackAttachmentCoordinator.shared.discardCorruptLocalJob(incident: incidentID)
+                let outcome = try await FeedbackAttachmentCoordinator.shared.discardCorruptLocalJob(incident: incidentID)
                 self.clearFailure(for: opKey)
-                self.setStatusKey("Local attachment draft discarded.", for: opKey)
+                self.clearStatus(for: opKey)
+                switch outcome {
+                case .localDiscarded:
+                    self.clearFailure(for: .attachmentDamaged(incidentID))
+                    self.setStatusKey("Local attachment draft discarded.", for: opKey)
+                case .recoveredValid:
+                    // Valid readable record recovered before confirmation completed: preserve it
+                    // and inform the user honestly instead of claiming discard succeeded (H16-20).
+                    self.clearFailure(for: .attachmentDamaged(incidentID))
+                    self.setStatusKey("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.", for: opKey)
+                case .notFound, .serverRevoked, .absentOnServerDiscarded, .pendingConfirmation, .keyMismatch:
+                    self.clearFailure(for: .attachmentDamaged(incidentID))
+                    self.setStatusKey("No server upload was found; local draft removed.", for: opKey)
+                }
                 self.reloadAttachmentJobs()
             } catch FeedbackAttachmentError.transientReadError {
                 let key = "Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."
@@ -1557,6 +1594,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     self.onPersistWriteCompletedForTesting?(false)
                 case .success(let merged):
                     self.clearFailure(for: .historySave)
+                    // Clear any stale save failure text even when an ordinary save succeeds without
+                    // an explicit success message (H16-22).
+                    self.clearStatus(for: .historySave)
                     if self.persistRevision == capturedRevision {
                         self.state = merged
                         self.recordDurableSnapshotBaseline(merged)
@@ -1927,7 +1967,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         completion?(.changedOrRemoved)
                         return
                     }
-                    self.clearFailure(for: .attachmentReview(incidentID, expectedKey))
+                    let reviewOpKey = FollowUpOperationKey.attachmentReview(incidentID, expectedKey)
+                    self.clearFailure(for: reviewOpKey)
+                    self.clearStatus(for: reviewOpKey)
                     self.showReviewedDraftHandler(draft)
                     completion?(.opened)
                 }
@@ -1971,6 +2013,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 case .absentOnServerDiscarded:
                     self.deletedAttachmentKeys[incidentID] = expectedKey
                     self.setStatusKey("No server upload was found; local draft removed.", for: opKey)
+                case .recoveredValid:
+                    self.setStatusKey("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.", for: opKey)
                 case .pendingConfirmation:
                     let key = "Deletion pending confirmation. Keep this entry and retry Delete shortly."
                     self.setStatusKey(key, for: opKey)
@@ -2066,7 +2110,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     }
                 }
             }
-            guard await self.github.canStartRefresh(force: force) else { return }
+            guard await self.github.canStartRefresh(force: force) else {
+                if let until = await self.github.activeRateLimitUntil(), until > self.now() {
+                    self.rateLimitedUntil = until
+                    self.presentRateLimitedSyncStatus(until: until)
+                }
+                return
+            }
+            self.rateLimitedUntil = nil
             guard self.effectiveEnabled, self.syncGeneration == generation, !self.freezingMergesForTermination, !Task.isCancelled else { return }
             await self.github.reserveRefreshAttempt()
 
@@ -3288,12 +3339,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             }
             if hadError {
                 await self.github.markRefreshBackoff()
-                let key = "Could not check replies. Existing reminders are preserved; checking will resume later."
-                if saved || !hadSuccess {
-                    self.setStatusKey(key, for: .replySync)
+                if rateLimited, let until = await self.github.activeRateLimitUntil(), until > self.now() {
+                    self.rateLimitedUntil = until
+                    self.presentRateLimitedSyncStatus(until: until, error: capturedSyncError)
+                } else {
+                    self.rateLimitedUntil = nil
+                    let key = "Could not check replies. Existing reminders are preserved; checking will resume later."
+                    if saved || !hadSuccess {
+                        self.setStatusKey(key, for: .replySync)
+                    }
+                    self.recordFailure(key: .replySync, stage: "follow-up-sync", error: capturedSyncError, messageKey: key, recoveryTitle: "Check Now")
                 }
-                self.recordFailure(key: .replySync, stage: "follow-up-sync", error: capturedSyncError, messageKey: key, recoveryTitle: "Check Now")
             } else if (skippedOverLimitCount > 0 || skippedOverLimitDiscoveryCount > 0) && !hadSuccess && !hasMore {
+                self.rateLimitedUntil = nil
                 // All tracked Issues/reports were skipped due to automatic sync/discovery limits:
                 // NEVER promise continued checking or say "Replies checked." (H12-28, H15-19).
                 self.clearFailure(for: .replySync)
@@ -3307,6 +3365,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     self.setStatusKey(overLimitKey, for: .replySync)
                 }
             } else {
+                self.rateLimitedUntil = nil
                 self.clearFailure(for: .replySync)
                 await self.github.markRefreshSucceeded()
                 // Avoid reporting "Replies checked." prematurely when a follow-up forced check for a newly switched Issue is queued (H8-17).
@@ -3541,6 +3600,42 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         window.contentView?.userInterfaceLayoutDirection = InterfaceLayoutDirection.appKit(for: lang)
     }
 
+    /// Formats the active GitHub rate-limit retry time and switches the sync banner action to
+    /// Open on GitHub during cooldown when a linked Issue exists (H16-21).
+    private func presentRateLimitedSyncStatus(until: Date, error: Error? = nil) {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        let retryTime = formatter.string(from: until)
+        let msgKey = "GitHub rate limit reached. Checking will resume after %@."
+        let formatted = String(format: ErrorFeedback.text(msgKey), retryTime)
+        isUpdatingManagedStatus = true
+        statusMessageKey = nil
+        statusOperationKey = .replySync
+        status = formatted
+        isUpdatingManagedStatus = false
+        let hasLinkedIssue = state.reports.contains { $0.issue != nil }
+        recordFailure(
+            key: .replySync,
+            stage: "follow-up-sync",
+            error: error,
+            messageKey: msgKey,
+            messageArgs: [retryTime],
+            recoveryTitle: hasLinkedIssue ? "Open on GitHub" : "Check Now"
+        )
+    }
+
+    var primaryLinkedIssueForRateLimitFallback: (incident: UUID, url: URL)? {
+        guard let report = state.reports.first(where: { $0.issue != nil }),
+              let issue = report.issue else { return nil }
+        return (report.incident, issue.url)
+    }
+
+    var isRateLimitActiveNow: Bool {
+        if let until = rateLimitedUntil, until > now() { return true }
+        return false
+    }
+
     func show() {
         consumePendingDirectRegistrations()
         if let hook = showMyFeedbackHookForTesting {
@@ -3648,7 +3743,12 @@ private struct FeedbackFollowUpView: View {
                             case .historySave:
                                 controller.retrySaveAsync()
                             case .replySync:
-                                controller.refresh(force: true)
+                                if controller.isRateLimitActiveNow,
+                                   let linked = controller.primaryLinkedIssueForRateLimitFallback {
+                                    _ = controller.openIssueURL(linked.url, forIncident: linked.incident)
+                                } else {
+                                    controller.refresh(force: true)
+                                }
                             case .notificationAuthorization:
                                 controller.askNotifications()
                             case .notificationSettings:
@@ -3657,7 +3757,7 @@ private struct FeedbackFollowUpView: View {
                                 controller.notifyNewReplies()
                             case .attachmentScan, .attachmentDelete, .attachmentReview:
                                 controller.reloadAttachmentJobs()
-                            case .attachmentUnreadable, .attachmentDiscard, .commentSyncLimit, .issueOpen, .replyOpen, .manualLink, .conflictResolve, .copyLink, .copyReplyLink:
+                            case .attachmentUnreadable, .attachmentDamaged, .attachmentDiscard, .commentSyncLimit, .issueOpen, .replyOpen, .manualLink, .conflictResolve, .copyLink, .copyReplyLink:
                                 break
                             }
                         },
@@ -3935,6 +4035,15 @@ private struct FeedbackFollowUpView: View {
                                     controller.discardCorruptAttachmentFolder(corruptID)
                                 }
                                 .disabled(controller.attachmentRootUnavailable)
+                            }
+                            if let damagedFailure = controller.scopedFailures[.attachmentDamaged(corruptID)] {
+                                FollowUpFailureBannerView(
+                                    failure: damagedFailure,
+                                    primaryAction: { controller.reloadAttachmentJobs() },
+                                    reportAction: { controller.reportFailure(damagedFailure) },
+                                    reviewAction: { controller.reviewFailure(damagedFailure) },
+                                    dismissAction: { controller.dismissFailure(for: damagedFailure.key) }
+                                )
                             }
                             if let discardFailure = controller.scopedFailures[.attachmentDiscard(corruptID)] {
                                 FollowUpFailureBannerView(

@@ -1191,6 +1191,10 @@ final class Round10HostAppTests: XCTestCase {
         draft.materialContext = FeedbackMaterialContext(document: "# Document A\n", sample: "Existing fragment", originalURL: docA, provenance: "test", mode: "document")
 
         let win = FeedbackMaterialWindow(draft)
+        let probeDeadline = Date().addingTimeInterval(2.0)
+        while !win.hasCompletedInitialSpillProbeForTesting && Date() < probeDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         // H10-49: Failed document replacement surfaces contextual Report This Problem without including material.
         win.applyChosenDocument(missingB)
         XCTAssertTrue(win.isReportFailureVisibleForTesting)

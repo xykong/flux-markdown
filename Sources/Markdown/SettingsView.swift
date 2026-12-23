@@ -891,7 +891,7 @@ struct UsageTelemetrySetting: View {
                 .font(.caption).foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             DisclosureGroup(NSLocalizedString("What is shared…", comment: "Telemetry details disclosure"), isExpanded: $showDetails) {
-                Text(NSLocalizedString("Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look), and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected.", comment: "Telemetry field details"))
+                Text(NSLocalizedString("Included fields: random installation UUID (reset when turned off and back on), app version, macOS version, CPU architecture, timezone, upload timestamp, daily active seconds and view counts by source (app or Quick Look) with a random daily counter ID and update sequence, and one-time first-use lifecycle event metadata (event ID, timestamp, source, identity origin). Document paths, titles, and contents are never collected.", comment: "Telemetry field details"))
                     .font(.caption2)
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -924,6 +924,7 @@ final class AppRelaunchCoordinator: ObservableObject {
     /// from a cancelled Restart Now can never recreate `pendingConfirmedBundleURL` or terminate (H11-04).
     private var activeRequestID: UUID?
     var hasPendingConfirmedRelaunch: Bool { pendingConfirmedBundleURL != nil }
+    func setPendingConfirmedBundleURLForTesting(_ url: URL?) { pendingConfirmedBundleURL = url }
 
     private let flushPreferencesDetailed: (@escaping (AppearancePreference.SharedPreferenceFlushResult) -> Void) -> Void
     private let launchReplacement: (URL, @escaping (Bool, Error?) -> Void) -> Void

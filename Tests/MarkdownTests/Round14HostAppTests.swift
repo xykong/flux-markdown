@@ -769,15 +769,23 @@ final class Round14HostAppTests: XCTestCase {
         XCTAssertEqual(stalledCallbacks, 1, "Late completion after timeout must be ignored")
     }
 
-    // MARK: - H14-11: First render passes initialZoom in render options when no document snapshot exists
+    // MARK: - H14-11 & B16-24: First render passes initialZoom and writes only the isolated markdownZoomLevel key
 
     @MainActor
     func testH14_11_FirstRenderPassesInitialZoomOptionWhenNoSnapshotExists() throws {
         let docURL = isolation.rootDirectory.appendingPathComponent("zoom-test.md")
         try Data("# Zoom Test".utf8).write(to: docURL)
 
-        let priorStandardZoom = UserDefaults.standard.object(forKey: "zoomLevel")
+        let zoomKey = "markdownZoomLevel"
+        let priorStandardZoom = UserDefaults.standard.object(forKey: zoomKey) as? Double
         isolation.preference.zoomLevel = 1.5
+        XCTAssertEqual(
+            isolation.defaults.double(forKey: zoomKey),
+            1.5,
+            accuracy: 0.0001,
+            "Zoom setter must write the real markdownZoomLevel key to the injected isolated store"
+        )
+
         let coordinator = MarkdownWebView.Coordinator(appearancePreferences: isolation.preference)
         let webView = NativeMagnifyingWebView(frame: NSRect(x: 0, y: 0, width: 800, height: 600), configuration: WKWebViewConfiguration())
         coordinator.bindForTesting(webView: webView, fileURL: docURL, rendererReady: true)
@@ -793,8 +801,25 @@ final class Round14HostAppTests: XCTestCase {
         let js = try XCTUnwrap(capturedJS)
         XCTAssertTrue(js.contains("\"initialZoom\":1.5") || js.contains("\"initialZoom\": 1.5"),
                       "First render without snapshot must carry initialZoom: 1.5 in render options: \(js)")
-        XCTAssertEqual(UserDefaults.standard.object(forKey: "zoomLevel") as? Double, priorStandardZoom as? Double,
-                       "Isolated zoom test must never mutate UserDefaults.standard")
+        XCTAssertEqual(
+            UserDefaults.standard.object(forKey: zoomKey) as? Double,
+            priorStandardZoom,
+            "Isolated zoom test must never mutate UserDefaults.standard[\(zoomKey)]"
+        )
+
+        // Negative control (B16-24): confirm a recording store detects writes to `markdownZoomLevel`.
+        let controlSuite = "com.markdownquicklook.b16-24.\(UUID().uuidString)"
+        let controlStore = UserDefaults(suiteName: controlSuite)!
+        defer { UserDefaults().removePersistentDomain(forName: controlSuite) }
+        let controlPrefs = AppearancePreference(
+            sharedStore: SharedPreferenceStore(fileURL: isolation.rootDirectory.appendingPathComponent("b16-24-control.plist"), alwaysReload: false),
+            localStore: controlStore,
+            migrateFromAppGroup: false,
+            history: nil,
+            reportSaveFailures: false
+        )
+        controlPrefs.zoomLevel = 1.75
+        XCTAssertEqual(controlStore.double(forKey: zoomKey), 1.75, accuracy: 0.0001)
     }
 
     // MARK: - H14-12: Find recovery stays actionable after a same-file rerender
@@ -860,6 +885,7 @@ final class Round14HostAppTests: XCTestCase {
         defer { releaseWrite.signal() }
 
         let win = FeedbackMaterialWindow(draft)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { win.hasCompletedInitialSpillProbeForTesting })
         var wasCancelled = false
         win.zipWriterWithDigestForTesting = { _, dest, isCancelled, beforeCommit in
             writeStarted.signal()

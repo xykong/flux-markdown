@@ -5,7 +5,11 @@ final class QuickLookRegistrationTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let app = directory.appendingPathComponent("FluxMarkdown.app")
         try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex"), withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        defer {
+            QuickLookRegistration.defaultLedgerURLForTesting = nil
+            try? FileManager.default.removeItem(at: directory)
+        }
+        QuickLookRegistration.defaultLedgerURLForTesting = directory.appendingPathComponent("ql-ledger.json")
         let editors = ["net.daringfireball.markdown":"com.microsoft.VSCode"]
         var restored: [String:String] = [:], calls: [String] = []
         let result = QuickLookRegistration.repair(appURL: app, editors: editors, order: [], runner: { executable, args in
@@ -23,7 +27,11 @@ final class QuickLookRegistrationTests: XCTestCase {
         let app = directory.appendingPathComponent("FluxMarkdown.app")
         let ext = app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
         try FileManager.default.createDirectory(at: ext, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: directory) }
+        defer {
+            QuickLookRegistration.defaultLedgerURLForTesting = nil
+            try? FileManager.default.removeItem(at: directory)
+        }
+        QuickLookRegistration.defaultLedgerURLForTesting = directory.appendingPathComponent("ql-ledger.json")
         var arguments: [[String]] = []
         let result = QuickLookRegistration.repair(appURL: app, editors: [:], order: ["com.example.Other",QuickLookRegistration.identifier], runner: { executable, args in
             arguments.append(args)

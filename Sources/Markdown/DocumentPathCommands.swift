@@ -23,12 +23,42 @@ struct DocumentPathCommands: Commands {
         }
     }
 
-    private func copy(_ url: URL) {
-        guard DocumentPathClipboard.copy(url) else {
-            let incident = ErrorFeedback.capture(.copy)
-            ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: { copy(url) })
-            return
+    /// Injectable hooks for deterministic verification of retry and selectable-path fallback (H16-25).
+    static var copyWriterForTesting: ((URL) -> Bool)?
+    static var failurePresenterForTesting: ((ErrorIncident, String, @escaping () -> Void) -> Void)?
+    static var selectableFallbackPresenterForTesting: ((ErrorIncident, String) -> Void)?
+
+    static func copyPathWithRecovery(_ url: URL) {
+        let writer = copyWriterForTesting ?? { DocumentPathClipboard.copy($0) }
+        guard !writer(url) else { return }
+        let incident = ErrorFeedback.capture(.copy)
+        func attemptRetry() {
+            if writer(url) { return }
+            if let fallbackPresenter = selectableFallbackPresenterForTesting {
+                fallbackPresenter(incident, url.path)
+                return
+            }
+            guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = ErrorFeedback.text(incident.displayTitle)
+            alert.informativeText = ErrorFeedback.text("Could not copy the document path. Select it below to copy manually.")
+            alert.accessoryView = IncidentFeedbackControls.makeFallbackAccessory(address: url.path, draft: IncidentDraft(incident))
+            alert.addButton(withTitle: ErrorFeedback.text("Close"))
+            alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
+            if alert.runModal() == .alertSecondButtonReturn {
+                ErrorFeedback.report(IncidentDraft(incident), failure: { ErrorFeedback.showDraft($0, failed: true) })
+            }
         }
+        if let presenter = failurePresenterForTesting {
+            presenter(incident, "Try Again", attemptRetry)
+        } else {
+            ErrorFeedback.present(incident, recoveryTitle: "Try Again", recovery: attemptRetry)
+        }
+    }
+
+    private func copy(_ url: URL) {
+        Self.copyPathWithRecovery(url)
     }
 }
 

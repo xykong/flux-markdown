@@ -222,10 +222,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     static var terminationPublicationFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationQuickLookRepairFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationErrorHistoryClearFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
+    static var terminationMaterialSpillFlusherForTesting: ((TimeInterval, @escaping (Bool) -> Void) -> Void)?
     static var terminationNeedsFlushOverrideForTesting: (prefs: Bool, followUp: Bool, telemetry: Bool)?
     static var terminationNeedsPublicationFlushOverrideForTesting: Bool?
     static var terminationNeedsQuickLookRepairFlushOverrideForTesting: Bool?
     static var terminationNeedsErrorHistoryClearFlushOverrideForTesting: Bool?
+    static var terminationNeedsMaterialSpillFlushOverrideForTesting: Bool?
     /// Test hook inspecting the exact quit warning message, informative text, and captured incident stage (H14-06, H14-25).
     static var terminationWarningAlertPresenterForTesting: ((NSAlert, ErrorIncident) -> NSApplication.ModalResponse)?
 
@@ -264,7 +266,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return ErrorFeedback.store.hasPendingClear
         }()
-        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || hasPendingRelaunch
+        // Defer quit while a materials window is actively spilling a large draft to disk (H16-16).
+        let needsMaterialSpillFlush: Bool = {
+            if let explicit = Self.terminationNeedsMaterialSpillFlushOverrideForTesting { return explicit }
+            if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
+            return FeedbackMaterialWindow.hasPendingSpillSaves
+        }()
+        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || needsMaterialSpillFlush || hasPendingRelaunch
         guard willDeferTermination else {
             return .terminateNow
         }
@@ -297,12 +305,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var publicationSaved = !needsPublicationFlush
         var qlRepairSaved = !needsQuickLookRepairFlush
         var errorHistoryClearSaved = !needsErrorHistoryClearFlush
+        var materialSpillSaved = !needsMaterialSpillFlush
         var remainingTasks = (needsPrefFlush ? 1 : 0)
             + (needsFollowUpFlush ? 1 : 0)
             + (needsTelemetryFlush ? 1 : 0)
             + (needsPublicationFlush ? 1 : 0)
             + (needsQuickLookRepairFlush ? 1 : 0)
             + (needsErrorHistoryClearFlush ? 1 : 0)
+            + (needsMaterialSpillFlush ? 1 : 0)
         var outerTimer: DispatchSourceTimer?
 
         func finalizeDecision() {
@@ -315,6 +325,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let pubSaved = publicationSaved
             let repairDone = qlRepairSaved
             let clearDone = errorHistoryClearSaved
+            let spillDone = materialSpillSaved
             let timer = outerTimer
             outerTimer = nil
             settleLock.unlock()
@@ -351,11 +362,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 func evaluateAndReply(finalFollowUpSaved: Bool) {
                     let pSaved = pResult.preferencesSaved
                     let hSaved = pResult.historySaved
-                    if pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone {
+                    if pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && spillDone {
                         finishReply(true)
                         return
                     }
-                    let allAuxSaved = tSaved && pubSaved && repairDone && clearDone
+                    let allAuxSaved = tSaved && pubSaved && repairDone && clearDone && spillDone
                     if let fullDecider = Self.terminationFailureDeciderFullForTesting {
                         finishReply(fullDecider(pResult, finalFollowUpSaved, allAuxSaved))
                         return
@@ -402,6 +413,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         failedNames.append(NSLocalizedString("error history clear", comment: "Failed quit subsystem: error history clear"))
                         failedTags.append("history-clear")
                     }
+                    if !spillDone {
+                        failedNames.append(NSLocalizedString("reproduction materials", comment: "Failed quit subsystem: reproduction materials"))
+                        failedTags.append("material-spill")
+                    }
                     let failingSummary = failedNames.joined(separator: ", ")
                     let quitStage: String
                     if failedTags.count > 1 {
@@ -415,22 +430,40 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     let frozenDraft = IncidentDraft(frozenIncident)
 
                     let alert = NSAlert()
-                    // Require ALL non-history subsystems (including pubSaved, repairDone, clearDone) to succeed
-                    // before showing the history-only message so an unfinished export or repair is never hidden (H14-06).
-                    if pSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && !hSaved && pResult.historyUnreadableOnDisk {
+                    let willRelaunch = MainActor.assumeIsolated {
+                        AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch
+                    }
+                    let affirmativeTitle: String
+                    // Require ALL non-history subsystems (including pubSaved, repairDone, clearDone, spillDone) to succeed
+                    // before showing the history-only message, and pick quit vs restart wording from actual relaunch state (H14-06, H16-26).
+                    if pSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && spillDone && !hSaved && pResult.historyUnreadableOnDisk {
                         alert.messageText = NSLocalizedString("Preferences saved, but diagnostic history could not be updated", comment: "Termination warning when only unreadable history failed")
-                        alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.", comment: "Termination detail when unreadable history preserved")
+                        if willRelaunch {
+                            alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.", comment: "Termination detail when unreadable history preserved with pending relaunch")
+                            affirmativeTitle = NSLocalizedString("Restart Now", comment: "Restart now button")
+                        } else {
+                            alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can quit now or report this problem.", comment: "Termination detail when unreadable history preserved during ordinary quit")
+                            affirmativeTitle = NSLocalizedString("Quit Anyway", comment: "Quit anyway button")
+                        }
+                    } else if willRelaunch {
+                        alert.messageText = NSLocalizedString("Some changes could not be saved before restarting", comment: "Termination flush warning title during confirmed relaunch")
+                        alert.informativeText = String(
+                            format: NSLocalizedString("Still waiting to save: %@. Cancel restarting to keep trying, report this problem, or restart now without waiting.", comment: "Termination flush warning body with subsystem details during confirmed relaunch"),
+                            failingSummary
+                        )
+                        affirmativeTitle = NSLocalizedString("Restart Now", comment: "Restart now button")
                     } else {
                         alert.messageText = NSLocalizedString("Some changes could not be saved before quitting", comment: "Termination flush warning title")
                         alert.informativeText = String(
                             format: NSLocalizedString("Still waiting to save: %@. Cancel quitting to keep trying, report this problem, or quit now without waiting.", comment: "Termination flush warning body with subsystem details"),
                             failingSummary
                         )
+                        affirmativeTitle = NSLocalizedString("Quit Anyway", comment: "Quit anyway button")
                     }
                     alert.accessoryView = IncidentFeedbackControls(draft: frozenDraft)
                     alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel"))
                     alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
-                    alert.addButton(withTitle: NSLocalizedString("Quit Anyway", comment: "Quit anyway button"))
+                    alert.addButton(withTitle: affirmativeTitle)
                     let response: NSApplication.ModalResponse
                     if let testPresenter = Self.terminationWarningAlertPresenterForTesting {
                         response = testPresenter(alert, frozenIncident)
@@ -559,6 +592,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             flush(timeout) { ok in
                 completeSubtask { errorHistoryClearSaved = ok }
+            }
+        }
+        if needsMaterialSpillFlush {
+            let flush = Self.terminationMaterialSpillFlusherForTesting ?? { t, cb in
+                FeedbackMaterialWindow.waitForPendingSpillSavesAsync(timeout: t, completion: cb)
+            }
+            flush(timeout) { ok in
+                completeSubtask { materialSpillSaved = ok }
             }
         }
         return .terminateLater

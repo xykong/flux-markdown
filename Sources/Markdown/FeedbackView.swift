@@ -127,7 +127,64 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     var hasUnsavedEditableContent: Bool {
-        !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || userEditedDiagnostics
+        !notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || userEditedDiagnostics
+            || FeedbackMaterialWindow.hasUserEditedMaterials(for: trackingIncident.id)
+    }
+
+    /// Injectable hooks for testing coordinated parent Discard Draft with unresolved materials (H16-18).
+    var confirmDiscardUnresolvedMaterialsForTesting: ((UUID) -> Bool)?
+    var onDiscardMaterialsFailedForTesting: ((Error) -> Void)?
+
+    /// Discards the active draft together with any open or archived local reproduction materials
+    /// for its incident UUID, confirming unresolved alternate/protected versions first and leaving
+    /// server attachment deletion records untouched (H16-18).
+    func discardCurrentDraft(
+        followUp: FeedbackFollowUpController? = nil,
+        onFinished: @escaping (Bool) -> Void
+    ) {
+        let resolvedFollowUp = followUp ?? .shared
+        let oldID = trackingIncident.id
+        if FeedbackMaterialWindow.hasUnresolvedAlternateOrProtectedMaterials(for: oldID) {
+            let confirmed: Bool
+            if let hook = confirmDiscardUnresolvedMaterialsForTesting {
+                confirmed = hook(oldID)
+            } else if FeedbackPanelStyle.isRunningUnderXCTest {
+                confirmed = true
+            } else {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = ErrorFeedback.text("Discard saved reproduction drafts?")
+                alert.informativeText = ErrorFeedback.text("This report has unresolved or alternate saved reproduction drafts on disk. Discarding the draft will permanently remove those local files.")
+                alert.addButton(withTitle: ErrorFeedback.text("Discard Draft"))
+                alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
+                confirmed = (alert.runModal() == .alertFirstButtonReturn)
+            }
+            guard confirmed else {
+                onFinished(false)
+                return
+            }
+        }
+        FeedbackMaterialWindow.discardArchivedMaterials(for: oldID) { [weak self] removed, error in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    onFinished(false)
+                    return
+                }
+                guard removed else {
+                    let key = "Could not remove saved reproduction drafts from disk. Keep this report and try again."
+                    self.setManagedStatusKey(key)
+                    if let error { self.onDiscardMaterialsFailedForTesting?(error) }
+                    onFinished(false)
+                    return
+                }
+                if self.trackingIncident.id == oldID {
+                    resolvedFollowUp.untrack(oldID)
+                    self.reset()
+                }
+                onFinished(true)
+            }
+        }
     }
 
     @discardableResult
@@ -629,9 +686,11 @@ struct FeedbackView: View {
                                 confirmAndStartNewReport()
                             }
                             Button(feedbackText("Discard Draft")) {
-                                followUp.untrack(draft.trackingIncident.id)
-                                draft.reset()
-                                refresh()
+                                draft.discardCurrentDraft(followUp: followUp) { discarded in
+                                    if discarded {
+                                        refresh()
+                                    }
+                                }
                             }
                         }
                         HStack(spacing: 8) {

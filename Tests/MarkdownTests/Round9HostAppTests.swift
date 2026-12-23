@@ -1340,6 +1340,10 @@ final class Round9HostAppTests: XCTestCase {
         try "# Original Doc".write(to: validDoc, atomically: true, encoding: .utf8)
         let mat2 = FeedbackMaterialWindow(IncidentDraft(ErrorIncident(kind: .renderer, source: .app)))
         defer { mat2.window?.close() }
+        let probeDeadline = Date().addingTimeInterval(2.0)
+        while !mat2.hasCompletedInitialSpillProbeForTesting && Date() < probeDeadline {
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
         mat2.setEditorTextForTesting("Existing Sample S")
         mat2.applyChosenDocument(validDoc)
         mat2.applyChosenDocument(dir.appendingPathComponent("missing.md"))

@@ -2303,6 +2303,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("No server upload was found; local draft removed.")
+                case .recoveredValid:
+                    let fresh = await self.inspectMetadataOffMain(incidentID)
+                    guard !self.isClosed else { return }
+                    self.cachedMetadataInspection = fresh
+                    self.applyDeleteJobBinding(from: fresh, forceRebind: true)
+                    self.refreshAttachmentInfoFromPersistedState()
+                    self.status.stringValue = ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.")
                 case .pendingConfirmation:
                     let fresh = await self.inspectMetadataOffMain(incidentID)
                     guard !self.isClosed else { return }

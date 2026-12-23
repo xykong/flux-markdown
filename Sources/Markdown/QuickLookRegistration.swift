@@ -241,6 +241,9 @@ struct QuickLookRepairResult {
     /// Single prioritized error entry shared by `failureStage` and `primaryErrorCode` so heading,
     /// incident stage, and error code always agree on the same structured failure (H7-04).
     private var primaryErrorEntry: String? {
+        if let lockFailed = errors.first(where: { $0 == "repair-ledger-lock-failed" }) {
+            return lockFailed
+        }
         if let startupUnresolved = errors.first(where: { $0 == "repair-startup-recovery-unresolved" }) {
             return startupUnresolved
         }
@@ -326,6 +329,8 @@ struct QuickLookRepairResult {
             return "extension-election-ledger-retire"
         case "extension-election-rollback-failed":
             return "extension-election-rollback"
+        case "repair-ledger-lock-failed":
+            return "repair-ledger-lock"
         case "repair-baseline-ledger-failed":
             return "repair-baseline-ledger"
         case "repair-commit-ledger-failed":
@@ -351,6 +356,7 @@ struct QuickLookRepairResult {
             || entry == "extension-election-ledger-failed"
             || entry == "extension-election-ledger-retire-failed"
             || entry == "extension-election-rollback-failed"
+            || entry == "repair-ledger-lock-failed"
             || entry == "repair-baseline-ledger-failed"
             || entry == "repair-commit-ledger-failed"
             || entry == "repair-startup-recovery-unresolved" {
@@ -747,11 +753,16 @@ enum QuickLookRegistration {
         return created
     }
 
+    private enum CoordinatedLedgerLockOutcome<T> {
+        case acquired(T)
+        case lockFailed
+    }
+
     private static func withCoordinatedLedgerLock<T>(
         for ledgerURL: URL,
         createParentDirectory: Bool,
         body: () -> T
-    ) -> T {
+    ) -> CoordinatedLedgerLockOutcome<T> {
         let threadLock = inProcessLedgerLock(for: ledgerURL)
         threadLock.lock()
         defer { threadLock.unlock() }
@@ -763,26 +774,137 @@ enum QuickLookRegistration {
                 attributes: [.posixPermissions: 0o700]
             )
         }
-        let fd = Darwin.open(lockFileURL.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+        let fd = Darwin.open(lockFileURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            return .lockFailed
+        }
         var locked = false
-        if fd >= 0 {
-            while true {
-                if flock(fd, LOCK_EX) == 0 {
-                    locked = true
-                    break
-                }
-                if errno != EINTR { break }
+        while true {
+            if flock(fd, LOCK_EX) == 0 {
+                locked = true
+                break
             }
+            if errno != EINTR { break }
         }
         defer {
-            if fd >= 0 {
-                if locked {
-                    _ = flock(fd, LOCK_UN)
-                }
-                Darwin.close(fd)
+            if locked {
+                _ = flock(fd, LOCK_UN)
+            }
+            Darwin.close(fd)
+        }
+        // Fail closed if cross-process advisory locking failed so concurrent processes never race
+        // on the recovery ledger or system preferences (H16-08).
+        guard locked else {
+            return .lockFailed
+        }
+        return .acquired(body())
+    }
+
+    /// Shared per-UTI role restoration helper used by BOTH startup recovery and normal repair so
+    /// when a combined `.all` write is inapplicable (e.g. `live.all == A` while `live.viewer == FluxMarkdown`),
+    /// each individual role is still checked against a fresh read and restored safely (H16-06).
+    private static func restoreSingleUTIRoles(
+        uti: String,
+        targetAll: String?,
+        targetViewer: String?,
+        targetEditor: String?,
+        roleHandlersProvider: (String) -> EditorRoleHandlers,
+        setRoleHandlerProvider: (String, LSRolesMask, String) -> OSStatus,
+        onHandlerWritten: ((String) -> Void)? = nil
+    ) -> [String] {
+        let appIdentifier = "com.xykong.Markdown"
+        @inline(__always) func sameApp(_ lhs: String?, _ rhs: String?) -> Bool {
+            switch (lhs, rhs) {
+            case let (a?, b?): return a.caseInsensitiveCompare(b) == .orderedSame
+            case (nil, nil): return true
+            default: return false
             }
         }
-        return body()
+        @inline(__always) func isSelfApp(_ value: String?) -> Bool {
+            value?.caseInsensitiveCompare(appIdentifier) == .orderedSame
+        }
+
+        let live = roleHandlersProvider(uti)
+        let hasDistinctRoles: Bool = {
+            if let v = targetViewer, let e = targetEditor, !sameApp(v, e) { return true }
+            if let a = targetAll, let v = targetViewer, !sameApp(v, a) { return true }
+            if let a = targetAll, let e = targetEditor, !sameApp(e, a) { return true }
+            if let liveE = live.editor, !isSelfApp(liveE), let a = targetAll, !sameApp(liveE, a) { return true }
+            if let liveV = live.viewer, !isSelfApp(liveV), let a = targetAll, !sameApp(liveV, a) { return true }
+            return false
+        }()
+
+        var errors: [String] = []
+        if !hasDistinctRoles,
+           let priorAll = targetAll, !isSelfApp(priorAll),
+           isSelfApp(live.all) {
+            let st = setRoleHandlerProvider(uti, .all, priorAll)
+            onHandlerWritten?(priorAll)
+            if st != noErr {
+                errors.append("editor-restore:\(st)")
+            } else {
+                let verify = roleHandlersProvider(uti)
+                if !sameApp(verify.all, priorAll) {
+                    errors.append("editor-restore-unconfirmed")
+                }
+            }
+            return errors
+        }
+
+        let roleTargets: [(LSRolesMask, String?)] = [
+            (.viewer, targetViewer ?? targetAll),
+            (.editor, targetEditor ?? targetAll),
+        ]
+        for (role, expected) in roleTargets {
+            guard let expected, !isSelfApp(expected) else { continue }
+            let freshLive = roleHandlersProvider(uti)
+            let current = (role == .viewer) ? freshLive.viewer : freshLive.editor
+            let roleHijacked = isSelfApp(current) || (current == nil && isSelfApp(freshLive.all))
+            guard roleHijacked else { continue }
+            let st = setRoleHandlerProvider(uti, role, expected)
+            onHandlerWritten?(expected)
+            if st != noErr {
+                errors.append("editor-restore:\(st)")
+            } else {
+                let verify = roleHandlersProvider(uti)
+                let verifiedRole = (role == .viewer) ? verify.viewer : verify.editor
+                if !sameApp(verifiedRole, expected) {
+                    errors.append("editor-restore-unconfirmed")
+                }
+            }
+        }
+        return errors
+    }
+
+    /// Unified plugin election rollback check used by BOTH startup recovery and immediate repair
+    /// failure rollback. For a prior `"disabled"` state, an empty (`"absent"`) pluginkit listing
+    /// never retires the pending rollback without verified restoration (H15-11, H16-07).
+    private static func reconcilePluginElectionRollback(
+        priorElection: String,
+        expectedExtension: URL?,
+        runner: Runner
+    ) -> Bool {
+        func matchesPrior(_ state: String) -> Bool {
+            if priorElection == "default" || priorElection == "absent" {
+                return state == "default" || state == "absent"
+            }
+            return state == priorElection
+        }
+        let query = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
+        guard query.status == 0 else { return false }
+        let liveState = classifyPluginElection(query.output, expectedExtension: expectedExtension)
+        if matchesPrior(liveState) {
+            return true
+        }
+        if liveState == "enabled" {
+            let targetMode = (priorElection == "disabled") ? "ignore" : "default"
+            let rollbackCmd = runner("/usr/bin/pluginkit", ["-e", targetMode, "-i", identifier])
+            let verifyCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
+            let postState = verifyCmd.status == 0 ? classifyPluginElection(verifyCmd.output, expectedExtension: expectedExtension) : "read-failed"
+            return rollbackCmd.status == 0 && verifyCmd.status == 0 && matchesPrior(postState)
+        }
+        // Empty query for prior disabled election, unmatched copy, or ambiguous copies: keep pending.
+        return false
     }
 
     private static func matchesExpectedPluginIdentifier(_ line: Substring) -> Bool {
@@ -830,6 +952,14 @@ enum QuickLookRegistration {
         return "default"
     }
 
+    private static func readTransactionState(at ledgerURL: URL) -> String? {
+        guard let data = try? Data(contentsOf: ledgerURL),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return json["transactionState"] as? String
+    }
+
     private static func readTransactionID(at ledgerURL: URL) -> String? {
         guard let data = try? Data(contentsOf: ledgerURL),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -852,10 +982,16 @@ enum QuickLookRegistration {
         roleHandlersProvider: ((String) -> EditorRoleHandlers)? = nil,
         setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil,
         orderSnapshotProvider: () -> OrderPreferencesSnapshot = { currentOrderPreferencesSnapshot() },
-        expectedExtensionURL: URL? = nil
+        expectedExtensionURL: URL? = nil,
+        removeLedgerProvider: ((URL) throws -> Void)? = nil
     ) -> Bool {
         let targetURL = ledgerURL ?? resolvedDefaultGUILedgerURL()
-        return withCoordinatedLedgerLock(for: targetURL, createParentDirectory: false) {
+        // Early no-work return when no interrupted ledger exists so startup recovery does not
+        // require creating a lock file on a clean launch (H16-08).
+        guard FileManager.default.fileExists(atPath: targetURL.path) else {
+            return true
+        }
+        switch withCoordinatedLedgerLock(for: targetURL, createParentDirectory: false, body: {
             reconcileInterruptedGUILedgerLocked(
                 at: targetURL,
                 runner: runner,
@@ -864,8 +1000,14 @@ enum QuickLookRegistration {
                 roleHandlersProvider: roleHandlersProvider,
                 setRoleHandlerProvider: setRoleHandlerProvider,
                 orderSnapshotProvider: orderSnapshotProvider,
-                expectedExtensionURL: expectedExtensionURL
+                expectedExtensionURL: expectedExtensionURL,
+                removeLedgerProvider: removeLedgerProvider
             )
+        }) {
+        case .acquired(let reconciled):
+            return reconciled
+        case .lockFailed:
+            return false
         }
     }
 
@@ -887,7 +1029,8 @@ enum QuickLookRegistration {
         roleHandlersProvider: ((String) -> EditorRoleHandlers)?,
         setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)?,
         orderSnapshotProvider: () -> OrderPreferencesSnapshot,
-        expectedExtensionURL: URL?
+        expectedExtensionURL: URL?,
+        removeLedgerProvider: ((URL) throws -> Void)? = nil
     ) -> Bool {
         guard FileManager.default.fileExists(atPath: targetURL.path) else {
             return true
@@ -934,40 +1077,16 @@ enum QuickLookRegistration {
                     let preViewer = roleDict["viewer"]
                     let preEditor = roleDict["editor"]
                     if let roleHandlersProvider, let setRoleHandlerProvider {
-                        let live = roleHandlersProvider(uti)
-                        let hasDistinctRoles: Bool = {
-                            if let v = preViewer, let e = preEditor, !sameApp(v, e) { return true }
-                            if let a = preAll, let v = preViewer, !sameApp(v, a) { return true }
-                            if let a = preAll, let e = preEditor, !sameApp(e, a) { return true }
-                            if let liveE = live.editor, !isSelfApp(liveE), let a = preAll, !sameApp(liveE, a) { return true }
-                            if let liveV = live.viewer, !isSelfApp(liveV), let a = preAll, !sameApp(liveV, a) { return true }
-                            return false
-                        }()
-                        if !hasDistinctRoles {
-                            if let priorAll = preAll, !isSelfApp(priorAll), isSelfApp(live.all) {
-                                let st = setRoleHandlerProvider(uti, .all, priorAll)
-                                if st != noErr || !sameApp(roleHandlersProvider(uti).all, priorAll) {
-                                    editorsAllOK = false
-                                }
-                            }
-                        } else {
-                            let roleTargets: [(LSRolesMask, String?)] = [
-                                (.viewer, preViewer ?? preAll),
-                                (.editor, preEditor ?? preAll),
-                            ]
-                            for (role, expected) in roleTargets {
-                                guard let expected, !isSelfApp(expected) else { continue }
-                                let freshLive = roleHandlersProvider(uti)
-                                let current = (role == .viewer) ? freshLive.viewer : freshLive.editor
-                                let roleHijacked = isSelfApp(current) || (current == nil && isSelfApp(freshLive.all))
-                                guard roleHijacked else { continue }
-                                let st = setRoleHandlerProvider(uti, role, expected)
-                                let after = roleHandlersProvider(uti)
-                                let verified = (role == .viewer) ? after.viewer : after.editor
-                                if st != noErr || !sameApp(verified, expected) {
-                                    editorsAllOK = false
-                                }
-                            }
+                        let roleErrors = restoreSingleUTIRoles(
+                            uti: uti,
+                            targetAll: preAll,
+                            targetViewer: preViewer,
+                            targetEditor: preEditor,
+                            roleHandlersProvider: roleHandlersProvider,
+                            setRoleHandlerProvider: setRoleHandlerProvider
+                        )
+                        if !roleErrors.isEmpty {
+                            editorsAllOK = false
                         }
                     } else if let preAll, !isSelfApp(preAll) {
                         let hasDistinctSaved = (preViewer != nil && preEditor != nil && !sameApp(preViewer, preEditor))
@@ -1104,54 +1223,47 @@ enum QuickLookRegistration {
             }
         }
 
-        // 3. Pending plugin election rollback from an interrupted run (H15-11):
-        //    classify strictly by persisted `expectedExtensionPath` (or caller's expectedExtensionURL),
-        //    refuse to act on unrelated/ambiguous records, and require post-action readback!
+        // 3. Pending plugin election rollback from an interrupted run (H15-11, H16-07):
+        //    shared reconciliation decision requiring exact-path verified readback.
         if (json["wrotePluginElection"] as? Bool) == true,
            (json["pluginElectionRollbackState"] as? String) == "pending",
            let priorElection = json["priorPluginElection"] as? String,
            priorElection == "disabled" || priorElection == "default" || priorElection == "absent" {
             let resolvedExtURL: URL? = expectedExtensionURL
                 ?? (json["expectedExtensionPath"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-            let query = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-            if query.status != 0 {
-                allReconciled = false
+            if reconcilePluginElectionRollback(priorElection: priorElection, expectedExtension: resolvedExtURL, runner: runner) {
+                json["wrotePluginElection"] = false
+                json["pluginElectionRollbackState"] = "retired"
+                ledgerMutated = true
             } else {
-                let liveState = classifyPluginElection(query.output, expectedExtension: resolvedExtURL)
-                func matchesPrior(_ state: String) -> Bool {
-                    if priorElection == "default" || priorElection == "absent" {
-                        return state == "default" || state == "absent"
-                    }
-                    return state == priorElection
-                }
-                if liveState == "enabled" {
-                    let targetMode = (priorElection == "disabled") ? "ignore" : "default"
-                    let rollbackCmd = runner("/usr/bin/pluginkit", ["-e", targetMode, "-i", identifier])
-                    let verifyCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-                    let postState = verifyCmd.status == 0 ? classifyPluginElection(verifyCmd.output, expectedExtension: resolvedExtURL) : "read-failed"
-                    if rollbackCmd.status == 0 && verifyCmd.status == 0 && matchesPrior(postState) {
-                        json["wrotePluginElection"] = false
-                        json["pluginElectionRollbackState"] = "retired"
-                        ledgerMutated = true
-                    } else {
-                        allReconciled = false
-                    }
-                } else if matchesPrior(liveState) {
-                    json["wrotePluginElection"] = false
-                    json["pluginElectionRollbackState"] = "retired"
-                    ledgerMutated = true
-                } else {
-                    // Empty query for pending disabled rollback, unmatched copy, or ambiguous copies:
-                    // NEVER silently retire an unverified rollback (H15-11).
-                    allReconciled = false
-                }
+                allReconciled = false
             }
         }
 
-        // Verify transaction identity before deleting or updating the ledger (H15-10).
+        // H16-09: Durably record verified terminal state BEFORE removing the reconciled ledger so
+        // if deletion fails, a later startup never replays rollback over a subsequent user change.
+        // Treat failure to make either removal or terminal transition durable as unresolved!
         if allReconciled {
             if expectedTxID == nil || readTransactionID(at: targetURL) == expectedTxID {
-                try? FileManager.default.removeItem(at: targetURL)
+                json["transactionState"] = "committed"
+                var terminalDurable = false
+                if let terminalData = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]),
+                   (try? terminalData.write(to: targetURL, options: .atomic)) != nil,
+                   readTransactionState(at: targetURL) == "committed",
+                   (expectedTxID == nil || readTransactionID(at: targetURL) == expectedTxID) {
+                    terminalDurable = true
+                }
+                var removed = false
+                let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
+                do {
+                    try remover(targetURL)
+                    removed = true
+                } catch {
+                    removed = !FileManager.default.fileExists(atPath: targetURL.path)
+                }
+                if !removed && !terminalDurable {
+                    return false
+                }
             }
         } else if ledgerMutated {
             if expectedTxID == nil || readTransactionID(at: targetURL) == expectedTxID,
@@ -1210,11 +1322,98 @@ enum QuickLookRegistration {
             return result
         }
 
-        // Capture live editors (and optional role-specific viewer/editor handlers) right BEFORE
-        // `lsregister` so unlisted Markdown UTIs and split roles are tracked accurately (H8-10, H9-02).
-        // For ordinary GUI repair when `roleHandlersProvider` is supplied, derive the baseline from
-        // the SAME latest coherent role snapshot so a handler switch between two pre-registration reads
-        // can never restore an older app A over a newer choice B (H13-19).
+        let envLedgerPath = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
+        let defaultGUILedgerURL = resolvedDefaultGUILedgerURL()
+        let effectiveLedgerPath: String? = (envLedgerPath != nil && !envLedgerPath!.isEmpty)
+            ? envLedgerPath
+            : ((explicitEditors == nil || defaultLedgerURLForTesting != nil) ? defaultGUILedgerURL.path : nil)
+        let ownsDefaultGUILedger = (envLedgerPath == nil || envLedgerPath!.isEmpty) && (effectiveLedgerPath != nil)
+        let lockedURL = effectiveLedgerPath.map { URL(fileURLWithPath: $0) } ?? defaultGUILedgerURL
+        switch withCoordinatedLedgerLock(for: lockedURL, createParentDirectory: true, body: {
+            executeLockedRepair(
+                appURL: appURL,
+                extensionURL: extensionURL,
+                appIdentifier: appIdentifier,
+                explicitEditors: explicitEditors,
+                captureEditors: captureEditors,
+                currentEditorProvider: currentEditorProvider,
+                setEditorProvider: setEditorProvider,
+                orderSnapshotProvider: orderSnapshotProvider,
+                runner: runner,
+                restore: restore,
+                preserveConcurrentExplicitEditors: preserveConcurrentExplicitEditors,
+                roleHandlersProvider: roleHandlersProvider,
+                setRoleHandlerProvider: setRoleHandlerProvider,
+                verifyAmbiguousLSReadback: verifyAmbiguousLSReadback,
+                effectiveLedgerPath: effectiveLedgerPath,
+                ownsDefaultGUILedger: ownsDefaultGUILedger,
+                initialResult: result
+            )
+        }) {
+        case .lockFailed:
+            result.errors.append("repair-ledger-lock-failed")
+            return result
+        case .acquired(let repairOutcome):
+            return repairOutcome
+        }
+    }
+
+    private static func executeLockedRepair(
+        appURL: URL,
+        extensionURL: URL,
+        appIdentifier: String,
+        explicitEditors: [String: String]?,
+        captureEditors: () -> [String: String],
+        currentEditorProvider: (String) -> String?,
+        setEditorProvider: (String, String) -> OSStatus,
+        orderSnapshotProvider: () -> OrderPreferencesSnapshot,
+        runner: Runner,
+        restore: (([String: String]) -> [String])?,
+        preserveConcurrentExplicitEditors: Bool,
+        roleHandlersProvider: ((String) -> EditorRoleHandlers)?,
+        setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)?,
+        verifyAmbiguousLSReadback: Bool,
+        effectiveLedgerPath: String?,
+        ownsDefaultGUILedger: Bool,
+        initialResult: QuickLookRepairResult
+    ) -> QuickLookRepairResult {
+        var result = initialResult
+        @inline(__always) func sameApp(_ lhs: String?, _ rhs: String?) -> Bool {
+            switch (lhs, rhs) {
+            case let (a?, b?): return a.caseInsensitiveCompare(b) == .orderedSame
+            case (nil, nil): return true
+            default: return false
+            }
+        }
+        @inline(__always) func isSelfApp(_ value: String?) -> Bool {
+            value?.caseInsensitiveCompare(appIdentifier) == .orderedSame
+        }
+
+        // Step 2 (inside lock): Resolve any prior unresolved app-owned ledger BEFORE capturing the
+        // new editor baseline so prior rollback restoring editor A is reflected in the fresh baseline (H15-10, H16-05).
+        if ownsDefaultGUILedger, let effectiveLedgerPath {
+            let existingURL = URL(fileURLWithPath: effectiveLedgerPath)
+            if FileManager.default.fileExists(atPath: existingURL.path) {
+                let reconciledPrior = reconcileInterruptedGUILedgerLocked(
+                    at: existingURL,
+                    runner: runner,
+                    currentEditorProvider: currentEditorProvider,
+                    setEditorProvider: setEditorProvider,
+                    roleHandlersProvider: roleHandlersProvider,
+                    setRoleHandlerProvider: setRoleHandlerProvider,
+                    orderSnapshotProvider: orderSnapshotProvider,
+                    expectedExtensionURL: nil
+                )
+                if !reconciledPrior {
+                    result.errors.append("repair-startup-recovery-unresolved")
+                    return result
+                }
+            }
+        }
+
+        // Capture live editors (and optional role-specific viewer/editor handlers) INSIDE the lock
+        // AFTER prior reconciliation completes so the new ledger, restoration, and verification
+        // always see the restored choice (H8-10, H9-02, H13-19, H16-05).
         var preRegisterRoles: [String: EditorRoleHandlers] = [:]
         let preRegisterBaseline: [String: String]
         if let roleHandlersProvider {
@@ -1234,36 +1433,6 @@ enum QuickLookRegistration {
             preRegisterBaseline = coherentBaseline
         } else {
             preRegisterBaseline = captureEditors()
-        }
-
-        let envLedgerPath = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
-        let defaultGUILedgerURL = resolvedDefaultGUILedgerURL()
-        let effectiveLedgerPath: String? = (envLedgerPath != nil && !envLedgerPath!.isEmpty)
-            ? envLedgerPath
-            : ((explicitEditors == nil || defaultLedgerURLForTesting != nil) ? defaultGUILedgerURL.path : nil)
-        let ownsDefaultGUILedger = (envLedgerPath == nil || envLedgerPath!.isEmpty) && (effectiveLedgerPath != nil)
-        let lockedURL = effectiveLedgerPath.map { URL(fileURLWithPath: $0) } ?? defaultGUILedgerURL
-        return withCoordinatedLedgerLock(for: lockedURL, createParentDirectory: ownsDefaultGUILedger) {
-        // Require resolving any prior unresolved app-owned ledger BEFORE starting a new repair so
-        // an interrupted run's recovery record is never overwritten by a new baseline (H15-10).
-        if ownsDefaultGUILedger, let effectiveLedgerPath {
-            let existingURL = URL(fileURLWithPath: effectiveLedgerPath)
-            if FileManager.default.fileExists(atPath: existingURL.path) {
-                let reconciledPrior = reconcileInterruptedGUILedgerLocked(
-                    at: existingURL,
-                    runner: runner,
-                    currentEditorProvider: currentEditorProvider,
-                    setEditorProvider: setEditorProvider,
-                    roleHandlersProvider: roleHandlersProvider,
-                    setRoleHandlerProvider: setRoleHandlerProvider,
-                    orderSnapshotProvider: orderSnapshotProvider,
-                    expectedExtensionURL: nil
-                )
-                if !reconciledPrior {
-                    result.errors.append("repair-startup-recovery-unresolved")
-                    return result
-                }
-            }
         }
 
         let transactionID = UUID().uuidString
@@ -1467,65 +1636,17 @@ enum QuickLookRegistration {
             for type in types {
                 let effective = resolvedRoleTargets(for: type, targets: targets)
                 effectiveVerificationRoles[type] = effective
-                let targetAll = effective.all
-                let targetViewer = effective.viewer
-                let targetEditor = effective.editor
-                let live = roleHandlersProvider(type)
-
-                // Detect distinct viewer/editor roles, any target disagreeing with `.all`, or a concurrent
-                // distinct third-party editor/viewer so `.all` is only written when every known target agrees (H9-02, H13-19).
-                let hasDistinctRoles: Bool = {
-                    if let v = targetViewer, let e = targetEditor, !sameApp(v, e) { return true }
-                    if let a = targetAll, let v = targetViewer, !sameApp(v, a) { return true }
-                    if let a = targetAll, let e = targetEditor, !sameApp(e, a) { return true }
-                    if let liveE = live.editor, !isSelfApp(liveE), let a = targetAll, !sameApp(liveE, a) { return true }
-                    if let liveV = live.viewer, !isSelfApp(liveV), let a = targetAll, !sameApp(liveV, a) { return true }
-                    return false
-                }()
-
-                if !hasDistinctRoles,
-                   let priorAll = targetAll, !isSelfApp(priorAll),
-                   isSelfApp(live.all) {
-                    let st = setRoleHandlerProvider(type, .all, priorAll)
-                    wroteHandlersByType[type, default: []].insert(priorAll.lowercased())
-                    if st != noErr {
-                        errors.append("editor-restore:\(st)")
-                    } else {
-                        let verify = roleHandlersProvider(type)
-                        if !sameApp(verify.all, priorAll) {
-                            errors.append("editor-restore-unconfirmed")
-                        }
+                errors += restoreSingleUTIRoles(
+                    uti: type,
+                    targetAll: effective.all,
+                    targetViewer: effective.viewer,
+                    targetEditor: effective.editor,
+                    roleHandlersProvider: roleHandlersProvider,
+                    setRoleHandlerProvider: setRoleHandlerProvider,
+                    onHandlerWritten: { written in
+                        wroteHandlersByType[type, default: []].insert(written.lowercased())
                     }
-                    continue
-                }
-
-                // Split roles (e.g., viewer = A, editor = B): restore ONLY hijacked specific roles so
-                // writing `.all = A` can never clobber distinct editor B (H9-02). Re-read the live role
-                // handler immediately before EACH setter so a concurrent third-party switch (e.g. editor -> C)
-                // made while restoring viewer is never overwritten by stale B (H10-25).
-                let roleTargets: [(LSRolesMask, String?)] = [
-                    (.viewer, targetViewer),
-                    (.editor, targetEditor),
-                ]
-                for (role, expected) in roleTargets {
-                    guard let expected, !isSelfApp(expected) else { continue }
-                    let freshLive = roleHandlersProvider(type)
-                    let current = (role == .viewer) ? freshLive.viewer : freshLive.editor
-                    // Skip any concurrent third-party selection or unknown/nil handler unless `.all` itself is FluxMarkdown.
-                    let roleHijacked = isSelfApp(current) || (current == nil && isSelfApp(freshLive.all))
-                    guard roleHijacked else { continue }
-                    let st = setRoleHandlerProvider(type, role, expected)
-                    wroteHandlersByType[type, default: []].insert(expected.lowercased())
-                    if st != noErr {
-                        errors.append("editor-restore:\(st)")
-                    } else {
-                        let verify = roleHandlersProvider(type)
-                        let verifiedRole = (role == .viewer) ? verify.viewer : verify.editor
-                        if !sameApp(verifiedRole, expected) {
-                            errors.append("editor-restore-unconfirmed")
-                        }
-                    }
-                }
+                )
             }
             return errors
         }
@@ -1895,17 +2016,9 @@ enum QuickLookRegistration {
         }
 
         // If repair failed AFTER we transitioned an implicit default, absent, or disabled Quick Look
-        // extension to an explicit `+` election, conditionally undo that transition, verify readback,
-        // and surface failed durable ledger retirement distinctly from verified system rollback (B10-16, B12-07, H13-21, H13-22).
+        // extension to an explicit `+` election, use the shared rollback decision requiring exact-path
+        // verified readback so an empty listing never retires a pending disabled rollback (B10-16, H13-21, H16-07).
         if !result.errors.isEmpty && ledgerPluginElectionWritten && (priorPluginElection == "disabled" || priorPluginElection == "default" || priorPluginElection == "absent") {
-            let targetState = priorPluginElection
-            let undoFlag = (targetState == "disabled") ? "ignore" : "default"
-            func matchesTarget(_ state: String) -> Bool {
-                if targetState == "default" || targetState == "absent" {
-                    return state == "default" || state == "absent"
-                }
-                return state == targetState
-            }
             func retireElectionLedgerOrReportFailure() {
                 ledgerPluginElectionWritten = false
                 pluginElectionRollbackState = "retired"
@@ -1914,33 +2027,12 @@ enum QuickLookRegistration {
                     result.errors.append("extension-election-ledger-retire-failed")
                 }
             }
-            let liveCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-            if liveCmd.status != 0 {
+            if reconcilePluginElectionRollback(priorElection: priorPluginElection, expectedExtension: extensionURL, runner: runner) {
+                retireElectionLedgerOrReportFailure()
+            } else {
                 pluginElectionRollbackState = "pending"
                 _ = writeUnifiedChangeLedger()
                 result.errors.append("extension-election-rollback-failed")
-            } else {
-                let liveState = parsePluginElection(liveCmd.output)
-                if matchesTarget(liveState) {
-                    retireElectionLedgerOrReportFailure()
-                } else if liveState == "enabled" {
-                    let undoCmd = runner("/usr/bin/pluginkit", ["-e", undoFlag, "-i", identifier])
-                    let verifyCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-                    if undoCmd.status == 0 && verifyCmd.status == 0 && matchesTarget(parsePluginElection(verifyCmd.output)) {
-                        retireElectionLedgerOrReportFailure()
-                    } else {
-                        pluginElectionRollbackState = "pending"
-                        _ = writeUnifiedChangeLedger()
-                        result.errors.append("extension-election-rollback-failed")
-                    }
-                } else if liveState == "unmatched" || liveState == "ambiguous" {
-                    // Unrelated or conflicting records must never retire a pending election rollback (H12-15).
-                    pluginElectionRollbackState = "pending"
-                    _ = writeUnifiedChangeLedger()
-                    result.errors.append("extension-election-rollback-failed")
-                } else {
-                    retireElectionLedgerOrReportFailure()
-                }
             }
         }
 
@@ -2041,7 +2133,6 @@ enum QuickLookRegistration {
         result.priorPluginElection = priorPluginElection
         result.pluginElectionRollbackState = pluginElectionRollbackState
         return result
-        }
     }
 
     /// Extracts the absolute extension path field from a `pluginkit -m -A -D -v` line so matching
@@ -2187,7 +2278,7 @@ final class QuickLookRepairController {
             reason: result.failureReason,
             stage: result.failureStage
         )
-        if result.failureStage == "repair-baseline-ledger" {
+        if result.failureStage == "repair-baseline-ledger" || result.failureStage == "repair-ledger-lock" {
             return FailurePresentation(
                 incident: incident,
                 guidance: "FluxMarkdown could not save a pre-repair recovery record before modifying Quick Look settings. Check disk space and permissions in Application Support, then try again.",

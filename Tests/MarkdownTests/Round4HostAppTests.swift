@@ -413,6 +413,10 @@ final class Round4HostAppTests: XCTestCase {
 
         let mat = FeedbackMaterialWindow(IncidentDraft(ErrorIncident(kind: .renderer, source: .app)))
         defer { mat.window?.close() }
+        let probeDeadline = Date().addingTimeInterval(2.0)
+        while !mat.hasCompletedInitialSpillProbeForTesting && Date() < probeDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         var handoffs: [IncidentDraft] = []
         mat.reportHandler = { handoffs.append($0) }
 
