@@ -708,7 +708,7 @@ final class Round22HostAppTests: XCTestCase {
         let w1 = makeTestWindow(rect: .zero)
         let w2 = makeTestWindow(rect: .zero)
         let u1 = isolation.rootDirectory.appendingPathComponent("t1.md")
-        try "# Pending\n".write(to: u1, atomically: true, encoding: .utf8)
+        try "# Pending".write(to: u1, atomically: true, encoding: .utf8)
         sel.register(u1, for: w1)
         sel.register(u1, for: w2)
         sel.select(w2)

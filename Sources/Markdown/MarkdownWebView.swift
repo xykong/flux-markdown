@@ -3282,6 +3282,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 let completions = pendingThemeReloadCompletions
                 pendingThemeReloadCompletions.removeAll()
                 for cb in completions { cb(true) }
+                resumeDeferredPDFExportIfReady()
                 return
             }
             activeThemeTimeoutWorkItem?.cancel()
@@ -4752,6 +4753,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         let alreadyDisplayedWithSameTruncation = (matchesLastRendered && self.pendingRenderRequest == nil && displayedOrInFlightTruncated == truncated)
                         if isReconciliation && !recoveredFromAccessFailure && (alreadyDisplayedWithSameTruncation || matchesPending) {
                             settleCompletionOnce(true)
+                            self.resumeDeferredPDFExportIfReady()
                             return
                         }
                         self.contentState.receivedDiskText(newContent, for: url)
