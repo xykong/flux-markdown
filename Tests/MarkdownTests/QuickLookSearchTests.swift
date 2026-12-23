@@ -63,6 +63,7 @@ final class QuickLookSearchTests: XCTestCase {
         controller.view.addSubview(webView)
         let opened = OpenRecorder()
         controller.currentURL = URL(fileURLWithPath: "/tmp/test.md")
+        controller.setPendingMarkdownForTesting("", fileSize: 12)
         controller.searchDocumentOpener = { url, completion in opened.urls.append(url); completion(true) }
         return (controller, webView, opened)
     }

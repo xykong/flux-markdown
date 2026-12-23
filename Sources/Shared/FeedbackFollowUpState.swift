@@ -231,6 +231,7 @@ struct FeedbackFollowUpState: Codable {
         _ disk: FeedbackFollowUpState,
         untrackedIncidents: Set<UUID> = [],
         unlinkedIssues: [UUID: Int] = [:],
+        relinkedIssues: [UUID: Int] = [:],
         loadedPrimariesFromDisk: [UUID: Int] = [:],
         loadedConflictsFromDisk: [UUID: Int] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:],
@@ -250,6 +251,15 @@ struct FeedbackFollowUpState: Codable {
                 let diskIssue = merged.reports[existingIdx].issue
                 let sessionIssue = sessionReport.issue
                 if diskIssue == nil, let sessionIssue {
+                    // Q21-01: When disk currently has no linked Issue, compare the session's Issue to
+                    // the loaded baseline. If the local association is unchanged (not explicitly
+                    // relinked in this session), preserve the disk unlink instead of restoring stale
+                    // Issue ownership, replies, read markers, and cursors.
+                    let isUnchangedLoadedPrimary = loadedPrimariesFromDisk[sessionReport.incident] == sessionIssue.number
+                        && relinkedIssues[sessionReport.incident] != sessionIssue.number
+                    if isUnchangedLoadedPrimary {
+                        continue
+                    }
                     if !merged.reports.contains(where: { $0.incident != sessionReport.incident && $0.issue?.number == sessionIssue.number }) {
                         merged.reports[existingIdx].issue = sessionIssue
                         merged.reports[existingIdx].discoveryProgress = nil
@@ -495,6 +505,7 @@ struct FeedbackFollowUpState: Codable {
         loadedFromDisk: Set<UUID>,
         untracked: Set<UUID>,
         unlinkedIssues: [UUID: Int] = [:],
+        relinkedIssues: [UUID: Int] = [:],
         loadedPrimariesFromDisk: [UUID: Int] = [:],
         loadedConflictsFromDisk: [UUID: Int] = [:],
         conflictResolutions: [UUID: FeedbackConflictResolution] = [:],
@@ -537,6 +548,7 @@ struct FeedbackFollowUpState: Codable {
         filteredLocal.mergeRecoveredDiskHistory(
             resolvedDisk,
             unlinkedIssues: unlinkedIssues,
+            relinkedIssues: relinkedIssues,
             loadedPrimariesFromDisk: loadedPrimariesFromDisk,
             loadedConflictsFromDisk: loadedConflictsFromDisk,
             clearedUnlinkedConflicts: clearedUnlinkedConflicts,

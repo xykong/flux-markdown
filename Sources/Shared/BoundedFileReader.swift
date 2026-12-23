@@ -1579,7 +1579,8 @@ enum PreviewFileReader {
         url: URL,
         openFileRevision: BoundedFileReader.FileRevisionSnapshot,
         expectedBytes: UInt64,
-        actualBytes: Int
+        actualBytes: Int,
+        scanRewriteDetected: Bool = false
     ) -> (changedDuringRead: Bool, shrunkOrReplaced: Bool, observedMaxSize: UInt64) {
         let shortRead = UInt64(actualBytes) < expectedBytes
         var postStat = stat()
@@ -1593,7 +1594,7 @@ enum PreviewFileReader {
         let fdIdentityChanged = postFileRevision.identity != openFileRevision.identity
         let pathIdentityChanged = pathRevision == nil || pathRevision!.identity != openFileRevision.identity
         let shrunk = postFileRevision.size < openFileRevision.size || (pathRevision?.size ?? 0) < openFileRevision.size
-        let shrunkOrReplaced = shortRead || fdIdentityChanged || pathIdentityChanged || shrunk
+        let shrunkOrReplaced = shortRead || fdIdentityChanged || pathIdentityChanged || shrunk || scanRewriteDetected
         if shrunkOrReplaced {
             return (true, true, observedMaxSize)
         }
@@ -1714,11 +1715,31 @@ enum PreviewFileReader {
             }
         }
 
+        // Retain scanned bytes across `[verifyWindowStart..<size]` so the final tail read can
+        // verify boundary and overlap continuity against the scanned revision even when an in-place
+        // rewrite grows the file size (Q21-02).
+        let verifyPrefixContext: UInt64 = 64
+        let verifyWindowStart: UInt64 = cut >= verifyPrefixContext ? (cut - verifyPrefixContext) : 0
+        var scannedVerifyBuffer = Data()
+        var scannedVerifyBaseOffset: UInt64? = nil
+
         while cut > 0, finder.safe == nil, scanned < size {
             if shouldCancel?() == true { throw CocoaError(.userCancelled) }
             // Drain each chunk at once; otherwise a 1 GiB scan holds every chunk until the read returns.
             let more = try autoreleasepool { () throws -> Bool in
+                let chunkStart = scanned
                 guard let chunk = try file.read(upToCount: Int(min(4 * 1024 * 1024, size - scanned))), !chunk.isEmpty else { return false }
+                let chunkEnd = chunkStart + UInt64(chunk.count)
+                if chunkEnd > verifyWindowStart {
+                    let sliceStart = chunkStart < verifyWindowStart ? Int(verifyWindowStart - chunkStart) : 0
+                    if scannedVerifyBaseOffset == nil {
+                        scannedVerifyBaseOffset = chunkStart + UInt64(sliceStart)
+                    }
+                    let expectedNextOffset = (scannedVerifyBaseOffset ?? 0) + UInt64(scannedVerifyBuffer.count)
+                    if chunkStart + UInt64(sliceStart) == expectedNextOffset {
+                        scannedVerifyBuffer.append(chunk[chunk.startIndex + sliceStart ..< chunk.endIndex])
+                    }
+                }
                 if detectedEncoding == nil, let highIdx = chunk.firstIndex(where: { $0 >= 0x80 }) {
                     let sampleStart = max(chunk.startIndex, highIdx - 256)
                     let sampleEnd = min(chunk.endIndex, sampleStart + 64 * 1024)
@@ -1787,17 +1808,74 @@ enum PreviewFileReader {
                 encoding: detectedEncoding
             )
         }
+        var prefixVerifyBytes = Data()
+        var tailOverlapVerifyBytes = Data()
+        if cut > 0, let baseOffset = scannedVerifyBaseOffset, !scannedVerifyBuffer.isEmpty {
+            let verifyEnd = baseOffset + UInt64(scannedVerifyBuffer.count)
+            let desiredPrefixStart = chosen.byte >= verifyPrefixContext ? (chosen.byte - verifyPrefixContext) : 0
+            let prefixStart = max(baseOffset, desiredPrefixStart)
+            let prefixEnd = min(chosen.byte, verifyEnd)
+            if prefixEnd > prefixStart {
+                let lo = Int(prefixStart - baseOffset)
+                let hi = Int(prefixEnd - baseOffset)
+                prefixVerifyBytes = Data(scannedVerifyBuffer[lo..<hi])
+            }
+            if chosen.byte >= baseOffset && chosen.byte < verifyEnd {
+                let lo = Int(chosen.byte - baseOffset)
+                let hi = min(scannedVerifyBuffer.count, lo + Int(size >= chosen.byte ? (size - chosen.byte) : 0))
+                if hi > lo {
+                    tailOverlapVerifyBytes = Data(scannedVerifyBuffer[lo..<hi])
+                }
+            }
+        }
         beforeFinalTailSeekForTesting?()
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let expectedTailBytes = size >= chosen.byte ? (size - chosen.byte) : 0
-        try file.seek(toOffset: chosen.byte)
-        let data = try file.read(upToCount: Int(expectedTailBytes)) ?? Data()
+        let prefixLen = prefixVerifyBytes.count
+        let readStart = chosen.byte - UInt64(prefixLen)
+        try file.seek(toOffset: readStart)
+        let combinedData = try file.read(upToCount: prefixLen + Int(expectedTailBytes)) ?? Data()
+        var scanRewriteDetected = false
+        let data: Data
+        if prefixLen > 0 {
+            if combinedData.count < prefixLen {
+                scanRewriteDetected = true
+                data = Data()
+            } else {
+                if combinedData.prefix(prefixLen) != prefixVerifyBytes {
+                    scanRewriteDetected = true
+                }
+                data = Data(combinedData.dropFirst(prefixLen))
+            }
+        } else {
+            data = combinedData
+        }
+        if !tailOverlapVerifyBytes.isEmpty {
+            if data.count < tailOverlapVerifyBytes.count || data.prefix(tailOverlapVerifyBytes.count) != tailOverlapVerifyBytes {
+                scanRewriteDetected = true
+            }
+        }
+        // If the file grew during the scan-to-tail window on a non-append-only inode and we read
+        // past offset 0, also re-verify the leading header sample so an in-place rewrite near the
+        // start of the file cannot pair stale scanned line counts with later bytes (Q21-02).
+        if !scanRewriteDetected && cut > 0 && readStart > 0 && !revision.isAppendOnly && !headerSample.isEmpty {
+            var postGrowStat = stat()
+            if Darwin.fstat(file.fileDescriptor, &postGrowStat) == 0,
+               UInt64(max(0, postGrowStat.st_size)) > openFileRevision.size {
+                let headerCheckLen = min(headerSample.count, 4096)
+                let currentHeader = readSample(file, at: 0, length: headerCheckLen)
+                if currentHeader != headerSample.prefix(headerCheckLen) {
+                    scanRewriteDetected = true
+                }
+            }
+        }
         let tailStability = evaluateTailReadStability(
             file: file,
             url: url,
             openFileRevision: openFileRevision,
             expectedBytes: expectedTailBytes,
-            actualBytes: data.count
+            actualBytes: data.count,
+            scanRewriteDetected: scanRewriteDetected
         )
 
         // Only inherit a prior non-UTF-8 encoding for a demonstrably continuous tail window (cut > 0
@@ -1945,12 +2023,27 @@ enum PreviewFileReader {
         let alignedSize = bom + ((size >= bom ? (size - bom) : 0) / unit64) * unit64
         try file.seek(toOffset: pos)
 
+        let verifyPrefixContext: UInt64 = 64
+        let verifyWindowStart: UInt64 = alignedCut >= verifyPrefixContext ? (alignedCut - verifyPrefixContext) : bom
+        var scannedVerifyBuffer = Data()
+        var scannedVerifyBaseOffset: UInt64? = nil
         let chunkBytes = 1024 * 1024 // multiple of 4
         while finder.safe == nil && pos < alignedSize {
             if shouldCancel?() == true { throw CocoaError(.userCancelled) }
             let toRead = Int(min(UInt64(chunkBytes), alignedSize - pos))
             guard let chunk = try file.read(upToCount: toRead), !chunk.isEmpty else { break }
             let usable = (chunk.count / unit) * unit
+            let chunkEnd = pos + UInt64(usable)
+            if chunkEnd > verifyWindowStart {
+                let sliceStart = pos < verifyWindowStart ? Int(verifyWindowStart - pos) : 0
+                if scannedVerifyBaseOffset == nil {
+                    scannedVerifyBaseOffset = pos + UInt64(sliceStart)
+                }
+                let expectedNextOffset = (scannedVerifyBaseOffset ?? 0) + UInt64(scannedVerifyBuffer.count)
+                if pos + UInt64(sliceStart) == expectedNextOffset && usable > sliceStart {
+                    scannedVerifyBuffer.append(chunk[chunk.startIndex + sliceStart ..< chunk.startIndex + usable])
+                }
+            }
             var stopped = false
             chunk.withUnsafeBytes { raw in
                 let bytes = raw.bindMemory(to: UInt8.self)
@@ -2008,17 +2101,58 @@ enum PreviewFileReader {
             chosen = (startByte, finder.linesBeforeCut)
         }
 
+        var prefixVerifyBytes = Data()
+        var tailOverlapVerifyBytes = Data()
+        if let baseOffset = scannedVerifyBaseOffset, !scannedVerifyBuffer.isEmpty {
+            let verifyEnd = baseOffset + UInt64(scannedVerifyBuffer.count)
+            let desiredPrefixStart = chosen.byte >= verifyPrefixContext ? (chosen.byte - verifyPrefixContext) : bom
+            let prefixStart = max(baseOffset, desiredPrefixStart)
+            let prefixEnd = min(chosen.byte, verifyEnd)
+            if prefixEnd > prefixStart {
+                prefixVerifyBytes = Data(scannedVerifyBuffer[Int(prefixStart - baseOffset) ..< Int(prefixEnd - baseOffset)])
+            }
+            if chosen.byte >= baseOffset && chosen.byte < verifyEnd {
+                let lo = Int(chosen.byte - baseOffset)
+                let hi = min(scannedVerifyBuffer.count, lo + Int(size >= chosen.byte ? (size - chosen.byte) : 0))
+                if hi > lo {
+                    tailOverlapVerifyBytes = Data(scannedVerifyBuffer[lo..<hi])
+                }
+            }
+        }
+
         beforeFinalTailSeekForTesting?()
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let expectedTailBytes = size >= chosen.byte ? (size - chosen.byte) : 0
-        try file.seek(toOffset: chosen.byte)
-        let rawTail = try file.read(upToCount: Int(expectedTailBytes)) ?? Data()
+        let prefixLen = prefixVerifyBytes.count
+        try file.seek(toOffset: chosen.byte - UInt64(prefixLen))
+        let combinedTail = try file.read(upToCount: prefixLen + Int(expectedTailBytes)) ?? Data()
+        var scanRewriteDetected = false
+        let rawTail: Data
+        if prefixLen > 0 {
+            if combinedTail.count < prefixLen {
+                scanRewriteDetected = true
+                rawTail = Data()
+            } else {
+                if combinedTail.prefix(prefixLen) != prefixVerifyBytes {
+                    scanRewriteDetected = true
+                }
+                rawTail = Data(combinedTail.dropFirst(prefixLen))
+            }
+        } else {
+            rawTail = combinedTail
+        }
+        if !tailOverlapVerifyBytes.isEmpty {
+            if rawTail.count < tailOverlapVerifyBytes.count || rawTail.prefix(tailOverlapVerifyBytes.count) != tailOverlapVerifyBytes {
+                scanRewriteDetected = true
+            }
+        }
         let tailStability = evaluateTailReadStability(
             file: file,
             url: url,
             openFileRevision: openFileRevision,
             expectedBytes: expectedTailBytes,
-            actualBytes: rawTail.count
+            actualBytes: rawTail.count,
+            scanRewriteDetected: scanRewriteDetected
         )
         let decoded = try DocumentTextDecoder.decodeFixedWidthUTF(rawTail, encoding: info.encoding, truncated: true)
         return Snapshot(

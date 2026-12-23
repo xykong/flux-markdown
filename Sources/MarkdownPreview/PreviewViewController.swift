@@ -353,6 +353,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         private let maxPerPathSlots: Int
         private var totalActive = 0
         private var activeByPath: [String: Int] = [:]
+        private var capacityWaiters: [(id: UUID, pathKey: String, handler: () -> Void)] = []
 
         init(maxTotalSlots: Int = 4, maxPerPathSlots: Int = 1) {
             self.maxTotalSlots = maxTotalSlots
@@ -371,6 +372,26 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return true
         }
 
+        /// Registers a cancellable waiter notified on the main queue once capacity is available
+        /// for `pathKey` (Q21-03).
+        func addCapacityWaiter(id: UUID, pathKey: String, handler: @escaping () -> Void) {
+            lock.lock()
+            let availableNow = totalActive < maxTotalSlots && (activeByPath[pathKey] ?? 0) < maxPerPathSlots
+            if !availableNow {
+                capacityWaiters.append((id: id, pathKey: pathKey, handler: handler))
+            }
+            lock.unlock()
+            if availableNow {
+                DispatchQueue.main.async(execute: handler)
+            }
+        }
+
+        func removeCapacityWaiter(id: UUID) {
+            lock.lock()
+            capacityWaiters.removeAll { $0.id == id }
+            lock.unlock()
+        }
+
         func release(pathKey: String) {
             lock.lock()
             totalActive = max(0, totalActive - 1)
@@ -380,7 +401,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             } else {
                 activeByPath[pathKey] = remaining
             }
+            var toNotify: [() -> Void] = []
+            if totalActive < maxTotalSlots && !capacityWaiters.isEmpty {
+                var remainingWaiters: [(id: UUID, pathKey: String, handler: () -> Void)] = []
+                for waiter in capacityWaiters {
+                    if (activeByPath[waiter.pathKey] ?? 0) < maxPerPathSlots {
+                        toNotify.append(waiter.handler)
+                    } else {
+                        remainingWaiters.append(waiter)
+                    }
+                }
+                capacityWaiters = remainingWaiters
+            }
             lock.unlock()
+            for handler in toNotify {
+                DispatchQueue.main.async(execute: handler)
+            }
         }
 
         func activeCount(for pathKey: String) -> Int {
@@ -479,12 +515,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var consecutiveReloadTimeouts = 0
     private var reloadStallBackoffUntil: Date?
     private var coalescedReloadPendingForPath: (pathKey: String, force: Bool)?
-    /// Tracks physical reload reads detached by this controller (e.g. `stopFollowing()`) that have
-    /// not yet released their `physicalReloadTracker` slot, plus a single bounded deadline so a
-    /// stop/restart transition waits for slot release instead of synthesizing immediate ETIMEDOUT (Q20-03).
+    /// Tracks physical reload reads detached by this controller (e.g. `stopFollowing()`) and any
+    /// bounded, cancellable waiter for a busy physical slot so a brief prior read on the same path
+    /// or global pool does not immediately fail a fresh Follow or Reload request (Q20-03, Q21-03).
     private var retiringPhysicalReadPathKeys: [ObjectIdentifier: String] = [:]
     private var retiringPhysicalReadWaitTimeoutWorkItem: DispatchWorkItem?
     private var pendingRetiringPhysicalReadCompletions: [(QuickLookReloadOutcome) -> Void] = []
+    private var pendingPhysicalSlotWaiterID: UUID?
+    private var pendingPhysicalSlotWaitTracker: PhysicalReloadSlotTracker?
+    private var pendingPhysicalSlotWaitIntent: (docGen: Int, url: URL, pathKey: String, following: Bool, followSession: UUID?)?
+    /// Captures an image-read incident that occurred while a higher-priority notice was mounted so
+    /// dismissing the transient notice immediately reveals working image recovery and reporting (Q21-06).
+    private var pendingDeferredImageIncident: (docGen: Int, imageGen: Int, incident: ErrorIncident)?
     /// Distinguishes status-probe suspension from an explicit Stop Following so the displayed tail
     /// and its `follow-status` recovery notice survive routine disabled-mode polling until explicit
     /// user recovery, dismissal, or document change (Q20-04).
@@ -619,6 +661,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
 
     private func removeAllIncidentNotices(preserveRendererResources: Bool = false) {
+        pendingDeferredImageIncident = nil
         for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) {
             if preserveRendererResources && notice.failureKind == .rendererResources { continue }
             notice.removeFromSuperview()
@@ -656,15 +699,47 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func cancelRetiringPhysicalReadWait(outcome: QuickLookReloadOutcome) {
         retiringPhysicalReadWaitTimeoutWorkItem?.cancel()
         retiringPhysicalReadWaitTimeoutWorkItem = nil
+        if let waiterID = pendingPhysicalSlotWaiterID {
+            pendingPhysicalSlotWaitTracker?.removeCapacityWaiter(id: waiterID)
+        }
+        pendingPhysicalSlotWaiterID = nil
+        pendingPhysicalSlotWaitTracker = nil
+        pendingPhysicalSlotWaitIntent = nil
         let callbacks = pendingRetiringPhysicalReadCompletions
         pendingRetiringPhysicalReadCompletions.removeAll()
         for cb in callbacks { cb(outcome) }
     }
 
     private func removeImageNotices() {
+        pendingDeferredImageIncident = nil
         for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) where !notice.isFallbackOverlay && notice.failureKind == .images {
             notice.removeFromSuperview()
         }
+    }
+
+    @objc private func incidentNoticeVisibilityDidChange(_ notification: Notification) {
+        guard isViewLoaded, (notification.object as AnyObject?) === view else { return }
+        presentDeferredImageIncidentIfEligible()
+    }
+
+    private func presentDeferredImageIncidentIfEligible() {
+        guard let pending = pendingDeferredImageIncident else { return }
+        guard pending.docGen == documentGeneration,
+              pending.imageGen == activeImageResourceGeneration,
+              activeImageResourceGeneration > 0,
+              showsImageWarning,
+              dismissedImageFailureGeneration != activeImageResourceGeneration else {
+            if pending.docGen != documentGeneration || pending.imageGen != activeImageResourceGeneration || !previewHasUnreadableImages {
+                pendingDeferredImageIncident = nil
+            }
+            return
+        }
+        guard !hasHigherPriorityNotice(than: .images) else { return }
+        pendingDeferredImageIncident = nil
+        if view.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { $0.failureKind == .images && $0.incidentScope == errorRegistry.scope }) {
+            return
+        }
+        attachFailureNotice(kind: .images, incident: pending.incident, capturedResourceGen: pending.imageGen)
     }
 
     private func removeSearchFailureNotices() {
@@ -694,9 +769,28 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         settingsOverrides: [String: Any]? = nil
     ) {
         if kind == .images {
-            if hasHigherPriorityNotice(than: .images) { return }
             if dismissedImageFailureGeneration == activeImageResourceGeneration && activeImageResourceGeneration > 0 { return }
             if view.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { $0.failureKind == .images && $0.incidentScope == errorRegistry.scope }) {
+                return
+            }
+            if hasHigherPriorityNotice(than: .images) {
+                // Capture the image incident immediately and queue it behind the active transient
+                // notice so dismissing that notice reveals working image recovery & reporting (Q21-06).
+                if pendingDeferredImageIncident?.docGen == documentGeneration
+                    && pendingDeferredImageIncident?.imageGen == activeImageResourceGeneration {
+                    return
+                }
+                let capturedIncident = errorRegistry.nativeFailure(
+                    .images,
+                    error: error,
+                    forGeneration: generation,
+                    settingsOverrides: settingsOverrides
+                )
+                pendingDeferredImageIncident = (
+                    docGen: documentGeneration,
+                    imageGen: activeImageResourceGeneration,
+                    incident: capturedIncident
+                )
                 return
             }
         }
@@ -707,9 +801,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             forGeneration: generation,
             settingsOverrides: settingsOverrides
         )
-        let capturedResourceGen = activeImageResourceGeneration
+        attachFailureNotice(kind: kind, incident: incident, capturedResourceGen: activeImageResourceGeneration)
+    }
+
+    private func attachFailureNotice(kind: FailureKind, incident: ErrorIncident, capturedResourceGen: Int) {
         let onDismiss: (() -> Void)?
         if kind == .images {
+            pendingDeferredImageIncident = nil
             onDismiss = { [weak self] in
                 guard let self else { return }
                 if self.activeImageResourceGeneration == capturedResourceGen {
@@ -1308,6 +1406,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             _ = fileReadVersion.next()
             activeTailRead.settle(.cancelled)
         }
+        if pendingPhysicalSlotWaitIntent?.following == true {
+            cancelRetiringPhysicalReadWait(outcome: .cancelled)
+        }
         if pollingTimer != nil { startPollingTimer() }
         webView?.evaluateJavaScript("window.setQuickLookFollow && window.setQuickLookFollow(false);", completionHandler: nil)
         updateFollowButton()
@@ -1403,6 +1504,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         applySelectedAppearanceToView()
         
         setupWindowResizeObservers()
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(incidentNoticeVisibilityDidChange(_:)),
+            name: IncidentNotice.didChangeVisibilityNotification,
+            object: self.view
+        )
         installKeyDownMonitorIfNeeded()
         
         os_log("🔵 configuring WebView...", log: logger, type: .default)
@@ -1772,6 +1879,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         
         cleanupWebView()
+        cancelRetiringPhysicalReadWait(outcome: .cancelled)
+        pendingDeferredImageIncident = nil
         stopSecurityScopedAccessIfNeeded()
     }
     
@@ -1825,6 +1934,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         os_log("🔵 PreviewViewController DEINIT called (PID: %d)", log: logger, type: .default, getpid())
         finishPendingPrepare(CocoaError(.userCancelled))
         finishPendingManualReloads(outcome: .cancelled)
+        cancelRetiringPhysicalReadWait(outcome: .cancelled)
         if isViewLoaded {
             IncidentNotice.setBottomInset(0, for: view)
         }
@@ -2750,7 +2860,70 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 isSearchToast: true
             )
             return
-        case .stable, .unknown:
+        case .unknown:
+            // Never launch the host app for Find while the file size is unknown; run a bounded
+            // metadata-only recheck first so >32 MiB or unavailable files stay in Quick Look (Q21-04).
+            pendingSearchRequest = false
+            pendingSearchRequestBoundToDocument = false
+            let capturedDocGen = documentGeneration
+            let capturedURL = currentURL
+            let rejectSymlink = !currentURLOriginallySymlink
+            searchLaunchToken &+= 1
+            let recheckToken = searchLaunchToken
+            activeSearchSizeRecheckToken = recheckToken
+            let sizeProbe = searchSizeRecheckForTesting ?? readingLimitRecheckForTesting
+            let timeoutSeconds = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
+            var settled = false
+            let finishUnknownRecheck: (Result<UInt64, Error>) -> Void = { [weak self] res in
+                guard !settled else { return }
+                settled = true
+                guard let self,
+                      self.documentGeneration == capturedDocGen,
+                      self.currentURL == capturedURL,
+                      self.searchLaunchToken == recheckToken else { return }
+                if self.activeSearchSizeRecheckToken == recheckToken {
+                    self.activeSearchSizeRecheckToken = nil
+                }
+                switch res {
+                case .success(let freshSize):
+                    self.previewFileSize = freshSize
+                    self.previewFileSizeState = .stable(freshSize)
+                    if freshSize > UInt64(BoundedFileReader.documentLimit) {
+                        self.showFailure(.search)
+                        self.showToast(
+                            message: NSLocalizedString("Search in FluxMarkdown", comment: "Search guidance title"),
+                            hint: ErrorFeedback.text(PreviewLimitNotice.revealGuidance),
+                            iconName: "info.circle.fill",
+                            duration: 6,
+                            isSearchToast: true
+                        )
+                    } else {
+                        self.launchSearchInHost(
+                            url: url,
+                            capturedDocGen: capturedDocGen,
+                            capturedURL: capturedURL,
+                            token: recheckToken
+                        )
+                    }
+                case .failure:
+                    self.previewFileSizeState = .failed
+                    self.showSearchLaunchOutcome(.failed)
+                }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) {
+                finishUnknownRecheck(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Result<UInt64, Error> {
+                    if let sizeProbe {
+                        return try sizeProbe(capturedURL)
+                    }
+                    return try PreviewFileReader.revision(at: capturedURL, rejectSymlink: rejectSymlink).size
+                }
+                DispatchQueue.main.async { finishUnknownRecheck(result) }
+            }
+            return
+        case .stable:
             break
         }
         pendingSearchRequest = false
@@ -3118,6 +3291,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
                 let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                 self.logDiagnosticStage(.fileReadFailed, error: timeoutErr)
+                // Mark the initial size check as failed on prepare timeout so Find cannot bypass
+                // the 32 MiB host size guard (Q21-04).
+                self.previewFileSizeState = .failed
                 self.pendingSearchRequest = false
                 self.pendingSearchRequestBoundToDocument = false
                 self.stopFollowing()
@@ -4382,11 +4558,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         guard let window = notification.object as? NSWindow, window == self.view.window else {
             return
         }
+        // Record the live-resize start for ordinary non-full-screen windows even if the initial
+        // frame fills the visible screen bounds; apply geometric screen-fill exclusion to the final
+        // frame on end/close so shrinking a screen-filling window saves its new size (Q21-09).
         guard Self.shouldTrackWindowSize(
             styleMask: window.styleMask,
-            isFullScreenTransitionInProgress: isFullScreenTransitionInProgress,
-            windowFrame: window.frame,
-            visibleScreenFrame: window.screen?.visibleFrame
+            isFullScreenTransitionInProgress: isFullScreenTransitionInProgress
         ) else {
             sawLiveResizeStartForWindow = nil
             os_log("📊 [windowWillStartLiveResize] Ignoring full-screen transition", log: logger, type: .default)
@@ -4697,35 +4874,82 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             // blocked inside the filesystem: coalesce instead of spawning another worker (Q14-04).
             let mergedForce = force || (coalescedReloadPendingForPath?.pathKey == physicalKey && coalescedReloadPendingForPath?.force == true)
             coalescedReloadPendingForPath = (pathKey: physicalKey, force: mergedForce)
-            if force && retiringPhysicalReadPathKeys.values.contains(physicalKey) {
-                // This controller is actively retiring its own just-cancelled Follow tail read:
-                // queue the pending transition under one bounded deadline instead of immediately
-                // synthesizing ETIMEDOUT and cancelling a restarted Follow session (Q20-03).
+            if force {
+                // Register a bounded, cancellable slot waiter bound to this document and Follow
+                // session so brief contention from an earlier head or tail read waits for capacity
+                // instead of immediately failing Follow with a false ETIMEDOUT (Q20-03, Q21-03).
+                let capturedDocGenForWait = documentGeneration
+                let capturedURLForWait = url
+                let capturedFollowingForWait = followState.enabled
+                let capturedFollowSessionForWait = capturedFollowingForWait ? followState.session : nil
+                let matchesExistingWaiter = pendingPhysicalSlotWaiterID != nil
+                    && pendingPhysicalSlotWaitIntent?.docGen == capturedDocGenForWait
+                    && pendingPhysicalSlotWaitIntent?.url == capturedURLForWait
+                    && pendingPhysicalSlotWaitIntent?.pathKey == physicalKey
+                    && pendingPhysicalSlotWaitIntent?.following == capturedFollowingForWait
+                    && pendingPhysicalSlotWaitIntent?.followSession == capturedFollowSessionForWait
+                if !matchesExistingWaiter {
+                    cancelRetiringPhysicalReadWait(outcome: .cancelled)
+                }
                 if let completion {
                     pendingRetiringPhysicalReadCompletions.append(completion)
                 }
-                if retiringPhysicalReadWaitTimeoutWorkItem == nil {
-                    let capturedDocGenForWait = documentGeneration
+                if pendingPhysicalSlotWaiterID == nil {
+                    let waiterID = UUID()
+                    pendingPhysicalSlotWaiterID = waiterID
+                    pendingPhysicalSlotWaitTracker = slotTracker
+                    pendingPhysicalSlotWaitIntent = (
+                        docGen: capturedDocGenForWait,
+                        url: capturedURLForWait,
+                        pathKey: physicalKey,
+                        following: capturedFollowingForWait,
+                        followSession: capturedFollowSessionForWait
+                    )
                     let waitTimeout = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
                     let timeoutWork = DispatchWorkItem { [weak self] in
                         guard let self,
+                              self.pendingPhysicalSlotWaiterID == waiterID,
                               self.documentGeneration == capturedDocGenForWait,
-                              self.coalescedReloadPendingForPath?.pathKey == physicalKey,
-                              self.retiringPhysicalReadPathKeys.values.contains(physicalKey) else {
+                              self.currentURL == capturedURLForWait else {
                             return
                         }
                         self.retiringPhysicalReadWaitTimeoutWorkItem = nil
+                        if self.coalescedReloadPendingForPath?.pathKey == physicalKey {
+                            self.coalescedReloadPendingForPath = nil
+                        }
                         let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
-                        self.handleRefreshFailure(timeoutErr, manual: true, fromTail: self.followState.enabled)
+                        self.handleRefreshFailure(timeoutErr, manual: true, fromTail: capturedFollowingForWait)
                         self.cancelRetiringPhysicalReadWait(outcome: .failed)
                     }
                     retiringPhysicalReadWaitTimeoutWorkItem = timeoutWork
                     DispatchQueue.main.asyncAfter(deadline: .now() + waitTimeout, execute: timeoutWork)
+                    slotTracker.addCapacityWaiter(id: waiterID, pathKey: physicalKey) { [weak self] in
+                        guard let self,
+                              self.pendingPhysicalSlotWaiterID == waiterID else { return }
+                        self.retiringPhysicalReadWaitTimeoutWorkItem?.cancel()
+                        self.retiringPhysicalReadWaitTimeoutWorkItem = nil
+                        self.pendingPhysicalSlotWaiterID = nil
+                        self.pendingPhysicalSlotWaitTracker = nil
+                        self.pendingPhysicalSlotWaitIntent = nil
+                        let queuedCompletions = self.pendingRetiringPhysicalReadCompletions
+                        self.pendingRetiringPhysicalReadCompletions.removeAll()
+                        guard self.documentGeneration == capturedDocGenForWait,
+                              self.currentURL == capturedURLForWait,
+                              self.followState.enabled == capturedFollowingForWait,
+                              (!capturedFollowingForWait || self.followState.session == capturedFollowSessionForWait) else {
+                            for cb in queuedCompletions { cb(.cancelled) }
+                            return
+                        }
+                        if self.coalescedReloadPendingForPath?.pathKey == physicalKey {
+                            self.coalescedReloadPendingForPath = nil
+                        }
+                        self.reloadStallBackoffUntil = nil
+                        let combined: ((QuickLookReloadOutcome) -> Void)? = queuedCompletions.isEmpty ? nil : { outcome in
+                            for cb in queuedCompletions { cb(outcome) }
+                        }
+                        self.reloadFromDisk(force: true, onlyIfChanged: false, completion: combined)
+                    }
                 }
-            } else if force {
-                let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
-                handleRefreshFailure(timeoutErr, manual: true, fromTail: followState.enabled)
-                completion?(.failed)
             } else {
                 completion?(.cancelled)
             }
@@ -4922,11 +5146,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.currentDocumentCanonicalPath = refreshedCanonicalPath
                     }
                     // If a tail or head read raced with truncation, replacement, or an in-place
-                    // same-size rewrite (`changedDuringRead` without pure append growth), preserve
-                    // the last usable preview and schedule a bounded resample (Q15-05, Q18-01, Q19-02).
-                    let isUnstableOverwriteRisk = (snapshot.tailTruncatedOrReplaced
-                        || (snapshot.changedDuringRead && (!following || (snapshot.observedPostReadSize ?? snapshot.size) <= snapshot.size)))
-                        && self.hasCommittedUsableRenderForCurrentDocument
+                    // rewrite (including a growing rewrite that invalidates the scanned line offset,
+                    // Q21-02), route through bounded resample instead of publishing a torn snapshot
+                    // (Q15-05, Q18-01, Q19-02).
+                    let isUnstableOverwriteRisk = snapshot.tailTruncatedOrReplaced
+                        || (snapshot.changedDuringRead
+                            && (!following || (snapshot.observedPostReadSize ?? snapshot.size) <= snapshot.size)
+                            && self.hasCommittedUsableRenderForCurrentDocument)
                     if isUnstableOverwriteRisk {
                         let observedSize = max(snapshot.size, snapshot.observedPostReadSize ?? snapshot.size)
                         self.previewFileSizeState = .unstable(lastObserved: observedSize)
@@ -5031,7 +5257,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     // `canOpenInHostApp` and inline recovery labels (Q10-07).
                     let needsInitialRender = (self.needsInitialRenderForCurrentDocument || (!self.hasCommittedUsableRenderForCurrentDocument && revisionChanged)) && !self.isRenderBusy
                     let needsRender = force || moved || limitKindChanged || needsInitialRender || !Self.contentBytesEqual(snapshot.content, previous) || snapshot.isTruncated != self.previewIsTruncated
-                    if needsRender { self.previewHasUnreadableImages = false }
+                    if needsRender {
+                        self.previewHasUnreadableImages = false
+                        self.pendingDeferredImageIncident = nil
+                    }
                     if needsRender || sizeChanged {
                         let presentIncident = force || limitKindChanged || snapshot.isTruncated != self.previewIsTruncated
                         self.updateTruncationNotice(snapshot.isTruncated, presentIncident: presentIncident)

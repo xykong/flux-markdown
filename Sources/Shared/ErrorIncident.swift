@@ -1811,6 +1811,12 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
                 } else {
                     raw = try BoundedFileReader.read(fromFileDescriptor: fd, stat: st, maxBytes: Self.maxBytes)
                 }
+            } catch let cocoa as CocoaError where cocoa.code == .fileReadTooLarge {
+                // Confirmed over-limit registration files can never decode validly; clean them up
+                // under the identity-verified lock so they do not occupy capacity or stick transient
+                // failure retries forever (Q21-10).
+                corruptFiles.append((file, st))
+                continue
             } catch {
                 // Retain the marker on disk so a transient I/O error retries on the next drain (H18-10).
                 hadTransient = true

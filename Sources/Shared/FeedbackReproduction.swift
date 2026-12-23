@@ -123,12 +123,15 @@ enum FeedbackReproduction {
 
     /// Reuses `MarkdownImageDataCollector`'s masked, container-aware CommonMark + HTML/SVG image
     /// destination stream so the reproduction picker always accepts every local image displayed in preview (S2-15, Q20-11).
+    /// TSV files are rendered purely as tabular text and never invent Markdown image dependencies (Q21-11).
     static func references(
         _ source: String,
+        sourceFormat: FeedbackDocumentFormat = .markdown,
         windowScope: FeedbackPreviewWindowScope = .full,
         startLineUnknown: Bool = false,
         shouldCancel: (() -> Bool)? = nil
     ) -> [String] {
+        guard sourceFormat != .tsv else { return [] }
         let beginsAtFileStart = windowScope == .full || (windowScope == .head && !startLineUnknown)
         return MarkdownImageDataCollector.extractDocumentImageDestinations(
             in: source,
@@ -180,7 +183,7 @@ enum FeedbackReproduction {
         ]
         var total = entries.reduce(0) { $0 + $1.data.count }
         guard total <= inputLimit else { throw CocoaError(.fileReadTooLarge) }
-        let refs = references(source, windowScope: windowScope, startLineUnknown: startLineUnknown, shouldCancel: shouldCancel)
+        let refs = references(source, sourceFormat: resolvedFormat, windowScope: windowScope, startLineUnknown: startLineUnknown, shouldCancel: shouldCancel)
         if shouldCancel?() == true { throw CancellationError() }
         let rawBase = originalURL?.deletingLastPathComponent().standardizedFileURL
         let canonicalBase = rawBase?.resolvingSymlinksInPath().standardizedFileURL
@@ -280,7 +283,7 @@ enum FeedbackReproduction {
             ["name": primaryName, "bytes": sourceBytes],
             ["name": "diagnostics.txt", "bytes": diagBytes],
         ]
-        let refs = references(source, windowScope: windowScope, startLineUnknown: startLineUnknown)
+        let refs = references(source, sourceFormat: resolvedFormat, windowScope: windowScope, startLineUnknown: startLineUnknown)
         let rawBase = originalURL?.deletingLastPathComponent().standardizedFileURL
         let canonicalBase = rawBase?.resolvingSymlinksInPath().standardizedFileURL
         var included = Set<String>()

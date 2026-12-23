@@ -993,6 +993,7 @@ enum ErrorFeedback {
                 switch outcome {
                 case .confirmed:
                     draft.clearQuickLookOperationID(forSignature: opSignature)
+                    windows[draft.incident.id]?.updateStatus(failed: false)
                 case .failed:
                     draft.clearQuickLookOperationID(forSignature: opSignature)
                     notifyFailure(draft, false)

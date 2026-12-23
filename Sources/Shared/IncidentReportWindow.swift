@@ -89,6 +89,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var uploadTask: Task<Void, Never>?
     /// Retains browser-launch failure state across note edits / diagnostics toggles until retry succeeds (H7-16).
     private var browserLaunchFailed = false
+    /// Distinguishes an unconfirmed direct-launch timeout from a confirmed failure (Q21-07).
+    private var browserLaunchUnconfirmed = false
     /// Retains honest host-handoff outcome (failed vs unconfirmed timeout) for Quick Look host actions (Q20-08).
     private var hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure?
     private let hostHandoffRetryButton = NSButton(title: ErrorFeedback.text("Continue in FluxMarkdown"), target: nil, action: nil)
@@ -392,6 +394,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         window.title = ErrorFeedback.text("Report This Problem"); window.minSize = geometry.minSize
         window.contentView = FeedbackCanvasView(frame: NSRect(origin: .zero, size: geometry.initialSize))
         collapsedPreferredHeight = geometry.initialSize.height
+        // Bind default feedback submission back to this live window so Quick Look fallback
+        // submissions surface failed, unconfirmed-timeout, or local-validation outcomes directly
+        // in the editor with retry/copy/save controls instead of dropping them silently (Q21-07).
+        self.openFeedback = { [weak self] submittedDraft in
+            ErrorFeedback.report(submittedDraft, onDeliveryFailure: { [weak self] failedDraft, unconfirmed in
+                guard let self, !self.isClosed, self.draft.incident.id == failedDraft.incident.id else { return }
+                self.updateStatus(failed: true, unconfirmed: unconfirmed)
+            })
+        }
 
         // MARK: Top Header Banner
         let headerSurface = FeedbackSurfaceCard(variant: .headerWash, cornerRadius: 0)
@@ -1359,20 +1370,33 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         ErrorFeedback.retryHostHandoff(draft, action: failure.action)
     }
 
-    func updateStatus(failed: Bool?, hostHandoffFailure newHostFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil) {
+    /// Advances `statusErrorRevision` whenever any new actionable error or pending-confirmation
+    /// warning is displayed so a delayed Save Report completion never overwrites it (Q21-08).
+    private func setActionableStatusError(_ message: String) {
+        statusErrorRevision &+= 1
+        status.stringValue = message
+        syncStatusBannerAppearance(for: message)
+    }
+
+    func updateStatus(failed: Bool?, unconfirmed: Bool = false, hostHandoffFailure newHostFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil) {
         if let failed {
             browserLaunchFailed = failed
+            browserLaunchUnconfirmed = failed && unconfirmed
             if failed {
                 hostHandoffFailure = nil
                 statusErrorRevision &+= 1
+            } else {
+                hostHandoffFailure = nil
             }
         }
         if let newHostFailure {
             hostHandoffFailure = newHostFailure
             browserLaunchFailed = false
+            browserLaunchUnconfirmed = false
             statusErrorRevision &+= 1
         }
         let isFailed = browserLaunchFailed
+        let isUnconfirmed = browserLaunchFailed && browserLaunchUnconfirmed
         let activeHostFailure = hostHandoffFailure
         let truncated = isPrefilledFeedbackURLTruncated()
         // Keep Copy Report and Save Report reachable whenever browser launch failed, host handoff
@@ -1388,7 +1412,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         } else {
             hostHandoffRetryButton.isHidden = true
             if isFailed {
-                status.stringValue = ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
+                status.stringValue = ErrorFeedback.text(
+                    isUnconfirmed
+                        ? "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."
+                        : "The feedback page could not be opened. Copy or save this report and try again later."
+                )
             } else if let handoffNote = draft.handoffMaterialUnavailableNotice {
                 status.stringValue = handoffNote
             } else if draft.requiresDiagnosticsReview {
@@ -1562,7 +1590,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             revealFile.isEnabled = false
             let busyMsg = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
             attachmentInfo.stringValue = busyMsg
-            status.stringValue = busyMsg
+            setActionableStatusError(busyMsg)
             setEditingEnabled(true)
             updateSubmitAvailability()
             return
@@ -1591,7 +1619,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             self.revealFile.isEnabled = false
             let timeoutMessage = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
             self.attachmentInfo.stringValue = timeoutMessage
-            self.status.stringValue = timeoutMessage
+            self.setActionableStatusError(timeoutMessage)
             self.setEditingEnabled(true)
             self.updateSubmitAvailability()
         }
@@ -1891,8 +1919,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard Self.tryAcquireAttachmentVerifySlot(for: incidentID) else {
             let busyMsg = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
             attachmentInfo.stringValue = busyMsg
-            status.stringValue = busyMsg
-            syncStatusBannerAppearance(for: busyMsg)
+            setActionableStatusError(busyMsg)
             updateSubmitAvailability()
             return
         }
@@ -1919,8 +1946,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             self.activeVerifyToken = nil
             let timeoutMessage = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
             self.attachmentInfo.stringValue = timeoutMessage
-            self.status.stringValue = timeoutMessage
-            self.syncStatusBannerAppearance(for: timeoutMessage)
+            self.setActionableStatusError(timeoutMessage)
             self.setEditingEnabled(true)
             self.updateSubmitAvailability()
         }
@@ -2058,7 +2084,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         self.revealFile.isEnabled = false
                         self.attachmentInfo.stringValue = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
                     }
-                    self.status.stringValue = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
+                    self.setActionableStatusError(ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing."))
                     return
                 }
 
@@ -2088,7 +2114,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         self.draft.restoredUpload = false
                         self.draft.attachmentFingerprint = nil
                     }
-                    self.status.stringValue = ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing.")
+                    self.setActionableStatusError(ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
                     self.prepareAttachment()
                     return
                 }
@@ -2165,8 +2191,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
                 let timeoutMsg = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
                 self.refreshAttachmentInfoFromPersistedState(fallback: timeoutMsg)
-                self.status.stringValue = timeoutMsg
-                self.syncStatusBannerAppearance(for: timeoutMsg)
+                self.setActionableStatusError(timeoutMsg)
                 return
             } catch FeedbackAttachmentError.capacityReached {
                 guard !self.isClosed else { return }
@@ -2174,21 +2199,21 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.manageAttachmentsButton.isHidden = false
                 let capacityMsg = ErrorFeedback.text("The attachment storage limit (100 saved attachments) has been reached. Open My Feedback to delete an older attachment, then try again, or exclude the file to continue.")
                 self.refreshAttachmentInfoFromPersistedState(fallback: capacityMsg)
-                self.status.stringValue = capacityMsg
+                self.setActionableStatusError(capacityMsg)
                 return
             } catch FeedbackAttachmentError.tampered {
                 guard !self.isClosed else { return }
                 self.manageAttachmentsButton.isHidden = true
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
-                self.status.stringValue = ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing.")
+                self.setActionableStatusError(ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
                 return
             } catch {
                 guard !self.isClosed else { return }
                 self.manageAttachmentsButton.isHidden = true
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue."))
-                self.status.stringValue = ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue.")
+                self.setActionableStatusError(ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue."))
                 return
             }
             self.manageAttachmentsButton.isHidden = true
@@ -2209,7 +2234,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                   preparedJob.document == (consent.document ?? "") else {
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue."))
-                self.status.stringValue = ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue.")
+                self.setActionableStatusError(ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue."))
                 return
             }
 
@@ -2256,7 +2281,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 guard self.matchesSelection(consent, live),
                       live.includeDocument else {
                     self.refreshAttachmentInfoFromPersistedState()
-                    self.status.stringValue = ErrorFeedback.text("Attachment uploaded. Your edits changed; delete the uploaded attachment before replacing it, or continue without a file.")
+                    self.setActionableStatusError(ErrorFeedback.text("Attachment uploaded. Your edits changed; delete the uploaded attachment before replacing it, or continue without a file."))
                     return
                 }
                 self.draft.attachmentURL = preparedJob.zip
@@ -2279,7 +2304,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.cachedMetadataInspection = postFailureInspection
                 self.applyDeleteJobBinding(from: postFailureInspection, forceRebind: false)
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
-                self.status.stringValue = ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing.")
+                self.setActionableStatusError(ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
             } catch {
                 guard !self.isClosed else { return }
                 // Synchronize cached metadata off-main BEFORE refreshing attachmentInfo so it reflects
@@ -2289,7 +2314,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.cachedMetadataInspection = postFailureInspection
                 self.applyDeleteJobBinding(from: postFailureInspection, forceRebind: false)
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("Attachment upload or verification failed. Your draft is saved. Retry, or uncheck the attachment to continue."))
-                self.status.stringValue = ErrorFeedback.text("Attachment upload or verification failed. Your draft is saved. Retry, or uncheck the attachment to continue.")
+                self.setActionableStatusError(ErrorFeedback.text("Attachment upload or verification failed. Your draft is saved. Retry, or uncheck the attachment to continue."))
             }
         }
     }
@@ -2326,11 +2351,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.refreshAttachmentInfoFromPersistedState()
                     switch self.displayedDeleteJobState {
                     case .keyed:
-                        self.status.stringValue = ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.")
+                        self.setActionableStatusError(ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it."))
                     case .transientReadFailure:
-                        self.status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
+                        self.setActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
                     case .corruptJournal:
-                        self.status.stringValue = ErrorFeedback.text("Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally.")
+                        self.setActionableStatusError(ErrorFeedback.text("Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally."))
                     case .none:
                         self.status.stringValue = ""
                     }
@@ -2346,11 +2371,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     switch inspection {
                     case .loaded:
                         self.refreshAttachmentInfoFromPersistedState()
-                        self.status.stringValue = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
+                        self.setActionableStatusError(ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing."))
                     case .absent:
                         self.refreshAttachmentInfoFromPersistedState()
                     case .transientIOError:
-                        self.status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
+                        self.setActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
                     case .corruptJournal:
                         guard self.confirmLocalDiscardOfCorruptJournal() else { return }
                         self.startRevokeTask(incidentID: incidentID, targetKey: nil, discardCorruptOnly: true)
@@ -2443,14 +2468,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.cachedMetadataInspection = fresh
                     self.applyDeleteJobBinding(from: fresh, forceRebind: true)
                     self.refreshAttachmentInfoFromPersistedState()
-                    self.status.stringValue = ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.")
+                    self.setActionableStatusError(ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it."))
                 case .pendingConfirmation:
                     let fresh = await self.inspectMetadataOffMain(incidentID)
                     guard !self.isClosed else { return }
                     self.cachedMetadataInspection = fresh
                     self.applyDeleteJobBinding(from: fresh, forceRebind: false)
                     self.deleteAttachment.isHidden = false
-                    self.status.stringValue = ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly.")
+                    self.setActionableStatusError(ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly."))
                     self.updateSubmitAvailability()
                 }
             } catch FeedbackAttachmentError.transientReadError {
@@ -2459,14 +2484,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.cachedMetadataInspection = fresh
                 self.applyDeleteJobBinding(from: fresh, forceRebind: true)
                 self.refreshAttachmentInfoFromPersistedState()
-                self.status.stringValue = ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry.")
+                self.setActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
             } catch {
                 let fresh = await self.inspectMetadataOffMain(incidentID)
                 guard !self.isClosed else { return }
                 self.cachedMetadataInspection = fresh
                 self.applyDeleteJobBinding(from: fresh, forceRebind: true)
                 self.refreshAttachmentInfoFromPersistedState()
-                self.status.stringValue = ErrorFeedback.text("Could not delete attachment. Keep this window and retry.")
+                self.setActionableStatusError(ErrorFeedback.text("Could not delete attachment. Keep this window and retry."))
             }
         }
     }

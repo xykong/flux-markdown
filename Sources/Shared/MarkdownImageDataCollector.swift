@@ -554,6 +554,7 @@ enum MarkdownImageDataCollector {
         let blockMaskedUnits: [UInt16]
         let maskedUnits: [UInt16]
         let blockquoteMarkerIndices: [Int]
+        let rawHTMLTagRanges: [Range<Int>]
         let operations: Int
     }
 
@@ -1271,6 +1272,8 @@ enum MarkdownImageDataCollector {
             return nil
         }
 
+        var rawHTMLTagRanges: [Range<Int>] = []
+
         for region in inlineRegions {
             if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
             let paraStart = region.lowerBound
@@ -1354,8 +1357,11 @@ enum MarkdownImageDataCollector {
                     }
 
                     // Consume valid raw HTML tags left-to-right BEFORE inspecting backticks inside
-                    // quoted attribute values (`<img alt="`" src="x.png" title="`">`) (S2-08).
+                    // quoted attribute values (`<img alt="`" src="x.png" title="`">`) (S2-08) and record
+                    // their spans so the Markdown bracket pass skips attribute text while the HTML
+                    // attribute parser still sees the unmasked tags (Q21-05).
                     if units[i] == lt, let tagEnd = matchRawHTMLTagEnd(from: i, limit: paraEnd) {
+                        rawHTMLTagRanges.append(i..<tagEnd)
                         i = tagEnd
                         continue
                     }
@@ -1370,6 +1376,7 @@ enum MarkdownImageDataCollector {
             blockMaskedUnits: blockMaskedUnits,
             maskedUnits: units,
             blockquoteMarkerIndices: blockquoteMarkerIndices,
+            rawHTMLTagRanges: rawHTMLTagRanges,
             operations: ops
         )
     }
@@ -2091,6 +2098,8 @@ enum MarkdownImageDataCollector {
             return String(utf16CodeUnits: out, count: out.count)
         }
 
+        let rawHTMLTagRanges = maskResult.rawHTMLTagRanges
+        var rawTagIdx = 0
         var bracketStack: [(index: Int, isImage: Bool)] = []
         var consumedMarkdownInlineParenRanges: [Range<Int>] = []
         var lineHasContent = false
@@ -2098,6 +2107,18 @@ enum MarkdownImageDataCollector {
         while i < len {
             if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
             ops += 1
+            while rawTagIdx < rawHTMLTagRanges.count && rawHTMLTagRanges[rawTagIdx].upperBound <= i {
+                rawTagIdx += 1
+            }
+            if rawTagIdx < rawHTMLTagRanges.count && i >= rawHTMLTagRanges[rawTagIdx].lowerBound && i < rawHTMLTagRanges[rawTagIdx].upperBound {
+                // Skip raw HTML tag spans in the Markdown bracket pass so Markdown image examples
+                // inside HTML attributes (e.g. `<span title="![demo](example.png)">`) never displace
+                // real images, while leaving the unmasked tags intact for the HTML/SVG pass (Q21-05).
+                lineHasContent = true
+                i = rawHTMLTagRanges[rawTagIdx].upperBound
+                rawTagIdx += 1
+                continue
+            }
             let u = units[i]
             let rawU = blockUnits[i]
 

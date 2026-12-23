@@ -792,6 +792,7 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         let vc = makeIsolatedController()
         _ = vc.view
         vc.currentURL = mdURL
+        vc.setPendingMarkdownForTesting("# Search\n", fileSize: 9)
         var callbacks: [(Bool) -> Void] = []
         vc.searchDocumentOpener = { _, cb in callbacks.append(cb) }
 
