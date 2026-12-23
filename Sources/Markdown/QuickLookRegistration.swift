@@ -1109,11 +1109,38 @@ enum QuickLookRegistration {
         return json["transactionID"] as? String
     }
 
+    private enum TransactionIDReadStatus: Equatable {
+        case present(String)
+        case absent
+        case unreadable
+    }
+
+    private static func readTransactionIDStatus(at ledgerURL: URL) -> TransactionIDReadStatus {
+        let data: Data
+        do {
+            data = try Data(contentsOf: ledgerURL)
+        } catch let err as NSError {
+            if err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoSuchFileError {
+                return .absent
+            }
+            if err.domain == NSPOSIXErrorDomain && err.code == Int(ENOENT) {
+                return .absent
+            }
+            return .unreadable
+        }
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let txID = json["transactionID"] as? String,
+              !txID.isEmpty else {
+            return .unreadable
+        }
+        return .present(txID)
+    }
+
     /// Reconciles a durable GUI Quick Look repair ledger left behind by an interrupted or force-quit
     /// repair. Serializes across threads and processes, skips committed records without replaying
     /// rollback, preserves distinct per-role viewer/editor handlers, reconciles displayOrder and
     /// userHasOrdered independently, classifies exact extension paths, and requires unambiguous
-    /// post-action readback before retiring the ledger (H14-03, H15-01, H15-02, H15-09, H15-10, H15-11).
+    /// post-action readback before retiring the ledger (H14-03, H15-01, H15-02, H15-09, H15-10, H15-11, H20-13).
     @discardableResult
     static func reconcileInterruptedGUILedger(
         at ledgerURL: URL? = nil,
@@ -1124,7 +1151,8 @@ enum QuickLookRegistration {
         setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil,
         orderSnapshotProvider: () -> OrderPreferencesSnapshot = { currentOrderPreferencesSnapshot() },
         expectedExtensionURL: URL? = nil,
-        removeLedgerProvider: ((URL) throws -> Void)? = nil
+        removeLedgerProvider: ((URL) throws -> Void)? = nil,
+        transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
     ) -> Bool {
         let targetURL = ledgerURL ?? resolvedDefaultGUILedgerURL()
         // Early no-work return when no interrupted ledger exists so startup recovery does not
@@ -1142,7 +1170,8 @@ enum QuickLookRegistration {
                 setRoleHandlerProvider: setRoleHandlerProvider,
                 orderSnapshotProvider: orderSnapshotProvider,
                 expectedExtensionURL: expectedExtensionURL,
-                removeLedgerProvider: removeLedgerProvider
+                removeLedgerProvider: removeLedgerProvider,
+                transactionIDReaderForTesting: transactionIDReaderForTesting
             )
         }) {
         case .acquired(let reconciled):
@@ -1171,7 +1200,8 @@ enum QuickLookRegistration {
         setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)?,
         orderSnapshotProvider: () -> OrderPreferencesSnapshot,
         expectedExtensionURL: URL?,
-        removeLedgerProvider: ((URL) throws -> Void)? = nil
+        removeLedgerProvider: ((URL) throws -> Void)? = nil,
+        transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
     ) -> Bool {
         guard FileManager.default.fileExists(atPath: targetURL.path) else {
             return true
@@ -1464,33 +1494,67 @@ enum QuickLookRegistration {
             }
         }
 
-        // H16-09: Durably record verified terminal state BEFORE removing the reconciled ledger so
-        // if deletion fails, a later startup never replays rollback over a subsequent user change.
-        // Treat failure to make either removal or terminal transition durable as unresolved!
-        if allReconciled {
-            if expectedTxID == nil || readTransactionID(at: targetURL) == expectedTxID {
-                json["transactionState"] = "committed"
-                var terminalDurable = false
-                if let terminalData = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]),
-                   (try? terminalData.write(to: targetURL, options: .atomic)) != nil,
-                   readTransactionState(at: targetURL) == "committed",
-                   (expectedTxID == nil || readTransactionID(at: targetURL) == expectedTxID) {
-                    terminalDurable = true
-                }
-                var removed = false
-                let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
+        // H16-09, H20-13: Require verified terminal state or verified absence before returning
+        // success. Treat unreadable or changed transaction IDs on reread as unresolved while
+        // leaving any replacement record untouched!
+        func inspectCurrentTxID() -> TransactionIDReadStatus {
+            if let hook = transactionIDReaderForTesting {
                 do {
-                    try remover(targetURL)
-                    removed = true
-                } catch {
-                    removed = !FileManager.default.fileExists(atPath: targetURL.path)
-                }
-                if !removed && !terminalDurable {
-                    return false
+                    if let value = try hook(targetURL), !value.isEmpty {
+                        return .present(value)
+                    }
+                    return .unreadable
+                } catch let err as NSError {
+                    if (err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoSuchFileError)
+                        || (err.domain == NSPOSIXErrorDomain && err.code == Int(ENOENT)) {
+                        return .absent
+                    }
+                    return .unreadable
                 }
             }
+            return readTransactionIDStatus(at: targetURL)
+        }
+        if allReconciled {
+            if let expectedTxID {
+                switch inspectCurrentTxID() {
+                case .absent:
+                    return true
+                case .unreadable:
+                    return false
+                case .present(let currentID) where currentID != expectedTxID:
+                    // A different transaction now owns this path; preserve it untouched and do not claim ours retired.
+                    return false
+                case .present:
+                    break
+                }
+            }
+            json["transactionState"] = "committed"
+            var terminalDurable = false
+            if let terminalData = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]),
+               (try? terminalData.write(to: targetURL, options: .atomic)) != nil,
+               readTransactionState(at: targetURL) == "committed",
+               (expectedTxID == nil || inspectCurrentTxID() == .present(expectedTxID!)) {
+                terminalDurable = true
+            }
+            var removed = false
+            let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
+            do {
+                try remover(targetURL)
+                removed = true
+            } catch {
+                removed = !FileManager.default.fileExists(atPath: targetURL.path)
+            }
+            if !removed && !terminalDurable {
+                return false
+            }
         } else if ledgerMutated {
-            if expectedTxID == nil || readTransactionID(at: targetURL) == expectedTxID,
+            let canUpdate: Bool
+            if let expectedTxID {
+                canUpdate = (inspectCurrentTxID() == .present(expectedTxID))
+            } else {
+                canUpdate = true
+            }
+            if canUpdate,
                let updated = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]) {
                 try? updated.write(to: targetURL, options: .atomic)
             }

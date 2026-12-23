@@ -772,3 +772,15 @@
 "FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report." = "FluxMarkdown no confirmó haberse abierto para adjuntar materiales. Puede que aún se esté abriendo: espera un momento, reintenta la misma solicitud o copia o guarda este informe.";
 "FluxMarkdown could not be opened to show My Feedback. Try opening My Feedback again, or open FluxMarkdown directly." = "No se pudo abrir FluxMarkdown para mostrar Mis comentarios. Intenta abrir Mis comentarios de nuevo o abre FluxMarkdown directamente.";
 "FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request." = "FluxMarkdown no confirmó haber abierto Mis comentarios. Puede que aún se esté abriendo: espera un momento o reintenta la misma solicitud.";
+"Reproduction materials changed or are unavailable since this failed save. Review the current draft before copying or saving." = "Los materiales de reproducción cambiaron o dejaron de estar disponibles desde este guardado fallido. Revisa el borrador actual antes de copiarlo o guardarlo.";
+"Save Current Version…" = "Guardar versión actual…";
+"Copy Current Version" = "Copiar versión actual";
+"Show %d Older Unsaved Reports" = "Mostrar %d informes antiguos sin guardar";
+"Unlink Issue…" = "Desvincular Issue…";
+"Unlink Issue" = "Desvincular Issue";
+"Unlink Issue #%d?" = "¿Desvincular el Issue #%d?";
+"This stops tracking replies for #%1$d on this report. You can link another Issue later or assign #%1$d to another report." = "Esto detiene el seguimiento de respuestas de #%1$d en este informe. Puedes vincular otro Issue más tarde o asignar #%1$d a otro informe.";
+"Kept your existing fragment separately. Switch to %1$@ to view it, or choose %2$@." = "Se conservó tu fragmento anterior por separado. Cambia a «%1$@» para verlo o elige «%2$@».";
+"A saved draft on disk differs from your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "Un borrador guardado en disco difiere de tus cambios sin guardar en esta ventana. Elige «Resolver borradores…» para conservar ambos o seleccionar una versión.";
+"%d saved draft versions exist on disk alongside your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "Existen %d versiones de borrador guardadas en disco junto con tus cambios sin guardar en esta ventana. Elige «Resolver borradores…» para conservar todas o seleccionar una versión.";
+"%d saved draft versions exist on disk. Choose Resolve Drafts… to keep both or select a version." = "Existen %d versiones de borrador guardadas en disco. Elige «Resolver borradores…» para conservar todas o seleccionar una versión.";

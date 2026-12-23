@@ -1253,6 +1253,12 @@ struct MarkdownWebView: NSViewRepresentable {
                     if self.trackedPendingSearchID == requestID {
                         self.clearTrackedPendingSearch(discardPendingRequest: false)
                     }
+                    // Terminal false for the still-current Find request (e.g. an overlay reopened
+                    // before the single retry): surface scoped Find recovery + feedback (H20-14).
+                    self.showFailure(.search, error: nil, recoveryTitle: "Find...", recovery: { [weak self, weak webView] in
+                        guard let self, let webView else { return }
+                        self.showSearchExplicitly(in: webView)
+                    })
                     return
                 }
                 if self.activeOverlayWaitSearchID == requestID {
@@ -1337,6 +1343,12 @@ struct MarkdownWebView: NSViewRepresentable {
                         if self.trackedPendingSearchID == requestID {
                             self.clearTrackedPendingSearch(discardPendingRequest: false)
                         }
+                        // Overlay wait expired (`waitForSearchAvailable` returned false) for the
+                        // still-current Find request: surface scoped Find recovery + feedback (H20-14).
+                        self.showFailure(.search, error: nil, recoveryTitle: "Find...", recovery: { [weak self, weak webView] in
+                            guard let self, let webView else { return }
+                            self.showSearchExplicitly(in: webView)
+                        })
                         return
                     }
                     guard let live = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false), live.id == requestID else { return }

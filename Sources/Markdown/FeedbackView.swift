@@ -44,7 +44,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Per-attempt frozen report save failure so switching drafts, concurrent saves, or
-    /// oldest-draft save failures never vanish, misattribute status, or lose material reassembly (H18-14, H19-04, H19-12).
+    /// oldest-draft save failures never vanish, misattribute status, or silently substitute changed
+    /// reproduction materials (H18-14, H19-04, H19-12, H20-05, H20-06).
     struct FailedReportSave: Identifiable {
         let id: UUID
         let originIncidentID: UUID
@@ -56,8 +57,48 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let defaultFilename: String
         let isArchivedOldestDraft: Bool
         let needsMaterialReassembly: Bool
+        let expectedMaterialEditRevision: UInt64?
+        let parentNotesAtFailure: String?
+        let parentIncludeDiagnosticsAtFailure: Bool?
+        var materialsDriftDetected: Bool
         var lastRetryErrorKey: String?
         let error: Error?
+
+        init(
+            id: UUID,
+            originIncidentID: UUID,
+            originNotesRevision: UInt64,
+            originDiagnosticsRevision: UInt64,
+            originDiagnosticsContentRevision: UInt64,
+            originSaveRequestID: UInt64,
+            snapshot: String,
+            defaultFilename: String,
+            isArchivedOldestDraft: Bool,
+            needsMaterialReassembly: Bool,
+            expectedMaterialEditRevision: UInt64? = nil,
+            parentNotesAtFailure: String? = nil,
+            parentIncludeDiagnosticsAtFailure: Bool? = nil,
+            materialsDriftDetected: Bool = false,
+            lastRetryErrorKey: String?,
+            error: Error?
+        ) {
+            self.id = id
+            self.originIncidentID = originIncidentID
+            self.originNotesRevision = originNotesRevision
+            self.originDiagnosticsRevision = originDiagnosticsRevision
+            self.originDiagnosticsContentRevision = originDiagnosticsContentRevision
+            self.originSaveRequestID = originSaveRequestID
+            self.snapshot = snapshot
+            self.defaultFilename = defaultFilename
+            self.isArchivedOldestDraft = isArchivedOldestDraft
+            self.needsMaterialReassembly = needsMaterialReassembly
+            self.expectedMaterialEditRevision = expectedMaterialEditRevision
+            self.parentNotesAtFailure = parentNotesAtFailure
+            self.parentIncludeDiagnosticsAtFailure = parentIncludeDiagnosticsAtFailure
+            self.materialsDriftDetected = materialsDriftDetected
+            self.lastRetryErrorKey = lastRetryErrorKey
+            self.error = error
+        }
 
         var ownerDisplayLabel: String {
             let shortID = String(originIncidentID.uuidString.prefix(8))
@@ -143,6 +184,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
     /// Non-recursive per-attempt failed save notices holding frozen report snapshots (H18-14).
     @Published private(set) var failedReportSaves: [FailedReportSave] = []
+    /// Overflow queue retaining unrecovered failed save snapshots beyond the 8 visible rows so
+    /// the 9th failed save NEVER silently drops an unrecovered snapshot (H20-06).
+    @Published private(set) var overflowFailedReportSaves: [FailedReportSave] = []
+    /// Combined view of all retained failed report save snapshots (older overflow + active visible).
+    var allFailedReportSaves: [FailedReportSave] {
+        overflowFailedReportSaves + failedReportSaves
+    }
     /// Incident-bound disk cleanup failures from archived/evicted oldest drafts (H19-07).
     @Published var archivedMaterialCleanupFailures: [PendingArchivedCleanupFailure] = []
     @Published private(set) var hasInitializedDiagnostics = false
@@ -372,39 +420,85 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     private func appendFailedReportSave(_ entry: FailedReportSave) {
         failedReportSaves.append(entry)
-        if failedReportSaves.count > 8 {
-            failedReportSaves.removeFirst(failedReportSaves.count - 8)
+        // Never silently drop unrecovered snapshots above 8: move oldest excess into recoverable
+        // overflow storage until explicitly saved or deliberately dismissed (H20-06).
+        while failedReportSaves.count > 8 {
+            overflowFailedReportSaves.append(failedReportSaves.removeFirst())
         }
     }
 
-    func dismissFailedReportSave(_ id: UUID) {
+    private func findFailedReportSave(_ id: UUID) -> FailedReportSave? {
+        failedReportSaves.first(where: { $0.id == id })
+            ?? overflowFailedReportSaves.first(where: { $0.id == id })
+    }
+
+    private func mutateFailedReportSave(_ id: UUID, _ body: (inout FailedReportSave) -> Void) {
+        if let idx = failedReportSaves.firstIndex(where: { $0.id == id }) {
+            body(&failedReportSaves[idx])
+        } else if let idx = overflowFailedReportSaves.firstIndex(where: { $0.id == id }) {
+            body(&overflowFailedReportSaves[idx])
+        }
+    }
+
+    private func removeFailedReportSaveAndBackfill(_ id: UUID) {
         failedReportSaves.removeAll { $0.id == id }
+        overflowFailedReportSaves.removeAll { $0.id == id }
+        while failedReportSaves.count < 8 && !overflowFailedReportSaves.isEmpty {
+            failedReportSaves.insert(overflowFailedReportSaves.removeLast(), at: 0)
+        }
+    }
+
+    /// Surfaces all overflowed older failed report saves into the visible recovery list (H20-06).
+    func revealOlderFailedReportSaves() {
+        guard !overflowFailedReportSaves.isEmpty else { return }
+        failedReportSaves.insert(contentsOf: overflowFailedReportSaves, at: 0)
+        overflowFailedReportSaves.removeAll()
+    }
+
+    func dismissFailedReportSave(_ id: UUID) {
+        removeFailedReportSaveAndBackfill(id)
     }
 
     /// Copies the exact frozen snapshot of a failed save attempt rather than the currently active
-    /// draft; when the failure occurred while reading materials, performs a fresh material assembly
-    /// first so the sample is never silently omitted (H18-14, H19-04).
+    /// draft; when the failure occurred while reading materials, verifies the expected material
+    /// revision and non-absence first so changed/missing materials are never silently substituted (H18-14, H19-04, H20-05).
     @discardableResult
     func copyFailedReportSnapshot(
         _ id: UUID,
+        allowChangedMaterials: Bool = false,
         using writer: @escaping (String) -> Bool = { text in
             NSPasteboard.general.clearContents()
             return NSPasteboard.general.setString(text, forType: .string)
         },
         completion: ((Bool) -> Void)? = nil
     ) -> Bool {
-        guard let entry = failedReportSaves.first(where: { $0.id == id }) else {
+        guard let entry = findFailedReportSave(id) else {
             completion?(false)
             return false
         }
         if entry.needsMaterialReassembly {
             let baseBody = entry.snapshot
             let originID = entry.originIncidentID
-            FeedbackMaterialWindow.readMaterialExportSupplementAsync(for: originID) { [weak self] result in
+            FeedbackMaterialWindow.readMaterialExportSupplementAsync(
+                for: originID,
+                parentNotes: entry.parentNotesAtFailure,
+                parentIncludeDiagnostics: entry.parentIncludeDiagnosticsAtFailure
+            ) { [weak self] result in
                 Task { @MainActor [weak self] in
                     guard let self else { completion?(false); return }
                     switch result {
                     case .success(let supplement):
+                        let revisionChanged = entry.expectedMaterialEditRevision != nil
+                            && supplement.capturedMaterialEditRevision != entry.expectedMaterialEditRevision
+                        let materialsAbsent = (supplement.markdown == nil)
+                        if (revisionChanged || materialsAbsent) && !allowChangedMaterials {
+                            self.mutateFailedReportSave(id) { item in
+                                item.materialsDriftDetected = true
+                                item.lastRetryErrorKey = "Reproduction materials changed or are unavailable since this failed save. Review the current draft before copying or saving."
+                            }
+                            completion?(false)
+                            return
+                        }
                         let combined = baseBody + (supplement.markdown ?? "")
                         if writer(combined) {
                             if self.trackingIncident.id == originID {
@@ -412,14 +506,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             }
                             completion?(true)
                         } else {
-                            if let idx = self.failedReportSaves.firstIndex(where: { $0.id == id }) {
-                                self.failedReportSaves[idx].lastRetryErrorKey = "Could not copy the report. Select the text or save it instead."
+                            self.mutateFailedReportSave(id) { item in
+                                item.lastRetryErrorKey = "Could not copy the report. Select the text or save it instead."
                             }
                             completion?(false)
                         }
                     case .failure:
-                        if let idx = self.failedReportSaves.firstIndex(where: { $0.id == id }) {
-                            self.failedReportSaves[idx].lastRetryErrorKey = "Could not read reproduction materials for the oldest draft. The draft was kept recoverable."
+                        self.mutateFailedReportSave(id) { item in
+                            item.lastRetryErrorKey = "Could not read reproduction materials for the oldest draft. The draft was kept recoverable."
                         }
                         completion?(false)
                     }
@@ -434,27 +528,27 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             completion?(true)
             return true
         } else {
-            if let idx = failedReportSaves.firstIndex(where: { $0.id == id }) {
-                failedReportSaves[idx].lastRetryErrorKey = "Could not copy the report. Select the text or save it instead."
+            mutateFailedReportSave(id) { item in
+                item.lastRetryErrorKey = "Could not copy the report. Select the text or save it instead."
             }
             completion?(false)
             return false
         }
     }
 
-    /// Retries writing a failed save's exact frozen snapshot (or freshly reassembled material
+    /// Retries writing a failed save's exact frozen snapshot (or verified reassembled material
     /// supplement when the original failure occurred during material reading) to a new destination.
-    /// Scopes retry status to that attempt and updates active draft status ONLY when owner,
-    /// revisions, and request sequence still match (H18-14, H19-04, H19-12).
+    /// Rejects silent substitution if materials changed or disappeared until explicitly confirmed (H18-14, H19-04, H19-12, H20-05).
     func retrySaveFailedReportSnapshot(
         _ id: UUID,
         to url: URL,
+        allowChangedMaterials: Bool = false,
         writer: @escaping (String, URL) throws -> Void = { content, dest in
             try content.write(to: dest, atomically: true, encoding: .utf8)
         },
         completion: ((Bool) -> Void)? = nil
     ) {
-        guard let entry = failedReportSaves.first(where: { $0.id == id }) else {
+        guard let entry = findFailedReportSave(id) else {
             completion?(false)
             return
         }
@@ -485,13 +579,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             && self.latestSaveRequestID == entry.originSaveRequestID
                     )
                     if ok {
-                        self.failedReportSaves.removeAll { $0.id == id }
+                        self.removeFailedReportSaveAndBackfill(id)
                         if matchesActiveDraft {
                             self.setManagedStatusKey("Report saved.")
                         }
                     } else {
-                        if let idx = self.failedReportSaves.firstIndex(where: { $0.id == id }) {
-                            self.failedReportSaves[idx].lastRetryErrorKey = "Could not save the report. You can copy it instead."
+                        self.mutateFailedReportSave(id) { item in
+                            item.lastRetryErrorKey = "Could not save the report. You can copy it instead."
                         }
                         if matchesActiveDraft {
                             self.setManagedStatusKey("Could not save the report. You can copy it instead.")
@@ -502,7 +596,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
         }
         if entry.needsMaterialReassembly {
-            FeedbackMaterialWindow.readMaterialExportSupplementAsync(for: entry.originIncidentID) { [weak self] result in
+            FeedbackMaterialWindow.readMaterialExportSupplementAsync(
+                for: entry.originIncidentID,
+                parentNotes: entry.parentNotesAtFailure,
+                parentIncludeDiagnostics: entry.parentIncludeDiagnosticsAtFailure
+            ) { [weak self] result in
                 Task { @MainActor [weak self] in
                     guard let self else {
                         DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .cancelled)
@@ -511,11 +609,23 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     }
                     switch result {
                     case .success(let supplement):
+                        let revisionChanged = entry.expectedMaterialEditRevision != nil
+                            && supplement.capturedMaterialEditRevision != entry.expectedMaterialEditRevision
+                        let materialsAbsent = (supplement.markdown == nil)
+                        if (revisionChanged || materialsAbsent) && !allowChangedMaterials {
+                            DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .cancelled)
+                            self.mutateFailedReportSave(id) { item in
+                                item.materialsDriftDetected = true
+                                item.lastRetryErrorKey = "Reproduction materials changed or are unavailable since this failed save. Review the current draft before copying or saving."
+                            }
+                            completion?(false)
+                            return
+                        }
                         performWrite(entry.snapshot + (supplement.markdown ?? ""))
                     case .failure:
                         DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .failed)
-                        if let idx = self.failedReportSaves.firstIndex(where: { $0.id == id }) {
-                            self.failedReportSaves[idx].lastRetryErrorKey = "Could not read reproduction materials for the oldest draft. The draft was kept recoverable."
+                        self.mutateFailedReportSave(id) { item in
+                            item.lastRetryErrorKey = "Could not read reproduction materials for the oldest draft. The draft was kept recoverable."
                         }
                         completion?(false)
                     }
@@ -1162,10 +1272,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
 
             if oldestHasMaterials {
-                // H18-03, H19-02, H19-03, H19-04, H19-10: Read bounded reproduction materials,
-                // capture the exact material edit revision & selected resource status, and cancel
-                // the reserved publication ticket on every early exit/read failure!
-                FeedbackMaterialWindow.readMaterialExportSupplementAsync(for: oldestID) { [weak self] materialResult in
+                // H18-03, H19-02, H19-03, H19-04, H19-10, H20-04, H20-05: Read bounded reproduction
+                // materials (including distinct notes across retained versions while preserving
+                // diagnostic exclusions), capture exact material edit revision & selected resource
+                // status, and cancel the reserved publication ticket on every early exit/read failure!
+                let oldestNotes = oldest.notes
+                let oldestIncludeDiagnostics = oldest.includeDiagnostics
+                FeedbackMaterialWindow.readMaterialExportSupplementAsync(
+                    for: oldestID,
+                    parentNotes: oldestNotes,
+                    parentIncludeDiagnostics: oldestIncludeDiagnostics
+                ) { [weak self] materialResult in
                     Task { @MainActor [weak self] in
                         guard let self else {
                             DestinationPublicationQueue.shared.cancelTicket(pubTicket, outcome: .cancelled)
@@ -1194,6 +1311,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 defaultFilename: defaultFilename,
                                 isArchivedOldestDraft: true,
                                 needsMaterialReassembly: true,
+                                expectedMaterialEditRevision: initialMaterialEditRev,
+                                parentNotesAtFailure: oldestNotes,
+                                parentIncludeDiagnosticsAtFailure: oldestIncludeDiagnostics,
                                 lastRetryErrorKey: nil,
                                 error: readErr
                             ))
@@ -1537,6 +1657,12 @@ struct FeedbackView: View {
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
+                    if !draft.overflowFailedReportSaves.isEmpty {
+                        Button(String(format: feedbackText("Show %d Older Unsaved Reports"), draft.overflowFailedReportSaves.count)) {
+                            draft.revealOlderFailedReportSaves()
+                        }
+                        .controlSize(.small)
+                    }
                     ForEach(draft.failedReportSaves) { failedSave in
                         VStack(alignment: .leading, spacing: 6) {
                             Text(failedSave.isArchivedOldestDraft
@@ -1555,15 +1681,26 @@ struct FeedbackView: View {
                                     .fixedSize(horizontal: false, vertical: true)
                             }
                             HStack(spacing: 8) {
-                                Button(feedbackText("Save Elsewhere…")) {
+                                Button(failedSave.materialsDriftDetected
+                                       ? feedbackText("Save Current Version…")
+                                       : feedbackText("Save Elsewhere…")) {
                                     let panel = NSSavePanel()
                                     panel.nameFieldStringValue = failedSave.defaultFilename
                                     panel.allowedFileTypes = ["md"]
                                     guard panel.runModal() == .OK, let url = panel.url else { return }
-                                    draft.retrySaveFailedReportSnapshot(failedSave.id, to: url)
+                                    draft.retrySaveFailedReportSnapshot(
+                                        failedSave.id,
+                                        to: url,
+                                        allowChangedMaterials: failedSave.materialsDriftDetected
+                                    )
                                 }
-                                Button(feedbackText("Copy This Snapshot")) {
-                                    _ = draft.copyFailedReportSnapshot(failedSave.id)
+                                Button(failedSave.materialsDriftDetected
+                                       ? feedbackText("Copy Current Version")
+                                       : feedbackText("Copy This Snapshot")) {
+                                    _ = draft.copyFailedReportSnapshot(
+                                        failedSave.id,
+                                        allowChangedMaterials: failedSave.materialsDriftDetected
+                                    )
                                 }
                                 Button(feedbackText("Dismiss")) {
                                     draft.dismissFailedReportSave(failedSave.id)

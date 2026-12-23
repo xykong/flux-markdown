@@ -432,17 +432,58 @@ final class CLIExporter: NSObject {
                 precomputedTimeoutStrings: (fromTimeout && effectiveStage == .timeout) ? cachedTimeoutStrings : nil
             ) + "\n"
         }
+        let completenessWarning: String? = {
+            stateLock.lock()
+            let w = pendingCompletenessWarning
+            pendingCompletenessWarning = nil
+            stateLock.unlock()
+            return w
+        }()
+        let finalReportText: String?
+        if let completenessWarning {
+            if let reportText {
+                finalReportText = completenessWarning + reportText
+            } else {
+                finalReportText = completenessWarning
+            }
+        } else {
+            finalReportText = reportText
+        }
         emitTerminalOutputAndExit(
             exitCode: effectiveExitCode,
             message: effectiveMessage,
             messageToStdout: effectiveToStdout,
-            report: reportText,
+            report: finalReportText,
             budgetSeconds: outputGrace
         )
     }
 
     var terminalOutputGraceSecondsForTesting: TimeInterval?
     var terminalOutputWriterForTesting: ((String, Bool) -> Void)?
+    internal var terminalStdoutFDForTesting: Int32?
+    internal var terminalStderrFDForTesting: Int32?
+    private var pendingCompletenessWarning: String?
+
+    internal func recordTSVCompletenessStatusForTesting(
+        statusValue: Any?,
+        evaluationError: Error?,
+        byteTruncated: Bool,
+        languagePreference: String? = nil
+    ) {
+        let warning = CLIErrorGuidance.evaluateTSVStatusWarning(
+            statusValue: statusValue,
+            evaluationError: evaluationError,
+            byteTruncated: byteTruncated,
+            languagePreference: languagePreference
+        )
+        stateLock.lock()
+        pendingCompletenessWarning = warning
+        stateLock.unlock()
+    }
+
+    internal func finishSuccessForTesting(message: String = "✅ PDF exported to: /tmp/out.pdf\n") {
+        finishOnce(exitCode: 0, message: message, toStdout: true, fromPrintCompletion: true)
+    }
 
     /// Bounds terminal stdout/stderr writes behind an independent monotonic deadline so an unread
     /// full pipe can NEVER hang CLI exit after PDF publication or timeout has settled (H17-11).
@@ -473,7 +514,9 @@ final class CLIExporter: NSObject {
                 hook(text, toStdout)
                 return
             }
-            let fd = toStdout ? STDOUT_FILENO : STDERR_FILENO
+            let fd = toStdout
+                ? (self?.terminalStdoutFDForTesting ?? STDOUT_FILENO)
+                : (self?.terminalStderrFDForTesting ?? STDERR_FILENO)
             let bytes = Array(text.utf8)
             var offset = 0
             while offset < bytes.count {
@@ -1082,7 +1125,11 @@ final class CLIExporter: NSObject {
                                 byteTruncated: self.loadedTruncated,
                                 languagePreference: pref.uiLanguage
                             ) {
-                                self.writeProgressToStderrBestEffort(warning)
+                                // Retain completeness warning for the bounded terminal output path so
+                                // a busy best-effort progress pipe can never discard it (H20-12).
+                                self.stateLock.lock()
+                                self.pendingCompletenessWarning = warning
+                                self.stateLock.unlock()
                             }
                             self.writeProgressToStderrBestEffort("Capturing PDF via NSPrintOperation…\n")
                             DispatchQueue.main.async {

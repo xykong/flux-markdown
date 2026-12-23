@@ -48,11 +48,17 @@ struct SearchWindowPlacement: Equatable {
 final class DocumentWindowPlacementStore {
     static let shared = DocumentWindowPlacementStore()
     private let lock = NSLock()
-    private var items: [String: (UUID, SearchWindowPlacement)] = [:]
+    private var items: [String: (id: UUID, placement: SearchWindowPlacement, sequence: UInt64)] = [:]
     private var standardizedToCanonical: [String: String] = [:]
     private var order: [String] = []
+    private var nextSequence: UInt64 = 0
     /// Test hook invoked whenever synchronous filesystem `resolvingSymlinksInPath()` runs (H12-23).
     var onBlockingSymlinkResolveForTesting: ((Bool) -> Void)?
+
+    var currentSequence: UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return nextSequence
+    }
 
     private func resolveKey(_ url: URL, canonicalPath: String?, allowBlockingResolve: Bool = true) -> String? {
         if let canonicalPath { return canonicalPath }
@@ -81,7 +87,8 @@ final class DocumentWindowPlacementStore {
         }
         lock.lock(); defer { lock.unlock() }
         let id = UUID()
-        items[path] = (id, placement)
+        nextSequence &+= 1
+        items[path] = (id: id, placement: placement, sequence: nextSequence)
         if std != path {
             standardizedToCanonical[std] = path
         } else {
@@ -101,7 +108,14 @@ final class DocumentWindowPlacementStore {
         guard hasPendingPlacements else { return nil }
         guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return nil }
         lock.lock(); defer { lock.unlock() }
-        return items[path]?.0
+        return items[path]?.id
+    }
+    func peekEntry(for url: URL, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) -> (id: UUID, sequence: UInt64)? {
+        guard hasPendingPlacements else { return nil }
+        guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return nil }
+        lock.lock(); defer { lock.unlock() }
+        guard let entry = items[path] else { return nil }
+        return (id: entry.id, sequence: entry.sequence)
     }
     func consume(for url: URL, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) -> SearchWindowPlacement? {
         guard hasPendingPlacements else { return nil }
@@ -109,13 +123,13 @@ final class DocumentWindowPlacementStore {
         lock.lock(); defer { lock.unlock() }
         order.removeAll { $0 == path }
         standardizedToCanonical = standardizedToCanonical.filter { $0.value != path }
-        return items.removeValue(forKey: path)?.1
+        return items.removeValue(forKey: path)?.placement
     }
     func discard(for url: URL, id: UUID, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) {
         guard hasPendingPlacements else { return }
         guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return }
         lock.lock(); defer { lock.unlock() }
-        guard items[path]?.0 == id else { return }
+        guard items[path]?.id == id else { return }
         items.removeValue(forKey: path)
         order.removeAll { $0 == path }
         standardizedToCanonical = standardizedToCanonical.filter { $0.value != path }

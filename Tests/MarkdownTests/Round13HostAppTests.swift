@@ -195,14 +195,15 @@ final class Round13HostAppTests: XCTestCase {
         win2.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: win2.window!))
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillFile.path), "Closing fallback editor must preserve protected unreadable spill")
 
-        // Reopen once reads recover -> exact bytes restore cleanly and ONLY THEN consume spill file!
+        // Reopen once reads recover -> exact bytes restore cleanly while keeping durable disk copy
+        // intact until explicit discard or durable replacement (H13-01, H20-03).
         FeedbackMaterialWindow.spillFileReaderForTesting = nil
         FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
         let win3 = FeedbackMaterialWindow(draft)
         XCTAssertTrue(waitUntil(timeout: 3.0) { !win3.isSpillRestoreInFlightForTesting })
         XCTAssertFalse(win3.hasProtectedUnreadableSpillForTesting)
         XCTAssertEqual(win3.editorTextForTesting.utf8.count, oversizedText.utf8.count)
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !FileManager.default.fileExists(atPath: spillFile.path) }, "Spill file should be consumed only after verified restore")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: spillFile.path), "Durable disk copy must remain intact while restored draft is open")
         win3.window?.close()
     }
 

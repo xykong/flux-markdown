@@ -57,6 +57,63 @@ struct WindowAccessor: NSViewRepresentable {
         }
     }
 
+    private final class UserInteractionStateBox: NSObject {
+        var interactionGeneration: UInt64 = 0
+        var retiredSequenceByStore: [ObjectIdentifier: UInt64] = [:]
+    }
+
+    private static let userInteractionStates = NSMapTable<NSWindow, UserInteractionStateBox>.weakToStrongObjects()
+    /// Test hook to delay or override canonical symlink resolution in `scheduleAsyncPlacementLookupIfNeeded` (H20-15).
+    static var canonicalPathResolverForTesting: ((URL) -> String)?
+
+    private static func userInteractionState(for window: NSWindow) -> UserInteractionStateBox {
+        if let existing = userInteractionStates.object(forKey: window) {
+            return existing
+        }
+        let box = UserInteractionStateBox()
+        userInteractionStates.setObject(box, forKey: window)
+        return box
+    }
+
+    /// Records a manual move/resize on `window`, immediately retiring any in-flight canonical
+    /// placement lookup AND any older pending placement in `store` (and `.shared`) across all
+    /// consumers (including `MarkdownWebView`'s render-completion path), while allowing newer
+    /// post-interaction placements to apply normally (H20-15).
+    static func recordUserPlacementInteraction(
+        for window: NSWindow,
+        stores: [DocumentWindowPlacementStore] = [.shared]
+    ) {
+        invalidatePendingFrameApplications(for: window)
+        let nextGen = (pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value ?? 0) &+ 1
+        pendingCanonicalResolveGenByWindow.setObject(NSNumber(value: nextGen), forKey: window)
+        let box = userInteractionState(for: window)
+        box.interactionGeneration &+= 1
+        var seen: Set<ObjectIdentifier> = []
+        for store in stores + [.shared] {
+            let sid = ObjectIdentifier(store)
+            guard seen.insert(sid).inserted else { continue }
+            let seq = store.currentSequence
+            box.retiredSequenceByStore[sid] = max(box.retiredSequenceByStore[sid] ?? 0, seq)
+        }
+        if let deferred = deferredSearchPlacements.object(forKey: window),
+           let deferredStore = deferred.store {
+            let sid = ObjectIdentifier(deferredStore)
+            let seq = deferredStore.currentSequence
+            box.retiredSequenceByStore[sid] = max(box.retiredSequenceByStore[sid] ?? 0, seq)
+            deferredSearchPlacements.removeObject(forKey: window)
+            deferredStore.discard(
+                for: deferred.url,
+                id: deferred.id,
+                canonicalPath: deferred.canonicalPath,
+                allowBlockingResolve: false
+            )
+        }
+    }
+
+    private static func retiredPlacementSequence(for window: NSWindow, store: DocumentWindowPlacementStore) -> UInt64 {
+        userInteractionStates.object(forKey: window)?.retiredSequenceByStore[ObjectIdentifier(store)] ?? 0
+    }
+
     static func invalidatePendingFrameApplications(for window: NSWindow, matchingVersion expectedVersion: NSUUID? = nil) {
         if let expectedVersion {
             guard frameVersions.object(forKey: window) == expectedVersion else { return }
@@ -192,30 +249,64 @@ struct WindowAccessor: NSViewRepresentable {
         return box.canonicalPath
     }
 
-    private static func scheduleAsyncPlacementLookupIfNeeded(
+    internal static func scheduleAsyncPlacementLookupIfNeeded(
         for window: NSWindow,
         url: URL,
         coordinator: Coordinator,
-        store: DocumentWindowPlacementStore = .shared
+        store: DocumentWindowPlacementStore = .shared,
+        screensProvider: (() -> [SearchWindowPlacement.Screen])? = nil,
+        completion: ((CGRect?) -> Void)? = nil
     ) {
-        guard store.hasPendingPlacements else { return }
-        guard cachedCanonicalPath(for: window, url: url) == nil else { return }
+        guard store.hasPendingPlacements else {
+            completion?(nil)
+            return
+        }
+        guard cachedCanonicalPath(for: window, url: url) == nil else {
+            completion?(nil)
+            return
+        }
         let nextGen = (pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value ?? 0) &+ 1
         pendingCanonicalResolveGenByWindow.setObject(NSNumber(value: nextGen), forKey: window)
+        let capturedInteractionGen = userInteractionStates.object(forKey: window)?.interactionGeneration ?? 0
         let stdPath = url.standardizedFileURL.path
+        let resolver = canonicalPathResolverForTesting ?? { $0.standardizedFileURL.resolvingSymlinksInPath().path }
         canonicalPathResolutionQueue.async { [weak window, weak coordinator] in
-            let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+            let resolved = resolver(url)
             DispatchQueue.main.async {
                 guard let window, let coordinator,
                       coordinator.currentFileURL == url,
-                      pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value == nextGen else { return }
+                      pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value == nextGen else {
+                    completion?(nil)
+                    return
+                }
                 cachedCanonicalPathByWindow.setObject(
                     CachedCanonicalPathBox(standardizedPath: stdPath, canonicalPath: resolved),
                     forKey: window
                 )
-                if Self.applyPendingSearchPlacement(to: window, for: url, canonicalPath: resolved, store: store, ownerID: coordinator.attachmentID) != nil {
+                // If the user manually moved or resized while canonical resolution was in flight,
+                // retire any stale pre-interaction placement instead of overwriting their frame (H20-15).
+                let currentInteractionGen = userInteractionStates.object(forKey: window)?.interactionGeneration ?? 0
+                if currentInteractionGen != capturedInteractionGen {
+                    let retiredSeq = Self.retiredPlacementSequence(for: window, store: store)
+                    if let peeked = store.peekEntry(for: url, canonicalPath: resolved, allowBlockingResolve: false),
+                       peeked.sequence <= retiredSeq {
+                        store.discard(for: url, id: peeked.id, canonicalPath: resolved, allowBlockingResolve: false)
+                    }
+                    completion?(nil)
+                    return
+                }
+                let applied = Self.applyPendingSearchPlacement(
+                    to: window,
+                    for: url,
+                    canonicalPath: resolved,
+                    store: store,
+                    ownerID: coordinator.attachmentID,
+                    screensProvider: screensProvider
+                )
+                if applied != nil {
                     coordinator.adoptOwnedFrameVersion(Self.frameVersions.object(forKey: window))
                 }
+                completion?(applied)
             }
         }
     }
@@ -363,6 +454,16 @@ struct WindowAccessor: NSViewRepresentable {
         let screens = screensProvider?() ?? NSScreen.screens.compactMap { screen -> SearchWindowPlacement.Screen? in
             guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
             return .init(id: id.uint32Value, visibleFrame: screen.visibleFrame)
+        }
+        // Retire any stale placement queued BEFORE the user manually moved or resized this window
+        // across ALL consumers (async lookup AND MarkdownWebView render-completion path) (H20-15).
+        let retiredSeq = retiredPlacementSequence(for: window, store: store)
+        if retiredSeq > 0,
+           let peeked = store.peekEntry(for: url, canonicalPath: effectiveCanonical, allowBlockingResolve: allowBlockingSymlinkResolution),
+           peeked.sequence <= retiredSeq {
+            store.discard(for: url, id: peeked.id, canonicalPath: effectiveCanonical, allowBlockingResolve: allowBlockingSymlinkResolution)
+            clearDeferredSearchPlacement(for: window, matchingOwner: ownerID)
+            return nil
         }
         guard let placement = store.consume(for: url, canonicalPath: effectiveCanonical, allowBlockingResolve: allowBlockingSymlinkResolution),
               let frame = placement.fittedFrame(screens: screens) else {
@@ -573,13 +674,16 @@ struct WindowAccessor: NSViewRepresentable {
             observers.append(center.addObserver(forName: NSWindow.willStartLiveResizeNotification, object: window, queue: .main) { [weak self, weak window] _ in
                 MainActor.assumeIsolated {
                     guard let self, let window else { return }
-                    WindowAccessor.invalidatePendingFrameApplications(for: window)
+                    WindowAccessor.recordUserPlacementInteraction(for: window)
                     self.startupPhase = .settled
                 }
             })
 
-            observers.append(center.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) { [weak self] _ in
+            observers.append(center.addObserver(forName: NSWindow.didEndLiveResizeNotification, object: window, queue: .main) { [weak self, weak window] _ in
                 MainActor.assumeIsolated {
+                    if let window {
+                        WindowAccessor.recordUserPlacementInteraction(for: window)
+                    }
                     self?.startupPhase = .settled
                     self?.saveFrame()
                 }
@@ -593,7 +697,7 @@ struct WindowAccessor: NSViewRepresentable {
                 MainActor.assumeIsolated {
                     guard let self, let window else { return }
                     if !WindowAccessor.isProgrammaticFrameChange(for: window) && !self.isRestoringCrossScreenSize {
-                        WindowAccessor.invalidatePendingFrameApplications(for: window)
+                        WindowAccessor.recordUserPlacementInteraction(for: window)
                         self.startupPhase = .settled
                     }
                     guard !window.inLiveResize, !WindowAccessor.isInFullScreenContext(window) else { return }

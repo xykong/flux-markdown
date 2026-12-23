@@ -202,6 +202,17 @@ struct FeedbackFollowUpState: Codable {
     mutating func untrack(incident: UUID) {
         reports.removeAll { $0.incident == incident && $0.issue == nil }
     }
+    /// Explicitly unlinks a confirmed primary Issue from a tracked report so users can reassign
+    /// a conflicting Issue or link a different Issue later (H20-09).
+    @discardableResult
+    mutating func unlinkIssue(incident: UUID, expectedIssueNumber: Int) -> Bool {
+        guard let index = reports.firstIndex(where: { $0.incident == incident && $0.issue?.number == expectedIssueNumber }) else {
+            return false
+        }
+        reports[index].issue = nil
+        resetPerIssueScanState(at: index)
+        return true
+    }
     /// Merges recovered on-disk history with in-memory reports/associations collected during a temporary outage (H5-18, S2-09, H6-10).
     /// Only merges replies, read marks, watermarks, and reply cursors when BOTH incident ID AND Issue number match!
     /// `clearedUnlinkedConflicts` carries obsolete conflicts superseded by manually linking a fresh Issue (Q8-11).
@@ -219,6 +230,7 @@ struct FeedbackFollowUpState: Codable {
     mutating func mergeRecoveredDiskHistory(
         _ disk: FeedbackFollowUpState,
         untrackedIncidents: Set<UUID> = [],
+        unlinkedIssues: [UUID: Int] = [:],
         loadedPrimariesFromDisk: [UUID: Int] = [:],
         loadedConflictsFromDisk: [UUID: Int] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:],
@@ -227,6 +239,9 @@ struct FeedbackFollowUpState: Codable {
         compact: Bool = true
     ) {
         var merged = disk
+        for (unlinkedID, expectedNum) in unlinkedIssues {
+            _ = merged.unlinkIssue(incident: unlinkedID, expectedIssueNumber: expectedNum)
+        }
         for removedID in untrackedIncidents {
             merged.untrack(incident: removedID)
         }
@@ -479,6 +494,7 @@ struct FeedbackFollowUpState: Codable {
         from local: FeedbackFollowUpState,
         loadedFromDisk: Set<UUID>,
         untracked: Set<UUID>,
+        unlinkedIssues: [UUID: Int] = [:],
         loadedPrimariesFromDisk: [UUID: Int] = [:],
         loadedConflictsFromDisk: [UUID: Int] = [:],
         conflictResolutions: [UUID: FeedbackConflictResolution] = [:],
@@ -489,6 +505,9 @@ struct FeedbackFollowUpState: Codable {
     ) throws {
         let untouchedDisk = self
         var resolvedDisk = self
+        for (unlinkedID, expectedNum) in unlinkedIssues {
+            _ = resolvedDisk.unlinkIssue(incident: unlinkedID, expectedIssueNumber: expectedNum)
+        }
         for conflictID in conflictResolutions.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
             guard let resolution = conflictResolutions[conflictID] else { continue }
             do {
@@ -517,6 +536,7 @@ struct FeedbackFollowUpState: Codable {
         }
         filteredLocal.mergeRecoveredDiskHistory(
             resolvedDisk,
+            unlinkedIssues: unlinkedIssues,
             loadedPrimariesFromDisk: loadedPrimariesFromDisk,
             loadedConflictsFromDisk: loadedConflictsFromDisk,
             clearedUnlinkedConflicts: clearedUnlinkedConflicts,

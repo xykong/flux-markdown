@@ -286,9 +286,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return ErrorFeedback.store.hasPendingClear
         }()
-        // Defer quit while a materials window is actively spilling a large draft to disk OR has
-        // an unacknowledged failed spill batch pending recovery (H16-16, H17-04).
-        let capturedMaterialSpillBatchID = FeedbackMaterialWindow.capturePendingSpillSaveBatchID()
+        // Defer quit while a materials window is actively spilling a large draft to disk, has an
+        // unacknowledged failed spill batch pending recovery, OR has an open oversized/dirty
+        // restored materials editor needing durable persistence (H16-16, H17-04, H20-03).
+        let capturedMaterialSpillBatchID: UInt64? = {
+            if Self.terminationNeedsFlushOverrideForTesting != nil { return nil }
+            return FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination()
+                ?? FeedbackMaterialWindow.capturePendingSpillSaveBatchID()
+        }()
         let needsMaterialSpillFlush: Bool = {
             if let explicit = Self.terminationNeedsMaterialSpillFlushOverrideForTesting { return explicit }
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
