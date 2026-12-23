@@ -573,6 +573,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         os.close(fd)
         tar_backup = None
         preserve_tar_backup = False
+        preserve_tmp_tar = False
         tar_replaced = False
         portfile_swapped = False
         retain_export_intent = False
@@ -591,13 +592,28 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         def _rename_swap(a: str, b: str) -> bool:
             return _libc.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), 0x00000002) == 0
 
+        def _verify_tarball_matches_digests(path_obj: Path, stage_desc: str) -> None:
+            """B21-12: Re-verify staged/final tarball size and sha256 against the exact digests
+            written into macports/Portfile so a modified or truncated copy can never be published."""
+            actual_bytes = path_obj.read_bytes()
+            actual_size = len(actual_bytes)
+            actual_sha = hashlib.sha256(actual_bytes).hexdigest()
+            if actual_size != size or actual_sha != sha256:
+                raise ValueError(
+                    f"MacPorts tarball integrity mismatch at {stage_desc}: expected "
+                    f"size={size} sha256={sha256}, observed size={actual_size} sha256={actual_sha}"
+                )
+
         try:
             for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
                 prev_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _defer_sig)
 
-            shutil.copyfile(staged_tarball, tmp_tar)
-            with open(tmp_tar, "rb") as tf:
+            # B21-12: Write the exact already-hashed `data` bytes into the private staged temp file
+            # instead of re-reading staged_tarball from disk.
+            with open(tmp_tar, "wb") as tf:
+                tf.write(data)
+                tf.flush()
                 os.fsync(tf.fileno())
             if had_existing_tar:
                 bfd, tar_backup = tempfile.mkstemp(prefix=f".{final_tarball.name}.bak.", dir=str(final_tarball.parent))
@@ -620,6 +636,9 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
 
             # B18-15 & B19-24: Re-check ALL applicable frozen release manifests right after staging/barrier!
             validate_all_frozen_manifests("post-stage")
+
+            # B21-12: Re-verify staged tarball bytes right after staging/barrier BEFORE swapping Portfile!
+            _verify_tarball_matches_digests(Path(tmp_tar), "post-stage")
 
             # Re-verify git status/index AND Portfile bytes AFTER large tarball staging completes (B15-06).
             dirty_after = git_portfile_status()
@@ -698,9 +717,17 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             if deferred_sig:
                 raise SystemExit(128 + deferred_sig[0])
 
+            # B21-12: Re-verify staged tarball bytes immediately prior to atomic publish!
+            _verify_tarball_matches_digests(Path(tmp_tar), "pre-replace")
+            if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_REPLACE") == "1":
+                raise OSError("injected tarball replace failure")
             os.replace(tmp_tar, final_tarball)
             tmp_tar = None
             tar_replaced = True
+
+            # B21-12: Verify published final tarball bytes on disk agree with Portfile checksums
+            # before writing digest_out or retiring the export intent!
+            _verify_tarball_matches_digests(final_tarball, "post-replace")
 
             if os.environ.get("FLUX_TEST_MACPORTS_KILL_AFTER_TARBALL_REPLACE") == "1":
                 os._exit(137)
@@ -749,7 +776,11 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             ptmp = None
         except BaseException:
             if portfile_swapped and ptmp is not None:
-                if _rename_swap(ptmp, str(portfile)):
+                rollback_swap_ok = (
+                    os.environ.get("FLUX_TEST_MACPORTS_FAIL_PORTFILE_ROLLBACK") != "1"
+                    and _rename_swap(ptmp, str(portfile))
+                )
+                if rollback_swap_ok:
                     portfile_swapped = False
                     # B19-03 (P1): Verify displaced bytes in ptmp match the exact rendered Portfile
                     # we placed BEFORE allowing `finally` to unlink ptmp! If a user saved a
@@ -768,9 +799,17 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                         )
                         ptmp = None
                 else:
+                    # B21-11: When rolling back macports/Portfile fails, the export intent stays
+                    # outstanding; preserve BOTH the displaced Portfile (`ptmp`), the staged
+                    # tarball (`tmp_tar`), AND any backup tarball (`tar_backup`) so `--resume`
+                    # has every recovery input intact!
+                    preserve_tmp_tar = True
+                    preserve_tar_backup = True
                     sys.stderr.write(
                         f"⚠️  Failed to restore displaced macports/Portfile after abort; "
-                        f"displaced original preserved at {ptmp}\n"
+                        f"displaced original preserved at {ptmp}"
+                        + (f" and staged tarball preserved at {tmp_tar}" if tmp_tar else "")
+                        + "\n"
                     )
                     ptmp = None
             if tar_replaced:
@@ -799,14 +838,21 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                         export_intent_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+            else:
+                preserve_tmp_tar = True
+                preserve_tar_backup = True
             raise
         finally:
-            for leftover in (tmp_tar, ptmp):
-                if leftover is not None and os.path.exists(leftover):
-                    try:
-                        os.unlink(leftover)
-                    except OSError:
-                        pass
+            if tmp_tar is not None and not preserve_tmp_tar and os.path.exists(tmp_tar):
+                try:
+                    os.unlink(tmp_tar)
+                except OSError:
+                    pass
+            if ptmp is not None and os.path.exists(ptmp):
+                try:
+                    os.unlink(ptmp)
+                except OSError:
+                    pass
             if tar_backup is not None and not preserve_tar_backup and os.path.exists(tar_backup):
                 try:
                     os.unlink(tar_backup)

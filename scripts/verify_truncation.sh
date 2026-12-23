@@ -301,36 +301,62 @@ start_supervised_child() {
             sleep 0.02;
         }
         if (!$reaped) {
+            my ($sent_term, $sent_kill) = (0, 0);
+            $sent_term = 1;
             kill("TERM", -$cpid); kill("TERM", $cpid);
             my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
-            while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
-                my $wp = waitpid($cpid, WNOHANG);
-                if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+            while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+                if (!$reaped) {
+                    my $wp = waitpid($cpid, WNOHANG);
+                    if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+                }
+                last if $reaped && !kill(0, -$cpid);
                 sleep 0.02;
             }
             if (!$reaped || kill(0, -$cpid)) {
+                $sent_kill = 1;
                 kill("KILL", -$cpid); kill("KILL", $cpid);
                 my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
-                while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-                    my $wp = waitpid($cpid, WNOHANG);
-                    if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+                while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                    if (!$reaped) {
+                        my $wp = waitpid($cpid, WNOHANG);
+                        if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+                    }
+                    last if $reaped && !kill(0, -$cpid);
                     sleep 0.02;
                 }
             }
             if ($stopped_clean) {
-                # Propagate real non-zero exit codes if the child caught TERM and exited abnormally (B10-20).
-                if ($reaped && ($st & 127) == 0 && ($st >> 8) != 0) {
+                # B10-20 & B21-21: Require confirmed reaping + group quiescence, propagate nonzero
+                # exit codes, and accept ONLY expected shutdown signals actually sent (SIGTERM/SIGKILL),
+                # propagating unexpected crash signals such as SIGABRT (6) or SIGSEGV (11)!
+                exit 125 if !$reaped || kill(0, -$cpid);
+                my $sig = $st & 127;
+                if ($sig == 0) {
                     exit($st >> 8);
                 }
-                exit 0;
+                if (($sig == 15 && $sent_term) || ($sig == 9 && $sent_kill)) {
+                    exit 0;
+                }
+                exit(128 + $sig);
             }
+            exit 125 if !$reaped || kill(0, -$cpid);
             exit($timed_out ? 124 : 143);
         }
         if (kill(0, -$cpid)) {
-            kill("TERM", -$cpid);
-            my $gd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
-            while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $gd) { sleep 0.02; }
-            kill("KILL", -$cpid) if kill(0, -$cpid);
+            my $nat_dl = clock_gettime(CLOCK_MONOTONIC) + 0.15;
+            while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
+            if (kill(0, -$cpid)) {
+                kill("TERM", -$cpid);
+                my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+                while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
+            }
+            if (kill(0, -$cpid)) {
+                kill("KILL", -$cpid);
+                my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+                while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
+            }
+            exit 125 if kill(0, -$cpid);
         }
         exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
     ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "$@" </dev/null >/dev/null 2>&1 &

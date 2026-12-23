@@ -23,6 +23,51 @@ MANDATORY_LICENSES = {
     'NewComputerModern.txt',
 }
 
+# B21-28: Independent pinned inventory of all 40 upstream `@mathjax/mathjax-newcm-font` dynamic
+# SVG glyph modules so a shrunk source inventory cannot silently pass static or native closure!
+MANDATORY_MATHJAX_GLYPH_MODULES = frozenset({
+    'PUA.js',
+    'accents-b-i.js',
+    'accents.js',
+    'arabic.js',
+    'arrows.js',
+    'braille-d.js',
+    'braille.js',
+    'calligraphic.js',
+    'cherokee.js',
+    'cyrillic-ss.js',
+    'cyrillic.js',
+    'devanagari.js',
+    'double-struck.js',
+    'fraktur.js',
+    'greek-ss.js',
+    'greek.js',
+    'hebrew.js',
+    'latin-b.js',
+    'latin-bi.js',
+    'latin-i.js',
+    'latin.js',
+    'marrows.js',
+    'math.js',
+    'monospace-ex.js',
+    'monospace-l.js',
+    'monospace.js',
+    'mshapes.js',
+    'phonetics-ss.js',
+    'phonetics.js',
+    'sans-serif-b.js',
+    'sans-serif-bi.js',
+    'sans-serif-ex.js',
+    'sans-serif-i.js',
+    'sans-serif-r.js',
+    'sans-serif.js',
+    'script.js',
+    'shapes.js',
+    'symbols-b-i.js',
+    'symbols.js',
+    'variants.js',
+})
+
 
 def _normalize_rel(ref: str) -> str:
     clean = ref.split('#', 1)[0].split('?', 1)[0].lstrip('/')
@@ -37,21 +82,34 @@ class EntryAssetParser(HTMLParser):
         self.refs = []
         self.module_scripts = []
         self.stylesheets = []
+        # B21-27: Ignore inert `<template>` (and `<noscript>`) subtrees so non-executing markup
+        # can NEVER satisfy active entry module or stylesheet requirements!
+        self._inert_depth = 0
 
     def handle_starttag(self, tag, attrs):
+        tag_l = tag.lower()
+        if tag_l == 'template':
+            self._inert_depth += 1
+            return
+        if self._inert_depth > 0:
+            return
         attr_map = dict(attrs)
-        if tag == 'script' and attr_map.get('src'):
+        if tag_l == 'script' and attr_map.get('src'):
             src = attr_map['src']
             self.refs.append(src)
             if (attr_map.get('type') or '').strip().lower() == 'module':
                 self.module_scripts.append(src)
-        elif tag == 'link' and attr_map.get('href'):
+        elif tag_l == 'link' and attr_map.get('href'):
             rel_tokens = set((attr_map.get('rel') or '').lower().split())
             if rel_tokens & {'stylesheet', 'modulepreload', 'preload', 'icon'}:
                 href = attr_map['href']
                 self.refs.append(href)
                 if 'stylesheet' in rel_tokens:
                     self.stylesheets.append(href)
+
+    def handle_endtag(self, tag):
+        if tag.lower() == 'template' and self._inert_depth > 0:
+            self._inert_depth -= 1
 
 
 def is_host_only_typst_asset(rel_path: str) -> bool:
@@ -189,16 +247,28 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
         if not stripped_verified:
             raise ValueError('Extension bundle check expected at least one stripped host-only Typst asset in manifest')
 
-    # 3. Verify all upstream dynamic MathJax SVG glyph modules are bundled.
+    # 3. Verify all upstream dynamic MathJax SVG glyph modules are present in the source inventory
+    # AND bundled in the Vite manifest (B21-28: enforce pinned 40-module inventory independently!).
     dynamic = renderer / 'node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic'
+    if not dynamic.is_dir():
+        raise ValueError(f'Missing upstream dynamic glyph directory: {dynamic}')
+    present_glyph_names = {p.name for p in dynamic.glob('*.js') if p.is_file()}
+    missing_mandatory_glyphs = sorted(MANDATORY_MATHJAX_GLYPH_MODULES - present_glyph_names)
+    if missing_mandatory_glyphs:
+        raise ValueError(
+            f'Mandatory upstream MathJax SVG glyph module(s) missing from {dynamic}: '
+            f'{", ".join(missing_mandatory_glyphs)}'
+        )
+    expected_glyph_names = sorted(present_glyph_names | MANDATORY_MATHJAX_GLYPH_MODULES)
     modules = []
-    for original in sorted(dynamic.glob('*.js')):
-        key = original.relative_to(renderer).as_posix()
+    for glyph_name in expected_glyph_names:
+        key = f'node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic/{glyph_name}'
         if key not in manifest:
             raise ValueError(f'Unbundled SVG glyph module: {key}')
+        bundled_file(manifest[key]['file'])
         modules.append(manifest[key]['file'])
-    if not modules:
-        raise ValueError('No upstream dynamic glyph modules found')
+    if len(modules) < len(MANDATORY_MATHJAX_GLYPH_MODULES):
+        raise ValueError('Incomplete upstream dynamic glyph modules inventory')
 
     # 4. Verify all mandatory notices AND every file in web-renderer/public/licenses/ are bundled verbatim.
     public_licenses_dir = renderer / 'public/licenses'
@@ -224,6 +294,7 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
         'entryRefs': entry_refs,
         'eagerManifestEntries': len(eager_keys),
         'modules': modules,
+        'glyphModuleNames': expected_glyph_names,
         'manifestEntries': len(manifest),
         'licenses': licenses,
         'strippedHostOnlyAssets': sorted(set(stripped_verified)),

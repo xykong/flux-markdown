@@ -16,7 +16,24 @@ await window.waitForExportReady();
 assert(root.querySelectorAll('mjx-container').length===12 && !root.querySelector('.math-error'),'Valid mathematical corpus failed');
 const reference=root.querySelector('a.math-reference-link');
 assert(reference && reference.getAttribute('aria-label')==='(1)','Incorrect reference label');
-assert(document.getElementById(decodeURIComponent(reference.getAttribute('href').slice(1))),'Reference target missing');
+// B21-25: Independently locate the Pythagorean equation from its source/assistive semantics and
+// require the unique decoded reference destination to belong strictly to that equation (not root or a neighbor)!
+const pythagoreanContainers=[...root.querySelectorAll('mjx-container')].filter(node=>{
+    const math=node.querySelector('mjx-assistive-mml math');
+    if(!math)return false;
+    const latex=(math.getAttribute('data-latex')||'').replace(/\s+/g,'');
+    const text=(math.textContent||'').replace(/\s+/g,'');
+    return latex.includes('a^2+b^2=c^2')||(text.includes('a2+b2=c2')&&text.includes('(1)'));
+});
+assert(pythagoreanContainers.length===1,'Expected unique Pythagorean equation container');
+const pythagoreanHost=pythagoreanContainers[0].closest('.flux-math-source')||pythagoreanContainers[0];
+const refHref=reference.getAttribute('href')||'';
+assert(refHref.startsWith('#')&&refHref.length>1,'Reference link missing fragment target');
+const refTargetId=decodeURIComponent(refHref.slice(1));
+const refTargets=[...document.querySelectorAll('[id]')].filter(el=>el.id===refTargetId);
+assert(refTargets.length===1,'Reference target ID must be unique in document');
+const refTarget=refTargets[0];
+assert(refTarget!==root&&(refTarget===pythagoreanHost||refTarget===pythagoreanContainers[0]||pythagoreanHost.contains(refTarget)),'Reference target does not belong to the Pythagorean equation');
 const html=window.exportHTML();
 await window.renderMarkdown(input.invalid,{context:'app'});
 let rejected=false;try{await window.waitForExportReady();}catch{rejected=true;}

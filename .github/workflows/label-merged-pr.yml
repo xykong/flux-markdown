@@ -782,6 +782,9 @@ jobs:
               `^(?:\\s*,?\\s*|\\s*,\\s*(?:(?:${listAdv}\\s+){0,2}(?:to\\s+)?${commaIssueItem}){0,3}(?:${listAdv}\\s+){0,2}(?:to\\s+)?${trailingItemNoFinalComma})(?:or|nor)\\s+(?:${adv}\\s+){0,2}(?:to\\s+(?:${adv}\\s+){0,2})?(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\\s+${issueRefTok}\\b`,
               'i'
             );
+            const advNoOnly = '(?:currently|presently|still|now|yet|fully|completely|entirely|actually|really|directly|necessarily|alone|automatically|quite|even|properly|reliably|consistently|strictly|truly|intentionally|ever|always|immediately|merely|simply|here|itself)';
+            const pairedAdditivePrefixRe = new RegExp(`\\bnot\\s+only\\s+(?:${advNoOnly}\\s+){0,2}$`, 'i');
+            const pairedAdditiveSuffixRe = /(?:,?\s*\bbut\b(?:\s+[^.;!?]{0,80})?\balso\b|,\s*[^.;!?]{0,40}\balso\b)/i;
             const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\s+(?:(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#)|#)(\d+)\b/gi;
             const issueSet = new Set();
             for (const paragraph of proseParagraphs) {
@@ -806,16 +809,19 @@ jobs:
                   tokenizedPrefix.lastIndexOf('?')
                 );
                 const prefix = clauseSep >= 0 ? tokenizedPrefix.slice(clauseSep + 1) : tokenizedPrefix;
-                if (negationRe.test(prefix)) continue;
-                if (commaSeriesNegationRe.test(prefix)) {
-                  const rawSuffix = paragraph.slice(match.index + match[0].length, match.index + match[0].length + 240);
-                  const tokenizedSuffix = rawSuffix.replace(
-                    /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
-                    '#$1'
-                  );
-                  const suffixEnd = tokenizedSuffix.search(/[.;!?]/);
-                  const sentenceSuffix = suffixEnd >= 0 ? tokenizedSuffix.slice(0, suffixEnd) : tokenizedSuffix;
-                  if (trailingOrSeriesRe.test(sentenceSuffix)) continue;
+                const rawSuffix = paragraph.slice(match.index + match[0].length, match.index + match[0].length + 240);
+                const tokenizedSuffix = rawSuffix.replace(
+                  /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
+                  '#$1'
+                );
+                const suffixEnd = tokenizedSuffix.search(/[.;!?]/);
+                const sentenceSuffix = suffixEnd >= 0 ? tokenizedSuffix.slice(0, suffixEnd) : tokenizedSuffix;
+                // B21-18: Handle affirmative paired additive clauses (`not only fixes #12 but also resolves #13`)
+                // within the same sentence BEFORE applying the generic negation filter!
+                const isPairedAdditive = pairedAdditivePrefixRe.test(prefix) && pairedAdditiveSuffixRe.test(sentenceSuffix);
+                if (!isPairedAdditive) {
+                  if (negationRe.test(prefix)) continue;
+                  if (commaSeriesNegationRe.test(prefix) && trailingOrSeriesRe.test(sentenceSuffix)) continue;
                 }
                 const num = parseInt(match[1], 10);
                 if (num > 0) issueSet.add(num);

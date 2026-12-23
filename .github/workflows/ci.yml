@@ -138,7 +138,8 @@ jobs:
             scripts/tests/round17-scripts-hardening.test.py \
             scripts/tests/round18-scripts-hardening.test.py \
             scripts/tests/round19-scripts-hardening.test.py \
-            scripts/tests/round20-scripts-hardening.test.py
+            scripts/tests/round20-scripts-hardening.test.py \
+            scripts/tests/round21-scripts-hardening.test.py
           do
             run_py_suite "$suite" python3
           done

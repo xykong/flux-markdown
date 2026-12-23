@@ -2044,21 +2044,28 @@ on_signal() {
 }
 
 is_committed_txn_for_this_run() {
+    # B21-01 (P1): Gate EXIT-time journal inspection/retirement strictly on BOTH held locks,
+    # non-empty staging identity belonging to THIS run, and supported schema version (1 or 2).
+    [ "${LOCK_ACQUIRED:-false}" = true ] && [ "${QL_USER_LOCK_ACQUIRED:-false}" = true ] || return 1
+    [ -n "${STAGED_OBJECT_ID:-}" ] && [ -n "${STAGE_DIR:-}" ] || return 1
     [ -n "${TXN_FILE:-}" ] && [ -f "$TXN_FILE" ] && [ ! -L "$TXN_FILE" ] || return 1
     python3 - "$TXN_FILE" "${TARGET_APP:-}" "${STAGED_OBJECT_ID:-}" "${STAGE_DIR:-}" <<'PY_CHK_COMMIT' 2>/dev/null
 import json, sys
 from pathlib import Path
 txn_p, target_app, staged_id, stage_dir = sys.argv[1:5]
+if not staged_id or not stage_dir:
+    raise SystemExit(1)
 rec = json.loads(Path(txn_p).read_text(encoding="utf-8"))
 if not isinstance(rec, dict):
+    raise SystemExit(1)
+sv = rec.get("schema_version")
+if sv is not None and (isinstance(sv, bool) or not isinstance(sv, int) or sv not in (1, 2)):
     raise SystemExit(1)
 if rec.get("writer") != "dev" or rec.get("phase") != "committed":
     raise SystemExit(1)
 if rec.get("target") != target_app:
     raise SystemExit(1)
-if staged_id and rec.get("staged_id") != staged_id:
-    raise SystemExit(1)
-if stage_dir and rec.get("stage_dir") and rec.get("stage_dir") != stage_dir:
+if rec.get("staged_id") != staged_id or rec.get("stage_dir") != stage_dir:
     raise SystemExit(1)
 raise SystemExit(0)
 PY_CHK_COMMIT
@@ -2119,6 +2126,25 @@ cleanup() {
             local rb_txn_active=false
             local rollback_slot="$STAGE_DIR/rollback-target.app"
             local prev_bak_id=""
+            local rb_uid
+            rb_uid=$(id -u)
+            local rb_backup_path="$STAGE_DIR/previous.app"
+            local rb_slot="$rollback_slot"
+            # B21-07 (P2): Compute pending Quick Look compensation flags from recorded write markers
+            # and verified backup INDEPENDENTLY of target occupancy so missing targets never drop them!
+            if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
+                rb_prefs_pending=true
+            fi
+            if [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
+                rb_elec_pending=true
+            fi
+            if [ -d "$STAGE_DIR/previous.app" ] && [ ! -L "$STAGE_DIR/previous.app" ]; then
+                local init_prev_bak_id=""
+                init_prev_bak_id=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
+                if [ -n "$INITIAL_TARGET_ID" ] && [ "$init_prev_bak_id" = "$INITIAL_TARGET_ID" ] && validate_flux_bundle_at_path "$STAGE_DIR/previous.app" && [ -d "$STAGE_DIR/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                    rb_rereg_pending=true
+                fi
+            fi
 
             if [ "$INITIAL_TARGET_STATE" = "present" ] && [ -n "$INITIAL_TARGET_ID" ] && [ -n "$STAGED_OBJECT_ID" ] && { [ -e "$STAGE_DIR/FluxMarkdown.app" ] || [ -L "$STAGE_DIR/FluxMarkdown.app" ]; }; then
                 local ms_target_id="" ms_staged_id="" ms_prev_id=""
@@ -2196,8 +2222,6 @@ PY_CLEANUP_MIDSWAP_REV
                         can_restore_previous=false
                         echo "❌ Previous target backup $STAGE_DIR/previous.app is missing while rolling back upgrade; preserving $TARGET_APP and $TXN_FILE untouched." >&2
                     fi
-                    local rb_uid
-                    rb_uid=$(id -u)
                     if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
                         rb_prefs_pending=true
                     fi
@@ -2207,17 +2231,25 @@ PY_CLEANUP_MIDSWAP_REV
                     if [ "$has_prev_backup" = true ] && [ -d "$STAGE_DIR/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
                         rb_rereg_pending=true
                     fi
-                    local rb_backup_path="$STAGE_DIR/previous.app"
-                    local rb_slot="$rollback_slot"
 
+                    local allow_swap_rollback=true
                     if [ "$backup_mismatch_detected" != true ] && [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
                         if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
+                            # B21-06 (P2): Require verified pre-swap rollback checkpoint whenever pending
+                            # work exists; abort swap and preserve install journal + both bundles on failure!
                             if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
                                 "$rb_backup_path" "$INITIAL_TARGET_ID" "$rb_slot" "$STAGED_OBJECT_ID" \
                                 "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid"; then
                                 rb_txn_active=true
+                            else
+                                allow_swap_rollback=false
+                                keep_stage=true
+                                can_restore_previous=false
+                                echo "❌ Could not persist rollback checkpoint $TXN_FILE before reverse swap; leaving installed bundle at $TARGET_APP and previous backup preserved at $STAGE_DIR/previous.app." >&2
                             fi
                         fi
+                    fi
+                    if [ "$allow_swap_rollback" = true ] && [ "$backup_mismatch_detected" != true ] && [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
                         local rb_swap_rc=0
                         python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" "$INITIAL_TARGET_ID" "$STAGED_OBJECT_ID" <<'PY_ROLLBACK_SWAP' || rb_swap_rc=$?
 import ctypes, os, sys
@@ -2281,7 +2313,7 @@ PY_ROLLBACK_SWAP
                             fi
                         fi
                     fi
-                    if [ "$restored_by_swap" != true ] && [ "$backup_mismatch_detected" != true ] && [ "$rb_swap_mismatch" != true ]; then
+                    if [ "$allow_swap_rollback" = true ] && [ "$restored_by_swap" != true ] && [ "$backup_mismatch_detected" != true ] && [ "$rb_swap_mismatch" != true ]; then
                         local allow_fallback_isolate=true
                         if [ "$has_prev_backup" = true ]; then
                             # B16-02: Require verified rollback-phase TXN write BEFORE moving TARGET_APP on fallback volumes!
@@ -2352,7 +2384,23 @@ PY_RESTORE_INTERVENING
                         backup_mismatch_detected=true
                         keep_stage=true
                         echo "❌ Refusing exclusive restore of $STAGE_DIR/previous.app: identity (${prev_id:-invalid}) does not match pinned original target ID (${INITIAL_TARGET_ID:-empty}); preserving $STAGE_DIR and $TXN_FILE untouched." >&2
-                    elif python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_RESTORE_EXCL'
+                    else
+                        local allow_excl_restore=true
+                        # B21-07 (P2): Persist pending Quick Look / re-registration rollback checkpoint
+                        # BEFORE exclusive restore when target was absent so interruption never loses it!
+                        if [ "${rb_txn_active:-false}" != true ] && { [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; }; then
+                            if write_rollback_txn_verified "true" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                                "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                                "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid"; then
+                                rb_txn_active=true
+                            else
+                                allow_excl_restore=false
+                                keep_stage=true
+                                echo "❌ Could not persist rollback checkpoint $TXN_FILE before exclusive restore; preserving $STAGE_DIR/previous.app and $TXN_FILE untouched." >&2
+                            fi
+                        fi
+                        if [ "$allow_excl_restore" = true ]; then
+                            if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_RESTORE_EXCL'
 import ctypes, os, sys
 AT_FDCWD = -2
 RENAME_EXCL = 0x00000004
@@ -2365,25 +2413,27 @@ if rc != 0:
     sys.stderr.write(f"⚠️  Atomic exclusive restore of {sys.argv[2]} failed ({os.strerror(err)}, errno={err}).\n")
     raise SystemExit(1)
 PY_RESTORE_EXCL
-                    then
-                        restored_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
-                        if [ -n "$INITIAL_TARGET_ID" ] && [ "$restored_id" = "$INITIAL_TARGET_ID" ]; then
-                            if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
-                                write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
-                                    "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
-                                    "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$(id -u)" && rb_txn_active=true || true
+                            then
+                                restored_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+                                if [ -n "$INITIAL_TARGET_ID" ] && [ "$restored_id" = "$INITIAL_TARGET_ID" ]; then
+                                    if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
+                                        write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                                            "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                                            "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" && rb_txn_active=true || true
+                                    else
+                                        rm -f "$TXN_FILE" || true
+                                        rb_txn_active=false
+                                    fi
+                                    previous_restored_on_disk=true
+                                else
+                                    keep_stage=true
+                                    echo "⚠️  Restored $TARGET_APP identity mismatch ($restored_id != $INITIAL_TARGET_ID)." >&2
+                                fi
                             else
-                                rm -f "$TXN_FILE" || true
-                                rb_txn_active=false
+                                keep_stage=true
+                                echo "❌ Installation failed and automatic restore failed; previous app preserved at $STAGE_DIR/previous.app" >&2
                             fi
-                            previous_restored_on_disk=true
-                        else
-                            keep_stage=true
-                            echo "⚠️  Restored $TARGET_APP identity mismatch ($restored_id != $INITIAL_TARGET_ID)." >&2
                         fi
-                    else
-                        keep_stage=true
-                        echo "❌ Installation failed and automatic restore failed; previous app preserved at $STAGE_DIR/previous.app" >&2
                     fi
                 else
                     keep_stage=true
@@ -2486,7 +2536,22 @@ PY_RESTORE_EXCL
             fi
             if [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ] || [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
                 if [ "$bundle_restored_on_disk" = true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ]; then
-                    rm -f "$TXN_FILE" || true
+                    # B21-02 (P1): Persist and read back a terminal rollback record (all pending bits false)
+                    # BEFORE removing recovery inputs or attempting final journal unlink; retain recovery
+                    # inputs if terminal persistence fails so the next run can always recover cleanly!
+                    if [ -e "$TXN_FILE" ] || [ -L "$TXN_FILE" ]; then
+                        if write_rollback_txn_verified "false" "false" "false" "false" \
+                            "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                            "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" "$INITIAL_TARGET_STATE" \
+                            "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app"; then
+                            if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ]; then
+                                rm -f "$TXN_FILE" || true
+                            fi
+                        else
+                            keep_stage=true
+                            echo "❌ Failed to persist terminal rollback completion record $TXN_FILE; retaining recovery inputs in $STAGE_DIR." >&2
+                        fi
+                    fi
                 else
                     keep_stage=true
                     # B20-04: Preserve both backup and staged paths (and resolve actual backup location

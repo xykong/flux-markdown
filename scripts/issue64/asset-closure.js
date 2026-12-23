@@ -2,9 +2,11 @@
 // This checks executable resource closure, not visual correctness of every glyph.
 const input = JSON.parse(source);
 if (!input.modules.length) throw new Error('No dynamic mathematical modules enumerated');
+const loadedModuleFiles = [];
 for (const file of input.modules) {
     try {
         await import(new URL(file, document.baseURI).href);
+        loadedModuleFiles.push(file);
     } catch (err) {
         const payload = JSON.stringify({
             stage: 'module-import',
@@ -21,4 +23,4 @@ const root = document.getElementById('markdown-preview');
 if (root.querySelector('.math-error') || !root.querySelector('mjx-container svg path')) {
     throw new Error('Mathematical rendering failed after complete glyph module import');
 }
-return {loadedModules:input.modules.length, renderedAfterImports:true};
+return {loadedModules:loadedModuleFiles.length, loadedModuleFiles, renderedAfterImports:true};

@@ -179,7 +179,7 @@ class LifecycleTests(unittest.TestCase):
             proc=subprocess.Popen(self.command(p,a,'60'),stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,start_new_session=True)
             try:
                 deadline=time.time()+10
-                while not any('installedCopyEnabled' in f.read_text() for f in p.glob('flux-quicklook-session.*/raw/baseline.txt')) and time.time()<deadline:time.sleep(.05)
+                while not any('baseline exit=0' in f.read_text() for f in p.glob('flux-quicklook-session.*/shareable/collection-health.txt')) and time.time()<deadline:time.sleep(.05)
                 # Deliver SIGINT to the session process group (just like terminal Ctrl+C) so macOS bash 3.2
                 # WCE does not drop the INT trap when a foreground child is executing.
                 os.killpg(proc.pid, signal.SIGINT);out,err=proc.communicate(timeout=10)

@@ -1000,6 +1000,14 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('This patch could not fix #42. It resolves #43.'), [43]);
   assert.deepEqual(await runBody('This change wouldn’t close #42; it fixes #43.'), [43]);
   assert.deepEqual(await runBody("This PR hasn't resolved #42, but it closes #43."), [43]);
+
+  // B21-18: Affirmative paired additive clauses ("not only fixes #12 but also resolves #13") must
+  // label BOTH issues, while genuine negatives and sentence-separated clauses stay distinct!
+  assert.deepEqual(await runBody('This not only fixes #12 but also resolves #13.'), [12, 13]);
+  assert.deepEqual(await runBody('This PR not only closes #12, it also fixes #13.'), [12, 13]);
+  assert.deepEqual(await runBody('This does not fix #12. It also resolves #13.'), [13]);
+  assert.deepEqual(await runBody('This does not only fix #12, wait no: does not fix #14 or resolve #15.'), []);
+  assert.deepEqual(await runBody('Not only does this fix #21 but it also resolves #22.'), [21, 22]);
 });
 
 test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {

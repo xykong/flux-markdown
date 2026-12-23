@@ -973,8 +973,14 @@ exit 1
         new_item = (
             '    <item>\n'
             '      <title>Version 1.1.2</title>\n'
+            '      <link>https://github.com/xykong/flux-markdown/releases/tag/v1.1.2</link>\n'
+            '      <pubDate>Tue, 22 Dec 2026 00:00:00 +0000</pubDate>\n'
+            '      <description><![CDATA[<p>Release 1.1.2</p>]]></description>\n'
             '      <sparkle:version>2</sparkle:version>\n'
             '      <sparkle:shortVersionString>1.1.2</sparkle:shortVersionString>\n'
+            '      <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>\n'
+            '      <enclosure url="https://github.com/xykong/flux-markdown/releases/download/v1.1.2/FluxMarkdown-1.1.2.dmg" '
+            'sparkle:edSignature="SIG112" length="1024" type="application/octet-stream" />\n'
             '    </item>\n'
         )
         for first_op in ('prune', 'write'):

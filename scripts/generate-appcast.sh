@@ -109,6 +109,29 @@ if [ "$REQUIRE_PACKAGED_KEY" = "1" ] && [ "${SPARKLE_SKIP_KEY_VERIFY:-0}" = "1" 
     exit 1
 fi
 
+# B21-13: Validate digest output path BEFORE any mutation so it can never alias the appcast feed,
+# its lock file, the input DMG, changelog, or Info.plist!
+if [ -n "$OUTPUT_SHA256_FILE" ]; then
+    python3 - "$OUTPUT_SHA256_FILE" "$APPCAST_FILE" "${APPCAST_FILE}.lock" "$DMG_FILE" "${CHANGELOG_FILE_OVERRIDE:-}" "${PACKAGED_INFO_PLIST_OVERRIDE:-}" "$PROJECT_ROOT/CHANGELOG.md" "$PROJECT_ROOT/.version" <<'PY_CHECK_OUT_ALIAS'
+import os, sys
+
+out_raw = sys.argv[1]
+out_real = os.path.realpath(out_raw)
+protected = [
+    ("appcast feed", sys.argv[2]),
+    ("appcast lock", sys.argv[3]),
+    ("DMG input", sys.argv[4]),
+    ("changelog input", sys.argv[5]),
+    ("packaged Info.plist", sys.argv[6]),
+    ("CHANGELOG.md", sys.argv[7]),
+    (".version", sys.argv[8]),
+]
+for label, cand in protected:
+    if cand and out_real == os.path.realpath(cand):
+        sys.exit(f"❌ Refusing to write appcast digest to {out_raw!r}: path aliases protected {label} ({cand!r}).")
+PY_CHECK_OUT_ALIAS
+fi
+
 TMP_WORK=""
 DMG_MOUNT=""
 DMG_SNAPSHOT_DIR=""
@@ -496,6 +519,12 @@ if (
     and norm_desc == norm_expected
 ):
     if force_replace != "1" and out_sha_file:
+        # B21-13: Reject digest output aliasing the appcast feed or lock file BEFORE writing!
+        feed_real = os.path.realpath(str(appcast))
+        lock_real = os.path.realpath(str(appcast.parent / f'.{appcast.name}.lock'))
+        dest_real = os.path.realpath(out_sha_file)
+        if dest_real == feed_real or dest_real == lock_real:
+            sys.exit(f"❌ Refusing --output-sha256-file / APPCAST_DIGEST_OUT aliasing {dest_real}")
         dest = Path(out_sha_file)
         dest.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_name = tempfile.mkstemp(prefix=f'.{dest.name}.', suffix='.tmp', dir=str(dest.parent))

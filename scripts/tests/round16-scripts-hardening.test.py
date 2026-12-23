@@ -692,6 +692,24 @@ class Round16ScriptsHardeningTests(unittest.TestCase):
                 out_f.write_text(json.dumps(payload_obj), encoding='utf-8')
                 (tools / 'gh').write_text(
                     f'#!/bin/bash\n'
+                    f'if [ "$1" = "pr" ] && [ "$2" = "view" ]; then\n'
+                    f'  python3 - "{out_f}" <<\'PY_VIEW\'\n'
+                    f'import json, pathlib, sys\n'
+                    f'pages = json.loads(pathlib.Path(sys.argv[1]).read_text())\n'
+                    f'prs = [p for page in pages for p in (page if isinstance(page, list) else [page]) if isinstance(p, dict)]\n'
+                    f'pr = prs[0]\n'
+                    f'print(json.dumps({{\n'
+                    f'  "number": pr["number"],\n'
+                    f'  "url": pr.get("html_url") or pr.get("url"),\n'
+                    f'  "state": "OPEN",\n'
+                    f'  "baseRefName": (pr.get("base") or {{}}).get("ref") or pr.get("baseRefName"),\n'
+                    f'  "headRefName": (pr.get("head") or {{}}).get("ref") or pr.get("headRefName"),\n'
+                    f'  "headRefOid": (pr.get("head") or {{}}).get("sha") or pr.get("headRefOid"),\n'
+                    f'  "headRepositoryOwner": {{"login": ((pr.get("head") or {{}}).get("user") or {{}}).get("login") or ""}},\n'
+                    f'}}))\n'
+                    f'PY_VIEW\n'
+                    f'  exit 0\n'
+                    f'fi\n'
                     f'[ "$1" = "api" ] || {{ echo "expected gh api" >&2; exit 2; }}\n'
                     f'[[ " $* " == *"--paginate"* ]] && [[ " $* " == *"--slurp"* ]] || {{ echo "missing paginate/slurp" >&2; exit 2; }}\n'
                     f'[[ " $* " == *"repos/Homebrew/homebrew-cask/pulls?state=open&head=xykong%3Aadd-flux-markdown-1.2.3&per_page=100"* ]] || {{ echo "bad query: $*" >&2; exit 2; }}\n'
@@ -773,9 +791,13 @@ class Round16ScriptsHardeningTests(unittest.TestCase):
                 '            <description><![CDATA[<p>fixed</p>]]></description>\n'
                 '        </item>\n'
             )
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k != 'APPCAST_DIGEST_OUT' and not k.startswith('FLUX_TEST_APPCAST_')
+            }
             r1 = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), str(appcast), '1.2.3'],
-                input=new_item, text=True, capture_output=True, timeout=10,
+                input=new_item, env=clean_env, text=True, capture_output=True, timeout=10,
             )
             self.assertEqual(r1.returncode, 0, r1.stderr)
             out1 = appcast.read_text(encoding='utf-8')
@@ -784,7 +806,7 @@ class Round16ScriptsHardeningTests(unittest.TestCase):
             # Second run is strictly idempotent!
             r2 = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), str(appcast), '1.2.3'],
-                input=new_item, text=True, capture_output=True, timeout=10,
+                input=new_item, env=clean_env, text=True, capture_output=True, timeout=10,
             )
             self.assertEqual(r2.returncode, 0, r2.stderr)
             self.assertEqual(appcast.read_text(encoding='utf-8').count('<item>'), 1)

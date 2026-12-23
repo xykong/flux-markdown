@@ -382,6 +382,67 @@ if base != "master" or not re.fullmatch(r"[0-9a-f]{40}", head_oid):
 print(f"{url}\t{num}\t{base}\t{head_oid}")
 PY_OPEN_PR
 )
+# B21-17: Shared live PR readback verifier used after BOTH existing-PR reuse AND fresh PR creation
+# so a fork branch or PR head moving between lookup and creation/announcement is NEVER reported as success!
+verify_live_homebrew_pr_readback() {
+    local pr_num="$1" expected_oid="$2" known_url="${3:-}"
+    if ! [[ "$pr_num" =~ ^[0-9]+$ ]] || [ "$pr_num" -le 0 ]; then
+        echo "❌ Unresolved Homebrew PR verification: could not determine numeric PR number from '${known_url:-<empty>}'; inspect manually without creating a duplicate PR." >&2
+        return 1
+    fi
+    local pr_view_out="" pr_view_rc=0
+    pr_view_out=$(gh pr view "$pr_num" --repo Homebrew/homebrew-cask \
+        --json number,url,state,baseRefName,headRefName,headRefOid,headRepositoryOwner) || pr_view_rc=$?
+    if [ "$pr_view_rc" -ne 0 ]; then
+        echo "❌ Unresolved Homebrew PR verification: failed to read back PR #$pr_num (${known_url:-https://github.com/Homebrew/homebrew-cask/pull/$pr_num}) (gh exit=$pr_view_rc); inspect manually without creating a duplicate PR." >&2
+        return 1
+    fi
+    python3 - "$pr_view_out" "$pr_num" "$expected_oid" "$GITHUB_USER" "$BRANCH" "$known_url" <<'PY_VERIFY_LIVE_PR'
+import json, re, sys
+
+raw, expected_num_s, expected_oid, expected_owner, expected_branch, known_url = sys.argv[1:7]
+expected_num = int(expected_num_s)
+try:
+    pr = json.loads(raw)
+except Exception as exc:
+    sys.exit(
+        f"❌ Unresolved Homebrew PR #{expected_num} ({known_url or f'https://github.com/Homebrew/homebrew-cask/pull/{expected_num}'}): "
+        f"malformed gh pr view JSON ({exc}); inspect manually without creating a duplicate PR."
+    )
+if not isinstance(pr, dict):
+    sys.exit(f"❌ Unresolved Homebrew PR #{expected_num}: unexpected gh pr view response shape; inspect manually.")
+
+url = str(pr.get("url") or known_url or f"https://github.com/Homebrew/homebrew-cask/pull/{expected_num}").strip()
+num = pr.get("number")
+state = str(pr.get("state") or "").strip().upper()
+base = str(pr.get("baseRefName") or "").strip()
+head_ref = str(pr.get("headRefName") or "").strip()
+head_oid = str(pr.get("headRefOid") or "").strip()
+owner_obj = pr.get("headRepositoryOwner")
+head_owner = str(owner_obj.get("login") if isinstance(owner_obj, dict) else (owner_obj or "")).strip()
+
+problems = []
+if num is not None and num != expected_num:
+    problems.append(f"number={num!r} (expected {expected_num})")
+if state != "OPEN":
+    problems.append(f"state={state!r} (expected 'OPEN')")
+if base != "master":
+    problems.append(f"baseRefName={base!r} (expected 'master')")
+if head_ref != expected_branch:
+    problems.append(f"headRefName={head_ref!r} (expected {expected_branch!r})")
+if head_owner.lower() != expected_owner.lower():
+    problems.append(f"headRepositoryOwner={head_owner!r} (expected {expected_owner!r})")
+if not re.fullmatch(r"[0-9a-f]{40}", head_oid) or head_oid != expected_oid:
+    problems.append(f"headRefOid={head_oid!r} (expected verified commit {expected_oid!r})")
+
+if problems:
+    sys.exit(
+        f"❌ Unresolved Homebrew PR {url}: live readback disagrees with verified submission "
+        f"({'; '.join(problems)}). Inspect or update that existing PR manually without creating a duplicate PR."
+    )
+PY_VERIFY_LIVE_PR
+}
+
 if [ -n "$EXISTING_PR_META" ]; then
     IFS=$'\t' read -r EXISTING_PR_URL EXISTING_PR_NUM EXISTING_PR_BASE EXISTING_PR_HEAD_OID <<< "$EXISTING_PR_META"
     if [ "$EXISTING_PR_BASE" != "master" ] || ! [[ "$EXISTING_PR_HEAD_OID" =~ ^[0-9a-f]{40}$ ]]; then
@@ -418,6 +479,9 @@ if [ -n "$EXISTING_PR_META" ]; then
         echo "❌ Open Homebrew PR $EXISTING_PR_URL (head $EXISTING_PR_HEAD_OID) differs from the freshly verified frozen cask; update or close that PR manually." >&2
         exit 1
     fi
+    # B21-17: Re-read live PR state by number right before announcing reuse so a concurrent push
+    # to the open PR while its earlier snapshot was verified is caught!
+    verify_live_homebrew_pr_readback "$EXISTING_PR_NUM" "$EXISTING_PR_HEAD_OID" "$EXISTING_PR_URL"
     echo "✅ Open Homebrew PR already exists and matches frozen cask (${GITHUB_USER}:${BRANCH}, head ${EXISTING_PR_HEAD_OID:0:12}): $EXISTING_PR_URL"
     exit 0
 fi
@@ -560,8 +624,18 @@ PR_URL=$(gh pr create \
 **About:**
 FluxMarkdown is a native macOS Markdown Quick Look extension and standalone document viewer supporting GitHub Flavored Markdown, Mermaid, Graphviz, Vega-Lite, Typst, MathJax/KaTeX math, syntax highlighting, table of contents, and PDF/HTML export.")
 
+# B21-17: Extract the created PR number and read back its live state/base/owner/branch/headRefOid
+# BEFORE reporting success so a fork branch advance between lookup and creation is caught!
+CREATED_PR_URL=$(printf '%s\n' "$PR_URL" | grep -Eo 'https://github\.com/Homebrew/homebrew-cask/pull/[0-9]+' | tail -n 1 || true)
+CREATED_PR_NUM="${CREATED_PR_URL##*/}"
+if [ -z "$CREATED_PR_URL" ] || ! [[ "$CREATED_PR_NUM" =~ ^[0-9]+$ ]]; then
+    echo "❌ Unresolved Homebrew PR creation: could not parse PR URL/number from gh pr create output ('$PR_URL'); inspect manually without creating a duplicate PR." >&2
+    exit 1
+fi
+verify_live_homebrew_pr_readback "$CREATED_PR_NUM" "$VERIFIED_PR_OID" "$CREATED_PR_URL"
+
 echo ""
-echo "🎉 PR created: $PR_URL"
+echo "🎉 PR created: $CREATED_PR_URL"
 echo ""
 echo "📝 Temp work dir: $WORK_DIR/homebrew-cask"
 printf '   Cleanup: rm -rf %q\n' "$WORK_DIR"

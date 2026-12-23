@@ -44,7 +44,16 @@ src_files = [
     'Sources/Shared/MarkdownImageDataCollector.swift',
     'Sources/Shared/BoundedFileReader.swift',
     'web-renderer/vite.config.ts',
+    'docs/research/issue64/manifest.json',
+    'docs/research/issue64/math-cases.json',
 ]
+# B21-23: Freeze and hash the declared Issue 64 fixture manifest files at start so start-to-end
+# pin verification covers the fixture attachments as well as the validation scripts!
+fixture_manifest = json.loads(Path('docs/research/issue64/manifest.json').read_text(encoding='utf-8'))
+for fentry in fixture_manifest.get('files', []):
+    rel_fixture = (Path('Tests/fixtures/issues/64') / fentry['path']).as_posix()
+    if rel_fixture not in src_files:
+        src_files.append(rel_fixture)
 # B17-06: Also freeze and hash upstream MathJax dynamic SVG glyph modules AND web-renderer/public/licenses
 # inside frozen-validation/web-renderer so the copied asset-closure.py validates against pinned inputs!
 dynamic_glyph_dir = Path('web-renderer/node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic')
@@ -90,23 +99,42 @@ pinned = {
 }
 (out / 'start-pin.json').write_text(json.dumps(pinned, sort_keys=True, indent=2) + '\n', encoding='utf-8')
 PY_PIN
-python3 - "$ISSUE64_RUN" <<'PY'
+python3 - "$ISSUE64_RUN" "$FROZEN_VALIDATION_DIR" <<'PY'
 from pathlib import Path
 import json, hashlib, base64, sys
-root=Path.cwd(); out=Path(sys.argv[1]); fixture=root/'Tests/fixtures/issues/64'
-manifest=json.loads((root/'docs/research/issue64/manifest.json').read_text())
+out=Path(sys.argv[1]); frozen=Path(sys.argv[2]); fixture=frozen/'Tests/fixtures/issues/64'
+# B21-23: Read and verify every declared fixture attachment ONCE from the frozen start snapshot,
+# require all consumed attachment paths to be declared in manifest.json, build input.json
+# exclusively from those retained verified bytes (zero second file open!), and record digests!
+manifest_bytes=(frozen/'docs/research/issue64/manifest.json').read_bytes()
+cases_bytes=(frozen/'docs/research/issue64/math-cases.json').read_bytes()
+manifest=json.loads(manifest_bytes.decode('utf-8'))
+verified_bytes={}
 for entry in manifest['files']:
-    data=(fixture/entry['path']).read_bytes()
+    rel=entry['path']
+    data=(fixture/rel).read_bytes()
     if len(data)!=entry['bytes'] or hashlib.sha256(data).hexdigest()!=entry['sha256']:
-        raise SystemExit(f"Fixture checksum/size mismatch: {entry['path']}")
-original=(fixture/'markdown-preview-test.md').read_text()
-cases=json.loads((root/'docs/research/issue64/math-cases.json').read_text())
+        raise SystemExit(f"Fixture checksum/size mismatch: {rel}")
+    verified_bytes[rel]=data
+required_attachments=('markdown-preview-test.md','markdown-preview-test-assets/sample.svg')
+for req in required_attachments:
+    if req not in verified_bytes:
+        raise SystemExit(f"Consumed attachment missing from docs/research/issue64/manifest.json: {req}")
+original=verified_bytes['markdown-preview-test.md'].decode('utf-8')
+cases=json.loads(cases_bytes.decode('utf-8'))
 section=original[original.index('## 10 ·'):original.index('<a id="diagrams">')]
 valid='\n'.join(line for line in section.splitlines() if 'unknownMarkdownPreviewCommand' not in line)
 valid=next(c['tex'] for c in cases if c['id']=='M13')+'\n\n'+valid
-svg=base64.b64encode((fixture/'markdown-preview-test-assets/sample.svg').read_bytes()).decode()
+svg=base64.b64encode(verified_bytes['markdown-preview-test-assets/sample.svg']).decode('ascii')
 payload={'original':original,'valid':valid,'invalid':r'$\unknownMarkdownPreviewCommand{x}$','imageData':{'markdown-preview-test-assets/sample.svg':'data:image/svg+xml;base64,'+svg}}
-(out/'input.json').write_text(json.dumps(payload))
+payload_text=json.dumps(payload,sort_keys=True)
+(out/'input.json').write_text(payload_text,encoding='utf-8')
+(out/'input-pin.json').write_text(json.dumps({
+    'fixtureManifestSha256':hashlib.sha256(manifest_bytes).hexdigest(),
+    'mathCasesSha256':hashlib.sha256(cases_bytes).hexdigest(),
+    'inputPayloadSha256':hashlib.sha256(payload_text.encode('utf-8')).hexdigest(),
+    'verifiedAttachments':{k:hashlib.sha256(v).hexdigest() for k,v in sorted(verified_bytes.items())},
+},sort_keys=True,indent=2)+'\n',encoding='utf-8')
 PY
 npm run --prefix web-renderer build > "$ISSUE64_RUN/build.log" 2>&1
 # B15-30: Freeze a private immutable snapshot of web-renderer/dist ONCE after build and pass THAT
@@ -180,8 +208,9 @@ for ISSUE64_WIDTH in 320 600 960; do
         done
     done
 done
-# B18-04: Validate explicit 12 case files and publish summary atomically outside the case directory.
-python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/verify-math-layout-matrix.py" --output "$ISSUE64_RUN/layout-matrix-verification.json" "${ISSUE64_LAYOUT_CASE_FILES[@]}"
+# B18-04 & B21-24: Validate explicit 12 case files and publish BOTH summary AND one atomic verified
+# bundle containing the exact validated rows + summary so report.json cannot diverge from certified cases!
+python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/verify-math-layout-matrix.py" --output "$ISSUE64_RUN/layout-matrix-verification.json" --bundle-output "$ISSUE64_RUN/layout-matrix-bundle.json" "${ISSUE64_LAYOUT_CASE_FILES[@]}"
 python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" --renderer-dir "$FROZEN_VALIDATION_DIR/web-renderer" "$FROZEN_DIST" > "$ISSUE64_RUN/asset-closure.json"
 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 60 > "$ISSUE64_RUN/asset-runtime.json" 2> "$ISSUE64_RUN/asset-runtime.log"
 python3 - "$ISSUE64_RUN" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" "$FROZEN_VALIDATION_DIR/web-renderer" <<'PY'
@@ -251,23 +280,46 @@ csp='<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; s
 (out/'production-summary.json').write_text(json.dumps(result,indent=2)+'\n')
 PY
 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/offline.html' "$ISSUE64_RUN" "$FROZEN_VALIDATION_DIR/scripts/issue64/offline-export.js" "$ISSUE64_RUN/input.json" 30 > "$ISSUE64_RUN/offline.json" 2> "$ISSUE64_RUN/offline.log"
-python3 - "$ISSUE64_RUN" "$FROZEN_DIST" <<'PY'
+python3 - "$ISSUE64_RUN" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR" <<'PY'
 from pathlib import Path
-import json,sys,subprocess,hashlib
-out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2])
+import importlib.util,json,sys,subprocess,hashlib
+out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2]);frozen_val=Path(sys.argv[3])
 if 'CSP ' in (out/'offline.log').read_text():
     raise SystemExit('Offline export requested blocked resources')
 start_pin=json.loads((out/'start-pin.json').read_text(encoding='utf-8'))
 dist_pin=json.loads((out/'frozen-dist-pin.json').read_text(encoding='utf-8'))
-report={'sourceCommit':start_pin['startCommit'],'startCommit':start_pin['startCommit'],'platform':subprocess.check_output(['sw_vers','-productVersion'],text=True).strip(),'architecture':subprocess.check_output(['uname','-m'],text=True).strip(),'bundleIndexSha256':dist_pin['bundleIndexSha256'],'frozenBundleTreeSha256':dist_pin['treeDigest'],'production':json.loads((out/'production-summary.json').read_text()),'offline':json.loads((out/'offline.json').read_text()),'notCovered':['actual selected App/QuickLook/Finder UI','VoiceOver speech','PDF visual inspection','memory acceptance','independent reviewer sign-off']}
-report['assetClosure']={'static':json.loads((out/'asset-closure.json').read_text()),'native':json.loads((out/'asset-runtime.json').read_text()),'missingGlyphDetected':{'static':True,'native':True,'module':(out/'missing-glyph-path.txt').read_text(encoding='utf-8').strip()}}
+input_pin=json.loads((out/'input-pin.json').read_text(encoding='utf-8'))
+# B21-23: Confirm input.json bytes still match the retained-bytes payload digest before reporting.
+if hashlib.sha256((out/'input.json').read_bytes()).hexdigest()!=input_pin['inputPayloadSha256']:
+    raise SystemExit('input.json changed after verified corpus generation')
+# B21-28: Verify native asset-closure probe imported EVERY module declared by the static closure
+# check (covering all 40 mandatory MathJax dynamic glyph modules)!
+static_closure=json.loads((out/'asset-closure.json').read_text(encoding='utf-8'))
+native_closure=json.loads((out/'asset-runtime.json').read_text(encoding='utf-8'))
+expected_modules=static_closure.get('modules') or []
+loaded_modules=native_closure.get('loadedModuleFiles')
+if len(expected_modules)<40 or not isinstance(loaded_modules,list) or set(loaded_modules)!=set(expected_modules) or native_closure.get('loadedModules')!=len(expected_modules):
+    raise SystemExit(
+        f"Native asset-closure import set disagrees with static closure inventory "
+        f"(expected {len(expected_modules)} modules, native loaded={native_closure.get('loadedModules')})"
+    )
+# B21-24: Load BOTH mathLayout rows AND mathLayoutMatrix summary from the single atomic verified
+# bundle AND re-validate the exact in-memory rows before writing report.json!
+layout_bundle=json.loads((out/'layout-matrix-bundle.json').read_text(encoding='utf-8'))
+spec=importlib.util.spec_from_file_location('verify_math_layout_matrix',str(frozen_val/'scripts/issue64/verify-math-layout-matrix.py'))
+vmod=importlib.util.module_from_spec(spec); spec.loader.exec_module(vmod)
+in_memory_cases=layout_bundle['cases']
+revalidated_summary=vmod.validate_layout_matrix(in_memory_cases)
+if revalidated_summary!=layout_bundle['summary']:
+    raise SystemExit('Atomic layout-matrix bundle summary disagrees with in-memory revalidation')
+report={'sourceCommit':start_pin['startCommit'],'startCommit':start_pin['startCommit'],'platform':subprocess.check_output(['sw_vers','-productVersion'],text=True).strip(),'architecture':subprocess.check_output(['uname','-m'],text=True).strip(),'bundleIndexSha256':dist_pin['bundleIndexSha256'],'frozenBundleTreeSha256':dist_pin['treeDigest'],'fixtureManifestSha256':input_pin['fixtureManifestSha256'],'mathCasesSha256':input_pin['mathCasesSha256'],'inputPayloadSha256':input_pin['inputPayloadSha256'],'production':json.loads((out/'production-summary.json').read_text()),'offline':json.loads((out/'offline.json').read_text()),'notCovered':['actual selected App/QuickLook/Finder UI','VoiceOver speech','PDF visual inspection','memory acceptance','independent reviewer sign-off']}
+report['assetClosure']={'static':static_closure,'native':native_closure,'missingGlyphDetected':{'static':True,'native':True,'module':(out/'missing-glyph-path.txt').read_text(encoding='utf-8').strip()}}
 report['resourceFailure']=json.loads((out/'resource-failure.json').read_text())
 report['mathResourceBoundary']=json.loads((out/'math-resource-boundary.json').read_text())
 report['mathResourceBoundary']['sentinelResourceRequests']=(out/'math-resource-boundary.log').read_text().count('FORBIDDEN_MATH_RESOURCE_REQUEST')
 report['mathResourceHTTP']=json.loads((out/'http-resource-boundary/report.json').read_text())
-expected_layout_paths=[out/'layout-cases'/f'layout-{w}-{z}-{t}.json' for w in (320,600,960) for z in (1,2) for t in ('light','dark')]
-report['mathLayout']=[case for path in expected_layout_paths for case in json.loads(path.read_text())['cases']]
-report['mathLayoutMatrix']=json.loads((out/'layout-matrix-verification.json').read_text())
+report['mathLayout']=in_memory_cases
+report['mathLayoutMatrix']=revalidated_summary
 report['unverifiedOutOfScope']=[
     'macOS 11 runtime: waived per maintainer decision (2026-11-09)',
     'Intel (x86_64) hardware runtime: pending separate validation on an Intel device (required per AGENTS.md)',

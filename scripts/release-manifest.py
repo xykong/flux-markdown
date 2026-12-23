@@ -521,7 +521,21 @@ def main(argv=None) -> int:
         tag_commit = git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
         effective_target_commit = target_commit
         resolved_pf_commit = portfile_commit
-        if resolved_pf_commit is None:
+        if resolved_pf_commit is not None:
+            # B21-10: Apply the same preparation history and ancestry checks to explicit
+            # `--portfile-commit` verification inputs as the write and implicit paths
+            # (preserving the separately verified `--feed-base` recovery mode when given).
+            verify_post_tag_history(tag_commit, resolved_pf_commit, prep_only=True)
+            if feed_base is None:
+                head_bound = effective_target_commit or git_text('rev-parse', 'HEAD')
+                if subprocess.run(['git', 'merge-base', '--is-ancestor', resolved_pf_commit, head_bound]).returncode != 0:
+                    sys.exit(
+                        f'Explicit --portfile-commit {resolved_pf_commit[:12]} is not an ancestor of '
+                        f'target commit {head_bound[:12]}; refusing manifest verification'
+                    )
+                if effective_target_commit is None:
+                    effective_target_commit = head_bound
+        elif resolved_pf_commit is None:
             if feed_base is not None:
                 # B17-01: In --feed-only recovery after master moved past the prepared release,
                 # separate history verification (target_commit) from Portfile blob selection!

@@ -633,21 +633,45 @@ start_supervised_stream() {
     if (!$reaped) {
       kill("TERM", -$cpid); kill("TERM", $cpid);
       my $td = clock_gettime(CLOCK_MONOTONIC) + 1.0;
-      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
-        my $wp = waitpid($cpid, WNOHANG);
-        if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+      while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+        if (!$reaped) {
+          my $wp = waitpid($cpid, WNOHANG);
+          if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+        }
+        last if $reaped && !kill(0, -$cpid);
         sleep 0.05;
       }
       if (!$reaped || kill(0, -$cpid)) {
         kill("KILL", -$cpid); kill("KILL", $cpid);
         my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.5;
-        while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-          my $wp = waitpid($cpid, WNOHANG);
-          if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+        while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+          if (!$reaped) {
+            my $wp = waitpid($cpid, WNOHANG);
+            if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+          }
+          last if $reaped && !kill(0, -$cpid);
           sleep 0.05;
         }
       }
+      exit 125 if !$reaped || kill(0, -$cpid);
       exit 0;
+    }
+    # B21-19: Always check same-group descendants after leader exits early, draining with bounded
+    # TERM -> KILL waits and exiting 125 if cleanup cannot confirm group quiescence!
+    if (kill(0, -$cpid)) {
+      my $nat_dl = clock_gettime(CLOCK_MONOTONIC) + 0.15;
+      while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
+      if (kill(0, -$cpid)) {
+        kill("TERM", -$cpid);
+        my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+        while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
+      }
+      if (kill(0, -$cpid)) {
+        kill("KILL", -$cpid);
+        my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+        while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
+      }
+      exit 125 if kill(0, -$cpid);
     }
     exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
   ' -- "$stop_file" "$max_life_sec" "$out_file" "$@" &
@@ -773,14 +797,14 @@ drain_unresolved_captures() {
   done
   unresolved_captures=()
 }
-# B16-12: Launch each capture inside a parent-owned process-group supervisor that creates
-# its own child PGID from launch, enforces the monotonic deadline + file-size cap independently
-# of ps/pgrep, and stops & reaps -$cpid on deadline expiry or termination signal.
+# B16-12, B21-19, B21-20: Launch each capture inside a parent-owned process-group supervisor
+# receiving the exact pre-launch absolute CLOCK_MONOTONIC deadline, draining surviving descendants
+# after every leader exit, and marking late completions timed out consistently!
 _start_supervised_capture() {
-  local budget_ms=$1 fsize_blocks=$2 out_file=$3 err_file=$4 timeout_marker=$5
+  local deadline_ms=$1 fsize_blocks=$2 out_file=$3 err_file=$4 timeout_marker=$5
   shift 5
   /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
-    my ($budget_ms, $fsize_blocks, $out_file, $err_file, $timeout_marker, @cmd) = @ARGV;
+    my ($deadline_ms, $fsize_blocks, $out_file, $err_file, $timeout_marker, @cmd) = @ARGV;
     my $stop_req = 0;
     $SIG{TERM} = sub { $stop_req = 1; };
     $SIG{INT}  = sub { $stop_req = 1; };
@@ -799,7 +823,7 @@ _start_supervised_capture() {
       exit 127;
     }
     POSIX::setpgid($cpid, $cpid);
-    my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+    my $dl = $deadline_ms / 1000.0;
     my ($reaped, $st, $timed_out) = (0, 0, 0);
     while (!$reaped) {
       my $wp = waitpid($cpid, WNOHANG);
@@ -815,30 +839,54 @@ _start_supervised_capture() {
       }
       kill("TERM", -$cpid); kill("TERM", $cpid);
       my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
-      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
-        my $wp = waitpid($cpid, WNOHANG);
-        if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+      while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+        if (!$reaped) {
+          my $wp = waitpid($cpid, WNOHANG);
+          if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+        }
+        last if $reaped && !kill(0, -$cpid);
         sleep 0.02;
       }
       if (!$reaped || kill(0, -$cpid)) {
         kill("KILL", -$cpid); kill("KILL", $cpid);
         my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
-        while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-          my $wp = waitpid($cpid, WNOHANG);
-          if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+        while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+          if (!$reaped) {
+            my $wp = waitpid($cpid, WNOHANG);
+            if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+          }
+          last if $reaped && !kill(0, -$cpid);
           sleep 0.02;
         }
       }
+      exit 125 if !$reaped || kill(0, -$cpid);
       exit($timed_out ? 124 : 143);
     }
     if (kill(0, -$cpid)) {
-      kill("TERM", -$cpid);
-      my $gd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
-      while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $gd) { sleep 0.02; }
-      kill("KILL", -$cpid) if kill(0, -$cpid);
+      my $now = clock_gettime(CLOCK_MONOTONIC);
+      my $rem = $dl - $now;
+      my $nat_dl = $now + ($rem > 0 ? ($rem < 0.15 ? $rem : 0.15) : 0);
+      while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
+      if (kill(0, -$cpid)) {
+        kill("TERM", -$cpid);
+        my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+        while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
+      }
+      if (kill(0, -$cpid)) {
+        kill("KILL", -$cpid);
+        my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+        while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
+      }
+      exit 125 if kill(0, -$cpid);
+    }
+    if (clock_gettime(CLOCK_MONOTONIC) > $dl) {
+      if (defined $timeout_marker && length($timeout_marker)) {
+        if (open(my $tf, ">", $timeout_marker)) { close($tf); }
+      }
+      exit 124;
     }
     exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
-  ' -- "$budget_ms" "$fsize_blocks" "$out_file" "$err_file" "$timeout_marker" "$@" <&0 >/dev/null 2>&1 &
+  ' -- "$deadline_ms" "$fsize_blocks" "$out_file" "$err_file" "$timeout_marker" "$@" <&0 >/dev/null 2>&1 &
 }
 capture() {
   if [ "${IN_BASELINE:-0}" = 1 ] && [ -f "$raw/baseline.stop" ]; then
@@ -848,12 +896,12 @@ capture() {
   local budget_sec="${CAPTURE_BUDGET_SEC:-5}"
   shift
   self_pid=$(exec /bin/sh -c 'echo $PPID')
-  # B14-15 & B16-12: Start ONE CLOCK_MONOTONIC capture budget BEFORE launch AND supervise child PGID!
+  # B14-15, B16-12, B21-20: Start ONE CLOCK_MONOTONIC capture deadline BEFORE launch and pass it to supervisor!
   local cap_budget_ms cap_deadline_ms rem_ms id_budget_ms watch_sec wait_ms
   cap_budget_ms=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; print int($b * 1000);' "$budget_sec")
   cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
-  _start_supervised_capture "$cap_budget_ms" 32 "$raw/$label.txt" "" "$raw/$label.timeout" "$@"
+  _start_supervised_capture "$cap_deadline_ms" 32 "$raw/$label.txt" "" "$raw/$label.timeout" "$@"
   pid=$!
   active_capture_pid="$pid"
   local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
@@ -915,16 +963,18 @@ capture() {
     active_guard_pid=; active_guard_lstart=
   else
     # Process identity unavailable: never signal an unverified PID, while the supervisor owns and
-    # reaps its private child process group independently at the monotonic deadline (B7-29, B14-15, B16-12)!
+    # reaps its private child process group independently at the exact monotonic deadline (B7-29, B14-15, B16-12, B21-20)!
     rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
     wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1800 ))
     wait_bounded_ms "$pid" "$wait_ms" || :
+    local completed_ms
+    completed_ms=$(mono_now_ms)
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       status=124
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
       unresolved_captures+=("${pid}||${self_pid}|${label}")
-    elif [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+    elif [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
       status=124
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
@@ -956,7 +1006,7 @@ capture_stdout_only() {
   cap_budget_ms=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; print int($b * 1000);' "$budget_sec")
   cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
-  _start_supervised_capture "$cap_budget_ms" 32 "$raw/$label.txt" "$raw/$label.stderr" "$raw/$label.timeout" "$@"
+  _start_supervised_capture "$cap_deadline_ms" 32 "$raw/$label.txt" "$raw/$label.stderr" "$raw/$label.timeout" "$@"
   pid=$!
   active_capture_pid="$pid"
   local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
@@ -1018,12 +1068,14 @@ capture_stdout_only() {
     rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
     wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1800 ))
     wait_bounded_ms "$pid" "$wait_ms" || :
+    local completed_ms
+    completed_ms=$(mono_now_ms)
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       status=124
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
       unresolved_captures+=("${pid}||${self_pid}|${label}")
-    elif [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+    elif [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
       status=124
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"

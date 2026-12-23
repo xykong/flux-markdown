@@ -70,16 +70,30 @@ let expectedM09Rect = topDownToPDFKit(244, 432, 540, 465)
 let expectedM10Rect = topDownToPDFKit(170.5, 476, 193.2, 503)
 let expectedM11Rect = topDownToPDFKit(247, 558, 348, 605)
 
-// B20-19: Render a clipped PDF region onto a white bitmap and count visible drawn foreground pixels
-// so neither vector-only M10 nor vector-only M09 can ever verify on a blank page!
-func countVisibleForegroundPixels(on page: PDFPage, in pdfRect: CGRect, scale: CGFloat = 2.0) -> Int {
+// B20-19 & B21-26: Render a clipped PDF region onto a bitmap and measure foreground ink RELATIVE
+// to the crop's local background (perimeter median RGB), requiring BOTH contrasting foreground
+// pixels AND matching background pixels so uniform tinted gray (e.g. 230,230,230) or uniform dark
+// blank pages can NEVER pass on coordinates alone!
+struct RegionContrastStats {
+    let foregroundPixels: Int
+    let backgroundPixels: Int
+    let bgR: Int
+    let bgG: Int
+    let bgB: Int
+}
+
+func measureLocalContrast(on page: PDFPage, in pdfRect: CGRect, scale: CGFloat = 2.0) -> RegionContrastStats {
     let clamped = pdfRect.intersection(mediaBox)
-    guard !clamped.isNull && clamped.width >= 1.0 && clamped.height >= 1.0 else { return 0 }
-    let pxW = max(1, Int(ceil(clamped.width * scale)))
-    let pxH = max(1, Int(ceil(clamped.height * scale)))
+    guard !clamped.isNull && clamped.width >= 1.0 && clamped.height >= 1.0 else {
+        return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, bgR: 255, bgG: 255, bgB: 255)
+    }
+    let pxW = max(2, Int(ceil(clamped.width * scale)))
+    let pxH = max(2, Int(ceil(clamped.height * scale)))
     let bytesPerRow = pxW * 4
     var pixels = [UInt8](repeating: 255, count: pxH * bytesPerRow)
-    guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return 0 }
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else {
+        return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, bgR: 255, bgG: 255, bgB: 255)
+    }
     let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
     let rendered = pixels.withUnsafeMutableBytes { buf -> Bool in
         guard let base = buf.baseAddress,
@@ -101,14 +115,52 @@ func countVisibleForegroundPixels(on page: PDFPage, in pdfRect: CGRect, scale: C
         page.draw(with: .mediaBox, to: ctx)
         return true
     }
-    guard rendered else { return 0 }
-    var ink = 0
-    for i in stride(from: 0, to: pixels.count, by: 4) {
-        if pixels[i] < 245 || pixels[i + 1] < 245 || pixels[i + 2] < 245 {
-            ink += 1
+    guard rendered else {
+        return RegionContrastStats(foregroundPixels: 0, backgroundPixels: 0, bgR: 255, bgG: 255, bgB: 255)
+    }
+    // Sample local background along the crop's 1px perimeter (top/bottom rows + left/right columns).
+    var borderR: [Int] = []
+    var borderG: [Int] = []
+    var borderB: [Int] = []
+    borderR.reserveCapacity(2 * (pxW + pxH))
+    borderG.reserveCapacity(2 * (pxW + pxH))
+    borderB.reserveCapacity(2 * (pxW + pxH))
+    func appendBorderPixel(x: Int, y: Int) {
+        let off = y * bytesPerRow + x * 4
+        borderR.append(Int(pixels[off]))
+        borderG.append(Int(pixels[off + 1]))
+        borderB.append(Int(pixels[off + 2]))
+    }
+    for x in 0..<pxW {
+        appendBorderPixel(x: x, y: 0)
+        if pxH > 1 { appendBorderPixel(x: x, y: pxH - 1) }
+    }
+    if pxH > 2 {
+        for y in 1..<(pxH - 1) {
+            appendBorderPixel(x: 0, y: y)
+            if pxW > 1 { appendBorderPixel(x: pxW - 1, y: y) }
         }
     }
-    return ink
+    borderR.sort(); borderG.sort(); borderB.sort()
+    let mid = borderR.count / 2
+    let bgR = borderR.isEmpty ? 255 : borderR[mid]
+    let bgG = borderG.isEmpty ? 255 : borderG[mid]
+    let bgB = borderB.isEmpty ? 255 : borderB[mid]
+
+    var fg = 0
+    var bg = 0
+    for i in stride(from: 0, to: pixels.count, by: 4) {
+        let dr = abs(Int(pixels[i]) - bgR)
+        let dg = abs(Int(pixels[i + 1]) - bgG)
+        let db = abs(Int(pixels[i + 2]) - bgB)
+        let dist = max(dr, max(dg, db))
+        if dist >= 24 {
+            fg += 1
+        } else if dist <= 12 {
+            bg += 1
+        }
+    }
+    return RegionContrastStats(foregroundPixels: fg, backgroundPixels: bg, bgR: bgR, bgG: bgG, bgB: bgB)
 }
 
 // 1. B17-23: Verify clickable annotation covers the M10 `(1)` reference specifically!
@@ -150,9 +202,9 @@ guard annotationCoversM10 else {
     fputs("Equation-reference annotation bounds \(annBounds) do not cover M10 '(1)' reference at \(expectedM10Rect) (extracted=\(annText), m10RefMatches=\(m10RefMatches.count))\n", stderr)
     exit(1)
 }
-let m10InkPixels = countVisibleForegroundPixels(on: page2, in: m10VisibleCheckRect.insetBy(dx: -2, dy: -2))
-guard m10InkPixels >= 8 else {
-    fputs("Equation-reference source M10 region \(m10VisibleCheckRect) has no visible drawn content (inkPixels=\(m10InkPixels)); refusing blank-source verification\n", stderr)
+let m10Contrast = measureLocalContrast(on: page2, in: m10VisibleCheckRect.insetBy(dx: -4, dy: -4))
+guard m10Contrast.foregroundPixels >= 8 && m10Contrast.backgroundPixels >= 16 else {
+    fputs("Equation-reference source M10 region \(m10VisibleCheckRect) lacks localized contrast against background rgb(\(m10Contrast.bgR),\(m10Contrast.bgG),\(m10Contrast.bgB)) (fg=\(m10Contrast.foregroundPixels), bg=\(m10Contrast.backgroundPixels)); refusing blank/uniform source verification\n", stderr)
     exit(1)
 }
 
@@ -226,9 +278,9 @@ let m09VisibleRect = CGRect(
     width: m09TargetRect.width + 16.0,
     height: min(expectedM08Rect.minY - 4.0, m09TargetRect.maxY + 8.0) - max(annBounds.maxY + 2.0, m09TargetRect.minY - 8.0)
 )
-let m09InkPixels = countVisibleForegroundPixels(on: page2, in: m09VisibleRect)
-guard m09InkPixels >= 16 else {
-    fputs("Equation-reference target M09 region \(m09VisibleRect) has no visible drawn equation content (inkPixels=\(m09InkPixels), anchors=\(anchorRects.count)); refusing blank-target verification\n", stderr)
+let m09Contrast = measureLocalContrast(on: page2, in: m09VisibleRect)
+guard m09Contrast.foregroundPixels >= 16 && m09Contrast.backgroundPixels >= 32 else {
+    fputs("Equation-reference target M09 region \(m09VisibleRect) lacks localized contrast against background rgb(\(m09Contrast.bgR),\(m09Contrast.bgG),\(m09Contrast.bgB)) (fg=\(m09Contrast.foregroundPixels), bg=\(m09Contrast.backgroundPixels), anchors=\(anchorRects.count)); refusing blank/uniform target verification\n", stderr)
     exit(1)
 }
 

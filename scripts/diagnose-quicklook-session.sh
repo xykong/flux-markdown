@@ -148,7 +148,13 @@ function run(args){
         out.visibleOutcomeMismatch=false;
     }
     out.baseline={};
-    if(cfg.baselinePath){var b=readLimited(cfg.baselinePath);out.capture.baselineRead=b.state;b.text.split('\n').forEach(function(line){var m=line.match(/^- (installedCopyEnabled|installedCopyRegistered|registeredCopies|otherRegisteredCopies|signature|diagnosticSessionSchema|registrationQuery): ([^\s]+)$/);if(!m)return;var k=m[1],v=m[2],ok=false;if(k==='installedCopyEnabled'||k==='installedCopyRegistered')ok=/^(true|false)$/.test(v);else if(k==='registeredCopies'||k==='otherRegisteredCopies'||k==='diagnosticSessionSchema')ok=/^\d{1,5}$/.test(v);else if(k==='signature')ok=/^(valid|invalid|timeout|launch-failed|failed|unknown)$/.test(v);else if(k==='registrationQuery')ok=/^(true|false|ok|valid|invalid|failed|timeout|unavailable|unknown|\d{1,5})$/.test(v);if(ok)out.baseline[k]=v;});}
+    var baselineState=(typeof cfg.baselineState==='string'&&cfg.baselineState)?cfg.baselineState:'ok';
+    out.baseline.status=baselineState;
+    if(typeof cfg.baselineExit==='string'&&/^\d{1,5}$/.test(cfg.baselineExit)){out.baseline.exitCode=Number(cfg.baselineExit);}
+    // B21-22: Only extract baseline facts from a successful, complete baseline capture;
+    // keep partial output from failed or timed-out captures private in raw/baseline.txt!
+    if(baselineState==='ok'&&cfg.baselinePath){var b=readLimited(cfg.baselinePath);out.capture.baselineRead=b.state;b.text.split('\n').forEach(function(line){var m=line.match(/^- (installedCopyEnabled|installedCopyRegistered|registeredCopies|otherRegisteredCopies|signature|diagnosticSessionSchema|registrationQuery): ([^\s]+)$/);if(!m)return;var k=m[1],v=m[2],ok=false;if(k==='installedCopyEnabled'||k==='installedCopyRegistered')ok=/^(true|false)$/.test(v);else if(k==='registeredCopies'||k==='otherRegisteredCopies'||k==='diagnosticSessionSchema')ok=/^\d{1,5}$/.test(v);else if(k==='signature')ok=/^(valid|invalid|timeout|launch-failed|failed|unknown)$/.test(v);else if(k==='registrationQuery')ok=/^(true|false|ok|valid|invalid|failed|timeout|unavailable|unknown|\d{1,5})$/.test(v);if(ok)out.baseline[k]=v;});}
+    else if(baselineState!=='ok'){out.capture.baselineRead='skipped-'+baselineState;}
     out.processEvidence={expectedExtensionObserved:false,otherExtensionObserved:false,finderObserved:false,quickLookHostObserved:false,samples:0};
     if(cfg.samplesPath){var p=readLimited(cfg.samplesPath);out.capture.samplesRead=p.state;p.text.split('\n').forEach(function(line){if(/^sample=\d+$/.test(line)){out.processEvidence.samples++;return;}var m=line.match(/^\s*(\d+)\s+(\/.*)$/);if(!m)return;var path=canonical(m[2]);if(path===canonical(cfg.expectedExecutable))out.processEvidence.expectedExtensionObserved=true;else if(/\/MarkdownPreview.appex\/Contents\/MacOS\/MarkdownPreview$/.test(path))out.processEvidence.otherExtensionObserved=true;if(path==='/System/Library/CoreServices/Finder.app/Contents/MacOS/Finder')out.processEvidence.finderObserved=true;if(/\/QuickLookUIService.xpc\/Contents\/MacOS\/QuickLookUIService$/.test(path))out.processEvidence.quickLookHostObserved=true;});}
     out.environment={};
@@ -211,7 +217,7 @@ fixture="$output/flux-quicklook-probe-$finder_token--$finder_nonce.md"
 printf '# FluxMarkdown Quick Look Test\n\n**Rendered Markdown** confirms the extension was selected.\n\nThis temporary document contains no personal data.\n\n<!-- flux-probe-nonce:%s -->\n' "$finder_nonce" > "$fixture"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist" 2>/dev/null || echo unknown)
 build=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist" 2>/dev/null || echo unknown)
-stream_state=unavailable;self_state=skipped
+stream_state=unavailable;self_state=skipped;baseline_state=not-run;baseline_exit=""
 stream_pid=;stream_lstart=
 samples_pid=;samples_lstart=
 capture_pid=;capture_lstart=
@@ -565,11 +571,12 @@ capture(){
  self_pid=$(exec /bin/sh -c 'echo $PPID') || self_rc=$?
  if [ "$self_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
  [ -n "$self_pid" ] || self_pid="$$"
- # B14-15 & B16-12: Start ONE CLOCK_MONOTONIC capture budget BEFORE launching AND run the child
- # inside an owned process-group supervisor that stops & reaps -$cpid at the deadline even if ps fails!
+ # B14-15, B16-12, B21-19, B21-20: Start ONE CLOCK_MONOTONIC capture deadline BEFORE launch,
+ # pass that exact absolute deadline into the process-group supervisor, drain descendants on every
+ # leader exit, and apply the exact same completion clock check on identified and fallback paths!
  cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
-  my ($budget_ms, $out_file, $err_file, $timeout_marker, @cmd) = @ARGV;
+  my ($deadline_ms, $out_file, $err_file, $timeout_marker, @cmd) = @ARGV;
   my $stop_req = 0;
   $SIG{TERM} = sub { $stop_req = 1; };
   $SIG{INT}  = sub { $stop_req = 1; };
@@ -584,7 +591,7 @@ capture(){
    exit 127;
   }
   POSIX::setpgid($cpid, $cpid);
-  my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+  my $dl = $deadline_ms / 1000.0;
   my ($reaped, $st, $timed_out) = (0, 0, 0);
   while (!$reaped) {
    my $wp = waitpid($cpid, WNOHANG);
@@ -600,30 +607,67 @@ capture(){
    }
    kill("TERM", -$cpid); kill("TERM", $cpid);
    my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
-   while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
-    my $wp = waitpid($cpid, WNOHANG);
-    if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+   while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+    if (!$reaped) {
+     my $wp = waitpid($cpid, WNOHANG);
+     if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+    }
+    last if $reaped && !kill(0, -$cpid);
     sleep 0.02;
    }
    if (!$reaped || kill(0, -$cpid)) {
     kill("KILL", -$cpid); kill("KILL", $cpid);
     my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
-    while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-     my $wp = waitpid($cpid, WNOHANG);
-     if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+    while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+     if (!$reaped) {
+      my $wp = waitpid($cpid, WNOHANG);
+      if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+     }
+     last if $reaped && !kill(0, -$cpid);
      sleep 0.02;
     }
    }
+   exit 125 if !$reaped || kill(0, -$cpid);
    exit($timed_out ? 124 : 143);
   }
   if (kill(0, -$cpid)) {
-   kill("TERM", -$cpid);
-   my $gd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
-   while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $gd) { sleep 0.02; }
-   kill("KILL", -$cpid) if kill(0, -$cpid);
+   my $now = clock_gettime(CLOCK_MONOTONIC);
+   my $rem = $dl - $now;
+   my $nat_dl = $now + ($rem > 0 ? ($rem < 0.15 ? $rem : 0.15) : 0);
+   while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
+   if (kill(0, -$cpid)) {
+    kill("TERM", -$cpid);
+    my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+    while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
+   }
+   if (kill(0, -$cpid)) {
+    kill("KILL", -$cpid);
+    my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+    while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
+   }
+   exit 125 if kill(0, -$cpid);
+  }
+  if (clock_gettime(CLOCK_MONOTONIC) > $dl) {
+   if (defined $timeout_marker && length($timeout_marker)) {
+    if (open(my $tf, ">", $timeout_marker)) { close($tf); }
+   }
+   exit 124;
   }
   exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
- ' -- "$cap_budget_ms" "$raw/$name.txt" "$raw/$name.stderr" "$raw/$name.timeout" "$@" </dev/null >/dev/null 2>&1 & capture_pid=$!
+ ' -- "$cap_deadline_ms" "$raw/$name.txt" "$raw/$name.stderr" "$raw/$name.timeout" "$@" </dev/null >/dev/null 2>&1 & capture_pid=$!
+ local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
+ wait_bounded_ms "$capture_pid" "$fast_ms" || :
+ if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
+  local completed_ms
+  completed_ms=$(mono_now_ms)
+  if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+   status=124
+   wait_timed_out=1
+   touch "$raw/$name.timeout"
+  else
+   status="$WAIT_EXIT_CODE"
+  fi
+ else
  capture_lstart=""
  rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
  if [ "$rem_ms" -gt 0 ]; then
@@ -667,17 +711,19 @@ capture(){
   fi
  else
   # Process identity unavailable: never signal an unverified PID, while the supervisor owns and
-  # reaps its child process group independently at the monotonic deadline (B7-29, B14-15, B16-12)!
+  # reaps its child process group independently at the exact monotonic deadline (B7-29, B14-15, B16-12, B21-20)!
   rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
   wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1800 ))
   wait_bounded_ms "$capture_pid" "$wait_ms" || :
+  local completed_ms
+  completed_ms=$(mono_now_ms)
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
    status=124
    wait_timed_out=1
    touch "$raw/$name.timeout"
    printf '%s identity-unverified-timeout=yes\n' "$name" >> "$health_file"
    unresolved_captures+=("${capture_pid}||${self_pid}|${name}")
-  elif [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+  elif [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
    status=124
    wait_timed_out=1
    touch "$raw/$name.timeout"
@@ -686,6 +732,7 @@ capture(){
    status="$WAIT_EXIT_CODE"
   fi
  fi
+ fi
  # B14-16: Derive timeout=yes from BOTH the watchdog marker and wait_bounded timeout!
  if [ -f "$raw/$name.timeout" ] || [ "$wait_timed_out" -eq 1 ] || [ "$status" -eq 124 ]; then
   status=124
@@ -693,6 +740,16 @@ capture(){
  fi
  if [ "$status" = 153 ]; then out_lim=yes; fi
  capture_pid=;capture_lstart=;watchdog_pid=;watchdog_lstart=
+ if [ "$name" = baseline ]; then
+  baseline_exit="$status"
+  if [ "$timed_out" = yes ] || [ "$status" -eq 124 ]; then
+   baseline_state=timed-out
+  elif [ "$status" -eq 0 ]; then
+   baseline_state=ok
+  else
+   baseline_state=failed
+  fi
+ fi
  printf '%s exit=%s timeout=%s output-limit=%s\n' "$name" "$status" "$timed_out" "$out_lim" >> "$health_file"
  return "$status"
 }
@@ -730,21 +787,45 @@ start_supervised_bg(){
   if (!$reaped) {
    kill("TERM", -$cpid); kill("TERM", $cpid);
    my $td = clock_gettime(CLOCK_MONOTONIC) + 1.0;
-   while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
-    my $wp = waitpid($cpid, WNOHANG);
-    if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+   while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+    if (!$reaped) {
+     my $wp = waitpid($cpid, WNOHANG);
+     if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+    }
+    last if $reaped && !kill(0, -$cpid);
     sleep 0.05;
    }
    if (!$reaped || kill(0, -$cpid)) {
     kill("KILL", -$cpid); kill("KILL", $cpid);
     my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.5;
-    while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-     my $wp = waitpid($cpid, WNOHANG);
-     if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+    while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+     if (!$reaped) {
+      my $wp = waitpid($cpid, WNOHANG);
+      if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+     }
+     last if $reaped && !kill(0, -$cpid);
      sleep 0.05;
     }
    }
+   exit 125 if !$reaped || kill(0, -$cpid);
    exit 0;
+  }
+  # B21-19: Always check same-group descendants after leader exits early, draining with bounded
+  # TERM -> KILL waits and exiting 125 if cleanup cannot confirm group quiescence!
+  if (kill(0, -$cpid)) {
+   my $nat_dl = clock_gettime(CLOCK_MONOTONIC) + 0.15;
+   while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
+   if (kill(0, -$cpid)) {
+    kill("TERM", -$cpid);
+    my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+    while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
+   }
+   if (kill(0, -$cpid)) {
+    kill("KILL", -$cpid);
+    my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+    while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
+   }
+   exit 125 if kill(0, -$cpid);
   }
   exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
  ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "$@" &
@@ -925,7 +1006,7 @@ finish(){
  [ -f "$raw/events.jsonl" ] || : > "$raw/events.jsonl"
  bytes=$(/usr/bin/stat -f %z "$raw/events.jsonl" 2>/dev/null || echo 0)
  [ "$bytes" -lt 4194304 ] || stream_state=output-limit
- capture config 8 /usr/bin/osascript -l JavaScript -e 'function run(a){return JSON.stringify({expectedExecutable:a[0],version:a[1],build:a[2],selfToken:a[3],finderToken:a[4],observed:a[5],stream:a[6],selfTest:a[7],baselinePath:a[8],samplesPath:a[9],macOS:a[10],architecture:a[11]});}' "$ext" "$version" "$build" "$self_token" "$finder_token" "$observed" "$stream_state" "$self_state" "$raw/baseline.txt" "$raw/processes.txt" "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/uname -m)" || :
+ capture config 8 /usr/bin/osascript -l JavaScript -e 'function run(a){return JSON.stringify({expectedExecutable:a[0],version:a[1],build:a[2],selfToken:a[3],finderToken:a[4],observed:a[5],stream:a[6],selfTest:a[7],baselinePath:a[8],samplesPath:a[9],macOS:a[10],architecture:a[11],baselineState:a[12],baselineExit:a[13]});}' "$ext" "$version" "$build" "$self_token" "$finder_token" "$observed" "$stream_state" "$self_state" "$raw/baseline.txt" "$raw/processes.txt" "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/uname -m)" "$baseline_state" "$baseline_exit" || :
  if capture summary 10 /bin/bash "$0" --summarize "$raw/events.jsonl" "$raw/config.txt";then
   /bin/cp "$raw/summary.txt" "$safe/report.json"
  else
@@ -994,8 +1075,15 @@ start_supervised_bg "$raw/samples.stop" "$((duration + 120))" "$raw/processes.tx
 ' _ "$raw/samples.stop"
 samples_pid=$!
 read_pid_lstart_retry "$samples_pid" 800; samples_lstart="$PID_LSTART"
-capture baseline 8 "$exe" --quicklook-diagnostics || :
-if ! /usr/bin/grep -qx -- '- diagnosticSessionSchema: 2' "$raw/baseline.txt";then
+if capture baseline 8 "$exe" --quicklook-diagnostics; then
+ baseline_state=ok
+ baseline_exit=0
+else
+ baseline_exit=$?
+ baseline_state=failed
+ [ ! -f "$raw/baseline.timeout" ] || baseline_state=timed-out
+fi
+if [ "$baseline_state" != ok ] || ! /usr/bin/grep -qx -- '- diagnosticSessionSchema: 2' "$raw/baseline.txt";then
  echo 'This app does not advertise stage tracing. Missing stages will remain unconfirmed; no repair is needed just to collect.'
 fi
 printf 'Session ready: %s\nCollection is local. Do not reinstall or repair during this attempt.\n' "$output"

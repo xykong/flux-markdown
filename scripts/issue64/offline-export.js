@@ -6,6 +6,24 @@ assert(formulas.length===12 && root.querySelectorAll('mjx-assistive-mml math').l
 assert(formulas.every(node=>{const r=node.querySelector('svg')?.getBoundingClientRect();return r&&r.width>0&&r.height>0;}),'Offline formula has empty geometry');
 assert(!document.querySelector('script,.block-copy-tools,.error-feedback-controls'),'Runtime/UI controls leaked into export');
 const links=[...root.querySelectorAll('a[href^="#"]')];
-assert(links.length===1 && links.every(link=>document.getElementById(decodeURIComponent(link.getAttribute('href').slice(1)))),'Offline reference target missing');
+assert(links.length===1,'Expected single offline reference link');
+// B21-25: Independently locate the Pythagorean equation from assistive MathML/data-latex and
+// verify the sole offline fragment link resolves uniquely inside that exact equation!
+const pythagoreanContainers=formulas.filter(node=>{
+    const math=node.querySelector('mjx-assistive-mml math');
+    if(!math)return false;
+    const latex=(math.getAttribute('data-latex')||'').replace(/\s+/g,'');
+    const text=(math.textContent||'').replace(/\s+/g,'');
+    return latex.includes('a^2+b^2=c^2')||(text.includes('a2+b2=c2')&&text.includes('(1)'));
+});
+assert(pythagoreanContainers.length===1,'Offline export missing unique Pythagorean equation container');
+const pythagoreanHost=pythagoreanContainers[0].closest('.flux-math-source')||pythagoreanContainers[0];
+const refHref=links[0].getAttribute('href')||'';
+assert(refHref.startsWith('#')&&refHref.length>1,'Offline reference missing fragment href');
+const refTargetId=decodeURIComponent(refHref.slice(1));
+const refTargets=[...document.querySelectorAll('[id]')].filter(el=>el.id===refTargetId);
+assert(refTargets.length===1,'Offline reference target ID must be unique');
+const refTarget=refTargets[0];
+assert(refTarget!==root&&(refTarget===pythagoreanHost||refTarget===pythagoreanContainers[0]||pythagoreanHost.contains(refTarget)),'Offline reference target does not belong to Pythagorean equation');
 assert(links.every(link=>!link.closest('[aria-hidden="true"]')),'Offline navigation hidden from accessibility');
 return {formulas:formulas.length,assistive:12,validReferenceTargets:links.length,scripts:document.scripts.length};

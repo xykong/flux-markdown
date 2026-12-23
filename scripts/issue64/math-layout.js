@@ -40,7 +40,23 @@ for (const context of ['app','quicklook','finder']) for (const uiLanguage of ['e
     assert(scrolling.length>0,'Wide formula has no local scrolling surface');
     assert(scrolling.every(node=>node.tabIndex===0),'Wide display scroll surface is not keyboard reachable');
     const link=root.querySelector('a.math-reference-link');
-    assert(link && link.getAttribute('aria-label')==='(1)' && document.getElementById(decodeURIComponent(link.getAttribute('href').slice(1))), 'Numbered reference lost target');
+    assert(link && link.getAttribute('aria-label')==='(1)', 'Numbered reference lost (1) label');
+    const pythagoreanContainers=[...root.querySelectorAll('mjx-container')].filter(node=>{
+        const math=node.querySelector('mjx-assistive-mml math');
+        if(!math)return false;
+        const latex=(math.getAttribute('data-latex')||'').replace(/\s+/g,'');
+        const text=(math.textContent||'').replace(/\s+/g,'');
+        return latex.includes('a^2+b^2=c^2')||(text.includes('a2+b2=c2')&&text.includes('(1)'));
+    });
+    assert(pythagoreanContainers.length===1,'Expected unique Pythagorean equation container');
+    const pythagoreanHost=pythagoreanContainers[0].closest('.flux-math-source')||pythagoreanContainers[0];
+    const refHref=link.getAttribute('href')||'';
+    assert(refHref.startsWith('#')&&refHref.length>1,'Numbered reference missing fragment href');
+    const refTargetId=decodeURIComponent(refHref.slice(1));
+    const refTargets=[...document.querySelectorAll('[id]')].filter(el=>el.id===refTargetId);
+    assert(refTargets.length===1,'Numbered reference target ID must be unique');
+    const refTarget=refTargets[0];
+    assert(refTarget!==root&&(refTarget===pythagoreanHost||refTarget===pythagoreanContainers[0]||pythagoreanHost.contains(refTarget)),'Numbered reference points outside Pythagorean equation');
     for(const formula of formulas) {
         const svg=formula.querySelector('svg');
         const rect=svg.getBoundingClientRect();

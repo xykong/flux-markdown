@@ -879,22 +879,65 @@ final class Round20HostAppTests: XCTestCase {
 
         XCTAssertEqual(exitCode, 0)
         let stderrText = String(decoding: capturedStderr, as: UTF8.self)
-        XCTAssertTrue(stderrText.contains("Warning:") || stderrText.contains("TSV") || stderrText.contains("omitted") || stderrText.contains("truncated"),
-                      "Truncated TSV completeness warning must survive busy progress pipe via terminal output; got: \(stderrText.suffix(300))")
+        let expectedWarningLine = "Warning: TSV PDF export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells were omitted."
+        let stderrLines = stderrText.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        // B21-31: Require the COMPLETE English warning sentence conveying the truncation consequence
+        // (prefix-only `Warning:` or an unrelated warning must NOT satisfy the assertion!).
+        XCTAssertTrue(
+            stderrLines.contains(expectedWarningLine),
+            "Truncated TSV completeness warning must emit the complete English warning line via terminal output; got: \(stderrText.suffix(300))"
+        )
+        XCTAssertFalse(["Warning:"].contains(expectedWarningLine), "Sanity: prefix-only string is rejected")
+        XCTAssertFalse(["Warning: unrelated notice"].contains(expectedWarningLine), "Sanity: unrelated warning is rejected")
 
-        // Control: complete TSV emits ZERO completeness warning!
-        var completeWarnings: [String] = []
-        let completeExporter = CLIExporter(rawInputURL: inURL, outputURL: outURL, exitHandler: { _ in })
-        completeExporter.reportOutputHandlerForTesting = { completeWarnings.append($0) }
-        completeExporter.messageOutputHandlerForTesting = { _ in }
+        // B21-31: Run the complete-TSV control through the EXACT SAME real-pipe harness and verify
+        // zero warning bytes are emitted on stderr!
+        var completeStderrFds: [Int32] = [-1, -1]
+        var completeStdoutFds: [Int32] = [-1, -1]
+        XCTAssertEqual(Darwin.pipe(&completeStderrFds), 0)
+        XCTAssertEqual(Darwin.pipe(&completeStdoutFds), 0)
+        defer {
+            if completeStderrFds[0] >= 0 { Darwin.close(completeStderrFds[0]) }
+            if completeStderrFds[1] >= 0 { Darwin.close(completeStderrFds[1]) }
+            if completeStdoutFds[0] >= 0 { Darwin.close(completeStdoutFds[0]) }
+            if completeStdoutFds[1] >= 0 { Darwin.close(completeStdoutFds[1]) }
+        }
+        var completeExitCode: Int32?
+        let completeExporter = CLIExporter(rawInputURL: inURL, outputURL: outURL, exitHandler: { code in
+            completeExitCode = code
+        })
+        completeExporter.progressStderrFDForTesting = completeStderrFds[1]
+        completeExporter.terminalStderrFDForTesting = completeStderrFds[1]
+        completeExporter.terminalStdoutFDForTesting = completeStdoutFds[1]
+        completeExporter.terminalOutputGraceSecondsForTesting = 2.0
         completeExporter.recordTSVCompletenessStatusForTesting(
             statusValue: ["status": "completed", "tsvTruncated": false, "tsvRenderedRows": 2, "tsvTotalRows": 2],
             evaluationError: nil,
             byteTruncated: false,
             languagePreference: "en"
         )
-        completeExporter.finishSuccessForTesting()
-        XCTAssertTrue(completeWarnings.isEmpty, "Complete TSV must emit no completeness warning")
+        var completeCapturedStderr = Data()
+        let completeReadDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            var buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.read(completeStderrFds[0], &buf, buf.count)
+                if n > 0 {
+                    completeCapturedStderr.append(contentsOf: buf[0..<n])
+                } else {
+                    break
+                }
+            }
+            completeReadDone.signal()
+        }
+        completeExporter.finishSuccessForTesting(message: "✅ PDF exported to: \(outURL.path)\n")
+        completeExporter.drainProgressOutputForTesting()
+        Darwin.close(completeStderrFds[1])
+        completeStderrFds[1] = -1
+        XCTAssertEqual(completeReadDone.wait(timeout: .now() + 3.0), .success)
+        XCTAssertEqual(completeExitCode, 0)
+        let completeStderrText = String(decoding: completeCapturedStderr, as: UTF8.self)
+        XCTAssertTrue(completeStderrText.isEmpty, "Complete TSV must emit ZERO stderr warning bytes via real pipe; got: \(completeStderrText)")
     }
 
     // MARK: - H20-13: Quick Look recovery rejects unreadable or changed transaction ID before reporting success

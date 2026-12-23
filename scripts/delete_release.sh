@@ -445,7 +445,37 @@ if existing is not None:
         if not archive_path.exists():
             src_to_archive = target if target.is_file() else legacy
             if src_to_archive.is_file():
-                shutil.copyfile(src_to_archive, archive_path)
+                # B21-16: Stage archival copy outside the `delete-recovery-*.json` glob, verify
+                # exact bytes and valid JSON, fsync, and publish atomically BEFORE replacing the
+                # primary recovery journal so an interrupted copy can never leave a partial archive!
+                src_bytes = src_to_archive.read_bytes()
+                parsed_src = json.loads(src_bytes.decode("utf-8"))
+                if not isinstance(parsed_src, dict):
+                    raise ValueError(f"Prior recovery journal {src_to_archive} is not a JSON object")
+                afd, atmp = tempfile.mkstemp(
+                    prefix=f".{archive_path.name}.",
+                    suffix=".tmp",
+                    dir=str(archive_path.parent),
+                )
+                try:
+                    with os.fdopen(afd, "wb") as afh:
+                        if os.environ.get("FLUX_TEST_FAIL_DELETE_ARCHIVE_COPY") == "1":
+                            afh.write(src_bytes[:max(1, len(src_bytes) // 3)])
+                            afh.flush()
+                            raise OSError("injected partial deletion archive copy failure")
+                        afh.write(src_bytes)
+                        afh.flush()
+                        os.fsync(afh.fileno())
+                    staged_bytes = Path(atmp).read_bytes()
+                    if staged_bytes != src_bytes or not isinstance(json.loads(staged_bytes.decode("utf-8")), dict):
+                        raise ValueError(f"Staged deletion archive {atmp} failed byte/JSON verification")
+                    os.replace(atmp, archive_path)
+                except BaseException:
+                    try:
+                        os.unlink(atmp)
+                    except OSError:
+                        pass
+                    raise
         existing = None
     else:
         prior_reconciled_ids = [
@@ -640,14 +670,32 @@ import json, re, sys
 stdout_text, stderr_text = sys.argv[1], sys.argv[2]
 statuses = []
 
-# 1. Explicit HTTP response status lines from `--include` headers (take final response if redirected).
-header_codes = re.findall(r'(?m)^HTTP/[0-9.]+\s+([1-5][0-9]{2})\b', stdout_text)
-if header_codes:
-    statuses.append(int(header_codes[-1]))
+# B21-15: Parse BOTH versioned (`HTTP/2 404`, `HTTP/1.1 503`) AND unversioned (`HTTP 404`)
+# status codes consistently across BOTH stdout and stderr so conflicting transport statuses
+# (e.g. `HTTP/2 404` on stdout + `HTTP/2 503` on stderr, or vice versa) are NEVER treated as
+# unambiguous proof of deletion!
+def _collect_http_statuses(text: str, *, allow_redirect_chain: bool) -> list[int]:
+    found: list[int] = []
+    # Extract leading HTTP response header status lines (if present) so 1xx/3xx redirect hops
+    # preceding a final status line do not pollute the verdict, while any conflicting 4xx/5xx
+    # status line is ALWAYS preserved.
+    header_lines = re.findall(r'(?m)^HTTP/[0-9.]+\s+([1-5][0-9]{2})\b', text)
+    if header_lines:
+        codes = [int(c) for c in header_lines]
+        if allow_redirect_chain:
+            non_redirect = [c for c in codes if not (100 <= c < 200 or 300 <= c < 400)]
+            found.extend(non_redirect if non_redirect else [codes[-1]])
+        else:
+            found.extend(codes)
+    for m in re.finditer(r'(?i)\bHTTP(?:/[0-9.]+)?\s+([1-5][0-9]{2})\b', text):
+        code = int(m.group(1))
+        if allow_redirect_chain and header_lines and (100 <= code < 200 or 300 <= code < 400):
+            continue
+        found.append(code)
+    return found
 
-# 2. Explicit `HTTP <code>` tokens emitted by gh CLI on stderr/stdout (e.g. `(HTTP 502)` or `HTTP 404`).
-for m in re.finditer(r'\bHTTP\s+([1-5][0-9]{2})\b', stdout_text + "\n" + stderr_text):
-    statuses.append(int(m.group(1)))
+statuses.extend(_collect_http_statuses(stdout_text, allow_redirect_chain=True))
+statuses.extend(_collect_http_statuses(stderr_text, allow_redirect_chain=False))
 
 # 3. Structured JSON `"status": "404"` or `"status": 404` in response body.
 body_candidate = stdout_text

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import email.utils
+import errno
 import fcntl
 import hashlib
 import os
@@ -72,6 +74,91 @@ def _atomic_write_text(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes: bytes) -> None:
+    """Publish updated appcast.xml while preserving any concurrent external non-locking edit (B21-03).
+    Re-verifies live bytes before publishing, then performs a same-volume RENAME_SWAP (on macOS)
+    and confirms the displaced file still matches `expected_prior_bytes`; if an external editor
+    raced the final window, swaps back immediately to restore the external edit and raises ValueError."""
+    # Pre-publication check catches external edits saved during processing or test barriers.
+    live_before = path.read_bytes()
+    if live_before != expected_prior_bytes:
+        raise ValueError(
+            'Concurrent external edit to appcast.xml detected before publication; '
+            'aborting write to preserve concurrent edits'
+        )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{path.name}.', suffix='.tmp', dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(text.encode('utf-8'))
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        swapped = False
+        if sys.platform == 'darwin':
+            libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            libc.renameatx_np.restype = ctypes.c_int
+            rc = libc.renameatx_np(-2, os.fsencode(tmp_name), -2, os.fsencode(str(path)), 0x00000002)
+            if rc == 0:
+                swapped = True
+            else:
+                err = ctypes.get_errno()
+                if err not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL):
+                    raise OSError(err, os.strerror(err), str(path))
+
+        if swapped:
+            displaced_bytes = tmp_path.read_bytes()
+            if displaced_bytes != expected_prior_bytes:
+                # An external non-locking editor replaced `path` in the final microsecond:
+                # swap back immediately so the external edit stays live at `path`!
+                rb_rc = libc.renameatx_np(-2, os.fsencode(tmp_name), -2, os.fsencode(str(path)), 0x00000002)
+                if rb_rc == 0:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                raise ValueError(
+                    'Concurrent external edit to appcast.xml detected during publication; '
+                    'restored concurrent edits untouched'
+                )
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        else:
+            # Non-Darwin or non-RENAME_SWAP volume fallback: re-verify immediately prior to os.replace.
+            if path.read_bytes() != expected_prior_bytes:
+                raise ValueError(
+                    'Concurrent external edit to appcast.xml detected before publication; '
+                    'aborting write to preserve concurrent edits'
+                )
+            os.replace(tmp_name, path)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                # Never unlink tmp_path if it holds un-restored displaced user edits.
+                if tmp_path.read_bytes() == text.encode('utf-8'):
+                    os.unlink(tmp_name)
+            except OSError:
+                pass
+        raise
+
+
+def _validate_distinct_digest_output(appcast_path: Path, out_sha_target: Path | None) -> None:
+    """Reject digest output destinations that alias the appcast feed or its lock file (B21-13)."""
+    if out_sha_target is None:
+        return
+    feed_real = os.path.realpath(str(appcast_path))
+    lock_real = os.path.realpath(str(appcast_path.parent / f'.{appcast_path.name}.lock'))
+    out_real = os.path.realpath(str(out_sha_target))
+    if out_real == feed_real or out_real == lock_real:
+        raise ValueError(
+            f'Refusing digest output destination {out_sha_target}: resolves to protected feed/lock path {out_real}'
+        )
 
 
 def _mask_xml_comments(xml_text: str) -> str:
@@ -479,6 +566,13 @@ def write_item(
     expected_input_sha256=None,
     output_sha256_file: Path | None = None,
 ):
+    out_sha_target = output_sha256_file
+    if out_sha_target is None:
+        env_out = os.environ.get('APPCAST_DIGEST_OUT', '').strip()
+        if env_out:
+            out_sha_target = Path(env_out)
+    # B21-13: Resolve and reject any digest output aliasing the feed or lock file BEFORE locking/mutating!
+    _validate_distinct_digest_output(path, out_sha_target)
     with _appcast_lock(path):
         raw_bytes = path.read_bytes()
         if expected_input_sha256 is not None:
@@ -502,6 +596,9 @@ def write_item(
         version_norm = str(version).strip()
         if _normalized_short_version(incoming[0]) != version_norm or incoming[0].findtext(version_tag) != version_norm:
             raise ValueError('Release item version mismatch')
+        # B21-14: Validate EVERY mandatory Sparkle delivery field (build, title, link, pubDate,
+        # description, minimumSystemVersion, enclosure) on the incoming managed item BEFORE mutating!
+        validate_managed_item_element(incoming[0], version_norm)
         bare_spans, _ = _find_verified_channel_item_spans(original, include_ws=False)
 
         # Preserve all unrelated bytes (including exact CRLF/LF line endings and adjacent XML comments!),
@@ -544,16 +641,18 @@ def write_item(
         final_root = ET.fromstring(updated)
         expected_identity = _channel_item_identity(incoming[0])
         final_items = final_root.findall('./channel/item')
-        final_matching = [
-            _channel_item_identity(node)
-            for node in final_items
+        final_matching_nodes = [
+            node for node in final_items
             if _normalized_short_version(node) == version_norm
         ]
-        if final_matching != [expected_identity]:
+        final_matching = [_channel_item_identity(node) for node in final_matching_nodes]
+        if final_matching != [expected_identity] or len(final_matching_nodes) != 1:
             raise ValueError(
                 f'Appcast write verification failed: expected single active item {expected_identity!r}, '
                 f'found {final_matching!r}'
             )
+        # B21-14: Re-verify final parsed target item against full managed-item rules before publishing!
+        validate_managed_item_element(final_matching_nodes[0], version_norm)
         seen_versions: set[str] = set()
         seen_builds: set[int] = set()
         for idx, node in enumerate(final_items, start=1):
@@ -567,12 +666,7 @@ def write_item(
                 if build_val in seen_builds:
                     raise ValueError(f'Appcast write verification failed: duplicate build number {build_val}')
                 seen_builds.add(build_val)
-        _atomic_write_text(path, updated)
-        out_sha_target = output_sha256_file
-        if out_sha_target is None:
-            env_out = os.environ.get('APPCAST_DIGEST_OUT', '').strip()
-            if env_out:
-                out_sha_target = Path(env_out)
+        _atomic_publish_checked_appcast(path, updated, raw_bytes)
         if out_sha_target is not None:
             written_sha = hashlib.sha256(updated.encode('utf-8')).hexdigest()
             _atomic_write_text(out_sha_target, written_sha + '\n')
@@ -593,7 +687,7 @@ def prune_file(path, max_items=DEFAULT_MAX_ITEMS, expected_input_sha256=None):
         ET.fromstring(original)
         updated = prune_items(original, max_items)
         ET.fromstring(updated)
-        _atomic_write_text(path, updated)
+        _atomic_publish_checked_appcast(path, updated, raw_bytes)
 
 
 def main(argv=None):

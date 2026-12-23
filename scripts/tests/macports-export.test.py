@@ -71,8 +71,16 @@ class MacPortsExportTests(unittest.TestCase):
             tmp = Path(d)
             repo = tmp / "repo"
             repo.mkdir()
-            git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-            git_env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+            git_env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith("GIT_") and not k.startswith("FLUX_TEST_") and not k.startswith("FLUX_PORTFILE_")
+            }
+            git_env.update({
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "FLUX_PORTFILE_INTENT_OUT": str(tmp / "test-portfile-intent.json"),
+                "FLUX_PORTFILE_DIGEST_OUT": str(tmp / "test-portfile-digest.sha256"),
+            })
             subprocess.run(["git", "init", "-b", "master"], cwd=repo, env=git_env, check=True, capture_output=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, env=git_env, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=git_env, check=True)
@@ -150,8 +158,16 @@ class MacPortsExportTests(unittest.TestCase):
             tmp = Path(d)
             repo = tmp / "repo"
             repo.mkdir()
-            git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-            git_env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"})
+            git_env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith("GIT_") and not k.startswith("FLUX_TEST_") and not k.startswith("FLUX_PORTFILE_")
+            }
+            git_env.update({
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_CONFIG_GLOBAL": "/dev/null",
+                "FLUX_PORTFILE_INTENT_OUT": str(tmp / "test-portfile-intent.json"),
+                "FLUX_PORTFILE_DIGEST_OUT": str(tmp / "test-portfile-digest.sha256"),
+            })
             subprocess.run(["git", "init", "-b", "master"], cwd=repo, env=git_env, check=True, capture_output=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, env=git_env, check=True)
             subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=git_env, check=True)

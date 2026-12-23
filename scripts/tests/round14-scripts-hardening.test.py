@@ -1467,6 +1467,13 @@ console.log('OK_B14_07_08');
                     f'  [[ " $* " == *"--paginate"* ]] || {{ echo "missing --paginate" >&2; exit 2; }}\n'
                     f'  [[ " $* " == *"--slurp"* ]] || {{ echo "missing --slurp" >&2; exit 2; }}\n'
                     f'  [[ " $* " == *"repos/Homebrew/homebrew-cask/pulls?state=open&head=xykong%3Aadd-flux-markdown-1.2.3&per_page=100"* ]] || {{ echo "unexpected endpoint: $*" >&2; exit 2; }}\n'
+                    f'  cat "{payload_file}"\n'
+                    f'  exit {gh_exit}\n'
+                    f'fi\n'
+                    f'# B21-17: Support live `gh pr view <num>` readback returning matching OPEN PR object.\n'
+                    f'if [ "$1" = "pr" ] && [ "$2" = "view" ]; then\n'
+                    f'  python3 -c "import json, pathlib; p = json.loads(pathlib.Path({str(payload_file)!r}).read_text())[0]; p.setdefault(\'state\', \'OPEN\'); print(json.dumps(p))"\n'
+                    f'  exit 0\n'
                     f'fi\n'
                     f'cat "{payload_file}"\nexit {gh_exit}\n',
                     encoding='utf-8',

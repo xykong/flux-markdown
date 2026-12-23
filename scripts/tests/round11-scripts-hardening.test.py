@@ -797,10 +797,20 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
         item_xml = (
             '    <item>\n'
             '      <title>Version 1.2.3</title>\n'
+            '      <link>https://github.com/xykong/flux-markdown/releases/tag/v1.2.3</link>\n'
+            '      <pubDate>Mon, 22 Dec 2026 01:00:00 +0000</pubDate>\n'
+            '      <description><![CDATA[<p>Release 1.2.3</p>]]></description>\n'
             '      <sparkle:version>3</sparkle:version>\n'
             '      <sparkle:shortVersionString>1.2.3</sparkle:shortVersionString>\n'
+            '      <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>\n'
+            '      <enclosure url="https://github.com/xykong/flux-markdown/releases/download/v1.2.3/FluxMarkdown.dmg" '
+            'sparkle:edSignature="sig3" length="200" type="application/octet-stream"/>\n'
             '    </item>\n'
         )
+        clean_env = {
+            k: v for k, v in os.environ.items()
+            if k != 'APPCAST_DIGEST_OUT' and not k.startswith('FLUX_TEST_APPCAST_')
+        }
         with tempfile.TemporaryDirectory(prefix='flux-b11-14-') as d:
             appcast = Path(d) / 'appcast.xml'
             appcast.write_text(
@@ -817,7 +827,7 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             for _attempt in range(2):
                 r = subprocess.run(
                     [sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), str(appcast), '1.2.3'],
-                    input=item_xml, text=True, capture_output=True, timeout=15,
+                    input=item_xml, env=clean_env, text=True, capture_output=True, timeout=15,
                 )
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 root = ET.fromstring(appcast.read_text(encoding='utf-8'))

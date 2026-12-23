@@ -1986,18 +1986,25 @@ on_signal() {
 }
 
 is_committed_txn_for_this_run() {
+    # B21-01 (P1): Gate EXIT-time journal inspection/retirement strictly on BOTH held locks,
+    # non-empty staging identity belonging to THIS run, and supported schema version (1 or 2).
+    [ "${lock_acquired:-false}" = true ] && [ "${ql_user_lock_acquired:-false}" = true ] || return 1
+    [ -n "${staged_object_id:-}" ] && [ -n "${owned_work:-}" ] || return 1
     [ -n "${txn_file:-}" ] && [ -f "$txn_file" ] && [ ! -L "$txn_file" ] || return 1
     /usr/bin/perl -MJSON::PP -e '
         my ($txn, $target, $staged_id, $stage_dir) = @ARGV;
+        exit 1 if $staged_id eq "" || $stage_dir eq "";
         open(my $fh, "<", $txn) or exit 1;
         my $raw = do { local $/; <$fh> };
         close($fh);
         my $rec = eval { JSON::PP->new->decode($raw) };
         exit 1 unless ref($rec) eq "HASH";
+        my $sv = $rec->{schema_version};
+        exit 1 if defined($sv) && (ref($sv) || $sv !~ /\A[12]\z/);
         exit 1 unless ($rec->{writer} // "") eq "vendor" && ($rec->{phase} // "") eq "committed";
         exit 1 unless ($rec->{target} // "") eq $target;
-        exit 1 if $staged_id ne "" && ($rec->{staged_id} // "") ne $staged_id;
-        exit 1 if $stage_dir ne "" && ($rec->{stage_dir} // "") ne "" && ($rec->{stage_dir} // "") ne $stage_dir;
+        exit 1 unless ($rec->{staged_id} // "") eq $staged_id;
+        exit 1 unless ($rec->{stage_dir} // "") eq $stage_dir;
         exit 0;
     ' -- "$txn_file" "${target:-}" "${staged_object_id:-}" "${owned_work:-}" 2>/dev/null
 }
@@ -2053,6 +2060,22 @@ cleanup() {
         local rb_txn_active=false
         local rollback_slot="$work/rollback-target.app"
         local prev_bak_id=""
+        local rb_uid
+        rb_uid=$(id -u)
+        local rb_ledger="$work/ql-changes.json"
+        # B21-07 (P2): Compute pending Quick Look compensation flags from recorded writes and
+        # verified backup INDEPENDENTLY of target occupancy so missing targets never drop them!
+        if [ "$repair_started" = true ] && [ -f "$rb_ledger" ]; then
+            rb_prefs_pending=true
+            rb_elec_pending=true
+        fi
+        if [ -d "$work/previous.app" ] && [ ! -L "$work/previous.app" ]; then
+            local init_prev_bak_id=""
+            init_prev_bak_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
+            if [ -n "$initial_target_id" ] && [ "$init_prev_bak_id" = "$initial_target_id" ] && validate_flux_bundle_at_path "$work/previous.app" && [ -d "$work/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                rb_rereg_pending=true
+            fi
+        fi
 
         # B19-01 (P1): Inspect staged path, target, and previous.app against recorded IDs BEFORE
         # deciding restoration or deletion so interrupting between RENAME_SWAP and rename(staged, previous.app)
@@ -2137,9 +2160,6 @@ JXA_CLEANUP_MIDSWAP_REV
                     can_restore_previous=false
                     printf 'Previous target backup %s/previous.app is missing while rolling back upgrade; preserving %s and %s untouched.\n' "$work" "$target" "$txn_file" >&2
                 fi
-                local rb_uid
-                rb_uid=$(id -u)
-                local rb_ledger="$work/ql-changes.json"
                 if [ "$has_prev_backup" = true ] && [ -d "$work/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
                     rb_rereg_pending=true
                 fi
@@ -2147,12 +2167,24 @@ JXA_CLEANUP_MIDSWAP_REV
                     rb_prefs_pending=true
                     rb_elec_pending=true
                 fi
+                local allow_swap_rollback=true
                 if [ "$backup_mismatch_detected" != true ] && [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
                     if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
-                        write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
+                        # B21-06 (P2): Require verified pre-swap rollback checkpoint whenever pending
+                        # work exists; abort swap and preserve install journal + both bundles on failure!
+                        if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
                             "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
-                            "$work" "$rb_ledger" "$rb_uid" && rb_txn_active=true || true
+                            "$work" "$rb_ledger" "$rb_uid"; then
+                            rb_txn_active=true
+                        else
+                            allow_swap_rollback=false
+                            keep_work=true
+                            can_restore_previous=false
+                            printf 'Could not persist rollback checkpoint %s before reverse swap; leaving installed bundle at %s and previous backup preserved at %s/previous.app.\n' "$txn_file" "$target" "$work" >&2
+                        fi
                     fi
+                fi
+                if [ "$allow_swap_rollback" = true ] && [ "$backup_mismatch_detected" != true ] && [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
                     if [ -n "${FLUX_TEST_ROLLBACK_SWAP_READY_FILE:-}" ]; then
                         printf 'ready\n' > "$FLUX_TEST_ROLLBACK_SWAP_READY_FILE"
                     fi
@@ -2217,7 +2249,7 @@ JXA_RB_SWAP
                         fi
                     fi
                 fi
-                if [ "$restored_by_swap" != true ] && [ "$backup_mismatch_detected" != true ] && [ "$rb_swap_mismatch" != true ]; then
+                if [ "$allow_swap_rollback" = true ] && [ "$restored_by_swap" != true ] && [ "$backup_mismatch_detected" != true ] && [ "$rb_swap_mismatch" != true ]; then
                     local allow_fallback_isolate=true
                     if [ "$has_prev_backup" = true ]; then
                         # B16-02: Require verified rollback-phase TXN write BEFORE moving target on fallback volumes!
@@ -2284,7 +2316,23 @@ JXA_RESTORE_INTERVENING
                         backup_mismatch_detected=true
                         keep_work=true
                         printf 'Refusing exclusive restore of %s/previous.app: identity (%s) does not match pinned original target ID (%s); preserving %s and %s untouched.\n' "$work" "${prev_id:-invalid}" "${initial_target_id:-empty}" "$work" "$txn_file" >&2
-                    elif /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_EXCL'
+                    else
+                        local allow_excl_restore=true
+                        # B21-07 (P2): Persist pending Quick Look / re-registration rollback checkpoint
+                        # BEFORE exclusive restore when target was absent so interruption never loses it!
+                        if [ "${rb_txn_active:-false}" != true ] && { [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; }; then
+                            if write_rollback_txn_verified "true" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                                "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
+                                "$work" "$rb_ledger" "$rb_uid"; then
+                                rb_txn_active=true
+                            else
+                                allow_excl_restore=false
+                                keep_work=true
+                                printf 'Could not persist rollback checkpoint %s before exclusive restore; preserving %s/previous.app and %s untouched.\n' "$txn_file" "$work" "$txn_file" >&2
+                            fi
+                        fi
+                        if [ "$allow_excl_restore" = true ]; then
+                            if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_EXCL'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) {
@@ -2294,25 +2342,27 @@ function run(argv) {
     }
 }
 JXA_RESTORE_EXCL
-                    then
-                        restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
-                        if [ -n "$initial_target_id" ] && [ "$restored_id" = "$initial_target_id" ]; then
-                            if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
-                                write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
-                                    "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
-                                    "$work" "$work/ql-changes.json" "$(id -u)" && rb_txn_active=true || true
+                            then
+                                restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+                                if [ -n "$initial_target_id" ] && [ "$restored_id" = "$initial_target_id" ]; then
+                                    if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
+                                        write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                                            "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
+                                            "$work" "$rb_ledger" "$rb_uid" && rb_txn_active=true || true
+                                    else
+                                        rm -f "$txn_file" || true
+                                        rb_txn_active=false
+                                    fi
+                                    previous_restored_on_disk=true
+                                else
+                                    keep_work=true
+                                    printf 'Restored %s identity mismatch (%s != %s).\n' "$target" "$restored_id" "$initial_target_id" >&2
+                                fi
                             else
-                                rm -f "$txn_file" || true
-                                rb_txn_active=false
+                                keep_work=true
+                                printf 'Failed to restore previous %s; backup preserved at %s/previous.app\n' "$target" "$work" >&2
                             fi
-                            previous_restored_on_disk=true
-                        else
-                            keep_work=true
-                            printf 'Restored %s identity mismatch (%s != %s).\n' "$target" "$restored_id" "$initial_target_id" >&2
                         fi
-                    else
-                        keep_work=true
-                        printf 'Failed to restore previous %s; backup preserved at %s/previous.app\n' "$target" "$work" >&2
                     fi
                 else
                     keep_work=true
@@ -2436,7 +2486,21 @@ JXA_RESTORE_EXCL
         fi
         if [ "${rb_txn_active:-false}" = true ] || [ "$txn_owned_by_this_run" = true ] || [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
             if [ "$bundle_restored_on_disk" = true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ]; then
-                rm -f "$txn_file" || true
+                # B21-02 (P1): Persist and read back a terminal rollback record (all pending bits false)
+                # BEFORE removing recovery inputs or attempting final journal unlink; retain recovery
+                # inputs if terminal persistence fails so the next run can always recover cleanly!
+                if [ -e "$txn_file" ] || [ -L "$txn_file" ]; then
+                    if write_rollback_txn_verified "false" "false" "false" "false" \
+                        "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
+                        "$work" "$rb_ledger" "$rb_uid" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app"; then
+                        if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ]; then
+                            rm -f "$txn_file" || true
+                        fi
+                    else
+                        keep_work=true
+                        printf 'Failed to persist terminal rollback completion record %s; retaining recovery inputs in %s.\n' "$txn_file" "$work" >&2
+                    fi
+                fi
             else
                 keep_work=true
                 # B20-04: Preserve both backup and staged paths (and resolve actual backup location

@@ -449,9 +449,14 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
                 'sparkle:edSignature="sig2" length="200" type="application/octet-stream"/>\n'
                 '    </item>\n'
             )
+            clean_env = {
+                k: v for k, v in os.environ.items()
+                if k != 'APPCAST_DIGEST_OUT' and not k.startswith('FLUX_TEST_APPCAST_')
+            }
             r_ins = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), str(cur_file), '1.1.2'],
                 input=new_item_xml,
+                env=clean_env,
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(r_ins.returncode, 0, r_ins.stderr)
@@ -463,6 +468,7 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
                     '--verify-baseline', str(base_file), '--require-target',
                     str(cur_file), '1.1.2',
                 ],
+                env=clean_env,
                 capture_output=True, text=True, timeout=15,
             )
             self.assertEqual(r_val.returncode, 0, r_val.stderr)
