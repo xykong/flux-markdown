@@ -1,6 +1,6 @@
 import { readingRect } from './reading-geometry';
 import { createDiagramZoomControls, registerDiagramZoom } from './diagram-zoom-controls';
-import { canExportDiagramHost } from './diagram-actions';
+import { canExportDiagramHost, recordDiagramHostSourceRange } from './diagram-actions';
 import { closeDiagramFocus } from './diagram-focus';
 import { markRendererOwned } from './renderer-owned';
 
@@ -33,6 +33,7 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
             const paragraph = content.parentElement;
             if (paragraph?.tagName !== 'P' || !onlyChild(paragraph, content)) continue;
             const host = document.createElement('span'); host.className = 'svg-image-diagram';
+            recordDiagramHostSourceRange(host, paragraph);
             const viewport = document.createElement('span'); viewport.className = 'svg-image-viewport';
             viewport.tabIndex = 0; viewport.setAttribute('role', 'region'); viewport.setAttribute('aria-label', img.alt || 'SVG');
             const controls = createDiagramZoomControls('svg-image-tools', layout);

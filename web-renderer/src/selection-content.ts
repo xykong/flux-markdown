@@ -437,12 +437,20 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             block.setAttribute('data-source-line-end', node.getAttribute('data-source-line-end')!);
             return block;
         }
-        // A whole rendered diagram copies as the fenced source it came from.
-        const diagram = !source && format === 'markdown' ? originalDiagramSource(node) : undefined;
+        // A whole rendered diagram copies as its fenced source in Markdown and as a preformatted
+        // source block in plain text so complete diagrams are never dropped from plain-text copy (W16-03).
+        const diagram = !source ? originalDiagramSource(node) : undefined;
         if (diagram && wholly(node)) {
-            const pre = document.createElement('pre'), code = document.createElement('code');
-            code.className = `language-${diagram.language}`; code.textContent = diagram.source;
-            pre.append(code); return pre;
+            const pre = document.createElement('pre');
+            if (format === 'markdown') {
+                const code = document.createElement('code');
+                code.className = `language-${diagram.language}`;
+                code.textContent = diagram.source;
+                pre.append(code);
+            } else {
+                pre.textContent = diagram.source;
+            }
+            return pre;
         }
         if (!source && format === 'markdown' && node.tagName === 'IMG') {
             // A relative path from the file always wins. Without one, long embedded data

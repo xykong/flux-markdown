@@ -25,7 +25,7 @@ import {
     rewriteSrcset,
 } from './image-source';
 import './styles/selection-copy.css';
-import { diagramActionResult, pruneDiagramActions } from './diagram-actions';
+import { diagramActionResult, disposeAllDiagramActions, pruneDiagramActions } from './diagram-actions';
 import {
     beginReadingRender,
     finishReadingRender,
@@ -133,7 +133,7 @@ import { SearchEngine } from './search';
 import { SearchUI } from './search-ui';
 import { HelpOverlay } from './help-overlay';
 import { BlockquoteCollapse, revealCollapsedAncestors } from './blockquote-collapse';
-import { detectRtlContent } from './rtl';
+import { detectRtlContent, extractVisibleProseFromElement, extractVisibleProseFromTokens } from './rtl';
 import { DiffAnimator, buildPrintableSourceHTML, clearOwnedDiffMarks, pruneDisconnectedDiffMarks } from './diff-animator';
 import { computeLineDiff } from './diff-engine';
 import { currentRendererLanguage, rendererLabels } from './renderer-strings';
@@ -504,6 +504,47 @@ window.addEventListener('beforeprint', () => {
         }
     }
 
+    // Capture preview selection endpoints & direction BEFORE search highlights are temporarily
+    // cleared for print so returning from print restores selections inside Find highlights (W16-10).
+    if (!root.classList.contains('source-mode') && searchUI?.isSearchVisible()) {
+        const sel = window.getSelection();
+        if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.anchorNode && sel.focusNode) {
+            if (root.contains(sel.anchorNode) && root.contains(sel.focusNode)) {
+                const blocks = Array.from(root.children).filter((el): el is HTMLElement => el instanceof HTMLElement);
+                const capturePreviewPoint = (node: Node, offset: number): { blockIdx: number; charOffset: number } | null => {
+                    let cur: Node | null = node;
+                    while (cur && cur.parentNode !== root) cur = cur.parentNode;
+                    if (cur instanceof HTMLElement) {
+                        const blockIdx = blocks.indexOf(cur);
+                        if (blockIdx >= 0) {
+                            const charOffset = capturePreSelectionOffset(cur, node, offset);
+                            if (charOffset !== null) return { blockIdx, charOffset };
+                        }
+                    }
+                    return null;
+                };
+                const anchorPt = capturePreviewPoint(sel.anchorNode, sel.anchorOffset);
+                const focusPt = capturePreviewPoint(sel.focusNode, sel.focusOffset);
+                if (anchorPt && focusPt && (anchorPt.blockIdx !== focusPt.blockIdx || anchorPt.charOffset !== focusPt.charOffset)) {
+                    restoreSelectionPrint = () => {
+                        if (!isSamePrintDoc()) return;
+                        const liveSel = window.getSelection();
+                        if (!liveSel || (!liveSel.isCollapsed && liveSel.rangeCount > 0)) return;
+                        const liveBlocks = Array.from(root.children).filter((el): el is HTMLElement => el instanceof HTMLElement);
+                        const startBlock = liveBlocks[anchorPt.blockIdx];
+                        const endBlock = liveBlocks[focusPt.blockIdx];
+                        if (!startBlock || !endBlock) return;
+                        applyRestoredSelection(
+                            liveSel,
+                            resolvePreSelectionOffset(startBlock, anchorPt.charOffset),
+                            resolvePreSelectionOffset(endBlock, focusPt.charOffset)
+                        );
+                    };
+                }
+            }
+        }
+    }
+
     // Temporarily detach ONLY renderer-owned diff deleted markers during print so author-authored
     // elements carrying `.render-diff-deleted-marker` remain visible in print (W8-09).
     const detachedDiffMarkers: Array<{ marker: Element; placeholder: Comment }> = [];
@@ -753,13 +794,63 @@ function buildMd(enableTypst = true, typstSources?: Map<string, string>): Markdo
         slugifyWithState: (text: string, state: { env: { headingSlugs?: Set<string> } }) =>
             uniqueHeadingSlug(headingSlug(text), state.env),
     });
-    // Rewrite heading IDs that collide with DOMPurify's DOM-clobbering blocklist (e.g. title/body/name)
-    // or renderer shell IDs (e.g. diagram-focus/toc-container) to stable prefixed IDs while keeping
-    // the authored slug in `data-heading-slug` for anchor navigation and exported fragment links (W01, W03).
+    // Reserve explicit authored HTML `id` attributes BEFORE assigning generated Markdown heading IDs
+    // so `<h2 id="intro">` and `# Intro` never receive colliding IDs in either order, while keeping
+    // the author's explicit anchor stable (W16-19). Also rewrite heading IDs that collide with
+    // DOMPurify's DOM-clobbering blocklist or renderer shell IDs to stable prefixed IDs (W01, W03).
     instance.core.ruler.push('safe-heading-ids', state => {
-        const env = state.env as { headingDomIds?: Set<string>; headingDomIdCounters?: Map<string, number> };
+        const env = state.env as {
+            headingDomIds?: Set<string>;
+            headingDomIdCounters?: Map<string, number>;
+            explicitHtmlIds?: Set<string>;
+            scannedExplicitIds?: Array<{ line: number; id: string }>;
+        };
         const usedDomIds = env.headingDomIds ?? (env.headingDomIds = new Set<string>());
         const domIdCounters = env.headingDomIdCounters ?? (env.headingDomIdCounters = new Map<string, number>());
+        const explicitIds = env.explicitHtmlIds ?? (env.explicitHtmlIds = new Set<string>());
+        const scannedExplicit: Array<{ line: number; id: string }> = env.scannedExplicitIds ?? (env.scannedExplicitIds = []);
+        const extractHtmlIds = (html: string, line: number) => {
+            if (!html || !/\bid\s*=/i.test(html)) return;
+            const found: string[] = [];
+            if (typeof document !== 'undefined') {
+                const tpl = document.createElement('template');
+                tpl.innerHTML = html;
+                tpl.content.querySelectorAll('[id]').forEach(el => {
+                    if (el.closest('script, style, pre, code')) return;
+                    const v = (el.getAttribute('id') || '').trim();
+                    if (v) found.push(v);
+                });
+            }
+            if (found.length === 0) {
+                const stripped = html.replace(/<!--[\s\S]*?-->/g, '');
+                const re = /\bid\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi;
+                let m: RegExpExecArray | null;
+                while ((m = re.exec(stripped)) !== null) {
+                    const v = (m[1] || m[2] || m[3] || '').trim();
+                    if (v) found.push(v);
+                }
+            }
+            for (const id of found) {
+                explicitIds.add(id);
+                usedDomIds.add(id);
+                scannedExplicit.push({ line, id });
+            }
+        };
+        for (const token of state.tokens) {
+            const line = token.map?.[0] ?? 0;
+            if (token.type === 'html_block' && token.content) {
+                extractHtmlIds(token.content, line);
+            } else if (token.type === 'inline' && Array.isArray(token.children)) {
+                for (const child of token.children) {
+                    if (child.type === 'html_inline' && child.content) {
+                        extractHtmlIds(child.content, line);
+                    }
+                }
+            }
+        }
+        for (const id of explicitIds) {
+            usedDomIds.add(id);
+        }
         for (const token of state.tokens) {
             if (token.type !== 'heading_open') continue;
             const rawSlug = token.attrGet('id');
@@ -779,7 +870,11 @@ function buildMd(enableTypst = true, typstSources?: Map<string, string>): Markdo
             }
             usedDomIds.add(domId);
             if (domId !== rawSlug) {
-                token.attrSet('data-heading-slug', rawSlug);
+                // Only map `data-heading-slug` when `rawSlug` is NOT claimed by an explicit authored ID,
+                // so `<a href="#intro">` continues targeting the author's explicit anchor (W16-19).
+                if (!explicitIds.has(rawSlug)) {
+                    token.attrSet('data-heading-slug', rawSlug);
+                }
                 token.attrSet('id', domId);
             }
         }
@@ -1330,6 +1425,7 @@ interface DeferredSearchRefresh {
     searchRevision?: number;
 }
 let deferredSearchRefresh: DeferredSearchRefresh | null = null;
+let selectionPendingSearchRefresh: DeferredSearchRefresh | null = null;
 let linkFailureNoticeEl: HTMLElement | null = null;
 let disposeLinkFailureFeedback: (() => void) | null = null;
 
@@ -1365,6 +1461,7 @@ function scheduleFocusAwareSearchRefresh(
         const searchRevision = deferredSearchRefresh && deferredSearchRefresh.generation === opts.generation
             ? deferredSearchRefresh.searchRevision
             : opts.searchRevision;
+        selectionPendingSearchRefresh = null;
         deferredSearchRefresh = {
             generation: opts.generation,
             feedbackEpoch: opts.feedbackEpoch,
@@ -1376,8 +1473,20 @@ function scheduleFocusAwareSearchRefresh(
         return;
     }
     if (opts.protectSelection && (documentSelection(outputDiv) || copyPending(outputDiv))) {
+        const pendingEntry: DeferredSearchRefresh = {
+            generation: opts.generation,
+            feedbackEpoch: opts.feedbackEpoch,
+            themeRevision: opts.themeRevision,
+            protectSelection: opts.protectSelection,
+            preserveIndex: opts.preserveIndex,
+            searchRevision: opts.searchRevision,
+        };
+        selectionPendingSearchRefresh = pendingEntry;
         void waitForSafeCommit(outputDiv, isStillValid).then(safe => {
             if (!safe || !isStillValid() || !searchUI?.isSearchVisible()) return;
+            if (selectionPendingSearchRefresh === pendingEntry) {
+                selectionPendingSearchRefresh = null;
+            }
             if (documentSelection(outputDiv) || copyPending(outputDiv)) return;
             if (isDiagramFocusOpen()) {
                 deferredSearchRefresh = {
@@ -1394,6 +1503,7 @@ function scheduleFocusAwareSearchRefresh(
         });
         return;
     }
+    selectionPendingSearchRefresh = null;
     searchUI.refresh({ scroll: false, preserveIndex: resolvePreserve() });
 }
 
@@ -1496,10 +1606,11 @@ document.addEventListener('flux-overlay-changed', () => {
 
 function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
     deferredSearchRefresh = null;
+    selectionPendingSearchRefresh = null;
     hideLinkOpenFailureNotice();
     clearDiagramThemeRefreshCache();
     clearCachedSourceParserRetainedState();
-    pruneDiagramActions();
+    disposeAllDiagramActions();
     disposeBlockCopy();
     disposeMathLayout?.(); disposeMathLayout = undefined;
     disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
@@ -1522,6 +1633,7 @@ function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
 
 window.invalidateRender = () => {
     deferredSearchRefresh = null;
+    selectionPendingSearchRefresh = null;
     hideLinkOpenFailureNotice();
     clearDiagramThemeRefreshCache();
     discardStalePrintRestores();
@@ -1546,6 +1658,7 @@ window.invalidateRender = () => {
 };
 window.resetDocumentSurface = () => {
     deferredSearchRefresh = null;
+    selectionPendingSearchRefresh = null;
     hideLinkOpenFailureNotice();
     clearDiagramThemeRefreshCache();
     clearCachedSourceParserRetainedState();
@@ -1565,7 +1678,6 @@ window.resetDocumentSurface = () => {
     disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
     disposeSVGZoom?.(); disposeSVGZoom = undefined;
     clearMathStyles();
-    pruneDiagramActions();
     renderedDocumentIdentity = undefined;
     renderedViewMode = undefined;
     lastSearchedDocumentIdentity = undefined;
@@ -1582,6 +1694,9 @@ window.resetDocumentSurface = () => {
     } else {
         pruneDisconnectedDiffMarks();
     }
+    // Dispose all diagram action pending states and failure notices AFTER emptying #markdown-preview
+    // so no disconnected Mermaid/diagram host remains retained (W16-15).
+    disposeAllDiagramActions();
     blockquoteCollapse?.reset();
     renderStatus = 'invalidated';
     ++renderGeneration;
@@ -2177,6 +2292,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
     }
     discardStalePrintRestores();
     deferredSearchRefresh = null;
+    selectionPendingSearchRefresh = null;
     hideLinkOpenFailureNotice();
     const wasFollowing = followSnapshot !== undefined;
     closeDiagramFocus({ restoreState: false });
@@ -2363,6 +2479,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             abbreviations: undefined as Record<string, string> | undefined,
             headingSlugs: new Set(seed?.headings.filter(heading => heading.line < lineOffset).map(heading => heading.slug ?? heading.id)),
             headingDomIds: new Set(seed?.headings.filter(heading => heading.line < lineOffset).map(heading => heading.id)),
+            explicitHtmlIds: new Set(seed?.explicitIds?.filter(entry => entry.line < lineOffset).map(entry => entry.id)),
+            scannedExplicitIds: [] as Array<{ line: number; id: string }>,
             footnotes: undefined as unknown,
             mathmlBlocks: [] as MathMLBlockEntry[],
         });
@@ -2397,6 +2515,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         const headings = previous
             ? [...previous.headings.filter(heading => heading.line < restartLine!), ...parsedHeadings]
             : parsedHeadings;
+        const parsedExplicitIds = (environment.scannedExplicitIds || []).map(entry => ({
+            line: entry.line + (previous ? restartLine! : sourceLineOffset),
+            id: entry.id,
+        }));
+        const explicitIds = previous
+            ? [...(previous.explicitIds || []).filter(entry => entry.line < restartLine!), ...parsedExplicitIds]
+            : parsedExplicitIds;
         const tempDiv = document.createElement('div');
         const canBatch = largePreview &&
             options.progressive !== false && !previous && !(following && wasFollowing) && !mathSources.length && !environment.footnotes;
@@ -2688,7 +2813,31 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         searchEngine?.clear();
         const newRestartLine = lastBlockLine(tokens);
         const restartNode = newRestartLine === undefined ? undefined : blockElement(tempDiv, newRestartLine + 1, true);
+        const extractElementTypstSources = (el: Element | undefined): Array<[string, string]> | undefined => {
+            if (!el) return undefined;
+            const nodes: Element[] = [];
+            if (el.matches('.typst-placeholder, [data-typst-id]')) nodes.push(el);
+            el.querySelectorAll('.typst-placeholder, [data-typst-id]').forEach(n => nodes.push(n));
+            if (nodes.length === 0) return undefined;
+            return nodes.map(n => {
+                const tid = n.getAttribute('data-typst-id') ?? '';
+                const src = tid ? (typstSources.get(tid) ?? '') : (n.getAttribute('data-typst-source') ?? '');
+                return [tid, src] as [string, string];
+            });
+        };
+        const typstSourcesEqual = (
+            a: Array<[string, string]> | undefined,
+            b: Array<[string, string]> | undefined
+        ): boolean => {
+            if (!a && !b) return true;
+            if (!a || !b || a.length !== b.length) return false;
+            for (let i = 0; i < a.length; i++) {
+                if (a[i][0] !== b[i][0] || a[i][1] !== b[i][1]) return false;
+            }
+            return true;
+        };
         let restartHtml = restartNode?.outerHTML;
+        let restartTypstSources = extractElementTypstSources(restartNode);
         let roots: Element[] = [outputDiv];
         let slices: ChildNode[][] = [];
         if (previous) {
@@ -2709,11 +2858,21 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
                 return false;
             };
             const first = tempDiv.firstElementChild;
-            const keep = !!first && !cutHasError(cut) && first.getAttribute('data-source-line') === String(previous.restart.line + 1) && first.outerHTML === previous.restart.html;
+            const firstTypst = extractElementTypstSources(first ?? undefined);
+            // Compare out-of-band Typst placeholder sources alongside HTML so appending to an
+            // unclosed Typst fence on the same line never reuses the stale placeholder (W16-01).
+            const keep = !!first
+                && !cutHasError(cut)
+                && first.getAttribute('data-source-line') === String(previous.restart.line + 1)
+                && first.outerHTML === previous.restart.html
+                && typstSourcesEqual(firstTypst, previous.restart.typstSources);
             const added = Array.from(tempDiv.childNodes);
             if (keep && first) {
                 added.splice(0, added.indexOf(first) + 1);
-                if (restartNode === first) restartHtml = previous.restart.html;
+                if (restartNode === first) {
+                    restartHtml = previous.restart.html;
+                    restartTypstSources = previous.restart.typstSources;
+                }
             }
             // Remove any renderer-owned blockquote placeholder preceding `cut` so it does not dangle after replacement.
             if (!keep && cut.previousElementSibling && isRendererOwned(cut.previousElementSibling, 'blockquote-placeholder')) {
@@ -2745,8 +2904,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
                 : lineStart(text, newRestartLine - windowLine);
             const firstMathLine = mathSources.reduce<number | undefined>((first, source) => first === undefined || source.firstLine < first ? source.firstLine : first, undefined);
             pendingFollowSnapshot = {
-                text, key, prefix, headings,
-                restart: newRestartLine !== undefined && restartHtml !== undefined && restartOffset >= 0 ? { line: newRestartLine, offset: restartOffset, html: restartHtml } : undefined,
+                text, key, prefix, headings, explicitIds,
+                restart: newRestartLine !== undefined && restartHtml !== undefined && restartOffset >= 0
+                    ? { line: newRestartLine, offset: restartOffset, html: restartHtml, typstSources: restartTypstSources }
+                    : undefined,
                 hasDefinitions: hasDefinitions(environment),
                 firstMathLine,
                 hasUnresolvedPrefixContext: detectUnresolvedPrefixContext(text, newRestartLine !== undefined ? newRestartLine - windowLine : undefined),
@@ -2845,7 +3006,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             blockquoteCollapse.setInitialState(options.collapseBlockquotes === true);
         }
 
-        if (detectRtlContent(renderBody)) {
+        // Detect RTL direction strictly from visible prose (link labels, headings, paragraphs) so
+        // hidden ASCII URLs or code fences cannot flip an Arabic document to LTR (W16-11).
+        const visibleProse = previous ? extractVisibleProseFromElement(outputDiv) : extractVisibleProseFromTokens(tokens);
+        if (detectRtlContent(visibleProse)) {
             outputDiv.setAttribute('dir', 'rtl');
         } else if (interfaceIsRtl) {
             outputDiv.setAttribute('dir', 'ltr');
@@ -3235,10 +3399,20 @@ window.updateTheme = function (theme: string) {
                 || !!focusDialog?.querySelector('.mermaid, .vega-diagram');
             if (!hasThemeDiagrams) {
                 // Pure CSS-only theme change: keep existing text nodes, Find highlight spans,
-                // active DOM selections, and pending copy receipts completely intact (W12-02).
+                // active DOM selections, and pending copy receipts completely intact (W12-02),
+                // while transferring any still-pending selection- or focus-deferred Find refresh
+                // onto the new theme revision so it is never silently cancelled (W16-14).
                 committedThemeRevision = myThemeRev;
                 currentThemeRefresh = Promise.resolve();
                 if (followSnapshot) followSnapshot.renderedTheme = activeTheme;
+                if (deferredSearchRefresh && deferredSearchRefresh.generation === gen && deferredSearchRefresh.feedbackEpoch === feedbackEpoch) {
+                    deferredSearchRefresh = { ...deferredSearchRefresh, themeRevision: myThemeRev };
+                }
+                if (selectionPendingSearchRefresh && selectionPendingSearchRefresh.generation === gen && selectionPendingSearchRefresh.feedbackEpoch === feedbackEpoch) {
+                    const pendingRefresh = selectionPendingSearchRefresh;
+                    selectionPendingSearchRefresh = null;
+                    scheduleFocusAwareSearchRefresh(outputDiv, { ...pendingRefresh, themeRevision: myThemeRev });
+                }
                 return;
             }
             const refreshOptions = diagramThemeRefreshOptions;

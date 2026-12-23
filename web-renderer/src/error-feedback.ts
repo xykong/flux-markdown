@@ -92,30 +92,43 @@ export function refreshErrorFeedbackLanguage(): void {
 }
 
 const REPORT_LABELS: Record<string, string> = { en: 'Report', zh: '反馈', de: 'Melden', fr: 'Signaler', es: 'Informar', ar: 'ملاحظات' };
+/** Direct Report opens GitHub Issues with safe technical diagnostics only; the user confirms publication on GitHub (Q16-12). */
 const REPORT_DISCLOSURES: Record<string, string> = {
-    en: 'Opens GitHub Issues with safe technical diagnostics only (no document content or paths).',
-    zh: '打开 GitHub Issues 并仅附带安全技术诊断信息（不含文档内容或路径）。',
-    de: 'Öffnet GitHub Issues nur mit sicheren technischen Diagnosedaten (ohne Dokumentinhalt oder Pfade).',
-    fr: 'Ouvre GitHub Issues avec uniquement des diagnostics techniques sûrs (sans contenu ni chemins).',
-    es: 'Abre GitHub Issues solo con diagnósticos técnicos seguros (sin contenido ni rutas del documento).',
-    ar: 'يفتح GitHub Issues ببيانات تشخيصية تقنية آمنة فقط (دون محتوى المستند أو المسارات).',
+    en: 'Opens GitHub Issues with safe technical diagnostics only (no document content or paths). You confirm publication on GitHub.',
+    zh: '直接打开 GitHub Issues 并仅附带安全技术诊断信息（不含文档内容或路径），在 GitHub 上由您确认提交。',
+    de: 'Öffnet GitHub Issues direkt mit sicheren technischen Diagnosedaten (ohne Dokumentinhalt oder Pfade). Sie bestätigen die Veröffentlichung auf GitHub.',
+    fr: 'Ouvre directement GitHub Issues avec uniquement des diagnostics techniques sûrs (sans contenu ni chemins). Vous confirmez la publication sur GitHub.',
+    es: 'Abre GitHub Issues directamente solo con diagnósticos técnicos seguros (sin contenido ni rutas). Usted confirma la publicación en GitHub.',
+    ar: 'يفتح GitHub Issues مباشرة ببيانات تشخيصية تقنية آمنة فقط (دون محتوى المستند أو المسارات)، وتؤكد النشر بنفسك على GitHub.',
 };
-/** Quick Look file-backed feedback hands off to FluxMarkdown's local review before GitHub confirmation (Q12-21). */
-const QUICKLOOK_REPORT_DISCLOSURES: Record<string, string> = {
-    en: 'Opens FluxMarkdown to review this error and system information before you confirm on GitHub.',
-    zh: '将打开 FluxMarkdown 以检查此错误和系统信息，随后在 GitHub 上由您确认提交。',
-    de: 'Öffnet FluxMarkdown, damit Sie diesen Fehler und Systeminformationen prüfen können, bevor Sie auf GitHub bestätigen.',
-    fr: 'Ouvre FluxMarkdown pour vérifier cette erreur et les informations système avant confirmation sur GitHub.',
-    es: 'Abre FluxMarkdown para revisar este error y la información del sistema antes de confirmar en GitHub.',
-    ar: 'يفتح FluxMarkdown لمراجعة هذا الخطأ ومعلومات النظام قبل التأكيد على GitHub.',
+/** Review opens FluxMarkdown locally to inspect diagnostics and optional reproduction materials before GitHub confirmation (Q16-12). */
+const APP_REVIEW_DISCLOSURES: Record<string, string> = {
+    en: 'Opens FluxMarkdown to review this error, diagnostics, and optional reproduction materials before you confirm on GitHub.',
+    zh: '打开 FluxMarkdown 本地检查此错误、诊断信息及可选复现材料，确认后再提交至 GitHub。',
+    de: 'Öffnet FluxMarkdown lokal zur Prüfung dieses Fehlers, der Diagnosedaten und optionaler Reproduktionsdateien vor der Bestätigung auf GitHub.',
+    fr: 'Ouvre FluxMarkdown localement pour vérifier cette erreur, les diagnostics et les éléments de reproduction facultatifs avant confirmation sur GitHub.',
+    es: 'Abre FluxMarkdown localmente para revisar este error, los diagnósticos y materiales opcionales antes de confirmar en GitHub.',
+    ar: 'يفتح FluxMarkdown محليًا لمراجعة هذا الخطأ والبيانات التشخيصية ومواد إعادة الإنتاج الاختيارية قبل التأكيد على GitHub.',
+};
+const QUICKLOOK_REVIEW_DISCLOSURES: Record<string, string> = {
+    en: 'Opens FluxMarkdown to review this error, system information, and the captured preview locally before you confirm on GitHub.',
+    zh: '将打开 FluxMarkdown 本地检查此错误、系统信息及已捕获的预览内容，随后在 GitHub 上由您确认提交。',
+    de: 'Öffnet FluxMarkdown, um diesen Fehler, Systeminformationen und die erfasste Vorschau lokal zu prüfen, bevor Sie auf GitHub bestätigen.',
+    fr: 'Ouvre FluxMarkdown pour vérifier localement cette erreur, les informations système et l’aperçu capturé avant confirmation sur GitHub.',
+    es: 'Abre FluxMarkdown para revisar localmente este error, la información del sistema y la vista previa capturada antes de confirmar en GitHub.',
+    ar: 'يفتح FluxMarkdown لمراجعة هذا الخطأ ومعلومات النظام والمعاينة الملتقطة محليًا قبل التأكيد على GitHub.',
 };
 
 function reportDisclosureForCurrentContext(language: string): string {
+    return REPORT_DISCLOSURES[language] || REPORT_DISCLOSURES.en;
+}
+
+function reviewDisclosureForCurrentContext(language: string): string {
     const ctx = document.documentElement.getAttribute('data-context') || window.__fluxContext || 'app';
     if (ctx === 'quicklook' || ctx === 'finder') {
-        return QUICKLOOK_REPORT_DISCLOSURES[language] || QUICKLOOK_REPORT_DISCLOSURES.en;
+        return QUICKLOOK_REVIEW_DISCLOSURES[language] || QUICKLOOK_REVIEW_DISCLOSURES.en;
     }
-    return REPORT_DISCLOSURES[language] || REPORT_DISCLOSURES.en;
+    return APP_REVIEW_DISCLOSURES[language] || APP_REVIEW_DISCLOSURES.en;
 }
 const REVIEW_LABELS: Record<string, string> = { en: 'Review…', zh: '检查…', de: 'Prüfen…', fr: 'Vérifier…', es: 'Revisar…', ar: 'مراجعة…' };
 const RETRY_TITLES: Record<string, string> = {
@@ -369,7 +382,7 @@ function allocateIncidentID(kind: ErrorKind, reason: string, allowDistinct: bool
     return { id, isFirstAllocationForID, shareIncident };
 }
 
-function validateFeedbackSourceRange(lineStart?: number, lineEnd?: number): { lineStart?: number; lineEnd?: number } {
+export function validateFeedbackSourceRange(lineStart?: number, lineEnd?: number): { lineStart?: number; lineEnd?: number } {
     if (document.documentElement.getAttribute('data-line-numbers-relative') === 'true') {
         return {};
     }
@@ -489,6 +502,9 @@ export function createStandaloneIncidentFeedbackControls(options: {
         const lang = currentRendererLanguage();
         reportButton.textContent = rendererLabels().reportProblem;
         inspectButton.textContent = REVIEW_LABELS[lang] || REVIEW_LABELS.en;
+        const reviewDisclosure = reviewDisclosureForCurrentContext(lang);
+        inspectButton.title = reviewDisclosure;
+        inspectButton.setAttribute('aria-description', reviewDisclosure);
         fallback.syncLanguage();
     };
 
@@ -786,6 +802,9 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         entry.language = language;
         entry.triggerLabel.textContent = REPORT_LABELS[language] || REPORT_LABELS.en;
         entry.inspectBtn.textContent = REVIEW_LABELS[language] || REVIEW_LABELS.en;
+        const reviewDisclosure = reviewDisclosureForCurrentContext(language);
+        entry.inspectBtn.title = reviewDisclosure;
+        entry.inspectBtn.setAttribute('aria-description', reviewDisclosure);
         entry.fallback.syncLanguage();
         syncMathHint(element, entry);
         syncRecoverButton(element, entry);
@@ -901,6 +920,9 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         inspectBtn.className = 'error-feedback-inspect';
         inspectBtn.dataset.feedbackAction = 'inspect';
         inspectBtn.setAttribute('aria-haspopup', 'dialog');
+        const reviewDisclosure = reviewDisclosureForCurrentContext(language);
+        inspectBtn.title = reviewDisclosure;
+        inspectBtn.setAttribute('aria-description', reviewDisclosure);
         inspectBtn.textContent = REVIEW_LABELS[language] || REVIEW_LABELS.en;
 
         const post = (action: 'record' | 'report' | 'inspect' | 'recover'): void => {

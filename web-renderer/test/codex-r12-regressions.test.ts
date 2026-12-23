@@ -662,7 +662,7 @@ describe('Codex Round 12 Web Renderer Regressions (W12-01..W12-16)', () => {
         overlay2.dispose();
     });
 
-    test('Q12-21: Quick Look inline Report tooltip and aria-description match the local FluxMarkdown review handoff across all 6 locales', async () => {
+    test('Q12-21 / Q16-12: Quick Look inline Report and Review tooltips/aria-descriptions match their actual transports across all 6 locales', async () => {
         await window.renderMarkdown('![Missing](missing.png)', {
             context: 'quicklook',
             uiLanguage: 'en',
@@ -672,17 +672,25 @@ describe('Codex Round 12 Web Renderer Regressions (W12-01..W12-16)', () => {
         img.dispatchEvent(new Event('error'));
         await new Promise(r => setTimeout(r, 10));
 
-        const trigger = img.closest('.error-feedback-region')!.querySelector<HTMLButtonElement>('.error-feedback-trigger')!;
-        expect(trigger.title).toContain('FluxMarkdown');
-        expect(trigger.title).toContain('review');
+        const region = img.closest('.error-feedback-region')!;
+        const trigger = region.querySelector<HTMLButtonElement>('.error-feedback-trigger')!;
+        const inspect = region.querySelector<HTMLButtonElement>('.error-feedback-inspect')!;
+        expect(trigger.title).toContain('GitHub');
+        expect(trigger.title).not.toContain('FluxMarkdown');
         expect(trigger.getAttribute('aria-description')).toBe(trigger.title);
+        expect(inspect.title).toContain('FluxMarkdown');
+        expect(inspect.title).toContain('review');
+        expect(inspect.getAttribute('aria-description')).toBe(inspect.title);
 
         for (const lang of ALL_LOCALES) {
             window.__fluxLang = lang;
             const { refreshErrorFeedbackLanguage } = await import('../src/error-feedback');
             refreshErrorFeedbackLanguage();
-            expect(trigger.title).toContain('FluxMarkdown');
+            expect(trigger.title).toContain('GitHub');
+            expect(trigger.title).not.toContain('FluxMarkdown');
             expect(trigger.getAttribute('aria-description')).toBe(trigger.title);
+            expect(inspect.title).toContain('FluxMarkdown');
+            expect(inspect.getAttribute('aria-description')).toBe(inspect.title);
         }
     });
 });

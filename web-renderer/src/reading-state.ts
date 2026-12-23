@@ -1,5 +1,5 @@
 import { readingRect } from './reading-geometry';
-import { cancelPendingReadingZoom, getCurrentReadingZoom, setReadingZoom } from './reading-zoom';
+import { cancelPendingReadingZoom, getCurrentReadingZoom, getReadingZoomRevision, hasQueuedDocumentZoom, setReadingZoom } from './reading-zoom';
 import { feedbackGeneration } from './error-feedback';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { isCommandOnly } from './keyboard-shortcuts';
@@ -17,6 +17,7 @@ let restoring=false;
 let resyncing=false;
 let rendering=false;
 let renderAnchor: ReadingState | undefined;
+let renderAnchorZoomRev: number | undefined;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let nativeHistory=false;
 let readingEpoch = 0;
@@ -185,10 +186,12 @@ function isElementVisibleInLayout(el: Element, root: HTMLElement | null): boolea
     return true;
 }
 
-export function restoreReadingState(state: ReadingState): boolean {
+export function restoreReadingState(state: ReadingState, options?: { preserveQueuedZoom?: boolean }): boolean {
     if(!state || !Number.isFinite(state.zoom) || !Number.isFinite(state.top) || !Number.isInteger(state.index))return false;
     restoring=true;
-    setReadingZoom(state.zoom);
+    if (!(options?.preserveQueuedZoom && hasQueuedDocumentZoom())) {
+        setReadingZoom(state.zoom, undefined, { fromRestore: true });
+    }
     const root=shellElementById('markdown-preview'), list=blocks();
     const currentMode: 'preview' | 'source' = root?.classList.contains('source-mode') ? 'source' : 'preview';
     const sameView = state.mode === undefined || state.mode === currentMode;
@@ -349,8 +352,12 @@ export function beginReadingRender(
         cancelPendingReadingFrames();
         cancelPendingReadingZoom();
         renderAnchor = undefined;
+        renderAnchorZoomRev = undefined;
     }
-    else if (!rendering && !options?.preserveScroll && blocks().length) renderAnchor = captureReadingState();
+    else if (!rendering && !options?.preserveScroll && blocks().length) {
+        renderAnchor = captureReadingState();
+        renderAnchorZoomRev = getReadingZoomRevision();
+    }
     if (!sameLocalDoc) {
         history = []; cursor = -1;
         if (nextId && !options?.preserveScroll) {
@@ -372,6 +379,7 @@ export function resetReadingHistory(): void {
     history = [];
     cursor = -1;
     renderAnchor = undefined;
+    renderAnchorZoomRev = undefined;
     rendering = false;
     if (!nativeHistory) updateNavigation();
 }
@@ -379,14 +387,22 @@ export function abortReadingRender(): void {
     rendering=false;
 }
 export function finishReadingRender(saved?: ReadingState, preserved?: ReadingState, initialZoom?: number): void {
-    rendering=false;renderAnchor=undefined;
-    const nextState=preserved || saved;
+    const capturedZoomRev = renderAnchorZoomRev;
+    rendering=false;renderAnchor=undefined;renderAnchorZoomRev=undefined;
+    // If the user changed zoom (directly or via a queued zoom frame) while a same-document reload
+    // was deferred, keep the newer manual zoom instead of reverting to the pre-reload snapshot (W16-09).
+    const zoomChangedDuringRender = preserved !== undefined
+        && capturedZoomRev !== undefined
+        && getReadingZoomRevision() !== capturedZoomRev;
+    const nextState = preserved
+        ? (zoomChangedDuringRender ? { ...preserved, zoom: getCurrentReadingZoom() } : preserved)
+        : saved;
     if(nextState) {
-        restoreReadingState(nextState);
+        restoreReadingState(nextState, { preserveQueuedZoom: zoomChangedDuringRender });
     } else if (typeof initialZoom === 'number' && Number.isFinite(initialZoom)) {
         // Apply host's initial global zoom preference on first open WITHOUT interactive center-screen
         // anchor scrolling so fresh documents always open at the top (H14-11, W15-18).
-        setReadingZoom(initialZoom, undefined, { silent: true, skipScrollAnchor: true });
+        setReadingZoom(initialZoom, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
     }
     installNavigation();saveReadingState();
 }

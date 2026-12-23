@@ -511,7 +511,7 @@ function prepareVegaLiteSpecForTheme(
     isDark: boolean,
     authorBg: VegaBackgroundPolicy
 ): unknown {
-    if (!authorBg.needsDarkForegroundDefaults || typeof rawSpec !== 'object' || rawSpec === null) {
+    if (typeof rawSpec !== 'object' || rawSpec === null) {
         return rawSpec;
     }
     void isDark;
@@ -523,14 +523,28 @@ function prepareVegaLiteSpecForTheme(
         ? (config.style as Record<string, unknown>)
         : {}) as Record<string, unknown>;
     const styleText = style.text;
-    const styleTextHasColor = typeof styleText === 'object' && styleText !== null
-        && ((styleText as Record<string, unknown>).fill !== undefined || (styleText as Record<string, unknown>).color !== undefined);
+    const styleTextObj = (typeof styleText === 'object' && styleText !== null)
+        ? (styleText as Record<string, unknown>)
+        : null;
+    const styleTextFill = styleTextObj?.fill !== undefined ? styleTextObj.fill : styleTextObj?.color;
     const existingText = (typeof config.text === 'object' && config.text !== null
         ? { ...(config.text as Record<string, unknown>) }
         : {}) as Record<string, unknown>;
-    if (!styleTextHasColor && existingText.fill === undefined && existingText.color === undefined) {
+    let modified = false;
+    // Vega-Lite 6 ignores `config.style.text.fill` when synthesizing `encode.update.fill` for text
+    // marks and falls back to `"black"` (invisible on dark backgrounds — W16-13). Mirror an explicit
+    // style-only text fill into `config.text.fill` without overriding explicit mark/encoding choices.
+    if (styleTextFill !== undefined && existingText.fill === undefined && existingText.color === undefined) {
+        existingText.fill = styleTextFill;
+        config.text = existingText;
+        modified = true;
+    } else if (styleTextFill === undefined && authorBg.needsDarkForegroundDefaults && existingText.fill === undefined && existingText.color === undefined) {
         existingText.color = '#e6edf3';
         config.text = existingText;
+        modified = true;
+    }
+    if (!modified) {
+        return rawSpec;
     }
     spec.config = config;
     return spec;
@@ -804,10 +818,12 @@ export async function renderMermaidDiagrams(
                 if (!isCurrent() || !div.isConnected) return;
                 const errorMessage = renderErr instanceof Error ? renderErr.message : String(renderErr);
                 logToSwift('JS Mermaid render error');
+                const lbl = rendererLabels();
                 div.innerHTML = `<div class="mermaid-error">
-                    <div class="mermaid-error-title">${rendererLabels().mermaidSyntaxError}</div>
+                    <div class="mermaid-error-title">${escapeHtml(lbl.mermaidSyntaxError)}</div>
+                    <p class="mermaid-error-guidance">${escapeHtml(lbl.mermaidErrorGuidance)}</p>
+                    <details class="mermaid-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>
                     <pre class="mermaid-error-message">${escapeHtml(errorMessage)}</pre>
-                    <details class="mermaid-error-details"><summary>${rendererLabels().showSourceCode}</summary>
                     <pre class="mermaid-error-source">${escapeHtml(code)}</pre></details>
                 </div>`;
                 const errNode = div.querySelector('.mermaid-error');
@@ -1042,9 +1058,13 @@ export async function renderVegaDiagrams(
             if (!isCurrent() || signal?.aborted || !pre.isConnected) continue;
             const msg = err instanceof Error ? err.message : String(err);
             logToSwift('[Vega] Render error');
+            const lbl = rendererLabels();
             const errDiv = document.createElement('div');
             errDiv.className = 'vega-error';
-            errDiv.textContent = `${rendererLabels().vegaError}: ${msg}`;
+            errDiv.innerHTML = `<div class="vega-error-title">${escapeHtml(lbl.vegaError)}</div>` +
+                `<p class="vega-error-guidance">${escapeHtml(lbl.vegaErrorGuidance)}</p>` +
+                `<details class="vega-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>` +
+                `<pre class="vega-error-message">${escapeHtml(msg)}</pre></details>`;
             copySourceRange(pre, errDiv);
             markRendererOwned(errDiv, 'error-node');
             pre.insertAdjacentElement('afterend', errDiv);
@@ -1316,9 +1336,13 @@ export async function renderGraphvizDiagrams(
         if (!src) {
             if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
             if (!isCurrent() || !pre.isConnected) continue;
+            const lbl = rendererLabels();
             const errDiv = document.createElement('div');
             errDiv.className = 'graphviz-error';
-            errDiv.textContent = `${rendererLabels().graphvizError}: ${rendererLabels().emptyGraphvizSource}`;
+            errDiv.innerHTML = `<div class="graphviz-error-title">${escapeHtml(lbl.graphvizError)}</div>` +
+                `<p class="graphviz-error-guidance">${escapeHtml(lbl.graphvizErrorGuidance)}</p>` +
+                `<details class="graphviz-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>` +
+                `<pre class="graphviz-error-message">${escapeHtml(lbl.emptyGraphvizSource)}</pre></details>`;
             copySourceRange(pre, errDiv);
             markRendererOwned(errDiv, 'error-node');
             pre.insertAdjacentElement('afterend', errDiv);
@@ -1336,9 +1360,13 @@ export async function renderGraphvizDiagrams(
             wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
             const gvSvg = wrapper.querySelector('svg');
             if (!gvSvg) {
+                const lbl = rendererLabels();
                 const errDiv = document.createElement('div');
                 errDiv.className = 'graphviz-error';
-                errDiv.textContent = `${rendererLabels().graphvizError}: ${rendererLabels().emptyGraphvizSource}`;
+                errDiv.innerHTML = `<div class="graphviz-error-title">${escapeHtml(lbl.graphvizError)}</div>` +
+                    `<p class="graphviz-error-guidance">${escapeHtml(lbl.graphvizErrorGuidance)}</p>` +
+                    `<details class="graphviz-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>` +
+                    `<pre class="graphviz-error-message">${escapeHtml(lbl.emptyGraphvizSource)}</pre></details>`;
                 copySourceRange(pre, errDiv);
                 markRendererOwned(errDiv, 'error-node');
                 pre.insertAdjacentElement('afterend', errDiv);
@@ -1354,9 +1382,13 @@ export async function renderGraphvizDiagrams(
             if (!isCurrent() || !pre.isConnected) continue;
             const msg = err instanceof Error ? err.message : String(err);
             logToSwift('[Graphviz] Render error');
+            const lbl = rendererLabels();
             const errDiv = document.createElement('div');
             errDiv.className = 'graphviz-error';
-            errDiv.textContent = `${rendererLabels().graphvizError}: ${msg}`;
+            errDiv.innerHTML = `<div class="graphviz-error-title">${escapeHtml(lbl.graphvizError)}</div>` +
+                `<p class="graphviz-error-guidance">${escapeHtml(lbl.graphvizErrorGuidance)}</p>` +
+                `<details class="graphviz-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>` +
+                `<pre class="graphviz-error-message">${escapeHtml(msg)}</pre></details>`;
             copySourceRange(pre, errDiv);
             markRendererOwned(errDiv, 'error-node');
             pre.insertAdjacentElement('afterend', errDiv);
@@ -1436,9 +1468,12 @@ export async function renderTypstDiagrams(
                 if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
                 if (!isCurrent() || !placeholder.isConnected) return;
                 logToSwift('JS Typst render error');
+                const lbl = rendererLabels();
                 placeholder.innerHTML = `<div class="typst-math-block typst-error">
-                    <div class="typst-error-title">${rendererLabels().typstRenderError}</div>
-                    <pre class="typst-error-source">${escapeHtml(source)}</pre>
+                    <div class="typst-error-title">${escapeHtml(lbl.typstRenderError)}</div>
+                    <p class="typst-error-guidance">${escapeHtml(lbl.typstErrorGuidance)}</p>
+                    <details class="typst-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>
+                    <pre class="typst-error-source">${escapeHtml(source)}</pre></details>
                 </div>`;
                 const errNode = placeholder.querySelector('.typst-error');
                 if (errNode) markRendererOwned(errNode, 'error-node');

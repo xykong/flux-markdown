@@ -319,49 +319,67 @@ describe('Codex Round 15 Web Renderer Regressions (W15-01..W15-24)', () => {
     });
 
     test('W15-07: Retained and appended block-copy controls send the new generation after a staged Follow update', async () => {
+        const blockCopyModule = await import('../src/block-copy');
+        const realInstallBlockCopy = blockCopyModule.installBlockCopy;
+        let liveController: ReturnType<typeof blockCopyModule.installBlockCopy> | undefined;
+        const installSpy = jest.spyOn(blockCopyModule, 'installBlockCopy').mockImplementation((...args) => {
+            const ctrl = realInstallBlockCopy(...args);
+            liveController = ctrl;
+            return ctrl;
+        });
+        const pendingReceipts: Array<{ id: string; generation: string; text: string }> = [];
         const blockCopyPosts: Array<{ id: string; generation: string; text: string }> = [];
+        let autoAck = true;
         window.webkit!.messageHandlers.blockCopy = {
             postMessage: req => {
                 blockCopyPosts.push(req);
-                window.blockCopyResult(req.id, req.generation, true);
+                if (autoAck) {
+                    window.blockCopyResult(req.id, req.generation, true);
+                } else {
+                    pendingReceipts.push(req);
+                }
             },
         };
-        const baseOpts = { context: 'quicklook' as const, followFile: true, documentId: 'w15-07', showCopyButtons: true };
-        window.setFeedbackGeneration('g1');
-        const initialText = '```txt\nfoo\n```\n\nTail\n\n';
-        await window.renderMarkdown(initialText, baseOpts);
-        window.setQuickLookFollow!(true);
-        await window.renderMarkdown(initialText, baseOpts);
+        try {
+            const baseOpts = { context: 'quicklook' as const, followFile: true, documentId: 'w15-07', showCopyButtons: true };
+            window.setFeedbackGeneration('g1');
+            const initialText = '```txt\nfoo\n```\n\nTail\n\n';
+            await window.renderMarkdown(initialText, baseOpts);
+            window.setQuickLookFollow!(true);
+            await window.renderMarkdown(initialText, baseOpts);
 
-        const firstPre = document.querySelector<HTMLElement>('#markdown-preview pre')!;
-        window.setFeedbackGeneration('g2', { sameDocument: true });
-        await window.renderMarkdown('```txt\nbar\n```\n\n', { ...baseOpts, followAppendBase: initialText.length });
+            const firstPre = document.querySelector<HTMLElement>('#markdown-preview pre')!;
+            window.setFeedbackGeneration('g2', { sameDocument: true });
+            await window.renderMarkdown('```txt\nbar\n```\n\n', { ...baseOpts, followAppendBase: initialText.length });
 
-        expect(firstPre.isConnected).toBe(true);
-        const copyButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('#markdown-preview .block-copy-tools button'));
-        expect(copyButtons.length).toBe(2);
+            const pres = Array.from(document.querySelectorAll<HTMLElement>('#markdown-preview pre'));
+            expect(firstPre.isConnected).toBe(true);
+            expect(pres.length).toBe(2);
+            expect(liveController).toBeDefined();
 
-        // Dispatch trusted-like click via actual button handlers? Note block-copy checks event.isTrusted,
-        // so test direct controller behavior via installBlockCopy AND verify full integration via selection-copy/gen!
-        // Also test installBlockCopy directly with extend(roots, 'g2') to verify generation update & per-request capture.
-        const { installBlockCopy } = await import('../src/block-copy');
-        const host = document.createElement('div');
-        const p1 = document.createElement('pre'); p1.innerHTML = '<code>foo</code>';
-        host.appendChild(p1);
-        document.body.appendChild(host);
-        const sent: Array<{ generation: string; text: string }> = [];
-        const ctrl = installBlockCopy(host, 'g1', async req => { sent.push({ generation: req.generation, text: req.text }); return true; });
-        const p2 = document.createElement('pre'); p2.innerHTML = '<code>bar</code>';
-        host.appendChild(p2);
-        ctrl.extend([p2], 'g2');
-        await ctrl.copy(p1);
-        await ctrl.copy(p2);
-        ctrl.dispose();
-        host.remove();
-        expect(sent).toEqual([
-            { generation: 'g2', text: 'foo' },
-            { generation: 'g2', text: 'bar' },
-        ]);
+            // Exercise the REAL production controller installed by renderMarkdown for both retained & appended blocks (W16-18).
+            await liveController!.copy(pres[0]);
+            await liveController!.copy(pres[1]);
+            expect(blockCopyPosts.map(p => ({ generation: p.generation, text: p.text }))).toEqual([
+                { generation: 'g2', text: 'foo\n' },
+                { generation: 'g2', text: 'bar\n' },
+            ]);
+
+            // Verify late-receipt isolation: a receipt tagged with old generation 'g1' must NOT settle a 'g2' request!
+            autoAck = false;
+            let settled = false;
+            const copyPromise = liveController!.copy(pres[0]).then(() => { settled = true; });
+            await Promise.resolve();
+            expect(pendingReceipts.length).toBe(1);
+            window.blockCopyResult(pendingReceipts[0].id, 'g1', true);
+            await Promise.resolve();
+            expect(settled).toBe(false);
+            window.blockCopyResult(pendingReceipts[0].id, 'g2', true);
+            await copyPromise;
+            expect(settled).toBe(true);
+        } finally {
+            installSpy.mockRestore();
+        }
     });
 
     test('W15-08: Incremental Follow clears old diff highlights on unchanged blocks before applying new diffs or no-diff reloads', async () => {

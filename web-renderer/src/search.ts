@@ -363,6 +363,21 @@ function advanceZeroLengthRegexIndex(regex: RegExp, text: string): void {
     regex.lastIndex = index + 1;
 }
 
+/**
+ * When a nonempty candidate fails ONLY the whole-word boundary test (e.g. `Pineapple apple apple`
+ * matching `apple apple`), resume one Unicode code point after the candidate's start so a valid
+ * overlapping phrase starting inside the rejected candidate is never skipped (W16-04).
+ */
+function advanceAfterRejectedWholeWord(regex: RegExp, text: string, startOffset: number): void {
+    if (startOffset >= text.length) {
+        regex.lastIndex = text.length + 1;
+        return;
+    }
+    const cp = text.codePointAt(startOffset);
+    const step = cp !== undefined && cp > 0xffff ? 2 : 1;
+    regex.lastIndex = startOffset + step;
+}
+
 export class SearchEngine {
     private matches: SearchMatch[] = [];
     private currentIndex: number = -1;
@@ -621,12 +636,17 @@ export class SearchEngine {
             while (match) {
                 const startOffset = match.index;
                 const endOffset = match.index + match[0].length;
-                if (endOffset > startOffset && (!enforceWholeWord || matchesWholeWordBoundary(searchText, startOffset, endOffset, getCache))) {
-                    const mappedStart = normRawStart ? normRawStart[startOffset] : startOffset;
-                    const mappedEnd = normRawEnd ? normRawEnd[endOffset - 1] : endOffset;
-                    matchedRanges.push({ startOffset: mappedStart, endOffset: mappedEnd });
+                if (endOffset > startOffset) {
+                    if (!enforceWholeWord || matchesWholeWordBoundary(searchText, startOffset, endOffset, getCache)) {
+                        const mappedStart = normRawStart ? normRawStart[startOffset] : startOffset;
+                        const mappedEnd = normRawEnd ? normRawEnd[endOffset - 1] : endOffset;
+                        matchedRanges.push({ startOffset: mappedStart, endOffset: mappedEnd });
+                    } else {
+                        advanceAfterRejectedWholeWord(regex, searchText, startOffset);
+                    }
+                } else if (match.index === regex.lastIndex) {
+                    advanceZeroLengthRegexIndex(regex, searchText);
                 }
-                if (match.index === regex.lastIndex) advanceZeroLengthRegexIndex(regex, searchText);
                 match = regex.exec(searchText);
             }
             for (const spans of mapMatchesToSegments(runSegments, matchedRanges)) {
@@ -667,17 +687,22 @@ export class SearchEngine {
                     while (match) {
                         const startOffset = match.index;
                         const endOffset = match.index + match[0].length;
-                        if (endOffset > startOffset && (!enforceWholeWord || matchesWholeWordBoundary(text, startOffset, endOffset, getSvgCache))) {
-                            matches.push({
-                                svgText: true,
-                                element: svgTextOwner,
-                                textNode,
-                                startOffset,
-                                endOffset,
-                                index: matchIndex++,
-                            });
+                        if (endOffset > startOffset) {
+                            if (!enforceWholeWord || matchesWholeWordBoundary(text, startOffset, endOffset, getSvgCache)) {
+                                matches.push({
+                                    svgText: true,
+                                    element: svgTextOwner,
+                                    textNode,
+                                    startOffset,
+                                    endOffset,
+                                    index: matchIndex++,
+                                });
+                            } else {
+                                advanceAfterRejectedWholeWord(regex, text, startOffset);
+                            }
+                        } else if (match.index === regex.lastIndex) {
+                            advanceZeroLengthRegexIndex(regex, text);
                         }
-                        if (match.index === regex.lastIndex) advanceZeroLengthRegexIndex(regex, text);
                         match = regex.exec(text);
                     }
                 }
@@ -716,11 +741,15 @@ export class SearchEngine {
             let m: RegExpExecArray | null;
             let matched = false;
             while ((m = regex.exec(source)) !== null) {
-                if (m[0].length > 0 && (!enforceWholeWord || matchesWholeWordBoundary(source, m.index, m.index + m[0].length, getMathCache))) {
-                    matched = true;
-                    break;
+                if (m[0].length > 0) {
+                    if (!enforceWholeWord || matchesWholeWordBoundary(source, m.index, m.index + m[0].length, getMathCache)) {
+                        matched = true;
+                        break;
+                    }
+                    advanceAfterRejectedWholeWord(regex, source, m.index);
+                } else if (m.index === regex.lastIndex) {
+                    advanceZeroLengthRegexIndex(regex, source);
                 }
-                if (m.index === regex.lastIndex) advanceZeroLengthRegexIndex(regex, source);
             }
             if (!matched) return;
             matches.push({

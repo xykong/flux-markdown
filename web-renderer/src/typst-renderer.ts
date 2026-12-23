@@ -235,8 +235,9 @@ export function transpileTypstToLatex(typstCode: string): string {
 function formatTypstError(typstCode: string, err: unknown): string {
     const lbl = rendererLabels();
     return `<div class="typst-math-block typst-error">
-            <div class="typst-error-title">${lbl.typstRenderError}</div>
-            <details class="typst-error-details"><summary>${lbl.technicalDetails}</summary>
+            <div class="typst-error-title">${escapeHtml(lbl.typstRenderError)}</div>
+            <p class="typst-error-guidance">${escapeHtml(lbl.typstErrorGuidance)}</p>
+            <details class="typst-error-details"><summary>${escapeHtml(lbl.technicalDetails)}</summary>
             <pre class="typst-error-message">${escapeHtml(String(err))}</pre>
             <pre class="typst-error-source">${escapeHtml(typstCode)}</pre>
             </details>

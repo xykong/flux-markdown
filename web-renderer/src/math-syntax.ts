@@ -498,6 +498,43 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         return true;
     }, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
 
+    // Wrap markdown-it-footnote's `footnote_inline` rule when installed so we record the exact
+    // token-emission start line offset relative to the enclosing inline source, avoiding fragile
+    // raw substring searches that can match earlier literal code spans (W16-07).
+    const inlineRules = (md.inline.ruler as unknown as {
+        __rules__?: Array<{ name: string; fn: (state: any, silent: boolean) => boolean }>;
+    }).__rules__;
+    if (Array.isArray(inlineRules)) {
+        const fnRule = inlineRules.find(r => r.name === 'footnote_inline');
+        if (fnRule && !(fnRule.fn as unknown as { __fluxWrapped?: boolean }).__fluxWrapped) {
+            const origFn = fnRule.fn;
+            const wrappedFn = function (state: any, silent: boolean): boolean {
+                const startPos = state.pos as number;
+                const beforeLen = state.tokens.length as number;
+                const ok = origFn(state, silent);
+                if (ok && !silent) {
+                    let nlCount = 0;
+                    const src = String(state.src || '');
+                    const limit = Math.min(src.length, startPos + 2);
+                    for (let p = 0; p < limit; p++) {
+                        if (src.charCodeAt(p) === 10) nlCount++;
+                    }
+                    for (let idx = beforeLen; idx < state.tokens.length; idx++) {
+                        const tok = state.tokens[idx];
+                        if (tok?.type === 'footnote_ref' && tok.meta && tok.meta.label === undefined) {
+                            tok.meta.inlineStartLine = nlCount;
+                        }
+                    }
+                }
+                return ok;
+            };
+            (wrappedFn as unknown as { __fluxWrapped?: boolean }).__fluxWrapped = true;
+            fnRule.fn = wrappedFn;
+            // Clear cached rule chain so markdown-it picks up the wrapped rule immediately.
+            (md.inline.ruler as unknown as { __cache__?: unknown }).__cache__ = null;
+        }
+    }
+
     md.core.ruler.after('inline', 'flux_math_sources', state => {
         const mathEnv = state.env as { __fluxMathOriginalLines?: string[] };
         const originalLines = mathEnv.__fluxMathOriginalLines ?? [];
@@ -512,7 +549,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             sourceRange: [number, number] | null,
             activeTable: typeof table,
             tableStart: number,
-            extraLineOffset = 0
+            extraLineOffset = 0,
+            lineUnknown = false
         ) => {
             const meta = child.meta as MathMeta | undefined;
             if (!meta || meta.source) return;
@@ -526,16 +564,21 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 // Markdown-it normalizes CRLF before parsing. Recover the
                 // exact original block for copy/fallback from its source map.
                 meta.raw = originalLines.slice(parentToken.map[0], parentToken.map[1]).join('').replace(/(?:\r\n|\r|\n)$/, '');
-            } else if (meta.raw.includes('\n') && parentToken.map) {
+            } else if (!lineUnknown && meta.raw.includes('\n') && parentToken.map) {
                 const first = parentToken.map[0] + effectiveLocalLine;
                 const lines = meta.raw.split('\n');
                 meta.raw = lines.map((line, index) => line + (index === lines.length - 1 ? '' :
                     originalLines[first + index]?.match(/(\r\n|\r|\n)$/)?.[0] || '\n')).join('');
             }
-            const firstLine = (sourceRange?.[0] || 0) + effectiveLocalLine + 1 + Number(state.env.sourceLineOffset || 0);
+            const firstLine = lineUnknown
+                ? 0
+                : (sourceRange?.[0] || 0) + effectiveLocalLine + 1 + Number(state.env.sourceLineOffset || 0);
+            const lastLine = lineUnknown
+                ? 0
+                : firstLine + meta.raw.split(/\r\n|\r|\n/).length - 1;
             const source: MathSource = {
                 id: `${namespace}-${sources.length}`, raw: meta.raw, payload: meta.payload,
-                display: meta.display, firstLine, lastLine: firstLine + meta.raw.split(/\r\n|\r|\n/).length - 1
+                display: meta.display, firstLine, lastLine
             };
             meta.source = source;
             sources.push(source);
@@ -549,33 +592,27 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             activeTable: typeof table,
             tableStart: number,
             parentContent: string,
-            extraLineOffset = 0
+            extraLineOffset = 0,
+            lineUnknown = false
         ) => {
-            let fnSearchCursor = 0;
             for (const child of children) {
                 if (child.type.startsWith('flux_math_')) {
-                    registerMathToken(child, parentToken, sourceRange, activeTable, tableStart, extraLineOffset);
+                    registerMathToken(child, parentToken, sourceRange, activeTable, tableStart, extraLineOffset, lineUnknown);
                 } else if (child.type === 'footnote_ref' && child.meta && child.meta.label === undefined) {
                     // Inline footnotes (`^[foo $a$]`) are deferred to `footnote_tail` by markdown-it-footnote.
-                    // Collect their math tokens right at the reference site in source order while composing
-                    // the opening `^[` line offset relative to the enclosing paragraph (W6-01, W7-10).
+                    // Compose the exact emission-time `inlineStartLine` offset; if unavailable/ambiguous,
+                    // mark line numbers unknown rather than matching an earlier code span via indexOf (W6-01, W7-10, W16-07).
                     const fnId = Number(child.meta.id);
                     const fnEntry = Number.isInteger(fnId) ? footnoteList?.[fnId] : undefined;
                     if (Number.isInteger(fnId) && !visitedInlineFootnotes.has(fnId) && fnEntry?.tokens) {
                         visitedInlineFootnotes.add(fnId);
-                        let nestedLineOffset = extraLineOffset;
                         const fnContent = fnEntry.content ?? '';
-                        const needle = `^[${fnContent}]`;
-                        const matchIdx = parentContent.indexOf(needle, fnSearchCursor);
-                        if (matchIdx >= 0) {
-                            let nlCount = 0;
-                            for (let p = 0; p < matchIdx + 2; p++) {
-                                if (parentContent.charCodeAt(p) === 10) nlCount++;
-                            }
-                            nestedLineOffset += nlCount;
-                            fnSearchCursor = matchIdx + needle.length;
+                        const recordedStart = child.meta.inlineStartLine;
+                        if (!lineUnknown && typeof recordedStart === 'number' && Number.isInteger(recordedStart) && recordedStart >= 0) {
+                            collectInlineChildren(fnEntry.tokens, parentToken, sourceRange, null, -1, fnContent, extraLineOffset + recordedStart, false);
+                        } else {
+                            collectInlineChildren(fnEntry.tokens, parentToken, sourceRange, null, -1, fnContent, 0, true);
                         }
-                        collectInlineChildren(fnEntry.tokens, parentToken, sourceRange, null, -1, fnContent, nestedLineOffset);
                     }
                 }
             }

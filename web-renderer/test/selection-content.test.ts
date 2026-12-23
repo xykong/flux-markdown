@@ -90,7 +90,9 @@ test('a wholly selected Mermaid diagram copies as its fenced source; a partial o
     const label = root.querySelector('text')!.firstChild!;
     const partial = document.createRange(); partial.setStart(root.querySelector('p')!.firstChild!, 0); partial.setEnd(label, 1);
     expect(selectedContent(root, partial, 'markdown')).not.toContain('```');
-    expect(selectedContent(root, range, 'plain')).not.toContain('graph TD');
+    expect(selectedContent(root, partial, 'plain')).not.toContain('graph TD');
+    // W16-03: Wholly selected diagram preserves un-fenced source in plain text so complete diagrams are never dropped.
+    expect(selectedContent(root, range, 'plain')).toBe('before\n\ngraph TD\n  A-->B\n\nafter');
 });
 
 describe('whole top-level blocks copy as their Markdown source', () => {

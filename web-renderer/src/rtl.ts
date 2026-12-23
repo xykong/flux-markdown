@@ -14,3 +14,100 @@ export function detectRtlContent(text: string): boolean {
 
     return rtlCount / letters.length > RTL_RATIO_THRESHOLD;
 }
+
+const NON_PROSE_HTML_TAGS = new Set(['script', 'style', 'code', 'pre', 'svg', 'math', 'noscript', 'template']);
+
+function extractVisibleTextFromHtmlSnippet(html: string): string {
+    if (!html || !html.trim()) return '';
+    if (typeof document !== 'undefined') {
+        const tpl = document.createElement('template');
+        tpl.innerHTML = html;
+        const parts: string[] = [];
+        const walk = (node: Node) => {
+            if (node.nodeType === Node.TEXT_NODE) {
+                if (node.nodeValue) parts.push(node.nodeValue);
+                return;
+            }
+            if (node.nodeType === Node.ELEMENT_NODE) {
+                const tag = (node as Element).tagName.toLowerCase();
+                if (NON_PROSE_HTML_TAGS.has(tag)) return;
+                for (const child of Array.from(node.childNodes)) walk(child);
+            }
+        };
+        for (const child of Array.from(tpl.content.childNodes)) walk(child);
+        return parts.join(' ');
+    }
+    return html.replace(/<[^>]+>/g, ' ');
+}
+
+/**
+ * Extracts visible prose from parsed markdown-it tokens (keeping link labels and image alt text,
+ * excluding hidden link/image destinations, Markdown syntax, code blocks/spans, and math — W16-11).
+ */
+export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: string; content?: string; children?: ReadonlyArray<any> | null }>): string {
+    const parts: string[] = [];
+    const visitInline = (children: ReadonlyArray<any> | null | undefined) => {
+        if (!Array.isArray(children)) return;
+        let suppressedTagDepth = 0;
+        for (const child of children) {
+            if (!child) continue;
+            switch (child.type) {
+                case 'text':
+                    if (suppressedTagDepth === 0 && child.content) parts.push(child.content);
+                    break;
+                case 'image':
+                    if (suppressedTagDepth === 0) {
+                        if (Array.isArray(child.children) && child.children.length > 0) {
+                            visitInline(child.children);
+                        } else if (child.content) {
+                            parts.push(child.content);
+                        }
+                    }
+                    break;
+                case 'html_inline': {
+                    const raw = String(child.content || '').trim();
+                    const openMatch = /^<\s*(code|pre|script|style|svg|math)\b[^>]*>$/i.exec(raw);
+                    const closeMatch = /^<\s*\/\s*(code|pre|script|style|svg|math)\s*>$/i.exec(raw);
+                    if (openMatch && !/\/\s*>$/.test(raw)) suppressedTagDepth++;
+                    else if (closeMatch && suppressedTagDepth > 0) suppressedTagDepth--;
+                    break;
+                }
+                case 'code_inline':
+                case 'flux_math_inline':
+                case 'flux_math_block':
+                    break;
+                default:
+                    if (Array.isArray(child.children) && child.children.length > 0) {
+                        visitInline(child.children);
+                    }
+                    break;
+            }
+        }
+    };
+    for (const token of tokens) {
+        if (token.type === 'inline') {
+            visitInline(token.children);
+        } else if (token.type === 'html_block' && token.content) {
+            const visible = extractVisibleTextFromHtmlSnippet(token.content);
+            if (visible.trim()) parts.push(visible);
+        }
+    }
+    return parts.join(' ');
+}
+
+/**
+ * Extracts visible prose from a mounted preview root (used for incremental Follow updates where
+ * the full DOM is already committed — W16-11).
+ */
+export function extractVisibleProseFromElement(root: Element): string {
+    const parts: string[] = [];
+    const skipSelector = 'pre, code, script, style, noscript, svg, math, .flux-math, .flux-math-source, .mermaid, .vega-diagram, .graphviz-diagram, .typst-math-block, .typst-placeholder, .front-matter-card, [data-flux-owned]';
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    while ((node = walker.nextNode())) {
+        const parent = node.parentElement;
+        if (!parent || parent.closest(skipSelector)) continue;
+        if (node.nodeValue) parts.push(node.nodeValue);
+    }
+    return parts.join(' ');
+}

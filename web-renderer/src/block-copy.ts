@@ -14,13 +14,13 @@ const snapshots = new WeakMap<Element, string>();
 
 const ignored = '.diagram-tools, .mermaid-tools, .block-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, svg, script, style';
 
-/** Returns the sole meaningful `<code>` child of a `<pre>` (e.g. generated fenced blocks), or null for mixed HTML `<pre>`. */
+/** Returns the sole meaningful `<code>` child of a `<pre>` (e.g. generated fenced blocks), or null for mixed HTML `<pre>` (including preformatted whitespace siblings, W16-05). */
 export function soleCodeChild(pre: Element): HTMLElement | null {
     let codeEl: HTMLElement | null = null;
     for (const child of Array.from(pre.childNodes)) {
         if (child.nodeType === Node.COMMENT_NODE) continue;
         if (child.nodeType === Node.TEXT_NODE) {
-            if (/\S/.test(child.textContent || '')) return null;
+            if ((child.textContent || '').length > 0) return null;
             continue;
         }
         if (child instanceof HTMLElement) {

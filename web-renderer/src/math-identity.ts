@@ -3,9 +3,10 @@ import { TeX } from '@mathjax/src/js/input/tex.js';
 import { AmsTags } from '@mathjax/src/js/input/tex/ams/AmsConfiguration.js';
 import BaseMethods from '@mathjax/src/js/input/tex/base/BaseMethods.js';
 import { Configuration } from '@mathjax/src/js/input/tex/Configuration.js';
-import { HandlerType } from '@mathjax/src/js/input/tex/HandlerTypes.js';
+import { ConfigurationType, HandlerType } from '@mathjax/src/js/input/tex/HandlerTypes.js';
 import TexError from '@mathjax/src/js/input/tex/TexError.js';
 import { CommandMap } from '@mathjax/src/js/input/tex/TokenMap.js';
+import { TextMacrosMethods } from '@mathjax/src/js/input/tex/textmacros/TextMacrosMethods.js';
 import '@mathjax/src/js/input/tex/base/BaseConfiguration.js';
 import '@mathjax/src/js/input/tex/boldsymbol/BoldsymbolConfiguration.js';
 import '@mathjax/src/js/input/tex/cancel/CancelConfiguration.js';
@@ -75,6 +76,17 @@ new CommandMap('flux-colon-relations', {
     dblcolon: [BaseMethods.Macro, '\\mathrel{::}'],
 });
 
+new CommandMap('flux-text-literals', {
+    textasciicircum: [TextMacrosMethods.Insert, '^'],
+    textasciitilde: [TextMacrosMethods.Insert, '~'],
+    textbackslash: [TextMacrosMethods.Insert, '\\'],
+} as never);
+
+Configuration.create('flux-text-literals', {
+    [ConfigurationType.PARSER]: 'text',
+    [ConfigurationType.HANDLER]: { [HandlerType.MACRO]: ['flux-text-literals'] },
+});
+
 Configuration.create('flux-math-identity', {
     handler: { [HandlerType.MACRO]: ['flux-colon-relations'] },
     tags: { 'flux-ams': FluxAmsTags },
@@ -85,6 +97,7 @@ export function createMathInput(namespace: string): TeX<unknown, unknown, unknow
     if (!/^[a-zA-Z][a-zA-Z0-9-]*$/.test(namespace)) throw new Error('Invalid math namespace');
     return new TeX({
         packages: ['base', 'ams', 'boldsymbol', 'cancel', 'newcommand', 'textmacros', 'flux-math-identity'],
+        textmacros: { packages: ['text-base', 'flux-text-literals'] },
         tags: 'flux-ams', fluxMathNamespace: namespace,
         baseURL: '',
         maxBuffer: 64 * 1024, maxMacros: 1000,

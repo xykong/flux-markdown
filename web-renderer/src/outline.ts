@@ -90,6 +90,43 @@ export interface HeadingNode {
 }
 
 /**
+ * Builds a clean visible plain-text label from resolved markdown-it inline tokens so Contents
+ * shows the same text as the rendered heading (keeping code, math, emoji, and image alt text
+ * while excluding raw Markdown syntax and link URLs — W16-12).
+ */
+function plainTextFromInlineTokens(children: any[] | null | undefined): string {
+    if (!Array.isArray(children) || children.length === 0) return '';
+    let out = '';
+    for (const child of children) {
+        if (!child) continue;
+        switch (child.type) {
+            case 'text':
+            case 'code_inline':
+            case 'emoji':
+                out += child.content || '';
+                break;
+            case 'flux_math_inline':
+            case 'flux_math_block':
+                out += child.meta?.raw ?? child.content ?? '';
+                break;
+            case 'image':
+                out += plainTextFromInlineTokens(child.children) || child.content || '';
+                break;
+            case 'softbreak':
+            case 'hardbreak':
+                out += ' ';
+                break;
+            default:
+                if (Array.isArray(child.children) && child.children.length > 0) {
+                    out += plainTextFromInlineTokens(child.children);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+/**
  * Extract headings from markdown-it tokens
  * @param tokens - Parsed markdown-it tokens
  * @returns Flat array of heading nodes
@@ -107,7 +144,8 @@ export function extractHeadings(tokens: any[]): HeadingNode[] {
             const inlineToken = tokens[i + 1];
             let text = '';
             if (inlineToken && inlineToken.type === 'inline') {
-                text = inlineToken.content;
+                const resolved = plainTextFromInlineTokens(inlineToken.children).replace(/\s+/g, ' ').trim();
+                text = resolved || inlineToken.content;
             }
             
             // Find the id attribute set by markdown-it-anchor

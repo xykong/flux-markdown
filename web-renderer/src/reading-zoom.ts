@@ -12,12 +12,21 @@ interface ReadingAnchor {
 }
 let gestureAnchor: ReadingAnchor | undefined;
 let appliedZoomLevel = 1.0;
+let readingZoomRevision = 0;
 
 type QueuedZoomAction =
     | { kind: 'document'; level: number; run: () => void }
     | { kind: 'diagram'; run: () => void };
 
 let pending: QueuedZoomAction | undefined;
+
+export function getReadingZoomRevision(): number {
+    return readingZoomRevision;
+}
+
+export function hasQueuedDocumentZoom(): boolean {
+    return pending?.kind === 'document';
+}
 
 export function getCurrentReadingZoom(): number {
     return pending?.kind === 'document' ? pending.level : appliedZoomLevel;
@@ -52,9 +61,12 @@ function captureAnchor(root: HTMLElement, point?: ZoomPoint): ReadingAnchor {
     };
 }
 
-export function setReadingZoom(level: number, point?: ZoomPoint, options?: { silent?: boolean; skipScrollAnchor?: boolean }): number {
+export function setReadingZoom(level: number, point?: ZoomPoint, options?: { silent?: boolean; skipScrollAnchor?: boolean; fromRestore?: boolean }): number {
     if (!Number.isFinite(level)) return getCurrentReadingZoom();
     pending = undefined;
+    if (!options?.fromRestore) {
+        ++readingZoomRevision;
+    }
     const zoom = Math.max(0.5, Math.min(3, level));
     appliedZoomLevel = zoom;
     const root = document.getElementById('markdown-preview');
@@ -122,6 +134,7 @@ function queueZoom(action: QueuedZoomAction): void {
 /** Coalesce native gesture samples to one layout/anchor correction per frame. */
 export function requestReadingZoom(level: number, point?: ZoomPoint): void {
     if (!Number.isFinite(level)) return;
+    ++readingZoomRevision;
     const clamped = Math.max(0.5, Math.min(3, level));
     queueZoom({ kind: 'document', level: clamped, run: () => setReadingZoom(clamped, point) });
 }

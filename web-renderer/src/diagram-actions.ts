@@ -1,5 +1,5 @@
 import { diagramForHost } from './diagram-zoom-controls';
-import { createStandaloneIncidentFeedbackControls, feedbackGeneration, type ErrorKind } from './error-feedback';
+import { createStandaloneIncidentFeedbackControls, feedbackGeneration, validateFeedbackSourceRange, type ErrorKind } from './error-feedback';
 import { markRendererOwned } from './renderer-owned';
 import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramHTML } from './safe-html';
@@ -13,7 +13,25 @@ const completed = new Map<string, string>();
 const expiredCopyIds = new Set<string>();
 const pending = new Map<string, { host: Element; action: string; generation: string; timer?: ReturnType<typeof setTimeout> }>();
 const activeFailureNotices = new Map<Element, { element: HTMLElement; generation: string; dispose: () => void }>();
+const hostSourceRanges = new WeakMap<Element, { lineStart: number; lineEnd: number }>();
 let copyConfirmationTimeoutMs = 5000;
+
+/**
+ * Records a diagram host's originating source line range (e.g. from an SVG image's containing
+ * paragraph) without duplicating `[data-source-line]` DOM targets, so the range survives moving
+ * the host into `#diagram-focus` (W16-08).
+ */
+export function recordDiagramHostSourceRange(host: Element, from: Element | null): void {
+    if (!from) return;
+    const startRaw = from.getAttribute('data-source-line');
+    const endRaw = from.getAttribute('data-source-line-end') ?? startRaw;
+    const lineStart = startRaw ? Number.parseInt(startRaw, 10) : NaN;
+    const lineEnd = endRaw ? Number.parseInt(endRaw, 10) : NaN;
+    if (Number.isInteger(lineStart) && lineStart > 0) {
+        const safeEnd = Number.isInteger(lineEnd) && lineEnd >= lineStart ? lineEnd : lineStart;
+        hostSourceRanges.set(host, { lineStart, lineEnd: safeEnd });
+    }
+}
 
 function clearHostDiagramActionFailure(host: Element): void {
     const existing = activeFailureNotices.get(host);
@@ -34,15 +52,17 @@ function diagramErrorKindForHost(host: Element, action: string): ErrorKind {
 }
 
 function readBoundedSourceRange(host: Element): { lineStart?: number; lineEnd?: number } {
-    const startRaw = host.getAttribute('data-source-line');
-    const endRaw = host.getAttribute('data-source-line-end') ?? startRaw;
+    const stored = hostSourceRanges.get(host);
+    if (stored) {
+        return validateFeedbackSourceRange(stored.lineStart, stored.lineEnd);
+    }
+    const sourceEl = host.hasAttribute('data-source-line') ? host : host.closest('[data-source-line]');
+    if (!sourceEl) return {};
+    const startRaw = sourceEl.getAttribute('data-source-line');
+    const endRaw = sourceEl.getAttribute('data-source-line-end') ?? startRaw;
     const lineStart = startRaw ? Number.parseInt(startRaw, 10) : NaN;
     const lineEnd = endRaw ? Number.parseInt(endRaw, 10) : NaN;
-    if (Number.isInteger(lineStart) && lineStart >= 1 && lineStart <= 1_000_000) {
-        const boundedEnd = Number.isInteger(lineEnd) && lineEnd >= lineStart && lineEnd <= 1_000_000 ? lineEnd : lineStart;
-        return { lineStart, lineEnd: boundedEnd };
-    }
-    return {};
+    return validateFeedbackSourceRange(lineStart, lineEnd);
 }
 
 /**
@@ -304,6 +324,21 @@ export function pruneDiagramActions(activeGeneration?: string): void {
         latestRequestId = 0;
         latestRequestGeneration = activeGeneration;
     }
+}
+
+/** Disposes all pending diagram actions and standalone failure notices on surface reset (W16-15). */
+export function disposeAllDiagramActions(): void {
+    for (const [, entry] of pending) {
+        if (entry.timer !== undefined) clearTimeout(entry.timer);
+    }
+    pending.clear();
+    for (const [, noticeEntry] of activeFailureNotices) {
+        noticeEntry.dispose();
+        noticeEntry.element.remove();
+    }
+    activeFailureNotices.clear();
+    latestRequestId = 0;
+    latestRequestGeneration = '';
 }
 export function requestDiagramAction(host: Element, action: string): void {
     if (!['copy', 'png', 'svg'].includes(action)) return;
