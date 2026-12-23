@@ -15,18 +15,24 @@ struct DocumentPathCommands: Commands {
             .disabled(url?.isFileURL != true)
 
             Button(NSLocalizedString("Reveal in Finder", comment: "Reveal document in Finder")) {
-                guard let url, url.isFileURL else { return }
-                DocumentFinderReveal.revealWithFeedback(url)
+                Self.revealInFinder(url)
             }
             .keyboardShortcut("r", modifiers: [.command, .option])
             .disabled(url?.isFileURL != true)
         }
     }
 
-    /// Injectable hooks for deterministic verification of retry and selectable-path fallback (H16-25).
+    static func revealInFinder(_ url: URL?) {
+        guard let url, url.isFileURL else { return }
+        DocumentFinderReveal.revealWithFeedback(url)
+    }
+
+    /// Injectable hooks for deterministic verification of retry and selectable-path fallback (H16-25, H17-07).
     static var copyWriterForTesting: ((URL) -> Bool)?
     static var failurePresenterForTesting: ((ErrorIncident, String, @escaping () -> Void) -> Void)?
     static var selectableFallbackPresenterForTesting: ((ErrorIncident, String) -> Void)?
+    static var selectableFallbackAlertPresenterForTesting: ((NSAlert, IncidentDraft) -> NSApplication.ModalResponse)?
+    static var selectableFallbackReporterForTesting: ((IncidentDraft) -> Void)?
 
     static func copyPathWithRecovery(_ url: URL) {
         let writer = copyWriterForTesting ?? { DocumentPathClipboard.copy($0) }
@@ -38,16 +44,31 @@ struct DocumentPathCommands: Commands {
                 fallbackPresenter(incident, url.path)
                 return
             }
-            guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
+            if selectableFallbackAlertPresenterForTesting == nil && FeedbackPanelStyle.isRunningUnderXCTest {
+                return
+            }
+            // Allocate ONE shared IncidentDraft so diagnostics opt-out and notes edited inside
+            // the fallback alert accessory are preserved when clicking Report This Problem (H17-07).
+            let draft = IncidentDraft(incident)
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = ErrorFeedback.text(incident.displayTitle)
             alert.informativeText = ErrorFeedback.text("Could not copy the document path. Select it below to copy manually.")
-            alert.accessoryView = IncidentFeedbackControls.makeFallbackAccessory(address: url.path, draft: IncidentDraft(incident))
+            alert.accessoryView = IncidentFeedbackControls.makeFallbackAccessory(address: url.path, draft: draft)
             alert.addButton(withTitle: ErrorFeedback.text("Close"))
             alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
-            if alert.runModal() == .alertSecondButtonReturn {
-                ErrorFeedback.report(IncidentDraft(incident), failure: { ErrorFeedback.showDraft($0, failed: true) })
+            let response: NSApplication.ModalResponse
+            if let alertPresenter = selectableFallbackAlertPresenterForTesting {
+                response = alertPresenter(alert, draft)
+            } else {
+                response = alert.runModal()
+            }
+            if response == .alertSecondButtonReturn {
+                if let reporter = selectableFallbackReporterForTesting {
+                    reporter(draft)
+                } else {
+                    ErrorFeedback.report(draft, failure: { ErrorFeedback.showDraft($0, failed: true) })
+                }
             }
         }
         if let presenter = failurePresenterForTesting {

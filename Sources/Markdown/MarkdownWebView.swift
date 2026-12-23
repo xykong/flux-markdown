@@ -83,13 +83,7 @@ struct MarkdownWebView: NSViewRepresentable {
         let webView = ResizableWKWebView(frame: .zero, configuration: webConfiguration)
         webView.appearance = NSAppearance(named: .aqua)
         webView.navigationDelegate = coordinator
-        webView.canRevealInFinder = { [weak coordinator] in
-            coordinator?.currentFileURL?.isFileURL == true
-        }
-        webView.revealInFinderHandler = { [weak coordinator] in
-            guard let url = coordinator?.currentFileURL, url.isFileURL else { return }
-            DocumentFinderReveal.revealWithFeedback(url)
-        }
+        Self.bindRevealInFinder(on: webView, coordinator: coordinator)
         coordinator.currentWebView = webView
         coordinator.errorRegistry.onRecover = { [weak coordinator] incident in
             guard let coordinator else { return }
@@ -1012,10 +1006,18 @@ struct MarkdownWebView: NSViewRepresentable {
         private func retireExportNotices(kind: FailureKind, upToAttempt attemptSequence: UInt64) {
             guard let webView = currentWebView else { return }
             for notice in webView.subviews.compactMap({ $0 as? IncidentNotice })
-                where notice.failureKind == kind && !notice.isFallbackOverlay && notice.attemptSequence <= attemptSequence {
+                where notice.failureKind == kind
+                    && !notice.isFallbackOverlay
+                    && !(notice.noticeGroupKey?.hasPrefix("pdf-commit-") ?? false)
+                    && notice.attemptSequence <= attemptSequence {
                 notice.removeFromSuperview()
             }
         }
+
+        /// Explicit search trigger script returning `false` when neither search API is mounted (H17-24).
+        internal static let explicitSearchScript = "typeof window.showSearch === 'function' ? Boolean(window.showSearch()) : (typeof window.toggleSearch === 'function' ? Boolean(window.toggleSearch()) : false);"
+
+        private var pendingSearchEvalSequence: UInt64 = 0
 
         /// Attempts to show search for a pending handoff request without consuming it when a modal
         /// overlay (Help or Diagram Focus) is open; delegates overlay availability to the renderer's
@@ -1050,7 +1052,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 }, dismissesOnRecovery: false)
             }
             webView.window?.makeFirstResponder(webView)
-            runEval("typeof window.showSearch === 'function' ? window.showSearch() : (window.toggleSearch && window.toggleSearch(), true);") { [weak self, weak webView] value, error in
+            runEval(Self.explicitSearchScript) { [weak self, weak webView] value, error in
                 guard let self, let webView else { return }
                 guard self.latestSearchAttemptID == attemptID,
                       (self.currentWebView === webView || evaluator != nil || waitEvaluator != nil),
@@ -1105,57 +1107,55 @@ struct MarkdownWebView: NSViewRepresentable {
             let resolvedCanonical = canonicalPath ?? currentCanonicalFilePath
             let capturedScope = errorRegistry.scope
             latestSearchAttemptID = requestID
+            pendingSearchEvalSequence &+= 1
+            let evalSeq = pendingSearchEvalSequence
             let runEval: (String, @escaping (Any?, Error?) -> Void) -> Void = evaluator ?? { js, cb in
                 webView.evaluateJavaScript(js, completionHandler: cb)
             }
             webView.window?.makeFirstResponder(webView)
             runEval("typeof window.showSearch === 'function' ? window.showSearch() : false;") { [weak self, weak webView] value, error in
+                // Validate evaluation sequence, scope, webView, URL, and requestID BEFORE any
+                // store discard or wait-state mutation on ALL return paths so a late callback from
+                // an earlier render can never discard a newer render's active request/wait (H17-23).
+                guard let self, let webView else {
+                    return
+                }
+                guard self.pendingSearchEvalSequence == evalSeq,
+                      self.latestSearchAttemptID == requestID,
+                      self.errorRegistry.scope == capturedScope,
+                      (self.currentWebView === webView || evaluator != nil || waitEvaluator != nil),
+                      (self.currentFileURL == fileURL || evaluator != nil || waitEvaluator != nil) else {
+                    return
+                }
                 if let error {
                     let nsError = error as NSError
-                    os_log("Document search failed (domain=%{public}@ code=%ld)", log: self?.logger ?? .default,
+                    os_log("Document search failed (domain=%{public}@ code=%ld)", log: self.logger,
                            type: .error, nsError.domain, nsError.code)
                     DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
-                    if let self {
-                        if self.activeOverlayWaitSearchID == requestID {
-                            self.clearActiveOverlayWait(discardPendingRequest: false)
-                        }
-                        if self.trackedPendingSearchID == requestID {
-                            self.clearTrackedPendingSearch(discardPendingRequest: false)
-                        }
-                        // Guard failure UI by active search request ID AND render scope so an obsolete
-                        // error A can never cover a newer successful Find B, and retry idempotently via showSearch (H11-10).
-                        if self.latestSearchAttemptID == requestID
-                            && self.errorRegistry.scope == capturedScope
-                            && (self.currentWebView === webView || evaluator != nil)
-                            && (self.currentFileURL == fileURL || evaluator != nil) {
-                            self.showFailure(.search, error: error, recoveryTitle: "Find...", recovery: { [weak self, weak webView] in
-                                guard let self, let webView else { return }
-                                self.showSearchExplicitly(in: webView)
-                            })
-                        }
+                    if self.activeOverlayWaitSearchID == requestID {
+                        self.clearActiveOverlayWait(discardPendingRequest: false)
                     }
+                    if self.trackedPendingSearchID == requestID {
+                        self.clearTrackedPendingSearch(discardPendingRequest: false)
+                    }
+                    self.showFailure(.search, error: error, recoveryTitle: "Find...", recovery: { [weak self, weak webView] in
+                        guard let self, let webView else { return }
+                        self.showSearchExplicitly(in: webView)
+                    })
                     return
                 }
                 if (value as? Bool) == true {
                     DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
-                    if self?.activeOverlayWaitSearchID == requestID {
-                        self?.clearActiveOverlayWait(discardPendingRequest: false)
+                    if self.activeOverlayWaitSearchID == requestID {
+                        self.clearActiveOverlayWait(discardPendingRequest: false)
                     }
-                    if self?.trackedPendingSearchID == requestID {
-                        self?.clearTrackedPendingSearch(discardPendingRequest: false)
+                    if self.trackedPendingSearchID == requestID {
+                        self.clearTrackedPendingSearch(discardPendingRequest: false)
                     }
                     return
                 }
-                guard let self, let webView else {
-                    DocumentPositionStore.searchRequests.discard(for: fileURL, id: requestID, canonicalPath: resolvedCanonical)
-                    return
-                }
-                // Recheck view, URL, scope, and live request ID BEFORE installing any wait (H9-05, H11-10).
-                guard self.latestSearchAttemptID == requestID,
-                      self.errorRegistry.scope == capturedScope,
-                      (self.currentWebView === webView || evaluator != nil || waitEvaluator != nil),
-                      (self.currentFileURL == fileURL || evaluator != nil || waitEvaluator != nil),
-                      DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false)?.id == requestID else {
+                // Recheck live request ID BEFORE installing any wait (H9-05, H11-10, H17-23).
+                guard DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false)?.id == requestID else {
                     if self.activeOverlayWaitSearchID == requestID && self.activeOverlayWaitScope == capturedScope {
                         self.clearActiveOverlayWait(discardPendingRequest: false)
                     }
@@ -2351,7 +2351,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     options["format"] = "tsv"
                     options["isTruncated"] = capturedTruncated
                 }
-                if !previousContent.isEmpty && previousContent != content {
+                if !previousContent.isEmpty && !previousContent.utf8.elementsEqual(content.utf8) {
                     options["prevContent"] = previousContent
                 }
 
@@ -2474,7 +2474,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     if viewMode == .source {
                         let themeStr = capturedTheme == "dark" ? "dark" : "light"
                         let prevArg: String
-                        if !previousContent.isEmpty && previousContent != content,
+                        if !previousContent.isEmpty && !previousContent.utf8.elementsEqual(content.utf8),
                            let prevData = try? JSONSerialization.data(withJSONObject: [previousContent]),
                            let prevJson = String(data: prevData, encoding: .utf8) {
                             prevArg = String(prevJson.dropFirst().dropLast())
@@ -4013,6 +4013,8 @@ struct MarkdownWebView: NSViewRepresentable {
 
         /// Test-injectable external URL opener so link-routing tests never launch a real browser (Q16-09).
         internal var externalURLOpenerForTesting: ((URL) -> Bool)?
+        /// Test-injectable local Markdown document opener so link-rebinding tests verify exact open calls without launching windows (H17-35).
+        internal var documentOpenerForTesting: ((URL, @escaping (Error?) -> Void) -> Void)?
 
         internal func handleLinkClickForTesting(href: String) {
             handleLinkClick(href: href)
@@ -4083,7 +4085,14 @@ struct MarkdownWebView: NSViewRepresentable {
                                     let id = position.map {
                                         DocumentPositionStore.shared.set($0, for: resolved.url, canonicalPath: targetCanonical)
                                     }
-                                    NSDocumentController.shared.openDocument(withContentsOf: resolved.url, display: true) { [weak self] _, _, error in
+                                    let openTarget: (URL, @escaping (Error?) -> Void) -> Void = self.documentOpenerForTesting ?? { url, done in
+                                        NSDocumentController.shared.openDocument(withContentsOf: url, display: true) { _, _, error in
+                                            DispatchQueue.main.async {
+                                                done(error)
+                                            }
+                                        }
+                                    }
+                                    openTarget(resolved.url) { [weak self] error in
                                         DispatchQueue.main.async {
                                             if let error {
                                                 if let id {
@@ -4155,6 +4164,17 @@ struct MarkdownWebView: NSViewRepresentable {
         }
     }
 
+    /// Wires context-menu Reveal in Finder availability and invocation to `coordinator.currentFileURL`
+    /// so both production and runtime menu tests exercise the exact same binding (H17-41).
+    static func bindRevealInFinder(on webView: ResizableWKWebView, coordinator: Coordinator) {
+        webView.canRevealInFinder = { [weak coordinator] in
+            coordinator?.currentFileURL?.isFileURL == true
+        }
+        webView.revealInFinderHandler = { [weak coordinator] in
+            guard let url = coordinator?.currentFileURL, url.isFileURL else { return }
+            DocumentFinderReveal.revealWithFeedback(url)
+        }
+    }
 }
 
 class ResizableWKWebView: NativeMagnifyingWebView {

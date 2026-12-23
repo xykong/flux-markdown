@@ -470,12 +470,15 @@ final class Round15HostAppTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: primaryURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: secondaryURL.path))
 
-        // Restore normal reads, reopen, and close WITHOUT choosing a winner -> BOTH sentinels must survive!
+        // Restore normal reads, reopen, and close WITHOUT editing or choosing a winner ->
+        // H17-02: unchanged close reuses the already-saved protected draft immediately (no 3rd copy!)
+        // and BOTH sentinels survive intact on disk!
         FeedbackMaterialWindow.spillFileReaderForTesting = nil
         let w3 = FeedbackMaterialWindow(draft)
         XCTAssertTrue(waitUntil(timeout: 3.0) { !w3.isSpillRestoreInFlightForTesting })
         XCTAssertTrue(w3.hasSpillConflictForTesting, "Opening two readable spill files must surface conflict")
-        XCTAssertFalse(w3.windowShouldClose(w3.window!))
+        XCTAssertTrue(w3.windowShouldClose(w3.window!), "Unchanged protected draft reuses saved disk copy on close")
+        w3.window?.close()
         XCTAssertTrue(waitUntil(timeout: 3.0) { !w3.isSpillSaveInFlightForTesting && w3.isClosedForTesting })
 
         let primaryText = try String(contentsOf: primaryURL, encoding: .utf8)
@@ -732,12 +735,18 @@ final class Round15HostAppTests: XCTestCase {
         ]
         try JSONSerialization.data(withJSONObject: payload).write(to: ledger)
 
-        // Case 1: Startup reconciliation pauses inside pluginkit; concurrent repair B waits for lock and cannot race!
+        // Case 1 (H15-10, H17-36): Startup reconciliation pauses inside pluginkit; concurrent repair B
+        // signals it reached the lock attempt, cannot start any mutation while A is inside its
+        // critical section, and enters cleanly only AFTER A finishes its critical section!
         let enteredA = DispatchSemaphore(value: 0)
         let releaseA = DispatchSemaphore(value: 0)
+        let bAboutToCallRepair = DispatchSemaphore(value: 0)
         defer { releaseA.signal() }
-        var repairBStartedAfterA = false
-        var aFinished = false
+
+        let stateLock = NSLock()
+        var aCompletedCriticalSection = false
+        var bMutatedWhileAHeldLock = false
+        var bEnteredCriticalSection = false
 
         let aDone = expectation(description: "reconcile A done")
         let bDone = expectation(description: "repair B done")
@@ -755,6 +764,9 @@ final class Round15HostAppTests: XCTestCase {
                             _ = releaseA.wait(timeout: .now() + 5)
                             return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
                         }
+                        stateLock.lock()
+                        aCompletedCriticalSection = true
+                        stateLock.unlock()
                         return RegistrationCommandResult(status: 0, output: "-    \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
                     }
                     if exec == "/usr/bin/pluginkit" && args.first == "-e" {
@@ -766,13 +778,15 @@ final class Round15HostAppTests: XCTestCase {
                 setEditorProvider: { _, _ in noErr },
                 orderSnapshotProvider: { .init(displayOrder: .absent, userHasOrdered: .absent) }
             )
-            aFinished = true
             aDone.fulfill()
         }
 
         XCTAssertEqual(enteredA.wait(timeout: .now() + 3), .success)
+        let bNoEarlyMutation = expectation(description: "B must not mutate while A holds lock")
+        bNoEarlyMutation.isInverted = true
         DispatchQueue.global(qos: .userInitiated).async {
             var liveOrder = [QuickLookRegistration.identifier]
+            bAboutToCallRepair.signal()
             bResult = QuickLookRegistration.repair(
                 appURL: app,
                 explicitEditors: nil,
@@ -782,7 +796,13 @@ final class Round15HostAppTests: XCTestCase {
                 orderSnapshotProvider: { .init(displayOrder: .valid(liveOrder), userHasOrdered: .valid(true)) },
                 runner: { exec, args in
                     if exec == "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister" {
-                        repairBStartedAfterA = aFinished
+                        stateLock.lock()
+                        bEnteredCriticalSection = true
+                        if !aCompletedCriticalSection {
+                            bMutatedWhileAHeldLock = true
+                            bNoEarlyMutation.fulfill()
+                        }
+                        stateLock.unlock()
                     }
                     if exec == "/usr/bin/pluginkit" && args.first == "-m" {
                         return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
@@ -796,12 +816,18 @@ final class Round15HostAppTests: XCTestCase {
             )
             bDone.fulfill()
         }
-        Thread.sleep(forTimeInterval: 0.08)
-        XCTAssertFalse(aFinished)
+        XCTAssertEqual(bAboutToCallRepair.wait(timeout: .now() + 3), .success)
+        wait(for: [bNoEarlyMutation], timeout: 0.12)
+        stateLock.lock()
+        XCTAssertFalse(bEnteredCriticalSection, "B must remain blocked on the lock while A is inside its critical section")
+        stateLock.unlock()
         releaseA.signal()
         wait(for: [aDone, bDone], timeout: 5.0)
         XCTAssertTrue(aResult)
-        XCTAssertTrue(repairBStartedAfterA, "Repair B must wait for startup reconciliation A under the shared ledger lock")
+        stateLock.lock()
+        XCTAssertFalse(bMutatedWhileAHeldLock, "Repair B must never mutate while startup reconciliation A holds the lock")
+        XCTAssertTrue(bEnteredCriticalSection, "Repair B must enter and complete once A releases the lock")
+        stateLock.unlock()
         XCTAssertEqual(bResult?.succeeded, true)
 
         // Case 2: Failed prior reconciliation prevents a new repair from overwriting the unresolved ledger!
@@ -1287,18 +1313,27 @@ final class Round15HostAppTests: XCTestCase {
         var seenSamePathOutputs: [String: String] = [:]
         var seenDirOutputs: [String: String] = [:]
 
+        func firstStageHeaderLine(in text: String) -> String? {
+            text.split(separator: "\n").map(String.init).first { $0.hasPrefix("Stage: ") }
+        }
+
         for locale in locales {
-            // 1) Invalid empty input invocation
+            // 1) Invalid empty input invocation (H17-38: parse CLI header Stage line separately from nested body)
             let parsed = CLIArgumentRouter.parse(["FluxMarkdown", "--export-pdf", ""])
             guard case .invalid(let msg, let mode) = parsed else {
                 XCTFail("Expected invalid mode for empty input")
                 return
             }
             let invalidOut = CLIErrorGuidance.formatInvalidInvocation(message: msg, mode: mode, languagePreference: locale)
-            XCTAssertTrue(invalidOut.contains("Stage: validate-input"), "Machine-readable stage must stay stable in \(locale)")
+            XCTAssertEqual(
+                firstStageHeaderLine(in: invalidOut),
+                "Stage: validate-arguments",
+                "CLI invalid-invocation header stage must stay validate-arguments in \(locale)"
+            )
+            XCTAssertTrue(invalidOut.contains("Stage: validate-input"), "Nested diagnostic incident stage must remain validate-input in \(locale)")
             seenInvalidOutputs[locale] = invalidOut
 
-            // 2) Same-path validation failure via real CLIExporter
+            // 2) Same-path validation failure via real CLIExporter (runtime failure exit 1)
             var sameExit: Int32?
             var sameHeadline: String?
             var sameReport: String?
@@ -1316,6 +1351,7 @@ final class Round15HostAppTests: XCTestCase {
             expSame.run()
             XCTAssertTrue(waitUntil(timeout: 3.0) { sameExit != nil })
             XCTAssertEqual(sameExit, 1)
+            XCTAssertEqual(firstStageHeaderLine(in: sameReport ?? ""), "Stage: validate-arguments")
             XCTAssertTrue(sameReport?.contains("Stage: validate-input") == true)
             seenSamePathOutputs[locale] = try XCTUnwrap(sameHeadline)
 

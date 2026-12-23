@@ -730,3 +730,15 @@
 "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can quit now or report this problem." = "Ihre Einstellungen wurden gespeichert und die vorhandene Diagnoseverlaufsdatei unverändert beibehalten. Sie können jetzt beenden oder dieses Problem melden.";
 "Some changes could not be saved before restarting" = "Einige Änderungen konnten vor dem Neustart nicht gespeichert werden";
 "Still waiting to save: %@. Cancel restarting to keep trying, report this problem, or restart now without waiting." = "Wartet noch auf Speicherung: %@. Brechen Sie den Neustart ab, um es weiter zu versuchen, melden Sie das Problem oder starten Sie jetzt ohne zu warten neu.";
+
+/* Round 17 host app & CLI guidance */
+"Warning: TSV completeness could not be verified; some rows or cells may be omitted." = "Warnung: Die Vollständigkeit des TSV-Exports konnte nicht überprüft werden; einige Zeilen oder Zellen fehlen möglicherweise.";
+"Local attachment record was already missing. Remote upload status could not be confirmed." = "Der lokale Anhangseintrag fehlte bereits. Der Status des entfernten Uploads konnte nicht bestätigt werden.";
+"Open GitHub Issues" = "GitHub Issues öffnen";
+"Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and try again." = "Eine andere Quick-Look-Reparatur läuft derzeit oder hat ihre Sperre noch nicht freigegeben. Warten Sie einen Moment und versuchen Sie es erneut.";
+"Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and retry `FluxMarkdown --repair-quicklook`." = "Eine andere Quick-Look-Reparatur läuft derzeit oder hat ihre Sperre noch nicht freigegeben. Warten Sie einen Moment und führen Sie `FluxMarkdown --repair-quicklook` erneut aus.";
+"Archive limit reached" = "Entwurfslimit erreicht";
+"Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report." = "Im Speicher werden bis zu 10 frühere ungespeicherte Entwürfe aufbewahrt. Speichern Sie eine Kopie des ältesten Entwurfs oder verwerfen Sie ihn, bevor Sie einen neuen Bericht starten.";
+"Save Oldest Draft…" = "Ältesten Entwurf sichern…";
+"Discard Oldest Draft" = "Ältesten Entwurf verwerfen";
+"Oldest draft saved. Started a new report." = "Ältester Entwurf gespeichert. Neuer Bericht gestartet.";

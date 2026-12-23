@@ -356,7 +356,7 @@ final class Round13HostAppTests: XCTestCase {
         lateCallbackForStalled?(validURL as NSURL, nil)
     }
 
-    // MARK: - H13-05: Click on previous document A during A->B rebind gap does not resolve against B's folder
+    // MARK: - H13-05 & H17-35: Click on previous document A during A->B rebind gap does not resolve against B's folder
 
     @MainActor
     func testH13_05_LinkClickDuringRebindGapIsRejectedBeforeNewDOMCommits() throws {
@@ -371,12 +371,29 @@ final class Round13HostAppTests: XCTestCase {
         try "# B".write(to: docB, atomically: true, encoding: .utf8)
         try "# B notes".write(to: notesB, atomically: true, encoding: .utf8)
 
-        let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let webView = ResizableWKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: WKWebViewConfiguration())
         let coord = MarkdownWebView.Coordinator()
+        coord.appearancePreferences = isolation.preference
+        coord.currentWebView = webView
         coord.seedCommittedRenderForThemeTesting(webView: webView, content: "# A", fileURL: docA, appearanceMode: .light, resolvedTheme: "default")
 
-        // Rebind coordinator to docB while holding B's render from committing.
-        coord.renderJavaScriptEvaluatorForTesting = { _, _ in /* hold B render uncommitted */ }
+        var openedURLs: [URL] = []
+        coord.documentOpenerForTesting = { url, done in
+            openedURLs.append(url)
+            done(nil)
+        }
+
+        // Rebind coordinator to docB while holding B's render JS evaluation until we explicitly release it.
+        var heldRenderCompletion: ((Result<Any, Error>) -> Void)?
+        var heldRenderScript: String?
+        coord.renderJavaScriptEvaluatorForTesting = { script, completion in
+            if script.contains("renderMarkdown") {
+                heldRenderScript = script
+                heldRenderCompletion = completion
+            } else {
+                completion(.success(true))
+            }
+        }
         coord.render(
             webView: webView,
             content: "# B",
@@ -391,14 +408,36 @@ final class Round13HostAppTests: XCTestCase {
             codeHighlightTheme: "default",
             collapseBlockquotesByDefault: false
         )
+        XCTAssertTrue(
+            waitUntil(timeout: 2.0) { heldRenderCompletion != nil },
+            "Held B render must actually reach the injected JavaScript evaluator"
+        )
+        XCTAssertTrue(heldRenderScript?.contains("renderMarkdown") == true)
 
-        // Click a relative link `notes.md` still visible from A's DOM -> MUST be ignored (no failure, no open of B/notes.md)!
+        // Click a relative link `notes.md` still visible from A's DOM -> MUST be ignored (0 opens, 0 alerts)!
         var alertPresented = false
         ErrorFeedback.alertPresenterForTesting = { _, _, _, _ in alertPresented = true }
         coord.handleLinkClickForTesting(href: "notes.md")
-        _ = waitUntil(timeout: 0.15) { false }
+        _ = waitUntil(timeout: 0.15) { !openedURLs.isEmpty }
+        XCTAssertTrue(openedURLs.isEmpty, "Link click during A->B transition gap must open ZERO documents; opened \(openedURLs)")
         XCTAssertFalse(alertPresented)
         XCTAssertFalse(webView.subviews.contains { $0 is IncidentNotice })
+
+        // Now let B's render commit and click `notes.md` again -> MUST open B/notes.md exactly once!
+        heldRenderCompletion?(.success(true))
+        // Extract the staged generation from the renderMarkdown call or settle DOM commit.
+        if let script = heldRenderScript,
+           let range = script.range(of: #""generation":"([^"]+)""#, options: .regularExpression) {
+            let token = String(script[range]).replacingOccurrences(of: "\"generation\":\"", with: "").replacingOccurrences(of: "\"", with: "")
+            coord.handleDOMCommittedForTesting(generation: token)
+        } else {
+            coord.seedCommittedRenderForThemeTesting(webView: webView, content: "# B", fileURL: docB, appearanceMode: .light, resolvedTheme: "default")
+        }
+        coord.handleLinkClickForTesting(href: "notes.md")
+        XCTAssertTrue(waitUntil(timeout: 2.0) { openedURLs.count == 1 })
+        XCTAssertEqual(openedURLs.map { $0.standardizedFileURL.resolvingSymlinksInPath().path },
+                       [notesB.standardizedFileURL.resolvingSymlinksInPath().path],
+                       "After B commits, relative link notes.md must open B/notes.md exactly once")
     }
 
     // MARK: - H13-06: Same-file reload scope promotion preserves pending Find request when Help closes before render finishes

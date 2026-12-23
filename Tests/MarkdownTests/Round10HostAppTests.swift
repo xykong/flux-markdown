@@ -521,10 +521,34 @@ final class Round10HostAppTests: XCTestCase {
             contentsOf: root.appendingPathComponent("Sources/Markdown/MarkdownApp.swift"),
             encoding: .utf8
         )
-        // H10-18: `installFeedbackPresenters()` runs in `applicationWillFinishLaunching` BEFORE registering kAEGetURL.
-        let installRange = try XCTUnwrap(appSource.range(of: "installFeedbackPresenters()"))
-        let urlHandlerRange = try XCTUnwrap(appSource.range(of: "NSAppleEventManager.shared().setEventHandler"))
-        XCTAssertLessThan(installRange.lowerBound, urlHandlerRange.lowerBound, "Feedback presenters must be installed before URL event handler")
+        // H10-18 & H17-37: Verify actual runtime startup order via `performWillFinishLaunchingSequence`,
+        // AND restrict the source-level check strictly to the body of `applicationWillFinishLaunching`.
+        var guiOrder: [String] = []
+        AppDelegate.performWillFinishLaunchingSequence(
+            isRegisterOnlyLaunch: false,
+            installNotificationDelegate: { guiOrder.append("notification-delegate") },
+            installPresenters: { guiOrder.append("presenters") },
+            registerURLEventHandler: { guiOrder.append("url-handler") }
+        )
+        XCTAssertEqual(guiOrder, ["notification-delegate", "presenters", "url-handler"],
+                       "Feedback presenters MUST be installed before URL event handler registration")
+
+        var registerOnlyOrder: [String] = []
+        AppDelegate.performWillFinishLaunchingSequence(
+            isRegisterOnlyLaunch: true,
+            installNotificationDelegate: { registerOnlyOrder.append("notification-delegate") },
+            installPresenters: { registerOnlyOrder.append("presenters") },
+            registerURLEventHandler: { registerOnlyOrder.append("url-handler") }
+        )
+        XCTAssertEqual(registerOnlyOrder, ["url-handler"])
+
+        let willFinishStart = try XCTUnwrap(appSource.range(of: "func applicationWillFinishLaunching("))
+        let didFinishStart = try XCTUnwrap(appSource.range(of: "func applicationDidFinishLaunching("))
+        let willFinishBody = String(appSource[willFinishStart.lowerBound..<didFinishStart.lowerBound])
+        let installCallRange = try XCTUnwrap(willFinishBody.range(of: "self.installFeedbackPresenters()"))
+        let urlHandlerRange = try XCTUnwrap(willFinishBody.range(of: "NSAppleEventManager.shared().setEventHandler"))
+        XCTAssertLessThan(installCallRange.lowerBound, urlHandlerRange.lowerBound,
+                          "applicationWillFinishLaunching body must call installFeedbackPresenters before registering kAEGetURL")
 
         // H10-03 & H10-19 & H10-21 & H10-23 & H11-06 & H11-33: Unified termination flush checks telemetry + relaunch and offers contextual Report This Problem after cancelling quit.
         XCTAssertTrue(appSource.contains("UsageTelemetry.shared.capturePendingPreferenceWriteBatchID()"))

@@ -54,22 +54,42 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Executes the exact launch-time presenter and URL-event installation order so cold-start
+    /// feedback URLs never arrive before presenters exist and tests can assert the sequence directly (H10-18, H17-37).
+    static func performWillFinishLaunchingSequence(
+        isRegisterOnlyLaunch: Bool,
+        installNotificationDelegate: () -> Void,
+        installPresenters: () -> Void,
+        registerURLEventHandler: () -> Void
+    ) {
+        if !isRegisterOnlyLaunch {
+            installNotificationDelegate()
+            installPresenters()
+        }
+        registerURLEventHandler()
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         // Install notification delegate and ErrorFeedback presenters synchronously before launch URL
-        // events arrive so cold-start report-error requests and reply clicks are never dropped (H9-29, H10-18).
-        if !Self.isRegisterOnlyLaunch {
-            MainActor.assumeIsolated {
-                FeedbackFollowUpController.shared.installNotificationDelegateIfNeeded()
+        // events arrive so cold-start report-error requests and reply clicks are never dropped (H9-29, H10-18, H17-37).
+        Self.performWillFinishLaunchingSequence(
+            isRegisterOnlyLaunch: Self.isRegisterOnlyLaunch,
+            installNotificationDelegate: {
+                MainActor.assumeIsolated {
+                    FeedbackFollowUpController.shared.installNotificationDelegateIfNeeded()
+                }
+            },
+            installPresenters: {
+                self.installFeedbackPresenters()
+            },
+            registerURLEventHandler: {
+                NSAppleEventManager.shared().setEventHandler(
+                    self,
+                    andSelector: #selector(handleURLEvent(_:withReplyEvent:)),
+                    forEventClass: AEEventClass(kInternetEventClass),
+                    andEventID: AEEventID(kAEGetURL)
+                )
             }
-            installFeedbackPresenters()
-        }
-        // Register before launch events are delivered, including a URL that
-        // starts the application rather than targeting an existing process.
-        NSAppleEventManager.shared().setEventHandler(
-            self,
-            andSelector: #selector(handleURLEvent(_:withReplyEvent:)),
-            forEventClass: AEEventClass(kInternetEventClass),
-            andEventID: AEEventID(kAEGetURL)
         )
     }
 
@@ -266,11 +286,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return ErrorFeedback.store.hasPendingClear
         }()
-        // Defer quit while a materials window is actively spilling a large draft to disk (H16-16).
+        // Defer quit while a materials window is actively spilling a large draft to disk OR has
+        // an unacknowledged failed spill batch pending recovery (H16-16, H17-04).
+        let capturedMaterialSpillBatchID = FeedbackMaterialWindow.capturePendingSpillSaveBatchID()
         let needsMaterialSpillFlush: Bool = {
             if let explicit = Self.terminationNeedsMaterialSpillFlushOverrideForTesting { return explicit }
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
-            return FeedbackMaterialWindow.hasPendingSpillSaves
+            return capturedMaterialSpillBatchID != nil
         }()
         let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || needsMaterialSpillFlush || hasPendingRelaunch
         guard willDeferTermination else {
@@ -596,7 +618,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         if needsMaterialSpillFlush {
             let flush = Self.terminationMaterialSpillFlusherForTesting ?? { t, cb in
-                FeedbackMaterialWindow.waitForPendingSpillSavesAsync(timeout: t, completion: cb)
+                FeedbackMaterialWindow.waitForPendingSpillSavesAsync(forBatchID: capturedMaterialSpillBatchID, timeout: t, completion: cb)
             }
             flush(timeout) { ok in
                 completeSubtask { materialSpillSaved = ok }

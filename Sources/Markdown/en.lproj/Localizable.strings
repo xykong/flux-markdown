@@ -730,3 +730,15 @@
 "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can quit now or report this problem." = "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can quit now or report this problem.";
 "Some changes could not be saved before restarting" = "Some changes could not be saved before restarting";
 "Still waiting to save: %@. Cancel restarting to keep trying, report this problem, or restart now without waiting." = "Still waiting to save: %@. Cancel restarting to keep trying, report this problem, or restart now without waiting.";
+
+/* Round 17 host app & CLI guidance */
+"Warning: TSV completeness could not be verified; some rows or cells may be omitted." = "Warning: TSV completeness could not be verified; some rows or cells may be omitted.";
+"Local attachment record was already missing. Remote upload status could not be confirmed." = "Local attachment record was already missing. Remote upload status could not be confirmed.";
+"Open GitHub Issues" = "Open GitHub Issues";
+"Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and try again." = "Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and try again.";
+"Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and retry `FluxMarkdown --repair-quicklook`." = "Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and retry `FluxMarkdown --repair-quicklook`.";
+"Archive limit reached" = "Archive limit reached";
+"Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report." = "Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report.";
+"Save Oldest Draft…" = "Save Oldest Draft…";
+"Discard Oldest Draft" = "Discard Oldest Draft";
+"Oldest draft saved. Started a new report." = "Oldest draft saved. Started a new report.";

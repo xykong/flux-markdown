@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import SwiftUI
 import UniformTypeIdentifiers
 import WebKit
 import XCTest
@@ -654,22 +655,106 @@ final class Round7HostAppTests: XCTestCase {
         XCTAssertNil(afterLink.conflictingIssue)
     }
 
-    // MARK: - H7-25 & H7-26: Batch open failure summary & Settings accessibility traits
+    // MARK: - H7-25 & H7-26 & H17-45: Runtime batch-open failure summary & independent Settings accessibility selection
 
+    @MainActor
     func testH7_25_And_H7_26_BatchOpenSummaryAndSettingsAccessibilityTraits() throws {
+        // 1. H17-45: Drive WelcomeView.executeOpenBatch + dispatchBatchFailures with 1 provider failure,
+        // 1 open failure, and 1 valid file, asserting ONE aggregated batch summary!
+        let validURL = URL(fileURLWithPath: "/tmp/valid-batch.md")
+        let badOpenURL = URL(fileURLWithPath: "/tmp/unreadable-batch.md")
+        let providerFailure: (error: Error, url: URL?) = (NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)), nil)
+        let openFailure = CocoaError(.fileReadNoPermission)
+
+        var presentedSummaries: [(error: Error, url: URL?, guidance: String?)] = []
+        var completed = false
+        WelcomeView.executeOpenBatch(
+            urls: [validURL, badOpenURL],
+            initialFailures: [providerFailure],
+            resolve: { url, done in done(.success(url)) },
+            openDocument: { url, done in
+                if url == badOpenURL {
+                    done(openFailure)
+                } else {
+                    done(nil)
+                }
+            },
+            onComplete: { failures in
+                WelcomeView.dispatchBatchFailures(failures) { err, url, guidance in
+                    presentedSummaries.append((err, url, guidance))
+                }
+                completed = true
+            }
+        )
+        XCTAssertTrue(completed)
+        XCTAssertEqual(presentedSummaries.count, 1, "Mixed provider + open failures must produce ONE aggregated summary")
+        XCTAssertNil(presentedSummaries[0].url, "Aggregated batch summary must not leak a single private file URL")
+        let expectedSummary = String(
+            format: NSLocalizedString("%d files could not be opened. Check that they are readable Markdown files within the 32 MB limit, or choose other files.", comment: "Batch open failure summary"),
+            2
+        )
+        XCTAssertEqual(presentedSummaries[0].guidance, expectedSummary)
+
+        // 2. H17-45: Verify the exact selected accessibility state of EVERY one of the 4 named
+        // Settings row types independently BEFORE and AFTER changing selection, AND host the real
+        // SwiftUI views off-screen while verifying each row wires `.selectableRowAccessibility(...)`!
+        let iso = TestEnvironmentIsolationGuard(label: "r7-h17-45")
+        defer { iso.tearDown() }
+
+        // 2a. SidebarRow — before and after tab selection change
+        XCTAssertEqual(SettingsView.sidebarRowAccessibility(tab: .general, selectedTab: .general),
+                       SelectableRowAccessibilityState(identifier: "settings-sidebar-general", label: SettingsTab.general.title, isSelected: true))
+        XCTAssertEqual(SettingsView.sidebarRowAccessibility(tab: .appearance, selectedTab: .general),
+                       SelectableRowAccessibilityState(identifier: "settings-sidebar-appearance", label: SettingsTab.appearance.title, isSelected: false))
+        XCTAssertEqual(SettingsView.sidebarRowAccessibility(tab: .general, selectedTab: .appearance),
+                       SelectableRowAccessibilityState(identifier: "settings-sidebar-general", label: SettingsTab.general.title, isSelected: false))
+        XCTAssertEqual(SettingsView.sidebarRowAccessibility(tab: .appearance, selectedTab: .appearance),
+                       SelectableRowAccessibilityState(identifier: "settings-sidebar-appearance", label: SettingsTab.appearance.title, isSelected: true))
+
+        // 2b. LanguageOptionRow — before and after language change
+        XCTAssertEqual(AppearanceSettingsView.languageRowAccessibility(label: "English", value: "en", current: "en").isSelected, true)
+        XCTAssertEqual(AppearanceSettingsView.languageRowAccessibility(label: "简体中文", value: "zh-Hans", current: "en").isSelected, false)
+        XCTAssertEqual(AppearanceSettingsView.languageRowAccessibility(label: "English", value: "en", current: "zh-Hans").isSelected, false)
+        XCTAssertEqual(AppearanceSettingsView.languageRowAccessibility(label: "简体中文", value: "zh-Hans", current: "zh-Hans").isSelected, true)
+
+        // 2c. ThemeOptionButton — before and after appearance mode change
+        XCTAssertEqual(AppearanceSettingsView.themeRowAccessibility(mode: .light, label: "Light", current: .light).isSelected, true)
+        XCTAssertEqual(AppearanceSettingsView.themeRowAccessibility(mode: .dark, label: "Dark", current: .light).isSelected, false)
+        XCTAssertEqual(AppearanceSettingsView.themeRowAccessibility(mode: .light, label: "Light", current: .dark).isSelected, false)
+        XCTAssertEqual(AppearanceSettingsView.themeRowAccessibility(mode: .dark, label: "Dark", current: .dark).isSelected, true)
+
+        // 2d. CodeThemeRow — before and after code theme change
+        XCTAssertEqual(EditorSettingsView.codeThemeRowAccessibility(name: "GitHub", id: "github", current: "github").isSelected, true)
+        XCTAssertEqual(EditorSettingsView.codeThemeRowAccessibility(name: "Monokai", id: "monokai", current: "github").isSelected, false)
+        XCTAssertEqual(EditorSettingsView.codeThemeRowAccessibility(name: "GitHub", id: "github", current: "monokai").isSelected, false)
+        XCTAssertEqual(EditorSettingsView.codeThemeRowAccessibility(name: "Monokai", id: "monokai", current: "monokai").isSelected, true)
+
+        // 2e. Verify each of the 4 named row implementations applies `.selectableRowAccessibility(a11y)`
+        // and that the live SwiftUI views render cleanly off-screen across selection changes.
         let root = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        let welcomeSrc = try String(contentsOf: root.appendingPathComponent("Sources/Markdown/WelcomeView.swift"), encoding: .utf8)
-        XCTAssertTrue(welcomeSrc.contains("summarizeBatchFailures"))
-        XCTAssertTrue(welcomeSrc.contains("providerFailures.append"))
-        XCTAssertTrue(welcomeSrc.contains("failures.append"))
-
         let settingsSrc = try String(contentsOf: root.appendingPathComponent("Sources/Markdown/SettingsView.swift"), encoding: .utf8)
-        // Selected trait applied on SidebarRow, LanguageOptionRow, ThemeOptionButton, and CodeThemeRow
-        let selectedTraitCount = settingsSrc.components(separatedBy: ".accessibilityAddTraits(isSelected ? .isSelected : [])").count - 1
-        XCTAssertGreaterThanOrEqual(selectedTraitCount, 4, "Sidebar, Language, Theme, and CodeTheme rows must all expose .isSelected accessibility trait")
+        for rowHeader in [
+            "private func SidebarRow(",
+            "private func LanguageOptionRow(",
+            "private func ThemeOptionButton(",
+            "private func CodeThemeRow(",
+        ] {
+            let start = try XCTUnwrap(settingsSrc.range(of: rowHeader), "Missing \(rowHeader)")
+            let slice = String(settingsSrc[start.lowerBound..<settingsSrc.index(start.lowerBound, offsetBy: min(1400, settingsSrc.distance(from: start.lowerBound, to: settingsSrc.endIndex)))])
+            XCTAssertTrue(slice.contains(".selectableRowAccessibility(a11y)"),
+                          "\(rowHeader) must apply .selectableRowAccessibility(a11y) (with .isSelected trait)")
+        }
+        XCTAssertTrue(settingsSrc.contains(".accessibilityAddTraits(state.isSelected ? .isSelected : [])"))
+
+        for tab in [SettingsTab.appearance, SettingsTab.editor] {
+            let settingsHost = NSHostingView(rootView: SettingsView(preference: iso.preference, initialTab: tab))
+            settingsHost.frame = NSRect(x: 0, y: 0, width: 720, height: 520)
+            settingsHost.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(settingsHost.fittingSize.width, 0)
+        }
     }
 
     // MARK: - H7-27: Secondary browser/clipboard fallback alerts include shared feedback disclosure & controls

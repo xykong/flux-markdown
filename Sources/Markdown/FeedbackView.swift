@@ -21,7 +21,20 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let diagnosticsContentRevision: UInt64
         let explicitDiagnosticsChoice: Bool
         let userEditedDiagnostics: Bool
+
+        var fullReport: String {
+            let header = "Incident: \(incident.id.uuidString)\n"
+            return header + notes + (includeDiagnostics ? "\n\n" + diagnostics : "")
+        }
     }
+
+    enum DraftEvictionChoice: Equatable {
+        case saveAndDiscardOldest
+        case discardOldest
+        case cancel
+    }
+
+    static let maxPreviousDraftCount = 10
 
     static let shared = GeneralFeedbackDraftStore()
     private let languagePreferenceProvider: () -> String?
@@ -62,6 +75,16 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     @Published var includeClearFailureDiagnostics = true {
         didSet {
             settingsHistoryClearFailure?.includeDiagnostics = includeClearFailureDiagnostics
+        }
+    }
+    /// Tracks active asynchronous `Discard Draft` cleanup so editors/actions cannot mutate or
+    /// archive the outgoing draft while spill removal is in flight (H17-03), and retains a frozen
+    /// contextual failure draft with Retry / Report / Review / Dismiss when removal fails (H17-44).
+    @Published private(set) var isDiscardingDraft = false
+    @Published private(set) var discardMaterialsFailure: IncidentDraft? = nil
+    @Published var includeDiscardFailureDiagnostics = true {
+        didSet {
+            discardMaterialsFailure?.includeDiagnostics = includeDiscardFailureDiagnostics
         }
     }
     @Published private(set) var hasInitializedDiagnostics = false
@@ -122,6 +145,27 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
 
+    func dismissDiscardMaterialsFailure() {
+        discardMaterialsFailure = nil
+        if statusKey == "Could not remove saved reproduction drafts from disk. Keep this report and try again." {
+            setManagedStatusKey(nil)
+        }
+    }
+
+    /// Reports the frozen Discard Draft failure draft honoring the user's current diagnostic
+    /// consent toggle (H17-44).
+    func reportDiscardMaterialsFailure(review: Bool) {
+        guard let failureDraft = discardMaterialsFailure else { return }
+        failureDraft.includeDiagnostics = includeDiscardFailureDiagnostics
+        if let handler = discardFailureReportHandlerForTesting {
+            handler(failureDraft, review)
+            return
+        }
+        ErrorFeedback.report(failureDraft, review: review, failure: { failedDraft in
+            ErrorFeedback.showDraft(failedDraft, failed: true)
+        })
+    }
+
     var hasUserEditedDiagnostics: Bool {
         userEditedDiagnostics
     }
@@ -132,19 +176,32 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             || FeedbackMaterialWindow.hasUserEditedMaterials(for: trackingIncident.id)
     }
 
-    /// Injectable hooks for testing coordinated parent Discard Draft with unresolved materials (H16-18).
+    /// Injectable hooks for testing coordinated parent Discard Draft, failure reporting, and
+    /// 11th-draft eviction prompts (H16-18, H17-03, H17-17, H17-44).
     var confirmDiscardUnresolvedMaterialsForTesting: ((UUID) -> Bool)?
     var onDiscardMaterialsFailedForTesting: ((Error) -> Void)?
+    var discardFailureReportHandlerForTesting: ((IncidentDraft, Bool) -> Void)?
+    var confirmOldestDraftEvictionForTesting: ((ArchivedDraft) -> DraftEvictionChoice)?
+    var saveArchivedDraftDestinationProviderForTesting: ((ArchivedDraft) -> URL?)?
+    var archivedDraftWriterForTesting: ((String, URL) throws -> Void)?
 
     /// Discards the active draft together with any open or archived local reproduction materials
-    /// for its incident UUID, confirming unresolved alternate/protected versions first and leaving
-    /// server attachment deletion records untouched (H16-18).
+    /// for its incident UUID, locking edits and binding completion to the confirmed revisions so
+    /// post-click edits can never be wiped, and capturing a frozen contextual failure draft with
+    /// Retry / Report / Review / Dismiss when removal fails (H16-18, H17-03, H17-44).
     func discardCurrentDraft(
         followUp: FeedbackFollowUpController? = nil,
         onFinished: @escaping (Bool) -> Void
     ) {
+        guard !isDiscardingDraft else {
+            onFinished(false)
+            return
+        }
         let resolvedFollowUp = followUp ?? .shared
         let oldID = trackingIncident.id
+        let capturedNotesRev = notesEditRevision
+        let capturedDiagRev = diagnosticsEditRevision
+        let capturedDiagContentRev = diagnosticsContentRevision
         if FeedbackMaterialWindow.hasUnresolvedAlternateOrProtectedMaterials(for: oldID) {
             let confirmed: Bool
             if let hook = confirmDiscardUnresolvedMaterialsForTesting {
@@ -165,22 +222,53 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 return
             }
         }
+        isDiscardingDraft = true
+        discardMaterialsFailure = nil
         FeedbackMaterialWindow.discardArchivedMaterials(for: oldID) { [weak self] removed, error in
             Task { @MainActor [weak self] in
                 guard let self else {
                     onFinished(false)
                     return
                 }
+                self.isDiscardingDraft = false
                 guard removed else {
+                    let incident = ErrorFeedback.capture(.fileRead, error: error, reason: .operationFailed, stage: "material-discard")
+                    let failureDraft = IncidentDraft(incident)
+                    failureDraft.includeDocument = false
+                    failureDraft.materialContext = nil
+                    failureDraft.includeDiagnostics = self.includeDiscardFailureDiagnostics
+                    self.discardMaterialsFailure = failureDraft
                     let key = "Could not remove saved reproduction drafts from disk. Keep this report and try again."
                     self.setManagedStatusKey(key)
                     if let error { self.onDiscardMaterialsFailedForTesting?(error) }
                     onFinished(false)
                     return
                 }
+                self.discardMaterialsFailure = nil
                 if self.trackingIncident.id == oldID {
+                    let unchangedSinceClick = (
+                        self.notesEditRevision == capturedNotesRev
+                            && self.diagnosticsEditRevision == capturedDiagRev
+                            && self.diagnosticsContentRevision == capturedDiagContentRev
+                    )
                     resolvedFollowUp.untrack(oldID)
-                    self.reset()
+                    if unchangedSinceClick {
+                        self.reset()
+                        onFinished(true)
+                    } else {
+                        // Defense-in-depth (H17-03): if edits arrived while cleanup waited, preserve
+                        // them under a fresh incident UUID instead of wiping newer user input!
+                        self.isRestoringOrResetting = true
+                        self.trackingIncident = ErrorIncident(
+                            kind: .general,
+                            source: .app,
+                            phase: .started,
+                            environment: DiagnosticEnvironment.current(languagePreference: self.languagePreferenceProvider())
+                        )
+                        self.isRestoringOrResetting = false
+                        onFinished(false)
+                    }
+                    return
                 }
                 onFinished(true)
             }
@@ -394,6 +482,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         lastGeneratedDiagnostics = ""
         setManagedStatusKey(nil)
         settingsHistoryClearFailure = nil
+        discardMaterialsFailure = nil
         hasInitializedDiagnostics = false
         userEditedDiagnostics = false
         notesEditRevision = 0
@@ -404,10 +493,20 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         isRestoringOrResetting = false
     }
 
+    /// Returns the oldest archived draft that would exceed the 10-draft archive cap if the
+    /// current unsaved draft is archived (H17-17).
+    var oldestEvictableDraftIfStartingNewReport: ArchivedDraft? {
+        guard hasUnsavedEditableContent else { return nil }
+        let remainingAfterDedup = previousDrafts.filter { $0.id != trackingIncident.id }
+        guard remainingAfterDedup.count >= Self.maxPreviousDraftCount else { return nil }
+        return remainingAfterDedup.last
+    }
+
     /// Starts a fresh independent general report with a new incident UUID without untracking
-    /// a previously opened pending report in `My Feedback` (H8-19). Retains a recoverable snapshot
-    /// of any unsent edited draft so starting a new report never silently destroys the only copy (H9-53).
-    func startNewReport(preserveCurrent: Bool = true) {
+    /// a previously opened pending report in `My Feedback` (H8-19). Never silently drops the oldest
+    /// unsaved draft at the 10-draft boundary unless eviction was explicitly confirmed (H9-53, H17-17).
+    func startNewReport(preserveCurrent: Bool = true, allowEvictingOldest: Bool = false) {
+        guard !isDiscardingDraft else { return }
         if preserveCurrent && hasUnsavedEditableContent {
             let archived = ArchivedDraft(
                 incident: trackingIncident,
@@ -422,16 +521,102 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             )
             previousDrafts.removeAll { $0.id == archived.id }
             previousDrafts.insert(archived, at: 0)
-            if previousDrafts.count > 10 {
-                previousDrafts.removeLast(previousDrafts.count - 10)
+            if allowEvictingOldest && previousDrafts.count > Self.maxPreviousDraftCount {
+                previousDrafts.removeLast(previousDrafts.count - Self.maxPreviousDraftCount)
             }
         }
         reset()
     }
 
+    /// Starts a new report while checking the 10-draft archive cap: if archiving the current
+    /// unsaved draft would exceed 10 entries, offers to save a copy of or explicitly discard the
+    /// oldest unsaved draft before rotating (keeping all 10 + current intact on Cancel) (H17-17).
+    func startNewReportWithEvictionCheck(preserveCurrent: Bool = true, completion: @escaping (Bool) -> Void) {
+        guard !isDiscardingDraft else {
+            completion(false)
+            return
+        }
+        guard preserveCurrent, let oldest = oldestEvictableDraftIfStartingNewReport else {
+            startNewReport(preserveCurrent: preserveCurrent, allowEvictingOldest: false)
+            completion(true)
+            return
+        }
+        let choice: DraftEvictionChoice
+        if let hook = confirmOldestDraftEvictionForTesting {
+            choice = hook(oldest)
+        } else if FeedbackPanelStyle.isRunningUnderXCTest {
+            choice = .cancel
+        } else {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = feedbackText("Archive limit reached")
+            alert.informativeText = feedbackText("Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report.")
+            alert.addButton(withTitle: feedbackText("Save Oldest Draft…"))
+            alert.addButton(withTitle: feedbackText("Discard Oldest Draft"))
+            alert.addButton(withTitle: feedbackText("Cancel"))
+            switch alert.runModal() {
+            case .alertFirstButtonReturn: choice = .saveAndDiscardOldest
+            case .alertSecondButtonReturn: choice = .discardOldest
+            default: choice = .cancel
+            }
+        }
+        switch choice {
+        case .cancel:
+            completion(false)
+        case .discardOldest:
+            startNewReport(preserveCurrent: true, allowEvictingOldest: true)
+            completion(true)
+        case .saveAndDiscardOldest:
+            let dest: URL?
+            if let provider = saveArchivedDraftDestinationProviderForTesting {
+                dest = provider(oldest)
+            } else {
+                let panel = NSSavePanel()
+                panel.nameFieldStringValue = "FluxMarkdown-oldest-draft.md"
+                panel.allowedFileTypes = ["md"]
+                dest = (panel.runModal() == .OK) ? panel.url : nil
+            }
+            guard let url = dest else {
+                completion(false)
+                return
+            }
+            let reportBody = oldest.fullReport
+            let writer = archivedDraftWriterForTesting ?? { content, target in
+                try content.write(to: target, atomically: true, encoding: .utf8)
+            }
+            DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, releaseQueue in
+                if isSuperseded() {
+                    releaseQueue(.superseded)
+                    Task { @MainActor in completion(false) }
+                    return
+                }
+                let ok: Bool
+                do {
+                    try writer(reportBody, url)
+                    ok = true
+                } catch {
+                    ok = false
+                }
+                releaseQueue(ok ? .succeeded : .failed)
+                Task { @MainActor [weak self] in
+                    guard let self else { completion(false); return }
+                    if ok {
+                        self.startNewReport(preserveCurrent: true, allowEvictingOldest: true)
+                        self.setManagedStatusKey("Oldest draft saved. Started a new report.")
+                        completion(true)
+                    } else {
+                        self.setManagedStatusKey("Could not save the report. You can copy it instead.")
+                        completion(false)
+                    }
+                }
+            }
+        }
+    }
+
     /// Restores a previously archived draft (e.g. after clicking New Report) without losing current edits (H9-53).
     @discardableResult
     func restorePreviousDraft(_ id: UUID) -> Bool {
+        guard !isDiscardingDraft else { return false }
         guard let idx = previousDrafts.firstIndex(where: { $0.id == id }) else { return false }
         let target = previousDrafts.remove(at: idx)
         if hasUnsavedEditableContent {
@@ -617,25 +802,29 @@ struct FeedbackView: View {
                         Button(feedbackText("Attach Reproduction Materials…")) {
                             FeedbackMaterialWindow.show(draft.makeMaterialDraft())
                         }
+                        .disabled(draft.isDiscardingDraft)
                         if let prior = draft.previousDrafts.first {
                             Button(feedbackText("Restore Previous Draft")) {
                                 _ = draft.restorePreviousDraft(prior.id)
                             }
+                            .disabled(draft.isDiscardingDraft)
                         }
                     }
                     Text(feedbackText("What happened? Include steps to reproduce and what you expected."))
                         .font(.headline)
                     TextEditor(text: $draft.notes)
                         .font(.system(size: 13)).frame(minHeight: 85, idealHeight: 95)
+                        .disabled(draft.isDiscardingDraft)
                         .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(NSColor.separatorColor)))
                         .accessibilityLabel(feedbackText("Problem description"))
                     Toggle(feedbackText("Include diagnostics and recent settings changes"), isOn: $draft.includeDiagnostics)
+                        .disabled(draft.isDiscardingDraft)
                     Text(feedbackText("Stored locally: the latest 200 settings changes, without time expiration. Document contents and file paths are excluded."))
                         .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                     TextEditor(text: $draft.diagnostics)
                         .font(.system(size: 11, design: .monospaced))
                         .frame(minHeight: 160, idealHeight: 220)
-                        .disabled(!draft.includeDiagnostics)
+                        .disabled(!draft.includeDiagnostics || draft.isDiscardingDraft)
                         .opacity(draft.includeDiagnostics ? 1 : 0.5)
                         .overlay(RoundedRectangle(cornerRadius: 4).stroke(Color(NSColor.separatorColor)))
                         .accessibilityLabel(feedbackText("Diagnostic report"))
@@ -676,15 +865,52 @@ struct FeedbackView: View {
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
+                    if draft.discardMaterialsFailure != nil {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(feedbackText("Could not remove saved reproduction drafts from disk. Keep this report and try again."))
+                                .font(.caption)
+                                .foregroundColor(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(ErrorFeedback.disclosure)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Toggle(ErrorFeedback.text("Include diagnostics"), isOn: $draft.includeDiscardFailureDiagnostics)
+                                .font(.caption)
+                            HStack(spacing: 8) {
+                                Button(feedbackText("Try Again")) {
+                                    draft.discardCurrentDraft(followUp: followUp) { discarded in
+                                        if discarded { refresh() }
+                                    }
+                                }
+                                .disabled(draft.isDiscardingDraft)
+                                Button(ErrorFeedback.text("Report This Problem")) {
+                                    draft.reportDiscardMaterialsFailure(review: false)
+                                }
+                                Button(ErrorFeedback.text("Review Feedback…")) {
+                                    draft.reportDiscardMaterialsFailure(review: true)
+                                }
+                                Button(feedbackText("Dismiss")) {
+                                    draft.dismissDiscardMaterialsFailure()
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
+                    }
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
                             Button(feedbackText("Clear Settings History…")) { clearConfirmation = true }
+                                .disabled(draft.isDiscardingDraft)
                             Button(feedbackText("Reset Diagnostics")) {
                                 refresh()
                             }
+                            .disabled(draft.isDiscardingDraft)
                             Button(feedbackText("New Report")) {
                                 confirmAndStartNewReport()
                             }
+                            .disabled(draft.isDiscardingDraft)
                             Button(feedbackText("Discard Draft")) {
                                 draft.discardCurrentDraft(followUp: followUp) { discarded in
                                     if discarded {
@@ -692,12 +918,15 @@ struct FeedbackView: View {
                                     }
                                 }
                             }
+                            .disabled(draft.isDiscardingDraft)
                         }
                         HStack(spacing: 8) {
                             Button(feedbackText("Copy Report")) {
                                 _ = draft.copyReport()
                             }
+                            .disabled(draft.isDiscardingDraft)
                             Button(feedbackText("Save Report…"), action: save)
+                                .disabled(draft.isDiscardingDraft)
                         }
                     }
                 }
@@ -711,6 +940,7 @@ struct FeedbackView: View {
                 Spacer()
                 Button(feedbackText("Cancel"), action: close)
                 Button(feedbackText("Continue on GitHub…"), action: continueOnGitHub)
+                    .disabled(draft.isDiscardingDraft)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
@@ -742,6 +972,7 @@ struct FeedbackView: View {
     }
 
     private func confirmAndStartNewReport() {
+        guard !draft.isDiscardingDraft else { return }
         guard draft.hasUnsavedEditableContent else {
             draft.startNewReport(preserveCurrent: false)
             refresh()
@@ -761,15 +992,17 @@ struct FeedbackView: View {
             guard panel.runModal() == .OK, let url = panel.url else { return }
             draft.saveReportAsyncDetailed(to: url) { ok, draftUnchanged in
                 // Only reset the active draft if the user neither switched drafts nor edited
-                // the report while saving to a slow destination (H10-44).
+                // the report while saving to a slow destination (H10-44), and check eviction cap (H17-17).
                 if ok && draftUnchanged {
-                    draft.startNewReport(preserveCurrent: true)
-                    refresh()
+                    draft.startNewReportWithEvictionCheck(preserveCurrent: true) { started in
+                        if started { refresh() }
+                    }
                 }
             }
         case .alertSecondButtonReturn:
-            draft.startNewReport(preserveCurrent: true)
-            refresh()
+            draft.startNewReportWithEvictionCheck(preserveCurrent: true) { started in
+                if started { refresh() }
+            }
         default:
             break
         }

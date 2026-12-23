@@ -73,14 +73,36 @@ enum SettingsTab: String, CaseIterable, Identifiable {
     }
 }
 
+/// Shared accessibility descriptor applied by every selectable Settings row so runtime views
+/// and headless XCTests verify each row's exact label, identifier, and `.isSelected` state (H17-45).
+struct SelectableRowAccessibilityState: Equatable {
+    let identifier: String
+    let label: String
+    let isSelected: Bool
+}
+
+private extension View {
+    func selectableRowAccessibility(_ state: SelectableRowAccessibilityState) -> some View {
+        self
+            .accessibilityIdentifier(state.identifier)
+            .accessibilityLabel(Text(state.label))
+            .accessibilityAddTraits(state.isSelected ? .isSelected : [])
+    }
+}
+
 // MARK: - Main View
 
 struct SettingsView: View {
     static let preferredWidth: CGFloat = 700
     static let preferredHeight: CGFloat = 500
 
-    @ObservedObject private var preference = AppearancePreference.shared
-    @State private var selectedTab: SettingsTab? = .general
+    @ObservedObject private var preference: AppearancePreference
+    @State private var selectedTab: SettingsTab?
+
+    init(preference: AppearancePreference = .shared, initialTab: SettingsTab? = .general) {
+        self.preference = preference
+        self._selectedTab = State(initialValue: initialTab)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -88,6 +110,7 @@ struct SettingsView: View {
             List {
                 ForEach(SettingsTab.allCases) { tab in
                     SidebarRow(
+                        id: tab.rawValue,
                         title: tab.title,
                         icon: tab.icon,
                         isSelected: selectedTab == tab,
@@ -137,8 +160,17 @@ struct SettingsView: View {
         .interfaceLayoutDirection(for: preference.uiLanguage)
     }
 
-    private func SidebarRow(title: String, icon: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    static func sidebarRowAccessibility(tab: SettingsTab, selectedTab: SettingsTab?) -> SelectableRowAccessibilityState {
+        SelectableRowAccessibilityState(
+            identifier: "settings-sidebar-\(tab.rawValue)",
+            label: tab.title,
+            isSelected: selectedTab == tab
+        )
+    }
+
+    private func SidebarRow(id: String, title: String, icon: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        let a11y = SelectableRowAccessibilityState(identifier: "settings-sidebar-\(id)", label: title, isSelected: isSelected)
+        return Button(action: action) {
             HStack(spacing: 10) {
                 Image(systemName: icon)
                     .font(.system(size: 13, weight: .medium))
@@ -151,8 +183,7 @@ struct SettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
-        .accessibilityLabel(Text(title))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .selectableRowAccessibility(a11y)
         .padding(.vertical, 4)
         .padding(.horizontal, 6)
         .background(
@@ -339,8 +370,25 @@ struct AppearanceSettingsView: View {
         AppearancePreference.canonicalPickerLanguage(currentPreference) != AppearancePreference.canonicalPickerLanguage(launchPreference)
     }
 
+    static func languageRowAccessibility(label: String, value: String, current: String) -> SelectableRowAccessibilityState {
+        SelectableRowAccessibilityState(
+            identifier: "settings-language-\(value)",
+            label: label,
+            isSelected: isLanguageSelected(rowValue: value, currentPreference: current)
+        )
+    }
+
+    static func themeRowAccessibility(mode: AppearanceMode, label: String, current: AppearanceMode) -> SelectableRowAccessibilityState {
+        SelectableRowAccessibilityState(
+            identifier: "settings-theme-\(mode.rawValue)",
+            label: label,
+            isSelected: current == mode
+        )
+    }
+
     private func LanguageOptionRow(label: String, value: String, current: String, action: @escaping () -> Void) -> some View {
-        let isSelected = Self.isLanguageSelected(rowValue: value, currentPreference: current)
+        let a11y = Self.languageRowAccessibility(label: label, value: value, current: current)
+        let isSelected = a11y.isSelected
         return Button(action: action) {
             HStack(spacing: 10) {
                 Text(label)
@@ -359,12 +407,12 @@ struct AppearanceSettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
-        .accessibilityLabel(Text(label))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .selectableRowAccessibility(a11y)
     }
 
     private func ThemeOptionButton(mode: AppearanceMode, icon: String, label: String, current: AppearanceMode, action: @escaping () -> Void) -> some View {
-        let isSelected = current == mode
+        let a11y = Self.themeRowAccessibility(mode: mode, label: label, current: current)
+        let isSelected = a11y.isSelected
         return Button(action: action) {
             ZStack(alignment: .bottom) {
                 if isSelected {
@@ -389,8 +437,7 @@ struct AppearanceSettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
-        .accessibilityLabel(Text(label))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .selectableRowAccessibility(a11y)
         .noFocusRing()
     }
 }
@@ -655,8 +702,17 @@ struct EditorSettingsView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    static func codeThemeRowAccessibility(name: String, id: String, current: String) -> SelectableRowAccessibilityState {
+        SelectableRowAccessibilityState(
+            identifier: "settings-code-theme-\(id)",
+            label: name,
+            isSelected: current == id
+        )
+    }
+
     private func CodeThemeRow(name: String, id: String, color: Color) -> some View {
-        let isSelected = preference.codeHighlightTheme == id
+        let a11y = Self.codeThemeRowAccessibility(name: name, id: id, current: preference.codeHighlightTheme)
+        let isSelected = a11y.isSelected
         return Button(action: { preference.codeHighlightTheme = id }) {
             HStack(spacing: 10) {
                 Circle()
@@ -683,8 +739,7 @@ struct EditorSettingsView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
-        .accessibilityLabel(Text(name))
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .selectableRowAccessibility(a11y)
     }
 }
 
@@ -750,7 +805,16 @@ struct UsageTelemetrySetting: View {
         case resolved(UsageTelemetry.AvailabilityState)
     }
 
+    /// Exact rendered control contract shared directly by `body` and headless XCTests so removing,
+    /// disabling, or mislabeling the resolved toggle fails verification immediately (H17-40).
+    enum RenderedControlState: Equatable {
+        case loading(indicatorIdentifier: String, rowIdentifier: String, label: String, status: String)
+        case unavailable(label: String, isUpdating: Bool)
+        case toggle(identifier: String, label: String, isOn: Bool, isEnabled: Bool)
+    }
+
     let telemetry: UsageTelemetry
+    let onRenderedStateChangedForTesting: ((RenderedControlState) -> Void)?
     @State private var loadState: LoadState = .loading
     @State private var isUpdating = false
     @State private var showDetails = false
@@ -759,12 +823,36 @@ struct UsageTelemetrySetting: View {
     @State private var unavailableDraft: IncidentDraft?
     @State private var includeUnavailableDiagnostics = true
 
-    init(telemetry: UsageTelemetry = .shared, initialLoadState: LoadState = .loading) {
+    init(
+        telemetry: UsageTelemetry = .shared,
+        initialLoadState: LoadState = .loading,
+        onRenderedStateChangedForTesting: ((RenderedControlState) -> Void)? = nil
+    ) {
         self.telemetry = telemetry
+        self.onRenderedStateChangedForTesting = onRenderedStateChangedForTesting
         self._loadState = State(initialValue: initialLoadState)
         if case .resolved(.unavailable) = initialLoadState {
             let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
             self._unavailableDraft = State(initialValue: IncidentDraft(incident))
+        }
+    }
+
+    static func renderedControlState(for loadState: LoadState, isUpdating: Bool) -> RenderedControlState {
+        let title = NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting")
+        switch loadState {
+        case .loading:
+            return .loading(
+                indicatorIdentifier: "usage-telemetry-loading-indicator",
+                rowIdentifier: "usage-telemetry-loading-row",
+                label: title,
+                status: NSLocalizedString("Checking usage statistics preference…", comment: "Telemetry loading status")
+            )
+        case .resolved(.unavailable):
+            return .unavailable(label: title, isUpdating: isUpdating)
+        case .resolved(.enabled):
+            return .toggle(identifier: "usage-telemetry-toggle", label: title, isOn: true, isEnabled: !isUpdating)
+        case .resolved(.disabled):
+            return .toggle(identifier: "usage-telemetry-toggle", label: title, isOn: false, isEnabled: !isUpdating)
         }
     }
 
@@ -790,6 +878,7 @@ struct UsageTelemetrySetting: View {
             } else {
                 unavailableDraft = nil
             }
+            onRenderedStateChangedForTesting?(Self.renderedControlState(for: loadState, isUpdating: isUpdating))
         }
     }
 
@@ -821,27 +910,30 @@ struct UsageTelemetrySetting: View {
     }
 
     var body: some View {
+        let rendered = Self.renderedControlState(for: loadState, isUpdating: isUpdating)
         VStack(alignment: .leading, spacing: 6) {
-            switch loadState {
-            case .loading:
-                // Never display an "Off" switch before the preference has actually been read (H11-39).
+            switch rendered {
+            case .loading(let indicatorID, let rowID, let label, let statusText):
+                // Never display an "Off" switch before the preference has actually been read (H11-39, H17-40).
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"))
+                    Text(label)
                         .font(.system(size: 13, weight: .medium))
                     HStack(spacing: 6) {
                         ProgressView()
                             .controlSize(.small)
-                        Text(NSLocalizedString("Checking usage statistics preference…", comment: "Telemetry loading status"))
+                            .accessibilityIdentifier(indicatorID)
+                        Text(statusText)
                             .font(.caption)
                             .foregroundColor(.secondary)
                     }
                     .accessibilityElement(children: .combine)
-                    .accessibilityLabel(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"))
-                    .accessibilityValue(NSLocalizedString("Checking usage statistics preference…", comment: "Telemetry loading status"))
+                    .accessibilityIdentifier(rowID)
+                    .accessibilityLabel(label)
+                    .accessibilityValue(statusText)
                 }
-            case .resolved(.unavailable):
+            case .unavailable(let label, let busy):
                 // Distinguish confirmed unreadable/contended telemetry state from initial load and explicit Off opt-out (H7-19, H10-55, H11-33).
-                Text(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"))
+                Text(label)
                     .font(.system(size: 13, weight: .medium))
                 Text(NSLocalizedString("Usage statistics status could not be read. Try again or turn statistics off explicitly.", comment: "Telemetry unavailable state"))
                     .font(.caption)
@@ -859,33 +951,34 @@ struct UsageTelemetrySetting: View {
                     }
                 ))
                 .font(.caption)
-                .disabled(isUpdating)
+                .disabled(busy)
                 HStack(spacing: 8) {
                     Button(NSLocalizedString("Try Again", comment: "Retry reading telemetry preference")) {
                         refreshAvailability()
                     }
-                    .disabled(isUpdating)
+                    .disabled(busy)
                     Button(NSLocalizedString("Turn Off Usage Statistics", comment: "Telemetry action")) {
                         applyEnabled(false)
                     }
-                    .disabled(isUpdating)
+                    .disabled(busy)
                     Button(ErrorFeedback.text("Report This Problem")) {
                         let draft = ensureUnavailableDraft()
                         ErrorFeedback.report(draft, failure: { ErrorFeedback.showDraft($0, failed: true) })
                     }
-                    .disabled(isUpdating)
+                    .disabled(busy)
                     Button(ErrorFeedback.text("Review Feedback…")) {
                         let draft = ensureUnavailableDraft()
                         ErrorFeedback.report(draft, review: true, failure: { ErrorFeedback.showDraft($0, failed: true) })
                     }
-                    .disabled(isUpdating)
+                    .disabled(busy)
                 }
-            case .resolved(.enabled), .resolved(.disabled):
-                Toggle(NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting"),
-                    isOn: Binding(get: { isEnabled }, set: { newValue in
+            case .toggle(let toggleID, let label, let isOn, let isEnabledFlag):
+                Toggle(label,
+                    isOn: Binding(get: { isOn }, set: { newValue in
                         applyEnabled(newValue)
                     }))
-                .disabled(isUpdating)
+                .accessibilityIdentifier(toggleID)
+                .disabled(!isEnabledFlag)
             }
             Text(NSLocalizedString("Share a random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. Uploads occur at most hourly while in use.", comment: "Telemetry disclosure"))
                 .font(.caption).foregroundColor(.secondary)

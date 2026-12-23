@@ -730,3 +730,15 @@
 "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can quit now or report this problem." = "您的偏好设置已保存，现有的诊断历史文件已原样保留。您现在可以退出，或报告此问题。";
 "Some changes could not be saved before restarting" = "重启前未能保存部分更改";
 "Still waiting to save: %@. Cancel restarting to keep trying, report this problem, or restart now without waiting." = "仍在等待保存：%@。可取消重启继续保存、报告此问题，或不等待直接重启。";
+
+/* Round 17 host app & CLI guidance */
+"Warning: TSV completeness could not be verified; some rows or cells may be omitted." = "警告：无法验证 TSV 导出是否完整，部分行或单元格可能被省略。";
+"Local attachment record was already missing. Remote upload status could not be confirmed." = "本地附件记录已不存在，无法确认远端上传文件的状态。";
+"Open GitHub Issues" = "打开 GitHub Issues";
+"Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and try again." = "另一个快速查看修复任务正在运行，或尚未释放锁。请稍候再试。";
+"Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and retry `FluxMarkdown --repair-quicklook`." = "另一个快速查看修复任务正在运行，或尚未释放锁。请稍候再重新运行 `FluxMarkdown --repair-quicklook`。";
+"Archive limit reached" = "已达到草稿暂存上限";
+"Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report." = "内存中最多保留 10 份未保存的旧草稿。新建反馈前，请先保存最早的未保存草稿副本或明确舍弃它。";
+"Save Oldest Draft…" = "保存最早草稿…";
+"Discard Oldest Draft" = "舍弃最早草稿";
+"Oldest draft saved. Started a new report." = "已保存最早草稿并开始新反馈。";

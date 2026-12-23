@@ -9,11 +9,13 @@ struct WindowAccessor: NSViewRepresentable {
         let url: URL
         let canonicalPath: String?
         let id: UUID
+        let ownerID: UUID?
         weak var store: DocumentWindowPlacementStore?
-        init(url: URL, canonicalPath: String?, id: UUID, store: DocumentWindowPlacementStore) {
+        init(url: URL, canonicalPath: String?, id: UUID, ownerID: UUID?, store: DocumentWindowPlacementStore) {
             self.url = url
             self.canonicalPath = canonicalPath
             self.id = id
+            self.ownerID = ownerID
             self.store = store
         }
     }
@@ -24,11 +26,35 @@ struct WindowAccessor: NSViewRepresentable {
     private static let programmaticFrameWindows = NSHashTable<NSWindow>.weakObjects()
     private static let deferredSearchPlacements = NSMapTable<NSWindow, DeferredPlacementBinding>(keyOptions: .weakMemory, valueOptions: .strongMemory)
 
-    /// Discards any unconsumed deferred search placement owned by `window` when it closes or changes document (H6-22, H9-06).
-    static func clearDeferredSearchPlacement(for window: NSWindow) {
+    /// Discards any unconsumed deferred search placement owned by `window` when it closes or changes document.
+    /// When `expectedOwnerID` is supplied, only discards if the current deferred binding belongs to that
+    /// attachment so a retiring coordinator on a reused window never deletes a newer tab's placement (H6-22, H9-06, H17-25).
+    static func clearDeferredSearchPlacement(for window: NSWindow, matchingOwner expectedOwnerID: UUID? = nil) {
         guard let binding = deferredSearchPlacements.object(forKey: window) else { return }
+        if let expectedOwnerID, binding.ownerID != expectedOwnerID {
+            return
+        }
         deferredSearchPlacements.removeObject(forKey: window)
         binding.store?.discard(for: binding.url, id: binding.id, canonicalPath: binding.canonicalPath)
+    }
+
+    /// Transfers ownership of an unowned deferred binding (or one matching the coordinator's URL)
+    /// to `ownerID` when a coordinator begins monitoring `window` (H17-25).
+    static func adoptDeferredSearchPlacementOwner(_ ownerID: UUID, for window: NSWindow, fileURL: URL? = nil) {
+        guard let existing = deferredSearchPlacements.object(forKey: window),
+              let store = existing.store else { return }
+        if existing.ownerID == nil || (fileURL != nil && existing.url.standardizedFileURL == fileURL?.standardizedFileURL) {
+            deferredSearchPlacements.setObject(
+                DeferredPlacementBinding(
+                    url: existing.url,
+                    canonicalPath: existing.canonicalPath,
+                    id: existing.id,
+                    ownerID: ownerID,
+                    store: store
+                ),
+                forKey: window
+            )
+        }
     }
 
     static func invalidatePendingFrameApplications(for window: NSWindow, matchingVersion expectedVersion: NSUUID? = nil) {
@@ -177,9 +203,9 @@ struct WindowAccessor: NSViewRepresentable {
         let nextGen = (pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value ?? 0) &+ 1
         pendingCanonicalResolveGenByWindow.setObject(NSNumber(value: nextGen), forKey: window)
         let stdPath = url.standardizedFileURL.path
-        canonicalPathResolutionQueue.async {
+        canonicalPathResolutionQueue.async { [weak window, weak coordinator] in
             let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
-            DispatchQueue.main.async { [weak window, weak coordinator] in
+            DispatchQueue.main.async {
                 guard let window, let coordinator,
                       coordinator.currentFileURL == url,
                       pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value == nextGen else { return }
@@ -187,7 +213,7 @@ struct WindowAccessor: NSViewRepresentable {
                     CachedCanonicalPathBox(standardizedPath: stdPath, canonicalPath: resolved),
                     forKey: window
                 )
-                if Self.applyPendingSearchPlacement(to: window, for: url, canonicalPath: resolved, store: store) != nil {
+                if Self.applyPendingSearchPlacement(to: window, for: url, canonicalPath: resolved, store: store, ownerID: coordinator.attachmentID) != nil {
                     coordinator.adoptOwnedFrameVersion(Self.frameVersions.object(forKey: window))
                 }
             }
@@ -203,7 +229,7 @@ struct WindowAccessor: NSViewRepresentable {
 
             let startupPhase: Coordinator.StartupPhase
             let cachedCanon = fileURL.flatMap { Self.cachedCanonicalPath(for: window, url: $0) }
-            if let fileURL, let frame = Self.applyPendingSearchPlacement(to: window, for: fileURL, canonicalPath: cachedCanon, allowBlockingSymlinkResolution: false) {
+            if let fileURL, let frame = Self.applyPendingSearchPlacement(to: window, for: fileURL, canonicalPath: cachedCanon, allowBlockingSymlinkResolution: false, ownerID: context.coordinator.attachmentID) {
                 startupPhase = .restoring(targetFrame: frame)
             } else if let preAttachFrame, !Self.isInFullScreenContext(window) {
                 Self.applyFrameApplications(to: window, targetFrame: preAttachFrame, visibleFrames: Self.currentVisibleFrames())
@@ -248,14 +274,14 @@ struct WindowAccessor: NSViewRepresentable {
             if previousURL != fileURL,
                let binding = Self.deferredSearchPlacements.object(forKey: window),
                binding.url != fileURL {
-                Self.clearDeferredSearchPlacement(for: window)
+                Self.clearDeferredSearchPlacement(for: window, matchingOwner: context.coordinator.attachmentID)
             }
             if previousURL != fileURL {
                 Self.cachedCanonicalPathByWindow.removeObject(forKey: window)
             }
             if let fileURL {
                 let cachedCanon = Self.cachedCanonicalPath(for: window, url: fileURL)
-                if Self.applyPendingSearchPlacement(to: window, for: fileURL, canonicalPath: cachedCanon, allowBlockingSymlinkResolution: false) != nil {
+                if Self.applyPendingSearchPlacement(to: window, for: fileURL, canonicalPath: cachedCanon, allowBlockingSymlinkResolution: false, ownerID: context.coordinator.attachmentID) != nil {
                     context.coordinator.adoptOwnedFrameVersion(Self.frameVersions.object(forKey: window))
                 } else if cachedCanon == nil {
                     Self.scheduleAsyncPlacementLookupIfNeeded(for: window, url: fileURL, coordinator: context.coordinator)
@@ -276,6 +302,7 @@ struct WindowAccessor: NSViewRepresentable {
         canonicalPath: String? = nil,
         store: DocumentWindowPlacementStore = .shared,
         allowBlockingSymlinkResolution: Bool = false,
+        ownerID: UUID? = nil,
         fullScreenContextProvider: ((NSWindow) -> Bool)? = nil,
         multiTabContextProvider: ((NSWindow) -> Bool)? = nil,
         screensProvider: (() -> [SearchWindowPlacement.Screen])? = nil
@@ -308,18 +335,26 @@ struct WindowAccessor: NSViewRepresentable {
         }
         // Fast O(1) path: avoid any filesystem symlink resolution on the UI thread when no placement is queued (H9-14, H12-23).
         guard store.hasPendingPlacements else {
-            clearDeferredSearchPlacement(for: window)
+            clearDeferredSearchPlacement(for: window, matchingOwner: ownerID)
             return nil
         }
         let isFullScreen = fullScreenContextProvider ?? isInFullScreenContext
         let isMultiTab = multiTabContextProvider ?? isInMultiTabGroup
         // Do NOT consume or report `.restoring` when the target window cannot be moved
         // (full-screen or part of an existing multi-tab group, H5-17), but bind the pending
-        // request ID to this window's lifecycle so closing or switching documents discards it (H6-22, H9-06).
+        // request ID to this window's lifecycle and owner attachment so closing or switching
+        // documents discards only this coordinator's placement (H6-22, H9-06, H17-25).
         guard !isFullScreen(window), !isMultiTab(window) else {
             if let pendingID = store.peekID(for: url, canonicalPath: effectiveCanonical, allowBlockingResolve: allowBlockingSymlinkResolution) {
+                let effectiveOwnerID = ownerID ?? deferredSearchPlacements.object(forKey: window)?.ownerID
                 deferredSearchPlacements.setObject(
-                    DeferredPlacementBinding(url: url, canonicalPath: effectiveCanonical, id: pendingID, store: store),
+                    DeferredPlacementBinding(
+                        url: url,
+                        canonicalPath: effectiveCanonical,
+                        id: pendingID,
+                        ownerID: effectiveOwnerID,
+                        store: store
+                    ),
                     forKey: window
                 )
             }
@@ -331,7 +366,7 @@ struct WindowAccessor: NSViewRepresentable {
         }
         guard let placement = store.consume(for: url, canonicalPath: effectiveCanonical, allowBlockingResolve: allowBlockingSymlinkResolution),
               let frame = placement.fittedFrame(screens: screens) else {
-            clearDeferredSearchPlacement(for: window)
+            clearDeferredSearchPlacement(for: window, matchingOwner: ownerID)
             return nil
         }
         deferredSearchPlacements.removeObject(forKey: window)
@@ -490,6 +525,7 @@ struct WindowAccessor: NSViewRepresentable {
             case settled
         }
 
+        let attachmentID = UUID()
         weak var window: NSWindow?
         var currentFileURL: URL?
         var observers: [NSObjectProtocol] = []
@@ -513,7 +549,7 @@ struct WindowAccessor: NSViewRepresentable {
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers.removeAll()
             if let window {
-                WindowAccessor.clearDeferredSearchPlacement(for: window)
+                WindowAccessor.clearDeferredSearchPlacement(for: window, matchingOwner: attachmentID)
                 // Cancel delayed frame reapplications owned by this coordinator on close/dismantle
                 // without invalidating a newer coordinator's placement on a reused window (H11-34).
                 if let version = ownedFrameVersion {
@@ -530,6 +566,7 @@ struct WindowAccessor: NSViewRepresentable {
             self.ownedFrameVersion = ownedFrameVersion ?? WindowAccessor.frameVersions.object(forKey: window)
             self.startupPhase = startupPhase
             self.lastScreenID = WindowAccessor.screenIdentifier(for: window.screen)
+            WindowAccessor.adoptDeferredSearchPlacementOwner(attachmentID, for: window, fileURL: currentFileURL)
             
             let center = NotificationCenter.default
             
@@ -590,7 +627,7 @@ struct WindowAccessor: NSViewRepresentable {
                     // Reattempt any deferred search placement now that the window left full screen (H9-06).
                     if let window,
                        let targetURL = self?.currentFileURL ?? WindowAccessor.deferredSearchPlacements.object(forKey: window)?.url {
-                        let applied = WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL)
+                        let applied = WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL, ownerID: self?.attachmentID)
                         if let applied {
                             self?.adoptOwnedFrameVersion(WindowAccessor.frameVersions.object(forKey: window))
                             self?.startupPhase = .restoring(targetFrame: applied)
@@ -605,14 +642,21 @@ struct WindowAccessor: NSViewRepresentable {
                     guard let window,
                           let binding = WindowAccessor.deferredSearchPlacements.object(forKey: window) else { return }
                     let targetURL = self?.currentFileURL ?? binding.url
-                    if WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL) != nil {
+                    if WindowAccessor.applyPendingSearchPlacement(to: window, for: targetURL, ownerID: self?.attachmentID) != nil {
                         self?.adoptOwnedFrameVersion(WindowAccessor.frameVersions.object(forKey: window))
                     }
                 }
             })
 
-            observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.stopMonitoring() }
+            observers.append(center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self, weak window] _ in
+                MainActor.assumeIsolated {
+                    if let window,
+                       let binding = WindowAccessor.deferredSearchPlacements.object(forKey: window),
+                       binding.ownerID == nil {
+                        WindowAccessor.clearDeferredSearchPlacement(for: window)
+                    }
+                    self?.stopMonitoring()
+                }
             })
 
             settleStartupPersistenceGate(after: 1.0)

@@ -159,6 +159,21 @@ final class HomebrewTapTests: XCTestCase {
         try runGit(["commit", "-m", "init"], in: tap)
         try runGit(["push", "-u", "origin", "master"], in: tap)
 
+        // B17-29: Record exact initial local HEAD, bare remote master ref, and DMG sha256 BEFORE running the script.
+        let initialHead = try runGit(["rev-parse", "HEAD"], in: tap)
+        let initialRemoteRef = try runGit(["rev-parse", "refs/heads/master"], in: originBare)
+        let shaProc = Process()
+        shaProc.executableURL = URL(fileURLWithPath: "/usr/bin/shasum")
+        shaProc.arguments = ["-a", "256", repo.appendingPathComponent("build/artifacts/FluxMarkdown.dmg").path]
+        let shaPipe = Pipe()
+        shaProc.standardOutput = shaPipe
+        try shaProc.run()
+        let shaOut = String(decoding: shaPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        shaProc.waitUntilExit()
+        XCTAssertEqual(shaProc.terminationStatus, 0)
+        let expectedSHA256 = try XCTUnwrap(shaOut.split(separator: " ").first.map(String.init))
+        XCTAssertEqual(expectedSHA256.count, 64)
+
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
         proc.arguments = [repo.appendingPathComponent("scripts/update-homebrew-cask.sh").path, "1.2.3"]
@@ -174,9 +189,17 @@ final class HomebrewTapTests: XCTestCase {
         proc.standardError = outPipe
         try proc.run()
         let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        let outputText = String(decoding: outData, as: UTF8.self)
         proc.waitUntilExit()
-        // Non-interactive update without remote returns 2 (pending-manual-commit).
-        XCTAssertTrue([0, 2].contains(proc.terminationStatus), String(decoding: outData, as: UTF8.self))
+        // B17-29: Non-interactive update MUST return exact exit code 2 (pending manual commit),
+        // print pending-commit guidance, leave local HEAD and bare remote ref untouched, and write exact sha256!
+        XCTAssertEqual(proc.terminationStatus, 2, "Non-interactive CI update must return exit 2 (pending commit); output:\n\(outputText)")
+        XCTAssertTrue(
+            outputText.lowercased().contains("commit") || outputText.lowercased().contains("push") || outputText.lowercased().contains("pending"),
+            "Exit-2 output must include explicit pending-commit guidance; got:\n\(outputText)"
+        )
+        XCTAssertEqual(try runGit(["rev-parse", "HEAD"], in: tap), initialHead, "Non-interactive mode must NOT auto-commit local tap")
+        XCTAssertEqual(try runGit(["rev-parse", "refs/heads/master"], in: originBare), initialRemoteRef, "Non-interactive mode must NOT push to bare remote")
 
         XCTAssertFalse(
             FileManager.default.fileExists(atPath: tap.appendingPathComponent("Casks/flux-markdown-official.rb").path),
@@ -184,8 +207,10 @@ final class HomebrewTapTests: XCTestCase {
         )
         let draftContent = try String(contentsOf: tap.appendingPathComponent("Drafts/flux-markdown-official.rb"), encoding: .utf8)
         XCTAssertTrue(draftContent.contains("version \"1.2.3\""))
+        XCTAssertTrue(draftContent.contains("sha256 \"\(expectedSHA256)\""), "Official cask draft must contain exact DMG sha256")
         let tapContent = try String(contentsOf: tap.appendingPathComponent("Casks/flux-markdown.rb"), encoding: .utf8)
         XCTAssertTrue(tapContent.contains("version \"1.2.3\""))
+        XCTAssertTrue(tapContent.contains("sha256 \"\(expectedSHA256)\""), "Tap cask must contain exact DMG sha256")
     }
 
     func testLiveAdjacentHomebrewTapLayoutWhenExplicitlyEnabled() throws {

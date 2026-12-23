@@ -368,6 +368,7 @@ final class CLIExporter: NSObject {
         let cachedLanguage = loadedRenderingPreferences?.uiLanguage ?? "unknown"
         let cachedTimeoutStrings = precomputedTimeoutStrings
         let graceSeconds = timeoutCleanupGraceSecondsForTesting ?? min(0.5, max(0.05, timeoutSeconds / 4.0))
+        let outputGrace = terminalOutputGraceSecondsForTesting ?? min(2.0, max(0.25, timeoutSeconds / 4.0))
         stateLock.unlock()
 
         timer?.cancel()
@@ -396,15 +397,9 @@ final class CLIExporter: NSObject {
                 ) + "\n"
             }
         }
-        if let effectiveMessage {
-            if let hook = messageOutputHandlerForTesting {
-                hook(effectiveMessage)
-            } else {
-                fputs(effectiveMessage, effectiveToStdout ? stdout : stderr)
-            }
-        }
+        var reportText: String? = nil
         if effectiveExitCode != 0, let effectiveReportKind, let effectiveStage {
-            let formatted = CLIErrorGuidance.summary(
+            reportText = CLIErrorGuidance.summary(
                 kind: effectiveReportKind,
                 stage: effectiveStage,
                 error: effectiveError,
@@ -414,13 +409,108 @@ final class CLIExporter: NSObject {
                 fastInMemory: fromTimeout,
                 precomputedTimeoutStrings: (fromTimeout && effectiveStage == .timeout) ? cachedTimeoutStrings : nil
             ) + "\n"
-            if let hook = reportOutputHandlerForTesting {
-                hook(formatted)
-            } else {
-                fputs(formatted, stderr)
+        }
+        emitTerminalOutputAndExit(
+            exitCode: effectiveExitCode,
+            message: effectiveMessage,
+            messageToStdout: effectiveToStdout,
+            report: reportText,
+            budgetSeconds: outputGrace
+        )
+    }
+
+    var terminalOutputGraceSecondsForTesting: TimeInterval?
+    var terminalOutputWriterForTesting: ((String, Bool) -> Void)?
+
+    /// Bounds terminal stdout/stderr writes behind an independent monotonic deadline so an unread
+    /// full pipe can NEVER hang CLI exit after PDF publication or timeout has settled (H17-11).
+    private func emitTerminalOutputAndExit(
+        exitCode: Int32,
+        message: String?,
+        messageToStdout: Bool,
+        report: String?,
+        budgetSeconds: TimeInterval
+    ) {
+        let exitLock = NSLock()
+        var didExit = false
+        let exitCompleted = DispatchSemaphore(value: 0)
+        let invokeExitOnce: (Bool) -> Void = { [exitHandler] _ in
+            exitLock.lock()
+            guard !didExit else {
+                exitLock.unlock()
+                return
+            }
+            didExit = true
+            exitLock.unlock()
+            exitHandler(exitCode)
+            exitCompleted.signal()
+        }
+
+        let writeFD: (String, Bool) -> Void = { [weak self] text, toStdout in
+            if let hook = self?.terminalOutputWriterForTesting {
+                hook(text, toStdout)
+                return
+            }
+            let fd = toStdout ? STDOUT_FILENO : STDERR_FILENO
+            let bytes = Array(text.utf8)
+            var offset = 0
+            while offset < bytes.count {
+                let written = bytes.withUnsafeBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return 0 }
+                    return Darwin.write(fd, base.advanced(by: offset), bytes.count - offset)
+                }
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
             }
         }
-        exitHandler(effectiveExitCode)
+
+        // Fast synchronous path ONLY when unit test hooks replace stdio without a blocking writer override.
+        if terminalOutputWriterForTesting == nil && (messageOutputHandlerForTesting != nil || reportOutputHandlerForTesting != nil) {
+            if let message {
+                if let hook = messageOutputHandlerForTesting { hook(message) } else { writeFD(message, messageToStdout) }
+            }
+            if let report {
+                if let hook = reportOutputHandlerForTesting { hook(report) } else { writeFD(report, false) }
+            }
+            invokeExitOnce(false)
+            return
+        }
+
+        let outputDone = DispatchSemaphore(value: 0)
+        let boundedBudget = max(0.05, budgetSeconds)
+        let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        watchdog.schedule(deadline: .now() + boundedBudget)
+        watchdog.setEventHandler {
+            invokeExitOnce(true)
+        }
+        watchdog.resume()
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            if let message {
+                if let hook = self.messageOutputHandlerForTesting {
+                    hook(message)
+                } else {
+                    writeFD(message, messageToStdout)
+                }
+            }
+            if let report {
+                if let hook = self.reportOutputHandlerForTesting {
+                    hook(report)
+                } else {
+                    writeFD(report, false)
+                }
+            }
+            outputDone.signal()
+        }
+        let waitResult = outputDone.wait(timeout: .now() + boundedBudget)
+        watchdog.cancel()
+        invokeExitOnce(waitResult == .timedOut)
+        _ = exitCompleted.wait(timeout: .now() + 1.0)
     }
 
     private func forceFinishStalledCommit(exitCode: Int32) {
@@ -462,6 +552,7 @@ final class CLIExporter: NSObject {
         activePrintArbiter = nil
         let cachedLanguage = loadedRenderingPreferences?.uiLanguage ?? "unknown"
         let cachedTimeoutStrings = precomputedTimeoutStrings
+        let outputGrace = terminalOutputGraceSecondsForTesting ?? min(2.0, max(0.25, timeoutSeconds / 4.0))
         stateLock.unlock()
 
         timer?.cancel()
@@ -473,11 +564,6 @@ final class CLIExporter: NSObject {
                 languagePreference: cachedLanguage,
                 fastInMemory: true
             )) + "\n"
-        if let hook = messageOutputHandlerForTesting {
-            hook(stalledLine)
-        } else {
-            fputs(stalledLine, stderr)
-        }
         let formatted = CLIErrorGuidance.summary(
             kind: .exportPDF,
             stage: .timeout,
@@ -486,12 +572,13 @@ final class CLIExporter: NSObject {
             precomputedTimeoutStrings: cachedTimeoutStrings,
             isCommitPublicationTimeout: true
         ) + "\n"
-        if let hook = reportOutputHandlerForTesting {
-            hook(formatted)
-        } else {
-            fputs(formatted, stderr)
-        }
-        exitHandler(exitCode)
+        emitTerminalOutputAndExit(
+            exitCode: exitCode,
+            message: stalledLine,
+            messageToStdout: false,
+            report: formatted,
+            budgetSeconds: outputGrace
+        )
     }
 
     private var signalSources: [DispatchSourceSignal] = []
@@ -911,13 +998,12 @@ final class CLIExporter: NSObject {
                 switch RendererExportPreparation.decode(value) {
                 case .ready:
                     if inputURL.pathExtension.lowercased() == "tsv" {
-                        webView.evaluateJavaScript("typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;") { [weak self] statusVal, _ in
+                        webView.evaluateJavaScript("typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;") { [weak self] statusVal, statusErr in
                             guard let self, !self.isFinished() else { return }
-                            let statusDict = statusVal as? [String: Any]
-                            let rendererLimited = (statusDict?["tsvLimited"] as? Bool == true) || (statusDict?["tsvTruncated"] as? Bool == true)
-                            if let warning = CLIErrorGuidance.formatTSVPreviewWarning(
+                            if let warning = CLIErrorGuidance.evaluateTSVStatusWarning(
+                                statusValue: statusVal,
+                                evaluationError: statusErr,
                                 byteTruncated: self.loadedTruncated,
-                                rendererLimited: rendererLimited,
                                 languagePreference: pref.uiLanguage
                             ) {
                                 fputs(warning, stderr)
@@ -1425,6 +1511,30 @@ enum CLIErrorGuidance {
         ) + "\n"
     }
 
+    /// Evaluates the renderer's `lastRenderStatus()` dictionary for TSV exports, surfacing an
+    /// explicit warning whenever completeness cannot be verified (missing API, WebKit error, or
+    /// malformed reply) instead of treating unavailable status as an unlimited export (H17-27).
+    static func evaluateTSVStatusWarning(
+        statusValue: Any?,
+        evaluationError: Error?,
+        byteTruncated: Bool,
+        languagePreference: String? = nil
+    ) -> String? {
+        if byteTruncated {
+            return formatTSVPreviewWarning(byteTruncated: true, rendererLimited: false, languagePreference: languagePreference)
+        }
+        guard evaluationError == nil,
+              let statusDict = statusValue as? [String: Any],
+              (statusDict["tsvLimited"] is Bool || statusDict["tsvTruncated"] is Bool) else {
+            return localized(
+                "Warning: TSV completeness could not be verified; some rows or cells may be omitted.",
+                languagePreference: languagePreference
+            ) + "\n"
+        }
+        let rendererLimited = (statusDict["tsvLimited"] as? Bool == true) || (statusDict["tsvTruncated"] as? Bool == true)
+        return formatTSVPreviewWarning(byteTruncated: false, rendererLimited: rendererLimited, languagePreference: languagePreference)
+    }
+
     /// Formats actionable next steps and a prefilled contextual feedback URL for CLI Quick Look repair failures (H6-14, H7-04, H9-44).
     static func formatQuickLookRepairFailure(result: QuickLookRepairResult, languagePreference: String? = nil) -> String {
         let stage = result.failureStage ?? "repair-failed"
@@ -1439,6 +1549,8 @@ enum CLIErrorGuidance {
         let nextStepKey: String
         if result.isBundleInvalid {
             nextStepKey = "Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so the app bundle and Quick Look extension signature are intact."
+        } else if stage == "repair-ledger-lock-busy" {
+            nextStepKey = "Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and retry `FluxMarkdown --repair-quicklook`."
         } else if result.isSignatureInconclusive {
             nextStepKey = "Signature verification did not finish cleanly (codesign timed out or could not launch). Retry `FluxMarkdown --repair-quicklook` once system load settles."
         } else if stage == "extension-election-rollback" {

@@ -154,22 +154,61 @@ final class UpdateErrorPresentationTests: XCTestCase {
         XCTAssertEqual(acknowledgements, 1)
     }
 
-    func testMaterialsEditorGetsTheSameDraftAfterAcknowledgement() {
+    func testMaterialsEditorGetsTheSameDraftAfterAcknowledgement() throws {
         let previousPresenter = ErrorFeedback.materialPresenter
         defer { ErrorFeedback.materialPresenter = previousPresenter }
-        var acknowledged = false
-        var presentations = 0
+        var order: [String] = []
+        var capturedPanelDraft: IncidentDraft?
+        var presentedDraft: IncidentDraft?
+
         ErrorFeedback.materialPresenter = { draft in
-            XCTAssertTrue(acknowledged, "The modal must release the updater before opening the editor")
-            XCTAssertTrue(draft.incident.report.contains("SUSparkleErrorDomain:4005"))
-            presentations += 1
+            order.append("materials")
+            presentedDraft = draft
         }
+
+        // H17-39: Drive the REAL embedded IncidentFeedbackControls button inside UpdateRecoveryPanel
+        // without modal UI, editing the draft first and verifying exact object identity & options!
         let driver = makeDriver(
-            presentRecovery: { _ in UpdateRecoveryPanel.materialsResponse },
+            presentRecovery: { panel in
+                capturedPanelDraft = panel.draftForTesting
+                var emittedResponse: NSApplication.ModalResponse?
+                panel.onFinishForTesting = { emittedResponse = $0 }
+
+                let controls = panel.details.arrangedSubviews.compactMap { $0 as? IncidentFeedbackControls }.first
+                XCTAssertNotNil(controls, "UpdateRecoveryPanel details must embed IncidentFeedbackControls")
+                // Mutate notes and uncheck Include diagnostics on the live panel controls before clicking materials.
+                panel.draftForTesting.notes = "edited-before-materials-click"
+                if let diagCheckbox = controls?.arrangedSubviews.compactMap({ $0 as? NSButton }).first(where: {
+                    $0.title == ErrorFeedback.text("Include diagnostics")
+                }) {
+                    diagCheckbox.performClick(nil)
+                } else {
+                    XCTFail("Expected Include diagnostics checkbox inside IncidentFeedbackControls")
+                }
+                if let materialsButton = controls?.arrangedSubviews.compactMap({ $0 as? NSButton }).first(where: {
+                    $0.title == ErrorFeedback.text("Attach Reproduction Materials…")
+                }) {
+                    materialsButton.performClick(nil)
+                } else {
+                    XCTFail("Expected Attach Reproduction Materials… button inside IncidentFeedbackControls")
+                }
+                return emittedResponse ?? .alertThirdButtonReturn
+            },
             reportIncident: { _ in XCTFail("Editing an attachment does not open GitHub") }
         )
-        driver.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 4005)) { acknowledged = true }
-        XCTAssertEqual(presentations, 1)
+        driver.showUpdaterError(NSError(domain: "SUSparkleErrorDomain", code: 4005)) {
+            order.append("acknowledge")
+        }
+
+        XCTAssertEqual(order, ["acknowledge", "materials"],
+                       "Sparkle acknowledgement MUST run before presenting the materials editor")
+        let expectedDraft = try XCTUnwrap(capturedPanelDraft)
+        let actualDraft = try XCTUnwrap(presentedDraft)
+        XCTAssertTrue(actualDraft === expectedDraft,
+                      "Materials editor MUST receive the exact same IncidentDraft instance configured in the panel")
+        XCTAssertFalse(actualDraft.includeDiagnostics, "Diagnostics opt-out edited in the panel must survive to materials handoff")
+        XCTAssertEqual(actualDraft.notes, "edited-before-materials-click")
+        XCTAssertTrue(actualDraft.incident.report.contains("SUSparkleErrorDomain:4005"))
     }
 
     func testBrowserFailureOffersCopyableDownloadURL() {

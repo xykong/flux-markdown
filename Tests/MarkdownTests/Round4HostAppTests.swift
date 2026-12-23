@@ -743,15 +743,24 @@ final class Round4HostAppTests: XCTestCase {
         XCTAssertEqual(presentedCount, 0, "Superseded reading-history failure must not present recovery over newer document")
     }
 
-    // MARK: - H22: Malformed --export-pdf invocations carry mode and print safe CLI diagnostic report
+    // MARK: - H22 & H17-38: Malformed --export-pdf invocations carry mode and print safe CLI diagnostic report
 
     func testH22MalformedExportPDFPrintsValidationStageAndFeedbackURL() {
         let missingArgs = CLIArgumentRouter.parse(["FluxMarkdown", "--export-pdf"])
         if case .invalid(let msg, let mode) = missingArgs {
             XCTAssertEqual(mode, "--export-pdf")
             let output = CLIErrorGuidance.formatInvalidInvocation(message: msg, mode: mode)
+            let lines = output.split(separator: "\n").map(String.init)
             XCTAssertTrue(output.contains("Error: \(msg)"))
-            XCTAssertTrue(output.contains("Stage: validate-input"))
+            XCTAssertEqual(
+                lines.first(where: { $0.hasPrefix("Stage: ") }),
+                "Stage: validate-arguments",
+                "CLI invalid-invocation header line must explicitly report validate-arguments"
+            )
+            XCTAssertTrue(
+                lines.dropFirst(2).contains("Stage: validate-input"),
+                "Nested diagnostic summary must retain incident stage validate-input"
+            )
             XCTAssertTrue(output.contains("https://github.com/xykong/flux-markdown/issues/new"))
         } else {
             XCTFail("Expected .invalid for bare --export-pdf")

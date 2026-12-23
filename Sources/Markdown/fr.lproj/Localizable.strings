@@ -730,3 +730,15 @@
 "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can quit now or report this problem." = "Vos préférences ont été enregistrées et le fichier d’historique de diagnostic existant a été conservé tel quel. Vous pouvez quitter maintenant ou signaler ce problème.";
 "Some changes could not be saved before restarting" = "Certaines modifications n’ont pas pu être enregistrées avant le redémarrage";
 "Still waiting to save: %@. Cancel restarting to keep trying, report this problem, or restart now without waiting." = "Enregistrement toujours en attente : %@. Annulez le redémarrage pour réessayer, signalez ce problème ou redémarrez maintenant sans attendre.";
+
+/* Round 17 host app & CLI guidance */
+"Warning: TSV completeness could not be verified; some rows or cells may be omitted." = "Avertissement : l’exhaustivité de l’exportation TSV n’a pas pu être vérifiée ; certaines lignes ou cellules peuvent être omises.";
+"Local attachment record was already missing. Remote upload status could not be confirmed." = "L’enregistrement local de la pièce jointe était déjà absent. L’état du téléversement distant n’a pas pu être confirmé.";
+"Open GitHub Issues" = "Ouvrir GitHub Issues";
+"Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and try again." = "Une autre réparation de Coup d’œil est en cours ou n’a pas encore libéré son verrou. Patientez un instant puis réessayez.";
+"Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and retry `FluxMarkdown --repair-quicklook`." = "Une autre réparation de Coup d’œil est en cours ou n’a pas encore libéré son verrou. Patientez un instant puis relancez `FluxMarkdown --repair-quicklook`.";
+"Archive limit reached" = "Limite de brouillons atteinte";
+"Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report." = "Jusqu’à 10 brouillons non enregistrés sont conservés en mémoire. Enregistrez une copie du plus ancien brouillon ou supprimez-le avant de créer un nouveau rapport.";
+"Save Oldest Draft…" = "Enregistrer le plus ancien brouillon…";
+"Discard Oldest Draft" = "Supprimer le plus ancien brouillon";
+"Oldest draft saved. Started a new report." = "Plus ancien brouillon enregistré. Nouveau rapport créé.";

@@ -22,6 +22,8 @@ final class TestEnvironmentIsolationGuard {
     private let savedQLLocBootstrapper: (String) -> Void
     private let savedMagnifyingPrefProvider: () -> AppearancePreference
     private let savedQLLedgerURL: URL?
+    private let savedQLGlobalLockURL: URL?
+    private let savedMaterialSpillDir: URL?
 
     init(label: String = "isolated") {
         let uuid = UUID().uuidString
@@ -62,6 +64,8 @@ final class TestEnvironmentIsolationGuard {
         self.savedQLLocBootstrapper = PreviewViewController.localizationBootstrapper
         self.savedMagnifyingPrefProvider = NativeMagnifyingWebView.defaultAppearancePreferencesProvider
         self.savedQLLedgerURL = QuickLookRegistration.defaultLedgerURLForTesting
+        self.savedQLGlobalLockURL = QuickLookRegistration.globalRepairLockURLForTesting
+        self.savedMaterialSpillDir = FeedbackMaterialWindow.spillDirectoryForTesting
 
         ErrorFeedback.preferenceProvider = { pref }
         DiagnosticEnvironment.defaultLanguageProvider = { pref.uiLanguage }
@@ -74,6 +78,8 @@ final class TestEnvironmentIsolationGuard {
         PreviewViewController.localizationBootstrapper = { _ in }
         NativeMagnifyingWebView.defaultAppearancePreferencesProvider = { pref }
         QuickLookRegistration.defaultLedgerURLForTesting = root.appendingPathComponent("QuickLookRepairLedger.json")
+        QuickLookRegistration.globalRepairLockURLForTesting = root.appendingPathComponent("QuickLookRepairGlobal.lock")
+        FeedbackMaterialWindow.spillDirectoryForTesting = root.appendingPathComponent("FeedbackMaterialSpill", isDirectory: true)
     }
 
     func tearDown() {
@@ -86,6 +92,8 @@ final class TestEnvironmentIsolationGuard {
         PreviewViewController.localizationBootstrapper = savedQLLocBootstrapper
         NativeMagnifyingWebView.defaultAppearancePreferencesProvider = savedMagnifyingPrefProvider
         QuickLookRegistration.defaultLedgerURLForTesting = savedQLLedgerURL
+        QuickLookRegistration.globalRepairLockURLForTesting = savedQLGlobalLockURL
+        FeedbackMaterialWindow.spillDirectoryForTesting = savedMaterialSpillDir
         UserDefaults().removePersistentDomain(forName: suiteName)
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: rootDirectory.path)
         try? FileManager.default.removeItem(at: rootDirectory)

@@ -122,8 +122,13 @@ final class UpdateRecoveryPanel: NSObject {
                                 styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
     private let content = NSStackView()
     private var width: CGFloat = 520
+    /// Test-accessible draft reference and non-modal response hook so tests can drive the real
+    /// embedded controls without launching modal UI (H17-39).
+    let draftForTesting: IncidentDraft
+    var onFinishForTesting: ((NSApplication.ModalResponse) -> Void)?
 
     init(draft: IncidentDraft) {
+        self.draftForTesting = draft
         super.init()
         panel.title = heading.stringValue
         panel.titleVisibility = .hidden
@@ -271,6 +276,10 @@ final class UpdateRecoveryPanel: NSObject {
     }
 
     private func finish(_ response: NSApplication.ModalResponse) {
+        if let onFinishForTesting {
+            onFinishForTesting(response)
+            return
+        }
         NSApp.stopModal(withCode: response)
     }
 }

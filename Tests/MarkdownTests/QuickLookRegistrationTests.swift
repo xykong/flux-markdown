@@ -9,10 +9,10 @@ final class QuickLookRegistrationTests: XCTestCase {
             QuickLookRegistration.defaultLedgerURLForTesting = nil
             try? FileManager.default.removeItem(at: directory)
         }
-        QuickLookRegistration.defaultLedgerURLForTesting = directory.appendingPathComponent("ql-ledger.json")
+        let ledgerURL = directory.appendingPathComponent("ql-ledger.json")
         let editors = ["net.daringfireball.markdown":"com.microsoft.VSCode"]
         var restored: [String:String] = [:], calls: [String] = []
-        let result = QuickLookRegistration.repair(appURL: app, editors: editors, order: [], runner: { executable, args in
+        let result = QuickLookRegistration.repair(appURL: app, editors: editors, order: [], ledgerURL: ledgerURL, runner: { executable, args in
             calls.append(executable)
             return RegistrationCommandResult(status: args.first == "-a" ? 9 : 0, output: "")
         }, restore: { restored = $0; return [] })
@@ -31,9 +31,9 @@ final class QuickLookRegistrationTests: XCTestCase {
             QuickLookRegistration.defaultLedgerURLForTesting = nil
             try? FileManager.default.removeItem(at: directory)
         }
-        QuickLookRegistration.defaultLedgerURLForTesting = directory.appendingPathComponent("ql-ledger.json")
+        let ledgerURL = directory.appendingPathComponent("ql-ledger.json")
         var arguments: [[String]] = []
-        let result = QuickLookRegistration.repair(appURL: app, editors: [:], order: ["com.example.Other",QuickLookRegistration.identifier], runner: { executable, args in
+        let result = QuickLookRegistration.repair(appURL: app, editors: [:], order: ["com.example.Other",QuickLookRegistration.identifier], ledgerURL: ledgerURL, runner: { executable, args in
             arguments.append(args)
             if executable.hasSuffix("lsregister") {
                 return RegistrationCommandResult(status: 1, output: "scan failed (-10822)")
@@ -48,6 +48,49 @@ final class QuickLookRegistrationTests: XCTestCase {
         let order = try XCTUnwrap(arguments.first { $0.contains("displayOrder") })
         XCTAssertEqual(Array(order.suffix(2)), [QuickLookRegistration.identifier,"com.example.Other"])
         XCTAssertTrue(arguments.contains(["-e","use","-i",QuickLookRegistration.identifier]))
+    }
+
+    func testExplicitIsolatedLedgerNeverOverwritesInheritedEnvLedger() throws {
+        // H17-46: Passing explicit `ledgerURL:` isolates simulated repair from any inherited FLUX_QL_CHANGE_LEDGER!
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ql-h17-46-\(UUID().uuidString)")
+        let app = directory.appendingPathComponent("FluxMarkdown.app")
+        let ext = app.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
+        try FileManager.default.createDirectory(at: ext, withIntermediateDirectories: true)
+        let callerJournal = directory.appendingPathComponent("caller-env-ledger.json")
+        let isolatedJournal = directory.appendingPathComponent("isolated-test-ledger.json")
+        let sentinelBytes = Data("{\"sentinel\":\"preserve-caller-journal-byte-for-byte\"}\n".utf8)
+        try sentinelBytes.write(to: callerJournal)
+
+        let priorEnv = ProcessInfo.processInfo.environment["FLUX_QL_CHANGE_LEDGER"]
+        let priorGlobalLock = QuickLookRegistration.globalRepairLockURLForTesting
+        setenv("FLUX_QL_CHANGE_LEDGER", callerJournal.path, 1)
+        QuickLookRegistration.globalRepairLockURLForTesting = directory.appendingPathComponent("global.lock")
+        defer {
+            if let priorEnv {
+                setenv("FLUX_QL_CHANGE_LEDGER", priorEnv, 1)
+            } else {
+                unsetenv("FLUX_QL_CHANGE_LEDGER")
+            }
+            QuickLookRegistration.globalRepairLockURLForTesting = priorGlobalLock
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let result = QuickLookRegistration.repair(
+            appURL: app,
+            editors: [:],
+            order: ["com.example.Other"],
+            ledgerURL: isolatedJournal,
+            runner: { executable, args in
+                if executable.hasSuffix("pluginkit") && args.first == "-m" {
+                    return RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(ext.path)\n")
+                }
+                return RegistrationCommandResult(status: 0, output: "")
+            },
+            restore: { _ in [] }
+        )
+        XCTAssertTrue(result.succeeded)
+        let afterBytes = try Data(contentsOf: callerJournal)
+        XCTAssertEqual(afterBytes, sentinelBytes, "Simulated repair with explicit ledgerURL must preserve caller FLUX_QL_CHANGE_LEDGER byte-for-byte")
     }
 
     func testMalformedEditorStateIsRejectedBeforeCommands() {

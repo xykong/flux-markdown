@@ -404,11 +404,18 @@ enum AttachmentReviewOutcome: Equatable {
 }
 
 struct FollowUpFailure: Identifiable {
+    enum PrimaryAction: Equatable {
+        case defaultForKey
+        case openLinkedIssue(incident: UUID, url: URL)
+        case openGitHubIssuesPage
+    }
+
     let key: FollowUpOperationKey
     let incident: ErrorIncident
     let messageKey: String
     let messageArgs: [String]
     let recoveryTitle: String
+    let primaryAction: PrimaryAction
     var id: UUID { incident.id }
 
     /// Resolves localized message dynamically at display time so live UI language changes
@@ -428,13 +435,15 @@ struct FollowUpFailure: Identifiable {
         incident: ErrorIncident,
         messageKey: String,
         messageArgs: [String] = [],
-        recoveryTitle: String
+        recoveryTitle: String,
+        primaryAction: PrimaryAction = .defaultForKey
     ) {
         self.key = key
         self.incident = incident
         self.messageKey = messageKey
         self.messageArgs = messageArgs
         self.recoveryTitle = recoveryTitle
+        self.primaryAction = primaryAction
     }
 }
 
@@ -835,7 +844,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         error: Error?,
         messageKey: String,
         messageArgs: [String] = [],
-        recoveryTitle: String
+        recoveryTitle: String,
+        primaryAction: FollowUpFailure.PrimaryAction = .defaultForKey
     ) {
         let incident = ErrorFeedback.capture(kind, error: error, reason: .operationFailed, stage: stage)
         scopedFailures[key] = FollowUpFailure(
@@ -843,7 +853,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             incident: incident,
             messageKey: messageKey,
             messageArgs: messageArgs,
-            recoveryTitle: recoveryTitle
+            recoveryTitle: recoveryTitle,
+            primaryAction: primaryAction
         )
     }
 
@@ -914,7 +925,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         return list
     }
 
-    /// Retires obsolete attachment-scoped failures when a replacement job with a different key takes over (H9-31).
+    /// Retires obsolete attachment-scoped failures AND their matching managed window status when a
+    /// replacement job with a different key takes over (H9-31, H17-21).
     private func pruneObsoleteAttachmentFailures(for jobs: [FeedbackAttachmentJob]) {
         let liveKeyByIncident = Dictionary(jobs.map { ($0.incident.id, $0.key) }, uniquingKeysWith: { first, _ in first })
         let obsoleteKeys = scopedFailures.keys.filter { key in
@@ -931,6 +943,20 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
         for key in obsoleteKeys {
             scopedFailures.removeValue(forKey: key)
+            clearStatus(for: key)
+        }
+        // Also clear a standalone managed window status keyed to a replaced job even if its failure
+        // banner was already dismissed (H17-21).
+        if let activeStatusKey = statusOperationKey {
+            switch activeStatusKey {
+            case .attachmentDelete(let incidentID, let jobKey),
+                 .attachmentReview(let incidentID, let jobKey):
+                if let liveKey = liveKeyByIncident[incidentID], liveKey != jobKey {
+                    clearStatus(for: activeStatusKey)
+                }
+            default:
+                break
+            }
         }
     }
 
@@ -1074,9 +1100,20 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     // and inform the user honestly instead of claiming discard succeeded (H16-20).
                     self.clearFailure(for: .attachmentDamaged(incidentID))
                     self.setStatusKey("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it.", for: opKey)
-                case .notFound, .serverRevoked, .absentOnServerDiscarded, .pendingConfirmation, .keyMismatch:
+                case .notFound:
+                    // Missing local folder proves only local absence; never claim remote absence without server verification (H17-20).
+                    self.clearFailure(for: .attachmentDamaged(incidentID))
+                    self.setStatusKey("Local attachment record was already missing. Remote upload status could not be confirmed.", for: opKey)
+                case .serverRevoked:
+                    self.clearFailure(for: .attachmentDamaged(incidentID))
+                    self.setStatusKey("Uploaded attachment deleted.", for: opKey)
+                case .absentOnServerDiscarded:
                     self.clearFailure(for: .attachmentDamaged(incidentID))
                     self.setStatusKey("No server upload was found; local draft removed.", for: opKey)
+                case .pendingConfirmation:
+                    self.setStatusKey("Deletion pending confirmation. Keep this entry and retry Delete shortly.", for: opKey)
+                case .keyMismatch:
+                    self.setStatusKey("Attachment changed since review. Review the updated attachment before deleting.")
                 }
                 self.reloadAttachmentJobs()
             } catch FeedbackAttachmentError.transientReadError {
@@ -1950,7 +1987,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                           liveMeta.key == expectedKey,
                           self.deletedAttachmentKeys[incidentID] != expectedKey else {
                         self.clearFailure(for: .attachmentReview(incidentID, expectedKey))
-                        self.setStatusKey("Attachment changed since review. Refreshing attachment list.", for: .attachmentReview(incidentID, expectedKey))
+                        self.setStatusKey("Attachment changed since review. Refreshing attachment list.")
                         self.reloadAttachmentJobs()
                         completion?(.changedOrRemoved)
                         return
@@ -1958,7 +1995,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     if let listed = self.attachmentJobs.first(where: { $0.incident.id == incidentID }),
                        listed.key != expectedKey {
                         self.clearFailure(for: .attachmentReview(incidentID, expectedKey))
-                        self.setStatusKey("Attachment changed since review. Refreshing attachment list.", for: .attachmentReview(incidentID, expectedKey))
+                        self.setStatusKey("Attachment changed since review. Refreshing attachment list.")
                         self.reloadAttachmentJobs()
                         completion?(.changedOrRemoved)
                         return
@@ -2006,7 +2043,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     self.setStatusKey("Local attachment draft discarded.", for: opKey)
                 case .keyMismatch:
                     // Distinct from absent/read-error without blocking `@MainActor` on extra disk I/O (H9-32).
-                    self.setStatusKey("Attachment changed since review. Review the updated attachment before deleting.", for: opKey)
+                    self.setStatusKey("Attachment changed since review. Review the updated attachment before deleting.")
                 case .serverRevoked:
                     self.deletedAttachmentKeys[incidentID] = expectedKey
                     self.setStatusKey("Uploaded attachment deleted.", for: opKey)
@@ -3586,11 +3623,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
-    /// Updates localized status text, failure banners, retained window title, and layout direction when UI language changes (H10-54, H11-38, H12-25).
+    /// Updates localized status text, failure banners, retained window title, and layout direction when UI language changes (H10-54, H11-38, H12-25, H17-22).
     func applyLocalizationToWindow() {
         if let key = statusMessageKey {
             isUpdatingManagedStatus = true
-            status = ErrorFeedback.text(key)
+            if key == Self.rateLimitStatusMessageKey, let until = rateLimitedUntil {
+                let retryTime = Self.formattedRateLimitTime(until)
+                status = String(format: ErrorFeedback.text(key), retryTime)
+            } else {
+                status = ErrorFeedback.text(key)
+            }
             isUpdatingManagedStatus = false
         }
         objectWillChange.send()
@@ -3600,29 +3642,84 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         window.contentView?.userInterfaceLayoutDirection = InterfaceLayoutDirection.appKit(for: lang)
     }
 
-    /// Formats the active GitHub rate-limit retry time and switches the sync banner action to
-    /// Open on GitHub during cooldown when a linked Issue exists (H16-21).
-    private func presentRateLimitedSyncStatus(until: Date, error: Error? = nil) {
+    private static let rateLimitStatusMessageKey = "GitHub rate limit reached. Checking will resume after %@."
+    static let githubIssuesListURL = URL(string: "https://github.com/xykong/flux-markdown/issues")!
+
+    private static func formattedRateLimitTime(_ date: Date) -> String {
         let formatter = DateFormatter()
         formatter.dateStyle = .none
         formatter.timeStyle = .short
-        let retryTime = formatter.string(from: until)
-        let msgKey = "GitHub rate limit reached. Checking will resume after %@."
+        return formatter.string(from: date)
+    }
+
+    /// Formats the active GitHub rate-limit retry time and binds a single coherent recovery model
+    /// (title + action) for both linked and unlinked reports so clicking the banner always matches
+    /// its visible label and live language switches re-localize the status (H16-21, H17-22).
+    private func presentRateLimitedSyncStatus(until: Date, error: Error? = nil) {
+        let retryTime = Self.formattedRateLimitTime(until)
+        let msgKey = Self.rateLimitStatusMessageKey
         let formatted = String(format: ErrorFeedback.text(msgKey), retryTime)
         isUpdatingManagedStatus = true
-        statusMessageKey = nil
+        statusMessageKey = msgKey
         statusOperationKey = .replySync
         status = formatted
         isUpdatingManagedStatus = false
-        let hasLinkedIssue = state.reports.contains { $0.issue != nil }
+        let recoveryTitle: String
+        let action: FollowUpFailure.PrimaryAction
+        if let linked = primaryLinkedIssueForRateLimitFallback {
+            recoveryTitle = "Open on GitHub"
+            action = .openLinkedIssue(incident: linked.incident, url: linked.url)
+        } else {
+            recoveryTitle = "Open GitHub Issues"
+            action = .openGitHubIssuesPage
+        }
         recordFailure(
             key: .replySync,
             stage: "follow-up-sync",
             error: error,
             messageKey: msgKey,
             messageArgs: [retryTime],
-            recoveryTitle: hasLinkedIssue ? "Open on GitHub" : "Check Now"
+            recoveryTitle: recoveryTitle,
+            primaryAction: action
         )
+    }
+
+    /// Executes the exact primary recovery action bound to `failure` so the visible button label
+    /// and runtime behavior never diverge across clock boundaries (H17-22).
+    func performBannerPrimaryAction(for failure: FollowUpFailure) {
+        switch failure.primaryAction {
+        case .openLinkedIssue(let incident, let url):
+            _ = openIssueURL(url, forIncident: incident)
+            return
+        case .openGitHubIssuesPage:
+            let issuesURL = Self.githubIssuesListURL
+            if !openURL(issuesURL) {
+                let copyKey = "github-issues-list"
+                failedCopyLinks[copyKey] = issuesURL
+                setStatusKey("Could not open GitHub in your browser. Copy the link below to open it manually.", for: .replySync)
+            }
+            return
+        case .defaultForKey:
+            break
+        }
+        switch failure.key {
+        case .historyLoad:
+            retryLoadHistoryAndMergeAsync()
+        case .historySave:
+            retrySaveAsync()
+        case .replySync:
+            refresh(force: true)
+        case .notificationAuthorization:
+            askNotifications()
+        case .notificationSettings:
+            openNotificationSettings()
+        case .notificationDelivery:
+            notifyNewReplies()
+        case .attachmentScan, .attachmentDelete, .attachmentReview:
+            reloadAttachmentJobs()
+        case .attachmentUnreadable, .attachmentDamaged, .attachmentDiscard, .commentSyncLimit, .issueOpen, .replyOpen, .manualLink, .conflictResolve, .copyLink, .copyReplyLink:
+            break
+        }
     }
 
     var primaryLinkedIssueForRateLimitFallback: (incident: UUID, url: URL)? {
@@ -3737,29 +3834,7 @@ private struct FeedbackFollowUpView: View {
                     FollowUpFailureBannerView(
                         failure: failure,
                         primaryAction: {
-                            switch failure.key {
-                            case .historyLoad:
-                                controller.retryLoadHistoryAndMergeAsync()
-                            case .historySave:
-                                controller.retrySaveAsync()
-                            case .replySync:
-                                if controller.isRateLimitActiveNow,
-                                   let linked = controller.primaryLinkedIssueForRateLimitFallback {
-                                    _ = controller.openIssueURL(linked.url, forIncident: linked.incident)
-                                } else {
-                                    controller.refresh(force: true)
-                                }
-                            case .notificationAuthorization:
-                                controller.askNotifications()
-                            case .notificationSettings:
-                                controller.openNotificationSettings()
-                            case .notificationDelivery:
-                                controller.notifyNewReplies()
-                            case .attachmentScan, .attachmentDelete, .attachmentReview:
-                                controller.reloadAttachmentJobs()
-                            case .attachmentUnreadable, .attachmentDamaged, .attachmentDiscard, .commentSyncLimit, .issueOpen, .replyOpen, .manualLink, .conflictResolve, .copyLink, .copyReplyLink:
-                                break
-                            }
+                            controller.performBannerPrimaryAction(for: failure)
                         },
                         reportAction: { controller.reportFailure(failure) },
                         reviewAction: { controller.reviewFailure(failure) },

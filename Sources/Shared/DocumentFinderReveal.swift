@@ -190,8 +190,15 @@ enum DocumentFinderReveal {
         }
     }
 
+    /// Test hook stubbing `NSWorkspace.shared.activateFileViewerSelecting` so wiring tests verify
+    /// exact revealed URLs across context menu, File menu, and toolbar without launching Finder (H17-41).
+    static var activateFileViewerForTesting: (([URL]) -> Void)?
+
     static func revealWithFeedback(_ url: URL) {
-        revealAsync(url, completion: { outcome in
+        let activate: ([URL]) -> Void = activateFileViewerForTesting ?? {
+            NSWorkspace.shared.activateFileViewerSelecting($0)
+        }
+        revealAsync(url, activateFileViewer: activate, completion: { outcome in
             guard let presentation = failurePresentation(for: outcome, originalURL: url) else { return }
             let incident = ErrorFeedback.capture(.link, error: presentation.error, reason: presentation.reason)
             ErrorFeedback.present(

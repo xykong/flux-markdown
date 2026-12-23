@@ -725,3 +725,15 @@
 "Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can quit now or report this problem." = "تم حفظ تفضيلاتك والاحتفاظ بملف سجل التشخيص الحالي دون تغيير. يمكنك الإنهاء الآن أو الإبلاغ عن هذه المشكلة.";
 "Some changes could not be saved before restarting" = "تعذر حفظ بعض التغييرات قبل إعادة التشغيل";
 "Still waiting to save: %@. Cancel restarting to keep trying, report this problem, or restart now without waiting." = "لا يزال في انتظار حفظ: %@. ألغِ إعادة التشغيل لمواصلة المحاولة، أو أبلغ عن هذه المشكلة، أو أعد التشغيل الآن دون انتظار.";
+
+/* Round 17 host app & CLI guidance */
+"Warning: TSV completeness could not be verified; some rows or cells may be omitted." = "تحذير: تعذر التحقق من اكتمال تصدير TSV؛ قد تكون بعض الصفوف أو الخلايا محذوفة.";
+"Local attachment record was already missing. Remote upload status could not be confirmed." = "سجل المرفق المحلي مفقود بالفعل. تعذر تأكيد حالة الرفع عن بُعد.";
+"Open GitHub Issues" = "فتح GitHub Issues";
+"Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and try again." = "يوجد إصلاح آخر لـ Quick Look قيد التشغيل حاليًا أو لم يحرر قفله بعد. انتظر لحظة ثم حاول مرة أخرى.";
+"Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and retry `FluxMarkdown --repair-quicklook`." = "يوجد إصلاح آخر لـ Quick Look قيد التشغيل حاليًا أو لم يحرر قفله بعد. انتظر لحظة وأعد تشغيل `FluxMarkdown --repair-quicklook`.";
+"Archive limit reached" = "تم الوصول إلى حد المسودات المحفوظة";
+"Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report." = "يُحتفظ بما يصل إلى 10 مسودات سابقة غير محفوظة في الذاكرة. احفظ نسخة من أقدم مسودة غير محفوظة أو تجاهلها قبل بدء بلاغ جديد.";
+"Save Oldest Draft…" = "حفظ أقدم مسودة…";
+"Discard Oldest Draft" = "تجاهل أقدم مسودة";
+"Oldest draft saved. Started a new report." = "تم حفظ أقدم مسودة وبدء بلاغ جديد.";

@@ -1595,36 +1595,153 @@ final class Round11HostAppTests: XCTestCase {
         XCTAssertTrue(clearedCrossLocale, "Granting permission after language switch must still clear denial status")
     }
 
-    // MARK: - H11-39: Telemetry loading view shows loading status instead of disabled Off switch
+    // MARK: - H11-39 & H17-40: Telemetry loading view shows loading indicator with zero toggles, then enabled Off toggle
 
     @MainActor
-    func testH11_39_TelemetryLoadingViewShowsLoadingIndicatorInsteadOfOffToggle() {
-        let loadingHost = NSHostingView(rootView: UsageTelemetrySetting(initialLoadState: .loading))
-        loadingHost.frame = NSRect(x: 0, y: 0, width: 420, height: 120)
-        loadingHost.layoutSubtreeIfNeeded()
-
-        let resolvedHost = NSHostingView(rootView: UsageTelemetrySetting(initialLoadState: .resolved(.disabled)))
-        resolvedHost.frame = NSRect(x: 0, y: 0, width: 420, height: 120)
-        resolvedHost.layoutSubtreeIfNeeded()
-
+    func testH11_39_TelemetryLoadingViewShowsLoadingIndicatorInsteadOfOffToggle() throws {
         func collectSubviews(in root: NSView) -> [NSView] {
             var all = [root]
             for sub in root.subviews { all.append(contentsOf: collectSubviews(in: sub)) }
             return all
         }
-        let loadingViews = collectSubviews(in: loadingHost)
-        let resolvedViews = collectSubviews(in: resolvedHost)
-        XCTAssertFalse(
-            loadingViews.contains(where: { $0 is NSSwitch || ($0 as? NSButton)?.state != nil && ($0 as? NSButton)?.title.contains("Share anonymous usage") == true }),
-            "Loading state must not render a misleading Off toggle before preference load finishes"
+        func renderOffscreen(_ view: NSView) {
+            view.layoutSubtreeIfNeeded()
+            if let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+                view.cacheDisplay(in: view.bounds, to: rep)
+            }
+        }
+        func focusableOrToggleViews(in views: [NSView]) -> [NSView] {
+            views.filter { view in
+                if view is NSSwitch { return true }
+                if let btn = view as? NSButton {
+                    let localizedTitle = NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting")
+                    return btn.accessibilityIdentifier() == "usage-telemetry-toggle"
+                        || btn.title == localizedTitle
+                        || btn.accessibilityRole() == .checkBox
+                }
+                return String(describing: type(of: view)).contains("FocusRingView")
+            }
+        }
+
+        // Drive the REAL live `.loading -> .resolved(.disabled)` transition on the SAME NSHostingView
+        // using an isolated gated UsageTelemetry store!
+        let telemetryDir = isolation.rootDirectory.appendingPathComponent("h17-40-telemetry", isDirectory: true)
+        let telemetry = UsageTelemetry(directory: telemetryDir)
+        let seeded = expectation(description: "seeded disabled telemetry")
+        telemetry.setEnabledAsync(false) { ok in
+            XCTAssertTrue(ok)
+            seeded.fulfill()
+        }
+        wait(for: [seeded], timeout: 3.0)
+
+        let releaseRead = DispatchSemaphore(value: 0)
+        let readLock = NSLock()
+        var readStarted = false
+        defer { releaseRead.signal() }
+        telemetry.beforeSnapshotReadForTesting = {
+            readLock.lock()
+            let first = !readStarted
+            readStarted = true
+            readLock.unlock()
+            if first {
+                _ = releaseRead.wait(timeout: .now() + 5)
+            }
+        }
+
+        let localizedTitle = NSLocalizedString("Share Usage Statistics", comment: "Telemetry setting")
+        let initialContract = UsageTelemetrySetting.renderedControlState(for: .loading, isUpdating: false)
+        XCTAssertEqual(
+            initialContract,
+            .loading(
+                indicatorIdentifier: "usage-telemetry-loading-indicator",
+                rowIdentifier: "usage-telemetry-loading-row",
+                label: localizedTitle,
+                status: NSLocalizedString("Checking usage statistics preference…", comment: "Telemetry loading status")
+            )
         )
-        XCTAssertTrue(
-            loadingViews.contains(where: { $0 is NSProgressIndicator }),
-            "Loading state must display an active ProgressView indicator while reading preference"
+
+        var observedStates: [UsageTelemetrySetting.RenderedControlState] = []
+        let offscreenWin = NSWindow(
+            contentRect: NSRect(x: -20000, y: -20000, width: 420, height: 260),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
         )
-        XCTAssertFalse(
-            resolvedViews.contains(where: { $0 is NSProgressIndicator }),
-            "Resolved disabled state must replace the loading ProgressView with the actual preference control"
+        offscreenWin.alphaValue = 0
+        offscreenWin.ignoresMouseEvents = true
+        defer { offscreenWin.orderOut(nil) }
+        let host = NSHostingView(rootView: UsageTelemetrySetting(
+            telemetry: telemetry,
+            initialLoadState: .loading,
+            onRenderedStateChangedForTesting: { observedStates.append($0) }
+        ))
+        host.frame = NSRect(x: 0, y: 0, width: 420, height: 260)
+        offscreenWin.contentView = host
+        offscreenWin.orderBack(nil)
+        renderOffscreen(host)
+
+        // While loading: exactly 1 NSProgressIndicator, zero NSSwitch/checkbox controls, and only the
+        // always-present "What is shared…" DisclosureGroup focusable control (no telemetry Toggle yet).
+        let loadingViews = collectSubviews(in: host)
+        let loadingToggles = loadingViews.filter { view in
+            if view is NSSwitch { return true }
+            if let btn = view as? NSButton {
+                return btn.accessibilityIdentifier() == "usage-telemetry-toggle"
+                    || btn.title == localizedTitle
+                    || btn.accessibilityRole() == .checkBox
+            }
+            return false
+        }
+        let loadingFocusable = focusableOrToggleViews(in: loadingViews)
+        XCTAssertEqual(loadingViews.filter { $0 is NSProgressIndicator }.count, 1,
+                       "Loading state must render exactly one ProgressView indicator")
+        XCTAssertEqual(loadingToggles.count, 0,
+                       "Loading state must render ZERO toggle/checkbox controls before preference load finishes")
+        XCTAssertLessThanOrEqual(loadingFocusable.count, 1,
+                                 "Loading state may only host the static DisclosureGroup control before load finishes")
+
+        // Release the telemetry preference read -> live transition on the SAME host!
+        releaseRead.signal()
+        let deadline = Date().addingTimeInterval(3.0)
+        var resolvedViews: [NSView] = []
+        while Date() < deadline {
+            renderOffscreen(host)
+            resolvedViews = collectSubviews(in: host)
+            if !observedStates.isEmpty && resolvedViews.filter({ $0 is NSProgressIndicator }).isEmpty {
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+
+        // After transition on the SAME host: 0 indicators + exactly one newly mounted enabled Off toggle!
+        XCTAssertEqual(resolvedViews.filter { $0 is NSProgressIndicator }.count, 0,
+                       "Resolved disabled state must remove the loading ProgressView")
+        XCTAssertEqual(
+            observedStates.last,
+            .toggle(identifier: "usage-telemetry-toggle", label: localizedTitle, isOn: false, isEnabled: true),
+            "Resolved disabled state must render an enabled, Off, correctly labeled usage-telemetry-toggle"
+        )
+        let resolvedFocusable = focusableOrToggleViews(in: resolvedViews)
+        XCTAssertEqual(
+            resolvedFocusable.count,
+            loadingFocusable.count + 1,
+            "Resolved disabled state must mount exactly one additional enabled focusable toggle control in the host view hierarchy"
+        )
+        // Also confirm the resolved-enabled and unavailable contracts stay distinct from loading.
+        XCTAssertEqual(
+            UsageTelemetrySetting.renderedControlState(
+                for: .resolved(.enabled(installationID: "test-install-id", disclosed: true)),
+                isUpdating: false
+            ),
+            .toggle(identifier: "usage-telemetry-toggle", label: localizedTitle, isOn: true, isEnabled: true)
+        )
+        XCTAssertEqual(
+            UsageTelemetrySetting.renderedControlState(for: .resolved(.disabled), isUpdating: true),
+            .toggle(identifier: "usage-telemetry-toggle", label: localizedTitle, isOn: false, isEnabled: false)
+        )
+        XCTAssertEqual(
+            UsageTelemetrySetting.renderedControlState(for: .resolved(.unavailable), isUpdating: false),
+            .unavailable(label: localizedTitle, isUpdating: false)
         )
     }
 }

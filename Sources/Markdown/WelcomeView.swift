@@ -217,6 +217,69 @@ struct WelcomeView: View {
         return (primary: first, summaryGuidance: guidance)
     }
 
+    /// Dispatches either a single open failure or an aggregated multi-file batch failure summary
+    /// through an injectable presenter so both WelcomeView and tests exercise the exact same path (H17-45).
+    static func dispatchBatchFailures(
+        _ failures: [(error: Error, url: URL?)],
+        presenter: (_ error: Error, _ url: URL?, _ guidanceOverride: String?) -> Void
+    ) {
+        guard !failures.isEmpty else { return }
+        if failures.count == 1, let single = failures.first {
+            presenter(single.error, single.url, nil)
+            return
+        }
+        if let summary = summarizeBatchFailures(failures) {
+            presenter(summary.primary.error, nil, summary.summaryGuidance)
+        }
+    }
+
+    /// Executes a batch open across `urls` combining any `initialFailures` (e.g., dropped provider
+    /// resolution errors) with per-URL resolution and document-open errors before reporting once (H17-45).
+    static func executeOpenBatch(
+        urls: [URL],
+        initialFailures: [(error: Error, url: URL?)] = [],
+        resolve: @escaping (URL, @escaping (Result<URL, Error>) -> Void) -> Void = { url, completion in
+            DocumentOpenSupport.resolveForOpeningAsync(url, completion: completion)
+        },
+        openDocument: @escaping (URL, @escaping (Error?) -> Void) -> Void = { resolvedURL, completion in
+            NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                DispatchQueue.main.async {
+                    completion(error)
+                }
+            }
+        },
+        onComplete: @escaping ([(error: Error, url: URL?)]) -> Void
+    ) {
+        guard !urls.isEmpty else {
+            onComplete(initialFailures)
+            return
+        }
+
+        var remaining = urls.count
+        var failures: [(error: Error, url: URL?)] = initialFailures
+        func finishOne(error: Error?, url: URL?) {
+            if let error {
+                failures.append((error, url))
+            }
+            remaining -= 1
+            guard remaining <= 0 else { return }
+            onComplete(failures)
+        }
+
+        for url in urls {
+            resolve(url) { result in
+                switch result {
+                case .failure(let error):
+                    finishOne(error: error, url: url)
+                case .success(let resolvedURL):
+                    openDocument(resolvedURL) { error in
+                        finishOne(error: error, url: resolvedURL)
+                    }
+                }
+            }
+        }
+    }
+
     private func reportOpenFailure(_ error: Error, for url: URL? = nil, guidanceOverride: String? = nil) {
         DocumentOpenSupport.captureOpenFailureAsync(error, for: url) { incident in
             let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: url) {
@@ -227,13 +290,8 @@ struct WelcomeView: View {
     }
 
     private func reportBatchFailures(_ failures: [(error: Error, url: URL?)]) {
-        guard !failures.isEmpty else { return }
-        if failures.count == 1, let single = failures.first {
-            reportOpenFailure(single.error, for: single.url)
-            return
-        }
-        if let summary = Self.summarizeBatchFailures(failures) {
-            reportOpenFailure(summary.primary.error, for: nil, guidanceOverride: summary.summaryGuidance)
+        Self.dispatchBatchFailures(failures) { error, url, guidanceOverride in
+            reportOpenFailure(error, for: url, guidanceOverride: guidanceOverride)
         }
     }
 
@@ -357,38 +415,10 @@ struct WelcomeView: View {
     }
 
     private func open(urls: [URL], initialFailures: [(error: Error, url: URL?)] = []) {
-        guard !urls.isEmpty else {
-            isOpening = false
-            reportBatchFailures(initialFailures)
-            return
-        }
-
-        var remaining = urls.count
-        var failures: [(error: Error, url: URL?)] = initialFailures
-        func finishOne(error: Error?, url: URL?) {
-            if let error {
-                failures.append((error, url))
-            }
-            remaining -= 1
-            guard remaining <= 0 else { return }
+        Self.executeOpenBatch(urls: urls, initialFailures: initialFailures) { failures in
             isOpening = false
             closeIfAnyDocumentIsOpen()
             reportBatchFailures(failures)
-        }
-
-        for url in urls {
-            DocumentOpenSupport.resolveForOpeningAsync(url) { result in
-                switch result {
-                case .failure(let error):
-                    finishOne(error: error, url: url)
-                case .success(let resolvedURL):
-                    NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
-                        DispatchQueue.main.async {
-                            finishOne(error: error, url: resolvedURL)
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -446,19 +476,41 @@ private struct WelcomeWindowAccessor: NSViewRepresentable {
     func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
-private final class SettingsWindowManager: NSObject {
+final class SettingsWindowManager: NSObject {
     static let shared = SettingsWindowManager()
 
-    private var settingsWindow: NSWindow?
+    private(set) var settingsWindow: NSWindow?
+    var activateApp: () -> Void = {
+        if !FeedbackPanelStyle.isRunningUnderXCTest {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+    var keyWindowProvider: () -> NSWindow? = { NSApp.keyWindow }
+    var performCmdComma: (() -> Bool)?
+    var sendActionHandler: ((Selector) -> Bool)?
+    var performSettingsMenuItemHandler: (() -> Bool)?
+    var scheduleFollowUp: (TimeInterval, @escaping () -> Void) -> Void = { delay, work in
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+    var presentFallbackWindow: ((NSWindow) -> Void)?
+    var createFallbackWindow: (() -> NSWindow)?
 
     @objc func show() {
-        NSApp.activate(ignoringOtherApps: true)
+        activateApp()
 
-        let keyWindowBefore = NSApp.keyWindow
+        // If our fallback Settings window already exists (even if ordered behind Welcome or
+        // minimized), bring it directly to the front rather than treating its cached visibility
+        // as proof that a native Cmd+, shortcut succeeded (H17-43).
+        if let existing = settingsWindow {
+            bringFallbackWindowToFront(existing)
+            return
+        }
+
+        let keyWindowBefore = keyWindowProvider()
 
         _ = tryPerformCmdCommaKeyEquivalent()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+        scheduleFollowUp(0.15) {
             if self.didOpenSettingsWindow(keyWindowBefore: keyWindowBefore) {
                 return
             }
@@ -479,11 +531,30 @@ private final class SettingsWindowManager: NSObject {
         }
     }
 
+    private func bringFallbackWindowToFront(_ window: NSWindow) {
+        if let presentFallbackWindow {
+            presentFallbackWindow(window)
+            return
+        }
+        guard !FeedbackPanelStyle.isRunningUnderXCTest else { return }
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
+        window.makeKeyAndOrderFront(nil)
+        activateApp()
+    }
+
     private func trySendAction(_ selector: Selector) -> Bool {
-        NSApp.sendAction(selector, to: nil, from: nil)
+        if let sendActionHandler {
+            return sendActionHandler(selector)
+        }
+        return NSApp.sendAction(selector, to: nil, from: nil)
     }
 
     private func tryPerformSettingsMenuItem() -> Bool {
+        if let performSettingsMenuItemHandler {
+            return performSettingsMenuItemHandler()
+        }
         guard let mainMenu = NSApp.mainMenu else { return false }
         let items = allMenuItems(in: mainMenu)
 
@@ -497,6 +568,9 @@ private final class SettingsWindowManager: NSObject {
     }
 
     private func tryPerformCmdCommaKeyEquivalent() -> Bool {
+        if let performCmdComma {
+            return performCmdComma()
+        }
         guard let menu = NSApp.mainMenu else { return false }
         guard let event = NSEvent.keyEvent(
             with: .keyDown,
@@ -517,11 +591,7 @@ private final class SettingsWindowManager: NSObject {
     }
 
     private func didOpenSettingsWindow(keyWindowBefore: NSWindow?) -> Bool {
-        if let settingsWindow {
-            return settingsWindow.isVisible
-        }
-
-        guard let keyAfter = NSApp.keyWindow else { return false }
+        guard let keyAfter = keyWindowProvider() else { return false }
         if let before = keyWindowBefore, keyAfter === before {
             return false
         }
@@ -568,33 +638,32 @@ private final class SettingsWindowManager: NSObject {
     }
 
     private func showFallbackSettingsWindow() {
-        let shouldPresent = !FeedbackPanelStyle.isRunningUnderXCTest
         if let window = settingsWindow {
-            if shouldPresent {
-                window.makeKeyAndOrderFront(nil)
-                NSApp.activate(ignoringOtherApps: true)
-            }
+            bringFallbackWindowToFront(window)
             return
         }
 
-        let view = SettingsView()
-        let hostingView = NSHostingView(rootView: view)
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: SettingsView.preferredWidth, height: SettingsView.preferredHeight),
-            styleMask: [.titled, .closable, .miniaturizable, .resizable],
-            backing: .buffered,
-            defer: false
-        )
-        window.contentMinSize = NSSize(width: SettingsView.preferredWidth, height: SettingsView.preferredHeight)
-        window.title = NSLocalizedString("Settings", comment: "Settings window title")
-        window.center()
-        window.contentView = hostingView
-        window.isReleasedWhenClosed = false
-        if shouldPresent {
-            window.makeKeyAndOrderFront(nil)
-            NSApp.activate(ignoringOtherApps: true)
+        let window: NSWindow
+        if let createFallbackWindow {
+            window = createFallbackWindow()
+        } else {
+            let view = SettingsView()
+            let hostingView = NSHostingView(rootView: view)
+            let created = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: SettingsView.preferredWidth, height: SettingsView.preferredHeight),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            created.contentMinSize = NSSize(width: SettingsView.preferredWidth, height: SettingsView.preferredHeight)
+            created.title = NSLocalizedString("Settings", comment: "Settings window title")
+            created.center()
+            created.contentView = hostingView
+            created.isReleasedWhenClosed = false
+            window = created
         }
 
         settingsWindow = window
+        bringFallbackWindowToFront(window)
     }
 }

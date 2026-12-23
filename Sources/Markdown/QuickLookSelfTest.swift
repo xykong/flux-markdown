@@ -36,6 +36,9 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     var logQueryRunnerForTesting: (([String]) -> RegistrationCommandResult)?
     /// Test-injectable poll delay (defaults to 2.0s; lowered in tests for fast deterministic verification).
     var pollDelayForTesting: TimeInterval?
+    /// Test-injectable extension bundle metadata so hidden XCTest runs exercise all 8 polls
+    /// even when the test host bundle does not embed `MarkdownPreview.appex` (H17-31).
+    var extensionInfoProviderForTesting: (() -> (executableURL: URL, version: String, build: String)?)?
 
     private var defaultsStore: UserDefaults { defaultsStoreForTesting ?? .standard }
 
@@ -150,11 +153,26 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             }
             return
         }
-        let extensionURL = Bundle.main.bundleURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
-        guard let bundle = Bundle(url: extensionURL), let executableURL = bundle.executableURL,
-              let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
-              let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String else {
-            finish(.setupFailed); return
+        let executableURL: URL
+        let version: String
+        let build: String
+        if let provider = extensionInfoProviderForTesting {
+            guard let info = provider() else {
+                finish(.setupFailed); return
+            }
+            executableURL = info.executableURL
+            version = info.version
+            build = info.build
+        } else {
+            let extensionURL = Bundle.main.bundleURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
+            guard let bundle = Bundle(url: extensionURL), let bundleExecutableURL = bundle.executableURL,
+                  let bundleVersion = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                  let bundleBuild = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String else {
+                finish(.setupFailed); return
+            }
+            executableURL = bundleExecutableURL
+            version = bundleVersion
+            build = bundleBuild
         }
         attempts += 1
         let startFormatter = DateFormatter()
@@ -196,9 +214,9 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                 } else if self.attempts >= 8 {
                     // Distinguish failed `log show` queries from a completed check with no matching marker (H9-42).
                     self.finish(self.completedQueryCount > 0 ? .unconfirmed : .evidenceUnavailable)
-                } else if self.window?.isVisible != true {
-                    self.cancelFromUserClose()
                 } else {
+                    // Do not equate hidden window visibility with user close; explicit window closure
+                    // is handled by `windowWillClose` + `generation` (H17-31).
                     self.poll()
                 }
             }

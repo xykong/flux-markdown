@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import WebKit
 
 final class DocumentFinderRevealTests: XCTestCase {
     func testRevealsExistingRegularFileInFinder() throws {
@@ -238,24 +239,85 @@ final class DocumentFinderRevealTests: XCTestCase {
         }
     }
 
+    @MainActor
     func testRevealInFinderIsWiredInMenuToolbarAndContextMenu() throws {
-        var root = URL(fileURLWithPath: #filePath)
-        while root.path != "/" && !FileManager.default.fileExists(atPath: root.appendingPathComponent("project.yml").path) {
-            root.deleteLastPathComponent()
+        // H17-41: Exercise actual ResizableWKWebView context menu target/action, rebinding,
+        // omission for untitled documents, and File menu command with a stubbed Finder boundary!
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-reveal-wiring-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer {
+            DocumentFinderReveal.activateFileViewerForTesting = nil
+            try? FileManager.default.removeItem(at: tempDir)
+        }
+        let docA = tempDir.appendingPathComponent("a.md")
+        let docB = tempDir.appendingPathComponent("b.md")
+        try "# A".write(to: docA, atomically: true, encoding: .utf8)
+        try "# B".write(to: docB, atomically: true, encoding: .utf8)
+
+        var revealedURLs: [URL] = []
+        DocumentFinderReveal.activateFileViewerForTesting = { urls in
+            revealedURLs.append(contentsOf: urls)
         }
 
-        let commandsSource = try String(contentsOf: root.appendingPathComponent("Sources/Markdown/DocumentPathCommands.swift"), encoding: .utf8)
-        let appSource = try String(contentsOf: root.appendingPathComponent("Sources/Markdown/MarkdownApp.swift"), encoding: .utf8)
-        let webViewSource = try String(contentsOf: root.appendingPathComponent("Sources/Markdown/MarkdownWebView.swift"), encoding: .utf8)
+        let webView = ResizableWKWebView(frame: NSRect(x: 0, y: 0, width: 400, height: 300), configuration: WKWebViewConfiguration())
+        let coordinator = MarkdownWebView.Coordinator()
+        MarkdownWebView.bindRevealInFinder(on: webView, coordinator: coordinator)
 
-        XCTAssertTrue(commandsSource.contains("Reveal in Finder"))
-        XCTAssertTrue(commandsSource.contains(".keyboardShortcut(\"r\", modifiers: [.command, .option])"))
-        XCTAssertTrue(commandsSource.contains("DocumentFinderReveal.revealWithFeedback"))
+        let dummyEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .rightMouseDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1.0
+        ))
+        let revealTitle = NSLocalizedString("Reveal in Finder", comment: "Context menu reveal in Finder item")
 
-        XCTAssertTrue(appSource.contains("Reveal in Finder (⌥⌘R)"))
-        XCTAssertTrue(appSource.contains("DocumentFinderReveal.revealWithFeedback"))
+        func invokeRevealMenuItem(on view: ResizableWKWebView) -> Bool {
+            let menu = NSMenu(title: "Context")
+            view.willOpenMenu(menu, with: dummyEvent)
+            guard let item = menu.items.first(where: { $0.title == revealTitle }),
+                  let target = item.target as? NSObject,
+                  let action = item.action else {
+                return false
+            }
+            target.perform(action, with: item)
+            return true
+        }
 
-        XCTAssertTrue(webViewSource.contains("Reveal in Finder"))
-        XCTAssertTrue(webViewSource.contains("revealInFinderHandler"))
+        // 1. Untitled document (nil URL) -> context menu MUST omit "Reveal in Finder"!
+        coordinator.currentFileURL = nil
+        XCTAssertFalse(invokeRevealMenuItem(on: webView), "Untitled document must omit Reveal in Finder from context menu")
+
+        // 2. Document A -> invoking the actual NSMenuItem target/action reveals docA!
+        coordinator.currentFileURL = docA
+        XCTAssertTrue(invokeRevealMenuItem(on: webView), "Saved document must expose Reveal in Finder menu item")
+        let deadlineA = Date().addingTimeInterval(2.0)
+        while revealedURLs.count < 1 && Date() < deadlineA {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(revealedURLs, [docA], "Context menu action must reveal docA")
+
+        // 3. Rebind to Document B -> invoking context menu reveals docB (not stale docA)!
+        coordinator.currentFileURL = docB
+        XCTAssertTrue(invokeRevealMenuItem(on: webView))
+        let deadlineB = Date().addingTimeInterval(2.0)
+        while revealedURLs.count < 2 && Date() < deadlineB {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(revealedURLs, [docA, docB], "Rebound context menu action must reveal docB")
+
+        // 4. Menu command action (`DocumentPathCommands.revealInFinder`) reaches the same Finder boundary!
+        DocumentPathCommands.revealInFinder(nil)
+        DocumentPathCommands.revealInFinder(docA)
+        let deadlineC = Date().addingTimeInterval(2.0)
+        while revealedURLs.count < 3 && Date() < deadlineC {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(revealedURLs, [docA, docB, docA], "Menu command Reveal in Finder must forward URL to Finder boundary")
     }
 }
