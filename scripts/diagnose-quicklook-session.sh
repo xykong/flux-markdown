@@ -551,9 +551,65 @@ capture(){
  self_pid=$(exec /bin/sh -c 'echo $PPID') || self_rc=$?
  if [ "$self_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
  [ -n "$self_pid" ] || self_pid="$$"
- # B14-15: Start ONE CLOCK_MONOTONIC capture budget BEFORE launching so ps queries subtract from it!
+ # B14-15 & B16-12: Start ONE CLOCK_MONOTONIC capture budget BEFORE launching AND run the child
+ # inside an owned process-group supervisor that stops & reaps -$cpid at the deadline even if ps fails!
  cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
- (ulimit -f 128;exec "$@") > "$raw/$name.txt" 2> "$raw/$name.stderr" & capture_pid=$!
+ /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+  my ($budget_ms, $out_file, $err_file, $timeout_marker, @cmd) = @ARGV;
+  my $stop_req = 0;
+  $SIG{TERM} = sub { $stop_req = 1; };
+  $SIG{INT}  = sub { $stop_req = 1; };
+  $SIG{HUP}  = sub { $stop_req = 1; };
+  my $cpid = fork();
+  exit 1 unless defined $cpid;
+  if ($cpid == 0) {
+   POSIX::setpgid(0, 0);
+   open(STDOUT, ">", $out_file) or exit 127;
+   open(STDERR, ">", $err_file) or exit 127;
+   exec("/bin/sh", "-c", "ulimit -f 128; exec \"\$@\"", "--", @cmd);
+   exit 127;
+  }
+  POSIX::setpgid($cpid, $cpid);
+  my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+  my ($reaped, $st, $timed_out) = (0, 0, 0);
+  while (!$reaped) {
+   my $wp = waitpid($cpid, WNOHANG);
+   if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
+   if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
+   if ($stop_req) { last; }
+   if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $timed_out = 1; last; }
+   sleep 0.02;
+  }
+  if (!$reaped) {
+   if ($timed_out && defined $timeout_marker && length($timeout_marker)) {
+    if (open(my $tf, ">", $timeout_marker)) { close($tf); }
+   }
+   kill("TERM", -$cpid); kill("TERM", $cpid);
+   my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+   while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
+    my $wp = waitpid($cpid, WNOHANG);
+    if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+    sleep 0.02;
+   }
+   if (!$reaped || kill(0, -$cpid)) {
+    kill("KILL", -$cpid); kill("KILL", $cpid);
+    my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+    while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+     my $wp = waitpid($cpid, WNOHANG);
+     if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+     sleep 0.02;
+    }
+   }
+   exit($timed_out ? 124 : 143);
+  }
+  if (kill(0, -$cpid)) {
+   kill("TERM", -$cpid);
+   my $gd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
+   while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $gd) { sleep 0.02; }
+   kill("KILL", -$cpid) if kill(0, -$cpid);
+  }
+  exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
+ ' -- "$cap_budget_ms" "$raw/$name.txt" "$raw/$name.stderr" "$raw/$name.timeout" "$@" </dev/null >/dev/null 2>&1 & capture_pid=$!
  capture_lstart=""
  rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
  if [ "$rem_ms" -gt 0 ]; then
@@ -596,15 +652,22 @@ capture(){
    unresolved_captures+=("${watchdog_pid}|${watchdog_lstart}|${self_pid}|watchdog-${name}")
   fi
  else
-  # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29, B14-15).
+  # Process identity unavailable: never signal an unverified PID, while the supervisor owns and
+  # reaps its child process group independently at the monotonic deadline (B7-29, B14-15, B16-12)!
   rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
-  wait_bounded_ms "$capture_pid" "$rem_ms" || :
+  wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1800 ))
+  wait_bounded_ms "$capture_pid" "$wait_ms" || :
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
    status=124
    wait_timed_out=1
    touch "$raw/$name.timeout"
    printf '%s identity-unverified-timeout=yes\n' "$name" >> "$health_file"
    unresolved_captures+=("${capture_pid}||${self_pid}|${name}")
+  elif [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+   status=124
+   wait_timed_out=1
+   touch "$raw/$name.timeout"
+   printf '%s identity-unverified-timeout=yes\n' "$name" >> "$health_file"
   else
    status="$WAIT_EXIT_CODE"
   fi

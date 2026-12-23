@@ -878,9 +878,73 @@ release_install_lock() {
     fi
 }
 
-# B14-10, B15-02, B15-11: Reconcile any interrupted forward-placement OR rollback transaction record
-# under the installer lock! Never unlink the journal when TARGET_APP is occupied by an unrecognized
-# foreign object; classify TARGET_APP against both backup_id and staged_id and validate the bundle first.
+write_rollback_txn_verified() {
+    local bundle_pending="$1"
+    local rereg_pending="$2"
+    local ql_prefs_pending="$3"
+    local ql_elec_pending="$4"
+    local bak_path="$5"
+    local bak_id="$6"
+    local rb_slot="$7"
+    local stg_id="$8"
+    local prefs_snap="$9"
+    local prefs_marker="${10}"
+    local elec_marker="${11}"
+    local owner_uid="${12}"
+    if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
+        return 1
+    fi
+    python3 - "$TXN_FILE" "$TARGET_APP" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
+        "$bundle_pending" "$rereg_pending" "$ql_prefs_pending" "$ql_elec_pending" \
+        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" <<'PY_RB_TXN'
+import json, os, sys, tempfile
+from pathlib import Path
+
+(
+    txn, target, bak, bak_id, rb_slot, stg_id,
+    bundle_p, rereg_p, prefs_p, elec_p,
+    prefs_snap, prefs_marker, elec_marker, owner_uid,
+) = sys.argv[1:15]
+payload = {
+    "phase": "rollback",
+    "target": target,
+    "backup": bak,
+    "backup_id": bak_id,
+    "rollback_slot": rb_slot,
+    "staged_id": stg_id,
+    "bundle_pending": bundle_p == "true",
+    "reregister_pending": rereg_p == "true",
+    "ql_prefs_pending": prefs_p == "true",
+    "ql_election_pending": elec_p == "true",
+    "ql_prefs_snapshot": prefs_snap,
+    "ql_prefs_write_marker": prefs_marker,
+    "ql_election_write_marker": elec_marker,
+    "user_uid": owner_uid,
+}
+p = Path(txn)
+fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+# Verify readback matches exact serialized rollback state before returning success (B16-02).
+readback = json.loads(p.read_text(encoding="utf-8"))
+if readback != payload:
+    raise SystemExit("rollback transaction readback mismatch")
+PY_RB_TXN
+}
+
+# B14-10, B15-02, B15-11, B16-03: Reconcile any interrupted forward-placement OR rollback transaction record
+# under the installer lock! Track bundle recovery, re-registration, and user Quick Look preference/election
+# rollback as separate pending steps; retire the record ONLY once every applicable step resolves!
 reconcile_interrupted_install_txn() {
     if [ ! -e "$TXN_FILE" ] && [ ! -L "$TXN_FILE" ]; then
         return 0
@@ -889,8 +953,9 @@ reconcile_interrupted_install_txn() {
         echo "❌ Invalid interrupted-install transaction record $TXN_FILE; resolve manually." >&2
         return 1
     fi
-    python3 - "$TXN_FILE" "$TARGET_APP" <<'PY_TXN_REC'
-import ctypes, json, os, plistlib, sys
+    local rec_exports=""
+    if ! rec_exports=$(python3 - "$TXN_FILE" "$TARGET_APP" <<'PY_TXN_REC'
+import ctypes, json, os, plistlib, shlex, sys, tempfile
 from pathlib import Path
 
 txn_path, target_app = Path(sys.argv[1]), sys.argv[2]
@@ -927,12 +992,28 @@ def is_valid_flux_bundle(path: str) -> bool:
     if not os.path.isdir(path) or os.path.islink(path):
         return False
     info_p = Path(path) / "Contents/Info.plist"
-    if not info_p.is_file() or os.path.islink(info_p):
+    if not info_p.is_file() or os.islink(info_p) if hasattr(os, "islink") else os.path.islink(info_p):
         return False
     try:
         return plistlib.loads(info_p.read_bytes()).get("CFBundleIdentifier") == "com.xykong.Markdown"
     except Exception:
         return False
+
+
+def persist_updated_txn(updated: dict) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(txn_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(updated, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, txn_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def verify_backup() -> None:
@@ -945,6 +1026,31 @@ def verify_backup() -> None:
         sys.exit(f"❌ Interrupted installation backup {bak} is not a valid FluxMarkdown bundle; retaining {txn_path}.")
 
 
+def emit_post_steps(record: dict) -> None:
+    has_post = any(
+        record.get(k) is True
+        for k in ("reregister_pending", "ql_prefs_pending", "ql_election_pending")
+    )
+    if not has_post:
+        txn_path.unlink(missing_ok=True)
+        print("TXN_HAS_POST_STEPS=false")
+        return
+    record["bundle_pending"] = False
+    persist_updated_txn(record)
+    print("TXN_HAS_POST_STEPS=true")
+    print(f"TXN_REREG_PENDING={'true' if record.get('reregister_pending') else 'false'}")
+    print(f"TXN_QL_PREFS_PENDING={'true' if record.get('ql_prefs_pending') else 'false'}")
+    print(f"TXN_QL_ELEC_PENDING={'true' if record.get('ql_election_pending') else 'false'}")
+    print(f"TXN_QL_PREFS_SNAP={shlex.quote(str(record.get('ql_prefs_snapshot') or ''))}")
+    print(f"TXN_QL_PREFS_MARKER={shlex.quote(str(record.get('ql_prefs_write_marker') or ''))}")
+    print(f"TXN_QL_ELEC_MARKER={shlex.quote(str(record.get('ql_election_write_marker') or ''))}")
+    print(f"TXN_OWNER_UID={shlex.quote(str(record.get('user_uid') or ''))}")
+    print(f"TXN_ROLLBACK_SLOT={shlex.quote(str(record.get('rollback_slot') or ''))}")
+    print(f"TXN_BACKUP_PATH={shlex.quote(bak)}")
+    print(f"TXN_BACKUP_ID={shlex.quote(bak_id)}")
+    print(f"TXN_STAGED_ID={shlex.quote(staged_id)}")
+
+
 if not os.path.lexists(target_app):
     verify_backup()
     rc = libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_app), RENAME_EXCL)
@@ -953,8 +1059,8 @@ if not os.path.lexists(target_app):
         sys.exit(f"❌ Failed to restore interrupted installation backup {bak} -> {target_app} ({os.strerror(err)}); retaining {txn_path}.")
     if dev_ino(target_app) != bak_id:
         sys.exit(f"❌ Restored {target_app} identity mismatch after recovery; retaining {txn_path}.")
-    txn_path.unlink(missing_ok=True)
     sys.stderr.write(f"ℹ️  Recovered previous FluxMarkdown bundle from interrupted {phase} transaction.\n")
+    emit_post_steps(rec)
     raise SystemExit(0)
 
 # B15-11: Target exists — positively classify its dev:ino against backup_id / staged_id and validate
@@ -962,15 +1068,15 @@ if not os.path.lexists(target_app):
 cur_target_id = dev_ino(target_app)
 if phase == "rollback":
     if cur_target_id == bak_id and is_valid_flux_bundle(target_app):
-        txn_path.unlink(missing_ok=True)
+        emit_post_steps(rec)
         raise SystemExit(0)
     if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
         verify_backup()
         if os.environ.get("FLUX_TEST_DISABLE_RENAME_SWAP") != "1":
             if libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_app), RENAME_SWAP) == 0:
                 if dev_ino(target_app) == bak_id:
-                    txn_path.unlink(missing_ok=True)
                     sys.stderr.write("ℹ️  Completed interrupted rollback atomically via RENAME_SWAP.\n")
+                    emit_post_steps(rec)
                     raise SystemExit(0)
         # Fallback two-step recovery during rollback reconciliation
         rb_slot = rec.get("rollback_slot") or (os.path.join(os.path.dirname(bak), "rollback-recovered.app"))
@@ -986,8 +1092,9 @@ if phase == "rollback":
             sys.exit(f"❌ Could not restore verified backup {bak} -> {target_app} ({os.strerror(err)}); retaining {txn_path}.")
         if dev_ino(target_app) != bak_id:
             sys.exit(f"❌ Restored {target_app} identity mismatch during rollback recovery; retaining {txn_path}.")
-        txn_path.unlink(missing_ok=True)
+        rec["rollback_slot"] = rb_slot
         sys.stderr.write("ℹ️  Recovered previous FluxMarkdown bundle from interrupted rollback.\n")
+        emit_post_steps(rec)
         raise SystemExit(0)
     sys.exit(
         f"❌ Foreign or unrecognized object occupies {target_app} (id={cur_target_id or 'unknown'}) while interrupted rollback backup "
@@ -997,9 +1104,11 @@ if phase == "rollback":
 # Forward install phase: retire ONLY if target matches either recorded valid bundle identity!
 if cur_target_id == bak_id and is_valid_flux_bundle(target_app):
     txn_path.unlink(missing_ok=True)
+    print("TXN_HAS_POST_STEPS=false")
     raise SystemExit(0)
 if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
     txn_path.unlink(missing_ok=True)
+    print("TXN_HAS_POST_STEPS=false")
     raise SystemExit(0)
 
 sys.exit(
@@ -1007,6 +1116,106 @@ sys.exit(
     f"{bak} (id={bak_id}) is pending; retaining {txn_path} and backup untouched. Remove the obstruction and retry."
 )
 PY_TXN_REC
+    ); then
+        return 1
+    fi
+
+    local TXN_HAS_POST_STEPS=false
+    local TXN_REREG_PENDING=false
+    local TXN_QL_PREFS_PENDING=false
+    local TXN_QL_ELEC_PENDING=false
+    local TXN_QL_PREFS_SNAP=""
+    local TXN_QL_PREFS_MARKER=""
+    local TXN_QL_ELEC_MARKER=""
+    local TXN_OWNER_UID=""
+    local TXN_ROLLBACK_SLOT=""
+    local TXN_BACKUP_PATH=""
+    local TXN_BACKUP_ID=""
+    local TXN_STAGED_ID=""
+    eval "$rec_exports"
+
+    if [ "$TXN_HAS_POST_STEPS" != "true" ]; then
+        return 0
+    fi
+
+    # B16-03: Reconcile pending re-registration and original user Quick Look preference/election
+    # journals BEFORE snapshotting preferences for the new installation attempt!
+    local cur_uid
+    cur_uid=$(id -u)
+    local all_post_ok=true
+
+    if [ -n "$TXN_ROLLBACK_SLOT" ] && { [ -e "$TXN_ROLLBACK_SLOT" ] || [ -L "$TXN_ROLLBACK_SLOT" ]; }; then
+        rm -rf "$TXN_ROLLBACK_SLOT" || true
+    fi
+
+    if [ "$TXN_REREG_PENDING" = "true" ]; then
+        if [ -d "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" ]; then
+            local rec_tmp
+            rec_tmp=$(mktemp -d "${TMPDIR:-/tmp}/flux-txn-rec.XXXXXX")
+            local ls_rc=0 pk_rc=0
+            run_bounded_cmd "$rec_tmp/rereg-ls.out" "$LSREGISTER_BIN" -f "$TARGET_APP" || ls_rc=$?
+            if [ "$ls_rc" -eq 0 ]; then
+                run_bounded_cmd "$rec_tmp/rereg-pk.out" "$PLUGINKIT_BIN" -a "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" || pk_rc=$?
+            fi
+            rm -rf "$rec_tmp" || true
+            if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
+                TXN_REREG_PENDING=false
+            else
+                all_post_ok=false
+                echo "❌ Interrupted rollback re-registration failed (ls=$ls_rc, pk=$pk_rc); retaining $TXN_FILE." >&2
+            fi
+        else
+            TXN_REREG_PENDING=false
+        fi
+    fi
+
+    if [ "$TXN_QL_PREFS_PENDING" = "true" ]; then
+        if [ -n "$TXN_OWNER_UID" ] && [ "$TXN_OWNER_UID" != "$cur_uid" ]; then
+            all_post_ok=false
+            echo "❌ Interrupted rollback Quick Look preference journal belongs to uid=$TXN_OWNER_UID (current uid=$cur_uid); retaining $TXN_FILE." >&2
+        elif [ -n "$TXN_QL_PREFS_SNAP" ] && [ -f "$TXN_QL_PREFS_SNAP" ] && [ -n "$TXN_QL_PREFS_MARKER" ] && [ -f "$TXN_QL_PREFS_MARKER" ]; then
+            local rec_prefs_rc=0
+            restore_ql_keys "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" || rec_prefs_rc=$?
+            if [ "$rec_prefs_rc" -eq 0 ]; then
+                TXN_QL_PREFS_PENDING=false
+            else
+                all_post_ok=false
+                echo "❌ Interrupted rollback Quick Look preference restoration failed (rc=$rec_prefs_rc); retaining $TXN_FILE and $TXN_QL_PREFS_MARKER." >&2
+            fi
+        else
+            all_post_ok=false
+            echo "❌ Interrupted rollback Quick Look preference journal missing ($TXN_QL_PREFS_MARKER); retaining $TXN_FILE." >&2
+        fi
+    fi
+
+    if [ "$TXN_QL_ELEC_PENDING" = "true" ]; then
+        if [ -n "$TXN_OWNER_UID" ] && [ "$TXN_OWNER_UID" != "$cur_uid" ]; then
+            all_post_ok=false
+            echo "❌ Interrupted rollback Quick Look election journal belongs to uid=$TXN_OWNER_UID (current uid=$cur_uid); retaining $TXN_FILE." >&2
+        elif [ -n "$TXN_QL_ELEC_MARKER" ] && [ -f "$TXN_QL_ELEC_MARKER" ]; then
+            local rec_elec_rc=0
+            restore_ql_election "$TXN_QL_ELEC_MARKER" || rec_elec_rc=$?
+            if [ "$rec_elec_rc" -eq 0 ]; then
+                TXN_QL_ELEC_PENDING=false
+            else
+                all_post_ok=false
+                echo "❌ Interrupted rollback Quick Look election restoration failed (rc=$rec_elec_rc); retaining $TXN_FILE and $TXN_QL_ELEC_MARKER." >&2
+            fi
+        else
+            all_post_ok=false
+            echo "❌ Interrupted rollback Quick Look election journal missing ($TXN_QL_ELEC_MARKER); retaining $TXN_FILE." >&2
+        fi
+    fi
+
+    if [ "$all_post_ok" = true ] && [ "$TXN_REREG_PENDING" = "false" ] && [ "$TXN_QL_PREFS_PENDING" = "false" ] && [ "$TXN_QL_ELEC_PENDING" = "false" ]; then
+        rm -f "$TXN_FILE" || true
+        echo "ℹ️  Completed interrupted rollback re-registration and Quick Look preference recovery." >&2
+        return 0
+    fi
+    write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
+        "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
+        "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" || true
+    return 1
 }
 
 snapshot_ql_keys() {
@@ -1356,7 +1565,32 @@ cleanup() {
                             has_prev_backup=true
                         fi
                     fi
+                    local rb_prefs_pending=false
+                    local rb_elec_pending=false
+                    local rb_rereg_pending=false
+                    local rb_uid
+                    rb_uid=$(id -u)
+                    if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
+                        rb_prefs_pending=true
+                    fi
+                    if [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
+                        rb_elec_pending=true
+                    fi
+                    if [ "$has_prev_backup" = true ] && [ -d "$STAGE_DIR/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                        rb_rereg_pending=true
+                    fi
+                    local rb_txn_active=false
+                    local rb_backup_path="$STAGE_DIR/previous.app"
+                    local rb_slot="$STAGE_DIR/rollback-target.app"
+
                     if [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
+                        if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
+                            if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
+                                "$rb_backup_path" "$prev_bak_id" "$rb_slot" "$STAGED_OBJECT_ID" \
+                                "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid"; then
+                                rb_txn_active=true
+                            fi
+                        fi
                         if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" "$prev_bak_id" "$STAGED_OBJECT_ID" <<'PY_ROLLBACK_SWAP'
 import ctypes, os, sys
 prev_p, target_p, expected_prev, expected_staged = sys.argv[1:5]
@@ -1373,7 +1607,14 @@ if f"{st_t.st_dev}:{st_t.st_ino}" != expected_prev or f"{st_p.st_dev}:{st_p.st_i
 PY_ROLLBACK_SWAP
                         then
                             restored_by_swap=true
-                            rm -f "$TXN_FILE" || true
+                            if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
+                                write_rollback_txn_verified "false" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
+                                    "$rb_backup_path" "$prev_bak_id" "$rb_slot" "$STAGED_OBJECT_ID" \
+                                    "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" && rb_txn_active=true || true
+                            else
+                                rm -f "$TXN_FILE" || true
+                                rb_txn_active=false
+                            fi
                             if ! rm -rf "$STAGE_DIR/previous.app"; then
                                 keep_stage=true
                                 echo "⚠️  Previous $TARGET_APP restored atomically, but failed to remove failed staged bundle at $STAGE_DIR/previous.app" >&2
@@ -1381,34 +1622,22 @@ PY_ROLLBACK_SWAP
                         fi
                     fi
                     if [ "$restored_by_swap" != true ]; then
-                        local rollback_slot="$STAGE_DIR/rollback-target.app"
+                        local rollback_slot="$rb_slot"
+                        local allow_fallback_isolate=true
                         if [ "$has_prev_backup" = true ]; then
-                            python3 - "$TXN_FILE" "$TARGET_APP" "$STAGE_DIR/previous.app" "$prev_bak_id" "$rollback_slot" "$STAGED_OBJECT_ID" <<'PY_RB_TXN' || true
-import json, os, sys, tempfile
-from pathlib import Path
-txn, target, bak, bak_id, rb_slot, stg_id = sys.argv[1:7]
-p = Path(txn)
-fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({
-            "phase": "rollback",
-            "target": target,
-            "backup": bak,
-            "backup_id": bak_id,
-            "rollback_slot": rb_slot,
-            "staged_id": stg_id,
-        }, sort_keys=True) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, p)
-except BaseException:
-    try: os.unlink(tmp)
-    except OSError: pass
-    raise
-PY_RB_TXN
+                            # B16-02: Require verified rollback-phase TXN write BEFORE moving TARGET_APP on fallback volumes!
+                            if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
+                                "$rb_backup_path" "$prev_bak_id" "$rollback_slot" "$STAGED_OBJECT_ID" \
+                                "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid"; then
+                                rb_txn_active=true
+                            else
+                                allow_fallback_isolate=false
+                                keep_stage=true
+                                can_restore_previous=false
+                                echo "❌ Could not persist rollback recovery journal $TXN_FILE before moving $TARGET_APP; leaving installed bundle at $TARGET_APP and previous backup preserved at $STAGE_DIR/previous.app" >&2
+                            fi
                         fi
-                        if python3 - "$TARGET_APP" "$rollback_slot" <<'PY_STAGE_ROLLBACK'
+                        if [ "$allow_fallback_isolate" = true ] && python3 - "$TARGET_APP" "$rollback_slot" <<'PY_STAGE_ROLLBACK'
 import ctypes, os, sys
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
@@ -1440,12 +1669,13 @@ if rc != 0:
 PY_RESTORE_INTERVENING
                                 then
                                     rm -f "$TXN_FILE" || true
+                                    rb_txn_active=false
                                     echo "⚠️  $TARGET_APP ownership changed before rollback deletion ($moved_id != $STAGED_OBJECT_ID); restored intervening directory untouched and preserving backup at $STAGE_DIR/previous.app" >&2
                                 else
                                     echo "⚠️  $TARGET_APP ownership changed before rollback deletion ($moved_id != $STAGED_OBJECT_ID); preserved intervening directory at $rollback_slot and backup at $STAGE_DIR/previous.app" >&2
                                 fi
                             fi
-                        elif [ "$PLACED" = true ]; then
+                        elif [ "$allow_fallback_isolate" = true ] && [ "$PLACED" = true ]; then
                             keep_stage=true
                             can_restore_previous=false
                             echo "⚠️  Could not isolate $TARGET_APP into private rollback slot; leaving current target untouched and preserving backup at $STAGE_DIR/previous.app" >&2
@@ -1477,7 +1707,14 @@ PY_RESTORE_EXCL
                     then
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
                         if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
-                            rm -f "$TXN_FILE" || true
+                            if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
+                                write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                                    "$STAGE_DIR/previous.app" "$prev_id" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                                    "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$(id -u)" && rb_txn_active=true || true
+                            else
+                                rm -f "$TXN_FILE" || true
+                                rb_txn_active=false
+                            fi
                             previous_restored_on_disk=true
                         else
                             keep_stage=true
@@ -1529,6 +1766,7 @@ PY_RESTORE_EXCL
                     fi
                 fi
                 if [ "$rereg_ok" = true ]; then
+                    rb_rereg_pending=false
                     echo "⚠️  Installation failed; previous $TARGET_APP restored and re-registered." >&2
                 else
                     echo "⚠️  Installation failed; previous $TARGET_APP restored on disk, but re-registration recovery was incomplete (see warnings above)." >&2
@@ -1541,7 +1779,9 @@ PY_RESTORE_EXCL
             else
                 if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
                     restore_ql_keys "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" || ql_keys_rc=$?
-                    if [ "$ql_keys_rc" -eq 125 ]; then
+                    if [ "$ql_keys_rc" -eq 0 ]; then
+                        rb_prefs_pending=false
+                    elif [ "$ql_keys_rc" -eq 125 ]; then
                         UNRESOLVED_CHILD_OWNERSHIP=true
                         keep_stage=true
                         echo "⚠️  Quick Look preference rollback left unresolved child ownership; skipping further writes and preserving snapshot at $QL_PREFS_SNAPSHOT" >&2
@@ -1553,7 +1793,9 @@ PY_RESTORE_EXCL
                 if [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ] && [ "$ql_keys_rc" -ne 125 ] && [ -n "$QL_ELECTION_WRITE_MARKER" ] && [ -f "$QL_ELECTION_WRITE_MARKER" ]; then
                     local ql_elec_rc=0
                     restore_ql_election "$QL_ELECTION_WRITE_MARKER" || ql_elec_rc=$?
-                    if [ "$ql_elec_rc" -eq 125 ]; then
+                    if [ "$ql_elec_rc" -eq 0 ]; then
+                        rb_elec_pending=false
+                    elif [ "$ql_elec_rc" -eq 125 ]; then
                         UNRESOLVED_CHILD_OWNERSHIP=true
                         keep_stage=true
                         echo "⚠️  Quick Look extension election rollback left unresolved child ownership; journal preserved at $QL_ELECTION_WRITE_MARKER" >&2
@@ -1561,6 +1803,17 @@ PY_RESTORE_EXCL
                         keep_stage=true
                         echo "⚠️  Quick Look extension election rollback failed; journal preserved at $QL_ELECTION_WRITE_MARKER" >&2
                     fi
+                fi
+            fi
+            if [ "${rb_txn_active:-false}" = true ]; then
+                if [ "$previous_restored_on_disk" = true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ]; then
+                    rm -f "$TXN_FILE" || true
+                else
+                    keep_stage=true
+                    write_rollback_txn_verified "$( [ "$previous_restored_on_disk" = true ] && echo false || echo true )" \
+                        "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                        "$STAGE_DIR/previous.app" "${prev_bak_id:-}" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                        "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$(id -u)" || true
                 fi
             fi
         fi

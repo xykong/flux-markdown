@@ -842,7 +842,7 @@ raise SystemExit(99)
         p203_bin.mkdir()
         (p203_bin / 'git').write_text(
             f'#!/bin/bash\n'
-            f'if [ "$1" = "ls-remote" ]; then\n'
+            f'if [ "$1" = "ls-remote" ] && [ "$2" = "--tags" ]; then\n'
             f'  if [ -f "{mutated_flag}.seen1" ]; then\n'
             f'    python3 -c "import json,pathlib; p=pathlib.Path({str(self.root / "mock_release_state.json")!r}); d=json.loads(p.read_text()); d[\'tag_name\']=\'v9.9.9\'; d[\'body\']=\'tampered\'; p.write_text(json.dumps(d))"\n'
             f'  else\n'

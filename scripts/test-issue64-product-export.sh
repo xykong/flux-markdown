@@ -7,6 +7,33 @@ if [[ $# -ne 2 ]]; then
 fi
 ISSUE64_APP="$1"
 ISSUE64_EXPORT="$2"
+# B16-23: Reject an unignored in-tree output directory upfront BEFORE creating it or running exports,
+# so the harness never mistakes its own newly created evidence directory for a checkout change!
+python3 - "$PROJECT_ROOT" "$ISSUE64_EXPORT" <<'PY_CHK_OUT'
+import os, subprocess, sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1]).resolve()
+raw_out = Path(sys.argv[2])
+abs_out = raw_out.resolve() if raw_out.is_absolute() else (Path.cwd() / raw_out).resolve()
+try:
+    rel = abs_out.relative_to(repo_root)
+except ValueError:
+    raise SystemExit(0)
+# Inside repo checkout: permit ONLY if git ignores the target directory (e.g. build/ or output/)!
+chk = subprocess.run(
+    ['git', '-C', str(repo_root), 'check-ignore', '-q', '--no-index', str(rel)],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+if chk.returncode != 0:
+    sys.stderr.write(
+        f"❌ Output directory '{sys.argv[2]}' is inside the repository checkout ({rel}) and is not gitignored; "
+        f"writing evidence there would alter git status.\n"
+        f"   Choose a directory outside the checkout (e.g. /tmp/issue64-product-export) or under a gitignored path such as build/.\n"
+    )
+    raise SystemExit(2)
+PY_CHK_OUT
 mkdir "$ISSUE64_EXPORT"
 ISSUE64_EXPORT=$(cd "$ISSUE64_EXPORT" && pwd)
 SNAPSHOT_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-issue64-candidate.XXXXXX")

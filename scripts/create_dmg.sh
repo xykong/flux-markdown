@@ -336,7 +336,12 @@ PY_PRE_ATTACH_DMG
 
 echo "🔐 Verifying release entitlements and packaged contents on staged DMG (single mount)..."
 VERIFY_MOUNT=$(umask 077 && mktemp -d)
-hdiutil attach "$TMP_DMG" -mountpoint "$VERIFY_MOUNT" -nobrowse -readonly -quiet
+ATTACH_RC=0
+_run_bounded_hdiutil "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" hdiutil attach "$TMP_DMG" -mountpoint "$VERIFY_MOUNT" -nobrowse -readonly -quiet || ATTACH_RC=$?
+if [ "$ATTACH_RC" -ne 0 ]; then
+    echo "❌ Failed to attach staged DMG for verification (rc=$ATTACH_RC); preserving staged image at $TMP_DMG" >&2
+    exit "$ATTACH_RC"
+fi
 ./scripts/verify-release-entitlements.sh --expected-version "$EXPECTED_VERSION" "$VERIFY_MOUNT/$APP_BUNDLE"
 
 if [ -n "$PACKAGE_COMMIT" ]; then

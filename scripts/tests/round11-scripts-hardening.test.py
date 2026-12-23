@@ -1084,6 +1084,7 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             (shims / 'gh').write_text(
                 f'#!/bin/bash\n'
                 f'if [ "$1" = "api" ] && [ "$2" = "user" ]; then echo "testuser"; exit 0; fi\n'
+                f'if [ "$1" = "api" ] && [[ "$*" == *"repos/Homebrew/homebrew-cask/pulls"* ]]; then echo "[]"; exit 0; fi\n'
                 f'if [ "$1" = "repo" ] && [ "$2" = "view" ]; then exit 0; fi\n'
                 f'if [ "$1" = "repo" ] && [ "$2" = "clone" ]; then git clone "{fork_bare}" "$4"; exit 0; fi\n'
                 f'if [ "$1" = "pr" ] && [ "$2" = "list" ]; then echo "[]"; exit 0; fi\n'

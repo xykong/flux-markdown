@@ -472,7 +472,7 @@ JXA_ELEC
         return 0
     elif [ "$ledger_election" = "corrupt" ] || [ "$ledger_election" = "unknown" ]; then
         printf 'Warning: Quick Look election rollback state is %s; preserving evidence without blindly changing user election.\n' "$ledger_election" >&2
-        return 1
+        return 2
     fi
     local expected_prior="" undo_flag=""
     case "$ledger_election" in
@@ -680,9 +680,57 @@ release_lock() {
     fi
 }
 
-# B14-10, B15-02, B15-11: Reconcile any interrupted forward-placement OR rollback transaction record
-# under the installer lock! Never unlink the journal when target is occupied by a foreign object;
-# classify target against both backup_id and staged_id and validate the bundle before retiring!
+write_rollback_txn_verified() {
+    local bundle_p="$1"
+    local rereg_p="$2"
+    local ql_prefs_p="$3"
+    local ql_elec_p="$4"
+    local bak_path="$5"
+    local bak_id="$6"
+    local rb_slot="$7"
+    local stg_id="$8"
+    local ql_work="$9"
+    local ql_ledger="${10}"
+    local owner_uid="${11}"
+    if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
+        return 1
+    fi
+    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+        my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id, $bp, $rp, $pp, $ep, $qw, $ql, $uid) = @ARGV;
+        my $tmp = "$txn.tmp.$$";
+        my $obj = {
+            phase => "rollback",
+            target => $target,
+            backup => $backup,
+            backup_id => $bak_id,
+            rollback_slot => $rb_slot,
+            staged_id => $stg_id,
+            bundle_pending => ($bp eq "true" ? JSON::PP::true : JSON::PP::false),
+            reregister_pending => ($rp eq "true" ? JSON::PP::true : JSON::PP::false),
+            ql_prefs_pending => ($pp eq "true" ? JSON::PP::true : JSON::PP::false),
+            ql_election_pending => ($ep eq "true" ? JSON::PP::true : JSON::PP::false),
+            ql_work_dir => $qw,
+            ql_change_ledger => $ql,
+            user_uid => $uid,
+        };
+        my $json = JSON::PP->new->canonical->encode($obj);
+        open(my $fh, ">", $tmp) or die "txn open failed: $!\n";
+        print $fh "$json\n" or die "txn write failed: $!\n";
+        $fh->flush() and defined($fh->sync()) or die "txn fsync failed: $!\n";
+        close($fh) or die "txn close failed: $!\n";
+        rename($tmp, $txn) or do { unlink($tmp); die "txn rename failed: $!\n"; };
+        open(my $rfh, "<", $txn) or die "txn readback open failed: $!\n";
+        my $rb = do { local $/; <$rfh> };
+        close($rfh);
+        $rb =~ s/\r?\n\z// if defined $rb;
+        die "txn readback mismatch\n" unless defined($rb) && $rb eq $json;
+    ' -- "$txn_file" "$target" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
+         "$bundle_p" "$rereg_p" "$ql_prefs_p" "$ql_elec_p" "$ql_work" "$ql_ledger" "$owner_uid" 2>/dev/null
+}
+
+# B14-10, B15-02, B15-11, B16-03: Reconcile any interrupted forward-placement OR rollback transaction record
+# under the installer lock! Track bundle recovery, re-registration, and user Quick Look preference/election
+# recovery separately; retire the record ONLY once every applicable step resolves!
 reconcile_interrupted_install_txn() {
     if [ ! -e "$txn_file" ] && [ ! -L "$txn_file" ]; then
         return 0
@@ -704,7 +752,13 @@ function run(argv) {
     if (phase !== 'install' && phase !== 'rollback') return 'CORRUPT';
     var stagedId = (typeof j.staged_id === 'string') ? j.staged_id : '';
     var rbSlot = (typeof j.rollback_slot === 'string') ? j.rollback_slot : '';
-    return [j.target, j.backup, j.backup_id, phase, stagedId, rbSlot].join('\t');
+    var reregP = (j.reregister_pending === true) ? 'true' : 'false';
+    var prefsP = (j.ql_prefs_pending === true) ? 'true' : 'false';
+    var elecP = (j.ql_election_pending === true) ? 'true' : 'false';
+    var qlWork = (typeof j.ql_work_dir === 'string') ? j.ql_work_dir : '';
+    var qlLedger = (typeof j.ql_change_ledger === 'string') ? j.ql_change_ledger : '';
+    var uid = (typeof j.user_uid === 'string') ? j.user_uid : '';
+    return [j.target, j.backup, j.backup_id, phase, stagedId, rbSlot, reregP, prefsP, elecP, qlWork, qlLedger, uid].join('\x1f');
 }
 JXA_TXN
     )
@@ -713,11 +767,14 @@ JXA_TXN
         return 1
     fi
     local rec_target="" rec_backup="" rec_backup_id="" rec_phase="" rec_staged_id="" rec_rb_slot=""
-    IFS=$'\t' read -r rec_target rec_backup rec_backup_id rec_phase rec_staged_id rec_rb_slot <<< "$txn_fields"
+    local rec_rereg_p="false" rec_prefs_p="false" rec_elec_p="false" rec_ql_work="" rec_ql_ledger="" rec_uid=""
+    IFS=$'\x1f' read -r rec_target rec_backup rec_backup_id rec_phase rec_staged_id rec_rb_slot rec_rereg_p rec_prefs_p rec_elec_p rec_ql_work rec_ql_ledger rec_uid <<< "$txn_fields"
     if [ "$rec_target" != "$target" ]; then
         printf 'Interrupted-install transaction target mismatch (%s != %s); inspect manually.\n' "$rec_target" "$target" >&2
         return 1
     fi
+
+    local bundle_ok=false
     if [ ! -e "$target" ] && [ ! -L "$target" ]; then
         if [ -d "$rec_backup" ] && [ ! -L "$rec_backup" ]; then
             local cur_bak_id=""
@@ -735,49 +792,47 @@ JXA_TXN_RESTORE
                     local restored_chk_id=""
                     restored_chk_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
                     if [ "$restored_chk_id" = "$rec_backup_id" ]; then
-                        rm -f "$txn_file" || true
+                        bundle_ok=true
                         printf 'Recovered previous FluxMarkdown bundle from interrupted %s transaction.\n' "$rec_phase" >&2
-                        return 0
                     fi
                 fi
             fi
         fi
-        printf 'Interrupted %s left %s missing and backup %s could not be verified/restored; retaining %s.\n' "$rec_phase" "$target" "$rec_backup" "$txn_file" >&2
-        return 1
-    fi
-
-    # B15-11: Target exists — classify its dev:ino against recorded backup_id / staged_id and validate!
-    local cur_target_id=""
-    cur_target_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
-    if [ "$rec_phase" = "rollback" ]; then
-        if [ -n "$cur_target_id" ] && [ "$cur_target_id" = "$rec_backup_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
-            rm -f "$txn_file" || true
-            return 0
+        if [ "$bundle_ok" != true ]; then
+            printf 'Interrupted %s left %s missing and backup %s could not be verified/restored; retaining %s.\n' "$rec_phase" "$target" "$rec_backup" "$txn_file" >&2
+            return 1
         fi
-        if [ -n "$rec_staged_id" ] && [ "$cur_target_id" = "$rec_staged_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
-            if [ -d "$rec_backup" ] && [ ! -L "$rec_backup" ]; then
-                local cur_bak_id=""
-                cur_bak_id=$(/usr/bin/stat -f '%d:%i' "$rec_backup" 2>/dev/null || true)
-                if [ "$cur_bak_id" = "$rec_backup_id" ] && validate_flux_bundle_at_path "$rec_backup"; then
-                    if [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
-                        if /usr/bin/osascript -l JavaScript - "$rec_backup" "$target" <<'JXA_TXN_RB_SWAP' >/dev/null 2>&1
+    else
+        # B15-11: Target exists — classify its dev:ino against recorded backup_id / staged_id and validate!
+        local cur_target_id=""
+        cur_target_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+        if [ "$rec_phase" = "rollback" ]; then
+            if [ -n "$cur_target_id" ] && [ "$cur_target_id" = "$rec_backup_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+                bundle_ok=true
+            elif [ -n "$rec_staged_id" ] && [ "$cur_target_id" = "$rec_staged_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+                if [ -d "$rec_backup" ] && [ ! -L "$rec_backup" ]; then
+                    local cur_bak_id=""
+                    cur_bak_id=$(/usr/bin/stat -f '%d:%i' "$rec_backup" 2>/dev/null || true)
+                    if [ "$cur_bak_id" = "$rec_backup_id" ] && validate_flux_bundle_at_path "$rec_backup"; then
+                        if [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
+                            if /usr/bin/osascript -l JavaScript - "$rec_backup" "$target" <<'JXA_TXN_RB_SWAP' >/dev/null 2>&1
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) { if ($.renameatx_np(-2, argv[0], -2, argv[1], 2) !== 0) $.exit(1); }
 JXA_TXN_RB_SWAP
-                        then
-                            if [ "$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)" = "$rec_backup_id" ]; then
-                                rm -f "$txn_file" || true
-                                printf 'Completed interrupted rollback atomically via RENAME_SWAP.\n' >&2
-                                return 0
+                            then
+                                if [ "$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)" = "$rec_backup_id" ]; then
+                                    bundle_ok=true
+                                    printf 'Completed interrupted rollback atomically via RENAME_SWAP.\n' >&2
+                                fi
                             fi
                         fi
-                    fi
-                    local fb_slot="${rec_rb_slot:-$(/usr/bin/dirname "$rec_backup")/rollback-recovered.app}"
-                    if [ -e "$fb_slot" ] || [ -L "$fb_slot" ]; then
-                        fb_slot="$(/usr/bin/dirname "$rec_backup")/rollback-recovered-$$.app"
-                    fi
-                    if /usr/bin/osascript -l JavaScript - "$target" "$fb_slot" "$rec_backup" <<'JXA_TXN_RB_FB' >/dev/null 2>&1
+                        if [ "$bundle_ok" != true ]; then
+                            local fb_slot="${rec_rb_slot:-$(/usr/bin/dirname "$rec_backup")/rollback-recovered.app}"
+                            if [ -e "$fb_slot" ] || [ -L "$fb_slot" ]; then
+                                fb_slot="$(/usr/bin/dirname "$rec_backup")/rollback-recovered-$$.app"
+                            fi
+                            if /usr/bin/osascript -l JavaScript - "$target" "$fb_slot" "$rec_backup" <<'JXA_TXN_RB_FB' >/dev/null 2>&1
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) {
@@ -785,29 +840,121 @@ function run(argv) {
     if ($.renameatx_np(-2, argv[2], -2, argv[0], 4) !== 0) $.exit(2);
 }
 JXA_TXN_RB_FB
-                    then
-                        if [ "$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)" = "$rec_backup_id" ]; then
-                            rm -f "$txn_file" || true
-                            printf 'Recovered previous FluxMarkdown bundle from interrupted rollback.\n' >&2
-                            return 0
+                            then
+                                if [ "$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)" = "$rec_backup_id" ]; then
+                                    rec_rb_slot="$fb_slot"
+                                    bundle_ok=true
+                                    printf 'Recovered previous FluxMarkdown bundle from interrupted rollback.\n' >&2
+                                fi
+                            fi
                         fi
                     fi
                 fi
             fi
+            if [ "$bundle_ok" != true ]; then
+                printf 'Foreign or unrecognized object occupies %s (id=%s) while interrupted rollback backup %s (id=%s) is pending; retaining %s and backup untouched.\n' "$target" "${cur_target_id:-unknown}" "$rec_backup" "$rec_backup_id" "$txn_file" >&2
+                return 1
+            fi
+        else
+            if [ -n "$cur_target_id" ] && [ "$cur_target_id" = "$rec_backup_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+                rm -f "$txn_file" || true
+                return 0
+            fi
+            if [ -n "$rec_staged_id" ] && [ "$cur_target_id" = "$rec_staged_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+                rm -f "$txn_file" || true
+                return 0
+            fi
+            printf 'Foreign or unrecognized object occupies %s (id=%s) while interrupted installation backup %s (id=%s) is pending; retaining %s and backup untouched. Remove the obstruction and retry.\n' "$target" "${cur_target_id:-unknown}" "$rec_backup" "$rec_backup_id" "$txn_file" >&2
+            return 1
         fi
-        printf 'Foreign or unrecognized object occupies %s (id=%s) while interrupted rollback backup %s (id=%s) is pending; retaining %s and backup untouched.\n' "$target" "${cur_target_id:-unknown}" "$rec_backup" "$rec_backup_id" "$txn_file" >&2
-        return 1
     fi
 
-    if [ -n "$cur_target_id" ] && [ "$cur_target_id" = "$rec_backup_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+    if [ "$rec_rereg_p" != "true" ] && [ "$rec_prefs_p" != "true" ] && [ "$rec_elec_p" != "true" ]; then
         rm -f "$txn_file" || true
         return 0
     fi
-    if [ -n "$rec_staged_id" ] && [ "$cur_target_id" = "$rec_staged_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+
+    # B16-03: Persist bundle_pending=false and complete pending re-registration and Quick Look
+    # preference/election rollback before starting any new installation snapshot!
+    write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
+        "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" || true
+
+    if [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
+        rm -rf "$rec_rb_slot" || true
+    fi
+
+    local cur_uid
+    cur_uid=$(id -u)
+    local all_post_ok=true
+
+    if [ "$rec_rereg_p" = "true" ]; then
+        if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
+            local rec_tmp
+            rec_tmp=$(mktemp -d "${TMPDIR:-/tmp}/flux-vendor-rec.XXXXXX")
+            local ls_rc=0 pk_rc=0
+            run_bounded_cmd "$rec_tmp/rereg-ls.out" "$lsregister_bin" -f "$target" || ls_rc=$?
+            if [ "$ls_rc" -eq 0 ]; then
+                run_bounded_cmd "$rec_tmp/rereg-pk.out" "$pluginkit_bin" -a "$target/Contents/PlugIns/MarkdownPreview.appex" || pk_rc=$?
+            fi
+            rm -rf "$rec_tmp" || true
+            if [ "$ls_rc" -eq 0 ] && [ "$pk_rc" -eq 0 ]; then
+                rec_rereg_p="false"
+            else
+                all_post_ok=false
+                printf 'Interrupted rollback re-registration failed (ls=%s, pk=%s); retaining %s.\n' "$ls_rc" "$pk_rc" "$txn_file" >&2
+            fi
+        else
+            rec_rereg_p="false"
+        fi
+    fi
+
+    if [ "$rec_prefs_p" = "true" ] || [ "$rec_elec_p" = "true" ]; then
+        if [ -n "$rec_uid" ] && [ "$rec_uid" != "$cur_uid" ]; then
+            all_post_ok=false
+            printf 'Interrupted rollback Quick Look journal belongs to uid=%s (current uid=%s); retaining %s.\n' "$rec_uid" "$cur_uid" "$txn_file" >&2
+        elif [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
+            local saved_work="$work" saved_snap_state="$ql_snapshot_state" saved_snap_plist="$ql_snap_plist"
+            work="$rec_ql_work"
+            ql_snapshot_state="ok"
+            ql_snap_plist="$rec_ql_work/ql-domain-before.plist"
+            if [ "$rec_prefs_p" = "true" ]; then
+                local kp_rc=0
+                restore_ql_keys_if_changed || kp_rc=$?
+                if [ "$kp_rc" -eq 0 ] || [ "$kp_rc" -eq 2 ]; then
+                    rec_prefs_p="false"
+                else
+                    all_post_ok=false
+                    printf 'Interrupted rollback Quick Look preference restoration failed (rc=%s); retaining %s.\n' "$kp_rc" "$txn_file" >&2
+                fi
+            fi
+            if [ "$rec_elec_p" = "true" ]; then
+                local ep_rc=0
+                restore_ql_election_if_changed || ep_rc=$?
+                if [ "$ep_rc" -eq 0 ] || [ "$ep_rc" -eq 2 ]; then
+                    rec_elec_p="false"
+                else
+                    all_post_ok=false
+                    printf 'Interrupted rollback Quick Look election restoration failed (rc=%s); retaining %s.\n' "$ep_rc" "$txn_file" >&2
+                fi
+            fi
+            work="$saved_work"
+            ql_snapshot_state="$saved_snap_state"
+            ql_snap_plist="$saved_snap_plist"
+        else
+            all_post_ok=false
+            printf 'Interrupted rollback Quick Look ledger missing (%s); retaining %s.\n' "${rec_ql_ledger:-<empty>}" "$txn_file" >&2
+        fi
+    fi
+
+    if [ "$all_post_ok" = true ] && [ "$rec_rereg_p" = "false" ] && [ "$rec_prefs_p" = "false" ] && [ "$rec_elec_p" = "false" ]; then
         rm -f "$txn_file" || true
+        printf 'Completed interrupted rollback re-registration and Quick Look preference recovery.\n' >&2
         return 0
     fi
-    printf 'Foreign or unrecognized object occupies %s (id=%s) while interrupted installation backup %s (id=%s) is pending; retaining %s and backup untouched. Remove the obstruction and retry.\n' "$target" "${cur_target_id:-unknown}" "$rec_backup" "$rec_backup_id" "$txn_file" >&2
+    write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
+        "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" || true
     return 1
 }
 
@@ -956,8 +1103,20 @@ function run(argv) {
     var fm = $.NSFileManager.defaultManager;
     var ledgerData = $.NSData.dataWithContentsOfFile(ledgerPath);
     if (!ledgerData || ledgerData.isNil()) throw Error('Could not read change ledger');
-    var ledger = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(ledgerData, $.NSUTF8StringEncoding)));
-    if (!ledger || typeof ledger !== 'object' || Array.isArray(ledger)) throw Error('Invalid change ledger root');
+    function failSchema(msg) {
+        ObjC.import('stdlib');
+        $.NSFileHandle.fileHandleWithStandardError.writeData(
+            $.NSString.stringWithString(String(msg) + '\n').dataUsingEncoding($.NSUTF8StringEncoding)
+        );
+        $.exit(2);
+    }
+    var ledger = null;
+    try {
+        ledger = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(ledgerData, $.NSUTF8StringEncoding)));
+    } catch (parseErr) {
+        failSchema('Invalid JSON in Quick Look change ledger');
+    }
+    if (!ledger || typeof ledger !== 'object' || Array.isArray(ledger)) failSchema('Invalid change ledger root');
     function isStrictStringArray(v) {
         if (!Array.isArray(v)) return false;
         for (var i = 0; i < v.length; i++) if (typeof v[i] !== 'string') return false;
@@ -966,34 +1125,34 @@ function run(argv) {
     // B13-09 & B15-04: Strictly validate the entire Quick Look ledger BEFORE issuing ANY preference write
     // or deletion. Reject contradictory non-null pre* values when hasPre* === false!
     if (typeof ledger.wroteDisplayOrder !== 'boolean' || typeof ledger.wroteUserHasOrdered !== 'boolean') {
-        throw Error('Incomplete Quick Look change ledger: wroteDisplayOrder/wroteUserHasOrdered must be booleans');
+        failSchema('Incomplete Quick Look change ledger: wroteDisplayOrder/wroteUserHasOrdered must be booleans');
     }
     if (ledger.hasPreDisplayOrder === false && ledger.preDisplayOrder !== undefined && ledger.preDisplayOrder !== null) {
-        throw Error('Contradictory Quick Look change ledger: hasPreDisplayOrder=false with non-null preDisplayOrder');
+        failSchema('Contradictory Quick Look change ledger: hasPreDisplayOrder=false with non-null preDisplayOrder');
     }
     if (ledger.hasPreUserHasOrdered === false && ledger.preUserHasOrdered !== undefined && ledger.preUserHasOrdered !== null) {
-        throw Error('Contradictory Quick Look change ledger: hasPreUserHasOrdered=false with non-null preUserHasOrdered');
+        failSchema('Contradictory Quick Look change ledger: hasPreUserHasOrdered=false with non-null preUserHasOrdered');
     }
     if (ledger.wroteDisplayOrder) {
         if (!isStrictStringArray(ledger.writtenDisplayOrder)) {
-            throw Error('Incomplete Quick Look change ledger: missing or invalid writtenDisplayOrder');
+            failSchema('Incomplete Quick Look change ledger: missing or invalid writtenDisplayOrder');
         }
         if (typeof ledger.hasPreDisplayOrder !== 'boolean') {
-            throw Error('Incomplete Quick Look change ledger: hasPreDisplayOrder must be boolean');
+            failSchema('Incomplete Quick Look change ledger: hasPreDisplayOrder must be boolean');
         }
         if (ledger.hasPreDisplayOrder && !isStrictStringArray(ledger.preDisplayOrder)) {
-            throw Error('Incomplete Quick Look change ledger: hasPreDisplayOrder=true requires strict string array preDisplayOrder');
+            failSchema('Incomplete Quick Look change ledger: hasPreDisplayOrder=true requires strict string array preDisplayOrder');
         }
     }
     if (ledger.wroteUserHasOrdered) {
         if (typeof ledger.writtenUserHasOrdered !== 'boolean') {
-            throw Error('Incomplete Quick Look change ledger: missing or invalid writtenUserHasOrdered');
+            failSchema('Incomplete Quick Look change ledger: missing or invalid writtenUserHasOrdered');
         }
         if (typeof ledger.hasPreUserHasOrdered !== 'boolean') {
-            throw Error('Incomplete Quick Look change ledger: hasPreUserHasOrdered must be boolean');
+            failSchema('Incomplete Quick Look change ledger: hasPreUserHasOrdered must be boolean');
         }
         if (ledger.hasPreUserHasOrdered && typeof ledger.preUserHasOrdered !== 'boolean') {
-            throw Error('Incomplete Quick Look change ledger: hasPreUserHasOrdered=true requires boolean preUserHasOrdered');
+            failSchema('Incomplete Quick Look change ledger: hasPreUserHasOrdered=true requires boolean preUserHasOrdered');
         }
     }
     function arraysEq(a, b) {
@@ -1421,7 +1580,27 @@ cleanup() {
                         has_prev_backup=true
                     fi
                 fi
+                local rb_rereg_pending=false
+                local rb_prefs_pending=false
+                local rb_elec_pending=false
+                local rb_txn_active=false
+                local rb_uid
+                rb_uid=$(id -u)
+                local rb_ledger="$work/ql-changes.json"
+                if [ "$has_prev_backup" = true ] && [ -d "$work/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                    rb_rereg_pending=true
+                fi
+                if [ "$repair_started" = true ] && [ -f "$rb_ledger" ]; then
+                    rb_prefs_pending=true
+                    rb_elec_pending=true
+                fi
+                local rollback_slot="$work/rollback-target.app"
                 if [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
+                    if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
+                        write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
+                            "$work/previous.app" "$prev_bak_id" "$rollback_slot" "$staged_object_id" \
+                            "$work" "$rb_ledger" "$rb_uid" && rb_txn_active=true || true
+                    fi
                     if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" "$prev_bak_id" "$staged_object_id" <<'JXA_RB_SWAP' >/dev/null 2>&1
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
@@ -1440,7 +1619,14 @@ function run(argv) {
 JXA_RB_SWAP
                     then
                         restored_by_swap=true
-                        rm -f "$txn_file" || true
+                        if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
+                            write_rollback_txn_verified "false" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
+                                "$work/previous.app" "$prev_bak_id" "$rollback_slot" "$staged_object_id" \
+                                "$work" "$rb_ledger" "$rb_uid" && rb_txn_active=true || true
+                        else
+                            rm -f "$txn_file" || true
+                            rb_txn_active=false
+                        fi
                         if ! rm -rf "$work/previous.app"; then
                             keep_work=true
                             printf 'Previous %s restored atomically, but failed to remove failed staged bundle at %s/previous.app\n' "$target" "$work" >&2
@@ -1448,23 +1634,21 @@ JXA_RB_SWAP
                     fi
                 fi
                 if [ "$restored_by_swap" != true ]; then
-                    local rollback_slot="$work/rollback-target.app"
+                    local allow_fallback_isolate=true
                     if [ "$has_prev_backup" = true ]; then
-                        /usr/bin/perl -MJSON::PP -MIO::Handle -e '
-                            my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id) = @ARGV;
-                            my $tmp = "$txn.tmp.$$";
-                            open(my $fh, ">", $tmp) or die "txn open failed: $!\n";
-                            my $json = JSON::PP->new->canonical->encode({
-                                phase => "rollback", target => $target, backup => $backup,
-                                backup_id => $bak_id, rollback_slot => $rb_slot, staged_id => $stg_id
-                            });
-                            print $fh "$json\n" or die "txn write failed: $!\n";
-                            $fh->flush() and defined($fh->sync()) or die "txn fsync failed: $!\n";
-                            close($fh) or die "txn close failed: $!\n";
-                            rename($tmp, $txn) or die "txn rename failed: $!\n";
-                        ' -- "$txn_file" "$target" "$work/previous.app" "$prev_bak_id" "$rollback_slot" "$staged_object_id" 2>/dev/null || true
+                        # B16-02: Require verified rollback-phase TXN write BEFORE moving target on fallback volumes!
+                        if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
+                            "$work/previous.app" "$prev_bak_id" "$rollback_slot" "$staged_object_id" \
+                            "$work" "$rb_ledger" "$rb_uid"; then
+                            rb_txn_active=true
+                        else
+                            allow_fallback_isolate=false
+                            keep_work=true
+                            can_restore_previous=false
+                            printf 'Could not persist rollback recovery journal %s before moving %s; leaving installed bundle at %s and previous backup preserved at %s/previous.app\n' "$txn_file" "$target" "$target" "$work" >&2
+                        fi
                     fi
-                    if /usr/bin/osascript -l JavaScript - "$target" "$rollback_slot" <<'JXA_STAGE_ROLLBACK'
+                    if [ "$allow_fallback_isolate" = true ] && /usr/bin/osascript -l JavaScript - "$target" "$rollback_slot" <<'JXA_STAGE_ROLLBACK'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) {
@@ -1494,12 +1678,13 @@ function run(argv) {
 JXA_RESTORE_INTERVENING
                             then
                                 rm -f "$txn_file" || true
+                                rb_txn_active=false
                                 printf 'Target %s ownership changed before rollback deletion (%s != %s); restored intervening installation untouched and preserving backup at %s/previous.app\n' "$target" "$moved_id" "$staged_object_id" "$work" >&2
                             else
                                 printf 'Target %s ownership changed before rollback deletion (%s != %s); preserved intervening installation at %s and backup at %s/previous.app\n' "$target" "$moved_id" "$staged_object_id" "$rollback_slot" "$work" >&2
                             fi
                         fi
-                    elif [ "$placed" = true ]; then
+                    elif [ "$allow_fallback_isolate" = true ] && [ "$placed" = true ]; then
                         keep_work=true
                         can_restore_previous=false
                         printf 'Could not isolate %s into private rollback slot; leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "$work" >&2
@@ -1526,7 +1711,14 @@ JXA_RESTORE_EXCL
                     then
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
                         if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
-                            rm -f "$txn_file" || true
+                            if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
+                                write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                                    "$work/previous.app" "$prev_id" "${rollback_slot:-}" "$staged_object_id" \
+                                    "$work" "$work/ql-changes.json" "$(id -u)" && rb_txn_active=true || true
+                            else
+                                rm -f "$txn_file" || true
+                                rb_txn_active=false
+                            fi
                             previous_restored_on_disk=true
                         else
                             keep_work=true
@@ -1587,6 +1779,7 @@ JXA_RESTORE_EXCL
                                 fi
                             fi
                             if [ "$rereg_ok" = true ]; then
+                                rb_rereg_pending=false
                                 printf '%s\n' 'Registration failed; previous application restored.' >&2
                             else
                                 printf '%s\n' 'Registration failed; previous application bundle restored on disk, but re-registration recovery failed (see warnings above).' >&2
@@ -1601,7 +1794,14 @@ JXA_RESTORE_EXCL
             else
                 local ql_keys_rc=0
                 restore_ql_keys_if_changed || ql_keys_rc=$?
-                if [ "$ql_keys_rc" -eq 125 ]; then
+                if [ "$ql_keys_rc" -eq 0 ]; then
+                    rb_prefs_pending=false
+                elif [ "$ql_keys_rc" -eq 2 ]; then
+                    # Permanently malformed/incomplete ledger schema: preserve evidence in $work
+                    # without wedging all future installs on an unrecoverable rollback TXN.
+                    rb_prefs_pending=false
+                    keep_work=true
+                elif [ "$ql_keys_rc" -eq 125 ]; then
                     unresolved_child_ownership=true
                     keep_work=true
                     printf 'Quick Look preference recovery left unresolved child ownership; skipping further writes and preserving evidence in %s\n' "$work" >&2
@@ -1612,7 +1812,14 @@ JXA_RESTORE_EXCL
                 if [ "$unresolved_child_ownership" != true ] && [ "$ql_keys_rc" -ne 125 ]; then
                     local ql_elec_rc=0
                     restore_ql_election_if_changed || ql_elec_rc=$?
-                    if [ "$ql_elec_rc" -eq 125 ]; then
+                    if [ "$ql_elec_rc" -eq 0 ]; then
+                        rb_elec_pending=false
+                    elif [ "$ql_elec_rc" -eq 2 ]; then
+                        # Permanently corrupt/incomplete election ledger: preserve evidence in $work
+                        # without leaving a rollback TXN that would wedge all future installs.
+                        rb_elec_pending=false
+                        keep_work=true
+                    elif [ "$ql_elec_rc" -eq 125 ]; then
                         unresolved_child_ownership=true
                         keep_work=true
                         printf 'Quick Look extension election recovery left unresolved child ownership; original snapshot preserved at %s\n' "$ql_election_snap" >&2
@@ -1621,6 +1828,17 @@ JXA_RESTORE_EXCL
                         printf 'Quick Look extension election recovery failed; original snapshot preserved at %s\n' "$ql_election_snap" >&2
                     fi
                 fi
+            fi
+        fi
+        if [ "${rb_txn_active:-false}" = true ]; then
+            if [ "$previous_restored_on_disk" = true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ]; then
+                rm -f "$txn_file" || true
+            else
+                keep_work=true
+                write_rollback_txn_verified "$( [ "$previous_restored_on_disk" = true ] && echo false || echo true )" \
+                    "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
+                    "$work/previous.app" "${prev_bak_id:-}" "${rollback_slot:-}" "$staged_object_id" \
+                    "$work" "$work/ql-changes.json" "$(id -u)" || true
             fi
         fi
     fi

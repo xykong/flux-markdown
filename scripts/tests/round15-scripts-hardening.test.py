@@ -788,14 +788,18 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory(prefix='flux-b15-diag-') as d:
             tmp = Path(d)
-            # 1. B15-08: Reused parent PID between TERM and sweep MUST NOT signal new parent's children!
+            # 1. B15-08 & B16-14: Reused parent PID between TERM and sweep MUST NOT signal new parent's children!
+            # Pass FLUX_PS_BIN / FLUX_PGREP_BIN BEFORE importing u_helpers and verify stubs + root TERM + transition ran!
             sig_log = tmp / 'signals.log'
+            ps_calls = tmp / 'ps.calls'
+            pgrep_calls = tmp / 'pgrep.calls'
             ps_step = tmp / 'ps-step'
             ps_step.write_text('0', encoding='utf-8')
             fake_ps = tmp / 'fake-ps'
             fake_ps.write_text(
                 f'#!/usr/bin/env python3\n'
                 f'import pathlib, sys\n'
+                f'with open({str(ps_calls)!r}, "a", encoding="utf-8") as fh: fh.write(" ".join(sys.argv[1:]) + "\\n")\n'
                 f'pid = sys.argv[2]; fmt = sys.argv[4]\n'
                 f'step = int(pathlib.Path({str(ps_step)!r}).read_text())\n'
                 f'if pid == "424242":\n'
@@ -811,6 +815,7 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
             fake_pgrep.write_text(
                 f'#!/usr/bin/env python3\n'
                 f'import pathlib, sys\n'
+                f'with open({str(pgrep_calls)!r}, "a", encoding="utf-8") as fh: fh.write(" ".join(sys.argv[1:]) + "\\n")\n'
                 f'step = int(pathlib.Path({str(ps_step)!r}).read_text())\n'
                 f'if step >= 2 and sys.argv[2] == "424242": print("555555")\n',
                 encoding='utf-8',
@@ -819,7 +824,7 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
             r08 = subprocess.run(
                 ['/bin/bash', '-c', (
                     f'set -u; raw="{tmp}/r08"; safe="{tmp}/s08"; mkdir -p "$raw" "$safe"\n'
-                    f'PS_BIN="{fake_ps}"; PGREP_BIN="{fake_pgrep}"; start=$SECONDS\n'
+                    f'export FLUX_PS_BIN="{fake_ps}" FLUX_PGREP_BIN="{fake_pgrep}"; start=$SECONDS\n'
                     f'{u_helpers}\n'
                     f'kill() {{ if [ "$1" = "-0" ]; then return 0; fi; echo "$*" >> "{sig_log}"; if [ "$1" = "-TERM" ]; then echo 2 > "{ps_step}"; fi; return 0; }}\n'
                     f'stop_tree 424242 "Mon Jan 1 00:00:01 2026" 1111 1500\n'
@@ -828,6 +833,9 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
             )
             self.assertEqual(r08.returncode, 0, r08.stderr)
             sigs = sig_log.read_text(encoding='utf-8') if sig_log.exists() else ''
+            self.assertTrue(ps_calls.is_file() and '424242' in ps_calls.read_text(encoding='utf-8'), 'B16-14: fake_ps must be invoked')
+            self.assertIn('-TERM 424242', sigs, f'B16-14: Original root 424242 must receive TERM before checking reuse exclusion: {sigs!r}')
+            self.assertEqual(ps_step.read_text(encoding='utf-8').strip(), '2', 'B16-14: Simulated parent reuse transition must occur')
             self.assertNotIn('555555', sigs, f'B15-08: Reused parent child 555555 must NEVER be signaled: {sigs!r}')
 
             # 2. B15-24: process_snapshot propagates failing ps exit code instead of masking via awk!
@@ -869,20 +877,38 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
             self.assertLess(time.monotonic() - r22_t0, 2.5, 'B15-22: Killed poller must return promptly without blocking wait')
             self.assertIn('TO=1', r22.stdout)
 
-            # 5. B15-23: Capture finishing past original monotonic deadline during grace window MUST report exit=124!
+            # 5. B15-23 & B16-14: Capture finishing past original monotonic deadline during grace window MUST report exit=124!
+            # Select FLUX_PS_BIN so initial lookup succeeds, watchdog probe fails, and child finishes naturally past deadline writing completion marker!
+            ps23_count = tmp / 'ps23.count'
+            ps23_count.write_text('0', encoding='utf-8')
+            late_done_marker = tmp / 'late23.done'
             flaky_ps = tmp / 'flaky-ps-23'
-            flaky_ps.write_text('#!/bin/bash\nexit 1\n', encoding='utf-8')
+            flaky_ps.write_text(
+                f'#!/usr/bin/env python3\n'
+                f'import pathlib, subprocess, sys\n'
+                f'p = pathlib.Path({str(ps23_count)!r})\n'
+                f'n = int(p.read_text()) + 1\n'
+                f'p.write_text(str(n))\n'
+                f'if n <= 2:\n'
+                f'    raise SystemExit(subprocess.call(["/bin/ps"] + sys.argv[1:]))\n'
+                f'raise SystemExit(1)\n',
+                encoding='utf-8',
+            )
             flaky_ps.chmod(0o755)
             r23 = subprocess.run(
                 ['/bin/bash', '-c', (
                     f'set -u; raw="{tmp}/r23"; safe="{tmp}/s23"; mkdir -p "$raw" "$safe"; start=$SECONDS\n'
+                    f'export FLUX_PS_BIN="{flaky_ps}"\n'
                     f'{u_helpers}\n'
-                    f'# Real ps for initial lstart, then watchdog misses while child exits at 0.55s > 0.3s budget!\n'
-                    f'CAPTURE_BUDGET_SEC=0.3 capture late /bin/bash -c "sleep 0.55; exit 0"; rc=$?\n'
+                    f'# Initial ps succeeds, watchdog ps fails, and child ignores TERM briefly to finish cleanly right after 0.3s deadline!\n'
+                    f'CAPTURE_BUDGET_SEC=0.3 capture late /bin/bash -c \'trap "" TERM; sleep 0.45; echo DONE > "{late_done_marker}"; exit 0\'; rc=$?\n'
                     f'echo "CAP_RC=$rc"\n'
                 )],
                 capture_output=True, text=True, timeout=10,
             )
+            self.assertTrue(late_done_marker.is_file() and 'DONE' in late_done_marker.read_text(encoding='utf-8'),
+                            f'B16-14: Late child must complete naturally to exercise late-completion deadline branch: {r23.stdout} {r23.stderr}')
+            self.assertGreaterEqual(int(ps23_count.read_text(encoding='utf-8').strip()), 3, 'B16-14: flaky_ps must be exercised for initial + watchdog probes')
             self.assertIn('CAP_RC=124', r23.stdout, f'B15-23: Late completion past deadline must report 124: {r23.stdout} {r23.stderr}')
 
             # 6. B15-21: Supervised background stream stops cleanly via stop file EVEN when initial lstart is empty!
@@ -1094,7 +1120,21 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
                 'scope': 'M01-M13', 'reviewer': 'tester', 'reviewedAt': '2026-12-23T00:00:00Z',
             }), encoding='utf-8')
 
-            # Launch Writer A paused right before its final manifest write (holding flock!).
+            # Positive A-only approval assertion first (B16-17)!
+            r_approve_a = subprocess.run([sys.executable, '-c', driver], env=py_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(r_approve_a.returncode, 0, r_approve_a.stderr)
+            manifest_a = json.loads((root / 'output/pdf/issue64-review/manifest.json').read_text(encoding='utf-8'))
+            self.assertTrue(manifest_a['reviewerSignOff'], 'Positive control: A-only build with matching receipt A must approve')
+            self.assertEqual(manifest_a['reviewStatus'], 'approved')
+            self.assertEqual(manifest_a['files']['output/pdf/issue64-review/candidate.pdf'], cand_a_sha)
+
+            # Distinct valid candidate B and matching evidence B (B16-17)!
+            cand_b = b'%PDF-1.4\nCAND_B_DISTINCT_PAYLOAD'
+            cand_b_sha = hashlib.sha256(cand_b).hexdigest()
+            self.assertNotEqual(cand_a_sha, cand_b_sha)
+            ev_b = dict(valid_ev, candidatePDFSha256=cand_b_sha, structure={'pdfSha256': cand_b_sha})
+
+            # Launch Writer A paused right before its final manifest write (holding flock, already holding cand_a in memory!).
             ready_a = root / 'a.ready'
             release_a = root / 'a.release'
             p_a = subprocess.Popen(
@@ -1107,21 +1147,44 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
                 time.sleep(0.02)
             self.assertTrue(ready_a.exists(), 'Writer A never reached pre-manifest hook')
 
-            # Start Writer B while Writer A holds the directory flock -> Writer B MUST block on flock until A releases!
-            p_b = subprocess.Popen([sys.executable, '-c', driver], env=py_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            # Replace candidate.pdf and app-export-evidence.json on disk with distinct B while A still holds the lock,
+            # then launch Writer B (which records b.attempt before acquiring flock and MUST block until A releases)!
+            (root / 'output/pdf/issue64-review/candidate.pdf').write_bytes(cand_b)
+            (root / 'output/pdf/issue64-review/app-export-evidence.json').write_text(json.dumps(ev_b), encoding='utf-8')
+            b_attempt = root / 'b.attempt'
+            driver_b = (
+                f'import pathlib; pathlib.Path({str(b_attempt)!r}).write_text("waiting\\n"); '
+                + driver
+            )
+            p_b = subprocess.Popen([sys.executable, '-c', driver_b], env=py_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            dl_b = time.monotonic() + 5.0
+            while time.monotonic() < dl_b and not b_attempt.exists():
+                time.sleep(0.02)
+            self.assertTrue(b_attempt.exists(), 'Writer B never reached flock acquisition')
             time.sleep(0.15)
             self.assertIsNone(p_b.poll(), 'B15-33: Writer B must serialize behind Writer A flock')
 
-            # Now mutate candidate.pdf to B right BEFORE releasing A (A finishes page A cleanly under lock, then B runs with cand B -> stale!)
+            # Release A -> A finishes A's build and unlocks -> B acquires flock, renders B, detects receipt A is stale!
             release_a.write_text('go\n', encoding='utf-8')
             out_a, err_a = p_a.communicate(timeout=10)
             self.assertEqual(p_a.returncode, 0, err_a)
-            # Wait for B to complete; verify final manifest's index.html hash ALWAYS matches on-disk index.html!
             out_b, err_b = p_b.communicate(timeout=10)
             self.assertEqual(p_b.returncode, 0, err_b)
             final_manifest = json.loads((root / 'output/pdf/issue64-review/manifest.json').read_text(encoding='utf-8'))
             final_index_sha = hashlib.sha256((root / 'output/pdf/issue64-review/index.html').read_bytes()).hexdigest()
+            self.assertEqual(final_manifest['files']['output/pdf/issue64-review/candidate.pdf'], cand_b_sha,
+                             'B16-17: Final manifest must bind candidate B bytes')
             self.assertEqual(final_manifest['files']['output/pdf/issue64-review/index.html'], final_index_sha)
+            self.assertNotEqual(final_index_sha, page_a_sha, 'B16-17: Writer B must generate distinct index.html for candidate B')
+            self.assertEqual(final_manifest['reviewStatus'], 'stale', 'B16-17: Receipt from A must be marked stale on candidate B')
+            self.assertFalse(final_manifest['reviewerSignOff'], 'B16-17: Candidate B must remain unsigned')
+            # Verify candidate B crop bytes are actually on disk and match manifest!
+            m01_crop = root / 'output/pdf/issue64-review/items/M01-app.png'
+            self.assertEqual(m01_crop.read_bytes(), b'PNG:' + cand_b)
+            self.assertEqual(
+                final_manifest['files']['output/pdf/issue64-review/items/M01-app.png'],
+                hashlib.sha256(m01_crop.read_bytes()).hexdigest(),
+            )
 
 
 if __name__ == '__main__':

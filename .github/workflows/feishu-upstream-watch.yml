@@ -49,6 +49,7 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - id: restore-state
+        if: github.event.inputs.test_connection != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .upstream-watch/state.json
@@ -63,6 +64,7 @@ jobs:
           FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
           FEISHU_WEBHOOK_SECRET: ${{ secrets.FEISHU_WEBHOOK_SECRET }}
           FEISHU_MENTION_OPEN_ID: ${{ vars.FEISHU_MENTION_OPEN_ID }}
+          UPSTREAM_TEST_CONNECTION: ${{ github.event.inputs.test_connection || 'false' }}
           UPSTREAM_CACHE_HIT: ${{ steps.restore-state.outputs.cache-hit }}
           UPSTREAM_CACHE_MATCHED_KEY: ${{ steps.restore-state.outputs.cache-matched-key }}
           UPSTREAM_ALLOW_BASELINE_INIT: ${{ github.event.inputs.initialize_baseline || 'false' }}
@@ -135,10 +137,11 @@ jobs:
         with:
           script: |
             await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).runDeliver({ core });
-      # Persist committed cursor (or baseline/migrated/resolved state) after delivery succeeds or on baseline init/v1 migration.
+      # Persist committed cursor (or baseline/migrated/idle-refresh/resolved state) after delivery succeeds,
+      # baseline init, v1 migration, or periodic idle-refresh renewal (B16-10, B16-11).
       - id: save-committed
         name: Persist committed upstream cursor
-        if: (steps.prepare.outputs.has_pending == 'true' && steps.deliver.outcome == 'success') || (steps.prepare.outputs.has_pending == 'false' && (steps.prepare.outputs.state_status == 'baseline-initialized' || steps.prepare.outputs.state_status == 'migrated-v1')) || (github.event.inputs.resolve_pending && github.event.inputs.resolve_pending != 'none' && steps.prepare.outcome == 'success' && (steps.prepare.outputs.has_pending != 'true' || steps.deliver.outcome == 'success'))
+        if: steps.prepare.outputs.state_status != 'connection-test-only' && ((steps.prepare.outputs.has_pending == 'true' && steps.deliver.outcome == 'success') || (steps.prepare.outputs.has_pending == 'false' && (steps.prepare.outputs.state_status == 'baseline-initialized' || steps.prepare.outputs.state_status == 'migrated-v1' || steps.prepare.outputs.state_status == 'idle-refresh')) || (github.event.inputs.resolve_pending && github.event.inputs.resolve_pending != 'none' && steps.prepare.outcome == 'success' && (steps.prepare.outputs.has_pending != 'true' || steps.deliver.outcome == 'success')))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .upstream-watch/state.json

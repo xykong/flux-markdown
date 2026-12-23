@@ -10,29 +10,123 @@ guard CommandLine.arguments.count == 2,
 }
 let pdfSha256 = SHA256.hash(data: pdfBytes).map { String(format: "%02x", $0) }.joined()
 var links: [[String: Any]] = []
+var checkedSourceAnnotation: PDFAnnotation?
+var checkedDestinationPoint: CGPoint?
+var checkedTargetPage: PDFPage?
+
 for index in 0..<document.pageCount {
     guard let page = document.page(at: index) else { exit(1) }
     for annotation in page.annotations where annotation.type == "Link" {
-        guard let action = annotation.action as? PDFActionGoTo,
-              let targetPage = action.destination.page else {
+        let resolvedDestination: PDFDestination? = (annotation.action as? PDFActionGoTo)?.destination ?? annotation.destination
+        guard let dest = resolvedDestination,
+              let targetPage = dest.page else {
             fputs("Expected an internal equation-reference destination\n", stderr)
             exit(1)
         }
         let destination = document.index(for: targetPage)
         guard destination != NSNotFound,
-              targetPage.bounds(for: .mediaBox).contains(action.destination.point) else {
+              targetPage.bounds(for: .mediaBox).contains(dest.point) else {
             fputs("Equation-reference destination is outside the PDF\n", stderr)
             exit(1)
         }
-        links.append(["sourcePage": index + 1, "destinationPage": destination + 1,
-                      "destinationPoint": [action.destination.point.x, action.destination.point.y]])
+        checkedSourceAnnotation = annotation
+        checkedDestinationPoint = dest.point
+        checkedTargetPage = targetPage
+        let b = annotation.bounds
+        links.append([
+            "sourcePage": index + 1,
+            "destinationPage": destination + 1,
+            "annotationBounds": [b.origin.x, b.origin.y, b.size.width, b.size.height],
+            "destinationPoint": [dest.point.x, dest.point.y],
+        ])
     }
 }
 guard document.pageCount == 2, links.count == 1,
-      links[0]["sourcePage"] as? Int == 2, links[0]["destinationPage"] as? Int == 2 else {
+      links[0]["sourcePage"] as? Int == 2, links[0]["destinationPage"] as? Int == 2,
+      let annotation = checkedSourceAnnotation,
+      let destPoint = checkedDestinationPoint,
+      let page2 = checkedTargetPage else {
     fputs("Issue-64 PDF page or equation-reference structure changed\n", stderr)
     exit(1)
 }
+
+// B16-18: Verify BOTH that the clickable annotation covers the M10 `(1)` reference AND that its
+// GoTo destination lands near the M09 Pythagorean equation (strictly above M10, NOT M11 or margin)!
+let mediaBox = page2.bounds(for: .mediaBox)
+let pageHeight = mediaBox.height
+let pageWidth = mediaBox.width
+
+// Convert reviewed top-down candidate crop boxes from build-review-packet.py into PDFKit bottom-up coordinates:
+//   M09 (Pythagorean equation): top-down (x0: 244, y0: 432, x1: 540, y1: 465)
+//   M10 (`(1)` reference):      top-down (x0: 170.5, y0: 476, x1: 193.2, y1: 503)
+//   M11 (lower equation):       top-down (x0: 247, y0: 558, x1: 348, y1: 605)
+func topDownToPDFKit(_ x0: CGFloat, _ y0: CGFloat, _ x1: CGFloat, _ y1: CGFloat) -> CGRect {
+    CGRect(x: x0, y: pageHeight - y1, width: x1 - x0, height: y1 - y0)
+}
+
+let expectedM09Rect = topDownToPDFKit(244, 432, 540, 465)
+let expectedM10Rect = topDownToPDFKit(170.5, 476, 193.2, 503)
+let expectedM11Rect = topDownToPDFKit(247, 558, 348, 605)
+
+// 1. Verify clickable annotation covers M10 `(1)` reference (via text extraction / text anchor AND geometry).
+let annBounds = annotation.bounds
+let expandedAnn = annBounds.insetBy(dx: -6, dy: -6)
+let annText = (page2.selection(for: expandedAnn)?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+let m10GeometryTolerance = expectedM10Rect.insetBy(dx: -55, dy: -70)
+let refMatches = document.findString("(1)", withOptions: []).filter { sel in
+    sel.pages.contains(page2)
+}
+let coversRefSelection = refMatches.contains { sel in
+    sel.bounds(for: page2).insetBy(dx: -8, dy: -8).intersects(annBounds)
+}
+let annotationCoversM10 = annText.contains("(1)") || coversRefSelection || annBounds.intersects(m10GeometryTolerance)
+guard annotationCoversM10 else {
+    fputs("Equation-reference annotation bounds \(annBounds) do not cover M10 '(1)' reference (extracted=\(annText))\n", stderr)
+    exit(1)
+}
+
+// 2. Locate M09 target region using text anchors on page 2 (if extractable) combined with reviewed M09 box.
+var m09TargetRect = expectedM09Rect
+let m09AnchorQueries = ["Pythagorean", "a²", "b²", "c²", "a2 + b2", "a+b"]
+var anchorRects: [CGRect] = []
+for q in m09AnchorQueries {
+    for sel in document.findString(q, withOptions: [.caseInsensitive]) where sel.pages.contains(page2) {
+        let r = sel.bounds(for: page2)
+        // Must lie above the M10 reference in PDFKit bottom-up coordinates (r.minY >= annBounds.maxY - 12).
+        if r.minY >= annBounds.maxY - 12 {
+            anchorRects.append(r)
+        }
+    }
+}
+if let firstAnchor = anchorRects.first {
+    m09TargetRect = anchorRects.dropFirst().reduce(firstAnchor) { $0.union($1) }
+}
+
+// Reject destinations pointing into blank horizontal margins (< 36pt from page edges).
+let marginInset: CGFloat = 36.0
+guard destPoint.x >= mediaBox.minX + marginInset && destPoint.x <= mediaBox.maxX - marginInset else {
+    fputs("Equation-reference destination X (\(destPoint.x)) lands in horizontal blank margin (pageWidth=\(pageWidth))\n", stderr)
+    exit(1)
+}
+
+// In PDFKit bottom-up coordinates, M09 lies strictly ABOVE M10 (greater Y), whereas M11 lies BELOW M10 (smaller Y).
+// Require destination Y to be strictly above M10's annotation top (rejecting M11 & self-links) AND within
+// a bounded vertical window around the M09 equation (rejecting top blank margin or unrelated earlier sections)!
+guard destPoint.y > annBounds.maxY else {
+    fputs("Equation-reference destination Y (\(destPoint.y)) does not land above M10 reference (annMaxY=\(annBounds.maxY)); likely points to M11 or below\n", stderr)
+    exit(1)
+}
+let m09VerticalBand = (minY: m09TargetRect.minY - 35.0, maxY: m09TargetRect.maxY + 75.0)
+guard destPoint.y >= m09VerticalBand.minY && destPoint.y <= m09VerticalBand.maxY else {
+    fputs("Equation-reference destination Y (\(destPoint.y)) falls outside M09 equation band [\(m09VerticalBand.minY), \(m09VerticalBand.maxY)]\n", stderr)
+    exit(1)
+}
+if expectedM11Rect.insetBy(dx: -20, dy: -20).contains(destPoint) {
+    fputs("Equation-reference destination \(destPoint) erroneously targets M11 equation\n", stderr)
+    exit(1)
+}
+
+links[0]["destinationVerified"] = true
 let data = try JSONSerialization.data(
     withJSONObject: ["pages": document.pageCount, "internalLinks": links, "pdfSha256": pdfSha256],
     options: [.prettyPrinted, .sortedKeys]

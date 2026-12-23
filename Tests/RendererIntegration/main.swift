@@ -1414,6 +1414,9 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         guard let sizingData = sizingImages["diagram.svg"] else { failProbe("SVG sizing collector failed") }
         sizingSVGData = sizingData
         let config = WKWebViewConfiguration()
+        // B16-20: Use non-persistent website data storage so integration probes leave zero residue
+        // outside their temporary directory.
+        config.websiteDataStore = .nonPersistent()
         config.userContentController.add(self, name: "logger")
         config.userContentController.add(self, name: "blockCopy")
         config.userContentController.add(self, name: "selectionCopy")
@@ -1520,8 +1523,21 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         if ProcessInfo.processInfo.environment["FLUX_WEBKIT_ALLOW_NETWORK"] == "1" {
             launchWebView()
         } else {
+            // B16-20: Compile blocking rules in a private WKContentRuleListStore under the temporary
+            // probe directory instead of WebKit's persistent default store!
+            let ruleStoreDir = imageDirectory.appendingPathComponent("wk-content-rule-store", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: ruleStoreDir, withIntermediateDirectories: true)
+            } catch {
+                failProbe("Failed to create isolated WKContentRuleListStore directory: \(error)")
+            }
+            guard let store = WKContentRuleListStore(url: ruleStoreDir) else {
+                failProbe("Failed to initialize isolated WKContentRuleListStore at \(ruleStoreDir.path)")
+                return
+            }
+            contentRuleListStore = store
             let blockExternalRules = #"[{"trigger":{"url-filter":"^https?://.*"},"action":{"type":"block"}}]"#
-            WKContentRuleListStore.default().compileContentRuleList(
+            store.compileContentRuleList(
                 forIdentifier: "FluxRendererIntegrationBlockExternal",
                 encodedContentRuleList: blockExternalRules
             ) { list, error in
@@ -1536,6 +1552,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             }
         }
     }
+    private var contentRuleListStore: WKContentRuleListStore?
     private var workflowDiagramArtifacts: [(id: String, action: String, status: String, destination: URL)] = []
     private var caseAcquiredFocus = false
     private func releaseFocusWindowIfAcquired() {

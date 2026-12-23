@@ -260,6 +260,35 @@ def build_review_packet(root: Path) -> Path:
 
 
 def _build_review_packet_locked(root: Path, out: Path, items: Path, fitz, os, time) -> Path:
+    manifest_path = out / 'manifest.json'
+    # B16-16: Atomically invalidate any previous approval under the lock BEFORE reading or validating
+    # new inputs, and persist an explicit failed status on any early abort so an old `reviewerSignOff: true`
+    # can NEVER remain beside a newly replaced candidate.pdf!
+    if manifest_path.exists():
+        rebuilding_stub = {
+            'layout': 'one item per row; reference / actual output / feedback',
+            'reviewerSignOff': False,
+            'reviewStatus': 'rebuilding',
+        }
+        _atomic_write_bytes(manifest_path, (json.dumps(rebuilding_stub, indent=2) + '\n').encode('utf-8'))
+
+    try:
+        return _build_review_packet_body(root, out, items, manifest_path, fitz, os, time)
+    except BaseException as exc:
+        failed_stub = {
+            'layout': 'one item per row; reference / actual output / feedback',
+            'reviewerSignOff': False,
+            'reviewStatus': 'failed',
+            'failureReason': str(exc),
+        }
+        try:
+            _atomic_write_bytes(manifest_path, (json.dumps(failed_stub, indent=2) + '\n').encode('utf-8'))
+        except Exception:
+            pass
+        raise
+
+
+def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path: Path, fitz, os, time) -> Path:
     raw_cases = json.loads((root / 'docs/research/issue64/math-cases.json').read_text())
     try:
         cases = validate_cases_contract(raw_cases)

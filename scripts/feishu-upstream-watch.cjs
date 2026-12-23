@@ -320,6 +320,8 @@ async function queryAuthoritativeMaxGeneration({ github, context }) {
     let activeCount = 0;
     let expiredCount = 0;
     let latestArtifact = null;
+    let latestCreatedAt = null;
+    let latestExpiresAt = null;
     const listFn = github.rest.actions.listArtifactsForRepo;
     let artifacts = [];
     if (typeof github.paginate === 'function') {
@@ -351,6 +353,8 @@ async function queryAuthoritativeMaxGeneration({ github, context }) {
       if (gen > maxGeneration) {
         maxGeneration = gen;
         latestArtifact = art.name;
+        latestCreatedAt = art.created_at || null;
+        latestExpiresAt = art.expires_at || null;
       }
     }
     return {
@@ -360,9 +364,11 @@ async function queryAuthoritativeMaxGeneration({ github, context }) {
       activeCount,
       expiredCount,
       latestArtifact,
+      latestCreatedAt,
+      latestExpiresAt,
     };
   } catch (err) {
-    return { known: false, maxGeneration: 0, expiredMaxGeneration: 0, activeCount: 0, expiredCount: 0, reason: err?.message || String(err) };
+    return { known: false, maxGeneration: 0, expiredMaxGeneration: 0, activeCount: 0, expiredCount: 0, latestCreatedAt: null, latestExpiresAt: null, reason: err?.message || String(err) };
   }
 }
 
@@ -520,8 +526,35 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
 
   const currentMeta = metadata(issue);
   if (state.metadata !== currentMeta) {
-    const statusAction = issue.state === 'closed' ? 'closed' : 'edited';
-    const bodyOnly = clean(`Parameter Foundry 上游申请有更新\n${issue.title}\n状态：${issue.state}\n标签：${issue.labels.map(l => l.name).join(', ')}`);
+    // B16-22: Compare stored prior state with new state so closed-to-closed label edits report
+    // `edited`, open-to-closed reports `closed`, and closed-to-open reports `reopened`!
+    let prevMeta = null;
+    try {
+      prevMeta = state.metadata ? JSON.parse(state.metadata) : null;
+    } catch {
+      prevMeta = null;
+    }
+    let prevState = null;
+    let prevReason = null;
+    if (Array.isArray(prevMeta) && prevMeta.length >= 3) {
+      prevState = typeof prevMeta[1] === 'string' ? prevMeta[1] : null;
+      prevReason = prevMeta[2] !== undefined ? prevMeta[2] : null;
+    } else if (prevMeta && typeof prevMeta === 'object') {
+      prevState = typeof prevMeta.state === 'string' ? prevMeta.state : null;
+      prevReason = prevMeta.reason !== undefined ? prevMeta.reason : null;
+    }
+    let statusAction = 'edited';
+    if (prevState !== 'closed' && issue.state === 'closed') {
+      statusAction = 'closed';
+    } else if (prevState === 'closed' && issue.state === 'open') {
+      statusAction = 'reopened';
+    }
+    const reasonLine = (issue.state_reason !== undefined && issue.state_reason !== prevReason && issue.state_reason)
+      ? `\n原因：${issue.state_reason}`
+      : '';
+    const bodyOnly = clean(
+      `Parameter Foundry 上游申请有更新\n${issue.title}\n状态：${issue.state}${reasonLine}\n标签：${issue.labels.map(l => l.name).join(', ')}`
+    );
     advanceGeneration(state, effectiveFloor);
     state.pending = {
       eventKind: 'issue_updated',
@@ -560,6 +593,24 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     save();
     if (restoredFromV1) {
       return { status: 'migrated-v1', hasPending: false, generation: state.generation };
+    }
+  }
+
+  // B16-10: Renew the latest verified committed generation artifact well before its 90-day
+  // retention expires so normal quiet periods never cause the last generation record to vanish!
+  if (authGen && authGen.known && authMax > 0) {
+    const nowMs = Number.isFinite(options.nowMs) ? Number(options.nowMs) : Date.now();
+    const renewAfterDays = Number.isFinite(options.renewalIntervalDays) ? Number(options.renewalIntervalDays) : 45;
+    const minRemainingDays = Number.isFinite(options.renewalRemainingDays) ? Number(options.renewalRemainingDays) : 30;
+    const dayMs = 24 * 60 * 60 * 1000;
+    const createdMs = authGen.latestCreatedAt ? Date.parse(authGen.latestCreatedAt) : NaN;
+    const expiresMs = authGen.latestExpiresAt ? Date.parse(authGen.latestExpiresAt) : NaN;
+    const dueByAge = Number.isFinite(createdMs) && (nowMs - createdMs >= renewAfterDays * dayMs);
+    const dueByExpiry = Number.isFinite(expiresMs) && (expiresMs - nowMs <= minRemainingDays * dayMs);
+    if (dueByAge || dueByExpiry) {
+      advanceGeneration(state, effectiveFloor);
+      save();
+      return { status: 'idle-refresh', hasPending: false, generation: state.generation };
     }
   }
 
@@ -674,26 +725,32 @@ function makeSender(issueTitle, sendImpl = sendMessage) {
   );
 }
 
-async function runPrepare({ github, context, core, stateStore = null }) {
+async function runPrepare({ github, context, core, stateStore = null, sendImpl = sendMessage, nowMs = undefined }) {
   const target = { owner: 'jenkins-infra', repo: 'repository-permissions-updater', issue_number: 5412 };
-  const issue = (await github.rest.issues.get(target)).data;
-  const comments = await github.paginate(github.rest.issues.listComments, { ...target, per_page: 100 });
-  const file = '.upstream-watch/state.json';
-  const state = stateStore
-    ? stateStore.read()
-    : (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {});
-  const allowBaselineInit = context.payload.inputs?.initialize_baseline === 'true' || process.env.UPSTREAM_ALLOW_BASELINE_INIT === 'true';
-  const reconcileV1Migration = context.payload.inputs?.reconcile_v1_migration === 'true' || process.env.UPSTREAM_RECONCILE_V1_MIGRATION === 'true';
-  const resolvePending = context.payload.inputs?.resolve_pending || process.env.UPSTREAM_RESOLVE_PENDING || 'none';
-  const legacyCursor = context.payload.inputs?.legacy_cursor || process.env.UPSTREAM_LEGACY_CURSOR || '';
-  const matchedKey = String(process.env.UPSTREAM_CACHE_MATCHED_KEY || '');
-  const restoredFromV1 = matchedKey.startsWith('upstream-5412-v1-');
-  const save = stateStore
-    ? () => stateStore.write(state)
-    : () => writeFileAtomic(file, JSON.stringify(state));
+  const testConnection = context.payload?.inputs?.test_connection === 'true'
+    || context.payload?.inputs?.test_connection === true
+    || process.env.UPSTREAM_TEST_CONNECTION === 'true';
+  const allowBaselineInit = context.payload?.inputs?.initialize_baseline === 'true'
+    || context.payload?.inputs?.initialize_baseline === true
+    || process.env.UPSTREAM_ALLOW_BASELINE_INIT === 'true';
+  const reconcileV1Migration = context.payload?.inputs?.reconcile_v1_migration === 'true'
+    || context.payload?.inputs?.reconcile_v1_migration === true
+    || process.env.UPSTREAM_RECONCILE_V1_MIGRATION === 'true';
+  const resolvePending = String(context.payload?.inputs?.resolve_pending || process.env.UPSTREAM_RESOLVE_PENDING || 'none').trim();
+  const legacyCursor = String(context.payload?.inputs?.legacy_cursor || process.env.UPSTREAM_LEGACY_CURSOR || '').trim();
 
-  if (context.payload.inputs?.test_connection === 'true') {
-    const send = makeSender(issue.title);
+  // B16-11: Isolate test_connection into a pure test-only mode BEFORE touching state, cursor, or
+  // real deliveries; reject conflicting reconciliation inputs before sending anything!
+  if (testConnection) {
+    if (allowBaselineInit || reconcileV1Migration || resolvePending.toLowerCase() !== 'none' || legacyCursor.length > 0) {
+      throw new Error(
+        'Refusing to combine test_connection=true with state reconciliation options ' +
+        '(initialize_baseline, reconcile_v1_migration, resolve_pending, or legacy_cursor); ' +
+        'run test_connection alone to isolate the connection check.'
+      );
+    }
+    const issue = (await github.rest.issues.get(target)).data;
+    const send = makeSender(issue.title, sendImpl);
     const bodyOnly = 'Parameter Foundry 上游通知连接测试：仅监控 #5412，新评论和状态变化将转发到本群。';
     await send(`${bodyOnly}\n${issue.html_url}`, {
       eventKind: 'connection_test',
@@ -702,7 +759,24 @@ async function runPrepare({ github, context, core, stateStore = null }) {
       body: bodyOnly,
       issueTitle: issue.title,
     });
+    core.setOutput('has_pending', 'false');
+    core.setOutput('state_status', 'connection-test-only');
+    core.setOutput('generation', '0');
+    core.info('Upstream watch connection test sent (test-only mode; cursor and pending deliveries untouched).');
+    return { status: 'connection-test-only', hasPending: false, generation: 0 };
   }
+
+  const issue = (await github.rest.issues.get(target)).data;
+  const comments = await github.paginate(github.rest.issues.listComments, { ...target, per_page: 100 });
+  const file = '.upstream-watch/state.json';
+  const state = stateStore
+    ? stateStore.read()
+    : (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {});
+  const matchedKey = String(process.env.UPSTREAM_CACHE_MATCHED_KEY || '');
+  const restoredFromV1 = matchedKey.startsWith('upstream-5412-v1-');
+  const save = stateStore
+    ? () => stateStore.write(state)
+    : () => writeFileAtomic(file, JSON.stringify(state));
 
   const authoritativeGeneration = await queryAuthoritativeMaxGeneration({ github, context });
   const result = prepareNextDelivery(state, issue, comments, save, {
@@ -712,6 +786,7 @@ async function runPrepare({ github, context, core, stateStore = null }) {
     legacyCursor,
     restoredFromV1,
     authoritativeGeneration,
+    nowMs,
   });
   core.setOutput('has_pending', result.hasPending ? 'true' : 'false');
   core.setOutput('state_status', result.status);

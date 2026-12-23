@@ -168,14 +168,19 @@ def prune_items(xml_text, max_items):
     return pruned
 
 
+def _normalized_short_version(node: ET.Element) -> str:
+    """Canonical trimmed shortVersionString reader used consistently across preflight,
+    removal, baseline diff, and final feed uniqueness checks (B16-08)."""
+    return (node.findtext(f'{{{SPARKLE}}}shortVersionString') or '').strip()
+
+
 def _extract_item_blocks(xml_text: str):
     bare_spans, _ = _find_verified_channel_item_spans(xml_text, include_ws=False)
-    version_tag = f'{{{SPARKLE}}}shortVersionString'
     items = []
     for s, e in bare_spans:
         raw = xml_text[s:e]
         node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw}</rss>')[0]
-        items.append((node.findtext(version_tag), raw))
+        items.append((_normalized_short_version(node), raw))
     ws_spans, _ = _find_verified_channel_item_spans(xml_text, include_ws=True)
     parts = []
     pos = 0
@@ -351,18 +356,20 @@ def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
     if len(incoming) != 1 or incoming[0].tag != 'item':
         raise ValueError('Expected exactly one release item')
     version_tag = f'{{{SPARKLE}}}shortVersionString'
-    if incoming[0].findtext(version_tag) != version:
+    version_norm = str(version).strip()
+    if _normalized_short_version(incoming[0]) != version_norm or incoming[0].findtext(version_tag) != version_norm:
         raise ValueError('Release item version mismatch')
     bare_spans, _ = _find_verified_channel_item_spans(original, include_ws=False)
 
     # Preserve all unrelated bytes (including exact CRLF/LF line endings and adjacent XML comments!),
-    # expanding removal bounds ONLY across actual original whitespace (B9-73, B10-28, B13-42).
+    # expanding removal bounds ONLY across actual original whitespace, matching normalized
+    # shortVersionString so whitespace-padded entries are cleanly replaced instead of duplicated (B9-73, B10-28, B13-42, B16-08).
     rebuilt = []
     pos = 0
     for bare_s, bare_e in bare_spans:
         raw_bare = original[bare_s:bare_e]
         node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_bare}</rss>')[0]
-        if node.findtext(version_tag) == version:
+        if _normalized_short_version(node) == version_norm:
             # Expand strictly over real original leading whitespace/blank lines, never over adjacent comments!
             rem_s, rem_e = _expand_span_across_real_ws(
                 original, bare_s, bare_e, include_leading_blank_lines=True, include_trailing_line=False
@@ -389,20 +396,34 @@ def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
     lang_end = lang_matches[0].end()
     updated = updated[:lang_end] + eol + eol + item_clean + updated[lang_end:]
     updated = prune_items(updated, max_items)
-    # Validate parsed XML AND require exactly one active channel item with the exact expected identity
-    # before touching the live feed (B11-14).
+    # Validate parsed XML AND require exactly one active channel item with normalized version match
+    # plus unique normalized shortVersionString and build numbers across the resulting feed (B11-14, B16-08).
     final_root = ET.fromstring(updated)
     expected_identity = _channel_item_identity(incoming[0])
+    final_items = final_root.findall('./channel/item')
     final_matching = [
         _channel_item_identity(node)
-        for node in final_root.findall('./channel/item')
-        if node.findtext(version_tag) == version
+        for node in final_items
+        if _normalized_short_version(node) == version_norm
     ]
     if final_matching != [expected_identity]:
         raise ValueError(
             f'Appcast write verification failed: expected single active item {expected_identity!r}, '
             f'found {final_matching!r}'
         )
+    seen_versions: set[str] = set()
+    seen_builds: set[int] = set()
+    for idx, node in enumerate(final_items, start=1):
+        nv = _normalized_short_version(node)
+        if nv:
+            if nv in seen_versions:
+                raise ValueError(f'Appcast write verification failed: duplicate normalized version {nv!r}')
+            seen_versions.add(nv)
+        build_val = validate_historical_item_build(node, idx)
+        if build_val is not None:
+            if build_val in seen_builds:
+                raise ValueError(f'Appcast write verification failed: duplicate build number {build_val}')
+            seen_builds.add(build_val)
     _atomic_write_text(path, updated)
 
 

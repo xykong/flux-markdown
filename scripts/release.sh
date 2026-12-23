@@ -58,6 +58,150 @@ if [ "$(git branch --show-current)" != "master" ]; then
     echo "Release requires master" >&2
     exit 1
 fi
+
+# B16-04: On --resume, recognize verified interrupted pre-commit version-bump (.version/CHANGELOG.md)
+# or pre-commit MacPorts Portfile states BEFORE applying the generic clean-tree check. Validate exact
+# base, digests, index agreement, and zero unrelated edits before completing a path-limited commit.
+if $RESUME && [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+    python3 - "$VERSION_FILE" "$CHANGELOG_FILE" <<'PY_RESUME_PRECOMMIT'
+from __future__ import annotations
+import hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+
+version_file, changelog_file = sys.argv[1:3]
+
+def git_out(*args: str) -> str:
+    return subprocess.check_output(['git', *args], text=True)
+
+def git_bytes(*args: str) -> bytes:
+    return subprocess.check_output(['git', *args])
+
+raw_status = git_bytes('status', '--porcelain=v1', '-z', '--untracked-files=no')
+entries = [e for e in raw_status.split(b'\0') if e]
+dirty_paths: set[str] = set()
+for entry in entries:
+    if len(entry) < 4:
+        sys.exit('❌ Unexpected git status format during --resume pre-commit check.')
+    xy = entry[:2].decode('ascii', 'replace')
+    if 'U' in xy or xy in ('AA', 'DD'):
+        sys.exit(f'❌ Unmerged path detected during --resume ({xy!r}); resolve manually.')
+    path_str = entry[3:].decode('utf-8', 'surrogateescape')
+    dirty_paths.add(path_str)
+
+if not dirty_paths:
+    raise SystemExit(0)
+
+if not Path(version_file).is_file():
+    sys.exit('❌ Missing .version file during --resume pre-commit check.')
+cur_ver = Path(version_file).read_text(encoding='utf-8').strip()
+if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', cur_ver):
+    sys.exit(f'❌ Invalid version in .version ({cur_ver!r}) during --resume.')
+
+head = git_out('rev-parse', '--verify', 'HEAD').strip()
+
+def check_index_matches_worktree(path_s: str, expected_bytes: bytes) -> None:
+    p_staged = subprocess.run(['git', 'diff', '--cached', '--quiet', '--', path_s])
+    if p_staged.returncode != 0:
+        staged_bytes = git_bytes('show', f':{path_s}')
+        if staged_bytes != expected_bytes:
+            sys.exit(
+                f'❌ Staged index contents of {path_s} differ from verified release bytes; '
+                'preserving your changes and refusing automatic --resume commit.'
+            )
+
+# Case 1: Verified pre-commit version bump (.version + CHANGELOG.md matching prep-intent).
+allowed_bump_paths = {version_file, changelog_file, '.build_number', 'scripts/increment_version.sh'}
+intent_path = Path(f'build/artifacts/prep-intent-v{cur_ver}.json')
+if dirty_paths <= allowed_bump_paths and intent_path.is_file():
+    try:
+        intent = json.loads(intent_path.read_text(encoding='utf-8'))
+    except Exception as exc:
+        sys.exit(f'❌ Unreadable pre-bump intent {intent_path}: {exc}')
+    if intent.get('version') != cur_ver or intent.get('tag') != f'v{cur_ver}':
+        sys.exit(f'❌ Pre-bump intent {intent_path} does not match .version ({cur_ver}); resolve manually.')
+    if head != intent.get('base_commit'):
+        sys.exit(
+            f'❌ HEAD ({head[:12]}) does not match recorded pre-bump base commit '
+            f'({str(intent.get("base_commit") or "")[:12]}); resolve manually.'
+        )
+    ver_bytes = Path(version_file).read_bytes()
+    if ver_bytes.decode('utf-8', 'replace').strip() != cur_ver:
+        sys.exit('❌ .version does not match intended version during --resume.')
+    cl_bytes = Path(changelog_file).read_bytes()
+    if hashlib.sha256(cl_bytes).hexdigest() != intent.get('changelog_sha256'):
+        sys.exit('❌ Working CHANGELOG.md differs from recorded pre-bump intent digest; preserving edits and aborting --resume.')
+    notes_p = Path(str(intent.get('notes_path') or ''))
+    if not notes_p.is_file() or hashlib.sha256(notes_p.read_bytes()).hexdigest() != intent.get('notes_sha256'):
+        sys.exit(f'❌ Versioned release notes {notes_p} missing or modified since intent capture.')
+    if not Path('release_notes_tmp.md').is_file() or hashlib.sha256(Path('release_notes_tmp.md').read_bytes()).hexdigest() != intent.get('notes_sha256'):
+        sys.exit('❌ release_notes_tmp.md missing or modified since intent capture.')
+    check_index_matches_worktree(version_file, ver_bytes)
+    check_index_matches_worktree(changelog_file, cl_bytes)
+    for opt_rm in ('.build_number', 'scripts/increment_version.sh'):
+        if opt_rm in dirty_paths and Path(opt_rm).exists():
+            sys.exit(f'❌ Unexpected modification to {opt_rm} during pre-bump --resume; resolve manually.')
+    commit_paths = [version_file, changelog_file]
+    subprocess.run(['git', 'add', '--', version_file, changelog_file], check=True)
+    for opt_rm in ('.build_number', 'scripts/increment_version.sh'):
+        if opt_rm in dirty_paths:
+            commit_paths.append(opt_rm)
+    subprocess.run(
+        ['git', 'commit', '--only', '-m', f'chore(release): bump version to {cur_ver}', '--', *commit_paths],
+        check=True,
+    )
+    sys.stderr.write(f'ℹ️  Reconciled verified pre-commit version bump for v{cur_ver}.\n')
+    raise SystemExit(0)
+
+# Case 2: Verified pre-commit MacPorts Portfile update matching tag derivation, tarball, and receipt.
+if dirty_paths == {'macports/Portfile'}:
+    tag = f'v{cur_ver}'
+    tag_proc = subprocess.run(['git', 'rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}'], capture_output=True, text=True)
+    receipt_path = Path(f'build/artifacts/.portfile-verified-v{cur_ver}.sha256')
+    tarball_path = Path(f'build/artifacts/FluxMarkdown-{cur_ver}-macports-source.tar.gz')
+    prep_path = Path(f'build/artifacts/prep-v{cur_ver}.json')
+    if tag_proc.returncode == 0 and receipt_path.is_file() and tarball_path.is_file() and prep_path.is_file():
+        tag_commit = tag_proc.stdout.strip()
+        prep = json.loads(prep_path.read_text(encoding='utf-8'))
+        if prep.get('commit') != tag_commit or prep.get('version') != cur_ver:
+            sys.exit('❌ Prep metadata mismatch during Portfile --resume; resolve manually.')
+        # Validate post-tag history up to HEAD before committing Portfile.
+        subprocess.run(['python3', 'scripts/release-manifest.py', 'verify-history', '--prep-only', tag_commit, head], check=True)
+        expected_sha = receipt_path.read_text(encoding='utf-8').strip()
+        pf_bytes = Path('macports/Portfile').read_bytes()
+        actual_sha = hashlib.sha256(pf_bytes).hexdigest()
+        if not re.fullmatch(r'[0-9a-f]{64}', expected_sha) or actual_sha != expected_sha:
+            sys.exit('❌ Working macports/Portfile differs from verified exporter receipt; preserving edits and aborting --resume.')
+        check_index_matches_worktree('macports/Portfile', pf_bytes)
+        # Independently derive expected Portfile bytes from tag_commit:macports/Portfile and tarball checksums!
+        sys.path.insert(0, str(Path('scripts').resolve()))
+        import importlib.util
+        spec = importlib.util.spec_from_file_location('release_manifest_mod', Path('scripts/release-manifest.py'))
+        rm_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rm_mod)
+        # Verify worktree Portfile against independent tag derivation by staging into git object store only AFTER verification.
+        tar_bytes = tarball_path.read_bytes()
+        exp_sha256 = hashlib.sha256(tar_bytes).hexdigest()
+        exp_size = len(tar_bytes)
+        exp_rmd160 = rm_mod.compute_rmd160(tar_bytes)
+        base_pf = git_bytes('show', f'{tag_commit}:macports/Portfile').decode('utf-8')
+        derived = re.sub(r'(?m)^(github\.setup\s+\S+\s+\S+\s+)\S+(\s+v)$', lambda m: f'{m.group(1)}{cur_ver}{m.group(2)}', base_pf)
+        derived = re.sub(r'(?m)^(\s*rmd160\s+)[0-9a-fA-F]+(\s*\\?)$', lambda m: f'{m.group(1)}{exp_rmd160}{m.group(2)}', derived)
+        derived = re.sub(r'(?m)^(\s*sha256\s+)[0-9a-fA-F]+(\s*\\?)$', lambda m: f'{m.group(1)}{exp_sha256}{m.group(2)}', derived)
+        derived = re.sub(r'(?m)^(\s*size\s+)[0-9]+(\s*)$', lambda m: f'{m.group(1)}{exp_size}{m.group(2)}', derived)
+        if derived.encode('utf-8') != pf_bytes:
+            sys.exit('❌ Working macports/Portfile does not match independently derived Portfile bytes from tag + tarball; preserving edits and aborting --resume.')
+        subprocess.run(['git', 'add', '--', 'macports/Portfile'], check=True)
+        subprocess.run(['git', 'commit', '--only', '-m', f'chore(macports): update Portfile checksums for {tag}', '--', 'macports/Portfile'], check=True)
+        new_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+        subprocess.run(['python3', 'scripts/release-manifest.py', 'verify-history', '--prep-only', tag_commit, new_head], check=True)
+        subprocess.run(['python3', 'scripts/release-manifest.py', 'verify-portfile-blob', new_head, cur_ver, expected_sha, tag_commit], check=True)
+        sys.stderr.write(f'ℹ️  Reconciled verified pre-commit macports/Portfile update for {tag}.\n')
+        raise SystemExit(0)
+
+sys.exit('Commit tracked changes before release preparation')
+PY_RESUME_PRECOMMIT
+fi
+
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
     echo "Commit tracked changes before release preparation" >&2
     exit 1

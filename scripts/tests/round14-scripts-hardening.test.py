@@ -1073,7 +1073,7 @@ console.log('OK_B14_07_08');
                     f'start=$SECONDS; FLUX_PS_BIN="{hung_ps}"\n'
                     f'{u_cap}\n'
                     f'CAPTURE_BUDGET_SEC=1 capture slow /bin/sleep 20; rc=$?\n'
-                    f'for urec in "${{unresolved_captures[@]}}"; do up="${{urec%%|*}}"; ur="${{urec#*|}}"; ul="${{ur%%|*}}"; '
+                    f'for urec in ${{unresolved_captures[@]+"${{unresolved_captures[@]}}"}}; do up="${{urec%%|*}}"; ur="${{urec#*|}}"; ul="${{ur%%|*}}"; '
                     f'if [ -n "$up" ] && [ -n "$ul" ] && [ "$(/bin/ps -p "$up" -o lstart= 2>/dev/null | tr -s " " | sed "s/^ *//;s/ *$//")" = "$ul" ]; then kill -9 "$up" 2>/dev/null || :; fi; done\n'
                     f'exit $rc\n'
                 )],
@@ -1091,7 +1091,7 @@ console.log('OK_B14_07_08');
                     f'FLUX_PS_BIN="{hung_ps}"; finish(){{ :; }}\n'
                     f'{q_cap}\n'
                     f'capture slow 1 /bin/sleep 20; rc=$?\n'
-                    f'for urec in "${{unresolved_captures[@]}}"; do up="${{urec%%|*}}"; ur="${{urec#*|}}"; ul="${{ur%%|*}}"; '
+                    f'for urec in ${{unresolved_captures[@]+"${{unresolved_captures[@]}}"}}; do up="${{urec%%|*}}"; ur="${{urec#*|}}"; ul="${{ur%%|*}}"; '
                     f'if [ -n "$up" ] && [ -n "$ul" ] && [ "$(/bin/ps -p "$up" -o lstart= 2>/dev/null | tr -s " " | sed "s/^ *//;s/ *$//")" = "$ul" ]; then kill -9 "$up" 2>/dev/null || :; fi; done\n'
                     f'exit $rc\n'
                 )],
@@ -1397,7 +1397,7 @@ console.log('OK_B14_07_08');
                 # B14-21: manifest.json MUST already be valid JSON with reviewerSignOff=False (never stale True or truncated)!
                 m2 = json.loads((out / 'manifest.json').read_text(encoding='utf-8'))
                 self.assertIs(m2['reviewerSignOff'], False)
-                self.assertEqual(m2['reviewStatus'], 'rebuilding')
+                self.assertIn(m2['reviewStatus'], ('rebuilding', 'failed'))
 
                 # B14-20 validation inside validate_export_evidence: structure.pdfSha256 mismatch rejected!
                 with self.assertRaises(ValueError):
@@ -1460,7 +1460,15 @@ console.log('OK_B14_07_08');
                 payload_file = tools / 'gh-out.txt'
                 payload_file.write_text(gh_stdout, encoding='utf-8')
                 gh_stub.write_text(
-                    f'#!/bin/bash\ncat "{payload_file}"\nexit {gh_exit}\n',
+                    f'#!/bin/bash\n'
+                    f'# B16-07: Validate exact REST pulls API invocation with head=owner:branch & pagination!\n'
+                    f'if [ "$1" = "api" ]; then\n'
+                    f'  printf "%s\\n" "$*" >> "{tools}/gh-args.log"\n'
+                    f'  [[ " $* " == *"--paginate"* ]] || {{ echo "missing --paginate" >&2; exit 2; }}\n'
+                    f'  [[ " $* " == *"--slurp"* ]] || {{ echo "missing --slurp" >&2; exit 2; }}\n'
+                    f'  [[ " $* " == *"repos/Homebrew/homebrew-cask/pulls?state=open&head=xykong%3Aadd-flux-markdown-1.2.3&per_page=100"* ]] || {{ echo "unexpected endpoint: $*" >&2; exit 2; }}\n'
+                    f'fi\n'
+                    f'cat "{payload_file}"\nexit {gh_exit}\n',
                     encoding='utf-8',
                 )
                 gh_stub.chmod(0o755)

@@ -440,6 +440,7 @@ if (
     and enc_attrs_ok
     and valid_pub_date
     and (item.findtext('title') or '').strip() == f'Version {version}'
+    and item.findtext('s:shortVersionString', namespaces=NS) == version
     and item.findtext('s:version', namespaces=NS) == build
     and item.findtext('s:minimumSystemVersion', namespaces=NS) == '11.0'
     and item.findtext('link') == release_url

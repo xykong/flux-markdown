@@ -731,6 +731,73 @@ drain_unresolved_captures() {
   done
   unresolved_captures=()
 }
+# B16-12: Launch each capture inside a parent-owned process-group supervisor that creates
+# its own child PGID from launch, enforces the monotonic deadline + file-size cap independently
+# of ps/pgrep, and stops & reaps -$cpid on deadline expiry or termination signal.
+_start_supervised_capture() {
+  local budget_ms=$1 fsize_blocks=$2 out_file=$3 err_file=$4 timeout_marker=$5
+  shift 5
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+    my ($budget_ms, $fsize_blocks, $out_file, $err_file, $timeout_marker, @cmd) = @ARGV;
+    my $stop_req = 0;
+    $SIG{TERM} = sub { $stop_req = 1; };
+    $SIG{INT}  = sub { $stop_req = 1; };
+    $SIG{HUP}  = sub { $stop_req = 1; };
+    my $cpid = fork();
+    exit 1 unless defined $cpid;
+    if ($cpid == 0) {
+      POSIX::setpgid(0, 0);
+      open(STDOUT, ">", $out_file) or exit 127;
+      if (defined $err_file && length($err_file)) {
+        open(STDERR, ">", $err_file) or exit 127;
+      } else {
+        open(STDERR, ">&STDOUT") or exit 127;
+      }
+      exec("/bin/sh", "-c", "ulimit -f " . int($fsize_blocks) . "; exec \"\$@\"", "--", @cmd);
+      exit 127;
+    }
+    POSIX::setpgid($cpid, $cpid);
+    my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+    my ($reaped, $st, $timed_out) = (0, 0, 0);
+    while (!$reaped) {
+      my $wp = waitpid($cpid, WNOHANG);
+      if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
+      if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
+      if ($stop_req) { last; }
+      if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $timed_out = 1; last; }
+      sleep 0.02;
+    }
+    if (!$reaped) {
+      if ($timed_out && defined $timeout_marker && length($timeout_marker)) {
+        if (open(my $tf, ">", $timeout_marker)) { close($tf); }
+      }
+      kill("TERM", -$cpid); kill("TERM", $cpid);
+      my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
+        my $wp = waitpid($cpid, WNOHANG);
+        if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+        sleep 0.02;
+      }
+      if (!$reaped || kill(0, -$cpid)) {
+        kill("KILL", -$cpid); kill("KILL", $cpid);
+        my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+        while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+          my $wp = waitpid($cpid, WNOHANG);
+          if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+          sleep 0.02;
+        }
+      }
+      exit($timed_out ? 124 : 143);
+    }
+    if (kill(0, -$cpid)) {
+      kill("TERM", -$cpid);
+      my $gd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
+      while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $gd) { sleep 0.02; }
+      kill("KILL", -$cpid) if kill(0, -$cpid);
+    }
+    exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
+  ' -- "$budget_ms" "$fsize_blocks" "$out_file" "$err_file" "$timeout_marker" "$@" <&0 >/dev/null 2>&1 &
+}
 capture() {
   if [ "${IN_BASELINE:-0}" = 1 ] && [ -f "$raw/baseline.stop" ]; then
     exit 143
@@ -739,12 +806,13 @@ capture() {
   local budget_sec="${CAPTURE_BUDGET_SEC:-5}"
   shift
   self_pid=$(exec /bin/sh -c 'echo $PPID')
-  # B14-15: Start ONE CLOCK_MONOTONIC capture budget BEFORE launch so identity lookups subtract from it!
+  # B14-15 & B16-12: Start ONE CLOCK_MONOTONIC capture budget BEFORE launch AND supervise child PGID!
   local cap_budget_ms cap_deadline_ms rem_ms id_budget_ms watch_sec wait_ms
   cap_budget_ms=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; print int($b * 1000);' "$budget_sec")
   cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
-  (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2>&1 & pid=$!
+  _start_supervised_capture "$cap_budget_ms" 32 "$raw/$label.txt" "" "$raw/$label.timeout" "$@"
+  pid=$!
   active_capture_pid="$pid"
   rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
   if [ "$rem_ms" -gt 0 ]; then
@@ -768,7 +836,7 @@ capture() {
     fi
     active_guard_lstart="$guard_start"
     rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
-    wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1500 ))
+    wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1800 ))
     wait_bounded_ms "$pid" "$wait_ms" || :
     local completed_ms
     completed_ms=$(mono_now_ms)
@@ -791,20 +859,27 @@ capture() {
     fi
     active_guard_pid=; active_guard_lstart=
   else
-    # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29, B14-15).
+    # Process identity unavailable: never signal an unverified PID, while the supervisor owns and
+    # reaps its private child process group independently at the monotonic deadline (B7-29, B14-15, B16-12)!
     rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
-    wait_bounded_ms "$pid" "$rem_ms" || :
+    wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1800 ))
+    wait_bounded_ms "$pid" "$wait_ms" || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       status=124
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
       unresolved_captures+=("${pid}||${self_pid}|${label}")
+    elif [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+      status=124
+      : > "$raw/$label.timeout"
+      printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
     else
       status="$WAIT_EXIT_CODE"
     fi
     active_capture_pid=; active_capture_lstart=
   fi
   [ ! -f "$raw/$label.timeout" ] || status=124
+  [ -f "$raw/$label.txt" ] || : > "$raw/$label.txt"
   printf '%s exit=%s elapsed=%s bytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" >> "$raw/checks.txt"
   # Labels are internal constants only. No arbitrary command output enters the manifest.
   printf '%s exit=%s elapsed=%s sinceStart=%s\n' "$label" "$status" "$((SECONDS-began))" "$((SECONDS-start))" >> "$safe/checks.txt"
@@ -825,7 +900,8 @@ capture_stdout_only() {
   cap_budget_ms=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; print int($b * 1000);' "$budget_sec")
   cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
-  (ulimit -f 32; "$@") <&0 > "$raw/$label.txt" 2> "$raw/$label.stderr" & pid=$!
+  _start_supervised_capture "$cap_budget_ms" 32 "$raw/$label.txt" "$raw/$label.stderr" "$raw/$label.timeout" "$@"
+  pid=$!
   active_capture_pid="$pid"
   rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
   if [ "$rem_ms" -gt 0 ]; then
@@ -849,7 +925,7 @@ capture_stdout_only() {
     fi
     active_guard_lstart="$guard_start"
     rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
-    wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1500 ))
+    wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1800 ))
     wait_bounded_ms "$pid" "$wait_ms" || :
     local completed_ms
     completed_ms=$(mono_now_ms)
@@ -870,20 +946,26 @@ capture_stdout_only() {
     fi
     active_guard_pid=; active_guard_lstart=
   else
-    # Process identity unavailable: enforce bounded deadline without signaling an unverified PID (B7-29, B14-15).
     rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
-    wait_bounded_ms "$pid" "$rem_ms" || :
+    wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1800 ))
+    wait_bounded_ms "$pid" "$wait_ms" || :
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       status=124
       : > "$raw/$label.timeout"
       printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
       unresolved_captures+=("${pid}||${self_pid}|${label}")
+    elif [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+      status=124
+      : > "$raw/$label.timeout"
+      printf '%s identityUnverifiedTimeout=true\n' "$label" >> "$safe/checks.txt"
     else
       status="$WAIT_EXIT_CODE"
     fi
     active_capture_pid=; active_capture_lstart=
   fi
   [ ! -f "$raw/$label.timeout" ] || status=124
+  [ -f "$raw/$label.txt" ] || : > "$raw/$label.txt"
+  [ -f "$raw/$label.stderr" ] || : > "$raw/$label.stderr"
   printf '%s exit=%s elapsed=%s bytes=%s stderrBytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" "$(/usr/bin/stat -f %z "$raw/$label.stderr")" >> "$raw/checks.txt"
   printf '%s exit=%s elapsed=%s sinceStart=%s\n' "$label" "$status" "$((SECONDS-began))" "$((SECONDS-start))" >> "$safe/checks.txt"
   if [ "$(/usr/bin/stat -f %z "$raw/$label.txt")" -ge 32768 ]; then
@@ -1269,12 +1351,19 @@ while true; do
   for domain in gui user; do
     for job in updater progress; do
       rem_sec=$(remaining_budget_sec) || { budget_exhausted=1; break; }
-      CAPTURE_BUDGET_SEC="$rem_sec" capture "sample-$sample-$domain-$job" /bin/launchctl print "$domain/$uid/com.xykong.Markdown-sparkle-$job"
-      /usr/bin/awk -v sample="$sample" -v domain="$domain" -v job="$job" '
-        $1 == "state" && $2 == "=" && $3 ~ /^(running|waiting|exited|spawn|not|pending)$/ { print "sample=" sample " domain=" domain " job=" job " state=" $3 }
-        $1 == "pid" && $2 == "=" && $3 ~ /^[0-9]+$/ { print $3 >> pids; print "sample=" sample " domain=" domain " job=" job " pid=" $3 }
-        $1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=" && $5 ~ /^-?[0-9]+$/ { print "sample=" sample " domain=" domain " job=" job " lastExit=" $5 }
-      ' pids="$raw/pids.txt" "$raw/sample-$sample-$domain-$job.txt" >> "$safe/jobs.txt"
+      # B16-13: Capture launchctl print stdout-only, check return code, emit a failed-sample
+      # marker on any error, and parse ONLY complete exit=0 samples into safe/jobs.txt and pids.txt!
+      job_rc=0
+      CAPTURE_BUDGET_SEC="$rem_sec" capture_stdout_only "sample-$sample-$domain-$job" "${FLUX_LAUNCHCTL_BIN:-/bin/launchctl}" print "$domain/$uid/com.xykong.Markdown-sparkle-$job" || job_rc=$?
+      if [ "$job_rc" -eq 0 ] && [ "$(/usr/bin/stat -f %z "$raw/sample-$sample-$domain-$job.txt")" -lt 32768 ]; then
+        /usr/bin/awk -v sample="$sample" -v domain="$domain" -v job="$job" '
+          $1 == "state" && $2 == "=" && $3 ~ /^(running|waiting|exited|spawn|not|pending)$/ { print "sample=" sample " domain=" domain " job=" job " state=" $3 }
+          $1 == "pid" && $2 == "=" && $3 ~ /^[0-9]+$/ { print $3 >> pids; print "sample=" sample " domain=" domain " job=" job " pid=" $3 }
+          $1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=" && $5 ~ /^-?[0-9]+$/ { print "sample=" sample " domain=" domain " job=" job " lastExit=" $5 }
+        ' pids="$raw/pids.txt" "$raw/sample-$sample-$domain-$job.txt" >> "$safe/jobs.txt"
+      else
+        printf 'sample=%s domain=%s job=%s launchctlFailed=true exit=%s\n' "$sample" "$domain" "$job" "$job_rc" >> "$safe/jobs.txt"
+      fi
     done
     [ "$budget_exhausted" -eq 0 ] || break
   done

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import math
@@ -133,12 +134,62 @@ try:
         # Keep ONE single monotonic deadline from launch without restarting after the first lookup (B10-34).
         start = time.monotonic()
         monitor_deadline = start + max_probe_seconds + grace_seconds
+        probe_pgid = None
+
+        def _group_alive(pgid: int) -> bool:
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError as exc:
+                return exc.errno != errno.ESRCH
+
+        def _quiesce_probe_group(proc, pgid: int, *, allow_grace: bool) -> bool:
+            """Reap leader AND confirm entire owned probe session/process group is quiescent (B16-15)."""
+            if allow_grace and _group_alive(pgid):
+                gd = time.monotonic() + 0.25
+                while time.monotonic() < gd and _group_alive(pgid):
+                    time.sleep(0.02)
+            if proc.poll() is not None and not _group_alive(pgid):
+                return True
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            td = time.monotonic() + 5.0
+            while time.monotonic() < td:
+                if proc.poll() is not None and not _group_alive(pgid):
+                    return True
+                time.sleep(0.05)
+            if proc.poll() is None or _group_alive(pgid):
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                kd = time.monotonic() + 5.0
+                while time.monotonic() < kd:
+                    if proc.poll() is not None and not _group_alive(pgid):
+                        return True
+                    time.sleep(0.05)
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+            return proc.poll() is not None and not _group_alive(pgid)
+
         try:
             in_launch_critical_section = True
             try:
+                # B16-15: Launch probe in its own session/process group so teardown, timeout,
+                # interruption, and leader exit always verify and reap ALL probe descendants!
                 p = subprocess.Popen([sys.argv[1], 'flux-renderer://bundle/index.html', str(bundle), str(workload),
                                       str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), str(max_probe_seconds)],
-                                     stdout=stdout, stderr=stderr, env=env)
+                                     stdout=stdout, stderr=stderr, env=env, start_new_session=True)
+                probe_pgid = p.pid
             finally:
                 in_launch_critical_section = False
             if deferred_signal is not None:
@@ -236,6 +287,16 @@ try:
             if wait_remaining <= 0:
                 raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
             exit_code = p.wait(timeout=min(5.0, wait_remaining))
+            # B16-15: Verify entire owned probe session/process group is quiescent after normal leader exit!
+            if probe_pgid is not None and _group_alive(probe_pgid):
+                gd = time.monotonic() + 0.25
+                while time.monotonic() < gd and _group_alive(probe_pgid):
+                    time.sleep(0.02)
+                if _group_alive(probe_pgid):
+                    quiesced = _quiesce_probe_group(p, probe_pgid, allow_grace=False)
+                    raise RuntimeError(
+                        f'Probe leader exited (rc={exit_code}) while descendant process group pgid={probe_pgid} remained running (groupQuiesced={quiesced})'
+                    )
             final_trace = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
             final_reported = web_content_pid(final_trace)
             if final_reported is not None:
@@ -276,7 +337,9 @@ try:
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             if p is not None:
-                if p.poll() is None:
+                if probe_pgid is not None:
+                    _quiesce_probe_group(p, probe_pgid, allow_grace=False)
+                elif p.poll() is None:
                     p.terminate()
                     try:
                         p.wait(timeout=10)

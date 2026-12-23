@@ -7,25 +7,57 @@ ISSUE64_RUN=$(mktemp -d "$ISSUE64_EVIDENCE_ROOT/run.XXXXXX")
 trap 'printf "Issue 64 validation failed; inspect logs in %s\n" "$ISSUE64_RUN" >&2' ERR
 printf 'Issue 64 evidence directory: %s\n' "$ISSUE64_RUN"
 cd "$PROJECT_ROOT"
-# B15-30: Pin starting commit, raw git status digest, and validation source hashes at entry!
-python3 - "$ISSUE64_RUN" <<'PY_PIN'
+# B15-30 & B16-19: Declare, freeze, and hash ALL validation inputs (including ALL JS/Python probes
+# and native Swift harness sources) BEFORE execution so mid-run edits to already-modified probes
+# can NEVER mix versions across iterations!
+FROZEN_VALIDATION_DIR="$ISSUE64_RUN/frozen-validation"
+python3 - "$ISSUE64_RUN" "$FROZEN_VALIDATION_DIR" <<'PY_PIN'
 from pathlib import Path
-import hashlib, json, subprocess, sys
+import hashlib, json, shutil, subprocess, sys
 out = Path(sys.argv[1])
+frozen_root = Path(sys.argv[2])
 src_files = [
     'scripts/test-issue64-math.sh',
+    'scripts/test-renderer-webkit.sh',
     'scripts/issue64/asset-closure.py',
     'scripts/issue64/asset-closure.js',
     'scripts/issue64/resource-failure.js',
+    'scripts/issue64/math-first-load-compat.js',
+    'scripts/issue64/math-resource-boundary.js',
+    'scripts/issue64/verify-math-resource-http.py',
+    'scripts/issue64/math-layout.js',
+    'scripts/issue64/math-reference-geometry.js',
+    'scripts/issue64/production-corpus.js',
+    'scripts/issue64/offline-export.js',
     'scripts/research/issue64-math/main.swift',
+    'Tests/RendererIntegration/main.swift',
+    'Tests/TestWindowPolicy/main.swift',
+    'Tests/Support/TestWindowPolicy.swift',
+    'Sources/Shared/RendererBundleSchemeHandler.swift',
+    'Sources/Shared/RendererBridgePolicy.swift',
+    'Sources/Shared/RendererExportPreparation.swift',
+    'Sources/Shared/BlockCopyBridge.swift',
+    'Sources/Shared/DiagramRasterizer.swift',
+    'Sources/Shared/LocalSchemeHandler.swift',
+    'Sources/Shared/HTMLEntitiesTable.swift',
+    'Sources/Shared/MarkdownImageDataCollector.swift',
+    'Sources/Shared/BoundedFileReader.swift',
     'web-renderer/vite.config.ts',
 ]
+hashes = {}
+for rel in src_files:
+    src = Path(rel)
+    data = src.read_bytes()
+    hashes[rel] = hashlib.sha256(data).hexdigest()
+    dst = frozen_root / rel
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
 status_raw = subprocess.check_output(['git', 'status', '--porcelain', '-z'])
 pinned = {
     'startCommit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
     'startStatusSha256': hashlib.sha256(status_raw).hexdigest(),
     'worktreeDirty': bool(status_raw),
-    'validationSourceHashes': {n: hashlib.sha256(Path(n).read_bytes()).hexdigest() for n in src_files},
+    'validationSourceHashes': hashes,
 }
 (out / 'start-pin.json').write_text(json.dumps(pinned, sort_keys=True, indent=2) + '\n', encoding='utf-8')
 PY_PIN
@@ -67,8 +99,8 @@ pin = {
 Path(pin_path).write_text(json.dumps(pin, sort_keys=True, indent=2) + '\n', encoding='utf-8')
 PY_FREEZE_DIST
 npm test --prefix web-renderer -- --runInBand --silent > "$ISSUE64_RUN/jest.log" 2>&1
-swiftc Tests/Support/TestWindowPolicy.swift Sources/Shared/RendererBundleSchemeHandler.swift scripts/research/issue64-math/main.swift -o "$ISSUE64_RUN/probe"
-FLUX_MATH_PROBE_TRACE_RESOURCES=1 FLUX_MATH_PROBE_MISSING_APIS=1 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/math-first-load-compat.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/first-load-compat.json" 2> "$ISSUE64_RUN/first-load-compat.log"
+swiftc "$FROZEN_VALIDATION_DIR/Tests/Support/TestWindowPolicy.swift" "$FROZEN_VALIDATION_DIR/Sources/Shared/RendererBundleSchemeHandler.swift" "$FROZEN_VALIDATION_DIR/scripts/research/issue64-math/main.swift" -o "$ISSUE64_RUN/probe"
+FLUX_MATH_PROBE_TRACE_RESOURCES=1 FLUX_MATH_PROBE_MISSING_APIS=1 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/math-first-load-compat.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/first-load-compat.json" 2> "$ISSUE64_RUN/first-load-compat.log"
 python3 - "$ISSUE64_RUN" <<'PYCOMPAT'
 from pathlib import Path
 import sys
@@ -80,7 +112,7 @@ glyph=[i for i,line in enumerate(lines) if line.startswith('RESOURCE_REQUEST dou
 if not (engine and glyph and removed<ready<min(engine) and ready<min(glyph)):
     raise SystemExit('Compatibility/import ordering not proven')
 PYCOMPAT
-"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/math-resource-boundary.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/math-resource-boundary.json" 2> "$ISSUE64_RUN/math-resource-boundary.log"
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/math-resource-boundary.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/math-resource-boundary.json" 2> "$ISSUE64_RUN/math-resource-boundary.log"
 if [ ! -r "$ISSUE64_RUN/math-resource-boundary.log" ]; then
     printf 'Missing math-resource-boundary.log\n' >&2
     exit 1
@@ -89,26 +121,26 @@ if grep -Fq 'FORBIDDEN_MATH_RESOURCE_REQUEST' "$ISSUE64_RUN/math-resource-bounda
     printf 'Unsupported mathematical image initiated a resource request\n' >&2
     exit 1
 fi
-python3 scripts/issue64/verify-math-resource-http.py "$ISSUE64_RUN/probe" "$FROZEN_DIST" "$ISSUE64_RUN/http-resource-boundary" > "$ISSUE64_RUN/http-resource-boundary-run.log" 2>&1
+python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/verify-math-resource-http.py" "$ISSUE64_RUN/probe" "$FROZEN_DIST" "$ISSUE64_RUN/http-resource-boundary" > "$ISSUE64_RUN/http-resource-boundary-run.log" 2>&1
 for ISSUE64_WIDTH in 320 600 960; do
     for ISSUE64_ZOOM in 1 2; do
         for ISSUE64_THEME in light dark; do
-            FLUX_MATH_PROBE_WIDTH="$ISSUE64_WIDTH" FLUX_MATH_PROBE_ZOOM="$ISSUE64_ZOOM" FLUX_MATH_PROBE_THEME="$ISSUE64_THEME" "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/math-layout.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.json" 2> "$ISSUE64_RUN/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.log"
+            FLUX_MATH_PROBE_WIDTH="$ISSUE64_WIDTH" FLUX_MATH_PROBE_ZOOM="$ISSUE64_ZOOM" FLUX_MATH_PROBE_THEME="$ISSUE64_THEME" "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/math-layout.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.json" 2> "$ISSUE64_RUN/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.log"
         done
     done
 done
-python3 scripts/issue64/asset-closure.py "$FROZEN_DIST" > "$ISSUE64_RUN/asset-closure.json"
-"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 60 > "$ISSUE64_RUN/asset-runtime.json" 2> "$ISSUE64_RUN/asset-runtime.log"
-python3 - "$ISSUE64_RUN" "$FROZEN_DIST" <<'PY'
+python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" "$FROZEN_DIST" > "$ISSUE64_RUN/asset-closure.json"
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 60 > "$ISSUE64_RUN/asset-runtime.json" 2> "$ISSUE64_RUN/asset-runtime.log"
+python3 - "$ISSUE64_RUN" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" <<'PY'
 from pathlib import Path
 import json, shutil, subprocess, sys
-out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2]);fault=out/'missing-glyph-bundle'
+out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2]);closure_script=sys.argv[3];fault=out/'missing-glyph-bundle'
 shutil.copytree(frozen_dist,fault)
 modules=json.loads((out/'asset-closure.json').read_text())['modules']
 missing=next(name for name in modules if Path(name).name.startswith('double-struck-'))
 (fault/missing).unlink()
 (out/'missing-glyph-path.txt').write_text(missing, encoding='utf-8')
-result=subprocess.run([sys.executable,'scripts/issue64/asset-closure.py',str(fault)],capture_output=True,text=True)
+result=subprocess.run([sys.executable,closure_script,str(fault)],capture_output=True,text=True)
 if not (result.returncode and 'Missing or escaping bundled resource' in result.stderr):
     raise SystemExit('Missing glyph escaped static verification')
 (out/'asset-fault-static.log').write_text(result.stderr)
@@ -116,7 +148,7 @@ PY
 # B15-31: Require exact script-exception exit code 1 (NOT timeout exit 2!) AND exact structured
 # module path match against the deleted `double-struck-*` relative path!
 FAULT_RC=0
-"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$ISSUE64_RUN/missing-glyph-bundle" "$PROJECT_ROOT/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 30 > "$ISSUE64_RUN/asset-fault-runtime.json" 2> "$ISSUE64_RUN/asset-fault-runtime.log" || FAULT_RC=$?
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$ISSUE64_RUN/missing-glyph-bundle" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 30 > "$ISSUE64_RUN/asset-fault-runtime.json" 2> "$ISSUE64_RUN/asset-fault-runtime.log" || FAULT_RC=$?
 python3 - "$ISSUE64_RUN" "$FAULT_RC" <<'PY_VERIFY_FAULT'
 from pathlib import Path
 import json, re, sys
@@ -152,9 +184,9 @@ if not matched:
         f'Native glyph fault did not match expected deleted module {expected_module!r} with module-import failure:\n{log_text}'
     )
 PY_VERIFY_FAULT
-FLUX_MATH_PROBE_FEEDBACK_RECORDING=1 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$ISSUE64_RUN/missing-glyph-bundle" "$PROJECT_ROOT/scripts/issue64/resource-failure.js" "$ISSUE64_RUN/asset-closure.json" 30 > "$ISSUE64_RUN/resource-failure.json" 2> "$ISSUE64_RUN/resource-failure.log"
-"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/math-reference-geometry.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/reference-geometry.json" 2> "$ISSUE64_RUN/reference-geometry.log"
-"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/production-corpus.js" "$ISSUE64_RUN/input.json" 90 > "$ISSUE64_RUN/production.json" 2> "$ISSUE64_RUN/production.log"
+FLUX_MATH_PROBE_FEEDBACK_RECORDING=1 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$ISSUE64_RUN/missing-glyph-bundle" "$FROZEN_VALIDATION_DIR/scripts/issue64/resource-failure.js" "$ISSUE64_RUN/asset-closure.json" 30 > "$ISSUE64_RUN/resource-failure.json" 2> "$ISSUE64_RUN/resource-failure.log"
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/math-reference-geometry.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/reference-geometry.json" 2> "$ISSUE64_RUN/reference-geometry.log"
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/production-corpus.js" "$ISSUE64_RUN/input.json" 90 > "$ISSUE64_RUN/production.json" 2> "$ISSUE64_RUN/production.log"
 python3 - "$ISSUE64_RUN" <<'PY'
 from pathlib import Path
 import json,sys
@@ -165,7 +197,7 @@ csp='<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; s
 (out/'offline.html').write_text(html.replace('<head>','<head>'+csp,1))
 (out/'production-summary.json').write_text(json.dumps(result,indent=2)+'\n')
 PY
-"$ISSUE64_RUN/probe" 'flux-renderer://bundle/offline.html' "$ISSUE64_RUN" "$PROJECT_ROOT/scripts/issue64/offline-export.js" "$ISSUE64_RUN/input.json" 30 > "$ISSUE64_RUN/offline.json" 2> "$ISSUE64_RUN/offline.log"
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/offline.html' "$ISSUE64_RUN" "$FROZEN_VALIDATION_DIR/scripts/issue64/offline-export.js" "$ISSUE64_RUN/input.json" 30 > "$ISSUE64_RUN/offline.json" 2> "$ISSUE64_RUN/offline.log"
 python3 - "$ISSUE64_RUN" "$FROZEN_DIST" <<'PY'
 from pathlib import Path
 import json,sys,subprocess,hashlib
@@ -195,7 +227,7 @@ print('PASS noninteractive renderer and standalone-HTML checks; native interacti
 print('Evidence:',out)
 print('Not covered by this runner:',', '.join(report['notCovered']))
 PY
-if env -u FLUX_WEBKIT_CASE_FILTER scripts/test-renderer-webkit.sh "$FROZEN_DIST" > "$ISSUE64_RUN/native-suite.log" 2>&1; then
+if env -u FLUX_WEBKIT_CASE_FILTER FLUX_WEBKIT_SOURCE_ROOT="$FROZEN_VALIDATION_DIR" "$FROZEN_VALIDATION_DIR/scripts/test-renderer-webkit.sh" "$FROZEN_DIST" > "$ISSUE64_RUN/native-suite.log" 2>&1; then
     ISSUE64_NATIVE_STATUS=passed
 else
     ISSUE64_NATIVE_STATUS=failed

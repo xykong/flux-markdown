@@ -21,20 +21,87 @@ resolve_canonical_release_repo() {
     export TARGET_REPO CANONICAL_TARGET_REPO
 }
 
-# Query actual attachment state for a DMG mountpoint AND/OR backing image device (B13-19, B15-16):
+# Bounded hdiutil runner: executes hdiutil in its own process group with a strict monotonic
+# timeout and reaps timed-out disk utilities cleanly (returning 124 on timeout) (B16-06).
+_run_bounded_hdiutil() {
+    local timeout_secs="$1"
+    shift
+    python3 - "$timeout_secs" "$@" <<'PY_HDIUTIL'
+from __future__ import annotations
+import os, signal, subprocess, sys
+
+timeout = max(0.05, float(sys.argv[1]))
+argv = sys.argv[2:]
+proc = subprocess.Popen(
+    argv,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    start_new_session=True,
+)
+try:
+    out, _ = proc.communicate(timeout=timeout)
+    if out:
+        sys.stdout.buffer.write(out)
+        sys.stdout.buffer.flush()
+    raise SystemExit(proc.returncode)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.communicate(timeout=0.5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+    raise SystemExit(124)
+PY_HDIUTIL
+}
+
+_hdiutil_remaining_budget() {
+    local deadline_mono="${1:-}"
+    local cmd_cap="${2:-${FLUX_HDIUTIL_CMD_TIMEOUT:-30}}"
+    python3 - "$deadline_mono" "$cmd_cap" <<'PY_REM'
+import sys, time
+dl_raw, cap_raw = sys.argv[1:3]
+cap = max(0.1, float(cap_raw))
+if not dl_raw:
+    print(f"{cap:.3f}")
+    raise SystemExit(0)
+rem = float(dl_raw) - time.monotonic()
+if rem <= 0:
+    raise SystemExit(1)
+print(f"{min(cap, rem):.3f}")
+PY_REM
+}
+
+# Query actual attachment state for a DMG mountpoint AND/OR backing image device (B13-19, B15-16, B16-06):
 # Prints one of: absent | not-attached | attached | unknown
-# Inspects hdiutil info -plist by backing image path and device entries INDEPENDENTLY of whether
-# mount_point exists, so an unmounted-but-still-attached disk device is detected and detached!
+# Inspects hdiutil info -plist under a finite deadline by backing image path and device entries
+# INDEPENDENTLY of whether mount_point exists, so an unmounted-but-still-attached disk device is detected!
 _query_dmg_mount_state() {
     local mount_point="${1:-}"
     local backing_image="${2:-}"
     local captured_dev="${3:-}"
+    local deadline_mono="${4:-}"
     if [ -z "$mount_point" ] && [ -z "$backing_image" ] && [ -z "$captured_dev" ]; then
         printf 'absent\n'
         return 0
     fi
+    local cmd_budget=""
+    if ! cmd_budget=$(_hdiutil_remaining_budget "$deadline_mono" "${FLUX_HDIUTIL_CMD_TIMEOUT:-30}"); then
+        printf 'unknown\n'
+        return 0
+    fi
     local info_plist="" info_rc=0
-    info_plist=$(hdiutil info -plist 2>/dev/null) || info_rc=$?
+    info_plist=$(_run_bounded_hdiutil "$cmd_budget" hdiutil info -plist) || info_rc=$?
+    if [ "$info_rc" -eq 124 ]; then
+        printf 'unknown\n'
+        return 0
+    fi
     python3 - "$mount_point" "$backing_image" "$captured_dev" "$info_rc" "$info_plist" <<'PY_MOUNT_STATE'
 import os, plistlib, sys
 
@@ -112,13 +179,18 @@ else:
 PY_MOUNT_STATE
 }
 
-# Enumerate owned disk devices (dev-entry) for a DMG mountpoint and/or backing image path (B15-16).
+# Enumerate owned disk devices (dev-entry) for a DMG mountpoint and/or backing image path (B15-16, B16-06).
 _list_owned_dmg_devices() {
     local mount_point="${1:-}"
     local backing_image="${2:-}"
     local captured_dev="${3:-}"
+    local deadline_mono="${4:-}"
+    local cmd_budget=""
+    if ! cmd_budget=$(_hdiutil_remaining_budget "$deadline_mono" "${FLUX_HDIUTIL_CMD_TIMEOUT:-30}"); then
+        return 0
+    fi
     local info_plist="" info_rc=0
-    info_plist=$(hdiutil info -plist 2>/dev/null) || info_rc=$?
+    info_plist=$(_run_bounded_hdiutil "$cmd_budget" hdiutil info -plist) || info_rc=$?
     [ "$info_rc" -eq 0 ] || return 0
     python3 - "$mount_point" "$backing_image" "$captured_dev" "$info_plist" <<'PY_LIST_DEVS'
 import os, plistlib, sys
@@ -170,9 +242,9 @@ for d in seen:
 PY_LIST_DEVS
 }
 
-# Bounded DMG detach helper: queries actual attachment state across BOTH mountpoint AND owned backing
-# image / disk devices (even when mount directory is missing or volume was unmounted without detach!),
-# detaches only owned targets, verifies disappearance, and preserves backing files on uncertainty (B10-29, B13-19, B15-16).
+# Bounded DMG detach helper: enforces finite per-command deadlines AND a shared monotonic cleanup
+# budget across ALL hdiutil info/detach invocations, reaps timed-out utilities, reports unknown state
+# when verification cannot finish, and preserves backing files on uncertainty (B10-29, B13-19, B15-16, B16-06).
 detach_dmg_mount_verified() {
     local mount_point="${1:-}"
     local backing_image="${2:-}"
@@ -180,8 +252,16 @@ detach_dmg_mount_verified() {
     if [ -z "$mount_point" ] && [ -z "$backing_image" ] && [ -z "$captured_dev" ]; then
         return 0
     fi
+    local total_budget="${FLUX_DMG_DETACH_BUDGET:-45}"
+    local cmd_cap="${FLUX_HDIUTIL_CMD_TIMEOUT:-15}"
+    local deadline_mono=""
+    deadline_mono=$(python3 - "$total_budget" <<'PY_DL'
+import sys, time
+print(f"{time.monotonic() + max(0.2, float(sys.argv[1])):.6f}")
+PY_DL
+    )
     local state
-    state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev")
+    state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
     if [ "$state" = "absent" ]; then
         return 0
     fi
@@ -199,7 +279,7 @@ detach_dmg_mount_verified() {
         return 1
     fi
     if [ "$state" = "unknown" ]; then
-        echo "⚠️  Could not determine DMG attachment state for ${mount_point:-$backing_image}; refusing to remove backing image." >&2
+        echo "⚠️  Could not determine DMG attachment state (state=unknown) for ${mount_point:-$backing_image}; preserving backing image ${backing_image:-$mount_point}." >&2
         return 1
     fi
 
@@ -211,7 +291,7 @@ detach_dmg_mount_verified() {
     local owned_dev=""
     while IFS= read -r owned_dev; do
         [ -n "$owned_dev" ] && detach_targets+=("$owned_dev")
-    done < <(_list_owned_dmg_devices "$mount_point" "$backing_image" "$captured_dev")
+    done < <(_list_owned_dmg_devices "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
     if [ -n "$captured_dev" ]; then
         detach_targets+=("$captured_dev")
     fi
@@ -220,30 +300,52 @@ detach_dmg_mount_verified() {
         return 1
     fi
 
-    local target="" attempt=1
+    local target="" attempt=1 step_budget="" detach_rc=0
     for target in "${detach_targets[@]}"; do
         attempt=1
         while [ "$attempt" -le 5 ]; do
-            if hdiutil detach "$target" -quiet >/dev/null 2>&1; then
+            if ! step_budget=$(_hdiutil_remaining_budget "$deadline_mono" "$cmd_cap"); then
+                break 2
+            fi
+            detach_rc=0
+            _run_bounded_hdiutil "$step_budget" hdiutil detach "$target" -quiet >/dev/null || detach_rc=$?
+            if [ "$detach_rc" -eq 0 ]; then
                 break
+            fi
+            if [ "$detach_rc" -eq 124 ]; then
+                echo "⚠️  hdiutil detach timed out for $target; reaped utility subprocess." >&2
+                break
+            fi
+            if ! _hdiutil_remaining_budget "$deadline_mono" "$cmd_cap" >/dev/null; then
+                break 2
             fi
             sleep 0.4
             attempt=$((attempt + 1))
         done
         local mid_state
-        mid_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev")
+        mid_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
         if [ "$mid_state" = "absent" ] || [ "$mid_state" = "not-attached" ]; then
             break
         fi
-        hdiutil detach -force "$target" -quiet >/dev/null 2>&1 || true
-        mid_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev")
-        if [ "$mid_state" = "absent" ] || [ "$mid_state" = "not-attached" ]; then
+        if [ "$mid_state" = "unknown" ]; then
+            break
+        fi
+        if ! step_budget=$(_hdiutil_remaining_budget "$deadline_mono" "$cmd_cap"); then
+            break
+        fi
+        detach_rc=0
+        _run_bounded_hdiutil "$step_budget" hdiutil detach -force "$target" -quiet >/dev/null || detach_rc=$?
+        if [ "$detach_rc" -eq 124 ]; then
+            echo "⚠️  hdiutil detach -force timed out for $target; reaped utility subprocess." >&2
+        fi
+        mid_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+        if [ "$mid_state" = "absent" ] || [ "$mid_state" = "not-attached" ] || [ "$mid_state" = "unknown" ]; then
             break
         fi
     done
 
     local post_state
-    post_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev")
+    post_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
     if [ "$post_state" = "absent" ]; then
         return 0
     fi
@@ -257,7 +359,7 @@ detach_dmg_mount_verified() {
         echo "⚠️  DMG detached but mount directory could not be removed cleanly: $mount_point" >&2
         return 1
     fi
-    echo "⚠️  Failed to detach DMG mount/device (state=$post_state): ${mount_point:-$backing_image}" >&2
+    echo "⚠️  Failed to detach DMG mount/device (state=$post_state): ${mount_point:-$backing_image}; preserving backing image ${backing_image:-$mount_point}." >&2
     return 1
 }
 

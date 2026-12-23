@@ -106,7 +106,7 @@ struct UpdateSessionSnapshot: Codable {
         !events.isEmpty && events.count <= 32 && events.allSatisfy {
             (-62135596800...253402300799).contains($0.date.timeIntervalSince1970) &&
             $0.elapsed.isFinite && (0...604800).contains($0.elapsed)
-        } && zip(events, events.dropFirst()).allSatisfy { $0.elapsed <= $1.elapsed }
+        } && Swift.zip(events, events.dropFirst()).allSatisfy { $0.elapsed <= $1.elapsed }
     }
     var report: [String] {
         ["", "## Update session", "Session: \(id.uuidString)",

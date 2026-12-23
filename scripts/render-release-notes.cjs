@@ -397,14 +397,15 @@ function isPureArtworkHtmlBlock(rawContent) {
     return false;
 }
 
-/// Strips ONLY leading pure celebration artwork prefix blocks (Markdown image paragraphs or
-/// standalone raw HTML `<img>` / wrapper / HTML comment blocks at the very top of a GitHub Release
-/// body) while leaving all remaining release-note Markdown intact and keeping `html: false` (B14-08).
-function stripAllowedArtworkPrefix(markdownText) {
+/// Returns the original normalized Markdown followed by every suffix produced by stripping
+/// 1, 2, ... leading pure celebration artwork blocks (Markdown image paragraphs or standalone
+/// raw HTML `<img>` / wrapper / HTML comment blocks at the top of a GitHub Release body),
+/// keeping `html: false` (B14-08, B16-09).
+function listAllowedArtworkSuffixes(markdownText) {
     const normalized = String(markdownText || '').replace(/\r\n/g, '\n');
     const lines = normalized.split('\n');
     const tokens = mdSafe.parse(normalized, {});
-    let dropBeforeLine = 0;
+    const suffixes = [normalized];
     let i = 0;
     while (i < tokens.length) {
         const t = tokens[i];
@@ -412,27 +413,35 @@ function stripAllowedArtworkPrefix(markdownText) {
             i++;
             continue;
         }
+        let nextDropLine = null;
         if (t.type === 'html_block' && t.map && isPureArtworkHtmlBlock(t.content)) {
-            dropBeforeLine = Math.max(dropBeforeLine, t.map[1]);
+            nextDropLine = t.map[1];
             i++;
-            continue;
-        }
-        if (t.type === 'paragraph_open' && t.map) {
+        } else if (t.type === 'paragraph_open' && t.map) {
             const inlineTok = tokens[i + 1];
             const closeTok = tokens[i + 2];
             if (inlineTok && inlineTok.type === 'inline' && closeTok && closeTok.type === 'paragraph_close') {
                 const rawPara = lines.slice(t.map[0], t.map[1]).join('\n').trim();
                 if (isPureArtworkInline(inlineTok) || isPureArtworkHtmlBlock(rawPara)) {
-                    dropBeforeLine = Math.max(dropBeforeLine, t.map[1]);
+                    nextDropLine = t.map[1];
                     i += 3;
-                    continue;
                 }
             }
         }
-        break;
+        if (nextDropLine === null) {
+            break;
+        }
+        const suffix = lines.slice(nextDropLine).join('\n').replace(/^\n+/, '');
+        if (suffix !== suffixes[suffixes.length - 1]) {
+            suffixes.push(suffix);
+        }
     }
-    if (dropBeforeLine === 0) return normalized;
-    return lines.slice(dropBeforeLine).join('\n').replace(/^\n+/, '');
+    return suffixes;
+}
+
+function stripAllowedArtworkPrefix(markdownText) {
+    const suffixes = listAllowedArtworkSuffixes(markdownText);
+    return suffixes[suffixes.length - 1];
 }
 
 function collectNormalizedSemantics(markdownText) {
@@ -557,45 +566,58 @@ function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
     return { sparkleHtml, links: fromGitHub.links, handles: fromGitHub.handles };
 }
 
-/// Validates an already-published GitHub release body against frozen notes: normalizes ONLY an
-/// allowed leading celebration artwork prefix (keeping HTML rendering disabled), then compares the
-/// full structural Markdown token stream including container types, heading levels, list nesting,
-/// item boundaries, code blocks, inline text, and link destinations (B9-16, B10-09, B12-21, B14-08).
+/// Validates an already-published GitHub release body against the ENTIRE frozen release notes
+/// (including any leading screenshot or illustration in the frozen notes): compares first against
+/// the full remote body, then against remote suffixes obtained by stripping ONLY additional
+/// allowed leading celebration artwork blocks (B9-16, B10-09, B12-21, B14-08, B16-09).
 function verifyPublishedReleaseBody(publishedBody, frozenNotesMarkdown, version) {
     const rawPublished = String(publishedBody || '');
     if (!rawPublished.trim()) {
         throw new Error(`Published GitHub release body for v${version} is empty; refusing to mark GitHub channel complete.`);
     }
-    const strippedPublished = stripAllowedArtworkPrefix(rawPublished);
-    const strippedFrozen = stripAllowedArtworkPrefix(String(frozenNotesMarkdown || ''));
-    const expected = collectNormalizedSemantics(strippedFrozen);
-    const actual = collectNormalizedSemantics(strippedPublished);
-    const actualHrefs = new Set(actual.links.map((l) => l.href));
-    for (const entry of expected.links) {
-        if (entry.href && !actualHrefs.has(entry.href)) {
-            throw new Error(`Published GitHub release body for v${version} is missing required link ${entry.href}; manual review required.`);
+    const frozenNormalized = String(frozenNotesMarkdown || '').replace(/\r\n/g, '\n');
+    const expected = collectNormalizedSemantics(frozenNormalized);
+    const candidateSuffixes = listAllowedArtworkSuffixes(rawPublished);
+    let lastError = null;
+    for (const candidate of candidateSuffixes) {
+        const actual = collectNormalizedSemantics(candidate);
+        const actualHrefs = new Set(actual.links.map((l) => l.href));
+        let errMsg = null;
+        for (const entry of expected.links) {
+            if (entry.href && !actualHrefs.has(entry.href)) {
+                errMsg = `Published GitHub release body for v${version} is missing required link ${entry.href}; manual review required.`;
+                break;
+            }
         }
-    }
-    const actualHandles = new Set(actual.handles);
-    for (const handle of expected.handles) {
-        if (!actualHandles.has(handle) && !strippedPublished.includes(handle)) {
-            throw new Error(`Published GitHub release body for v${version} is missing required attribution ${handle}; manual review required.`);
+        if (!errMsg) {
+            const actualHandles = new Set(actual.handles);
+            for (const handle of expected.handles) {
+                if (!actualHandles.has(handle) && !candidate.includes(handle)) {
+                    errMsg = `Published GitHub release body for v${version} is missing required attribution ${handle}; manual review required.`;
+                    break;
+                }
+            }
         }
-    }
-    if (actual.blocks.length !== expected.blocks.length) {
-        throw new Error(
-            `Published GitHub release body for v${version} has ${actual.blocks.length} structural token(s) instead of frozen ${expected.blocks.length}; manual review required.`
-        );
-    }
-    for (let idx = 0; idx < expected.blocks.length; idx++) {
-        if (actual.blocks[idx] !== expected.blocks[idx]) {
-            throw new Error(
-                `Published GitHub release body for v${version} diverged structurally at token #${idx + 1} ` +
-                `(expected ${expected.blocks[idx].slice(0, 80)}, got ${actual.blocks[idx].slice(0, 80)}); manual review required.`
-            );
+        if (!errMsg && actual.blocks.length !== expected.blocks.length) {
+            errMsg =
+                `Published GitHub release body for v${version} has ${actual.blocks.length} structural token(s) instead of frozen ${expected.blocks.length}; manual review required.`;
         }
+        if (!errMsg) {
+            for (let idx = 0; idx < expected.blocks.length; idx++) {
+                if (actual.blocks[idx] !== expected.blocks[idx]) {
+                    errMsg =
+                        `Published GitHub release body for v${version} diverged structurally at token #${idx + 1} ` +
+                        `(expected ${expected.blocks[idx].slice(0, 80)}, got ${actual.blocks[idx].slice(0, 80)}); manual review required.`;
+                    break;
+                }
+            }
+        }
+        if (!errMsg) {
+            return true;
+        }
+        lastError = errMsg;
     }
-    return true;
+    throw new Error(lastError || `Published GitHub release body for v${version} does not match frozen release notes; manual review required.`);
 }
 
 module.exports = {
