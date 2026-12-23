@@ -287,13 +287,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let version: Int
         let isFollowTailRead: Bool
         let followSession: UUID?
+        let physicalPathKey: String
         let cancellation = ReadCancellationToken()
         private var timeoutWorkItem: DispatchWorkItem?
         private var completion: ((QuickLookReloadOutcome) -> Void)?
         private(set) var isSettled = false
 
-        init(version: Int, isFollowTailRead: Bool = false, followSession: UUID? = nil, completion: ((QuickLookReloadOutcome) -> Void)?) {
+        init(version: Int, physicalPathKey: String, isFollowTailRead: Bool = false, followSession: UUID? = nil, completion: ((QuickLookReloadOutcome) -> Void)?) {
             self.version = version
+            self.physicalPathKey = physicalPathKey
             self.isFollowTailRead = isFollowTailRead
             self.followSession = followSession
             self.completion = completion
@@ -477,6 +479,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var consecutiveReloadTimeouts = 0
     private var reloadStallBackoffUntil: Date?
     private var coalescedReloadPendingForPath: (pathKey: String, force: Bool)?
+    /// Tracks physical reload reads detached by this controller (e.g. `stopFollowing()`) that have
+    /// not yet released their `physicalReloadTracker` slot, plus a single bounded deadline so a
+    /// stop/restart transition waits for slot release instead of synthesizing immediate ETIMEDOUT (Q20-03).
+    private var retiringPhysicalReadPathKeys: [ObjectIdentifier: String] = [:]
+    private var retiringPhysicalReadWaitTimeoutWorkItem: DispatchWorkItem?
+    private var pendingRetiringPhysicalReadCompletions: [(QuickLookReloadOutcome) -> Void] = []
+    /// Distinguishes status-probe suspension from an explicit Stop Following so the displayed tail
+    /// and its `follow-status` recovery notice survive routine disabled-mode polling until explicit
+    /// user recovery, dismissal, or document change (Q20-04).
+    private var followSuspendedByStatusProbeFailure = false
+    /// Set when the user explicitly requests Follow restart or manual Reload so the `follow-status`
+    /// notice is cleared only once that explicit recovery render commits (Q20-04).
+    private var pendingFollowStatusNoticeResolution = false
     private struct SuppressedReloadFailureSignature: Equatable {
         let documentGeneration: Int
         let fromTail: Bool
@@ -617,10 +632,33 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     private func removeResolvedRenderNotices() {
         let resolvedKinds: Set<FailureKind> = [.fileRead, .renderer, .source]
-        // Keep active feedback fallback overlays intact across automatic recovery (Q10-04).
-        for notice in view.subviews.compactMap({ $0 as? IncidentNotice }) where !notice.isFallbackOverlay && resolvedKinds.contains(notice.failureKind) {
+        let clearFollowStatus = pendingFollowStatusNoticeResolution || followState.enabled
+        if clearFollowStatus {
+            pendingFollowStatusNoticeResolution = false
+        }
+        // Keep active feedback fallback overlays and unresolved `follow-status` notices intact
+        // across ordinary head/background render commits (Q10-04, Q20-04).
+        for notice in view.subviews.compactMap({ $0 as? IncidentNotice })
+            where !notice.isFallbackOverlay
+                && resolvedKinds.contains(notice.failureKind)
+                && (clearFollowStatus || notice.incidentForTesting.stage != "follow-status") {
             notice.removeFromSuperview()
         }
+    }
+
+    private func removeFollowStatusNotices() {
+        for notice in view.subviews.compactMap({ $0 as? IncidentNotice })
+            where !notice.isFallbackOverlay && notice.incidentForTesting.stage == "follow-status" {
+            notice.removeFromSuperview()
+        }
+    }
+
+    private func cancelRetiringPhysicalReadWait(outcome: QuickLookReloadOutcome) {
+        retiringPhysicalReadWaitTimeoutWorkItem?.cancel()
+        retiringPhysicalReadWaitTimeoutWorkItem = nil
+        let callbacks = pendingRetiringPhysicalReadCompletions
+        pendingRetiringPhysicalReadCompletions.removeAll()
+        for cb in callbacks { cb(outcome) }
     }
 
     private func removeImageNotices() {
@@ -1230,6 +1268,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func startFollowing() {
         pendingResume?.cancel()
         pendingResume = nil
+        followSuspendedByStatusProbeFailure = false
+        pendingFollowStatusNoticeResolution = true
         retireFollowPollingState()
         followState.start()
         // A selection holds Follow updates; turning Follow on is a request to see the end now.
@@ -1245,16 +1285,25 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         reloadFromDisk(force: true)
     }
     @objc private func stopFollowing() {
+        stopFollowingInternal(preserveStatusProbeSuspension: false)
+    }
+    private func stopFollowingInternal(preserveStatusProbeSuspension: Bool) {
         cancelPendingUnstableResample()
         pendingResume?.cancel()
         pendingResume = nil
         pendingFollowReloadAfterPrepare = false
+        if !preserveStatusProbeSuspension {
+            followSuspendedByStatusProbeFailure = false
+        }
         retireFollowPollingState()
         followState.stop()
         // Immediately retire any in-flight Follow tail read so stopping Follow before renderer
-        // readiness can never overwrite the head buffer with a late tail window (Q19-03).
+        // readiness can never overwrite the head buffer with a late tail window (Q19-03), while
+        // remembering its held physical slot so an immediate stop/restart transition waits for
+        // release instead of synthesizing ETIMEDOUT (Q20-03).
         if let activeTailRead = activeReloadReadOwner, activeTailRead.isFollowTailRead {
             activeReloadReadOwner = nil
+            retiringPhysicalReadPathKeys[ObjectIdentifier(activeTailRead)] = activeTailRead.physicalPathKey
             activeTailRead.cancellation.cancel()
             _ = fileReadVersion.next()
             activeTailRead.settle(.cancelled)
@@ -1266,6 +1315,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// Without Follow, a large file shows its beginning and the limit notice.
     @objc private func userStopsFollowing() {
         let wasFollowing = followState.enabled
+        followSuspendedByStatusProbeFailure = false
+        pendingFollowStatusNoticeResolution = false
+        removeFollowStatusNotices()
         stopFollowing()
         if showsTailWindow || (wasFollowing && isWebViewLoaded) { reloadFromDisk(force: true) }
         else if previewHasUnreadableImages { updateTruncationNotice(previewIsTruncated) }
@@ -2900,6 +2952,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         consecutiveReloadTimeouts = 0
         reloadStallBackoffUntil = nil
         coalescedReloadPendingForPath = nil
+        cancelRetiringPhysicalReadWait(outcome: .cancelled)
+        followSuspendedByStatusProbeFailure = false
+        pendingFollowStatusNoticeResolution = false
         legacyScrollSaveGate.invalidate()
         stagedCommittedSnapshot = nil
         cancelRenderTimeout()
@@ -4466,8 +4521,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
               self.followState.session == session else { return }
         guard self.followState.recordStatusProbeFailure(in: session) else { return }
         // Suspend live Follow after repeated consecutive status probe failures while preserving
-        // the current selection and rendered preview, and surface a stage-specific Follow recovery notice (Q16-10, Q18-09).
-        self.stopFollowing()
+        // the current selection, displayed tail preview, and stage-specific Follow recovery notice (Q16-10, Q18-09, Q20-04).
+        self.followSuspendedByStatusProbeFailure = true
+        self.pendingFollowStatusNoticeResolution = false
+        self.stopFollowingInternal(preserveStatusProbeSuspension: true)
         let incident = self.errorRegistry.nativeFailure(.renderer, error: error, stage: "follow-status")
         let canRestartFollow = self.followEligible
         let recoveryTitle = canRestartFollow ? "Follow Changes" : "Reload"
@@ -4535,6 +4592,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.followState.statusProbeSucceeded()
                 self.followState.paused = paused
                 self.updateFollowButton()
+                // Recheck pending unstable-resample ownership and busy state at callback delivery so
+                // a delayed status reply can never cancel an owned manual reload retry (Q20-05).
+                guard self.pendingUnstableResampleWorkItem == nil, !self.isRenderBusy, !self.isFileReadInFlight else { return }
                 if !paused && state["selected"] as? Bool != true && state["copying"] as? Bool != true {
                     self.reloadFromDisk(onlyIfChanged: true)
                 } else { self.checkForWaitingLines() }
@@ -4545,6 +4605,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             } else {
                 activeWebView.evaluateJavaScript(statusScript, completionHandler: handleStatusReply)
             }
+        } else if followSuspendedByStatusProbeFailure && showsTailWindow {
+            // Live Follow was suspended by status probe failure: preserve the currently displayed
+            // tail window and its recovery notice until explicit user recovery or document change (Q20-04).
+            return
         } else if hasUnresolvedReloadContentFailure && !lastReloadFailureOriginatedFromTail && reloadContentRecoveryRetryRemaining > 0 {
             reloadContentRecoveryRetryRemaining -= 1
             reloadFromDisk(onlyIfChanged: false, isAutomaticRecoveryRetry: true)
@@ -4559,8 +4623,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     private func reloadFromDisk(force: Bool = false, onlyIfChanged: Bool = false, isAutomaticRecoveryRetry: Bool = false, unstableResampleAttempt: Int = 0, completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
         guard let url = currentURL else { completion?(.failed); return }
-        if !isAutomaticRecoveryRetry {
+        if !force && !isAutomaticRecoveryRetry && pendingUnstableResampleWorkItem != nil {
+            // Never let an ordinary background poll cancel an owned pending resample retry (Q20-05).
+            completion?(.cancelled)
+            return
+        }
+        if force && !isAutomaticRecoveryRetry {
             cancelPendingUnstableResample()
+            followSuspendedByStatusProbeFailure = false
+            pendingFollowStatusNoticeResolution = true
         }
         if initialPreparationInFlight {
             if force, let completion {
@@ -4624,7 +4695,32 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             // blocked inside the filesystem: coalesce instead of spawning another worker (Q14-04).
             let mergedForce = force || (coalescedReloadPendingForPath?.pathKey == physicalKey && coalescedReloadPendingForPath?.force == true)
             coalescedReloadPendingForPath = (pathKey: physicalKey, force: mergedForce)
-            if force {
+            if force && retiringPhysicalReadPathKeys.values.contains(physicalKey) {
+                // This controller is actively retiring its own just-cancelled Follow tail read:
+                // queue the pending transition under one bounded deadline instead of immediately
+                // synthesizing ETIMEDOUT and cancelling a restarted Follow session (Q20-03).
+                if let completion {
+                    pendingRetiringPhysicalReadCompletions.append(completion)
+                }
+                if retiringPhysicalReadWaitTimeoutWorkItem == nil {
+                    let capturedDocGenForWait = documentGeneration
+                    let waitTimeout = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
+                    let timeoutWork = DispatchWorkItem { [weak self] in
+                        guard let self,
+                              self.documentGeneration == capturedDocGenForWait,
+                              self.coalescedReloadPendingForPath?.pathKey == physicalKey,
+                              self.retiringPhysicalReadPathKeys.values.contains(physicalKey) else {
+                            return
+                        }
+                        self.retiringPhysicalReadWaitTimeoutWorkItem = nil
+                        let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                        self.handleRefreshFailure(timeoutErr, manual: true, fromTail: self.followState.enabled)
+                        self.cancelRetiringPhysicalReadWait(outcome: .failed)
+                    }
+                    retiringPhysicalReadWaitTimeoutWorkItem = timeoutWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + waitTimeout, execute: timeoutWork)
+                }
+            } else if force {
                 let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                 handleRefreshFailure(timeoutErr, manual: true, fromTail: followState.enabled)
                 completion?(.failed)
@@ -4637,7 +4733,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedDocGen = documentGeneration
         let following = followState.enabled
         let capturedFollowSession = following ? followState.session : nil
-        let readOwner = ReloadReadOwner(version: version, isFollowTailRead: following, followSession: capturedFollowSession, completion: completion)
+        let readOwner = ReloadReadOwner(version: version, physicalPathKey: physicalKey, isFollowTailRead: following, followSession: capturedFollowSession, completion: completion)
         activeReloadReadOwner = readOwner
         let readCancel = readOwner.cancellation
         let rejectSymlink = !currentURLOriginallySymlink
@@ -4730,6 +4826,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     readOwner.settle(.cancelled)
                     return
                 }
+                let wasRetiringOwnedSlot = self.retiringPhysicalReadPathKeys.removeValue(forKey: ObjectIdentifier(readOwner)) != nil
                 let isCurrentDoc = self.documentGeneration == capturedDocGen && self.currentURL == url
                 let ownsActiveRead = self.activeReloadReadOwner === readOwner
                 if ownsActiveRead {
@@ -4740,15 +4837,25 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 // consuming a result or queued forced reloads so timed-out/retired reads never double-settle (S2-07, Q13-14).
                 guard isCurrentDoc, ownsActiveRead, !readOwner.isSettled, self.fileReadVersion.isCurrent(version) else {
                     readOwner.settle(.cancelled)
-                    // If a stalled physical read just returned after timing out and a coalesced
-                    // retry was queued for the same current document, trigger one clean recovery read (Q14-04).
+                    // If a stalled or retiring physical read just returned and a coalesced
+                    // transition/retry was queued for the same current document, trigger ONE clean
+                    // successor read honoring the latest Follow mode and completions (Q14-04, Q20-03).
                     if isCurrentDoc,
                        let pending = self.coalescedReloadPendingForPath,
                        pending.pathKey == physicalKey,
                        !self.isFileReadInFlight {
                         self.coalescedReloadPendingForPath = nil
+                        self.retiringPhysicalReadWaitTimeoutWorkItem?.cancel()
+                        self.retiringPhysicalReadWaitTimeoutWorkItem = nil
+                        let queuedCompletions = self.pendingRetiringPhysicalReadCompletions
+                        self.pendingRetiringPhysicalReadCompletions.removeAll()
                         self.reloadStallBackoffUntil = nil
-                        self.reloadFromDisk(force: pending.force, onlyIfChanged: !pending.force)
+                        let combined: ((QuickLookReloadOutcome) -> Void)? = queuedCompletions.isEmpty ? nil : { outcome in
+                            for cb in queuedCompletions { cb(outcome) }
+                        }
+                        self.reloadFromDisk(force: pending.force, onlyIfChanged: !pending.force, completion: combined)
+                    } else if wasRetiringOwnedSlot && !self.retiringPhysicalReadPathKeys.values.contains(physicalKey) {
+                        self.cancelRetiringPhysicalReadWait(outcome: .cancelled)
                     }
                     return
                 }
@@ -4986,6 +5093,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         isAutomaticRecoveryRetry: Bool = false,
         failedRevision: PreviewFileRevision? = nil
     ) {
+        pendingFollowStatusNoticeResolution = false
         let nsError = error as NSError
         let signature = SuppressedReloadFailureSignature(
             documentGeneration: documentGeneration,
@@ -5102,6 +5210,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     internal func startFollowingForTesting() {
         startFollowing()
+    }
+
+    internal func userStopsFollowingForTesting() {
+        userStopsFollowing()
+    }
+
+    internal var followButtonAccessibilityLabelForTesting: String? {
+        followButton?.accessibilityLabel()
+    }
+
+    internal var followButtonStateForTesting: NSControl.StateValue? {
+        followButton?.state
     }
 
     internal func triggerManualReloadForTesting(completion: ((QuickLookReloadOutcome) -> Void)? = nil) {

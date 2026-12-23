@@ -149,6 +149,37 @@ enum DocumentTextDecoder {
 
     /// Decodes a byte slice using a known encoding determined earlier in the same document.
     /// Avoids misinterpreting legacy bytes at a tail boundary as truncated UTF-8.
+    /// Decodes a UTF-8 slice and reports how many genuinely incomplete trailing UTF-8 scalar bytes
+    /// were trimmed after start alignment so mid-line tail cuts never hide incomplete final scalars (Q20-12).
+    static func decodeUTF8SliceWithTrailingCount(
+        _ data: Data,
+        truncatedStart: Bool,
+        truncatedEnd: Bool
+    ) throws -> (text: String, trimmedTrailingBytes: Int) {
+        if data.isEmpty { return ("", 0) }
+        guard !containsBinaryASCIIControlByte(data) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
+        }
+        var slice = data
+        if truncatedStart {
+            let skip = min(3, slice.prefix { $0 >= 0x80 && $0 <= 0xBF }.count)
+            slice = slice.dropFirst(skip)
+        }
+        let result: (text: String, trimmedTrailingBytes: Int)?
+        if truncatedEnd {
+            result = completeUTF8PrefixWithTrimCount(slice)
+        } else if String(data: slice, encoding: .utf8) != nil {
+            result = (String(decoding: slice, as: UTF8.self), 0)
+        } else {
+            result = nil
+        }
+        guard let result,
+              !result.text.unicodeScalars.contains(where: isBinaryScalar) else {
+            throw CocoaError(.fileReadInapplicableStringEncoding)
+        }
+        return result
+    }
+
     static func decode(
         _ data: Data,
         using encoding: String.Encoding,
@@ -164,26 +195,7 @@ enum DocumentTextDecoder {
             throw CocoaError(.fileReadInapplicableStringEncoding)
         }
         if encoding == .utf8 {
-            var slice = data
-            if truncatedStart {
-                let skip = min(3, slice.prefix { $0 >= 0x80 && $0 <= 0xBF }.count)
-                slice = slice.dropFirst(skip)
-            }
-            let text: String?
-            if truncatedEnd {
-                text = completeUTF8Prefix(slice)
-            } else if String(data: slice, encoding: .utf8) != nil {
-                // Validate strict UTF-8 via Foundation, then decode via Swift UTF8 so an interior
-                // U+FEFF at a nonzero slice offset is never stripped as a file BOM (Q7-11).
-                text = String(decoding: slice, as: UTF8.self)
-            } else {
-                text = nil
-            }
-            guard let text,
-                  !text.unicodeScalars.contains(where: isBinaryScalar) else {
-                throw CocoaError(.fileReadInapplicableStringEncoding)
-            }
-            return text
+            return try decodeUTF8SliceWithTrailingCount(data, truncatedStart: truncatedStart, truncatedEnd: truncatedEnd).text
         }
         if isSingleByteLegacyEncoding(encoding) {
             guard let text = String(data: data, encoding: encoding),
@@ -633,23 +645,27 @@ enum DocumentTextDecoder {
         return nil
     }
 
-    /// Decodes UTF-8, leaving out only a genuinely completable incomplete final character.
-    /// Malformed or impossible UTF-8 prefixes (such as E0 80, ED A0, F4 BF) are never concealed.
-    static func completeUTF8Prefix(_ data: Data) -> String? {
+    /// Decodes UTF-8, leaving out only a genuinely completable incomplete final character,
+    /// and reports the exact number of trimmed trailing bytes (Q20-12).
+    static func completeUTF8PrefixWithTrimCount(_ data: Data) -> (text: String, trimmedTrailingBytes: Int)? {
         guard !containsBinaryASCIIControlByte(data) else { return nil }
         // Validate strict UTF-8 via Foundation, then decode via Swift UTF8 so a leading U+FEFF
         // is NOT silently stripped here (file-start BOMs are handled explicitly at byte 0; Q7-11).
-        if String(data: data, encoding: .utf8) != nil { return String(decoding: data, as: UTF8.self) }
-        guard !data.isEmpty else { return "" }
+        if String(data: data, encoding: .utf8) != nil { return (String(decoding: data, as: UTF8.self), 0) }
+        guard !data.isEmpty else { return ("", 0) }
         for removed in 1...min(3, data.count) {
             let prefix = data.dropLast(removed)
             let tail = Array(data.suffix(removed))
             if isValidIncompleteUTF8Tail(tail),
                String(data: prefix, encoding: .utf8) != nil {
-                return String(decoding: prefix, as: UTF8.self)
+                return (String(decoding: prefix, as: UTF8.self), removed)
             }
         }
         return nil
+    }
+
+    static func completeUTF8Prefix(_ data: Data) -> String? {
+        completeUTF8PrefixWithTrimCount(data)?.text
     }
 }
 
@@ -1837,27 +1853,27 @@ enum PreviewFileReader {
                 hasIncompleteTrailingSequence = true
             }
         } else if resolvedKnownEncoding == .utf8 && chosen.byte > 0 {
-            // Confirmed nonzero UTF-8 tail slice: never strip an interior U+FEFF as a file BOM (Q7-11).
-            decodedText = try DocumentTextDecoder.decode(
+            // Confirmed nonzero UTF-8 tail slice: never strip an interior U+FEFF as a file BOM (Q7-11),
+            // and derive `hasIncompleteTrailingSequence` strictly from trailing bytes trimmed after start alignment (Q20-12).
+            let utf8Result = try DocumentTextDecoder.decodeUTF8SliceWithTrailingCount(
                 data,
-                using: .utf8,
                 truncatedStart: cutMidLine,
                 truncatedEnd: true
             )
+            decodedText = utf8Result.text
             finalEncoding = .utf8
-            hasIncompleteTrailingSequence = !cutMidLine && String(data: data, encoding: .utf8) == nil
+            hasIncompleteTrailingSequence = utf8Result.trimmedTrailingBytes > 0
         } else if chosen.byte > 0 {
             // Pure-ASCII prefix with nonzero tail: try strict UTF-8 without BOM stripping first so
             // an interior U+FEFF is preserved (Q7-11), falling back to legacy detection if non-UTF-8.
-            if let utf8 = try? DocumentTextDecoder.decode(
+            if let utf8Result = try? DocumentTextDecoder.decodeUTF8SliceWithTrailingCount(
                 data,
-                using: .utf8,
                 truncatedStart: cutMidLine,
                 truncatedEnd: true
             ) {
-                decodedText = utf8
+                decodedText = utf8Result.text
                 finalEncoding = .utf8
-                hasIncompleteTrailingSequence = !cutMidLine && String(data: data, encoding: .utf8) == nil
+                hasIncompleteTrailingSequence = utf8Result.trimmedTrailingBytes > 0
             } else {
                 let decoded = try DocumentTextDecoder.decode(data, truncated: true)
                 decodedText = decoded.text

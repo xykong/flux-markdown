@@ -64,6 +64,12 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         return activeTasks.count
     }
 
+    var pendingPhysicalReadCountForTesting: Int {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingPhysicalReads.count
+    }
+
     private func retireInFlightGroupsLocked() -> [(key: ObjectIdentifier, token: UUID, task: WKURLSchemeTask)] {
         var retired: [(key: ObjectIdentifier, token: UUID, task: WKURLSchemeTask)] = []
         for (_, group) in inFlightTasksByPath {
@@ -626,7 +632,15 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
         // Schedule immediately if a worker slot is available; otherwise queue in bounded FIFO order
         // so the 5th+ healthy image waits for a slot instead of immediately failing ETIMEDOUT (Q17-08).
+        // Recheck group liveness under `stateLock` before acquiring/enqueueing (Q20-09).
         stateLock.lock()
+        guard resourceGeneration == generation,
+              let liveGroup = inFlightTasksByPath[canonicalPath],
+              liveGroup.id == groupID,
+              !liveGroup.waiters.isEmpty else {
+            stateLock.unlock()
+            return
+        }
         let startImmediately = tryAcquirePhysicalReadSlotLocked(for: generation)
         if !startImmediately {
             pendingPhysicalReads.append(PendingPhysicalRead(
@@ -655,6 +669,11 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         group.payloadHolder.clear()
         inFlightTasksByPath.removeValue(forKey: canonicalPath)
         reservedBytesByPath.removeValue(forKey: canonicalPath)
+        // Evict any queued pending entry for this expired group immediately so canceled/expired
+        // reads never accumulate in `pendingPhysicalReads` during a worker stall (Q20-09).
+        pendingPhysicalReads.removeAll {
+            $0.generation == generation && $0.canonicalPath == canonicalPath && $0.groupID == groupID
+        }
         let waiters = group.waiters
         stateLock.unlock()
 
@@ -844,6 +863,10 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                     group.payloadHolder.clear()
                     inFlightTasksByPath.removeValue(forKey: stopped.canonicalPath)
                     reservedBytesByPath.removeValue(forKey: stopped.canonicalPath)
+                    // Evict any queued pending entry for this stopped group immediately (Q20-09).
+                    pendingPhysicalReads.removeAll {
+                        $0.generation == stopped.generation && $0.canonicalPath == stopped.canonicalPath && $0.groupID == stopped.groupID
+                    }
                 } else {
                     inFlightTasksByPath[stopped.canonicalPath] = group
                 }

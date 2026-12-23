@@ -352,3 +352,7 @@
 "Include captured preview excerpt (end)" = "Erfassten Vorschauauszug einschließen (Ende)";
 "Include captured file content" = "Erfassten Dateiinhalt einschließen";
 "Usage statistics status could not be read" = "Status der Nutzungsstatistiken konnte nicht gelesen werden";
+"FluxMarkdown could not be opened to attach materials. Copy or save this report, or try opening FluxMarkdown again." = "FluxMarkdown konnte zum Anhängen von Materialien nicht geöffnet werden. Kopieren oder speichern Sie diesen Bericht oder versuchen Sie erneut, FluxMarkdown zu öffnen.";
+"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report." = "FluxMarkdown hat das Öffnen zum Anhängen von Materialien noch nicht bestätigt. Es wird möglicherweise noch geöffnet – warten Sie kurz, wiederholen Sie dieselbe Anfrage oder kopieren oder speichern Sie diesen Bericht.";
+"FluxMarkdown could not be opened to show My Feedback. Try opening My Feedback again, or open FluxMarkdown directly." = "FluxMarkdown konnte nicht geöffnet werden, um „Mein Feedback“ anzuzeigen. Versuchen Sie erneut, „Mein Feedback“ zu öffnen, oder öffnen Sie FluxMarkdown direkt.";
+"FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request." = "FluxMarkdown hat das Öffnen von „Mein Feedback“ noch nicht bestätigt. Es wird möglicherweise noch geöffnet – warten Sie kurz oder wiederholen Sie dieselbe Anfrage.";

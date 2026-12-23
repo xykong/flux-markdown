@@ -768,3 +768,7 @@
 "This report has newer edits made after the previous cleanup failed. Discarding the draft will permanently remove those local files." = "此报告在上次清理失败后包含较新的编辑。丢弃草稿将永久删除这些本地文件。";
 "Up to 10 previous unsaved drafts are kept in memory. The oldest draft references selected local resource files. Save Oldest Draft exports a text-only copy (report and Markdown text, listing resource names) and keeps the selected resources until you save a Reproduction ZIP or explicitly discard the draft." = "内存中最多保留 10 份未保存的旧草稿。最早的草稿引用了已选择的本地资源文件。“保存最早草稿”仅导出纯文本副本（含报告、Markdown 文本与资源名称列表），并将保留已选资源，直到您保存复现 ZIP 或明确舍弃该草稿。";
 "Saved text-only copy of the oldest draft. Selected local resources were retained until you save a ZIP or explicitly discard the draft." = "已保存最早草稿的纯文本副本。已选择的本地资源已保留，直到您保存复现 ZIP 或明确舍弃该草稿。";
+"FluxMarkdown could not be opened to attach materials. Copy or save this report, or try opening FluxMarkdown again." = "无法打开 FluxMarkdown 以附加复现材料。请复制或保存此报告，或重试打开 FluxMarkdown。";
+"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report." = "FluxMarkdown 尚未确认已打开附加材料窗口。应用可能仍在启动中，请稍候、使用同一请求重试，或复制/保存此报告。";
+"FluxMarkdown could not be opened to show My Feedback. Try opening My Feedback again, or open FluxMarkdown directly." = "无法打开 FluxMarkdown 以查看“我的反馈”。请重试打开“我的反馈”，或直接启动 FluxMarkdown。";
+"FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request." = "FluxMarkdown 尚未确认已打开“我的反馈”。应用可能仍在启动中，请稍候或使用同一请求重试。";

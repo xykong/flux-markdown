@@ -347,22 +347,25 @@ enum MarkdownImageDataCollector {
 
     private static func hasSupportedImageExtension(in bytes: [UInt8], endingAt end: Int) -> Bool {
         // Max supported extension length is 4 ("jpeg", "jfif", "webp", "avif", "heic", "heif", "tiff", "apng").
-        let searchStart = max(0, end - 5)
-        var dotIndex: Int? = nil
-        var j = end - 1
-        while j >= searchStart {
-            if bytes[j] == 0x2E { // '.'
-                dotIndex = j
-                break
-            }
-            if bytes[j] == 0x2F { // '/'
-                return false
-            }
-            j -= 1
+        // Allow up to 15 raw bytes before '?' / '#' so percent-encoded dots/letters like `plot%2Epng?rev=1`
+        // or `plot.%70ng#view` are checked via a bounded single decode while preserving literal `%3F`/`%23`
+        // inside filenames (Q20-10).
+        let searchStart = max(0, end - 15)
+        var segmentStart = end
+        while segmentStart > searchStart && bytes[segmentStart - 1] != 0x2F { // stop at '/'
+            segmentStart -= 1
         }
-        guard let dot = dotIndex, dot > 0, dot + 1 < end else { return false }
-        let ext = String(decoding: bytes[(dot + 1)..<end], as: UTF8.self)
-        return mimeType(forPathExtension: ext) != nil
+        guard segmentStart < end else { return false }
+        let rawTail = String(decoding: bytes[segmentStart..<end], as: UTF8.self)
+        let decodedTail = decodePercentEscapesLenient(rawTail)
+        guard let dotIdx = decodedTail.lastIndex(of: ".") else { return false }
+        // Reject if a decoded slash appears after the dot (e.g. `%2F.png`) or if the dot is the very first character of the path.
+        let afterDot = decodedTail[decodedTail.index(after: dotIdx)...]
+        guard !afterDot.isEmpty, !afterDot.contains("/") else { return false }
+        if dotIdx == decodedTail.startIndex && segmentStart == 0 {
+            return false
+        }
+        return mimeType(forPathExtension: String(afterDot)) != nil
     }
 
     /// Escapes stray `%` characters (not followed by two hex digits) before performing
@@ -2089,6 +2092,7 @@ enum MarkdownImageDataCollector {
         }
 
         var bracketStack: [(index: Int, isImage: Bool)] = []
+        var consumedMarkdownInlineParenRanges: [Range<Int>] = []
         var lineHasContent = false
         var i = 0
         while i < len {
@@ -2136,6 +2140,7 @@ enum MarkdownImageDataCollector {
                     if closeBracket + 1 < len && blockUnits[closeBracket + 1] == lParen {
                         if let parsed = parseInlineDestinationWithEnd(units: blockUnits, openParen: closeBracket + 1, ops: &ops) {
                             pathMatches.append((opener.index, parsed.destination))
+                            consumedMarkdownInlineParenRanges.append((closeBracket + 1)..<parsed.nextIndex)
                             i = parsed.nextIndex
                             continue
                         }
@@ -2174,9 +2179,11 @@ enum MarkdownImageDataCollector {
                         }
                     }
                 } else if i + 1 < len && blockUnits[i + 1] == lParen {
-                    // Consume a valid nested inline link's destination and title (e.g. `![See [docs](ref.md "a]")](chart.png)`)
-                    // so a `]` inside the inner title never prematurely pops the outer image opener (Q12-16).
+                    // Consume a valid inline link's destination and title (e.g. `![See [docs](ref.md "a]")](chart.png)`
+                    // or `[docs](guide.md '<img src="example.png">')`) and mask the consumed paren span before the
+                    // HTML tokenizer runs so HTML examples inside link titles never extract spurious images (Q12-16, Q20-07).
                     if let parsed = parseInlineDestinationWithEnd(units: blockUnits, openParen: i + 1, ops: &ops) {
+                        consumedMarkdownInlineParenRanges.append((i + 1)..<parsed.nextIndex)
                         i = parsed.nextIndex
                         continue
                     }
@@ -2187,9 +2194,31 @@ enum MarkdownImageDataCollector {
             i += 1
         }
 
+        // Mask consumed Markdown inline destination/title ranges (preserving line endings & exact
+        // source offsets) so literal `<img ...>` inside link/image titles cannot displace real images (Q20-07).
+        let htmlUnits: [UInt16]
+        if consumedMarkdownInlineParenRanges.isEmpty {
+            htmlUnits = units
+        } else {
+            var masked = units
+            for range in consumedMarkdownInlineParenRanges {
+                let lo = max(0, range.lowerBound)
+                let hi = min(masked.count, range.upperBound)
+                var idx = lo
+                while idx < hi {
+                    let ch = masked[idx]
+                    if ch != 0x0A && ch != 0x0D {
+                        masked[idx] = 0x20
+                    }
+                    idx += 1
+                }
+            }
+            htmlUnits = masked
+        }
+
         // Single-pass O(N) HTML tag & attribute tokenizer for `<img src/srcset>`, `<source srcset>`, and SVG `<image href/xlink:href>`.
         extractHTMLImageAttributes(
-            units: units,
+            units: htmlUnits,
             blockquoteMarkerIndices: maskResult.blockquoteMarkerIndices,
             into: &pathMatches,
             ops: &ops,

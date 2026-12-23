@@ -84,6 +84,10 @@ final class DocumentWindowPlacementStore {
         items[path] = (id, placement)
         if std != path {
             standardizedToCanonical[std] = path
+        } else {
+            // Clear any stale alias mapping when standardized and canonical paths coincide again,
+            // preserving any pending canonical entry for the former symlink target (Q20-06).
+            standardizedToCanonical.removeValue(forKey: std)
         }
         order.removeAll { $0 == path }; order.append(path)
         while order.count > 100 {

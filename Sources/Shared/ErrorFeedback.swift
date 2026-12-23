@@ -36,6 +36,32 @@ final class IncidentDraft {
     var shareAttachment = false
     var uploadedAttachmentReference: String?
     var uploadedAttachment: URL?
+    /// Package fingerprint & visibility bound to the confirmed upload receipt so editing diagnostics,
+    /// notes, or adopting a new local ZIP invalidates the outward Copy/Save reference while keeping
+    /// `preparedAttachmentJobKey` available for deletion (Q20-01).
+    var uploadedAttachmentFingerprint: String?
+    var uploadedAttachmentVisibility: String?
+
+    func clearUploadedReceipt() {
+        uploadedAttachment = nil
+        uploadedAttachmentReference = nil
+        uploadedAttachmentFingerprint = nil
+        uploadedAttachmentVisibility = nil
+    }
+
+    var effectiveUploadedAttachmentURL: URL? {
+        guard includeDocument, shareAttachment, let url = uploadedAttachment else { return nil }
+        if let uploadedFP = uploadedAttachmentFingerprint, attachmentFingerprint != uploadedFP { return nil }
+        if let vis = uploadedAttachmentVisibility, vis != "public" { return nil }
+        return url
+    }
+
+    var effectiveUploadedAttachmentReference: String? {
+        guard includeDocument, !shareAttachment, let ref = uploadedAttachmentReference else { return nil }
+        if let uploadedFP = uploadedAttachmentFingerprint, attachmentFingerprint != uploadedFP { return nil }
+        if let vis = uploadedAttachmentVisibility, vis != "private" { return nil }
+        return ref
+    }
     var attachmentResources: [URL] = []
     var attachmentFingerprint: String?
     var attachmentZipSHA256: String?
@@ -283,10 +309,11 @@ final class IncidentDraft {
     }
 
     /// Complete copy/save report text matching the GitHub submission body, preserving the Incident ID
-    /// and any confirmed private/public attachment reference even when diagnostics are excluded (H5-11).
+    /// and any confirmed private/public attachment reference ONLY when bound to the current reviewed
+    /// package digest and visibility (H5-11, Q20-01).
     var finalReportText: String {
-        let attachedPublic = includeDocument && shareAttachment ? uploadedAttachment : nil
-        let attachedPrivate = includeDocument && !shareAttachment ? uploadedAttachmentReference : nil
+        let attachedPublic = effectiveUploadedAttachmentURL
+        let attachedPrivate = effectiveUploadedAttachmentReference
         let privateText = attachedPrivate.flatMap { value -> String? in
             guard value.hasPrefix("FM-"), value.utf8.count == 67,
                   value.dropFirst(3).utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { return nil }
@@ -389,8 +416,7 @@ enum ErrorFeedback {
                     existing.attachmentZipVerified = false
                     existing.lastPreparedResourceDigests = [:]
                     existing.preparedAttachmentJobKey = nil
-                    existing.uploadedAttachment = nil
-                    existing.uploadedAttachmentReference = nil
+                    existing.clearUploadedReceipt()
                     return (existing, true)
                 }
                 // H9-33: Reviewing a replacement attachment job (different verified `preparedAttachmentJobKey`)
@@ -432,6 +458,8 @@ enum ErrorFeedback {
                     existing.restoredUpload = incoming.restoredUpload
                     existing.uploadedAttachment = incoming.uploadedAttachment
                     existing.uploadedAttachmentReference = incoming.uploadedAttachmentReference
+                    existing.uploadedAttachmentFingerprint = incoming.uploadedAttachmentFingerprint
+                    existing.uploadedAttachmentVisibility = incoming.uploadedAttachmentVisibility
                     existing.explicitMaterialSelection = false
                     existing.materialRevision &+= 1
                     return (existing, true)
@@ -1207,28 +1235,57 @@ enum ErrorFeedback {
         return true
     }
 
-    static func prepareMaterials(_ draft: IncidentDraft) {
-        if !isQuickLookProcess { materialPresenter?(draft); return }
-        let alert = NSAlert()
-        alert.messageText = text("Attach Reproduction Materials…")
-        alert.informativeText = text("Continue in FluxMarkdown to choose what to share. The displayed fragment will be passed to FluxMarkdown only if you continue. Nothing is uploaded yet.")
-        if let sample = draft.materialContext?.sample {
-            let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 500, height: 160))
-            let view = NSTextView(frame: scroll.bounds); view.string = sample; view.isEditable = false
-            scroll.documentView = view; scroll.hasVerticalScroller = true; alert.accessoryView = scroll
+    enum QuickLookHostHandoffAction: Equatable {
+        case hostMaterials
+        case hostFollowUp
+    }
+
+    struct QuickLookHostHandoffFailure: Equatable {
+        let action: QuickLookHostHandoffAction
+        let outcome: SearchLaunchOutcome
+    }
+
+    /// Test seam overriding the Quick Look "Continue in FluxMarkdown" confirmation modal (Q20-08).
+    static var confirmPrepareMaterialsForTesting: (() -> Bool)?
+
+    static func prepareMaterials(_ incomingDraft: IncidentDraft, skipConfirmation: Bool = false) {
+        if !isQuickLookProcess { materialPresenter?(incomingDraft); return }
+        let (draft, _) = remember(incomingDraft)
+        if !skipConfirmation {
+            let confirmed: Bool
+            if let hook = confirmPrepareMaterialsForTesting {
+                confirmed = hook()
+            } else {
+                let alert = NSAlert()
+                alert.messageText = text("Attach Reproduction Materials…")
+                alert.informativeText = text("Continue in FluxMarkdown to choose what to share. The displayed fragment will be passed to FluxMarkdown only if you continue. Nothing is uploaded yet.")
+                if let sample = draft.materialContext?.sample {
+                    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 500, height: 160))
+                    let view = NSTextView(frame: scroll.bounds); view.string = sample; view.isEditable = false
+                    scroll.documentView = view; scroll.hasVerticalScroller = true; alert.accessoryView = scroll
+                }
+                alert.addButton(withTitle: text("Continue in FluxMarkdown")); alert.addButton(withTitle: text("Cancel"))
+                confirmed = (alert.runModal() == .alertFirstButtonReturn)
+            }
+            guard confirmed else { return }
         }
-        alert.addButton(withTitle: text("Continue in FluxMarkdown")); alert.addButton(withTitle: text("Cancel"))
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
         let opSig = "hostMaterials|rev:\(draft.materialRevision)|notes:\(draft.notes)|sample:\(draft.materialContext?.sample ?? "")"
         var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: draft.notes)
         request.materialReview = true; request.sample = draft.materialContext?.sample
         request.operationID = draft.quickLookOperationID(forSignature: opSig)
-        guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else { showDraft(draft, failed: true); return }
+        guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
+            showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed))
+            return
+        }
         let finish: (SearchLaunchOutcome) -> Void = { outcome in
             if outcome != .unconfirmedTimeout {
                 draft.clearQuickLookOperationID(forSignature: opSig)
             }
-            if outcome != .confirmed { showDraft(draft, failed: true) }
+            if outcome == .confirmed {
+                windows[draft.incident.id]?.clearHostHandoffFailure()
+            } else {
+                showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: outcome))
+            }
         }
         if let outcomeSender = quickLookReportOutcomeSenderForTesting {
             outcomeSender(data, .hostMaterials, finish)
@@ -1239,11 +1296,41 @@ enum ErrorFeedback {
         }
     }
     static func openFollowUp(_ incident: ErrorIncident) {
-        if Bundle.main.bundleIdentifier != "com.xykong.Markdown.QuickLook" { showFollowUp?(); return }
+        if !isQuickLookProcess { showFollowUp?(); return }
+        let (draft, _) = remember(cachedDraft(for: incident.id) ?? IncidentDraft(incident))
+        let opSig = "hostFollowUp"
         var request = IncidentFeedbackRequest(incident: incident, includeDiagnostics: false, notes: "")
         request.followUp = true
-        guard let data = try? JSONEncoder().encode(request) else { return }
-        SearchLaunchClient.reportError(data) { success in if !success { showDraft(IncidentDraft(incident), failed: true) } }
+        request.operationID = draft.quickLookOperationID(forSignature: opSig)
+        guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
+            showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: .failed))
+            return
+        }
+        let finish: (SearchLaunchOutcome) -> Void = { outcome in
+            if outcome != .unconfirmedTimeout {
+                draft.clearQuickLookOperationID(forSignature: opSig)
+            }
+            if outcome == .confirmed {
+                windows[draft.incident.id]?.clearHostHandoffFailure()
+            } else {
+                showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: outcome))
+            }
+        }
+        if let outcomeSender = quickLookReportOutcomeSenderForTesting {
+            outcomeSender(data, .hostFollowUp, finish)
+        } else if let sender = quickLookReportSenderForTesting {
+            sender(data, false) { finish($0 ? .confirmed : .failed) }
+        } else {
+            SearchLaunchClient.reportErrorWithOutcome(data, completion: finish)
+        }
+    }
+    static func retryHostHandoff(_ draft: IncidentDraft, action: QuickLookHostHandoffAction) {
+        switch action {
+        case .hostMaterials:
+            prepareMaterials(draft, skipConfirmation: true)
+        case .hostFollowUp:
+            openFollowUp(draft.incident)
+        }
     }
 
     /// Test hook allowing non-blocking verification of modal error presentations.
@@ -1276,13 +1363,19 @@ enum ErrorFeedback {
         else if selected == 0 && reportIndex == 1 { recovery?() }
     }
 
-    static func showDraft(_ incoming: IncidentDraft, failed: Bool = false, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
+    static func showDraft(
+        _ incoming: IncidentDraft,
+        failed: Bool = false,
+        bringForward: Bool = true,
+        forceInvalidateConsent: Bool = false,
+        hostHandoffFailure: QuickLookHostHandoffFailure? = nil
+    ) {
         let (draft, rememberedChange) = remember(incoming)
         let materialChanged = forceInvalidateConsent || rememberedChange
         draft.prepareDefaultContent()
         let shouldPresent = bringForward && !FeedbackPanelStyle.isRunningUnderXCTest
         if let existing = windows[draft.incident.id] {
-            existing.refreshFromDraft(invalidateConsent: materialChanged, failed: failed)
+            existing.refreshFromDraft(invalidateConsent: materialChanged, failed: failed, hostHandoffFailure: hostHandoffFailure)
             if shouldPresent { existing.showWindow(nil); NSApp.activate(ignoringOtherApps: true); existing.window?.makeKeyAndOrderFront(nil) }
             return
         }
@@ -1295,7 +1388,7 @@ enum ErrorFeedback {
                 drafts.removeValue(forKey: draft.incident.id)
             }
         }
-        controller.updateStatus(failed: failed)
+        controller.updateStatus(failed: failed, hostHandoffFailure: hostHandoffFailure)
         if shouldPresent { controller.showWindow(nil); NSApp.activate(ignoringOtherApps: true); controller.window?.makeKeyAndOrderFront(nil) }
     }
     static func showLatest() {

@@ -352,3 +352,7 @@
 "Include captured preview excerpt (end)" = "附带已捕获的预览片段（结尾）";
 "Include captured file content" = "附带已捕获的文件内容";
 "Usage statistics status could not be read" = "无法读取使用统计状态";
+"FluxMarkdown could not be opened to attach materials. Copy or save this report, or try opening FluxMarkdown again." = "无法打开 FluxMarkdown 以附加复现材料。请复制或保存此报告，或重试打开 FluxMarkdown。";
+"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report." = "FluxMarkdown 尚未确认已打开附加材料窗口。应用可能仍在启动中，请稍候、使用同一请求重试，或复制/保存此报告。";
+"FluxMarkdown could not be opened to show My Feedback. Try opening My Feedback again, or open FluxMarkdown directly." = "无法打开 FluxMarkdown 以查看“我的反馈”。请重试打开“我的反馈”，或直接启动 FluxMarkdown。";
+"FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request." = "FluxMarkdown 尚未确认已打开“我的反馈”。应用可能仍在启动中，请稍候或使用同一请求重试。";

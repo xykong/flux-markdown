@@ -7,7 +7,9 @@ enum QuickLookWindowSizing {
     static let minimumPersistedWindowSize = CGSize(width: 320, height: 240)
 
     static func isSizeValidForPersistence(_ size: CGSize) -> Bool {
-        size.width >= minimumPersistedWindowSize.width &&
+        size.width.isFinite &&
+            size.height.isFinite &&
+            size.width >= minimumPersistedWindowSize.width &&
             size.height >= minimumPersistedWindowSize.height
     }
 
@@ -43,15 +45,22 @@ enum QuickLookWindowSizing {
     }
 
     static func constrainSizeToScreen(_ size: CGSize, screen: NSScreen?, logger: OSLog) -> CGSize {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
+            return CGSize(width: 900, height: 700)
+        }
         guard let screen else { return size }
         let screenFrame = screen.visibleFrame
         let maxWidth = screenFrame.width * 0.95
         let maxHeight = screenFrame.height * 0.95
+        guard maxWidth.isFinite, maxHeight.isFinite, maxWidth > 0, maxHeight > 0 else { return size }
         if size.width <= maxWidth && size.height <= maxHeight {
             return size
         }
         let ratio = min(maxWidth / size.width, maxHeight / size.height)
         let constrainedSize = CGSize(width: size.width * ratio, height: size.height * ratio)
+        guard constrainedSize.width.isFinite, constrainedSize.height.isFinite else {
+            return CGSize(width: 900, height: 700)
+        }
         os_log("Constraining size from %.0fx%.0f to %.0fx%.0f for screen %.0fx%.0f",
                log: logger, type: .debug,
                size.width, size.height,

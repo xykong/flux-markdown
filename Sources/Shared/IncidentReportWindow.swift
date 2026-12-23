@@ -89,6 +89,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var uploadTask: Task<Void, Never>?
     /// Retains browser-launch failure state across note edits / diagnostics toggles until retry succeeds (H7-16).
     private var browserLaunchFailed = false
+    /// Retains honest host-handoff outcome (failed vs unconfirmed timeout) for Quick Look host actions (Q20-08).
+    private var hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure?
+    private let hostHandoffRetryButton = NSButton(title: ErrorFeedback.text("Continue in FluxMarkdown"), target: nil, action: nil)
+    internal var hostHandoffRetryButtonForTesting: NSButton { hostHandoffRetryButton }
     private final class FlippedPanelDocumentView: NSView {
         override var isFlipped: Bool { true }
     }
@@ -356,6 +360,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
     func clickSubmitForTesting() { openPage() }
     func clickDeleteForTesting() { revokeAttachment() }
+    func clickCopyReportForTesting() { copyReport() }
+    func clickHostHandoffRetryForTesting() { retryHostHandoffAction() }
     func setIncludeDocumentForTesting(_ enabled: Bool) {
         includeFile.state = enabled ? .on : .off
         toggleDocument(includeFile)
@@ -625,6 +631,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         failureActions.orientation = .horizontal
         failureActions.alignment = .centerY
         failureActions.spacing = 8
+        hostHandoffRetryButton.target = self
+        hostHandoffRetryButton.action = #selector(retryHostHandoffAction)
+        FeedbackPanelStyle.styleSecondaryButton(hostHandoffRetryButton, symbolName: "arrow.clockwise")
+        hostHandoffRetryButton.isHidden = true
+        failureActions.addArrangedSubview(hostHandoffRetryButton)
         for (title, icon, fallbacks, action) in [
             ("Copy Report", "doc.on.doc", [String](), #selector(copyReport)),
             ("Save Report…", "square.and.arrow.down", ["arrow.down.doc"], #selector(saveReport)),
@@ -794,7 +805,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     required init?(coder: NSCoder) { nil }
 
     /// Synchronizes the entire review panel when a new material revision or reopened draft arrives.
-    func refreshFromDraft(invalidateConsent: Bool, failed: Bool) {
+    func refreshFromDraft(
+        invalidateConsent: Bool,
+        failed: Bool,
+        hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil
+    ) {
         if uploadTask != nil {
             // Queue the handoff while upload/delete is busy and apply atomically when the task completes (H08).
             let existing = pendingRefreshState
@@ -802,6 +817,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 invalidateConsent: (existing?.invalidateConsent ?? false) || invalidateConsent,
                 failed: (existing?.failed ?? false) || failed
             )
+            if let hostHandoffFailure {
+                self.hostHandoffFailure = hostHandoffFailure
+            }
             return
         }
         displayedMaterialRevision = draft.materialRevision
@@ -816,7 +834,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         syncDiagnosticsIndicator()
         shareFile.state = draft.shareAttachment ? .on : .off
         shareFile.isEnabled = draft.includeDocument
-        updateStatus(failed: failed)
+        updateStatus(failed: failed, hostHandoffFailure: hostHandoffFailure)
         scheduleMetadataRefresh(forceRebindDeleteTarget: true)
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         if invalidateConsent {
@@ -849,8 +867,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.attachmentFingerprint = nil
         draft.attachmentZipSHA256 = nil
         draft.preparedAttachmentJobKey = nil
-        draft.uploadedAttachment = nil
-        draft.uploadedAttachmentReference = nil
+        draft.clearUploadedReceipt()
         draft.restoredUpload = false
         revealFile.isEnabled = false
     }
@@ -902,6 +919,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.notes = archivedText
         draft.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         pendingConsent = nil
+        if draft.includeDiagnostics {
+            cancelActivePrepare()
+            cancelActiveVerify()
+            reviewedPackage = nil
+            draft.attachmentURL = nil
+            draft.attachmentFingerprint = nil
+            draft.attachmentZipSHA256 = nil
+            draft.attachmentZipVerified = false
+            draft.clearUploadedReceipt()
+            revealFile.isEnabled = false
+        }
         restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
 
         // Recompute prefill truncation and Copy/Save action visibility for the restored notes while
@@ -920,6 +948,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         syncStatusBannerAppearance(for: status.stringValue)
         if wasHidden != failureActions.isHidden {
             fitWindowHeightToContent(animated: false)
+        }
+        if draft.includeDiagnostics && draft.includeDocument {
+            updateSubmitAvailability()
+            prepareAttachment(consent: nil, deferIfSlotBusy: true)
         }
     }
 
@@ -1165,7 +1197,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let hadActiveVerify = verifyingReviewedResources
         if draft.includeDiagnostics {
             // Editing notes changes `diagnostics.txt` inside the ZIP: invalidate any in-flight restored-ZIP
-            // verification or preparation token so old archive bytes can never bind to new text (Q9-02).
+            // verification, local review, and any previously confirmed upload receipt while preserving
+            // `preparedAttachmentJobKey` so the old upload remains deletable (Q9-02, Q20-01).
             cancelActivePrepare()
             cancelActiveVerify()
             reviewedPackage = nil
@@ -1173,6 +1206,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.attachmentFingerprint = nil
             draft.attachmentZipSHA256 = nil
             draft.attachmentZipVerified = false
+            draft.clearUploadedReceipt()
             revealFile.isEnabled = false
         }
         // Preserve browser-launch failure fallback actions across note edits until browser retry succeeds (H7-16).
@@ -1196,8 +1230,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.incident.feedbackURLWithMetadata(
             includeDiagnostics: draft.includeDiagnostics,
             notes: notes.string,
-            attachment: draft.includeDocument && draft.shareAttachment ? draft.uploadedAttachment : nil,
-            attachmentReference: draft.includeDocument && !draft.shareAttachment ? draft.uploadedAttachmentReference : nil,
+            attachment: draft.effectiveUploadedAttachmentURL,
+            attachmentReference: draft.effectiveUploadedAttachmentReference,
             customDiagnostics: draft.customDiagnostics
         ).truncated
     }
@@ -1258,11 +1292,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
         if text == copied || text == saved || text == restored {
             banner.applyTone(.success)
-        } else if text == infoDefault && !browserLaunchFailed {
+        } else if text == infoDefault && !browserLaunchFailed && hostHandoffFailure == nil {
             banner.applyTone(.info)
+        } else if hostHandoffFailure?.outcome == .unconfirmedTimeout {
+            banner.applyTone(.warning)
         } else if text.contains(truncatedMsg) || text == legacyMsg || text == changedMsg || text == pendingDelMsg || text == draft.handoffMaterialUnavailableNotice {
             banner.applyTone(.warning)
-        } else if browserLaunchFailed || !failureActions.isHidden {
+        } else if browserLaunchFailed || hostHandoffFailure != nil || !failureActions.isHidden {
             banner.applyTone(.error)
         } else {
             banner.applyTone(.warning)
@@ -1298,29 +1334,78 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         window.setFrame(frame, display: true, animate: animated)
     }
 
-    func updateStatus(failed: Bool?) {
+    private static func hostHandoffMessage(for failure: ErrorFeedback.QuickLookHostHandoffFailure) -> String {
+        switch (failure.action, failure.outcome) {
+        case (.hostMaterials, .unconfirmedTimeout):
+            return ErrorFeedback.text("FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report.")
+        case (.hostMaterials, _):
+            return ErrorFeedback.text("FluxMarkdown could not be opened to attach materials. Copy or save this report, or try opening FluxMarkdown again.")
+        case (.hostFollowUp, .unconfirmedTimeout):
+            return ErrorFeedback.text("FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request.")
+        case (.hostFollowUp, _):
+            return ErrorFeedback.text("FluxMarkdown could not be opened to show My Feedback. Try opening My Feedback again, or open FluxMarkdown directly.")
+        }
+    }
+
+    func clearHostHandoffFailure() {
+        guard hostHandoffFailure != nil else { return }
+        hostHandoffFailure = nil
+        updateStatus(failed: nil)
+    }
+
+    @objc private func retryHostHandoffAction() {
+        guard let failure = hostHandoffFailure else { return }
+        draft.notes = notes.string
+        ErrorFeedback.retryHostHandoff(draft, action: failure.action)
+    }
+
+    func updateStatus(failed: Bool?, hostHandoffFailure newHostFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil) {
         if let failed {
             browserLaunchFailed = failed
+            if failed {
+                hostHandoffFailure = nil
+                statusErrorRevision &+= 1
+            }
+        }
+        if let newHostFailure {
+            hostHandoffFailure = newHostFailure
+            browserLaunchFailed = false
+            statusErrorRevision &+= 1
         }
         let isFailed = browserLaunchFailed
+        let activeHostFailure = hostHandoffFailure
         let truncated = isPrefilledFeedbackURLTruncated()
-        // Keep Copy Report and Save Report reachable whenever browser launch failed OR prefill truncates (H6-21, H7-16).
+        // Keep Copy Report and Save Report reachable whenever browser launch failed, host handoff
+        // failed/unconfirmed, OR prefill truncates (H6-21, H7-16, Q20-08).
         let wasHidden = failureActions.isHidden
-        failureActions.isHidden = !(isFailed || truncated)
-        if isFailed {
-            status.stringValue = ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
-        } else if let handoffNote = draft.handoffMaterialUnavailableNotice {
-            status.stringValue = handoffNote
-        } else if draft.requiresDiagnosticsReview {
-            status.stringValue = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
-        } else if truncated {
-            status.stringValue = ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")
+        failureActions.isHidden = !(isFailed || activeHostFailure != nil || truncated)
+        if let activeHostFailure {
+            hostHandoffRetryButton.title = ErrorFeedback.text(
+                activeHostFailure.action == .hostMaterials ? "Continue in FluxMarkdown" : "Open My Feedback"
+            )
+            hostHandoffRetryButton.isHidden = false
+            status.stringValue = Self.hostHandoffMessage(for: activeHostFailure)
         } else {
-            status.stringValue = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
+            hostHandoffRetryButton.isHidden = true
+            if isFailed {
+                status.stringValue = ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
+            } else if let handoffNote = draft.handoffMaterialUnavailableNotice {
+                status.stringValue = handoffNote
+            } else if draft.requiresDiagnosticsReview {
+                status.stringValue = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
+            } else if truncated {
+                status.stringValue = ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")
+            } else {
+                status.stringValue = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
+            }
         }
         syncStatusBannerAppearance(for: status.stringValue)
         if wasHidden != failureActions.isHidden {
             fitWindowHeightToContent(animated: false)
+        }
+        if draft.includeDiagnostics && draft.includeDocument {
+            updateSubmitAvailability()
+            prepareAttachment(consent: nil, deferIfSlotBusy: true)
         }
     }
     private func expandTechnicalPanel() {
@@ -1352,6 +1437,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         draft.explicitDiagnosticsChoice = true
         draft.requiresDiagnosticsReview = false
+        // Invalidate any previously confirmed upload receipt when diagnostics inclusion changes,
+        // while keeping `preparedAttachmentJobKey` intact so the prior upload stays deletable (Q20-01).
+        draft.clearUploadedReceipt()
         syncDiagnosticsIndicator()
         updateStatus(failed: nil)
         prepareAttachment()
@@ -1390,7 +1478,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             retireSupersededTemporaryAttachments(keeping: nil)
             draft.attachmentURL = nil
             draft.attachmentZipVerified = false
-            draft.uploadedAttachment = nil; draft.uploadedAttachmentReference = nil
+            draft.clearUploadedReceipt()
             reviewedPackage = nil
             attachmentInfo.stringValue = ErrorFeedback.text("Document excluded."); revealFile.isEnabled = false
             pendingConsent = nil
@@ -1759,6 +1847,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.attachmentZipSHA256 = finalSHA
                     self.draft.attachmentZipVerified = true
                     self.draft.lastPreparedResourceDigests = newDigests
+                    // Adopting a newly built local ZIP supersedes any prior uploaded attachment receipt
+                    // whose package fingerprint differs, while preserving the old job key for deletion (Q20-01).
+                    if self.draft.uploadedAttachmentFingerprint != fp {
+                        self.draft.clearUploadedReceipt()
+                    }
                     self.reviewedPackage = ReviewedPackage(url: finalURL, fingerprint: fp, zipSHA256: finalSHA, selection: boundLiveConsent)
                     self.revealFile.isEnabled = true
                     if resourceBytesChanged {
@@ -1948,6 +2041,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         self.draft.attachmentZipSHA256 = newSHA
                         self.draft.attachmentZipVerified = true
                         self.draft.lastPreparedResourceDigests = rebuilt.lastPreparedResourceDigests
+                        if self.draft.uploadedAttachmentFingerprint != newFP {
+                            self.draft.clearUploadedReceipt()
+                        }
                         let updatedSelection = self.currentConsentSnapshot(fingerprint: newFP, zipSHA256: newSHA)
                         self.reviewedPackage = ReviewedPackage(url: newURL, fingerprint: newFP, zipSHA256: newSHA, selection: updatedSelection)
                         self.revealFile.isEnabled = true
@@ -2152,8 +2248,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                       self.draft.preparedAttachmentJobKey == key,
                       FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incidentID) == capturedRevGen,
                       persistedKeyMatches else {
-                    self.draft.uploadedAttachment = nil
-                    self.draft.uploadedAttachmentReference = nil
+                    self.draft.clearUploadedReceipt()
                     self.refreshAttachmentInfoFromPersistedState()
                     return
                 }
@@ -2173,6 +2268,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.reviewedPackage = ReviewedPackage(url: preparedJob.zip, fingerprint: preparedJob.fingerprint, zipSHA256: expectedSHA, selection: live)
                 self.draft.uploadedAttachment = receipt.visibility == "public" && sharePublic ? receipt.url : nil
                 self.draft.uploadedAttachmentReference = receipt.visibility == "private" ? receipt.reference : nil
+                self.draft.uploadedAttachmentFingerprint = preparedJob.fingerprint
+                self.draft.uploadedAttachmentVisibility = receipt.visibility
                 self.attachmentInfo.stringValue = ErrorFeedback.text(receipt.visibility == "private" ? "Attachment submitted privately; only maintainers can retrieve it." : "Attachment uploaded and download verified.")
                 self.openFeedback(self.draft)
             } catch FeedbackAttachmentError.tampered {
@@ -2377,7 +2474,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard uploadTask == nil else { sender.state = draft.shareAttachment ? .on : .off; return }
         pendingConsent = nil
         draft.shareAttachment = sender.state == .on
-        draft.uploadedAttachment = nil; draft.uploadedAttachmentReference = nil
+        draft.clearUploadedReceipt()
         // Sharing toggle does not change ZIP contents when a reviewed package already matches inputs; update visibility on it.
         if let existing = reviewedPackage, matchesPackageInputs(existing.selection, currentConsentSnapshot()) {
             reviewedPackage = ReviewedPackage(
@@ -2431,8 +2528,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // can never submit stale document A (S2-01, H6-04, H6-15).
         draft.restoredUpload = false
         draft.shareAttachment = false
-        draft.uploadedAttachment = nil
-        draft.uploadedAttachmentReference = nil
+        draft.clearUploadedReceipt()
         draft.attachmentURL = nil
         draft.attachmentFingerprint = nil
         draft.attachmentZipSHA256 = nil
@@ -2521,8 +2617,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.attachmentFingerprint = nil
             draft.attachmentZipSHA256 = nil
             draft.preparedAttachmentJobKey = nil
-            draft.uploadedAttachment = nil
-            draft.uploadedAttachmentReference = nil
+            draft.clearUploadedReceipt()
             draft.materialRevision &+= 1
             // Keep displayedMaterialRevision synchronized with local document replacement so the
             // user's first Continue click proceeds immediately without rebuilding the ZIP (S5-27, H5-08).
@@ -2544,8 +2639,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.attachmentFingerprint = nil
             draft.attachmentZipSHA256 = nil
             draft.preparedAttachmentJobKey = nil
-            draft.uploadedAttachment = nil
-            draft.uploadedAttachmentReference = nil
+            draft.clearUploadedReceipt()
             draft.materialRevision &+= 1
             displayedMaterialRevision = draft.materialRevision
             syncIncludeDocumentTitle()
@@ -2618,8 +2712,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.notes = notes.string
         if copyToPasteboard(draft.finalReportText) {
             status.stringValue = ErrorFeedback.text("Report copied.")
+            syncStatusBannerAppearance(for: status.stringValue)
         } else {
+            // Advance statusErrorRevision so a delayed in-flight Save Report completion cannot
+            // overwrite this more recent Copy failure and its recovery guidance (Q20-13).
+            statusErrorRevision &+= 1
             status.stringValue = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
+            syncStatusBannerAppearance(for: status.stringValue)
         }
     }
     @objc private func openAttachmentManager() {
@@ -2647,8 +2746,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         snapshotDraft.customDiagnostics = draft.customDiagnostics
         snapshotDraft.includeDocument = draft.includeDocument
         snapshotDraft.shareAttachment = draft.shareAttachment
+        snapshotDraft.attachmentFingerprint = draft.attachmentFingerprint
         snapshotDraft.uploadedAttachment = draft.uploadedAttachment
         snapshotDraft.uploadedAttachmentReference = draft.uploadedAttachmentReference
+        snapshotDraft.uploadedAttachmentFingerprint = draft.uploadedAttachmentFingerprint
+        snapshotDraft.uploadedAttachmentVisibility = draft.uploadedAttachmentVisibility
         let destination: URL?
         if let provider = saveReportDestinationProviderForTesting {
             destination = provider()
@@ -2698,8 +2800,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         liveCopy.customDiagnostics = self.draft.customDiagnostics
                         liveCopy.includeDocument = self.draft.includeDocument
                         liveCopy.shareAttachment = self.draft.shareAttachment
+                        liveCopy.attachmentFingerprint = self.draft.attachmentFingerprint
                         liveCopy.uploadedAttachment = self.draft.uploadedAttachment
                         liveCopy.uploadedAttachmentReference = self.draft.uploadedAttachmentReference
+                        liveCopy.uploadedAttachmentFingerprint = self.draft.uploadedAttachmentFingerprint
+                        liveCopy.uploadedAttachmentVisibility = self.draft.uploadedAttachmentVisibility
                         if Data(liveCopy.finalReportText.utf8) == writtenBytes {
                             self.status.stringValue = ErrorFeedback.text("Report saved.")
                         } else {

@@ -166,13 +166,15 @@ public class AppearancePreference: ObservableObject {
             let w = dict["w"] as? Double ?? 0
             let h = dict["h"] as? Double ?? 0
 
-            if w > 0 && h > 0 {
-                return CGSize(width: w, height: h)
+            // Require strictly finite positive dimensions; remove corrupted/infinite stored entries (Q20-15).
+            guard w.isFinite, h.isFinite, w > 0, h > 0 else {
+                localStore.removeObject(forKey: quickLookSizeKey)
+                return nil
             }
-            return nil
+            return CGSize(width: w, height: h)
         }
         set {
-            if let v = newValue {
+            if let v = newValue, v.width.isFinite, v.height.isFinite, v.width > 0, v.height > 0 {
                 localStore.set(["w": Double(v.width), "h": Double(v.height)], forKey: quickLookSizeKey)
             } else {
                 localStore.removeObject(forKey: quickLookSizeKey)

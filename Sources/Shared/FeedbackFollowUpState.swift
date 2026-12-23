@@ -665,7 +665,10 @@ struct FeedbackFollowUpState: Codable {
         let initialData = try encoder.encode(self)
         if initialData.count <= maxBytes { return initialData }
 
-        // Phase 2: drop acknowledged reply structs and fold contiguous acknowledged IDs below the oldest unread ID.
+        // Phase 2: drop heavy acknowledged reply structs while keeping exact acknowledged reply IDs
+        // across gaps so compaction never fabricates a range watermark that silently acknowledges
+        // an unobserved older unread reply in another session (Q20-02). Only prune individual IDs
+        // already covered by an existing verified `acknowledgedThroughID` watermark.
         for i in reports.indices {
             var latestDate = reports[i].lastReplyDate
             var remaining: [FeedbackReply] = []
@@ -678,18 +681,9 @@ struct FeedbackFollowUpState: Codable {
             }
             reports[i].lastReplyDate = latestDate
             reports[i].replies = remaining
-            let minUnreadID = remaining.map(\.id).min() ?? Int64.max
-            var watermark = reports[i].acknowledgedThroughID ?? 0
-            var keptExceptions: Set<Int64> = []
-            for ackID in reports[i].acknowledged {
-                if ackID < minUnreadID {
-                    watermark = max(watermark, ackID)
-                } else {
-                    keptExceptions.insert(ackID)
-                }
+            if let existingWatermark = reports[i].acknowledgedThroughID {
+                reports[i].acknowledged = reports[i].acknowledged.filter { $0 > existingWatermark }
             }
-            if watermark > 0 { reports[i].acknowledgedThroughID = watermark }
-            reports[i].acknowledged = keptExceptions
         }
         Self.recordCompactEncodeForTesting()
         let phase2Data = try encoder.encode(self)

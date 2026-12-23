@@ -1800,7 +1800,7 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
 
         var records: [Self] = []
         var seen = Set<UUID>()
-        var corruptFiles: [URL] = []
+        var corruptFiles: [(file: URL, stat: stat)] = []
         let reader = Self.readFileDataForTesting
         for (file, fd, st) in opened {
             defer { Darwin.close(fd) }
@@ -1819,7 +1819,7 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
             guard let record = try? JSONDecoder().decode(Self.self, from: raw),
                   record.createdAt > now.addingTimeInterval(-Self.ttl),
                   record.createdAt <= now.addingTimeInterval(60) else {
-                corruptFiles.append(file)
+                corruptFiles.append((file, st))
                 continue
             }
             if seen.insert(record.incidentID).inserted {
@@ -1828,10 +1828,27 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
         }
         if !corruptFiles.isEmpty {
             _ = try? IncidentDocumentTransfer.withDirectoryLock(in: directory) {
-                for file in corruptFiles {
-                    if (try? IncidentDocumentTransfer.verifyPrivateRegularFile(file)) != nil {
-                        _ = file.withUnsafeFileSystemRepresentation { p in p.map { Darwin.unlink($0) } ?? -1 }
+                for (file, oldStat) in corruptFiles {
+                    // Verify the path still refers to the exact same opened private regular file
+                    // (dev/ino/size/mtime) before unlinking so a valid replacement persisted while
+                    // decoding is never deleted (Q20-14).
+                    var curStat = stat()
+                    let statOK = file.withUnsafeFileSystemRepresentation { p -> Bool in
+                        guard let p else { return false }
+                        return Darwin.lstat(p, &curStat) == 0
                     }
+                    guard statOK,
+                          (curStat.st_mode & S_IFMT) == S_IFREG,
+                          curStat.st_uid == getuid(),
+                          (curStat.st_mode & 0o777) == 0o600,
+                          curStat.st_dev == oldStat.st_dev,
+                          curStat.st_ino == oldStat.st_ino,
+                          curStat.st_size == oldStat.st_size,
+                          curStat.st_mtimespec.tv_sec == oldStat.st_mtimespec.tv_sec,
+                          curStat.st_mtimespec.tv_nsec == oldStat.st_mtimespec.tv_nsec else {
+                        continue
+                    }
+                    _ = file.withUnsafeFileSystemRepresentation { p in p.map { Darwin.unlink($0) } ?? -1 }
                 }
             }
         }
