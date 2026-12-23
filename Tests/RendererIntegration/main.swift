@@ -218,7 +218,8 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         try {
           window.setFeedbackGeneration('source-copy-probe');
           for(const source of ['alpha\\n\\nbeta','alpha\\n\\n\\nbeta']) {
-            window.renderSource(source,'light',undefined,{context:'quicklook',selectionCopy:true});
+            getSelection()?.removeAllRanges();
+            window.renderSource(source,'light',undefined,{context:'quicklook',selectionCopy:true,deferForSelection:false});
             const rows=root.querySelectorAll('.source-diff-line');
             const first=rows[0].firstChild, last=rows[rows.length-1].firstChild;
             const range=document.createRange();range.setStart(first,1);range.setEnd(last,3);
@@ -234,11 +235,13 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                 await new Promise(resolve=>setTimeout(resolve,20));
               if(received[count]!==true)throw new Error('Native clipboard rejected '+format);
             }
+            selection.removeAllRanges();
           }
           // Native Cmd+C in Source View should write plain text only (no HTML/RTF)
           // so rich-text targets keep adjacent non-empty lines and blank lines intact.
           const richSource='## Title\\n\\n### 1.1 Heading\\nParagraph below heading\\n- item 1\\n- item 2\\n';
-          for(const opts of [{context:'quicklook',selectionCopy:true},{context:'app'}]) {
+          for(const opts of [{context:'quicklook',selectionCopy:true,deferForSelection:false},{context:'app'}]) {
+            getSelection()?.removeAllRanges();
             window.renderSource(richSource,'light',undefined,opts);
             const rows=root.querySelectorAll('.source-diff-line');
             if(rows[0].tagName!=='DIV')throw new Error('Source line should be a block DIV');
@@ -251,6 +254,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             if(!ev.defaultPrevented)throw new Error('Source copy event was not intercepted for '+opts.context);
             if(dt.types.length!==1 || dt.types[0]!=='text/plain')throw new Error('Unexpected clipboard types: '+dt.types.join(','));
             if(dt.getData('text/plain')!==richSource)throw new Error('Plain text payload mismatch for '+opts.context);
+            selection.removeAllRanges();
           }
           function copyAllSource() {
             const range=document.createRange();range.selectNodeContents(document.body);
@@ -273,15 +277,17 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
           const tsvCopy=copyAllSource();
           if(!root.querySelector('.tsv-truncated') || tsvCopy.event.defaultPrevented || tsvCopy.clipboard.types.length)
             throw new Error('Truncated TSV copy should use the native selection');
-          window.renderSource(richSource,'light',undefined,{context:'quicklook',selectionCopy:true});
+          getSelection()?.removeAllRanges();
+          window.renderSource(richSource,'light',undefined,{context:'quicklook',selectionCopy:true,deferForSelection:false});
           copyAllSource();
+          getSelection()?.removeAllRanges();
           // A windowless WKWebView can suspend animation frames. Keep the
           // event dispatch and geometry real while driving the scheduled update.
           const frame=window.requestAnimationFrame, cancelFrame=window.cancelAnimationFrame;
           window.requestAnimationFrame=callback=>setTimeout(()=>callback(performance.now()),0);
           window.cancelAnimationFrame=id=>clearTimeout(id);
           try {
-            window.renderSource(richSource,'light',undefined,{context:'quicklook',selectionCopy:true,showCopyButtons:true});
+            window.renderSource(richSource,'light',undefined,{context:'quicklook',selectionCopy:true,showCopyButtons:true,deferForSelection:false});
             const row=root.querySelector('.source-diff-line');
             const selectedRow=document.createRange();selectedRow.selectNodeContents(row);
             const dragSelection=getSelection();dragSelection.removeAllRanges();dragSelection.addRange(selectedRow);
