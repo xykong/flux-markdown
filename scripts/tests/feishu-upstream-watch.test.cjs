@@ -914,3 +914,49 @@ test('B15-36: runPrepare with pristine v1 fixtures enforces authoritativeGenerat
     else process.env.UPSTREAM_CACHE_MATCHED_KEY = prevMatched;
   }
 });
+
+test('B17-21: cache miss + artifact inventory outage rejects initialize_baseline=true instead of saving stale generation 1', () => {
+  const issue = {
+    title: 'Hosting request',
+    state: 'open',
+    state_reason: null,
+    labels: [{ name: 'hosting-request' }],
+    html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412',
+  };
+  const comment = {
+    id: 101,
+    user: { login: 'maintainer' },
+    body: 'Comment 101',
+    updated_at: '2026-12-20T10:00:00Z',
+    html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-101',
+  };
+  // Call 1: cache miss + known:false + initialize_baseline=true MUST throw and NOT save generation 1!
+  const emptyState = {};
+  let savedCount = 0;
+  assert.throws(
+    () => prepareNextDelivery(emptyState, issue, [comment], () => { savedCount += 1; }, {
+      allowBaselineInit: true,
+      authoritativeGeneration: { known: false, maxGeneration: 0, expiredMaxGeneration: 0, expiredCount: 0, reason: 'api-503' },
+    }),
+    /refusing baseline initialization while authoritative generation inventory is unavailable/i
+  );
+  assert.equal(savedCount, 0);
+  assert.equal(emptyState.version, undefined);
+  assert.equal(emptyState.generation, undefined);
+
+  // Call 2: once authoritative inventory recovers (known:true, maxGeneration:7), initialize_baseline=true
+  // advances above 7 -> generation 8, and the next ordinary run at maxGeneration=8 succeeds cleanly!
+  const initRes = prepareNextDelivery(emptyState, issue, [comment], () => { savedCount += 1; }, {
+    allowBaselineInit: true,
+    authoritativeGeneration: { known: true, maxGeneration: 7, expiredMaxGeneration: 0, expiredCount: 0 },
+  });
+  assert.equal(initRes.status, 'baseline-initialized');
+  assert.equal(initRes.generation, 8);
+  assert.equal(savedCount, 1);
+
+  const nextRes = prepareNextDelivery(emptyState, issue, [comment], () => { savedCount += 1; }, {
+    allowBaselineInit: false,
+    authoritativeGeneration: { known: true, maxGeneration: 8, expiredMaxGeneration: 0, expiredCount: 0 },
+  });
+  assert.equal(nextRes.status, 'up-to-date');
+});

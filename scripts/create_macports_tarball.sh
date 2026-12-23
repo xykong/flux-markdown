@@ -556,6 +556,47 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     "aborting before replacing tarball or Portfile so your edits are preserved."
                 )
 
+            # B17-10: Persist & fsync export intent with original + rendered digests and recovery paths
+            # BEFORE swapping macports/Portfile so a hard stop after Portfile swap or tarball replace
+            # can be cleanly reconciled by `scripts/release.sh --resume`!
+            rendered_pf_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+            orig_pf_sha = hashlib.sha256(pre_write_worktree_bytes).hexdigest()
+            digest_out = os.environ.get("FLUX_PORTFILE_DIGEST_OUT", "").strip()
+            intent_out_raw = os.environ.get("FLUX_PORTFILE_INTENT_OUT", "").strip()
+            export_intent_path = (
+                Path(intent_out_raw)
+                if intent_out_raw
+                else (final_tarball.parent / f".portfile-export-intent-v{version}.json")
+            )
+            export_intent_path.parent.mkdir(parents=True, exist_ok=True)
+            ifd, itmp = tempfile.mkstemp(prefix=".pf-intent.", suffix=".tmp", dir=str(export_intent_path.parent))
+            try:
+                intent_payload = json.dumps({
+                    "version": version,
+                    "original_portfile_sha256": orig_pf_sha,
+                    "rendered_portfile_sha256": rendered_pf_sha,
+                    "displaced_portfile_path": ptmp,
+                    "final_tarball_path": str(final_tarball),
+                    "staged_tarball_path": tmp_tar,
+                    "staged_tarball_sha256": sha256,
+                    "staged_tarball_rmd160": rmd160,
+                    "staged_tarball_size": size,
+                    "tarball_backup_path": tar_backup,
+                    "had_existing_tar": had_existing_tar,
+                    "digest_out_path": digest_out or None,
+                }, indent=2, sort_keys=True) + "\n"
+                with os.fdopen(ifd, "w", encoding="utf-8") as ih:
+                    ih.write(intent_payload)
+                    ih.flush()
+                    os.fsync(ih.fileno())
+                os.rename(itmp, export_intent_path)
+            except BaseException:
+                try:
+                    os.unlink(itmp)
+                except OSError:
+                    pass
+                raise
+
             # Atomically exchange staged Portfile with working Portfile so any last-microsecond edit
             # lands safely in `ptmp` instead of being discarded!
             if not _rename_swap(ptmp, str(portfile)):
@@ -575,6 +616,9 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             ):
                 raise ValueError("Concurrent edit to macports/Portfile detected during atomic exchange")
 
+            if os.environ.get("FLUX_TEST_MACPORTS_KILL_AFTER_PORTFILE_SWAP") == "1":
+                os._exit(137)
+
             if deferred_sig:
                 raise SystemExit(128 + deferred_sig[0])
 
@@ -582,11 +626,12 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             tmp_tar = None
             tar_replaced = True
 
+            if os.environ.get("FLUX_TEST_MACPORTS_KILL_AFTER_TARBALL_REPLACE") == "1":
+                os._exit(137)
+
             # B12-14: Freeze exact verified rendered Portfile digest when requested by scripts/release.sh
             # inside the rollback transaction so digest write failure rolls back both tarball and Portfile.
-            digest_out = os.environ.get("FLUX_PORTFILE_DIGEST_OUT", "").strip()
             if digest_out:
-                rendered_pf_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
                 dp = Path(digest_out)
                 dp.parent.mkdir(parents=True, exist_ok=True)
                 dfd, dtmp = tempfile.mkstemp(prefix=".pf-sha.", suffix=".tmp", dir=str(dp.parent))
@@ -603,7 +648,11 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                         pass
                     raise
 
-            # Verified Portfile, tarball, and optional digest committed cleanly; safe to remove displaced original.
+            # Verified Portfile, tarball, and optional digest committed cleanly; retire export intent and backups.
+            try:
+                export_intent_path.unlink(missing_ok=True)
+            except OSError:
+                pass
             try:
                 os.unlink(ptmp)
             except OSError:
@@ -638,6 +687,13 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                         sys.stderr.write(
                             f"⚠️  Failed to remove newly created tarball {final_tarball} after Portfile failure: {rm_err}\n"
                         )
+            # Retire export intent ONLY if Portfile was rolled back cleanly (otherwise preserve for recovery).
+            if not portfile_swapped:
+                try:
+                    if "export_intent_path" in locals() and export_intent_path is not None:
+                        export_intent_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise
         finally:
             for leftover in (tmp_tar, ptmp):

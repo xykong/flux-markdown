@@ -1164,10 +1164,12 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
             time.sleep(0.15)
             self.assertIsNone(p_b.poll(), 'B15-33: Writer B must serialize behind Writer A flock')
 
-            # Release A -> A finishes A's build and unlocks -> B acquires flock, renders B, detects receipt A is stale!
+            # Release A -> B17-26: A detects candidate.pdf was replaced on disk before final approval and
+            # refuses stale approval (non-zero exit), unlocks -> B acquires flock, renders B, marks receipt A stale!
             release_a.write_text('go\n', encoding='utf-8')
             out_a, err_a = p_a.communicate(timeout=10)
-            self.assertEqual(p_a.returncode, 0, err_a)
+            self.assertNotEqual(p_a.returncode, 0, 'B17-26: Writer A must refuse approving after candidate.pdf changed on disk')
+            self.assertIn('mutated on disk before final manifest approval', err_a)
             out_b, err_b = p_b.communicate(timeout=10)
             self.assertEqual(p_b.returncode, 0, err_b)
             final_manifest = json.loads((root / 'output/pdf/issue64-review/manifest.json').read_text(encoding='utf-8'))

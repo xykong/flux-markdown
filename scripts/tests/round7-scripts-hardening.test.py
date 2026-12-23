@@ -480,8 +480,12 @@ elif cmd == "delete":
             self.assertTrue(snap_plists, 'B15-38: Preserved work dir must contain original ql-domain-before.plist')
             self.assertEqual(plistlib.loads(snap_plists[0].read_bytes()), {'unrelated': 'keep'})
 
+            # B17-17: Fresh-install preference rollback failure also persists rollback TXN for retry!
+            self.assertTrue((apps / '.flux-install.txn.json').is_file(), 'B17-17: Fresh-install failed preference rollback must persist TXN')
+
             # Separate negative control (B15-38): malformed ledger missing writtenUserHasOrdered is rejected BEFORE delete!
             del_log.unlink()
+            (apps / '.flux-install.txn.json').unlink(missing_ok=True)
             for pd in preserved_dirs:
                 shutil.rmtree(pd)
             prefs.write_bytes(plistlib.dumps({'unrelated': 'keep'}))

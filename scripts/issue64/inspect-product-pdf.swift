@@ -68,20 +68,35 @@ let expectedM09Rect = topDownToPDFKit(244, 432, 540, 465)
 let expectedM10Rect = topDownToPDFKit(170.5, 476, 193.2, 503)
 let expectedM11Rect = topDownToPDFKit(247, 558, 348, 605)
 
-// 1. Verify clickable annotation covers M10 `(1)` reference (via text extraction / text anchor AND geometry).
+// 1. B17-23: Verify clickable annotation covers the M10 `(1)` reference specifically!
+// Constrain matched text selections to the reviewed M10 region, and for vector-only PDFs require
+// meaningful overlap directly with the reviewed M10 bounds (never a wide 55x70pt margin).
 let annBounds = annotation.bounds
-let expandedAnn = annBounds.insetBy(dx: -6, dy: -6)
-let annText = (page2.selection(for: expandedAnn)?.string ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-let m10GeometryTolerance = expectedM10Rect.insetBy(dx: -55, dy: -70)
-let refMatches = document.findString("(1)", withOptions: []).filter { sel in
-    sel.pages.contains(page2)
+let m10TextSearchRegion = expectedM10Rect.insetBy(dx: -18, dy: -18)
+let m10RefMatches = document.findString("(1)", withOptions: []).filter { sel in
+    guard sel.pages.contains(page2) else { return false }
+    return sel.bounds(for: page2).intersects(m10TextSearchRegion)
 }
-let coversRefSelection = refMatches.contains { sel in
-    sel.bounds(for: page2).insetBy(dx: -8, dy: -8).intersects(annBounds)
+let annotationCoversM10: Bool
+if !m10RefMatches.isEmpty {
+    annotationCoversM10 = m10RefMatches.contains { sel in
+        let selRect = sel.bounds(for: page2)
+        let overlap = annBounds.intersection(selRect.insetBy(dx: -4, dy: -4))
+        return !overlap.isNull && overlap.width >= 4.0 && overlap.height >= 4.0
+    }
+} else {
+    // Vector-only fallback: require direct meaningful overlap with the reviewed M10 `(1)` crop box.
+    let directOverlap = annBounds.intersection(expectedM10Rect)
+    let minRequiredWidth = min(annBounds.width, expectedM10Rect.width) * 0.4
+    let minRequiredHeight = min(annBounds.height, expectedM10Rect.height) * 0.4
+    annotationCoversM10 = !directOverlap.isNull
+        && directOverlap.width >= max(4.0, minRequiredWidth)
+        && directOverlap.height >= max(4.0, minRequiredHeight)
 }
-let annotationCoversM10 = annText.contains("(1)") || coversRefSelection || annBounds.intersects(m10GeometryTolerance)
 guard annotationCoversM10 else {
-    fputs("Equation-reference annotation bounds \(annBounds) do not cover M10 '(1)' reference (extracted=\(annText))\n", stderr)
+    let annText = (page2.selection(for: annBounds.insetBy(dx: -4, dy: -4))?.string ?? "")
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+    fputs("Equation-reference annotation bounds \(annBounds) do not cover M10 '(1)' reference at \(expectedM10Rect) (extracted=\(annText), m10RefMatches=\(m10RefMatches.count))\n", stderr)
     exit(1)
 }
 

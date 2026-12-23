@@ -585,12 +585,17 @@ stop_tree() {
 }
 # Each capture has a bounded watchdog (default 5s, capped by remaining observation budget via
 # CAPTURE_BUDGET_SEC — B12-27) and 32 KiB output cap.
-# B15-24: Enable pipefail locally so a failing ps producer NEVER reports exit=0 through awk!
+# B15-24 & B17-19: Run the process snapshot pipeline inside an explicit `/bin/bash -o pipefail -c`
+# child with positional arguments so supervised `/bin/sh -c 'exec "$@"'` execution actually launches it
+# (never failing with rc=127 trying to exec a Bash shell function name) while failing closed if ps fails!
 process_snapshot() {
-  (
-    set -o pipefail
-    "${PS_BIN:-/bin/ps}" -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$app/Contents/" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" 'index($0,app) || index($0,cache)'
-  )
+  /bin/bash -o pipefail -c '"$1" -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$2/Contents/" -v cache="$3" '\''index($0,app) || index($0,cache)'\''' _ \
+    "${PS_BIN:-/bin/ps}" "$app" "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/"
+}
+capture_process_snapshot() {
+  local label=$1
+  capture "$label" /bin/bash -o pipefail -c '"$1" -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$2/Contents/" -v cache="$3" '\''index($0,app) || index($0,cache)'\''' _ \
+    "${PS_BIN:-/bin/ps}" "$app" "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/"
 }
 # B15-21: Parent-owned supervisor for open-ended background collectors (e.g. `log stream`) with an
 # explicit stop-file channel AND an independent monotonic lifetime ceiling so even an initial
@@ -814,6 +819,19 @@ capture() {
   _start_supervised_capture "$cap_budget_ms" 32 "$raw/$label.txt" "" "$raw/$label.timeout" "$@"
   pid=$!
   active_capture_pid="$pid"
+  local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
+  wait_bounded_ms "$pid" "$fast_ms" || :
+  if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
+    local completed_ms
+    completed_ms=$(mono_now_ms)
+    if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+      status=124
+      : > "$raw/$label.timeout"
+    else
+      status="$WAIT_EXIT_CODE"
+    fi
+    active_capture_pid=; active_capture_lstart=
+  else
   rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
   if [ "$rem_ms" -gt 0 ]; then
     id_budget_ms=$(( rem_ms < 400 ? rem_ms : 400 ))
@@ -878,6 +896,7 @@ capture() {
     fi
     active_capture_pid=; active_capture_lstart=
   fi
+  fi
   [ ! -f "$raw/$label.timeout" ] || status=124
   [ -f "$raw/$label.txt" ] || : > "$raw/$label.txt"
   printf '%s exit=%s elapsed=%s bytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" >> "$raw/checks.txt"
@@ -903,6 +922,19 @@ capture_stdout_only() {
   _start_supervised_capture "$cap_budget_ms" 32 "$raw/$label.txt" "$raw/$label.stderr" "$raw/$label.timeout" "$@"
   pid=$!
   active_capture_pid="$pid"
+  local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
+  wait_bounded_ms "$pid" "$fast_ms" || :
+  if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
+    local completed_ms
+    completed_ms=$(mono_now_ms)
+    if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
+      status=124
+      : > "$raw/$label.timeout"
+    else
+      status="$WAIT_EXIT_CODE"
+    fi
+    active_capture_pid=; active_capture_lstart=
+  else
   rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
   if [ "$rem_ms" -gt 0 ]; then
     id_budget_ms=$(( rem_ms < 400 ? rem_ms : 400 ))
@@ -962,6 +994,7 @@ capture_stdout_only() {
       status="$WAIT_EXIT_CODE"
     fi
     active_capture_pid=; active_capture_lstart=
+  fi
   fi
   [ ! -f "$raw/$label.timeout" ] || status=124
   [ -f "$raw/$label.txt" ] || : > "$raw/$label.txt"
@@ -1230,7 +1263,7 @@ JXA_VALID
     fi
   fi
   capture final-integrity /usr/bin/codesign --verify --deep --strict "$app" || :
-  capture final-processes process_snapshot || :
+  capture_process_snapshot final-processes || :
   # B15-20: Drain ANY timed-out captures from final collection BEFORE freezing shareable/!
   drain_unresolved_captures "$safe/checks.txt" "$safe/session.txt"
   allowed=","
@@ -1331,7 +1364,7 @@ while true; do
   fi
   sample=$((sample+1))
   snap_rc=0
-  CAPTURE_BUDGET_SEC="$rem_sec" capture "sample-$sample-processes" process_snapshot || snap_rc=$?
+  CAPTURE_BUDGET_SEC="$rem_sec" capture_process_snapshot "sample-$sample-processes" || snap_rc=$?
   # B15-24: Only feed verified exit=0 process snapshots into pids.txt and safe/processes.txt!
   if [ "$snap_rc" -eq 0 ]; then
     # Match exact executable locations; unrelated Sparkle processes stay private.

@@ -518,6 +518,7 @@ class Round16ScriptsHardeningTests(unittest.TestCase):
             (tools / 'gh').write_text(
                 f'#!/bin/bash\n'
                 f'if [ "$1" = "api" ]; then\n'
+                f'  if [[ "$*" == *"/artifacts"* ]]; then echo \'{{"artifacts":[{{"name":"release-app","expired":false}}]}}\'; exit 0; fi\n'
                 f'  if [[ "$*" == *"--jq"* ]] && [[ "$*" == *".full_name"* ]]; then echo "xykong/flux-markdown"; else echo \'{{"full_name":"xykong/flux-markdown","permissions":{{"push":true}}}}\'; fi\n'
                 f'  exit 0\n'
                 f'fi\n'

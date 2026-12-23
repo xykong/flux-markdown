@@ -242,28 +242,27 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 def build_review_packet(root: Path) -> Path:
     import fcntl
-    import fitz
     import os
     import time
 
     out = root / 'output/pdf/issue64-review'
-    items = out / 'items'; items.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     lock_path = out / '.build-review-packet.lock'
-    # B15-33: Serialize the entire read, render, publication, receipt validation, and final
-    # manifest write per output directory with an exclusive OS flock!
+    # B15-33 & B17-25: Acquire the output lock and invalidate any prior approval BEFORE importing
+    # optional renderer dependencies (PyMuPDF/fitz) or creating items/, so an early failure can
+    # NEVER leave an old `reviewerSignOff: true` beside a newly replaced candidate!
     with open(lock_path, 'w', encoding='utf-8') as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
         try:
-            return _build_review_packet_locked(root, out, items, fitz, os, time)
+            return _build_review_packet_locked(root, out, os, time)
         finally:
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
-def _build_review_packet_locked(root: Path, out: Path, items: Path, fitz, os, time) -> Path:
+def _build_review_packet_locked(root: Path, out: Path, os, time) -> Path:
     manifest_path = out / 'manifest.json'
-    # B16-16: Atomically invalidate any previous approval under the lock BEFORE reading or validating
-    # new inputs, and persist an explicit failed status on any early abort so an old `reviewerSignOff: true`
-    # can NEVER remain beside a newly replaced candidate.pdf!
+    # B16-16 & B17-25: Atomically invalidate any previous approval under the lock BEFORE importing
+    # fitz, creating items/, or reading inputs, and persist an explicit failed status on ANY abort!
     if manifest_path.exists():
         rebuilding_stub = {
             'layout': 'one item per row; reference / actual output / feedback',
@@ -273,6 +272,9 @@ def _build_review_packet_locked(root: Path, out: Path, items: Path, fitz, os, ti
         _atomic_write_bytes(manifest_path, (json.dumps(rebuilding_stub, indent=2) + '\n').encode('utf-8'))
 
     try:
+        import fitz
+        items = out / 'items'
+        items.mkdir(parents=True, exist_ok=True)
         return _build_review_packet_body(root, out, items, manifest_path, fitz, os, time)
     except BaseException as exc:
         failed_stub = {
@@ -289,7 +291,9 @@ def _build_review_packet_locked(root: Path, out: Path, items: Path, fitz, os, ti
 
 
 def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path: Path, fitz, os, time) -> Path:
-    raw_cases = json.loads((root / 'docs/research/issue64/math-cases.json').read_text())
+    cases_path = root / 'docs/research/issue64/math-cases.json'
+    cases_bytes = cases_path.read_bytes()
+    raw_cases = json.loads(cases_bytes.decode('utf-8'))
     try:
         cases = validate_cases_contract(raw_cases)
     except ValueError as exc:
@@ -299,8 +303,8 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
     numbering_path = out / 'numbering-contracts.pdf'
     evidence_path = out / 'app-export-evidence.json'
 
-    # B12-30: Read each PDF and evidence file ONCE into memory so crops, validation, embedded
-    # downloads, and manifest digests all bind to the EXACT same validated byte buffers!
+    # B12-30 & B17-26: Read EVERY review input ONCE into memory and bind all crops, embedded
+    # downloads, manifest digest inventory, and final pre-approval verification to those exact bytes!
     reference_bytes = reference_path.read_bytes()
     candidate_bytes = candidate_path.read_bytes()
     numbering_bytes = numbering_path.read_bytes()
@@ -378,12 +382,17 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
     index_path = out / 'index.html'
     manifest_path = out / 'manifest.json'
 
-    manifest_files = {
-        str(reference_path.relative_to(root)): hashlib.sha256(reference_bytes).hexdigest(),
-        str(candidate_path.relative_to(root)): actual_candidate_sha,
-        str(evidence_path.relative_to(root)): hashlib.sha256(evidence_bytes).hexdigest(),
-        str(index_path.relative_to(root)): expected_page_sha,
+    input_digests = {
+        cases_path: hashlib.sha256(cases_bytes).hexdigest(),
+        reference_path: hashlib.sha256(reference_bytes).hexdigest(),
+        candidate_path: actual_candidate_sha,
+        numbering_path: hashlib.sha256(numbering_bytes).hexdigest(),
+        evidence_path: hashlib.sha256(evidence_bytes).hexdigest(),
     }
+    manifest_files = {
+        str(p.relative_to(root)): digest for p, digest in input_digests.items()
+    }
+    manifest_files[str(index_path.relative_to(root))] = expected_page_sha
     for crop_path in sorted(crop_buffers.keys()):
         manifest_files[str(crop_path.relative_to(root))] = hashlib.sha256(crop_buffers[crop_path]).hexdigest()
     manifest={'layout':'one item per row; reference / actual output / feedback','candidateCommit':candidate_commit or 'unknown','candidateProvenance':candidate_provenance,'candidateExecutableSha256':executable_sha or None,'legacyUnverifiedSourceCommit':(legacy_source_commit if (legacy_source_commit and not candidate_commit) else None),'runnerCommit':runner_commit or None,'reviewerSignOff':False,'originalCases':len(cases),'referencePDF':str(reference_path.relative_to(root)),'referenceCropBoxes':reference_boxes,'candidateCropBoxes':candidate_boxes,'files':manifest_files}
@@ -458,8 +467,16 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
         while time.monotonic() < dl and not Path(pause_release).exists():
             time.sleep(0.02)
 
-    # B15-33: Re-verify on-disk index, crops, and receipt digests right before publishing approval!
+    # B15-33 & B17-26: Re-verify ALL review inputs AND outputs (index, crops, receipt) on disk
+    # immediately before publishing approval so a concurrent replacement of candidate.pdf,
+    # numbering-contracts.pdf, app-export-evidence.json, reference PDF, or math-cases.json can NEVER
+    # leave `reviewerSignOff: true` alongside stale inputs!
     if manifest['reviewerSignOff']:
+        for input_path, expected_digest in input_digests.items():
+            if not input_path.is_file() or hashlib.sha256(input_path.read_bytes()).hexdigest() != expected_digest:
+                raise SystemExit(
+                    f'{input_path.name} mutated on disk before final manifest approval; refusing stale approval.'
+                )
         if hashlib.sha256(index_path.read_bytes()).hexdigest() != expected_page_sha:
             raise SystemExit('index.html mutated on disk before final manifest approval; refusing stale approval.')
         for crop_path, expected_buf in crop_buffers.items():

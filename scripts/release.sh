@@ -109,7 +109,8 @@ def check_index_matches_worktree(path_s: str, expected_bytes: bytes) -> None:
                 'preserving your changes and refusing automatic --resume commit.'
             )
 
-# Case 1: Verified pre-commit version bump (.version + CHANGELOG.md matching prep-intent).
+# Case 1: Verified pre-commit version bump (.version + CHANGELOG.md matching prep-intent,
+# including a provable mixed pair after a hard stop between .version and CHANGELOG.md swaps — B17-09).
 allowed_bump_paths = {version_file, changelog_file, '.build_number', 'scripts/increment_version.sh'}
 intent_path = Path(f'build/artifacts/prep-intent-v{cur_ver}.json')
 if dirty_paths <= allowed_bump_paths and intent_path.is_file():
@@ -124,17 +125,69 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
             f'❌ HEAD ({head[:12]}) does not match recorded pre-bump base commit '
             f'({str(intent.get("base_commit") or "")[:12]}); resolve manually.'
         )
-    ver_bytes = Path(version_file).read_bytes()
-    if ver_bytes.decode('utf-8', 'replace').strip() != cur_ver:
-        sys.exit('❌ .version does not match intended version during --resume.')
-    cl_bytes = Path(changelog_file).read_bytes()
-    if hashlib.sha256(cl_bytes).hexdigest() != intent.get('changelog_sha256'):
-        sys.exit('❌ Working CHANGELOG.md differs from recorded pre-bump intent digest; preserving edits and aborting --resume.')
     notes_p = Path(str(intent.get('notes_path') or ''))
     if not notes_p.is_file() or hashlib.sha256(notes_p.read_bytes()).hexdigest() != intent.get('notes_sha256'):
         sys.exit(f'❌ Versioned release notes {notes_p} missing or modified since intent capture.')
     if not Path('release_notes_tmp.md').is_file() or hashlib.sha256(Path('release_notes_tmp.md').read_bytes()).hexdigest() != intent.get('notes_sha256'):
         sys.exit('❌ release_notes_tmp.md missing or modified since intent capture.')
+    ver_bytes = Path(version_file).read_bytes()
+    ver_sha = hashlib.sha256(ver_bytes).hexdigest()
+    cl_bytes = Path(changelog_file).read_bytes()
+    cl_sha = hashlib.sha256(cl_bytes).hexdigest()
+    expected_new_ver_sha = intent.get('new_version_sha256') or hashlib.sha256((cur_ver + '\n').encode('utf-8')).hexdigest()
+    expected_new_cl_sha = intent.get('changelog_sha256')
+    expected_base_cl_sha = intent.get('base_changelog_sha256')
+
+    if ver_bytes.decode('utf-8', 'replace').strip() != cur_ver or ver_sha != expected_new_ver_sha:
+        sys.exit('❌ .version does not match intended version digest during --resume.')
+
+    if cl_sha != expected_new_cl_sha:
+        # B17-09: Reconcile provable mixed pair ONLY when CHANGELOG.md still matches the exact
+        # base commit digest, has no conflicting staged edit, and the staged new changelog matches
+        # the intent digest! Reject any actual edit to CHANGELOG.md.
+        staged_cl_raw = str(intent.get('staged_changelog_path') or '')
+        staged_cl_p = Path(staged_cl_raw) if staged_cl_raw else None
+        base_cl_blob_sha = hashlib.sha256(git_bytes('show', f'{head}:{changelog_file}')).hexdigest()
+        if (
+            expected_base_cl_sha
+            and cl_sha == expected_base_cl_sha
+            and cl_sha == base_cl_blob_sha
+            and staged_cl_p is not None
+            and staged_cl_p.is_file()
+            and hashlib.sha256(staged_cl_p.read_bytes()).hexdigest() == expected_new_cl_sha
+        ):
+            check_index_matches_worktree(version_file, ver_bytes)
+            check_index_matches_worktree(changelog_file, cl_bytes)
+            import ctypes, stat, tempfile
+            cl_path = Path(changelog_file)
+            cl_mode = stat.S_IMODE(cl_path.stat().st_mode)
+            new_cl_bytes = staged_cl_p.read_bytes()
+            cfd, cl_tmp = tempfile.mkstemp(prefix='.CHANGELOG.resume.', dir=str(cl_path.parent))
+            try:
+                os.fchmod(cfd, cl_mode)
+                with os.fdopen(cfd, 'wb') as cf:
+                    cf.write(new_cl_bytes)
+                    cf.flush()
+                    os.fsync(cf.fileno())
+                libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+                libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+                libc.renameatx_np.restype = ctypes.c_int
+                if libc.renameatx_np(-2, os.fsencode(cl_tmp), -2, os.fsencode(str(cl_path)), 0x00000002) != 0:
+                    raise OSError('RENAME_SWAP failed while completing interrupted CHANGELOG.md swap')
+                if hashlib.sha256(Path(cl_tmp).read_bytes()).hexdigest() != expected_base_cl_sha:
+                    libc.renameatx_np(-2, os.fsencode(cl_tmp), -2, os.fsencode(str(cl_path)), 0x00000002)
+                    sys.exit('❌ Concurrent edit detected on CHANGELOG.md while completing interrupted version bump; preserving edits.')
+            finally:
+                try:
+                    os.unlink(cl_tmp)
+                except OSError:
+                    pass
+            cl_bytes = Path(changelog_file).read_bytes()
+            cl_sha = hashlib.sha256(cl_bytes).hexdigest()
+            sys.stderr.write(f'ℹ️  Completed interrupted .version/CHANGELOG.md exchange for v{cur_ver}.\n')
+        else:
+            sys.exit('❌ Working CHANGELOG.md differs from recorded pre-bump intent digest; preserving edits and aborting --resume.')
+
     check_index_matches_worktree(version_file, ver_bytes)
     check_index_matches_worktree(changelog_file, cl_bytes)
     for opt_rm in ('.build_number', 'scripts/increment_version.sh'):
@@ -149,47 +202,106 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
         ['git', 'commit', '--only', '-m', f'chore(release): bump version to {cur_ver}', '--', *commit_paths],
         check=True,
     )
+    for k in ('staged_version_path', 'staged_changelog_path'):
+        sp = str(intent.get(k) or '')
+        if sp:
+            Path(sp).unlink(missing_ok=True)
     sys.stderr.write(f'ℹ️  Reconciled verified pre-commit version bump for v{cur_ver}.\n')
     raise SystemExit(0)
 
-# Case 2: Verified pre-commit MacPorts Portfile update matching tag derivation, tarball, and receipt.
+# Case 2: Verified pre-commit MacPorts Portfile update matching tag derivation, tarball, and receipt
+# OR an interrupted MacPorts export intent left by a hard stop after Portfile swap / tarball replace (B17-10).
 if dirty_paths == {'macports/Portfile'}:
     tag = f'v{cur_ver}'
     tag_proc = subprocess.run(['git', 'rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}'], capture_output=True, text=True)
     receipt_path = Path(f'build/artifacts/.portfile-verified-v{cur_ver}.sha256')
+    export_intent_path = Path(f'build/artifacts/.portfile-export-intent-v{cur_ver}.json')
     tarball_path = Path(f'build/artifacts/FluxMarkdown-{cur_ver}-macports-source.tar.gz')
     prep_path = Path(f'build/artifacts/prep-v{cur_ver}.json')
-    if tag_proc.returncode == 0 and receipt_path.is_file() and tarball_path.is_file() and prep_path.is_file():
+    if tag_proc.returncode == 0 and prep_path.is_file() and ((receipt_path.is_file() and tarball_path.is_file()) or export_intent_path.is_file()):
         tag_commit = tag_proc.stdout.strip()
         prep = json.loads(prep_path.read_text(encoding='utf-8'))
         if prep.get('commit') != tag_commit or prep.get('version') != cur_ver:
             sys.exit('❌ Prep metadata mismatch during Portfile --resume; resolve manually.')
         # Validate post-tag history up to HEAD before committing Portfile.
         subprocess.run(['python3', 'scripts/release-manifest.py', 'verify-history', '--prep-only', tag_commit, head], check=True)
-        expected_sha = receipt_path.read_text(encoding='utf-8').strip()
         pf_bytes = Path('macports/Portfile').read_bytes()
         actual_sha = hashlib.sha256(pf_bytes).hexdigest()
-        if not re.fullmatch(r'[0-9a-f]{64}', expected_sha) or actual_sha != expected_sha:
-            sys.exit('❌ Working macports/Portfile differs from verified exporter receipt; preserving edits and aborting --resume.')
         check_index_matches_worktree('macports/Portfile', pf_bytes)
-        # Independently derive expected Portfile bytes from tag_commit:macports/Portfile and tarball checksums!
-        sys.path.insert(0, str(Path('scripts').resolve()))
-        import importlib.util
+
+        import importlib.util, tempfile
         spec = importlib.util.spec_from_file_location('release_manifest_mod', Path('scripts/release-manifest.py'))
         rm_mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(rm_mod)
-        # Verify worktree Portfile against independent tag derivation by staging into git object store only AFTER verification.
-        tar_bytes = tarball_path.read_bytes()
-        exp_sha256 = hashlib.sha256(tar_bytes).hexdigest()
-        exp_size = len(tar_bytes)
-        exp_rmd160 = rm_mod.compute_rmd160(tar_bytes)
-        base_pf = git_bytes('show', f'{tag_commit}:macports/Portfile').decode('utf-8')
-        derived = re.sub(r'(?m)^(github\.setup\s+\S+\s+\S+\s+)\S+(\s+v)$', lambda m: f'{m.group(1)}{cur_ver}{m.group(2)}', base_pf)
-        derived = re.sub(r'(?m)^(\s*rmd160\s+)[0-9a-fA-F]+(\s*\\?)$', lambda m: f'{m.group(1)}{exp_rmd160}{m.group(2)}', derived)
-        derived = re.sub(r'(?m)^(\s*sha256\s+)[0-9a-fA-F]+(\s*\\?)$', lambda m: f'{m.group(1)}{exp_sha256}{m.group(2)}', derived)
-        derived = re.sub(r'(?m)^(\s*size\s+)[0-9]+(\s*)$', lambda m: f'{m.group(1)}{exp_size}{m.group(2)}', derived)
-        if derived.encode('utf-8') != pf_bytes:
-            sys.exit('❌ Working macports/Portfile does not match independently derived Portfile bytes from tag + tarball; preserving edits and aborting --resume.')
+
+        def write_receipt_atomic(path: Path, sha_hex: str) -> None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            rfd, rtmp = tempfile.mkstemp(prefix='.pf-sha.', suffix='.tmp', dir=str(path.parent))
+            try:
+                with os.fdopen(rfd, 'w', encoding='utf-8') as rh:
+                    rh.write(sha_hex + '\n')
+                    rh.flush()
+                    os.fsync(rh.fileno())
+                os.replace(rtmp, path)
+            except BaseException:
+                try:
+                    os.unlink(rtmp)
+                except OSError:
+                    pass
+                raise
+
+        expected_sha = ''
+        if export_intent_path.is_file():
+            try:
+                exp_intent = json.loads(export_intent_path.read_text(encoding='utf-8'))
+            except Exception as exc:
+                sys.exit(f'❌ Unreadable MacPorts export intent {export_intent_path}: {exc}')
+            if not isinstance(exp_intent, dict) or exp_intent.get('version') != cur_ver:
+                sys.exit(f'❌ MacPorts export intent {export_intent_path} does not match v{cur_ver}; resolve manually.')
+            rendered_sha = str(exp_intent.get('rendered_portfile_sha256') or '')
+            if not re.fullmatch(r'[0-9a-f]{64}', rendered_sha) or actual_sha != rendered_sha:
+                sys.exit('❌ Working macports/Portfile differs from recorded MacPorts export intent; preserving edits and aborting --resume.')
+            staged_tar_sha = str(exp_intent.get('staged_tarball_sha256') or '')
+            staged_tar_raw = str(exp_intent.get('staged_tarball_path') or '')
+            staged_tar_p = Path(staged_tar_raw) if staged_tar_raw else None
+            # Locate the verified tarball matching this export intent (already replaced OR still staged).
+            tar_bytes = None
+            need_install_tar = False
+            if tarball_path.is_file() and hashlib.sha256(tarball_path.read_bytes()).hexdigest() == staged_tar_sha:
+                tar_bytes = tarball_path.read_bytes()
+            elif staged_tar_p is not None and staged_tar_p.is_file() and hashlib.sha256(staged_tar_p.read_bytes()).hexdigest() == staged_tar_sha:
+                tar_bytes = staged_tar_p.read_bytes()
+                need_install_tar = True
+            else:
+                sys.exit('❌ Neither final nor staged MacPorts tarball matches interrupted export intent; resolve manually.')
+            exp_sha256 = hashlib.sha256(tar_bytes).hexdigest()
+            exp_size = len(tar_bytes)
+            exp_rmd160 = rm_mod.compute_rmd160(tar_bytes)
+            derived_bytes = rm_mod.derive_expected_portfile_bytes(tag_commit, cur_ver, exp_rmd160, exp_sha256, exp_size)
+            if derived_bytes != pf_bytes:
+                sys.exit('❌ Working macports/Portfile does not match independently derived Portfile bytes from tag + tarball; preserving edits and aborting --resume.')
+            if need_install_tar:
+                os.replace(staged_tar_p, tarball_path)
+            write_receipt_atomic(receipt_path, actual_sha)
+            for cleanup_key in ('displaced_portfile_path', 'tarball_backup_path', 'staged_tarball_path'):
+                cp = str(exp_intent.get(cleanup_key) or '')
+                if cp and Path(cp).resolve() != tarball_path.resolve():
+                    Path(cp).unlink(missing_ok=True)
+            export_intent_path.unlink(missing_ok=True)
+            expected_sha = actual_sha
+            sys.stderr.write(f'ℹ️  Reconciled interrupted MacPorts export state for {tag}.\n')
+        else:
+            expected_sha = receipt_path.read_text(encoding='utf-8').strip()
+            if not re.fullmatch(r'[0-9a-f]{64}', expected_sha) or actual_sha != expected_sha:
+                sys.exit('❌ Working macports/Portfile differs from verified exporter receipt; preserving edits and aborting --resume.')
+            tar_bytes = tarball_path.read_bytes()
+            exp_sha256 = hashlib.sha256(tar_bytes).hexdigest()
+            exp_size = len(tar_bytes)
+            exp_rmd160 = rm_mod.compute_rmd160(tar_bytes)
+            derived_bytes = rm_mod.derive_expected_portfile_bytes(tag_commit, cur_ver, exp_rmd160, exp_sha256, exp_size)
+            if derived_bytes != pf_bytes:
+                sys.exit('❌ Working macports/Portfile does not match independently derived Portfile bytes from tag + tarball; preserving edits and aborting --resume.')
+
         subprocess.run(['git', 'add', '--', 'macports/Portfile'], check=True)
         subprocess.run(['git', 'commit', '--only', '-m', f'chore(macports): update Portfile checksums for {tag}', '--', 'macports/Portfile'], check=True)
         new_head = git_out('rev-parse', '--verify', 'HEAD').strip()
@@ -624,38 +736,56 @@ PY
     cat release_notes_tmp.md
     echo "----------------------------------------"
 
-    # Persist pre-bump intent record BEFORE committing or tagging so any interruption between
-    # commit, tag, and prep-file creation has an unambiguous, verifiable recovery path (B7-06, B10-03).
+    # Persist pre-bump intent record AND durable staged bump files BEFORE the first exchange so a hard
+    # stop between .version and CHANGELOG.md swaps can be resumed cleanly without losing edits (B7-06, B10-03, B17-09).
     # Reuse the BASE_COMMIT pinned before commit counting and CHANGELOG extraction!
     INTENT_FILE="build/artifacts/prep-intent-v${NEW_FULL_VERSION}.json"
-    python3 - "$INTENT_FILE" "$NEW_FULL_VERSION" "$TAG" "$BASE_COMMIT" "$TEMP_CHANGELOG" "$VERSIONED_NOTES" <<'PY_INTENT'
+    STAGED_VER_RECOVERY="build/artifacts/.bump-stage-v${NEW_FULL_VERSION}-version"
+    STAGED_CL_RECOVERY="build/artifacts/.bump-stage-v${NEW_FULL_VERSION}-changelog"
+    python3 - "$INTENT_FILE" "$NEW_FULL_VERSION" "$TAG" "$BASE_COMMIT" "$TEMP_CHANGELOG" "$VERSIONED_NOTES" "$BASE_VERSION_BLOB_SHA" "$BASE_CHANGELOG_BLOB_SHA" "$STAGED_VER_RECOVERY" "$STAGED_CL_RECOVERY" <<'PY_INTENT'
 import hashlib, json, os, sys, tempfile
 from pathlib import Path
 
-intent_path, version, tag, base_commit, staged_cl, notes_path = sys.argv[1:7]
+(
+    intent_path, version, tag, base_commit, staged_cl, notes_path,
+    base_ver_sha, base_cl_sha, staged_ver_out, staged_cl_out,
+) = sys.argv[1:11]
+
+def write_durable(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f'.{target.name}.', suffix='.tmp', dir=str(target.parent))
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+new_ver_bytes = (version + '\n').encode('utf-8')
+new_cl_bytes = Path(staged_cl).read_bytes()
+write_durable(Path(staged_ver_out), new_ver_bytes)
+write_durable(Path(staged_cl_out), new_cl_bytes)
+
 payload = json.dumps({
     'version': version,
     'tag': tag,
     'base_commit': base_commit,
+    'base_version_sha256': base_ver_sha,
+    'new_version_sha256': hashlib.sha256(new_ver_bytes).hexdigest(),
+    'staged_version_path': staged_ver_out,
+    'base_changelog_sha256': base_cl_sha,
+    'changelog_sha256': hashlib.sha256(new_cl_bytes).hexdigest(),
+    'staged_changelog_path': staged_cl_out,
     'notes_path': notes_path,
     'notes_sha256': hashlib.sha256(Path(notes_path).read_bytes()).hexdigest(),
-    'changelog_sha256': hashlib.sha256(Path(staged_cl).read_bytes()).hexdigest(),
 }, indent=2, sort_keys=True) + '\n'
-target = Path(intent_path)
-target.parent.mkdir(parents=True, exist_ok=True)
-fd, tmp = tempfile.mkstemp(prefix='.prep-intent-', suffix='.tmp', dir=str(target.parent))
-try:
-    with os.fdopen(fd, 'w', encoding='utf-8') as f:
-        f.write(payload)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, target)
-except BaseException:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
+write_durable(Path(intent_path), payload.encode('utf-8'))
 PY_INTENT
 
     # B15-05: Re-verify HEAD, index, and both original working files match BASE_COMMIT right before
@@ -715,6 +845,13 @@ try:
     ver_swapped = True
     if hashlib.sha256(Path(ver_stage).read_bytes()).hexdigest() != exp_ver_sha:
         raise ValueError('concurrent edit detected on .version during atomic swap')
+    if os.environ.get('FLUX_TEST_KILL_AFTER_VERSION_SWAP') == '1':
+        for leftover in (ver_stage, cl_stage):
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
+        os._exit(137)
 
     if not swap_pair(cl_stage, str(cl_path)):
         raise OSError('RENAME_SWAP failed for CHANGELOG.md')
@@ -761,6 +898,7 @@ PY_EXCHANGE_BUMP
     fi
 
     git commit --only -m "chore(release): bump version to $NEW_FULL_VERSION" -- "${COMMIT_PATHS[@]}"
+    rm -f "$STAGED_VER_RECOVERY" "$STAGED_CL_RECOVERY" || true
     COMMITTED_HEAD=$(git rev-parse --verify HEAD)
 
     # Verify committed HEAD has EXACTLY BASE_COMMIT as its sole parent, touches ONLY allowed
@@ -996,7 +1134,8 @@ if [ -n "$(git status --porcelain=v1 -- macports/Portfile)" ]; then
 fi
 # B14-03: Preserve the last verified tarball and digest receipt until a replacement pair and
 # manifest are durable; write the new digest atomically only after export succeeds!
-if FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION" --commit "$TAG_COMMIT"; then
+PORTFILE_INTENT_FILE="build/artifacts/.portfile-export-intent-v${NEW_FULL_VERSION}.json"
+if FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" FLUX_PORTFILE_INTENT_OUT="$PORTFILE_INTENT_FILE" ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION" --commit "$TAG_COMMIT"; then
     echo "✅ MacPorts tarball created: $MACPORTS_TARBALL"
     EXPECTED_PORTFILE_SHA=""
     if [ -f "$PORTFILE_DIGEST_FILE" ]; then

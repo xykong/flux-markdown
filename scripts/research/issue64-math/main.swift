@@ -20,6 +20,9 @@ final class ProbeSchemeHandler: NSObject, WKURLSchemeHandler {
 final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var view: WKWebView!
     var hostWindow: NSWindow?
+    var requestedWidth: Double = 960
+    var requestedZoom: Double = 1
+    var requestedTheme: String = "system"
     let script = try! String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)
     let source = try! String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
     func start() {
@@ -46,15 +49,18 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             fputs("Probe width must be between 240 and 1920 points\n", stderr)
             exit(2)
         }
+        requestedWidth = width
         view = WKWebView(frame: NSRect(x: 0, y: 0, width: width, height: 900), configuration: config)
         let zoom = Double(ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_ZOOM"] ?? "1") ?? 0
         guard zoom.isFinite, (0.5...3).contains(zoom) else {
             fputs("Probe zoom must be between 0.5 and 3\n", stderr)
             exit(2)
         }
+        requestedZoom = zoom
         view.pageZoom = zoom
         let theme = ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_THEME"] ?? "system"
         guard ["system", "light", "dark"].contains(theme) else { exit(2) }
+        requestedTheme = theme
         if theme != "system" { view.appearance = NSAppearance(named: theme == "dark" ? .darkAqua : .aqua) }
         view.navigationDelegate = self
         if ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_WINDOW"] == "1" {
@@ -122,12 +128,34 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             fputs("PROBE_WEB_CONTENT_PID \(pid.int32Value)\n", stderr)
         }
         fputs("Page loaded\n",stderr)
+        let effectiveZoom = Double(webView.pageZoom)
+        let effectiveWidth = Double(webView.frame.width)
+        let matchedAppearance = webView.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        let effectiveAppearance = (matchedAppearance == .darkAqua) ? "dark" : "light"
+        if abs(effectiveZoom - requestedZoom) > 0.001 {
+            fputs("Effective pageZoom (\(effectiveZoom)) disagrees with requested (\(requestedZoom))\n", stderr)
+            exit(1)
+        }
+        if abs(effectiveWidth - requestedWidth) > 0.5 {
+            fputs("Effective frame width (\(effectiveWidth)) disagrees with requested (\(requestedWidth))\n", stderr)
+            exit(1)
+        }
+        if requestedTheme != "system" && effectiveAppearance != requestedTheme {
+            fputs("Effective native appearance (\(effectiveAppearance)) disagrees with requested (\(requestedTheme))\n", stderr)
+            exit(1)
+        }
         webView.callAsyncJavaScript(script, arguments: [
             "source": source,
-            "probeZoom": webView.pageZoom,
-            "probeWidth": Double(webView.frame.width),
+            "probeZoom": effectiveZoom,
+            "probeWidth": effectiveWidth,
             "probeHeight": Double(webView.frame.height),
-            "probeTheme": ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_THEME"] ?? "system",
+            "probeTheme": requestedTheme,
+            "requestedZoom": requestedZoom,
+            "requestedWidth": requestedWidth,
+            "requestedTheme": requestedTheme,
+            "effectiveZoom": effectiveZoom,
+            "effectiveWidth": effectiveWidth,
+            "effectiveAppearance": effectiveAppearance,
         ], in: nil, in: .page) { result in
             switch result {
             case .success(let value):

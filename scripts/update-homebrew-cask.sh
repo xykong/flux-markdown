@@ -174,6 +174,7 @@ TAP_LOCK_FILE="$TAP_DIR/.flux-cask-update.flock"
 TAP_LOCK_ACQUIRED=false
 TAP_LOCK_TIMEOUT="${FLUX_HOMEBREW_LOCK_TIMEOUT:-60}"
 verify_mount=""
+verify_mount_dev=""
 DMG_SNAPSHOT_DIR=""
 DIGESTS_FILE=""
 
@@ -187,9 +188,10 @@ release_tap_lock() {
 
 unmount_dmg() {
     local detach_ok=true
-    if [ -n "${verify_mount:-}" ] || [ -n "${DMG_SNAPSHOT:-}" ]; then
-        if detach_dmg_mount_verified "${verify_mount:-}" "${DMG_SNAPSHOT:-}"; then
+    if [ -n "${verify_mount:-}" ] || [ -n "${DMG_SNAPSHOT:-}" ] || [ -n "${verify_mount_dev:-}" ]; then
+        if detach_dmg_mount_verified "${verify_mount:-}" "${DMG_SNAPSHOT:-}" "${verify_mount_dev:-}"; then
             verify_mount=""
+            verify_mount_dev=""
         else
             detach_ok=false
         fi
@@ -330,13 +332,29 @@ PREFLIGHT_OFFICIAL_SHA=$(shasum -a 256 "$OFFICIAL_CASK_FILE" | awk '{print $1}')
 PREFLIGHT_OFFICIAL_SNAP=$(mktemp)
 cp "$OFFICIAL_CASK_FILE" "$PREFLIGHT_OFFICIAL_SNAP"
 
-if ! hdiutil imageinfo "$DMG_SNAPSHOT" >/dev/null 2>&1; then
-    echo "❌ Invalid DMG; refusing cask update" >&2
-    exit 1
+IMAGEINFO_RC=0
+_run_bounded_hdiutil "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" hdiutil imageinfo "$DMG_SNAPSHOT" >/dev/null || IMAGEINFO_RC=$?
+if [ "$IMAGEINFO_RC" -ne 0 ]; then
+    if [ "$IMAGEINFO_RC" -eq 124 ]; then
+        echo "❌ Timed out inspecting DMG via hdiutil imageinfo; refusing cask update" >&2
+    else
+        echo "❌ Invalid DMG; refusing cask update" >&2
+    fi
+    exit "$IMAGEINFO_RC"
 fi
 
 verify_mount=$(mktemp -d)
-hdiutil attach "$DMG_SNAPSHOT" -mountpoint "$verify_mount" -nobrowse -readonly -quiet
+ATTACH_RC=0
+attach_dmg_mount_bounded "$DMG_SNAPSHOT" "$verify_mount" "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" || ATTACH_RC=$?
+verify_mount_dev="$ATTACHED_DMG_DEV"
+if [ "$ATTACH_RC" -ne 0 ]; then
+    if [ "$ATTACH_RC" -eq 124 ]; then
+        echo "❌ Timed out attaching DMG for cask verification; refusing cask update" >&2
+    else
+        echo "❌ Failed to attach DMG for cask verification (rc=$ATTACH_RC); refusing cask update" >&2
+    fi
+    exit "$ATTACH_RC"
+fi
 if [ ! -x "$verify_mount/install-flux-markdown.sh" ]; then
     echo "❌ DMG lacks the executable vendor installer; refusing migration" >&2
     exit 1
@@ -681,6 +699,7 @@ try:
     if deferred_sig:
         raise SystemExit(128 + deferred_sig[0])
 
+    committed = False
     if tap_tmp is not None:
         if not _swap_files(tap_tmp, str(tap_path)):
             raise OSError(f"Atomic RENAME_SWAP failed for {tap_path}")
@@ -695,26 +714,45 @@ try:
         official_replaced = True
         if pathlib.Path(official_tmp).read_bytes() != original_official_bytes:
             raise ValueError(f"Concurrent edit detected on {official_path} during atomic exchange")
-    # Verified both displaced files matched preflight originals; safe to clean them up!
-    if tap_tmp is not None:
-        os.unlink(tap_tmp)
-        tap_tmp = None
-    if official_tmp is not None:
-        os.unlink(official_tmp)
-        official_tmp = None
+    # B17-11: Both replacements succeeded and displaced originals matched preflight bytes; declare the
+    # transaction committed BEFORE removing displaced backups so a backup unlink error can NEVER roll
+    # back only one cask and split the pair!
+    committed = True
+    for label, leftover_name in (("tap", "tap_tmp"), ("official", "official_tmp")):
+        leftover_path = tap_tmp if leftover_name == "tap_tmp" else official_tmp
+        if leftover_path is None:
+            continue
+        try:
+            if label == "official" and os.environ.get("FLUX_TEST_FAIL_OFFICIAL_BACKUP_UNLINK") == "1":
+                raise OSError("injected official backup unlink failure")
+            os.unlink(leftover_path)
+            if leftover_name == "tap_tmp":
+                tap_tmp = None
+            else:
+                official_tmp = None
+        except OSError as rm_err:
+            sys.stderr.write(
+                f"⚠️  Both Homebrew casks updated cleanly, but failed to remove displaced {label} backup "
+                f"{leftover_path}: {rm_err}\n"
+            )
+            if leftover_name == "tap_tmp":
+                tap_tmp = None
+            else:
+                official_tmp = None
 except BaseException:
-    if official_replaced and official_tmp is not None:
-        if _swap_files(official_tmp, str(official_path)):
-            official_replaced = False
-        else:
-            sys.stderr.write(f"⚠️  Failed to restore displaced {official_path}; preserved at {official_tmp}\n")
-            official_tmp = None
-    if tap_replaced and tap_tmp is not None:
-        if _swap_files(tap_tmp, str(tap_path)):
-            tap_replaced = False
-        else:
-            sys.stderr.write(f"⚠️  Failed to restore displaced {tap_path}; preserved at {tap_tmp}\n")
-            tap_tmp = None
+    if not committed:
+        if official_replaced and official_tmp is not None:
+            if _swap_files(official_tmp, str(official_path)):
+                official_replaced = False
+            else:
+                sys.stderr.write(f"⚠️  Failed to restore displaced {official_path}; preserved at {official_tmp}\n")
+                official_tmp = None
+        if tap_replaced and tap_tmp is not None:
+            if _swap_files(tap_tmp, str(tap_path)):
+                tap_replaced = False
+            else:
+                sys.stderr.write(f"⚠️  Failed to restore displaced {tap_path}; preserved at {tap_tmp}\n")
+                tap_tmp = None
     raise
 finally:
     for leftover in (tap_tmp, official_tmp):

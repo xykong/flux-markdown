@@ -22,7 +22,7 @@ resolve_canonical_release_repo() {
 }
 
 # Bounded hdiutil runner: executes hdiutil in its own process group with a strict monotonic
-# timeout and reaps timed-out disk utilities cleanly (returning 124 on timeout) (B16-06).
+# timeout and bounded final reaping so stalled disk utilities never block release locks (B16-06, B17-02).
 _run_bounded_hdiutil() {
     local timeout_secs="$1"
     shift
@@ -56,9 +56,62 @@ except subprocess.TimeoutExpired:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        proc.communicate()
+        try:
+            proc.communicate(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            for pipe in (proc.stdout, proc.stderr):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
     raise SystemExit(124)
 PY_HDIUTIL
+}
+
+# Create a private image snapshot (prefer APFS zero-copy clone, fall back to full copy) so
+# verification/appcast attaches always have an exclusively owned backing path for detach reconciliation (B17-12).
+make_private_dmg_snapshot() {
+    local src_dmg="$1"
+    local dst_dmg="$2"
+    if ! cp -c "$src_dmg" "$dst_dmg" 2>/dev/null; then
+        cp -f "$src_dmg" "$dst_dmg"
+    fi
+}
+
+# Bounded DMG attach helper: attaches read-only under a finite monotonic deadline with -plist,
+# captures any attached whole-disk dev-entry into global ATTACHED_DMG_DEV (even on partial failure),
+# and returns 124 on timeout (B17-02, B17-12).
+ATTACHED_DMG_DEV=""
+attach_dmg_mount_bounded() {
+    local dmg_path="$1"
+    local mount_point="$2"
+    local timeout_secs="${3:-${FLUX_HDIUTIL_CMD_TIMEOUT:-60}}"
+    ATTACHED_DMG_DEV=""
+    local attach_out="" attach_rc=0
+    attach_out=$(_run_bounded_hdiutil "$timeout_secs" hdiutil attach "$dmg_path" -mountpoint "$mount_point" -nobrowse -readonly -plist) || attach_rc=$?
+    if [ -n "$attach_out" ]; then
+        ATTACHED_DMG_DEV=$(python3 - "$attach_out" <<'PY_PARSE_ATTACH' 2>/dev/null || true
+import plistlib, sys
+text = sys.argv[1]
+idx = text.find("<?xml")
+if idx < 0:
+    raise SystemExit(0)
+try:
+    parsed = plistlib.loads(text[idx:].encode("utf-8"))
+except Exception:
+    raise SystemExit(0)
+ents = parsed.get("system-entities") if isinstance(parsed, dict) else None
+if not isinstance(ents, list):
+    raise SystemExit(0)
+devs = [str(e.get("dev-entry") or "").strip() for e in ents if isinstance(e, dict) and str(e.get("dev-entry") or "").strip()]
+if devs:
+    devs.sort(key=lambda d: (len(d), d))
+    print(devs[0])
+PY_PARSE_ATTACH
+        )
+    fi
+    return "$attach_rc"
 }
 
 _hdiutil_remaining_budget() {

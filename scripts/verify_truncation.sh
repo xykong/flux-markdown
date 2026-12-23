@@ -263,42 +263,117 @@ safe_stop_owned() {
     return 1
 }
 
+# B17-08: Supervise background helpers (qlmanage / log stream) in a direct child-owning PGID
+# supervisor with an explicit stop-file channel AND an independent monotonic lifetime ceiling so
+# stopping & reaping works even when initial `ps` identity probes return empty, while NEVER signaling
+# a reused PID!
+start_supervised_child() {
+    local stop_file=$1 max_life_sec=$2 out_file=$3 err_file=$4
+    shift 4
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+        my ($stop_file, $max_life, $out_file, $err_file, @cmd) = @ARGV;
+        $max_life = 20 unless defined $max_life && $max_life =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $max_life > 0;
+        my $orig_ppid = getppid();
+        my $stop_req = 0;
+        $SIG{TERM} = sub { $stop_req = 1; };
+        $SIG{INT}  = sub { $stop_req = 1; };
+        $SIG{HUP}  = sub { $stop_req = 1; };
+        my $cpid = fork();
+        exit 1 unless defined $cpid;
+        if ($cpid == 0) {
+            POSIX::setpgid(0, 0);
+            open(STDIN, "<", "/dev/null");
+            open(STDOUT, ">", $out_file) or exit 127;
+            open(STDERR, ">", $err_file) or exit 127;
+            exec { $cmd[0] } @cmd;
+            exit 127;
+        }
+        POSIX::setpgid($cpid, $cpid);
+        my $dl = clock_gettime(CLOCK_MONOTONIC) + $max_life;
+        my ($reaped, $st, $stopped_clean, $timed_out) = (0, 0, 0, 0);
+        while (!$reaped) {
+            my $wp = waitpid($cpid, WNOHANG);
+            if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
+            if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
+            if (-e $stop_file) { $stopped_clean = 1; last; }
+            if ($stop_req || getppid() != $orig_ppid) { last; }
+            if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $timed_out = 1; last; }
+            sleep 0.02;
+        }
+        if (!$reaped) {
+            kill("TERM", -$cpid); kill("TERM", $cpid);
+            my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+            while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
+                my $wp = waitpid($cpid, WNOHANG);
+                if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+                sleep 0.02;
+            }
+            if (!$reaped || kill(0, -$cpid)) {
+                kill("KILL", -$cpid); kill("KILL", $cpid);
+                my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+                while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                    my $wp = waitpid($cpid, WNOHANG);
+                    if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+                    sleep 0.02;
+                }
+            }
+            if ($stopped_clean) {
+                # Propagate real non-zero exit codes if the child caught TERM and exited abnormally (B10-20).
+                if ($reaped && ($st & 127) == 0 && ($st >> 8) != 0) {
+                    exit($st >> 8);
+                }
+                exit 0;
+            }
+            exit($timed_out ? 124 : 143);
+        }
+        if (kill(0, -$cpid)) {
+            kill("TERM", -$cpid);
+            my $gd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
+            while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $gd) { sleep 0.02; }
+            kill("KILL", -$cpid) if kill(0, -$cpid);
+        }
+        exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
+    ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "$@" </dev/null >/dev/null 2>&1 &
+}
+
+QL_STOP_FILE="$WORK_DIR/ql.stop"
+LOG_STOP_FILE="$WORK_DIR/log.stop"
+
 cleanup() {
     set +e
-    # B13-33: Revalidate any still-live owned handle on exit; clear ownership ONLY on confirmed
-    # exit and warn explicitly without signaling a mismatched PID if ownership remains unverified!
+    # B13-33 & B17-08: Signal supervised helpers via their private stop-file channels FIRST
+    # (independent of `ps` identity lookup!), then reap with bounded waits and fall back to
+    # verified safe_stop_owned only when lstart matches!
     if [ -n "$QL_PID" ]; then
-        if safe_stop_owned "$QL_PID" "$QL_LSTART"; then
-            wait_bounded "$QL_PID" 15 || true
+        : > "$QL_STOP_FILE" 2>/dev/null || true
+        wait_bounded "$QL_PID" 15 || true
+        if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
+            QL_PID=""; QL_LSTART=""
+        elif safe_stop_owned "$QL_PID" "$QL_LSTART"; then
+            wait_bounded "$QL_PID" 10 || true
             if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
                 QL_PID=""; QL_LSTART=""
             else
                 echo "⚠️  qlmanage (pid=$QL_PID) did not exit after trap cleanup." >&2
             fi
         else
-            wait_bounded "$QL_PID" 5 || true
-            if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
-                QL_PID=""; QL_LSTART=""
-            else
-                echo "⚠️  qlmanage (pid=$QL_PID) remains alive with unverified identity; not signaling mismatched PID." >&2
-            fi
+            echo "⚠️  qlmanage (pid=$QL_PID) remains alive with unverified identity; not signaling mismatched PID." >&2
         fi
     fi
     if [ -n "$LOG_PID" ]; then
-        if safe_stop_owned "$LOG_PID" "$LOG_LSTART"; then
-            wait_bounded "$LOG_PID" 15 || true
+        : > "$LOG_STOP_FILE" 2>/dev/null || true
+        wait_bounded "$LOG_PID" 15 || true
+        if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
+            LOG_PID=""; LOG_LSTART=""
+        elif safe_stop_owned "$LOG_PID" "$LOG_LSTART"; then
+            wait_bounded "$LOG_PID" 10 || true
             if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
                 LOG_PID=""; LOG_LSTART=""
             else
                 echo "⚠️  log stream (pid=$LOG_PID) did not exit after trap cleanup." >&2
             fi
         else
-            wait_bounded "$LOG_PID" 5 || true
-            if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
-                LOG_PID=""; LOG_LSTART=""
-            else
-                echo "⚠️  log stream (pid=$LOG_PID) remains alive with unverified identity; not signaling mismatched PID." >&2
-            fi
+            echo "⚠️  log stream (pid=$LOG_PID) remains alive with unverified identity; not signaling mismatched PID." >&2
         fi
     fi
     [ -n "$WORK_DIR" ] && [ -d "$WORK_DIR" ] && rm -rf "$WORK_DIR"
@@ -315,7 +390,8 @@ if [ "$PROBE_FILE_SIZE" -le "$EXPECTED_READ_LIMIT" ]; then
 fi
 
 echo "Starting log stream for token $PROBE_TOKEN..."
-"$LOG_BIN" stream --predicate "subsystem == \"com.markdownquicklook.app\" AND category == \"MarkdownPreview\" AND eventMessage CONTAINS \"$PROBE_TOKEN\"" --style compact --timeout 10 > "$LOG_FILE" 2> "$LOG_ERR" &
+start_supervised_child "$LOG_STOP_FILE" "${FLUX_TRUNCATION_LOG_MAX_LIFE:-25}" "$LOG_FILE" "$LOG_ERR" \
+    "$LOG_BIN" stream --predicate "subsystem == \"com.markdownquicklook.app\" AND category == \"MarkdownPreview\" AND eventMessage CONTAINS \"$PROBE_TOKEN\"" --style compact --timeout 10
 LOG_PID=$!
 LOG_LSTART=$(pid_lstart_retry "$LOG_PID" 600)
 
@@ -331,20 +407,26 @@ if ! kill -0 "$LOG_PID" 2>/dev/null; then
 fi
 
 echo "Triggering QuickLook for probe copy $PROBE_FILE (expected readLimit=$EXPECTED_READ_LIMIT)..."
-"$QLMANAGE_BIN" -p "$PROBE_FILE" > /dev/null 2> "$QL_ERR" &
+start_supervised_child "$QL_STOP_FILE" "${FLUX_TRUNCATION_QL_MAX_LIFE:-15}" "/dev/null" "$QL_ERR" \
+    "$QLMANAGE_BIN" -p "$PROBE_FILE"
 QL_PID=$!
 QL_LSTART=$(pid_lstart_retry "$QL_PID" 600)
 
 echo "Waiting for preview generation..."
-sleep 5
+sleep "${FLUX_TRUNCATION_PREVIEW_WAIT:-5}"
 
 QL_RC=0
 QL_STOP_SIGNAL=""
 if kill -0 "$QL_PID" 2>/dev/null; then
-    if safe_stop_owned "$QL_PID" "$QL_LSTART"; then
-        QL_STOP_SIGNAL="$SAFE_STOP_SIGNAL"
-    fi
+    # Stop via supervisor stop-file channel (independent of ps identity availability — B17-08)!
+    : > "$QL_STOP_FILE"
     wait_bounded "$QL_PID" 25 || true
+    if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+        if safe_stop_owned "$QL_PID" "$QL_LSTART"; then
+            QL_STOP_SIGNAL="$SAFE_STOP_SIGNAL"
+            wait_bounded "$QL_PID" 10 || true
+        fi
+    fi
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
         # B13-33: Keep QL_PID/QL_LSTART intact so EXIT trap can revalidate once more if ps recovers!
         echo "❌ qlmanage did not terminate within cleanup deadline; aborting without blocking." >&2

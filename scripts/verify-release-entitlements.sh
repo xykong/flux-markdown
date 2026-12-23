@@ -82,6 +82,9 @@ FORBIDDEN_RELEASE_ENTITLEMENTS=(
 )
 
 cleanup_mount=""
+cleanup_dmg_snapshot_dir=""
+cleanup_dmg_snapshot=""
+cleanup_dev=""
 
 fail() {
     echo "❌ $1" >&2
@@ -90,12 +93,22 @@ fail() {
 
 cleanup() {
     local code=$?
-    if [ -n "$cleanup_mount" ] && [ -d "$cleanup_mount" ]; then
-        if detach_dmg_mount_verified "$cleanup_mount"; then
+    local detach_ok=true
+    if [ -n "$cleanup_mount" ] || [ -n "$cleanup_dmg_snapshot" ] || [ -n "$cleanup_dev" ]; then
+        if detach_dmg_mount_verified "${cleanup_mount:-}" "${cleanup_dmg_snapshot:-}" "${cleanup_dev:-}"; then
             cleanup_mount=""
-        elif [ "$code" -eq 0 ]; then
-            exit 1
+            cleanup_dev=""
+        else
+            detach_ok=false
         fi
+    fi
+    if [ "$detach_ok" = true ] && [ -n "$cleanup_dmg_snapshot_dir" ] && [ -d "$cleanup_dmg_snapshot_dir" ]; then
+        rm -rf "$cleanup_dmg_snapshot_dir" 2>/dev/null || true
+        cleanup_dmg_snapshot_dir=""
+        cleanup_dmg_snapshot=""
+    fi
+    if [ "$detach_ok" != true ] && [ "$code" -eq 0 ]; then
+        exit 1
     fi
 }
 trap cleanup EXIT
@@ -105,9 +118,20 @@ if [ ! -e "$TARGET_PATH" ]; then
 fi
 
 if [[ "$TARGET_PATH" == *.dmg ]]; then
+    cleanup_dmg_snapshot_dir=$(umask 077 && mktemp -d)
+    cleanup_dmg_snapshot="$cleanup_dmg_snapshot_dir/verify.dmg"
+    make_private_dmg_snapshot "$TARGET_PATH" "$cleanup_dmg_snapshot"
     cleanup_mount=$(mktemp -d)
     echo "🔍 Mounting DMG for release bundle and entitlement verification: $TARGET_PATH"
-    hdiutil attach "$TARGET_PATH" -mountpoint "$cleanup_mount" -nobrowse -readonly >/dev/null
+    attach_rc=0
+    attach_dmg_mount_bounded "$cleanup_dmg_snapshot" "$cleanup_mount" "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" || attach_rc=$?
+    cleanup_dev="$ATTACHED_DMG_DEV"
+    if [ "$attach_rc" -ne 0 ]; then
+        if [ "$attach_rc" -eq 124 ]; then
+            fail "Timed out attaching DMG for release verification: $TARGET_PATH"
+        fi
+        fail "Failed to attach DMG for release verification (rc=$attach_rc): $TARGET_PATH"
+    fi
     APP_PATH="$cleanup_mount/$APP_NAME"
 else
     APP_PATH="$TARGET_PATH"
@@ -328,12 +352,18 @@ for arch in "${REQUIRED_ARCHS[@]}"; do
     verify_entitlements_for_arch "$LAUNCHER_PATH" "FluxMarkdownSearchLauncher.xpc" "$arch"
 done
 
-# Explicitly detach any mounted DMG BEFORE reporting success so a busy mount fails verification (B11-09).
-if [ -n "$cleanup_mount" ] && [ -d "$cleanup_mount" ]; then
-    if ! detach_dmg_mount_verified "$cleanup_mount"; then
-        fail "Failed to detach temporary DMG mount $cleanup_mount; refusing to report clean verification."
+# Explicitly detach any mounted DMG BEFORE reporting success so a busy mount or unmounted device fails verification (B11-09, B17-12).
+if [ -n "$cleanup_mount" ] || [ -n "$cleanup_dmg_snapshot" ] || [ -n "$cleanup_dev" ]; then
+    if ! detach_dmg_mount_verified "${cleanup_mount:-}" "${cleanup_dmg_snapshot:-}" "${cleanup_dev:-}"; then
+        fail "Failed to detach temporary DMG mount ${cleanup_mount:-$cleanup_dmg_snapshot}; refusing to report clean verification."
     fi
     cleanup_mount=""
+    cleanup_dev=""
+    if [ -n "$cleanup_dmg_snapshot_dir" ] && [ -d "$cleanup_dmg_snapshot_dir" ]; then
+        rm -rf "$cleanup_dmg_snapshot_dir" 2>/dev/null || true
+        cleanup_dmg_snapshot_dir=""
+        cleanup_dmg_snapshot=""
+    fi
 fi
 
 echo "✅ Release artifact verified across all bundles, architectures, versions, Sparkle config, and entitlements"

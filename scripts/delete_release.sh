@@ -25,10 +25,6 @@ resolve_canonical_release_repo
 verify_origin_matches_target_repo
 verify_github_repo_access
 
-if [ -f "appcast.xml" ] && grep -Fq "<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>" appcast.xml; then
-    echo "⚠️  WARNING: appcast.xml currently references $VERSION. Remember to update Sparkle/Homebrew/MacPorts metadata consistently." >&2
-fi
-
 GH_ERR_FILE=$(mktemp)
 cleanup_delete() {
     rm -f "$GH_ERR_FILE"
@@ -108,6 +104,52 @@ if [ "$HAS_REMOTE_TAG" = true ] && [ "$HAS_LOCAL_TAG" = true ] && [ "$REMOTE_TAG
     echo "❌ Error: Local tag refs/tags/$TAG ($LOCAL_TAG_COMMIT) and remote tag ($REMOTE_TAG_COMMIT) point to different commits." >&2
     echo "   Refusing deletion until tag divergence is resolved manually." >&2
     exit 1
+fi
+
+# B17-13: Check Sparkle appcast.xml UNDER the release lock immediately before confirmation
+# using namespace-aware XML parsing with trimmed element/attribute values, warning explicitly on
+# unreadable or malformed feeds so multiline or edited entries are never silently missed!
+if [ -e "appcast.xml" ] || [ -L "appcast.xml" ]; then
+    python3 - "appcast.xml" "$VERSION" <<'PY_CHECK_APPCAST' >&2
+from __future__ import annotations
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+feed_path, target_version = Path(sys.argv[1]), sys.argv[2]
+SPARKLE_NS = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+SPARKLE_SHORT = f"{{{SPARKLE_NS}}}shortVersionString"
+
+try:
+    root = ET.fromstring(feed_path.read_bytes())
+except Exception as exc:
+    print(
+        f"⚠️  WARNING: Could not read or parse {feed_path} ({exc}); "
+        f"verify Sparkle feed references for {target_version} manually before confirming deletion."
+    )
+    raise SystemExit(0)
+
+matched = False
+channels = root.findall("channel") or [root]
+for channel in channels:
+    for item in channel.findall("item"):
+        sv = item.find(SPARKLE_SHORT)
+        if sv is not None and (sv.text or "").strip() == target_version:
+            matched = True
+            break
+        enc = item.find("enclosure")
+        if enc is not None and (enc.attrib.get(SPARKLE_SHORT) or "").strip() == target_version:
+            matched = True
+            break
+    if matched:
+        break
+
+if matched:
+    print(
+        f"⚠️  WARNING: {feed_path} currently references {target_version}. "
+        "Remember to update Sparkle/Homebrew/MacPorts metadata consistently."
+    )
+PY_CHECK_APPCAST
 fi
 
 echo "⚠️  DANGER: You are about to DELETE release $TAG"

@@ -417,12 +417,17 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   const unseenMetadataChanged = Boolean(state && state.version && state.metadata && state.metadata !== metadata(issue));
 
   if (authGen) {
-    if (!authGen.known && (!allowBaselineInit || Boolean(state.version))) {
+    // B17-21: Always require a verified authoritative generation inventory (`authGen.known === true`)
+    // BEFORE delivery OR baseline initialization (even on cache miss with initialize_baseline=true!),
+    // so an API outage can NEVER write a stale generation=1 baseline that the next run rejects!
+    if (!authGen.known) {
       throw new Error(
         `Cannot establish authoritative latest cursor generation outside evictable cache (${authGen.reason || 'unknown'}); ` +
         (state.version
           ? `refusing delivery or recovery on restored cursor while authoritative lookup is unavailable.`
-          : `refusing automatic delivery to prevent replay. Re-run with initialize_baseline=true after manual verification.`)
+          : allowBaselineInit
+            ? `refusing baseline initialization while authoritative generation inventory is unavailable. Retry once the GitHub Actions artifacts API is reachable.`
+            : `refusing automatic delivery to prevent replay. Re-run with initialize_baseline=true after manual verification once authoritative inventory is reachable.`)
       );
     }
     // B12-24 & B15-36: Distinguish an empty/all-expired generation inventory for an established watcher

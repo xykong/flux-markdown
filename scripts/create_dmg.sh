@@ -47,22 +47,24 @@ done
 cleanup() {
     local code=$?
     local detach_ok=true
-    if [ -n "$VERIFY_MOUNT" ] || [ -n "${TMP_DMG:-}" ]; then
-        if detach_dmg_mount_verified "${VERIFY_MOUNT:-}" "${TMP_DMG:-}"; then
+    if [ -n "${VERIFY_MOUNT:-}" ] || [ -n "${TMP_DMG:-}" ] || [ -n "${VERIFY_DEV:-}" ]; then
+        if detach_dmg_mount_verified "${VERIFY_MOUNT:-}" "${TMP_DMG:-}" "${VERIFY_DEV:-}"; then
             VERIFY_MOUNT=""
+            VERIFY_DEV=""
         else
             detach_ok=false
         fi
     fi
-    # Retain staged DMG backing image & private stage dir while a mount remains active (B11-09, B13-18, B13-19).
-    if [ "$detach_ok" = true ]; then
+    # Retain staged DMG backing image & private stage dir while a mount remains active OR when
+    # attach failure explicitly promised to preserve the failed image for inspection (B11-09, B13-18, B13-19, B17-30).
+    if [ "$detach_ok" = true ] && [ "${RETAIN_TMP_DMG_ON_EXIT:-false}" != true ]; then
         if [ -n "${TMP_DMG:-}" ] && [ -f "$TMP_DMG" ]; then
             rm -f "$TMP_DMG"
         fi
         if [ -n "${TMP_DMG_STAGE_DIR:-}" ] && [ -d "$TMP_DMG_STAGE_DIR" ]; then
             rm -rf "$TMP_DMG_STAGE_DIR"
         fi
-    elif [ -n "${TMP_DMG:-}" ] && [ -f "$TMP_DMG" ]; then
+    elif [ "$detach_ok" != true ] && [ -n "${TMP_DMG:-}" ] && [ -f "$TMP_DMG" ]; then
         echo "⚠️  Retaining staged DMG $TMP_DMG while mount $VERIFY_MOUNT remains active." >&2
     fi
     if [ -n "$TMP_DIR" ] && [ -d "$TMP_DIR" ]; then
@@ -336,9 +338,13 @@ PY_PRE_ATTACH_DMG
 
 echo "🔐 Verifying release entitlements and packaged contents on staged DMG (single mount)..."
 VERIFY_MOUNT=$(umask 077 && mktemp -d)
+VERIFY_DEV=""
+RETAIN_TMP_DMG_ON_EXIT=false
 ATTACH_RC=0
-_run_bounded_hdiutil "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" hdiutil attach "$TMP_DMG" -mountpoint "$VERIFY_MOUNT" -nobrowse -readonly -quiet || ATTACH_RC=$?
+attach_dmg_mount_bounded "$TMP_DMG" "$VERIFY_MOUNT" "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" || ATTACH_RC=$?
+VERIFY_DEV="$ATTACHED_DMG_DEV"
 if [ "$ATTACH_RC" -ne 0 ]; then
+    RETAIN_TMP_DMG_ON_EXIT=true
     echo "❌ Failed to attach staged DMG for verification (rc=$ATTACH_RC); preserving staged image at $TMP_DMG" >&2
     exit "$ATTACH_RC"
 fi
@@ -357,7 +363,9 @@ if [ -n "$PACKAGE_COMMIT" ]; then
         exit 1
     fi
 fi
-detach_dmg_mount_verified "$VERIFY_MOUNT" "$TMP_DMG" || exit 1
+detach_dmg_mount_verified "$VERIFY_MOUNT" "$TMP_DMG" "$VERIFY_DEV" || exit 1
+VERIFY_MOUNT=""
+VERIFY_DEV=""
 VERIFY_MOUNT=""
 
 # B12-35 & B13-18: Verify staged file identity AND SHA-256 still match the pre-attach snapshot

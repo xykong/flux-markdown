@@ -967,6 +967,12 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('> ```\n> code\n> ```\nFixes #31'), [31]);
   assert.deepEqual(await runBody('> quoted paragraph line\nFixes #33'), []);
   assert.deepEqual(await runBody('> quoted paragraph line\n\nFixes #34'), [34]);
+
+  // B17-22: Coordinated negated intent clauses with a repeated infinitive marker (`or to resolve`,
+  // `nor to close`) must NOT label the negated reference, while a next-sentence affirmative still labels!
+  assert.deepEqual(await runBody('This change is not meant to fix #10 or to resolve #11.'), []);
+  assert.deepEqual(await runBody('This change is not meant to fix #10 or resolve #11.'), []);
+  assert.deepEqual(await runBody('This patch does not intend to fix #10 or to fully resolve #11. Fixes #12.'), [12]);
 });
 
 test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {

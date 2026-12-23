@@ -34,7 +34,7 @@ def clean_git_env(base=None, **overrides):
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_TERMINAL_PROMPT'] = '0'
-    env.setdefault('FLUX_QL_USER_LOCK_FILE', str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock'))
+    env['FLUX_QL_USER_LOCK_FILE'] = str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock')
     env.update(overrides)
     return env
 
@@ -654,9 +654,9 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             created_dirs = list(work_parent.glob('flux-old-version-test.*'))
             self.assertEqual(len(created_dirs), 1, 'Work dir containing busy mount must NOT be rm -rf deleted')
             self.assertTrue((created_dirs[0] / 'mount/FluxMarkdown.app').is_dir())
-            # Also verify verify-release-entitlements.sh explicitly detaches before printing success!
+            # Also verify verify-release-entitlements.sh explicitly detaches (passing mount, snapshot, and device) before printing success!
             vre_src = (ROOT / 'scripts/verify-release-entitlements.sh').read_text(encoding='utf-8')
-            self.assertIn('detach_dmg_mount_verified "$cleanup_mount"', vre_src)
+            self.assertIn('detach_dmg_mount_verified "${cleanup_mount:-}" "${cleanup_dmg_snapshot:-}" "${cleanup_dev:-}"', vre_src)
             self.assertLess(vre_src.index('refusing to report clean verification'), vre_src.index('Release artifact verified across all bundles'))
 
     # MARK: - B11-10, B11-12, B11-15: Monotonic checkpoints, immutable-ID draft repair guard, and canonical tap pinning

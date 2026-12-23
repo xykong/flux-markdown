@@ -36,7 +36,7 @@ def clean_git_env(**extra: str) -> dict[str, str]:
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_TERMINAL_PROMPT'] = '0'
-    env.setdefault('FLUX_QL_USER_LOCK_FILE', str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock'))
+    env['FLUX_QL_USER_LOCK_FILE'] = str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock')
     env.update(extra)
     return env
 

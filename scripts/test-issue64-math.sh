@@ -26,6 +26,7 @@ src_files = [
     'scripts/issue64/math-resource-boundary.js',
     'scripts/issue64/verify-math-resource-http.py',
     'scripts/issue64/math-layout.js',
+    'scripts/issue64/verify-math-layout-matrix.py',
     'scripts/issue64/math-reference-geometry.js',
     'scripts/issue64/production-corpus.js',
     'scripts/issue64/offline-export.js',
@@ -44,6 +45,21 @@ src_files = [
     'Sources/Shared/BoundedFileReader.swift',
     'web-renderer/vite.config.ts',
 ]
+# B17-06: Also freeze and hash upstream MathJax dynamic SVG glyph modules AND web-renderer/public/licenses
+# inside frozen-validation/web-renderer so the copied asset-closure.py validates against pinned inputs!
+dynamic_glyph_dir = Path('web-renderer/node_modules/@mathjax/mathjax-newcm-font/mjs/svg/dynamic')
+if not dynamic_glyph_dir.is_dir():
+    raise SystemExit(f'Missing upstream dynamic glyph directory: {dynamic_glyph_dir}')
+dynamic_glyph_files = sorted(dynamic_glyph_dir.glob('*.js'))
+if not dynamic_glyph_files:
+    raise SystemExit(f'No upstream dynamic glyph modules found in {dynamic_glyph_dir}')
+for glyph_file in dynamic_glyph_files:
+    src_files.append(glyph_file.as_posix())
+licenses_dir = Path('web-renderer/public/licenses')
+if not licenses_dir.is_dir():
+    raise SystemExit(f'Missing renderer licenses directory: {licenses_dir}')
+for lic_file in sorted(p for p in licenses_dir.iterdir() if p.is_file()):
+    src_files.append(lic_file.as_posix())
 hashes = {}
 for rel in src_files:
     src = Path(rel)
@@ -129,18 +145,19 @@ for ISSUE64_WIDTH in 320 600 960; do
         done
     done
 done
-python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" "$FROZEN_DIST" > "$ISSUE64_RUN/asset-closure.json"
+python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/verify-math-layout-matrix.py" "$ISSUE64_RUN" > "$ISSUE64_RUN/layout-matrix-verification.json"
+python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" --renderer-dir "$FROZEN_VALIDATION_DIR/web-renderer" "$FROZEN_DIST" > "$ISSUE64_RUN/asset-closure.json"
 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 60 > "$ISSUE64_RUN/asset-runtime.json" 2> "$ISSUE64_RUN/asset-runtime.log"
-python3 - "$ISSUE64_RUN" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" <<'PY'
+python3 - "$ISSUE64_RUN" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" "$FROZEN_VALIDATION_DIR/web-renderer" <<'PY'
 from pathlib import Path
 import json, shutil, subprocess, sys
-out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2]);closure_script=sys.argv[3];fault=out/'missing-glyph-bundle'
+out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2]);closure_script=sys.argv[3];frozen_renderer=sys.argv[4];fault=out/'missing-glyph-bundle'
 shutil.copytree(frozen_dist,fault)
 modules=json.loads((out/'asset-closure.json').read_text())['modules']
 missing=next(name for name in modules if Path(name).name.startswith('double-struck-'))
 (fault/missing).unlink()
 (out/'missing-glyph-path.txt').write_text(missing, encoding='utf-8')
-result=subprocess.run([sys.executable,closure_script,str(fault)],capture_output=True,text=True)
+result=subprocess.run([sys.executable,closure_script,'--renderer-dir',frozen_renderer,str(fault)],capture_output=True,text=True)
 if not (result.returncode and 'Missing or escaping bundled resource' in result.stderr):
     raise SystemExit('Missing glyph escaped static verification')
 (out/'asset-fault-static.log').write_text(result.stderr)
@@ -213,6 +230,7 @@ report['mathResourceBoundary']=json.loads((out/'math-resource-boundary.json').re
 report['mathResourceBoundary']['sentinelResourceRequests']=(out/'math-resource-boundary.log').read_text().count('FORBIDDEN_MATH_RESOURCE_REQUEST')
 report['mathResourceHTTP']=json.loads((out/'http-resource-boundary/report.json').read_text())
 report['mathLayout']=[case for path in sorted(out.glob('layout-*.json')) for case in json.loads(path.read_text())['cases']]
+report['mathLayoutMatrix']=json.loads((out/'layout-matrix-verification.json').read_text())
 report['unverifiedOutOfScope']=[
     'macOS 11 runtime: waived per maintainer decision (2026-11-09)',
     'Intel (x86_64) hardware runtime: pending separate validation on an Intel device (required per AGENTS.md)',

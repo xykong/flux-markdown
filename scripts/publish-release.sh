@@ -329,7 +329,7 @@ if [ "$FEED_ONLY" -eq 1 ]; then
         echo "❌ Refusing --feed-only recovery: tag $TAG ($TAG_COMMIT_OID) is not an ancestor of HEAD." >&2
         exit 1
     fi
-    python3 "$SCRIPT_DIR/release-manifest.py" verify --target-commit "$TAG_COMMIT_OID"
+    python3 "$SCRIPT_DIR/release-manifest.py" verify --history-commit "$TAG_COMMIT_OID" --feed-base "$FEED_BASE_OID"
     if [ "$(git rev-parse HEAD)" != "$FEED_BASE_OID" ]; then
         FEED_MERGES=$(git rev-list --merges "${FEED_BASE_OID}..HEAD")
         if [ -n "$FEED_MERGES" ]; then
@@ -830,7 +830,7 @@ if [ "$PINNED_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
     exit 1
 fi
 if [ "$FEED_ONLY" -eq 1 ]; then
-    python3 "$SCRIPT_DIR/release-manifest.py" verify --target-commit "$EXPECTED_COMMIT"
+    python3 "$SCRIPT_DIR/release-manifest.py" verify --history-commit "$EXPECTED_COMMIT" --feed-base "$FEED_BASE_OID"
     FEED_MERGES_AFTER=$(git rev-list --merges "${FEED_BASE_OID}..${SPARKLE_PUSH_COMMIT}")
     if [ -n "$FEED_MERGES_AFTER" ]; then
         echo "❌ Refusing --feed-only push with merge commit(s) after origin/master ($FEED_BASE_OID)." >&2

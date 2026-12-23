@@ -45,6 +45,7 @@ QL_USER_LOCK_ACQUIRED=false
 LOCK_FILE="$APP_DIR/.flux-install.flock"
 LOCK_ACQUIRED=false
 TXN_FILE="$APP_DIR/.flux-install.txn.json"
+TXN_OWNED_BY_THIS_RUN=false
 TARGET_APP="$APP_DIR/FluxMarkdown.app"
 STAGED_OBJECT_ID=""
 PLACED=false
@@ -878,6 +879,60 @@ release_install_lock() {
     fi
 }
 
+write_install_txn_verified() {
+    local init_state="$1"
+    local bak_path="$2"
+    local bak_id="$3"
+    local staged_path="$4"
+    local stg_id="$5"
+    local prefs_snap="$6"
+    local prefs_marker="$7"
+    local elec_marker="$8"
+    local owner_uid="$9"
+    python3 - "$TXN_FILE" "$TARGET_APP" "$init_state" "$bak_path" "$bak_id" "$staged_path" "$stg_id" \
+        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" <<'PY_INST_TXN'
+import json, os, sys, tempfile
+from pathlib import Path
+
+(
+    txn, target, init_state, bak, bak_id, staged, stg_id,
+    prefs_snap, prefs_marker, elec_marker, owner_uid,
+) = sys.argv[1:12]
+payload = {
+    "schema_version": 2,
+    "writer": "dev",
+    "phase": "install",
+    "initial_target_state": init_state,
+    "target": target,
+    "backup": bak,
+    "backup_id": bak_id,
+    "staged": staged,
+    "staged_id": stg_id,
+    "ql_prefs_snapshot": prefs_snap,
+    "ql_prefs_write_marker": prefs_marker,
+    "ql_election_write_marker": elec_marker,
+    "user_uid": owner_uid,
+}
+p = Path(txn)
+fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+readback = json.loads(p.read_text(encoding="utf-8"))
+if readback != payload:
+    raise SystemExit("install transaction readback mismatch")
+PY_INST_TXN
+}
+
 write_rollback_txn_verified() {
     local bundle_pending="$1"
     local rereg_pending="$2"
@@ -891,22 +946,26 @@ write_rollback_txn_verified() {
     local prefs_marker="${10}"
     local elec_marker="${11}"
     local owner_uid="${12}"
+    local init_state="${13:-present}"
     if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
         return 1
     fi
     python3 - "$TXN_FILE" "$TARGET_APP" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
         "$bundle_pending" "$rereg_pending" "$ql_prefs_pending" "$ql_elec_pending" \
-        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" <<'PY_RB_TXN'
+        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$init_state" <<'PY_RB_TXN'
 import json, os, sys, tempfile
 from pathlib import Path
 
 (
     txn, target, bak, bak_id, rb_slot, stg_id,
     bundle_p, rereg_p, prefs_p, elec_p,
-    prefs_snap, prefs_marker, elec_marker, owner_uid,
-) = sys.argv[1:15]
+    prefs_snap, prefs_marker, elec_marker, owner_uid, init_state,
+) = sys.argv[1:16]
 payload = {
+    "schema_version": 2,
+    "writer": "dev",
     "phase": "rollback",
+    "initial_target_state": init_state,
     "target": target,
     "backup": bak,
     "backup_id": bak_id,
@@ -942,9 +1001,9 @@ if readback != payload:
 PY_RB_TXN
 }
 
-# B14-10, B15-02, B15-11, B16-03: Reconcile any interrupted forward-placement OR rollback transaction record
-# under the installer lock! Track bundle recovery, re-registration, and user Quick Look preference/election
-# rollback as separate pending steps; retire the record ONLY once every applicable step resolves!
+# B14-10, B15-02, B15-11, B16-03, B17-03, B17-04, B17-17: Reconcile any interrupted forward-placement OR
+# rollback transaction record under the installer lock! Refuse foreign-writer records byte-for-byte intact,
+# handle absent initial target states, and roll back unconfirmed forward placements before snapshotting!
 reconcile_interrupted_install_txn() {
     if [ ! -e "$TXN_FILE" ] && [ ! -L "$TXN_FILE" ]; then
         return 0
@@ -955,7 +1014,7 @@ reconcile_interrupted_install_txn() {
     fi
     local rec_exports=""
     if ! rec_exports=$(python3 - "$TXN_FILE" "$TARGET_APP" <<'PY_TXN_REC'
-import ctypes, json, os, plistlib, shlex, sys, tempfile
+import ctypes, json, os, plistlib, shutil, shlex, sys, tempfile
 from pathlib import Path
 
 txn_path, target_app = Path(sys.argv[1]), sys.argv[2]
@@ -963,14 +1022,41 @@ try:
     rec = json.loads(txn_path.read_text(encoding="utf-8"))
 except Exception as exc:
     sys.exit(f"❌ Corrupt interrupted-install transaction record {txn_path}: {exc}")
-if not isinstance(rec, dict) or rec.get("target") != target_app or not isinstance(rec.get("backup"), str) or not isinstance(rec.get("backup_id"), str):
+if not isinstance(rec, dict):
+    sys.exit(f"❌ Malformed interrupted-install transaction record {txn_path}; inspect manually.")
+
+# B17-03: Check schema_version and writer BEFORE any mutation so a vendor installer transaction
+# is NEVER overwritten or stripped of its recovery paths!
+schema_ver = rec.get("schema_version")
+if schema_ver is not None and (type(schema_ver) is not int or schema_ver not in (1, 2)):
+    sys.exit(f"❌ Unsupported transaction schema_version {schema_ver!r} in {txn_path}; preserving record untouched.")
+writer = rec.get("writer")
+if writer is not None and writer != "dev":
+    sys.exit(
+        f"❌ Interrupted transaction {txn_path} belongs to installer writer {writer!r} (not 'dev'); "
+        f"re-run that installer to finish recovery. Preserving {txn_path} byte-for-byte untouched."
+    )
+if writer is None and ("ql_work_dir" in rec or "ql_change_ledger" in rec):
+    sys.exit(
+        f"❌ Interrupted transaction {txn_path} uses vendor installer format ('ql_work_dir'/'ql_change_ledger'); "
+        f"re-run install-flux-markdown.sh to finish recovery. Preserving {txn_path} byte-for-byte untouched."
+    )
+
+if rec.get("target") != target_app or not isinstance(rec.get("backup"), str) or not isinstance(rec.get("backup_id"), str):
     sys.exit(f"❌ Malformed interrupted-install transaction record {txn_path}; inspect manually.")
 
 phase = rec.get("phase", "install")
 if phase not in ("install", "rollback"):
     sys.exit(f"❌ Unsupported transaction phase {phase!r} in {txn_path}; inspect manually.")
+init_state = rec.get("initial_target_state")
+if init_state is None:
+    init_state = "present" if (rec["backup"] and rec["backup_id"]) else "present"
+if init_state not in ("present", "absent"):
+    sys.exit(f"❌ Unsupported initial_target_state {init_state!r} in {txn_path}; inspect manually.")
+
 bak = rec["backup"]
 bak_id = rec["backup_id"]
+staged_path = rec.get("staged") if isinstance(rec.get("staged"), str) else ""
 staged_id = rec.get("staged_id") if isinstance(rec.get("staged_id"), str) else ""
 
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
@@ -992,7 +1078,7 @@ def is_valid_flux_bundle(path: str) -> bool:
     if not os.path.isdir(path) or os.path.islink(path):
         return False
     info_p = Path(path) / "Contents/Info.plist"
-    if not info_p.is_file() or os.islink(info_p) if hasattr(os, "islink") else os.path.islink(info_p):
+    if not info_p.is_file() or os.path.islink(info_p):
         return False
     try:
         return plistlib.loads(info_p.read_bytes()).get("CFBundleIdentifier") == "com.xykong.Markdown"
@@ -1001,6 +1087,10 @@ def is_valid_flux_bundle(path: str) -> bool:
 
 
 def persist_updated_txn(updated: dict) -> None:
+    updated = dict(updated)
+    updated["schema_version"] = 2
+    updated["writer"] = "dev"
+    updated["initial_target_state"] = init_state
     fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(txn_path.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -1016,14 +1106,15 @@ def persist_updated_txn(updated: dict) -> None:
         raise
 
 
-def verify_backup() -> None:
-    if not os.path.isdir(bak) or os.path.islink(bak):
-        sys.exit(f"❌ Interrupted installation backup {bak} is missing; retaining transaction record {txn_path}.")
-    cur_bak = dev_ino(bak)
-    if cur_bak != bak_id:
-        sys.exit(f"❌ Interrupted installation backup identity mismatch ({cur_bak} != {bak_id}); retaining {txn_path}.")
-    if not is_valid_flux_bundle(bak):
-        sys.exit(f"❌ Interrupted installation backup {bak} is not a valid FluxMarkdown bundle; retaining {txn_path}.")
+def resolve_verified_backup_source() -> str:
+    # Support recovery even if SIGKILL hit inside RENAME_SWAP right before `staged` was renamed to `previous.app`!
+    candidates = [bak]
+    if staged_path and staged_path != bak:
+        candidates.append(staged_path)
+    for cand in candidates:
+        if cand and os.path.isdir(cand) and not os.path.islink(cand) and dev_ino(cand) == bak_id and is_valid_flux_bundle(cand):
+            return cand
+    sys.exit(f"❌ Interrupted installation backup {bak} (id={bak_id}) is missing or invalid; retaining transaction record {txn_path}.")
 
 
 def emit_post_steps(record: dict) -> None:
@@ -1035,9 +1126,12 @@ def emit_post_steps(record: dict) -> None:
         txn_path.unlink(missing_ok=True)
         print("TXN_HAS_POST_STEPS=false")
         return
+    record = dict(record)
+    record["phase"] = "rollback"
     record["bundle_pending"] = False
     persist_updated_txn(record)
     print("TXN_HAS_POST_STEPS=true")
+    print(f"TXN_INIT_STATE={shlex.quote(init_state)}")
     print(f"TXN_REREG_PENDING={'true' if record.get('reregister_pending') else 'false'}")
     print(f"TXN_QL_PREFS_PENDING={'true' if record.get('ql_prefs_pending') else 'false'}")
     print(f"TXN_QL_ELEC_PENDING={'true' if record.get('ql_election_pending') else 'false'}")
@@ -1051,49 +1145,106 @@ def emit_post_steps(record: dict) -> None:
     print(f"TXN_STAGED_ID={shlex.quote(staged_id)}")
 
 
+def detect_pending_ql_on_disk(record: dict) -> dict:
+    updated = dict(record)
+    snap = str(updated.get("ql_prefs_snapshot") or "")
+    pm = str(updated.get("ql_prefs_write_marker") or "")
+    em = str(updated.get("ql_election_write_marker") or "")
+    if pm and os.path.isfile(pm) and snap and os.path.isfile(snap):
+        updated["ql_prefs_pending"] = True
+    if em and os.path.isfile(em):
+        updated["ql_election_pending"] = True
+    return updated
+
+
+def isolate_and_remove_unconfirmed_absent_target() -> str:
+    parent_dir = os.path.dirname(staged_path) if staged_path else os.path.dirname(target_app)
+    if not os.path.isdir(parent_dir):
+        parent_dir = os.path.dirname(target_app)
+    rb_slot = os.path.join(parent_dir, f".flux-unconfirmed-rollback-{os.getpid()}.app")
+    rc1 = libc.renameatx_np(-2, os.fsencode(target_app), -2, os.fsencode(rb_slot), RENAME_EXCL)
+    if rc1 != 0:
+        err = ctypes.get_errno()
+        sys.exit(f"❌ Could not isolate unconfirmed bundle at {target_app} ({os.strerror(err)}); retaining {txn_path}.")
+    if dev_ino(rb_slot) != staged_id:
+        libc.renameatx_np(-2, os.fsencode(rb_slot), -2, os.fsencode(target_app), RENAME_EXCL)
+        sys.exit(f"❌ Target {target_app} changed identity before rollback isolation; retaining {txn_path}.")
+    shutil.rmtree(rb_slot, ignore_errors=True)
+    return rb_slot
+
+
+def restore_previous_over_staged(record: dict) -> dict:
+    bak_src = resolve_verified_backup_source()
+    restored = False
+    rb_slot = record.get("rollback_slot") or (os.path.join(os.path.dirname(bak_src), "rollback-recovered.app"))
+    if os.environ.get("FLUX_TEST_DISABLE_RENAME_SWAP") != "1":
+        if libc.renameatx_np(-2, os.fsencode(bak_src), -2, os.fsencode(target_app), RENAME_SWAP) == 0:
+            if dev_ino(target_app) == bak_id:
+                shutil.rmtree(bak_src, ignore_errors=True)
+                restored = True
+                sys.stderr.write("ℹ️  Recovered previous FluxMarkdown bundle atomically via RENAME_SWAP.\n")
+    if not restored:
+        if os.path.lexists(rb_slot):
+            rb_slot = os.path.join(os.path.dirname(bak_src), f"rollback-recovered-{os.getpid()}.app")
+        rc1 = libc.renameatx_np(-2, os.fsencode(target_app), -2, os.fsencode(rb_slot), RENAME_EXCL)
+        if rc1 != 0:
+            err = ctypes.get_errno()
+            sys.exit(f"❌ Could not isolate unconfirmed bundle at {target_app} ({os.strerror(err)}); retaining {txn_path}.")
+        rc2 = libc.renameatx_np(-2, os.fsencode(bak_src), -2, os.fsencode(target_app), RENAME_EXCL)
+        if rc2 != 0:
+            err = ctypes.get_errno()
+            sys.exit(f"❌ Could not restore verified backup {bak_src} -> {target_app} ({os.strerror(err)}); retaining {txn_path}.")
+        if dev_ino(target_app) != bak_id:
+            sys.exit(f"❌ Restored {target_app} identity mismatch during recovery; retaining {txn_path}.")
+        record = dict(record)
+        record["rollback_slot"] = rb_slot
+        sys.stderr.write("ℹ️  Recovered previous FluxMarkdown bundle from interrupted transaction.\n")
+    return record
+
+
+# Handle originally absent target (fresh install interrupted or rollback pending QL restoration — B17-17).
+if init_state == "absent":
+    if not os.path.lexists(target_app):
+        rec = detect_pending_ql_on_disk(rec) if phase == "install" else rec
+        emit_post_steps(rec)
+        raise SystemExit(0)
+    cur_target_id = dev_ino(target_app)
+    if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
+        rec["rollback_slot"] = isolate_and_remove_unconfirmed_absent_target()
+        sys.stderr.write("ℹ️  Removed unconfirmed FluxMarkdown bundle from interrupted fresh install.\n")
+        rec = detect_pending_ql_on_disk(rec) if phase == "install" else rec
+        emit_post_steps(rec)
+        raise SystemExit(0)
+    sys.exit(
+        f"❌ Foreign or unrecognized object occupies {target_app} (id={cur_target_id or 'unknown'}) while interrupted fresh-install "
+        f"transaction {txn_path} is pending; retaining {txn_path} untouched. Remove the obstruction and retry."
+    )
+
+# Originally present target:
 if not os.path.lexists(target_app):
-    verify_backup()
-    rc = libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_app), RENAME_EXCL)
+    bak_src = resolve_verified_backup_source()
+    rc = libc.renameatx_np(-2, os.fsencode(bak_src), -2, os.fsencode(target_app), RENAME_EXCL)
     if rc != 0:
         err = ctypes.get_errno()
-        sys.exit(f"❌ Failed to restore interrupted installation backup {bak} -> {target_app} ({os.strerror(err)}); retaining {txn_path}.")
+        sys.exit(f"❌ Failed to restore interrupted installation backup {bak_src} -> {target_app} ({os.strerror(err)}); retaining {txn_path}.")
     if dev_ino(target_app) != bak_id:
         sys.exit(f"❌ Restored {target_app} identity mismatch after recovery; retaining {txn_path}.")
     sys.stderr.write(f"ℹ️  Recovered previous FluxMarkdown bundle from interrupted {phase} transaction.\n")
+    if phase == "install":
+        rec = detect_pending_ql_on_disk(rec)
+        if os.path.isdir(os.path.join(target_app, "Contents/PlugIns/MarkdownPreview.appex")) and (rec.get("ql_prefs_pending") or rec.get("ql_election_pending")):
+            rec["reregister_pending"] = True
     emit_post_steps(rec)
     raise SystemExit(0)
 
-# B15-11: Target exists — positively classify its dev:ino against backup_id / staged_id and validate
-# bundle identity BEFORE retiring the transaction. Retain BOTH transaction and backup on foreign obstruction!
+# B15-11 & B17-04: Target exists — positively classify its dev:ino against backup_id / staged_id!
 cur_target_id = dev_ino(target_app)
 if phase == "rollback":
     if cur_target_id == bak_id and is_valid_flux_bundle(target_app):
         emit_post_steps(rec)
         raise SystemExit(0)
     if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
-        verify_backup()
-        if os.environ.get("FLUX_TEST_DISABLE_RENAME_SWAP") != "1":
-            if libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_app), RENAME_SWAP) == 0:
-                if dev_ino(target_app) == bak_id:
-                    sys.stderr.write("ℹ️  Completed interrupted rollback atomically via RENAME_SWAP.\n")
-                    emit_post_steps(rec)
-                    raise SystemExit(0)
-        # Fallback two-step recovery during rollback reconciliation
-        rb_slot = rec.get("rollback_slot") or (os.path.join(os.path.dirname(bak), "rollback-recovered.app"))
-        if os.path.lexists(rb_slot):
-            rb_slot = os.path.join(os.path.dirname(bak), f"rollback-recovered-{os.getpid()}.app")
-        rc1 = libc.renameatx_np(-2, os.fsencode(target_app), -2, os.fsencode(rb_slot), RENAME_EXCL)
-        if rc1 != 0:
-            err = ctypes.get_errno()
-            sys.exit(f"❌ Could not isolate failed bundle at {target_app} during rollback recovery ({os.strerror(err)}); retaining {txn_path}.")
-        rc2 = libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_app), RENAME_EXCL)
-        if rc2 != 0:
-            err = ctypes.get_errno()
-            sys.exit(f"❌ Could not restore verified backup {bak} -> {target_app} ({os.strerror(err)}); retaining {txn_path}.")
-        if dev_ino(target_app) != bak_id:
-            sys.exit(f"❌ Restored {target_app} identity mismatch during rollback recovery; retaining {txn_path}.")
-        rec["rollback_slot"] = rb_slot
-        sys.stderr.write("ℹ️  Recovered previous FluxMarkdown bundle from interrupted rollback.\n")
+        rec = restore_previous_over_staged(rec)
         emit_post_steps(rec)
         raise SystemExit(0)
     sys.exit(
@@ -1101,14 +1252,20 @@ if phase == "rollback":
         f"{bak} (id={bak_id}) is pending; retaining {txn_path} and backup untouched. Remove the obstruction and retry."
     )
 
-# Forward install phase: retire ONLY if target matches either recorded valid bundle identity!
+# Forward install phase (B17-04):
+# - If target is STILL the original backup_id, placement never happened -> only replay any QL markers if present, then retire.
+# - If target is the unconfirmed staged_id -> hard stop hit BEFORE registration finished! Roll back to verified
+#   backup_id, re-register, and replay any QL preference/election journals BEFORE taking new snapshots!
 if cur_target_id == bak_id and is_valid_flux_bundle(target_app):
-    txn_path.unlink(missing_ok=True)
-    print("TXN_HAS_POST_STEPS=false")
+    rec = detect_pending_ql_on_disk(rec)
+    emit_post_steps(rec)
     raise SystemExit(0)
 if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
-    txn_path.unlink(missing_ok=True)
-    print("TXN_HAS_POST_STEPS=false")
+    rec = restore_previous_over_staged(rec)
+    rec = detect_pending_ql_on_disk(rec)
+    if os.path.isdir(os.path.join(target_app, "Contents/PlugIns/MarkdownPreview.appex")):
+        rec["reregister_pending"] = True
+    emit_post_steps(rec)
     raise SystemExit(0)
 
 sys.exit(
@@ -1121,6 +1278,7 @@ PY_TXN_REC
     fi
 
     local TXN_HAS_POST_STEPS=false
+    local TXN_INIT_STATE="present"
     local TXN_REREG_PENDING=false
     local TXN_QL_PREFS_PENDING=false
     local TXN_QL_ELEC_PENDING=false
@@ -1214,7 +1372,7 @@ PY_TXN_REC
     fi
     write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
         "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
-        "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" || true
+        "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" || true
     return 1
 }
 
@@ -1805,15 +1963,36 @@ PY_RESTORE_EXCL
                     fi
                 fi
             fi
-            if [ "${rb_txn_active:-false}" = true ]; then
-                if [ "$previous_restored_on_disk" = true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ]; then
+            # B17-17: Persist pending user-state (QL prefs/election) rollback records INDEPENDENTLY of
+            # whether a previous bundle existed (including fresh installs where INITIAL_TARGET_STATE=absent)!
+            local bundle_restored_on_disk=false
+            if [ "$INITIAL_TARGET_STATE" = "present" ]; then
+                if [ "$previous_restored_on_disk" = true ]; then
+                    bundle_restored_on_disk=true
+                elif [ ! -e "$STAGE_DIR/previous.app" ] && [ ! -L "$STAGE_DIR/previous.app" ] && [ "$PLACED" != true ]; then
+                    bundle_restored_on_disk=true
+                fi
+            else
+                if [ ! -e "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ]; then
+                    bundle_restored_on_disk=true
+                elif [ "$PLACED" != true ]; then
+                    bundle_restored_on_disk=true
+                fi
+            fi
+            if [ "${rb_txn_active:-false}" = true ] || [ "$TXN_OWNED_BY_THIS_RUN" = true ] || [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
+                if [ "$bundle_restored_on_disk" = true ] && [ "${rb_rereg_pending:-false}" != true ] && [ "${rb_prefs_pending:-false}" != true ] && [ "${rb_elec_pending:-false}" != true ]; then
                     rm -f "$TXN_FILE" || true
                 else
                     keep_stage=true
-                    write_rollback_txn_verified "$( [ "$previous_restored_on_disk" = true ] && echo false || echo true )" \
+                    local final_bak_path="" final_bak_id=""
+                    if [ "$INITIAL_TARGET_STATE" = "present" ]; then
+                        final_bak_path="$STAGE_DIR/previous.app"
+                        final_bak_id="${prev_bak_id:-$INITIAL_TARGET_ID}"
+                    fi
+                    write_rollback_txn_verified "$( [ "$bundle_restored_on_disk" = true ] && echo false || echo true )" \
                         "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
-                        "$STAGE_DIR/previous.app" "${prev_bak_id:-}" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
-                        "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$(id -u)" || true
+                        "$final_bak_path" "$final_bak_id" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                        "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$(id -u)" "$INITIAL_TARGET_STATE" || true
                 fi
             fi
         fi
@@ -1950,8 +2129,19 @@ fi
 echo "🔓 Removing quarantine attribute and swapping into $APP_DIR..."
 /usr/bin/xattr -cr "$INSTALLED_APP_PATH"
 STAGED_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$INSTALLED_APP_PATH")
-# B14-10: For an existing verified target, prefer same-FS atomic RENAME_SWAP (0x2) so TARGET_APP
-# is never absent even under SIGKILL; fall back to persisted transaction record + RENAME_EXCL if unsupported!
+# B14-10 & B17-04: Persist a common placement+registration journal BEFORE either placement method
+# (RENAME_SWAP or fallback RENAME_EXCL, and fresh installs too!) and retire it ONLY after confirmed
+# registration and final identity verification!
+FWD_BAK_PATH=""
+FWD_BAK_ID=""
+if [ "$INITIAL_TARGET_STATE" = "present" ]; then
+    FWD_BAK_PATH="$STAGE_DIR/previous.app"
+    FWD_BAK_ID="$INITIAL_TARGET_ID"
+fi
+write_install_txn_verified "$INITIAL_TARGET_STATE" "$FWD_BAK_PATH" "$FWD_BAK_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" \
+    "$QL_PREFS_SNAPSHOT" "$QL_PREFS_WRITE_MARKER" "$QL_ELECTION_WRITE_MARKER" "$(id -u)"
+TXN_OWNED_BY_THIS_RUN=true
+
 SWAP_COMPLETED=false
 if [ "$INITIAL_TARGET_STATE" = "present" ]; then
     PRE_MOVE_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
@@ -2083,23 +2273,6 @@ PY_REV_PREV
         fi
     fi
     if [ "$SWAP_COMPLETED" != true ]; then
-        python3 - "$TXN_FILE" "$TARGET_APP" "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" <<'PY_TXN_WRITE'
-import json, os, sys, tempfile
-from pathlib import Path
-txn, target, bak, bak_id, staged, stg_id = sys.argv[1:7]
-p = Path(txn)
-fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
-try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"target": target, "backup": bak, "backup_id": bak_id, "staged": staged, "staged_id": stg_id}, sort_keys=True) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, p)
-except BaseException:
-    try: os.unlink(tmp)
-    except OSError: pass
-    raise
-PY_TXN_WRITE
         mv "$TARGET_APP" "$STAGE_DIR/previous.app"
         MOVED_PREV_ID=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
         if [ "$MOVED_PREV_ID" != "$INITIAL_TARGET_ID" ] || ! validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
@@ -2142,7 +2315,6 @@ PY
 then
     exit 1
 fi
-rm -f "$TXN_FILE" || true
 fi
 PLACED=true
 PLACED_OBJECT_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
@@ -2342,7 +2514,9 @@ fi
 
 # Commit the installed application and Quick Look registration BEFORE modifying optional default
 # file associations so interrupting Step 7 can never roll back/remove the installed app while
-# leaving dangling .md associations pointing at a rolled-back bundle (B5-02).
+# leaving dangling .md associations pointing at a rolled-back bundle (B5-02, B17-04).
+rm -f "$TXN_FILE" || true
+TXN_OWNED_BY_THIS_RUN=false
 INSTALL_COMPLETED=true
 if [ "$KEEP_STAGE_ON_EXIT" = false ] && [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
     rm -rf "$STAGE_DIR" || true

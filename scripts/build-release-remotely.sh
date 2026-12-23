@@ -43,7 +43,7 @@ mkdir -p "$(dirname "$run_state_file")"
 # B16-05: Enforce a shared monotonic deadline across dispatch/rejoin, watch, metadata read, and download,
 # persisting the run ID + pinned commit BEFORE waiting so a timeout reaps ONLY local waiting commands,
 # releases release locks cleanly, and allows --resume to rejoin the same run without redispatching!
-python3 - "$TARGET_REPO" "$ref" "$expected_commit" "$expected_version" "$run_state_file" "$deadline_seconds" "$SCRIPT_DIR/verify-release-entitlements.sh" "$PWD" <<'PY_REMOTE_BUILD'
+exec python3 - "$TARGET_REPO" "$ref" "$expected_commit" "$expected_version" "$run_state_file" "$deadline_seconds" "$SCRIPT_DIR/verify-release-entitlements.sh" "$PWD" <<'PY_REMOTE_BUILD'
 from __future__ import annotations
 import hashlib
 import json
@@ -84,6 +84,45 @@ def atomic_write_json(path: Path, payload: dict) -> None:
         raise
 
 
+class _InterruptedSignal(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f'interrupted by signal {signum}')
+        self.signum = signum
+
+
+def _handle_signal(signum: int, _frame) -> None:
+    raise _InterruptedSignal(signum)
+
+
+for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(_sig, _handle_signal)
+
+
+def _terminate_and_reap_group(proc: subprocess.Popen) -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.communicate(timeout=1.5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        proc.communicate(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+
 def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stderr: bool = False) -> tuple[int, str, str]:
     rem = remaining_budget()
     if rem <= 0:
@@ -101,46 +140,72 @@ def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stder
         out, err = proc.communicate(timeout=rem)
         return proc.returncode, (out or ''), (err or '')
     except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        try:
-            out, err = proc.communicate(timeout=1.5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            out, err = proc.communicate()
-        return 124, (out or ''), (err or '')
+        _terminate_and_reap_group(proc)
+        return 124, '', ''
+    except (_InterruptedSignal, KeyboardInterrupt) as exc:
+        # B17-16: Terminate and reap only our owned local process group while preserving run_state_path!
+        _terminate_and_reap_group(proc)
+        sig_num = exc.signum if isinstance(exc, _InterruptedSignal) else signal.SIGINT
+        sys.stderr.write(
+            f'❌ Remote release build waiter interrupted (signal={sig_num}); '
+            f'reaped local subprocess group and preserved resumable run state at {run_state_path}.\n'
+        )
+        raise SystemExit(128 + sig_num)
 
 
-def inspect_existing_run(run_id: str) -> dict | None:
+def _is_definitive_not_found(err_text: str) -> bool:
+    low = err_text.lower()
+    return ('http 404' in low) or ('not found' in low and '404' in low) or ('could not find' in low and 'run' in low)
+
+
+def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
+    """Return ('rejoin', info, ''), ('terminal-retire', None, reason), or ('transient-error', None, reason) (B17-14, B17-15)."""
     rc, out, err = run_bounded(['gh', 'run', 'view', run_id, '--repo', target_repo, '--json', 'databaseId,status,conclusion,headSha,url'])
     if rc == 124:
-        sys.stderr.write(
-            f'❌ Timed out inspecting resumable remote build run {run_id} after {timeout_total:.1f}s; '
-            f'state preserved at {run_state_path} for resume.\n'
-        )
-        raise SystemExit(124)
+        return 'timeout', None, f'Timed out inspecting resumable remote build run {run_id} after {timeout_total:.1f}s'
     if rc != 0:
-        return None
+        if _is_definitive_not_found(err + '\n' + out):
+            return 'terminal-retire', None, f'Saved run {run_id} no longer exists on GitHub'
+        return 'transient-error', None, f'Transient gh run view error for run {run_id} (rc={rc}): {(err or out).strip()}'
     try:
         info = json.loads(out)
-    except Exception:
-        return None
+    except Exception as exc:
+        return 'transient-error', None, f'Incomplete or invalid JSON from gh run view for run {run_id}: {exc}'
     if not isinstance(info, dict):
-        return None
-    if str(info.get('headSha') or '').strip() != expected_commit:
-        return None
+        return 'transient-error', None, f'Unexpected non-object JSON from gh run view for run {run_id}'
+    head_sha = str(info.get('headSha') or '').strip()
     status = str(info.get('status') or '').strip().lower()
     conclusion = str(info.get('conclusion') or '').strip().lower()
+    if not head_sha or not status:
+        return 'transient-error', None, f'Incomplete run metadata from gh run view for run {run_id}'
+    if head_sha != expected_commit:
+        return 'terminal-retire', None, f'Saved run {run_id} headSha ({head_sha[:12]}) differs from expected ({expected_commit[:12]})'
     if status in ('queued', 'in_progress', 'waiting', 'pending', 'requested'):
-        return info
-    if status == 'completed' and conclusion == 'success':
-        return info
-    return None
+        return 'rejoin', info, ''
+    if status == 'completed':
+        if conclusion != 'success':
+            return 'terminal-retire', None, f'Saved run {run_id} completed with conclusion={conclusion or "unknown"}'
+        # B17-14: Verify exact available non-expired `release-app` artifact BEFORE reusing a completed run!
+        art_rc, art_out, art_err = run_bounded(['gh', 'api', '--paginate', '--slurp', f'repos/{target_repo}/actions/runs/{run_id}/artifacts'])
+        if art_rc == 124:
+            return 'timeout', None, f'Timed out checking release-app artifact availability for run {run_id}'
+        if art_rc != 0:
+            if _is_definitive_not_found(art_err + '\n' + art_out):
+                return 'terminal-retire', None, f'Artifacts endpoint returned 404 for run {run_id}'
+            return 'transient-error', None, f'Transient artifact lookup error for run {run_id} (rc={art_rc}): {(art_err or art_out).strip()}'
+        try:
+            art_parsed = json.loads(art_out)
+        except Exception as exc:
+            return 'transient-error', None, f'Invalid artifact inventory JSON for run {run_id}: {exc}'
+        pages = art_parsed if isinstance(art_parsed, list) else ([art_parsed] if isinstance(art_parsed, dict) else None)
+        if pages is None or not all(isinstance(p, dict) and isinstance(p.get('artifacts'), list) for p in pages):
+            return 'transient-error', None, f'Malformed artifact inventory schema for run {run_id}'
+        artifacts = [a for p in pages for a in p['artifacts'] if isinstance(a, dict)]
+        has_live_artifact = any(a.get('name') == 'release-app' and a.get('expired') is False for a in artifacts)
+        if has_live_artifact:
+            return 'rejoin', info, ''
+        return 'terminal-retire', None, f'Saved run {run_id} no longer has an unexpired release-app artifact'
+    return 'transient-error', None, f'Unrecognized run status {status!r} for run {run_id}'
 
 
 run_id = ''
@@ -159,11 +224,25 @@ if run_state_path.is_file():
         and re.fullmatch(r'[0-9]+', str(saved.get('run_id') or ''))
     ):
         cand_id = str(saved['run_id'])
-        rejoined_info = inspect_existing_run(cand_id)
-        if rejoined_info is not None:
+        disposition, info, detail = inspect_existing_run(cand_id)
+        if disposition == 'rejoin' and info is not None:
+            rejoined_info = info
             run_id = cand_id
             run_url = str(rejoined_info.get('url') or saved.get('run_url') or '')
             sys.stderr.write(f'ℹ️  Rejoining existing remote release build run {run_id} for {expected_commit[:12]} ({run_url})\n')
+        elif disposition == 'terminal-retire':
+            sys.stderr.write(f'ℹ️  Retiring unusable remote build run {cand_id}: {detail}; dispatching a fresh build for {expected_commit[:12]}.\n')
+            run_state_path.unlink(missing_ok=True)
+        elif disposition == 'timeout':
+            sys.stderr.write(f'❌ {detail}; state preserved at {run_state_path} for resume.\n')
+            raise SystemExit(124)
+        else:
+            # B17-15: Preserve saved run ID and exit retryably on transient lookup errors without duplicate dispatch!
+            sys.stderr.write(
+                f'❌ Could not verify saved remote build run {cand_id} ({detail}); '
+                f'preserving {run_state_path} without dispatching a duplicate build. Retry once GitHub API recovers.\n'
+            )
+            raise SystemExit(1)
 
 if not run_id:
     rc, out, err = run_bounded(['gh', 'workflow', 'run', 'release-build.yml', '--repo', target_repo, '--ref', ref])

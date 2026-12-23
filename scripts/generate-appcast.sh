@@ -105,11 +105,23 @@ fi
 
 TMP_WORK=""
 DMG_MOUNT=""
+DMG_SNAPSHOT_DIR=""
+DMG_SNAPSHOT=""
+DMG_DEV=""
 cleanup() {
-    if [ -n "$DMG_MOUNT" ] && [ -d "$DMG_MOUNT" ]; then
-        if detach_dmg_mount_verified "$DMG_MOUNT"; then
+    local detach_ok=true
+    if [ -n "$DMG_MOUNT" ] || [ -n "$DMG_SNAPSHOT" ] || [ -n "$DMG_DEV" ]; then
+        if detach_dmg_mount_verified "${DMG_MOUNT:-}" "${DMG_SNAPSHOT:-}" "${DMG_DEV:-}"; then
             DMG_MOUNT=""
+            DMG_DEV=""
+        else
+            detach_ok=false
         fi
+    fi
+    if [ "$detach_ok" = true ] && [ -n "$DMG_SNAPSHOT_DIR" ] && [ -d "$DMG_SNAPSHOT_DIR" ]; then
+        rm -rf "$DMG_SNAPSHOT_DIR" 2>/dev/null || true
+        DMG_SNAPSHOT_DIR=""
+        DMG_SNAPSHOT=""
     fi
     if [ -n "$TMP_WORK" ] && [ -d "$TMP_WORK" ]; then
         rm -rf "$TMP_WORK"
@@ -239,12 +251,29 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
     if [ -n "$PACKAGED_INFO_PLIST_OVERRIDE" ]; then
         VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_INFO_PLIST_OVERRIDE")
     elif [ "$REQUIRE_PACKAGED_KEY" = "1" ]; then
+        DMG_SNAPSHOT_DIR=$(umask 077 && mktemp -d)
+        DMG_SNAPSHOT="$DMG_SNAPSHOT_DIR/appcast-verify.dmg"
+        make_private_dmg_snapshot "$DMG_FILE" "$DMG_SNAPSHOT"
         DMG_MOUNT=$(mktemp -d)
-        hdiutil attach "$DMG_FILE" -mountpoint "$DMG_MOUNT" -nobrowse -readonly -quiet
+        ATTACH_RC=0
+        attach_dmg_mount_bounded "$DMG_SNAPSHOT" "$DMG_MOUNT" "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" || ATTACH_RC=$?
+        DMG_DEV="$ATTACHED_DMG_DEV"
+        if [ "$ATTACH_RC" -ne 0 ]; then
+            if [ "$ATTACH_RC" -eq 124 ]; then
+                echo "❌ Error: Timed out attaching DMG to verify packaged SUPublicEDKey: $DMG_FILE" >&2
+            else
+                echo "❌ Error: Failed to attach DMG to verify packaged SUPublicEDKey (rc=$ATTACH_RC): $DMG_FILE" >&2
+            fi
+            exit "$ATTACH_RC"
+        fi
         PACKAGED_PLIST="$DMG_MOUNT/FluxMarkdown.app/Contents/Info.plist"
         VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_PLIST")
-        detach_dmg_mount_verified "$DMG_MOUNT" || exit 1
+        detach_dmg_mount_verified "${DMG_MOUNT:-}" "${DMG_SNAPSHOT:-}" "${DMG_DEV:-}" || exit 1
         DMG_MOUNT=""
+        DMG_DEV=""
+        rm -rf "$DMG_SNAPSHOT_DIR" 2>/dev/null || true
+        DMG_SNAPSHOT_DIR=""
+        DMG_SNAPSHOT=""
     else
         VERIFY_PUBKEY="$APPROVED_SOURCE_KEY"
     fi

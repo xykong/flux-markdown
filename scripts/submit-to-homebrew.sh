@@ -58,12 +58,14 @@ EXPECTED_BUILD=$(echo "$VERSION" | cut -d'.' -f3)
 
 WORK_DIR=$(mktemp -d)
 MOUNT_DIR=""
+MOUNT_DEV=""
 KEEP_WORK_ON_EXIT=0
 cleanup() {
     local detach_ok=true
-    if [ -n "$MOUNT_DIR" ] || [ -n "${DMG_FILE:-}" ]; then
-        if detach_dmg_mount_verified "${MOUNT_DIR:-}" "${DMG_FILE:-}"; then
+    if [ -n "$MOUNT_DIR" ] || [ -n "${DMG_FILE:-}" ] || [ -n "$MOUNT_DEV" ]; then
+        if detach_dmg_mount_verified "${MOUNT_DIR:-}" "${DMG_FILE:-}" "${MOUNT_DEV:-}"; then
             MOUNT_DIR=""
+            MOUNT_DEV=""
         else
             detach_ok=false
         fi
@@ -213,7 +215,17 @@ if [ -f "$LOCAL_DMG_PATH" ]; then
 fi
 
 MOUNT_DIR=$(mktemp -d)
-hdiutil attach "$DMG_FILE" -mountpoint "$MOUNT_DIR" -nobrowse -readonly -quiet
+ATTACH_RC=0
+attach_dmg_mount_bounded "$DMG_FILE" "$MOUNT_DIR" "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" || ATTACH_RC=$?
+MOUNT_DEV="$ATTACHED_DMG_DEV"
+if [ "$ATTACH_RC" -ne 0 ]; then
+    if [ "$ATTACH_RC" -eq 124 ]; then
+        echo "❌ Error: Timed out attaching public release DMG: $DMG_FILE" >&2
+    else
+        echo "❌ Error: Failed to attach public release DMG (rc=$ATTACH_RC): $DMG_FILE" >&2
+    fi
+    exit "$ATTACH_RC"
+fi
 APP_PATH="$MOUNT_DIR/FluxMarkdown.app"
 if [ ! -d "$APP_PATH" ]; then
     echo "❌ Error: FluxMarkdown.app not found inside $DMG_FILE" >&2
@@ -253,8 +265,9 @@ if ! xcrun stapler validate "$APP_PATH" >/dev/null 2>&1 && ! xcrun stapler valid
     exit 1
 fi
 
-detach_dmg_mount_verified "$MOUNT_DIR" "$DMG_FILE" || { echo "❌ Failed to detach DMG mount: $MOUNT_DIR" >&2; exit 1; }
+detach_dmg_mount_verified "$MOUNT_DIR" "$DMG_FILE" "$MOUNT_DEV" || { echo "❌ Failed to detach DMG mount: $MOUNT_DIR" >&2; exit 1; }
 MOUNT_DIR=""
+MOUNT_DEV=""
 echo "✅ Bundle identity, Developer ID signature, Gatekeeper, and notarization ticket verified"
 
 if [ "$CHECK_ONLY" -eq 1 ]; then

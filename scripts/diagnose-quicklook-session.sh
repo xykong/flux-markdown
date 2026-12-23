@@ -177,7 +177,10 @@ while [ "$#" -gt 0 ]; do
  esac
 done
 case "$duration" in ''|*[!0-9]*) echo 'Duration must be 1–300 seconds.' >&2;exit 2;; esac
-[ "${#duration}" -le 3 ] && [ "$duration" -ge 1 ] && [ "$duration" -le 300 ] || exit 2
+[ "${#duration}" -le 3 ] || { echo 'Duration must be 1–300 seconds.' >&2;exit 2; }
+# B17-20: Normalize leading zeros in base 10 so 08/09 do not trigger octal syntax errors and 010 is 10s!
+duration=$((10#$duration))
+[ "$duration" -ge 1 ] && [ "$duration" -le 300 ] || { echo 'Duration must be 1–300 seconds.' >&2;exit 2; }
 case "$observed" in not-reported|rendered|plain-text|blank|error|not-checked) :;; *) echo 'Invalid observed outcome; use --help.' >&2;exit 2;; esac
 [ -d "$app" ] && [ -d "$parent" ] || { echo 'Choose an existing app and output folder with --app / --output.' >&2;exit 2; }
 app=$(cd "$app" && pwd -P) || exit 2

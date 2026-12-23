@@ -5,9 +5,19 @@ const root = document.getElementById('markdown-preview');
 const wide = '$$\n' + Array.from({length:40},(_,i)=>'x_{'+i+'}').join('+') + '\n$$';
 const results = [];
 window.setFeedbackGeneration("issue64-layout");
-const theme = probeTheme === 'system' ? 'light' : probeTheme;
+// B17-24: Verify effective native zoom, frame width, and native appearance (including prefers-color-scheme)
+// match the requested matrix row instead of silently repeating default settings!
+assert(Math.abs(effectiveZoom - requestedZoom) < 0.001, `Effective zoom (${effectiveZoom}) disagrees with requested (${requestedZoom})`);
+assert(Math.abs(effectiveWidth - requestedWidth) < 0.5, `Effective width (${effectiveWidth}) disagrees with requested (${requestedWidth})`);
+assert(Math.abs(window.innerWidth * effectiveZoom - requestedWidth) <= 2.5, `CSS viewport innerWidth (${window.innerWidth}) * zoom (${effectiveZoom}) disagrees with requestedWidth (${requestedWidth})`);
+const prefersDarkMedia = window.matchMedia('(prefers-color-scheme: dark)').matches;
+const theme = requestedTheme === 'system' ? effectiveAppearance : requestedTheme;
+if (requestedTheme !== 'system') {
+    assert(effectiveAppearance === requestedTheme, `Native effectiveAppearance (${effectiveAppearance}) disagrees with requestedTheme (${requestedTheme})`);
+    assert(prefersDarkMedia === (requestedTheme === 'dark'), `WebKit prefers-color-scheme (${prefersDarkMedia ? 'dark' : 'light'}) disagrees with requestedTheme (${requestedTheme})`);
+}
 for (const context of ['app','quicklook','finder']) for (const uiLanguage of ['en','ar']) {
-    await window.renderMarkdown(input.valid + '\n\n' + wide, {context,uiLanguage,theme,showCopyButtons:true});
+    await window.renderMarkdown(input.valid + '\n\n' + wide, {context,uiLanguage,theme:'system',showCopyButtons:true});
     root.setAttribute('dir',uiLanguage==='ar'?'rtl':'ltr');
     await window.waitForExportReady();
     const background=getComputedStyle(root).backgroundColor;
@@ -33,6 +43,26 @@ for (const context of ['app','quicklook','finder']) for (const uiLanguage of ['e
     const buttons=[...root.querySelectorAll('.block-copy-tools > button')];
     assert(buttons.length===(context==='finder'?0:13),'Incorrect mathematical copy controls for '+context);
     for(const button of buttons){button.focus();const rect=button.getBoundingClientRect();assert(rect.width>=20 && rect.left>=-1 && rect.right<=innerWidth+1,'Copy action escaped the viewport');}
-    results.push({context,viewportPoints:innerWidth*probeZoom,width:innerWidth,uiLanguage,theme,zoom:probeZoom,formulas:13,localScroll:true,referenceValid:true,copyControls:buttons.length,firstFormulaWidth:firstWidth,documentDirection:root.dir});
+    results.push({
+        context,
+        viewportPoints: innerWidth * effectiveZoom,
+        width: innerWidth,
+        requestedWidth,
+        effectiveWidth,
+        requestedZoom,
+        effectiveZoom,
+        requestedTheme: theme,
+        effectiveAppearance,
+        prefersDarkMedia,
+        uiLanguage,
+        theme,
+        zoom: effectiveZoom,
+        formulas: 13,
+        localScroll: true,
+        referenceValid: true,
+        copyControls: buttons.length,
+        firstFormulaWidth: firstWidth,
+        documentDirection: root.dir,
+    });
 }
 return {cases:results};

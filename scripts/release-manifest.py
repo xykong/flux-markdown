@@ -165,7 +165,55 @@ def derive_expected_portfile_bytes(tag_commit: str, version: str, rmd160: str, s
     return text.encode('utf-8')
 
 
-def build_manifest(version: str, require_prep: bool = False, target_commit=None, preferred_dmg_path=None) -> dict:
+def _resolve_portfile_commit_for_feed_only(tag_commit: str, feed_base_commit: str, stored: dict) -> str:
+    """Resolve and verify the prepared Portfile commit for --feed-only recovery (B17-01)."""
+    stored_pf_commit = stored.get('portfile_commit')
+    if isinstance(stored_pf_commit, str) and re.fullmatch(r'[0-9a-f]{40}', stored_pf_commit):
+        verify_post_tag_history(tag_commit, stored_pf_commit, prep_only=True)
+        res = subprocess.run(['git', 'merge-base', '--is-ancestor', stored_pf_commit, feed_base_commit])
+        if res.returncode != 0:
+            sys.exit(
+                f'Prepared Portfile commit {stored_pf_commit[:12]} is not an ancestor of '
+                f'remote master ({feed_base_commit[:12]}); refusing --feed-only verification'
+            )
+        return stored_pf_commit
+
+    expected_pf_sha = stored.get('macports_portfile_sha256')
+    # Legacy manifest without explicit `portfile_commit`: check tag commit itself first, then walk
+    # first-parent commits from tag_commit to feed_base_commit for a verified prep-only Portfile commit.
+    candidates = [tag_commit]
+    if feed_base_commit != tag_commit:
+        walk = [
+            c for c in git_text('rev-list', '--reverse', '--first-parent', f'{tag_commit}..{feed_base_commit}').splitlines()
+            if c
+        ]
+        candidates.extend(walk)
+    matched: list[str] = []
+    for cand in candidates:
+        try:
+            pf_bytes = git_bytes('show', f'{cand}:macports/Portfile')
+        except subprocess.CalledProcessError:
+            continue
+        if expected_pf_sha and hashlib.sha256(pf_bytes).hexdigest() != expected_pf_sha:
+            continue
+        # Require that tag_commit..cand only contains prep-only Portfile changes.
+        try:
+            verify_post_tag_history(tag_commit, cand, prep_only=True)
+        except SystemExit:
+            continue
+        matched.append(cand)
+    if matched:
+        return matched[0]
+    return feed_base_commit
+
+
+def build_manifest(
+    version: str,
+    require_prep: bool = False,
+    target_commit=None,
+    preferred_dmg_path=None,
+    portfile_commit=None,
+) -> dict:
     tag = 'v' + version
     tag_oid = git_text('rev-parse', '--verify', f'refs/tags/{tag}')
     commit = git_text('rev-parse', '--verify', f'refs/tags/{tag}^{{commit}}')
@@ -199,13 +247,27 @@ def build_manifest(version: str, require_prep: bool = False, target_commit=None,
     notes_bytes = Path(notes_path).read_bytes()
     notes_sha256 = hashlib.sha256(notes_bytes).hexdigest()
 
-    # Require macports/Portfile (read from exact target_commit blob when pinned — B10-05) to match
-    # version, rmd160, sha256, and size exactly once outside Tcl comments on the exact same tarball bytes (P2-11, B5-16).
-    if target_commit:
+    # Require macports/Portfile (read from exact portfile_commit or target_commit blob when pinned — B10-05, B17-01)
+    # to match version, rmd160, sha256, and size exactly once outside Tcl comments on the exact same tarball bytes.
+    resolved_pf_commit = portfile_commit or target_commit
+    if resolved_pf_commit:
         try:
-            pf_bytes = git_bytes('show', f'{target_commit}:macports/Portfile')
+            pf_bytes = git_bytes('show', f'{resolved_pf_commit}:macports/Portfile')
         except subprocess.CalledProcessError:
-            sys.exit(f'Missing required macports/Portfile at commit {target_commit[:12]}; refusing publication manifest')
+            sys.exit(f'Missing required macports/Portfile at commit {resolved_pf_commit[:12]}; refusing publication manifest')
+        # When both target_commit and a distinct portfile_commit are verified in non-feed-only mode,
+        # confirm target_commit did not alter macports/Portfile relative to portfile_commit.
+        if target_commit and portfile_commit and target_commit != portfile_commit:
+            if subprocess.run(['git', 'merge-base', '--is-ancestor', portfile_commit, target_commit]).returncode == 0:
+                try:
+                    target_pf_bytes = git_bytes('show', f'{target_commit}:macports/Portfile')
+                except subprocess.CalledProcessError:
+                    sys.exit(f'Missing macports/Portfile at commit {target_commit[:12]}; refusing publication manifest')
+                if target_pf_bytes != pf_bytes:
+                    sys.exit(
+                        f'macports/Portfile at {target_commit[:12]} differs from prepared Portfile commit '
+                        f'{portfile_commit[:12]}; refusing publication manifest'
+                    )
     else:
         portfile = Path('macports/Portfile')
         if not portfile.is_file():
@@ -248,6 +310,8 @@ def build_manifest(version: str, require_prep: bool = False, target_commit=None,
             notes_path: notes_sha256,
         },
     }
+    if resolved_pf_commit:
+        manifest['portfile_commit'] = resolved_pf_commit
 
     prep_file = Path(f'build/artifacts/prep-v{version}.json')
     if require_prep and not prep_file.is_file():
@@ -345,11 +409,41 @@ def main(argv=None) -> int:
     versioned_record = Path(f'build/artifacts/release-manifest-v{version}.json')
     latest_record = Path('build/artifacts/release-manifest.json')
 
-    if args == ['write'] or (len(args) == 3 and args[0] == 'write' and args[1] == '--target-commit'):
-        target_commit = git_text('rev-parse', '--verify', args[2]) if len(args) == 3 else None
+    def parse_commit_flags(flag_args: list[str]) -> tuple[str | None, str | None, str | None]:
+        t_commit = None
+        pf_commit = None
+        feed_base = None
+        i = 0
+        while i < len(flag_args):
+            tok = flag_args[i]
+            if tok in ('--target-commit', '--history-commit') and i + 1 < len(flag_args):
+                t_commit = git_text('rev-parse', '--verify', flag_args[i + 1])
+                i += 2
+            elif tok == '--portfile-commit' and i + 1 < len(flag_args):
+                pf_commit = git_text('rev-parse', '--verify', flag_args[i + 1])
+                i += 2
+            elif tok == '--feed-base' and i + 1 < len(flag_args):
+                feed_base = git_text('rev-parse', '--verify', flag_args[i + 1])
+                i += 2
+            else:
+                sys.exit(
+                    'Usage: release-manifest.py write|verify [--target-commit OID] [--history-commit OID] '
+                    '[--portfile-commit OID] [--feed-base OID] | verify-history <tag-commit> [target-commit]'
+                )
+        return t_commit, pf_commit, feed_base
+
+    if args and args[0] == 'write':
+        target_commit, portfile_commit, feed_base = parse_commit_flags(args[1:])
+        if feed_base is not None:
+            sys.exit('--feed-base is only valid with verify')
         # Formal manifest creation MUST bind to a verified prep-v<version>.json record (B7-05)
         # and refuses non-identical overwrite of an existing versioned manifest (B7-01).
-        manifest = build_manifest(version, require_prep=True, target_commit=target_commit)
+        manifest = build_manifest(
+            version,
+            require_prep=True,
+            target_commit=target_commit,
+            portfile_commit=portfile_commit or target_commit,
+        )
         if versioned_record.is_file():
             existing = json.loads(versioned_record.read_text(encoding='utf-8'))
             if existing != manifest:
@@ -361,8 +455,8 @@ def main(argv=None) -> int:
         _atomic_write_text(versioned_record, payload)
         _atomic_write_text(latest_record, payload)
         return 0
-    if args == ['verify'] or (len(args) == 3 and args[0] == 'verify' and args[1] == '--target-commit'):
-        target_commit = git_text('rev-parse', '--verify', args[2]) if len(args) == 3 else None
+    if args and args[0] == 'verify':
+        target_commit, portfile_commit, feed_base = parse_commit_flags(args[1:])
         record = versioned_record if versioned_record.is_file() else latest_record
         if not record.is_file():
             sys.exit(f'Missing {versioned_record} (and {latest_record})')
@@ -374,17 +468,39 @@ def main(argv=None) -> int:
                 if k.endswith('.dmg'):
                     stored_dmg_path = k
                     break
+        tag_commit = git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
+        resolved_pf_commit = portfile_commit
+        if resolved_pf_commit is None:
+            if feed_base is not None:
+                # B17-01: In --feed-only recovery after master moved past the prepared release,
+                # separate history verification (target_commit) from Portfile blob selection!
+                resolved_pf_commit = _resolve_portfile_commit_for_feed_only(tag_commit, feed_base, stored)
+            elif isinstance(stored.get('portfile_commit'), str) and re.fullmatch(r'[0-9a-f]{40}', stored['portfile_commit']):
+                pf_cand = stored['portfile_commit']
+                verify_post_tag_history(tag_commit, pf_cand, prep_only=True)
+                head_bound = target_commit or git_text('rev-parse', 'HEAD')
+                if subprocess.run(['git', 'merge-base', '--is-ancestor', pf_cand, head_bound]).returncode != 0:
+                    sys.exit(
+                        f'Prepared Portfile commit {pf_cand[:12]} is not an ancestor of {head_bound[:12]}; '
+                        'refusing manifest verification'
+                    )
+                resolved_pf_commit = pf_cand
+            else:
+                resolved_pf_commit = target_commit
         manifest = build_manifest(
             version,
             require_prep=require_prep,
             target_commit=target_commit,
             preferred_dmg_path=stored_dmg_path,
+            portfile_commit=resolved_pf_commit,
         )
-        # Backward compatibility for pre-B10-04 / pre-B11-29 legacy manifests that omitted explicit keys.
+        # Backward compatibility for pre-B10-04 / pre-B11-29 / pre-B17-01 legacy manifests.
         if 'dmg_path' not in stored:
             manifest.pop('dmg_path', None)
         if 'tag_oid' not in stored:
             manifest.pop('tag_oid', None)
+        if 'portfile_commit' not in stored:
+            manifest.pop('portfile_commit', None)
         if stored != manifest:
             sys.exit('Prepared release changed: refusing publication')
         if versioned_record.is_file() and latest_record.is_file():
@@ -392,7 +508,10 @@ def main(argv=None) -> int:
             if latest_stored.get('version') == version and latest_stored != manifest:
                 sys.exit('Shared release-manifest.json disagrees with versioned manifest')
         return 0
-    sys.exit('Usage: release-manifest.py write|verify [--target-commit OID]|verify-history <tag-commit> [target-commit]')
+    sys.exit(
+        'Usage: release-manifest.py write|verify [--target-commit OID] [--history-commit OID] '
+        '[--portfile-commit OID] [--feed-base OID] | verify-history <tag-commit> [target-commit]'
+    )
 
 
 if __name__ == '__main__':
