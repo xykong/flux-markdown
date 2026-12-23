@@ -1215,10 +1215,14 @@ enum QuickLookRegistration {
 
         // H17-29: Reject unknown schema versions or unrecognized transaction states so an
         // incomplete/future active record is never silently committed and deleted.
+        let schemaVersion: Int?
         if let rawSchema = json["schemaVersion"] {
             guard let versionNum = rawSchema as? Int, versionNum == 1 || versionNum == 2 else {
                 return false
             }
+            schemaVersion = versionNum
+        } else {
+            schemaVersion = nil
         }
         if let rawTxState = json["transactionState"] {
             guard let txState = rawTxState as? String,
@@ -1250,10 +1254,12 @@ enum QuickLookRegistration {
         var allReconciled = true
         var ledgerMutated = false
 
-        // 1. Interrupted after `lsregister -f` before editor restore completed (H15-02, H15-11, H17-29, H19-17):
-        //    validate required baseline maps AND per-UTI coverage across both `preEditorRoles` and
-        //    `preEditors` before retiring; fall back to safe legacy restoration when unambiguous.
-        if let rawEditorsRestored = json["editorsRestored"], !(rawEditorsRestored is Bool) {
+        // 1. Interrupted after `lsregister -f` before editor restore completed (H15-02, H15-11, H17-29, H19-17, H21-12):
+        //    validate required fields for active v2 records (`editorsRestored` MUST be present and Bool)
+        //    and validate baseline maps before retiring; fall back to safe legacy restoration when unambiguous.
+        if schemaVersion == 2 && json["editorsRestored"] == nil {
+            allReconciled = false
+        } else if let rawEditorsRestored = json["editorsRestored"], !(rawEditorsRestored is Bool) {
             allReconciled = false
         } else if (json["editorsRestored"] as? Bool) == false {
             var editorsAllOK = true

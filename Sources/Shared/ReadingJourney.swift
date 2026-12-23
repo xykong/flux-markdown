@@ -272,9 +272,14 @@ final class ReadingJourneyBridge {
         (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom))
     }
     static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true) {
-        guard RendererBridgePolicy.accepts(message),let url else { return }
+        guard RendererBridgePolicy.accepts(message) else { return }
+        handleBody(message.body, webView: message.webView, url: url, canonicalPath: canonicalPath, generation: generation, allowNavigation: allowNavigation, allowSave: allowSave)
+    }
+
+    static func handleBody(_ rawBody:Any,webView:WKWebView?,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true) {
+        guard let url else { return }
         let expectedDocID = canonicalPath.map { ReadingJourneyStore.documentID(canonicalPath: $0) } ?? ReadingJourneyStore.documentID(url)
-        guard let body=message.body as? [String:Any],body["generation"] as? String==generation,
+        guard let body=rawBody as? [String:Any],body["generation"] as? String==generation,
               body["documentId"] as? String==expectedDocID,
               Set(body.keys).isSubset(of:["action","generation","documentId","state","before","after","direction"]),
               let action=body["action"] as? String else{return}
@@ -283,13 +288,13 @@ final class ReadingJourneyBridge {
         case "save":
             if allowSave, let state=body["state"].flatMap(ReadingSnapshot.init(body:)){
                 store.save(state,for:url,canonicalPath:canonicalPath)
-                (message.webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom))
+                (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom))
             }
         case "jump":if allowNavigation,let before=body["before"].flatMap(ReadingSnapshot.init(body:)),let after=body["after"].flatMap(ReadingSnapshot.init(body:)){store.jump(in:url,from:before,to:after,canonicalPath:canonicalPath)}
         case "navigate":if allowNavigation,let direction=body["direction"] as? Int,[-1,1].contains(direction),let state=body["state"].flatMap(ReadingSnapshot.init(body:)){store.navigate(direction,from:url,state:state,canonicalPath:canonicalPath)}
         case "availability":break
         default:return
         }
-        if let webView=message.webView{update(webView)}
+        if let webView{update(webView)}
     }
 }

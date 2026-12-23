@@ -1381,6 +1381,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         clearStatus(for: .manualLink(incident))
         pendingUntrackedIncidents.insert(incident)
         state.untrack(incident: incident)
+        reconcileRateLimitBannerTarget()
+        pruneFailedNotificationAttempts()
         persistRevision &+= 1
         persistAsync()
     }
@@ -1431,6 +1433,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             clearFailure(for: .conflictResolve(report.incident))
             clearStatus(for: .conflictResolve(report.incident))
         }
+        reconcileRateLimitBannerTarget()
+        pruneFailedNotificationAttempts()
         persistRevision &+= 1
         persistAsync { saved in
             completion?(saved)
@@ -1450,6 +1454,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             }
             clearFailure(for: .conflictResolve(incident))
             clearStatus(for: .conflictResolve(incident))
+            reconcileRateLimitBannerTarget()
+            pruneFailedNotificationAttempts()
             pendingConflictResolutions[incident] = resolution
             persistRevision &+= 1
             persistAsync { [weak self] saved in
@@ -2546,6 +2552,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 return
             }
             self.rateLimitedUntil = nil
+            // Retire any expired rate-limit status and banner once sync is allowed to resume so
+            // mid-sync language switches never format a stale `%@` placeholder (H21-18).
+            if self.statusMessageKey == Self.rateLimitStatusMessageKey {
+                self.clearStatus(for: .replySync)
+            }
+            if self.scopedFailures[.replySync]?.messageKey == Self.rateLimitStatusMessageKey {
+                self.clearFailure(for: .replySync)
+            }
             guard self.effectiveEnabled, self.syncGeneration == generation, !self.freezingMergesForTermination, !Task.isCancelled else { return }
             await self.github.reserveRefreshAttempt()
 
@@ -3906,7 +3920,52 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         )
     }
 
+    /// Prunes recorded failed notification attempts against currently tracked unread replies so
+    /// unlinking, untracking, or disabling reply checks never leaves an unresolvable Try Again banner (H21-15).
+    private func pruneFailedNotificationAttempts() {
+        guard !failedNotificationAttemptByIssue.isEmpty else { return }
+        if !effectiveEnabled {
+            failedNotificationAttemptByIssue.removeAll()
+        } else {
+            let liveUnreadByIssue = Dictionary(grouping: state.unread, by: { $0.issue.number })
+            failedNotificationAttemptByIssue = failedNotificationAttemptByIssue.filter { issueNumber, entry in
+                liveUnreadByIssue[issueNumber]?.contains(where: { $0.id == entry.targetID }) == true
+            }
+        }
+        if failedNotificationAttemptByIssue.isEmpty {
+            clearFailure(for: .notificationDelivery)
+            clearStatus(for: .notificationDelivery)
+        }
+    }
+
+    /// Reconciles the `.replySync` rate-limit banner's recovery action whenever Issue associations
+    /// change so unlinking or untracking an Issue never leaves a stale Issue URL target (H21-13).
+    private func reconcileRateLimitBannerTarget() {
+        guard let existing = scopedFailures[.replySync],
+              case .openLinkedIssue(let incident, let url) = existing.primaryAction else { return }
+        let stillLinked = state.reports.contains { $0.incident == incident && $0.issue?.url == url }
+        guard !stillLinked else { return }
+        let recoveryTitle: String
+        let action: FollowUpFailure.PrimaryAction
+        if let linked = primaryLinkedIssueForRateLimitFallback {
+            recoveryTitle = "Open on GitHub"
+            action = .openLinkedIssue(incident: linked.incident, url: linked.url)
+        } else {
+            recoveryTitle = "Open GitHub Issues"
+            action = .openGitHubIssuesPage
+        }
+        scopedFailures[.replySync] = FollowUpFailure(
+            key: existing.key,
+            incident: existing.incident,
+            messageKey: existing.messageKey,
+            messageArgs: existing.messageArgs,
+            recoveryTitle: recoveryTitle,
+            primaryAction: action
+        )
+    }
+
     func notifyNewReplies() {
+        pruneFailedNotificationAttempts()
         guard (systemNotificationsAvailable || notificationAdder != nil), effectiveEnabled else { return }
         let grouped = Dictionary(grouping: state.unread, by: { $0.issue.number })
         let sentSet = Set(notifiedLog)
@@ -3964,6 +4023,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                            existingFailure.attemptSeq <= attemptSeq {
                             self.failedNotificationAttemptByIssue.removeValue(forKey: issueNumber)
                         }
+                        self.pruneFailedNotificationAttempts()
                         if self.failedNotificationAttemptByIssue.isEmpty {
                             self.clearFailure(for: .notificationDelivery)
                             self.clearStatus(for: .notificationDelivery)
@@ -4022,9 +4082,15 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     func applyLocalizationToWindow() {
         if let key = statusMessageKey {
             isUpdatingManagedStatus = true
-            if key == Self.rateLimitStatusMessageKey, let until = rateLimitedUntil {
-                let retryTime = Self.formattedRateLimitTime(until)
-                status = String(format: ErrorFeedback.text(key), retryTime)
+            if key == Self.rateLimitStatusMessageKey {
+                if let until = rateLimitedUntil {
+                    let retryTime = Self.formattedRateLimitTime(until)
+                    status = String(format: ErrorFeedback.text(key), retryTime)
+                } else {
+                    statusMessageKey = nil
+                    statusOperationKey = nil
+                    status = ""
+                }
             } else {
                 status = ErrorFeedback.text(key)
             }
@@ -4085,7 +4151,25 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     func performBannerPrimaryAction(for failure: FollowUpFailure) {
         switch failure.primaryAction {
         case .openLinkedIssue(let incident, let url):
-            _ = openIssueURL(url, forIncident: incident)
+            if state.reports.contains(where: { $0.incident == incident && $0.issue?.url == url }) {
+                _ = openIssueURL(url, forIncident: incident)
+                return
+            }
+            // The Issue was unlinked or untracked after this banner was captured: reconcile and
+            // fall back to a currently linked Issue or the GitHub Issues list so the user always
+            // gets an accurate destination and visible selectable fallback (H21-13).
+            reconcileRateLimitBannerTarget()
+            if let linked = primaryLinkedIssueForRateLimitFallback {
+                _ = openIssueURL(linked.url, forIncident: linked.incident)
+                return
+            }
+            performBannerPrimaryAction(for: FollowUpFailure(
+                key: .githubIssuesListOpen,
+                incident: failure.incident,
+                messageKey: failure.messageKey,
+                recoveryTitle: "Open GitHub Issues",
+                primaryAction: .openGitHubIssuesPage
+            ))
             return
         case .openGitHubIssuesPage:
             let issuesURL = Self.githubIssuesListURL
@@ -4159,6 +4243,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     var isRateLimitActiveNow: Bool {
         if let until = rateLimitedUntil, until > now() { return true }
         return false
+    }
+
+    internal var isSyncingForTesting: Bool { syncing }
+
+    internal func makeFollowUpHostingViewForTesting() -> NSView {
+        NSHostingView(rootView: FeedbackFollowUpView(controller: self))
     }
 
     func show() {
@@ -4432,10 +4522,10 @@ private struct FeedbackFollowUpView: View {
                                         }
                                     }
                                 }
+                                let issueCopyKey = FeedbackFollowUpController.issueCopyKey(incident: report.incident, issueNumber: issue.number)
                                 if let openIssueFailure = controller.scopedFailures[.issueOpen(report.incident)],
                                    let capturedOpenURL = controller.failedIssueOpenURLByIncident[report.incident],
                                    FeedbackIssue.number(from: capturedOpenURL) == issue.number {
-                                    let issueCopyKey = FeedbackFollowUpController.issueCopyKey(incident: report.incident, issueNumber: issue.number)
                                     FollowUpFailureBannerView(
                                         failure: openIssueFailure,
                                         primaryAction: { _ = controller.copyReplyLink(capturedOpenURL, forItemID: issueCopyKey) },
@@ -4443,26 +4533,29 @@ private struct FeedbackFollowUpView: View {
                                         reviewAction: { controller.reviewFailure(openIssueFailure) },
                                         dismissAction: { controller.dismissFailure(for: openIssueFailure.key) }
                                     )
-                                    if let failedIssueURL = controller.failedCopyLinks[issueCopyKey] {
-                                        VStack(alignment: .leading, spacing: 4) {
-                                            SelectableFollowUpLinkField(text: failedIssueURL.absoluteString)
-                                                .frame(height: 20)
-                                            if let copyFailure = controller.scopedFailures[.copyLink(issueCopyKey)] {
-                                                FollowUpFailureBannerView(
-                                                    failure: copyFailure,
-                                                    primaryAction: { _ = controller.copyReplyLink(failedIssueURL, forItemID: issueCopyKey) },
-                                                    reportAction: { controller.reportFailure(copyFailure) },
-                                                    reviewAction: { controller.reviewFailure(copyFailure) },
-                                                    dismissAction: { controller.dismissFailedCopyLink(forItemID: issueCopyKey) }
-                                                )
-                                            } else {
-                                                HStack {
-                                                    Text(ErrorFeedback.text("Could not copy the link. Select it below to copy manually."))
-                                                        .font(.caption)
-                                                        .foregroundColor(.secondary)
-                                                    Button(ErrorFeedback.text("Dismiss")) {
-                                                        controller.dismissFailedCopyLink(forItemID: issueCopyKey)
-                                                    }
+                                }
+                                // Render keyed copy-link failure controls independently of the outer
+                                // browser-open banner so dismissing `.issueOpen` never hides an
+                                // active copy failure and selectable URL (H21-14).
+                                if let failedIssueURL = controller.failedCopyLinks[issueCopyKey] {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        SelectableFollowUpLinkField(text: failedIssueURL.absoluteString)
+                                            .frame(height: 20)
+                                        if let copyFailure = controller.scopedFailures[.copyLink(issueCopyKey)] {
+                                            FollowUpFailureBannerView(
+                                                failure: copyFailure,
+                                                primaryAction: { _ = controller.copyReplyLink(failedIssueURL, forItemID: issueCopyKey) },
+                                                reportAction: { controller.reportFailure(copyFailure) },
+                                                reviewAction: { controller.reviewFailure(copyFailure) },
+                                                dismissAction: { controller.dismissFailedCopyLink(forItemID: issueCopyKey) }
+                                            )
+                                        } else {
+                                            HStack {
+                                                Text(ErrorFeedback.text("Could not copy the link. Select it below to copy manually."))
+                                                    .font(.caption)
+                                                    .foregroundColor(.secondary)
+                                                Button(ErrorFeedback.text("Dismiss")) {
+                                                    controller.dismissFailedCopyLink(forItemID: issueCopyKey)
                                                 }
                                             }
                                         }

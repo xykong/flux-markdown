@@ -781,6 +781,7 @@
 "Unlink Issue #%d?" = "Unlink Issue #%d?";
 "This stops tracking replies for #%1$d on this report. You can link another Issue later or assign #%1$d to another report." = "This stops tracking replies for #%1$d on this report. You can link another Issue later or assign #%1$d to another report.";
 "Kept your existing fragment separately. Switch to %1$@ to view it, or choose %2$@." = "Kept your existing fragment separately. Switch to %1$@ to view it, or choose %2$@.";
+"Kept your existing fragment separately. Switch to %1$@ to view it." = "Kept your existing fragment separately. Switch to %1$@ to view it.";
 "A saved draft on disk differs from your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "A saved draft on disk differs from your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version.";
 "%d saved draft versions exist on disk alongside your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "%d saved draft versions exist on disk alongside your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version.";
 "%d saved draft versions exist on disk. Choose Resolve Drafts… to keep both or select a version." = "%d saved draft versions exist on disk. Choose Resolve Drafts… to keep both or select a version.";

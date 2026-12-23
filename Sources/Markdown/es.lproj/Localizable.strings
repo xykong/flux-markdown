@@ -781,6 +781,7 @@
 "Unlink Issue #%d?" = "¿Desvincular el Issue #%d?";
 "This stops tracking replies for #%1$d on this report. You can link another Issue later or assign #%1$d to another report." = "Esto detiene el seguimiento de respuestas de #%1$d en este informe. Puedes vincular otro Issue más tarde o asignar #%1$d a otro informe.";
 "Kept your existing fragment separately. Switch to %1$@ to view it, or choose %2$@." = "Se conservó tu fragmento anterior por separado. Cambia a «%1$@» para verlo o elige «%2$@».";
+"Kept your existing fragment separately. Switch to %1$@ to view it." = "Se conservó tu fragmento anterior por separado. Cambia a «%1$@» para verlo.";
 "A saved draft on disk differs from your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "Un borrador guardado en disco difiere de tus cambios sin guardar en esta ventana. Elige «Resolver borradores…» para conservar ambos o seleccionar una versión.";
 "%d saved draft versions exist on disk alongside your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "Existen %d versiones de borrador guardadas en disco junto con tus cambios sin guardar en esta ventana. Elige «Resolver borradores…» para conservar todas o seleccionar una versión.";
 "%d saved draft versions exist on disk. Choose Resolve Drafts… to keep both or select a version." = "Existen %d versiones de borrador guardadas en disco. Elige «Resolver borradores…» para conservar todas o seleccionar una versión.";

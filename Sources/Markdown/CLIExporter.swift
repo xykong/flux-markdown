@@ -546,7 +546,7 @@ final class CLIExporter: NSObject {
             return
         }
 
-        let outputDone = DispatchSemaphore(value: 0)
+        let outputGroup = DispatchGroup()
         let boundedBudget = max(0.05, budgetSeconds)
         let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
         watchdog.schedule(deadline: .now() + boundedBudget)
@@ -555,24 +555,32 @@ final class CLIExporter: NSObject {
         }
         watchdog.resume()
 
-        DispatchQueue.global(qos: .userInitiated).async {
-            if let message {
-                if let hook = self.messageOutputHandlerForTesting {
-                    hook(message)
-                } else {
-                    writeFD(message, messageToStdout)
-                }
-            }
-            if let report {
+        // Service mandatory stderr reports (such as TSV completeness warnings) and stdout status
+        // output independently under the same bounded deadline so a full blocking stdout pipe
+        // never suppresses a critical warning on writable stderr (H21-09).
+        if let report {
+            outputGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { outputGroup.leave() }
                 if let hook = self.reportOutputHandlerForTesting {
                     hook(report)
                 } else {
                     writeFD(report, false)
                 }
             }
-            outputDone.signal()
         }
-        let waitResult = outputDone.wait(timeout: .now() + boundedBudget)
+        if let message {
+            outputGroup.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { outputGroup.leave() }
+                if let hook = self.messageOutputHandlerForTesting {
+                    hook(message)
+                } else {
+                    writeFD(message, messageToStdout)
+                }
+            }
+        }
+        let waitResult = outputGroup.wait(timeout: .now() + boundedBudget)
         watchdog.cancel()
         invokeExitOnce(waitResult == .timedOut)
         _ = exitCompleted.wait(timeout: .now() + 1.0)
@@ -1650,15 +1658,32 @@ enum CLIErrorGuidance {
             return formatTSVPreviewWarning(byteTruncated: true, rendererLimited: false, languagePreference: languagePreference)
         }
         guard evaluationError == nil,
-              let statusDict = statusValue as? [String: Any],
-              (statusDict["tsvLimited"] is Bool || statusDict["tsvTruncated"] is Bool) else {
+              let statusDict = statusValue as? [String: Any] else {
             return localized(
                 "Warning: TSV completeness could not be verified; some rows or cells may be omitted.",
                 languagePreference: languagePreference
             ) + "\n"
         }
-        let rendererLimited = (statusDict["tsvLimited"] as? Bool == true) || (statusDict["tsvTruncated"] as? Bool == true)
-        return formatTSVPreviewWarning(byteTruncated: false, rendererLimited: rendererLimited, languagePreference: languagePreference)
+        let rawLimited = statusDict["tsvLimited"]
+        let rawTruncated = statusDict["tsvTruncated"]
+        let limitedBool = rawLimited as? Bool
+        let truncatedBool = rawTruncated as? Bool
+        // Preserve a confirmed positive limit even if a sibling flag is malformed (H21-10).
+        if limitedBool == true || truncatedBool == true {
+            return formatTSVPreviewWarning(byteTruncated: false, rendererLimited: true, languagePreference: languagePreference)
+        }
+        // Validate EVERY present flag before concluding the TSV export is complete: a malformed
+        // string or null flag paired with `false` must surface the unknown-completeness warning (H21-10).
+        let hasAnyFlag = (rawLimited != nil) || (rawTruncated != nil)
+        let limitedMalformed = (rawLimited != nil && limitedBool == nil)
+        let truncatedMalformed = (rawTruncated != nil && truncatedBool == nil)
+        guard hasAnyFlag && !limitedMalformed && !truncatedMalformed else {
+            return localized(
+                "Warning: TSV completeness could not be verified; some rows or cells may be omitted.",
+                languagePreference: languagePreference
+            ) + "\n"
+        }
+        return nil
     }
 
     /// Formats actionable next steps and a prefilled contextual feedback URL for CLI Quick Look repair failures (H6-14, H7-04, H9-44).

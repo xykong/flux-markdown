@@ -592,8 +592,11 @@ struct MarkdownWebView: NSViewRepresentable {
         /// Tracks the document URL that actually owns the currently mounted DOM so clicks arriving
         /// during an A -> B rebind gap (before B's DOM commits) never resolve against B's folder (H13-05).
         private var committedDOMFileURL: URL?
+        private var committedDOMCanonicalPath: String?
+        private var committedDOMGeneration: String?
         private var isDOMMountedForCurrentURL = false
         private var stagedDOMFileURLByGeneration: [String: URL?] = [:]
+        private var stagedDOMCanonicalPathByGeneration: [String: String] = [:]
         /// Test hook intercepting PDF recovery reopen attempts via DocumentOpenSupport (H13-23).
         static var pdfDocumentOpenerForTesting: ((URL, @escaping (Error?) -> Void) -> Void)?
         private var themeUpdateSequence: UInt64 = 0
@@ -721,6 +724,8 @@ struct MarkdownWebView: NSViewRepresentable {
             currentWebView = webView
             currentFileURL = fileURL
             committedDOMFileURL = rendererReady ? fileURL : nil
+            committedDOMCanonicalPath = rendererReady ? currentCanonicalFilePath : nil
+            committedDOMGeneration = rendererReady ? errorRegistry.scope.uuidString : nil
             isDOMMountedForCurrentURL = rendererReady
             isWebViewLoaded = rendererReady
             if rendererReady {
@@ -2072,8 +2077,11 @@ struct MarkdownWebView: NSViewRepresentable {
             lastAppliedThemeTarget = nil
             themeSyncFailed = false
             committedDOMFileURL = nil
+            committedDOMCanonicalPath = nil
+            committedDOMGeneration = nil
             isDOMMountedForCurrentURL = false
             stagedDOMFileURLByGeneration.removeAll()
+            stagedDOMCanonicalPathByGeneration.removeAll()
             clearActiveOverlayWait(discardPendingRequest: true)
             clearTrackedPendingSearch(discardPendingRequest: true)
             clearTrackedPendingPosition(discardPendingRequest: true)
@@ -2163,8 +2171,12 @@ struct MarkdownWebView: NSViewRepresentable {
                 canonicalLookupGeneration &+= 1
                 lastRenderedContent = ""
                 lastCommittedContentByURL = nil
+                committedDOMFileURL = nil
+                committedDOMCanonicalPath = nil
+                committedDOMGeneration = nil
                 isDOMMountedForCurrentURL = false
                 stagedDOMFileURLByGeneration.removeAll()
+                stagedDOMCanonicalPathByGeneration.removeAll()
                 currentCanonicalFilePath = nil
                 diskIsTruncated = nil
                 lastKnownFileRevision = nil
@@ -2661,9 +2673,13 @@ struct MarkdownWebView: NSViewRepresentable {
                     } else {
                         feedbackGeneration = self.errorRegistry.beginDocument()
                         self.stagedDOMFileURLByGeneration.removeAll()
+                        self.stagedDOMCanonicalPathByGeneration.removeAll()
                         self.diagramExportBridge.retireNotices(forScopeChangedTo: feedbackGeneration)
                     }
                     self.stagedDOMFileURLByGeneration[feedbackGeneration] = fileURL
+                    if let canonical = self.currentCanonicalFilePath {
+                        self.stagedDOMCanonicalPathByGeneration[feedbackGeneration] = canonical
+                    }
                     stagedFeedbackGenerationForTimeout = feedbackGeneration
                     options["documentGeneration"] = feedbackGeneration
 
@@ -2802,6 +2818,8 @@ struct MarkdownWebView: NSViewRepresentable {
                             }
                             self.commitDOMGeneration(feedbackGeneration)
                             self.committedDOMFileURL = fileURL
+                            self.committedDOMCanonicalPath = self.currentCanonicalFilePath
+                            self.committedDOMGeneration = feedbackGeneration
                             self.isDOMMountedForCurrentURL = (self.currentFileURL == fileURL)
                             self.lastCommittedContentByURL = (url: fileURL, content: content)
                             self.lastCommittedNativeGeneration = capturedRequestedGen
@@ -2936,23 +2954,29 @@ struct MarkdownWebView: NSViewRepresentable {
         private func discardStagedGeneration(_ generation: String) {
             errorRegistry.discardStagedDocument(generation: generation)
             stagedDOMFileURLByGeneration.removeValue(forKey: generation)
+            stagedDOMCanonicalPathByGeneration.removeValue(forKey: generation)
             let activeScope = errorRegistry.scope.uuidString
             if stagedDOMFileURLByGeneration.count > 8 {
                 stagedDOMFileURLByGeneration = stagedDOMFileURLByGeneration.filter { $0.key == activeScope }
+                stagedDOMCanonicalPathByGeneration = stagedDOMCanonicalPathByGeneration.filter { $0.key == activeScope }
             }
         }
 
         internal var stagedDOMFileURLCountForTesting: Int { stagedDOMFileURLByGeneration.count }
 
-        /// Promotes a staged feedback scope once the replacement DOM commits (H9-10, H13-05, H14-23).
+        /// Promotes a staged feedback scope once the replacement DOM commits (H9-10, H13-05, H14-23, H21-11).
         private func commitDOMGeneration(_ generation: String) {
             let promoted = errorRegistry.commitStagedDocument(generation: generation)
             if let stagedURL = stagedDOMFileURLByGeneration.removeValue(forKey: generation) {
+                let stagedCanonical = stagedDOMCanonicalPathByGeneration.removeValue(forKey: generation)
                 committedDOMFileURL = stagedURL
+                committedDOMCanonicalPath = stagedCanonical ?? currentCanonicalFilePath
+                committedDOMGeneration = generation
                 isDOMMountedForCurrentURL = (currentFileURL == stagedURL)
             }
             if promoted {
                 stagedDOMFileURLByGeneration.removeAll()
+                stagedDOMCanonicalPathByGeneration.removeAll()
                 diagramExportBridge.retireNotices(forScopeChangedTo: generation)
             }
         }
@@ -2962,6 +2986,8 @@ struct MarkdownWebView: NSViewRepresentable {
             isWebViewLoaded = true
             currentFileURL = fileURL
             committedDOMFileURL = fileURL
+            committedDOMCanonicalPath = currentCanonicalFilePath
+            committedDOMGeneration = errorRegistry.scope.uuidString
             isDOMMountedForCurrentURL = true
             themeSyncFailed = false
             lastRenderedContent = content
@@ -3111,6 +3137,56 @@ struct MarkdownWebView: NSViewRepresentable {
             showFailure(.renderer)
         }
         
+        @discardableResult
+        internal func routeDiagramActionBody(_ body: Any, webView: WKWebView?) -> Bool {
+            // Bind diagram actions and their completion checks strictly to the currently
+            // mounted DOM URL and generation so an in-flight document switch never routes
+            // events from the old DOM under the new file URL (H21-11).
+            guard isDOMMountedForCurrentURL,
+                  committedDOMFileURL == currentFileURL,
+                  let webView else { return false }
+            let mountedURL = committedDOMFileURL
+            let generation = committedDOMGeneration ?? errorRegistry.scope.uuidString
+            guard errorRegistry.scope.uuidString == generation,
+                  let request = DiagramExportRequest.decode(body, generation: generation) else { return false }
+            diagramExportBridge.handleRequest(
+                request,
+                webView: webView,
+                generation: generation,
+                fileURL: mountedURL,
+                quickLook: false,
+                isCurrent: { [weak self] in
+                    guard let self else { return false }
+                    return self.isDOMMountedForCurrentURL
+                        && self.committedDOMFileURL == mountedURL
+                        && self.currentFileURL == mountedURL
+                        && (self.committedDOMGeneration ?? self.errorRegistry.scope.uuidString) == generation
+                        && self.errorRegistry.scope.uuidString == generation
+                },
+                reload: { [weak self] in self?.handleReloadFile() }
+            )
+            return true
+        }
+
+        @discardableResult
+        internal func routeReadingJourneyBody(_ body: Any, webView: WKWebView?) -> Bool {
+            // Ignore document-scoped reading-position events while the new URL has no
+            // matching mounted DOM (H21-11).
+            guard isDOMMountedForCurrentURL,
+                  committedDOMFileURL == currentFileURL else { return false }
+            let generation = committedDOMGeneration ?? errorRegistry.scope.uuidString
+            guard errorRegistry.scope.uuidString == generation else { return false }
+            ReadingJourneyBridge.handleBody(
+                body,
+                webView: webView,
+                url: committedDOMFileURL,
+                canonicalPath: committedDOMCanonicalPath ?? currentCanonicalFilePath,
+                generation: generation,
+                allowNavigation: true
+            )
+            return true
+        }
+
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard RendererBridgePolicy.accepts(message) else { return }
             if message.name == "domCommitted" {
@@ -3121,10 +3197,13 @@ struct MarkdownWebView: NSViewRepresentable {
                 return
             }
             if message.name == "diagramAction" {
-                let generation=errorRegistry.scope.uuidString
-                diagramExportBridge.handle(message,generation:generation,fileURL:currentFileURL,quickLook:false,isCurrent:{[weak self] in self?.errorRegistry.scope.uuidString==generation},reload:{[weak self] in self?.handleReloadFile()});return
+                _ = routeDiagramActionBody(message.body, webView: message.webView)
+                return
             }
-            if message.name == "readingJourney" {ReadingJourneyBridge.handle(message,url:currentFileURL,canonicalPath:currentCanonicalFilePath,generation:errorRegistry.scope.uuidString,allowNavigation:true);return}
+            if message.name == "readingJourney" {
+                _ = routeReadingJourneyBody(message.body, webView: message.webView)
+                return
+            }
             if message.name == "blockCopy" { blockCopyBridge.handle(message, generation: errorRegistry.scope.uuidString, enabled: appearancePreferences.showCopyButtons); return }
             if message.name == "errorFeedback" { errorRegistry.handle(message.body); return }
             if message.name == "logger", let body = message.body as? String {

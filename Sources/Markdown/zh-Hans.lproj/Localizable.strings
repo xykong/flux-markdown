@@ -781,6 +781,7 @@
 "Unlink Issue #%d?" = "解除关联 Issue #%d？";
 "This stops tracking replies for #%1$d on this report. You can link another Issue later or assign #%1$d to another report." = "这会停止追踪此报告中 #%1$d 的回复。你稍后可关联其他 Issue，或将 #%1$d 关联到另一份报告。";
 "Kept your existing fragment separately. Switch to %1$@ to view it, or choose %2$@." = "已单独保留现有片段。切换到“%1$@”可查看，或选择“%2$@”。";
+"Kept your existing fragment separately. Switch to %1$@ to view it." = "已单独保留现有片段。切换到“%1$@”可查看。";
 "A saved draft on disk differs from your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "磁盘上有一份已保存的草稿与此窗口中未保存的修改不同。请选择“处理草稿冲突…”以保留两者或选择其中一个版本。";
 "%d saved draft versions exist on disk alongside your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "磁盘上存在 %d 个已保存的草稿版本，且此窗口中有未保存的修改。请选择“处理草稿冲突…”以保留全部或选择其中一个版本。";
 "%d saved draft versions exist on disk. Choose Resolve Drafts… to keep both or select a version." = "磁盘上存在 %d 个已保存的草稿版本。请选择“处理草稿冲突…”以保留全部或选择其中一个版本。";

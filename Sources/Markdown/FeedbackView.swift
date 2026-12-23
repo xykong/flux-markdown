@@ -807,11 +807,24 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         notifyOpenMaterialsWindow()
     }
 
-    /// Applies the outcome of Clear Settings History without overwriting user-edited diagnostic notes (H7-15).
-    /// On failure, freezes a separate `history-clear` incident so the user can report the clear error
-    /// independently without touching their editable general draft (H12-27).
-    func applyClearSettingsHistoryResult(cleared: Bool, expectingIncidentID: UUID? = nil, regenerate: () -> Void) {
-        if let expectingIncidentID, trackingIncident.id != expectingIncidentID { return }
+    private var clearSettingsHistoryRequestID: UInt64 = 0
+
+    @discardableResult
+    func beginClearSettingsHistoryRequest() -> UInt64 {
+        clearSettingsHistoryRequestID &+= 1
+        return clearSettingsHistoryRequestID
+    }
+
+    /// Applies the outcome of Clear Settings History as a settings-level operation so switching
+    /// drafts (A -> B) while clearing never swallows a failure or overwrites edits in B (H7-15, H12-27, H21-08).
+    func applyClearSettingsHistoryResult(
+        cleared: Bool,
+        expectingIncidentID: UUID? = nil,
+        requestID: UInt64? = nil,
+        expectingDiagnosticsContentRevision: UInt64? = nil,
+        regenerate: () -> Void
+    ) {
+        if let requestID, requestID != clearSettingsHistoryRequestID { return }
         if !cleared {
             let incident = ErrorFeedback.capture(.general, reason: .operationFailed, stage: "history-clear")
             let failureDraft = IncidentDraft(incident)
@@ -821,10 +834,18 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             return
         }
         settingsHistoryClearFailure = nil
-        if hasUserEditedDiagnostics {
-            setManagedStatusKey("Settings history cleared. Your edited diagnostic text was preserved.")
+        let matchesOriginDraft = (expectingIncidentID == nil || trackingIncident.id == expectingIncidentID)
+        let matchesContentRevision = (expectingDiagnosticsContentRevision == nil || diagnosticsContentRevision == expectingDiagnosticsContentRevision)
+        if matchesOriginDraft && matchesContentRevision {
+            if hasUserEditedDiagnostics {
+                setManagedStatusKey("Settings history cleared. Your edited diagnostic text was preserved.")
+            } else {
+                regenerate()
+                setManagedStatusKey("Settings history cleared.")
+            }
         } else {
-            regenerate()
+            // Preserve the active draft's edited or switched diagnostics untouched while reporting
+            // that the settings-level history clear succeeded (H21-08).
             setManagedStatusKey("Settings history cleared.")
         }
     }
@@ -997,7 +1018,6 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         diagnostics = ""
         lastGeneratedDiagnostics = ""
         setManagedStatusKey(nil)
-        settingsHistoryClearFailure = nil
         discardFailuresByIncidentID.removeValue(forKey: oldID)
         hasInitializedDiagnostics = false
         userEditedDiagnostics = false
@@ -1296,7 +1316,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 combinedBody,
                                 supplement.markdown != nil,
                                 supplement.capturedMaterialEditRevision,
-                                supplement.hasSelectedResources || oldestHasSelectedResources
+                                supplement.hasSelectedResources
                             )
                         case .failure(let readErr):
                             DestinationPublicationQueue.shared.cancelTicket(pubTicket, outcome: .failed)
@@ -1772,14 +1792,28 @@ struct FeedbackView: View {
     private func performClearSettingsHistory() {
         let preference = AppearancePreference.shared
         let capturedID = draft.trackingIncident.id
+        let capturedContentRev = draft.diagnosticsContentRevision
+        let reqID = draft.beginClearSettingsHistoryRequest()
         if let history = preference.history {
             history.clearAsync(settings: preference.diagnosticSettings) { cleared in
                 Task { @MainActor in
-                    draft.applyClearSettingsHistoryResult(cleared: cleared, expectingIncidentID: capturedID, regenerate: refresh)
+                    draft.applyClearSettingsHistoryResult(
+                        cleared: cleared,
+                        expectingIncidentID: capturedID,
+                        requestID: reqID,
+                        expectingDiagnosticsContentRevision: capturedContentRev,
+                        regenerate: refresh
+                    )
                 }
             }
         } else {
-            draft.applyClearSettingsHistoryResult(cleared: false, expectingIncidentID: capturedID, regenerate: refresh)
+            draft.applyClearSettingsHistoryResult(
+                cleared: false,
+                expectingIncidentID: capturedID,
+                requestID: reqID,
+                expectingDiagnosticsContentRevision: capturedContentRev,
+                regenerate: refresh
+            )
         }
     }
 

@@ -387,10 +387,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
 
                 func evaluateAndReply(finalFollowUpSaved: Bool) {
-                    let hasUnresolvedSpillFailure = (Self.terminationMaterialSpillFlusherForTesting == nil && Self.terminationNeedsFlushOverrideForTesting == nil && Self.terminationNeedsMaterialSpillFlushOverrideForTesting == nil)
-                        ? MainActor.assumeIsolated { FeedbackMaterialWindow.hasUnresolvedSpillFailures }
+                    let hasUnresolvedSpillFailureOrProbe = (Self.terminationMaterialSpillFlusherForTesting == nil && Self.terminationNeedsFlushOverrideForTesting == nil && Self.terminationNeedsMaterialSpillFlushOverrideForTesting == nil)
+                        ? MainActor.assumeIsolated { FeedbackMaterialWindow.hasUnresolvedSpillFailures || FeedbackMaterialWindow.hasOpenWindowsWithPendingSpillProbe }
                         : false
-                    let effectiveSpillDone = spillDone && !hasUnresolvedSpillFailure
+                    let effectiveSpillDone = spillDone && !hasUnresolvedSpillFailureOrProbe
                     let pSaved = pResult.preferencesSaved
                     let hSaved = pResult.historySaved
                     if pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && effectiveSpillDone {

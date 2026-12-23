@@ -908,6 +908,7 @@ final class Round20HostAppTests: XCTestCase {
                 "schemaVersion": 2,
                 "transactionID": txID,
                 "transactionState": "active",
+                "editorsRestored": true,
                 "displayOrderChanged": false,
                 "userHasOrderedChanged": false,
                 "pluginElectionChanged": false
@@ -1140,6 +1141,8 @@ final class Round20HostAppTests: XCTestCase {
     // MARK: - H20-17: Fallback paste recovery message matches rendered picker & restore button titles in all 6 locales
 
     func testH20_17_FallbackPasteRecoveryNamesExactPickerAndRestoreTitlesInAllSixLocales() throws {
+        let priorDoc = isolation.rootDirectory.appendingPathComponent("prior-h20-17.md")
+        try "# Prior Document\n".write(to: priorDoc, atomically: true, encoding: .utf8)
         let missing = isolation.rootDirectory.appendingPathComponent("missing-h20-17.md")
         let incident = ErrorIncident(kind: .renderer, source: .app, stage: "display")
         let win = FeedbackMaterialWindow(IncidentDraft(incident))
@@ -1147,6 +1150,7 @@ final class Round20HostAppTests: XCTestCase {
         XCTAssertTrue(waitUntil { win.hasCompletedInitialSpillProbeForTesting })
 
         win.setEditorTextForTesting("# Existing Fragment\n")
+        win.applyChosenDocument(priorDoc)
         win.applyChosenDocument(missing)
         win.setEditorTextForTesting("# Pasted Fallback\n")
 

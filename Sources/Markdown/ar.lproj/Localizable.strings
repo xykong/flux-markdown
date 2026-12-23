@@ -776,6 +776,7 @@
 "Unlink Issue #%d?" = "هل تريد إلغاء ربط البلاغ #%d؟";
 "This stops tracking replies for #%1$d on this report. You can link another Issue later or assign #%1$d to another report." = "يوقف هذا تتبّع الردود للبلاغ #%1$d في هذا التقرير. يمكنك ربط بلاغ آخر لاحقاً أو تعيين #%1$d لتقرير آخر.";
 "Kept your existing fragment separately. Switch to %1$@ to view it, or choose %2$@." = "تم الاحتفاظ بالمقتطف السابق بشكل منفصل. بدّل إلى «%1$@» لعرضه، أو اختر «%2$@».";
+"Kept your existing fragment separately. Switch to %1$@ to view it." = "تم الاحتفاظ بالمقتطف السابق بشكل منفصل. بدّل إلى «%1$@» لعرضه.";
 "A saved draft on disk differs from your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "تختلف مسودة محفوظة على القرص عن تعديلاتك غير المحفوظة في هذه النافذة. اختر «حل تعارض المسودات…» للاحتفاظ بكليهما أو اختيار نسخة.";
 "%d saved draft versions exist on disk alongside your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "توجد %d نسخ مسودة محفوظة على القرص إلى جانب تعديلاتك غير المحفوظة في هذه النافذة. اختر «حل تعارض المسودات…» للاحتفاظ بالجميع أو اختيار نسخة.";
 "%d saved draft versions exist on disk. Choose Resolve Drafts… to keep both or select a version." = "توجد %d نسخ مسودة محفوظة على القرص. اختر «حل تعارض المسودات…» للاحتفاظ بالجميع أو اختيار نسخة.";
