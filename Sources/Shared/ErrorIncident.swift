@@ -64,7 +64,7 @@ enum FailureKind: String, Codable, CaseIterable {
 struct IncidentCode: Codable, Equatable {
     let domain: String
     let code: Int
-    static let domains: Set<String> = ["SUSparkleErrorDomain", NSCocoaErrorDomain, NSPOSIXErrorDomain, NSURLErrorDomain, NSOSStatusErrorDomain, "WKErrorDomain", "other"]
+    static let domains: Set<String> = ["SUSparkleErrorDomain", NSCocoaErrorDomain, NSPOSIXErrorDomain, NSURLErrorDomain, NSOSStatusErrorDomain, "WKErrorDomain", "com.xykong.Markdown.ExternalEditor", "other"]
 }
 struct IncidentStep: Codable {
     let kind: FailureKind

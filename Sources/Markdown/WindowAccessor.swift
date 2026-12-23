@@ -648,6 +648,8 @@ struct WindowAccessor: NSViewRepresentable {
         }
     }
     
+    static var startupPersistenceSettlementDelayForTesting: TimeInterval?
+
     class Coordinator: NSObject {
         enum StartupPhase {
             case restoring(targetFrame: CGRect)
@@ -663,8 +665,13 @@ struct WindowAccessor: NSViewRepresentable {
         var currentFileURL: URL?
         var onWindowAttachedCallback: ((NSWindow) -> Void)?
         var observers: [NSObjectProtocol] = []
+        private var pendingSettlementWorkItem: DispatchWorkItem?
         private var ownedFrameVersion: NSUUID?
         private var startupPhase: StartupPhase = .settled
+        internal var isStartupSettledForTesting: Bool {
+            if case .settled = startupPhase { return true }
+            return false
+        }
         private var isFullScreenTransitionInProgress = false
         private var lastScreenID: UInt32?
         private var frameBeforeScreenMove: CGRect?
@@ -681,6 +688,8 @@ struct WindowAccessor: NSViewRepresentable {
 
         func stopMonitoring() {
             attachmentEpoch &+= 1
+            pendingSettlementWorkItem?.cancel()
+            pendingSettlementWorkItem = nil
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers.removeAll()
             if let window {
@@ -798,7 +807,8 @@ struct WindowAccessor: NSViewRepresentable {
                 }
             })
 
-            settleStartupPersistenceGate(after: 1.0)
+            let settleDelay = WindowAccessor.startupPersistenceSettlementDelayForTesting ?? 1.0
+            settleStartupPersistenceGate(after: settleDelay, for: window, epoch: attachmentEpoch)
         }
 
         @MainActor
@@ -824,10 +834,19 @@ struct WindowAccessor: NSViewRepresentable {
             saveFrame()
         }
 
-        private func settleStartupPersistenceGate(after delay: TimeInterval) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                MainActor.assumeIsolated { self?.startupPhase = .settled }
+        private func settleStartupPersistenceGate(after delay: TimeInterval, for targetWindow: NSWindow, epoch: UInt64) {
+            pendingSettlementWorkItem?.cancel()
+            let workItem = DispatchWorkItem { [weak self, weak targetWindow] in
+                MainActor.assumeIsolated {
+                    guard let self, let targetWindow,
+                          self.window === targetWindow,
+                          self.attachmentEpoch == epoch else { return }
+                    self.pendingSettlementWorkItem = nil
+                    self.startupPhase = .settled
+                }
             }
+            pendingSettlementWorkItem = workItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.01, delay), execute: workItem)
         }
         
         @MainActor

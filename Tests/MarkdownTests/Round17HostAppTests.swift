@@ -196,9 +196,9 @@ final class Round17HostAppTests: XCTestCase {
             return .discardAndClose
         }
         let canCloseUnchanged = win1.windowShouldClose(try XCTUnwrap(win1.window))
-        XCTAssertTrue(canCloseUnchanged, "Closing unchanged adopted protected draft must reuse saved copy immediately")
+        XCTAssertFalse(canCloseUnchanged, "H24-11: Unchanged protected draft verifies backing file off-main before closing")
+        XCTAssertTrue(waitUntil { !win1.isSpillSaveInFlightForTesting && win1.isClosedForTesting })
         XCTAssertFalse(closePromptShown)
-        win1.window?.close()
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileA.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileB.path))
 

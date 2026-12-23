@@ -313,20 +313,42 @@ struct WelcomeView: View {
         var providerFailures: [(error: Error, url: URL?)] = []
         let timeoutSeconds = max(0.05, timeout)
 
-        for provider in fileProviders {
+        enum ItemSettlement {
+            case pending
+            case succeeded
+            case failed
+            case timedOut
+        }
+
+        // Pre-enter every item and schedule providers off the UI thread so a provider that stalls
+        // inside `loadDataRepresentation` before returning `Progress` can never block starting the
+        // remaining providers or registering `group.notify` (H24-33).
+        for _ in fileProviders {
             group.enter()
+        }
+        group.notify(queue: .main) {
+            completion(urls, providerFailures)
+        }
+
+        for provider in fileProviders {
             let itemLock = NSLock()
-            var settled = false
+            var settlement: ItemSettlement = .pending
             var timer: DispatchWorkItem?
             var progress: Progress?
 
-            func finishOnce(url: URL?, error: Error?) {
+            func finishOnce(url: URL?, error: Error?, timedOut: Bool = false) {
                 itemLock.lock()
-                guard !settled else {
+                guard settlement == .pending else {
                     itemLock.unlock()
                     return
                 }
-                settled = true
+                if timedOut {
+                    settlement = .timedOut
+                } else if url != nil {
+                    settlement = .succeeded
+                } else {
+                    settlement = .failed
+                }
                 let activeTimer = timer
                 timer = nil
                 itemLock.unlock()
@@ -345,8 +367,8 @@ struct WelcomeView: View {
             let timeoutWork = DispatchWorkItem {
                 // Settle the timed-out item and leave the DispatchGroup FIRST before cancelling the
                 // provider's `Progress` off the critical path so a slow or reentrant cancellation
-                // handler can neither stall the batch past its deadline nor overwrite the timeout (H22-12).
-                finishOnce(url: nil, error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+                // handler can neither stall the batch past its deadline nor overwrite the timeout (H22-12, H24-33).
+                finishOnce(url: nil, error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)), timedOut: true)
                 itemLock.lock()
                 let activeProgress = progress
                 itemLock.unlock()
@@ -383,25 +405,26 @@ struct WelcomeView: View {
                 }
             }
 
-            let loadProgress: Progress?
-            if let loader {
-                loadProgress = loader(provider, handleItem)
-            } else {
-                loadProgress = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
-                    handleItem(data as NSSecureCoding?, error)
+            DispatchQueue.global(qos: .userInitiated).async {
+                let loadProgress: Progress?
+                if let loader {
+                    loadProgress = loader(provider, handleItem)
+                } else {
+                    loadProgress = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) { data, error in
+                        handleItem(data as NSSecureCoding?, error)
+                    }
+                }
+                itemLock.lock()
+                let currentSettlement = settlement
+                progress = loadProgress
+                itemLock.unlock()
+                // Only cancel a late-bound Progress if the item actually timed out (never on synchronous success, H24-33).
+                if currentSettlement == .timedOut, let loadProgress {
+                    DispatchQueue.global(qos: .utility).async {
+                        loadProgress.cancel()
+                    }
                 }
             }
-            itemLock.lock()
-            let alreadySettled = settled
-            progress = loadProgress
-            itemLock.unlock()
-            if alreadySettled {
-                loadProgress?.cancel()
-            }
-        }
-
-        group.notify(queue: .main) {
-            completion(urls, providerFailures)
         }
     }
 

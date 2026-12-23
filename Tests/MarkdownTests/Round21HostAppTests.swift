@@ -286,9 +286,9 @@ final class Round21HostAppTests: XCTestCase {
         XCTAssertFalse(winB.windowShouldClose(winB.window!))
         XCTAssertTrue(waitUntil(timeout: 5.0) { !winB.isSpillSaveInFlightForTesting && bGotOversizedAlert })
 
-        // Close A unchanged -> `.alreadyPreserved` succeeds, and reopening A MUST reload bodyA byte-for-byte!
-        XCTAssertTrue(winA2.windowShouldClose(winA2.window!))
-        winA2.window?.close()
+        // Close A unchanged -> H24-11 verifies backing file off-main, closes cleanly, and reopening A reloads bodyA byte-for-byte!
+        XCTAssertFalse(winA2.windowShouldClose(winA2.window!))
+        XCTAssertTrue(waitUntil(timeout: 5.0) { !winA2.isSpillSaveInFlightForTesting && winA2.isClosedForTesting })
         let winA3 = FeedbackMaterialWindow(draftA)
         openedWindows.append(winA3.window!)
         XCTAssertTrue(waitUntil(timeout: 5.0) { winA3.hasCompletedInitialSpillProbeForTesting })
@@ -791,7 +791,9 @@ final class Round21HostAppTests: XCTestCase {
         }
 
         wait(for: [exited], timeout: 3.0)
-        XCTAssertEqual(exitCode, 0)
+        // H23-12 / H24-36: Full stdout pipe drops the mandatory stdout record so exit is 74
+        // (EX_IOERR) while writable stderr still delivers the TSV truncation warning intact!
+        XCTAssertEqual(exitCode, 74)
         Darwin.close(stderrPipe[1])
         stderrPipe[1] = -1
         XCTAssertEqual(stderrDone.wait(timeout: .now() + 2.0), .success)

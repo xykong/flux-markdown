@@ -813,3 +813,26 @@
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown 未能在限定时间内确认打开此报告。如果查看窗口未打开，请选中下方文本手动复制。";
 "Opened FluxMarkdown to review this report." = "已打开 FluxMarkdown 查看此报告。";
 "YAML front matter is too large to export completely. Open the source to reduce it before exporting." = "YAML Front Matter 过大，无法完整导出。请打开源文件缩减后再导出。";
+
+/* Round 24 Host App & CLI fixes */
+"Accept External Deletion" = "接受外部删除";
+"Another saved draft version appeared on disk. Both versions were kept; choose Resolve Drafts… to reconcile them." = "磁盘上出现了另一个已保存的草稿版本。两个版本均已保留；请选择“处理草稿…”进行合并或选择。";
+"Could not remove a saved report snapshot from disk. Keep this window open and try again." = "无法从磁盘删除已保存的报告快照。请保持此窗口打开并重试。";
+"Error: the current default Markdown handler cannot be serialized into a valid --editor-state snapshot." = "错误：当前默认的 Markdown 处理程序无法序列化为有效的 --editor-state 快照。";
+"Export Limited Preview…" = "导出受限预览…";
+"Export Limited TSV Preview?" = "导出受限 TSV 预览？";
+"Image analysis is still waiting on storage. View Source to read the in-memory text, or reload once storage responds." = "图片分析仍在等待存储响应。可切换到“查看源码”阅读内存中的文本，或等待存储恢复后重新加载。";
+"Previous file reads are still waiting on storage. Choose another file or wait for storage to respond, then try again." = "之前的文件读取仍在等待存储响应。请选择其他文件或等待存储恢复后重试。";
+"Removed superseded local draft files." = "已清理旧的本地草稿文件。";
+"Retry Cleanup" = "重试清理";
+"Run `FluxMarkdown --repair-quicklook` without `--editor-state` so FluxMarkdown preserves your current default editors directly." = "请在不带 `--editor-state` 的情况下运行 `FluxMarkdown --repair-quicklook`，由 FluxMarkdown 直接保留您当前的默认编辑器。";
+"Save Current Copy" = "保存当前副本";
+"Save Snapshot…" = "保存快照…";
+"Saved draft file was removed on disk" = "磁盘上的已保存草稿文件已被移除";
+"TSV completeness could not be verified; some rows or cells may be omitted from this export." = "无法验证此 TSV 导出内容的完整性，部分行或单元格可能会被省略。";
+"The previously saved draft file on disk is no longer present. Save your current copy, keep this window open, or accept the external deletion." = "此前保存在磁盘上的草稿文件已不存在。您可以保存当前副本、保持此窗口打开，或接受外部删除。";
+"The previously saved draft file on disk was removed. Your current edits remain open in this window." = "此前保存在磁盘上的草稿文件已被移除。您当前的编辑内容仍保留在此窗口中。";
+"The saved draft file on disk changed while this window was open. Choose Resolve Drafts… to keep both or select a version." = "此窗口打开期间，磁盘上的已保存草稿文件已发生变化。请选择“处理草稿…”以同时保留两个版本或选择其中一个版本。";
+"This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted." = "此 TSV 导出为受限预览（已达到行数、单元格数或 500 KB 上限），部分行或单元格将被省略。";
+"Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready." = "最新草稿已保存，但无法从磁盘删除旧的临时副本。准备好后可重试清理。";
+"Your previous usage statistics change could not be saved." = "上次的使用统计设置更改未能保存。";

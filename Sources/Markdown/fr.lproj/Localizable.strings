@@ -813,3 +813,26 @@
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown n’a pas confirmé l’ouverture de ce rapport à temps. Si la fenêtre d’examen ne s’est pas ouverte, sélectionnez le texte ci-dessous pour le copier manuellement.";
 "Opened FluxMarkdown to review this report." = "FluxMarkdown a été ouvert pour examiner ce rapport.";
 "YAML front matter is too large to export completely. Open the source to reduce it before exporting." = "L’en-tête YAML est trop volumineux pour être exporté complètement. Ouvrez le fichier source pour le réduire avant d’exporter.";
+
+/* Round 24 Host App & CLI fixes */
+"Accept External Deletion" = "Accepter la suppression externe";
+"Another saved draft version appeared on disk. Both versions were kept; choose Resolve Drafts… to reconcile them." = "Une autre version enregistrée du brouillon est apparue sur le disque. Les deux versions ont été conservées ; choisissez « Résoudre les brouillons… » pour les concilier.";
+"Could not remove a saved report snapshot from disk. Keep this window open and try again." = "Impossible de supprimer du disque un instantané de rapport enregistré. Gardez cette fenêtre ouverte et réessayez.";
+"Error: the current default Markdown handler cannot be serialized into a valid --editor-state snapshot." = "Erreur : le gestionnaire Markdown par défaut actuel ne peut pas être sérialisé dans un instantané --editor-state valide.";
+"Export Limited Preview…" = "Exporter l’aperçu limité…";
+"Export Limited TSV Preview?" = "Exporter l’aperçu TSV limité ?";
+"Image analysis is still waiting on storage. View Source to read the in-memory text, or reload once storage responds." = "L’analyse d’images attend toujours le stockage. Choisissez « Afficher la source » pour lire le texte en mémoire, ou rechargez dès que le stockage répond.";
+"Previous file reads are still waiting on storage. Choose another file or wait for storage to respond, then try again." = "Les lectures de fichiers précédentes attendent toujours le stockage. Choisissez un autre fichier ou attendez que le stockage réponde, puis réessayez.";
+"Removed superseded local draft files." = "Les anciens fichiers locaux de brouillon ont été supprimés.";
+"Retry Cleanup" = "Réessayer le nettoyage";
+"Run `FluxMarkdown --repair-quicklook` without `--editor-state` so FluxMarkdown preserves your current default editors directly." = "Exécutez `FluxMarkdown --repair-quicklook` sans `--editor-state` afin que FluxMarkdown conserve directement vos éditeurs par défaut actuels.";
+"Save Current Copy" = "Enregistrer la copie actuelle";
+"Save Snapshot…" = "Enregistrer l’instantané…";
+"Saved draft file was removed on disk" = "Le fichier de brouillon enregistré a été supprimé du disque";
+"TSV completeness could not be verified; some rows or cells may be omitted from this export." = "L’intégralité du fichier TSV n’a pas pu être vérifiée ; certaines lignes ou cellules peuvent être omises dans cet export.";
+"The previously saved draft file on disk is no longer present. Save your current copy, keep this window open, or accept the external deletion." = "Le fichier de brouillon précédemment enregistré sur le disque n’est plus présent. Enregistrez votre copie actuelle, gardez cette fenêtre ouverte ou acceptez la suppression externe.";
+"The previously saved draft file on disk was removed. Your current edits remain open in this window." = "Le fichier de brouillon précédemment enregistré sur le disque a été supprimé. Vos modifications actuelles restent ouvertes dans cette fenêtre.";
+"The saved draft file on disk changed while this window was open. Choose Resolve Drafts… to keep both or select a version." = "Le fichier de brouillon enregistré sur le disque a changé pendant que cette fenêtre était ouverte. Choisissez « Résoudre les brouillons… » pour conserver les deux versions ou en choisir une.";
+"This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted." = "Cet export TSV est un aperçu limité (limite de lignes, de cellules ou de 500 Ko atteinte) ; certaines lignes ou cellules seront omises.";
+"Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready." = "Votre dernier brouillon a été enregistré, mais une ancienne copie temporaire n’a pas pu être supprimée du disque. Réessayez le nettoyage dès que vous êtes prêt.";
+"Your previous usage statistics change could not be saved." = "Votre modification précédente des statistiques d’utilisation n’a pas pu être enregistrée.";

@@ -813,3 +813,26 @@
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown no confirmó a tiempo la apertura de este informe. Si no se abrió la ventana de revisión, seleccione el texto de abajo para copiarlo manualmente.";
 "Opened FluxMarkdown to review this report." = "Se abrió FluxMarkdown para revisar este informe.";
 "YAML front matter is too large to export completely. Open the source to reduce it before exporting." = "El bloque YAML inicial es demasiado grande para exportarlo por completo. Abra el origen para reducirlo antes de exportar.";
+
+/* Round 24 Host App & CLI fixes */
+"Accept External Deletion" = "Aceptar eliminación externa";
+"Another saved draft version appeared on disk. Both versions were kept; choose Resolve Drafts… to reconcile them." = "Apareció otra versión guardada del borrador en el disco. Se conservaron ambas versiones; elige «Resolver borradores…» para conciliarlas.";
+"Could not remove a saved report snapshot from disk. Keep this window open and try again." = "No se pudo eliminar del disco una instantánea guardada del informe. Mantén esta ventana abierta e inténtalo de nuevo.";
+"Error: the current default Markdown handler cannot be serialized into a valid --editor-state snapshot." = "Error: el controlador predeterminado actual de Markdown no se puede serializar en una instantánea --editor-state válida.";
+"Export Limited Preview…" = "Exportar vista previa limitada…";
+"Export Limited TSV Preview?" = "¿Exportar vista previa limitada de TSV?";
+"Image analysis is still waiting on storage. View Source to read the in-memory text, or reload once storage responds." = "El análisis de imágenes sigue esperando al almacenamiento. Usa «Ver código fuente» para leer el texto en memoria o recarga cuando responda el almacenamiento.";
+"Previous file reads are still waiting on storage. Choose another file or wait for storage to respond, then try again." = "Las lecturas de archivos anteriores siguen esperando al almacenamiento. Elige otro archivo o espera a que responda el almacenamiento e inténtalo de nuevo.";
+"Removed superseded local draft files." = "Se eliminaron los archivos locales de borrador reemplazados.";
+"Retry Cleanup" = "Reintentar limpieza";
+"Run `FluxMarkdown --repair-quicklook` without `--editor-state` so FluxMarkdown preserves your current default editors directly." = "Ejecuta `FluxMarkdown --repair-quicklook` sin `--editor-state` para que FluxMarkdown conserve directamente tus editores predeterminados actuales.";
+"Save Current Copy" = "Guardar copia actual";
+"Save Snapshot…" = "Guardar instantánea…";
+"Saved draft file was removed on disk" = "El archivo de borrador guardado se eliminó del disco";
+"TSV completeness could not be verified; some rows or cells may be omitted from this export." = "No se pudo verificar la integridad del TSV; es posible que se omitan algunas filas o celdas en esta exportación.";
+"The previously saved draft file on disk is no longer present. Save your current copy, keep this window open, or accept the external deletion." = "El archivo de borrador guardado anteriormente en el disco ya no está presente. Guarda tu copia actual, mantén esta ventana abierta o acepta la eliminación externa.";
+"The previously saved draft file on disk was removed. Your current edits remain open in this window." = "Se eliminó el archivo de borrador guardado anteriormente en el disco. Tus ediciones actuales siguen abiertas en esta ventana.";
+"The saved draft file on disk changed while this window was open. Choose Resolve Drafts… to keep both or select a version." = "El archivo de borrador guardado en el disco cambió mientras esta ventana estaba abierta. Elige «Resolver borradores…» para conservar ambas versiones o seleccionar una.";
+"This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted." = "Esta exportación TSV es una vista previa limitada (se alcanzó el límite de filas, celdas o 500 KB); se omitirán algunas filas o celdas.";
+"Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready." = "Se guardó tu último borrador, pero no se pudo eliminar del disco una copia temporal anterior. Reintenta la limpieza cuando quieras.";
+"Your previous usage statistics change could not be saved." = "No se pudo guardar tu cambio anterior de estadísticas de uso.";

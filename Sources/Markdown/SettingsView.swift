@@ -798,9 +798,60 @@ private struct PreferenceSaveFailureBanner: View {
     }
 }
 
+/// Persistent coordinator that outlives the Appearance Settings tab so an in-flight usage
+/// statistics write failure still surfaces its recovery alert and retains retry state even if
+/// the user switched tabs or closed the tab view before the write finished (H24-29).
+@MainActor
+final class UsageTelemetryWriteCoordinator: ObservableObject {
+    static let shared = UsageTelemetryWriteCoordinator()
+
+    struct FailedWriteState: Equatable {
+        let requestedEnabled: Bool
+        let failureCount: Int
+    }
+
+    @Published private(set) var inFlightRequestedByKey: [ObjectIdentifier: Bool] = [:]
+    @Published private(set) var failedWriteByKey: [ObjectIdentifier: FailedWriteState] = [:]
+
+    func isUpdating(for telemetry: UsageTelemetry) -> Bool {
+        inFlightRequestedByKey[ObjectIdentifier(telemetry)] != nil
+    }
+
+    func failedWrite(for telemetry: UsageTelemetry) -> FailedWriteState? {
+        failedWriteByKey[ObjectIdentifier(telemetry)]
+    }
+
+    func beginWrite(requestedEnabled: Bool, for telemetry: UsageTelemetry) -> Bool {
+        let key = ObjectIdentifier(telemetry)
+        guard inFlightRequestedByKey[key] == nil else { return false }
+        inFlightRequestedByKey[key] = requestedEnabled
+        return true
+    }
+
+    func finishWrite(requestedEnabled: Bool, saved: Bool, for telemetry: UsageTelemetry) {
+        let key = ObjectIdentifier(telemetry)
+        inFlightRequestedByKey.removeValue(forKey: key)
+        if saved {
+            failedWriteByKey.removeValue(forKey: key)
+        } else {
+            let prev = failedWriteByKey[key]?.failureCount ?? 0
+            failedWriteByKey[key] = FailedWriteState(requestedEnabled: requestedEnabled, failureCount: prev + 1)
+        }
+    }
+
+    func clearFailedWrite(for telemetry: UsageTelemetry) {
+        failedWriteByKey.removeValue(forKey: ObjectIdentifier(telemetry))
+    }
+
+    func resetForTesting() {
+        inFlightRequestedByKey.removeAll()
+        failedWriteByKey.removeAll()
+    }
+}
+
 /// Versioned state coordinator for `UsageTelemetrySetting` so out-of-order availability reads
 /// can never revert a newer write or clear a current unavailable incident, and the control stays
-/// busy through the confirming post-write readback (H22-62).
+/// busy through the confirming post-write readback (H22-62, H24-29).
 @MainActor
 final class UsageTelemetrySettingController: ObservableObject {
     @Published private(set) var loadState: UsageTelemetrySetting.LoadState
@@ -811,7 +862,10 @@ final class UsageTelemetrySettingController: ObservableObject {
             unavailableDraft?.includeDiagnostics = includeUnavailableDiagnostics
         }
     }
+    @Published private(set) var lastFailedWrite: UsageTelemetryWriteCoordinator.FailedWriteState?
 
+    private let telemetry: UsageTelemetry
+    private let writeCoordinator: UsageTelemetryWriteCoordinator
     private let readAvailability: (@escaping (UsageTelemetry.AvailabilityState) -> Void) -> Void
     private let writeEnabled: (Bool, @escaping (Bool) -> Void) -> Void
     private let presentFailure: (Bool, @escaping () -> Void) -> Void
@@ -824,12 +878,17 @@ final class UsageTelemetrySettingController: ObservableObject {
     init(
         telemetry: UsageTelemetry = .shared,
         initialLoadState: UsageTelemetrySetting.LoadState = .loading,
+        writeCoordinator: UsageTelemetryWriteCoordinator? = nil,
         readAvailability: ((@escaping (UsageTelemetry.AvailabilityState) -> Void) -> Void)? = nil,
         writeEnabled: ((Bool, @escaping (Bool) -> Void) -> Void)? = nil,
         presentFailure: ((Bool, @escaping () -> Void) -> Void)? = nil,
         onRenderedStateChanged: ((UsageTelemetrySetting.RenderedControlState) -> Void)? = nil
     ) {
+        self.telemetry = telemetry
+        self.writeCoordinator = writeCoordinator ?? .shared
         self.loadState = initialLoadState
+        self.isUpdating = self.writeCoordinator.isUpdating(for: telemetry)
+        self.lastFailedWrite = self.writeCoordinator.failedWrite(for: telemetry)
         self.readAvailability = readAvailability ?? { cb in telemetry.readAvailabilityStateAsync(completion: cb) }
         self.writeEnabled = writeEnabled ?? { val, cb in telemetry.setEnabledAsync(val, completion: cb) }
         self.presentFailure = presentFailure ?? { requested, onSuccess in
@@ -911,6 +970,7 @@ final class UsageTelemetrySettingController: ObservableObject {
 
     func applyEnabled(_ newValue: Bool) {
         guard !isUpdating else { return }
+        guard writeCoordinator.beginWrite(requestedEnabled: newValue, for: telemetry) else { return }
         isUpdating = true
         refreshPendingAfterUpdate = false
         // Invalidate ALL in-flight pre-write reads before starting the write so a late earlier
@@ -919,23 +979,37 @@ final class UsageTelemetrySettingController: ObservableObject {
         minAcceptedReadSequence = readSequence + 1
         confirmingWriteReadSequence = nil
         onRenderedStateChanged?(renderedState)
+        // Capture coordinator, telemetry, and failure presenter independently of the transient
+        // view controller so switching Settings tabs mid-write never silently drops failure recovery (H24-29).
+        let coordinator = self.writeCoordinator
+        let targetTelemetry = self.telemetry
+        let failurePresenter = self.presentFailure
         writeEnabled(newValue) { [weak self] saved in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                coordinator.finishWrite(requestedEnabled: newValue, saved: saved, for: targetTelemetry)
                 if saved {
+                    guard let self else { return }
+                    self.lastFailedWrite = nil
                     // Keep `isUpdating == true` through the authoritative confirming readback so
                     // the switch cannot accept repeated changes against stale UI state (H22-62).
                     self.refreshAvailability(completingWrite: true)
                 } else {
-                    let hadPendingRefresh = self.refreshPendingAfterUpdate
-                    self.refreshPendingAfterUpdate = false
-                    self.isUpdating = false
-                    self.onRenderedStateChanged?(self.renderedState)
-                    if hadPendingRefresh {
-                        self.refreshAvailability()
+                    if let self {
+                        let hadPendingRefresh = self.refreshPendingAfterUpdate
+                        self.refreshPendingAfterUpdate = false
+                        self.isUpdating = false
+                        self.lastFailedWrite = coordinator.failedWrite(for: targetTelemetry)
+                        self.onRenderedStateChanged?(self.renderedState)
+                        if hadPendingRefresh {
+                            self.refreshAvailability()
+                        }
                     }
-                    self.presentFailure(newValue) { [weak self] in
-                        self?.refreshAvailability()
+                    failurePresenter(newValue) { [weak self] in
+                        Task { @MainActor [weak self] in
+                            coordinator.clearFailedWrite(for: targetTelemetry)
+                            self?.lastFailedWrite = nil
+                            self?.refreshAvailability()
+                        }
                     }
                 }
             }
@@ -1079,6 +1153,19 @@ struct UsageTelemetrySetting: View {
                     }))
                 .accessibilityIdentifier(toggleID)
                 .disabled(!isEnabledFlag)
+            }
+            if let failedWrite = controller.lastFailedWrite {
+                HStack(spacing: 8) {
+                    Text(NSLocalizedString("Your previous usage statistics change could not be saved.", comment: "Unresolved telemetry write failure"))
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button(NSLocalizedString("Try Again", comment: "Retry failed telemetry preference change")) {
+                        applyEnabled(failedWrite.requestedEnabled)
+                    }
+                    .controlSize(.small)
+                    .disabled(controller.isUpdating)
+                }
             }
             Text(NSLocalizedString("Share a random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. Uploads occur at most hourly while in use.", comment: "Telemetry disclosure"))
                 .font(.caption).foregroundColor(.secondary)

@@ -808,3 +808,26 @@
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "لم يؤكّد FluxMarkdown فتح هذا التقرير في الوقت المحدّد. إذا لم تُفتح نافذة المراجعة، فحدّد النص أدناه لنسخه يدويًا.";
 "Opened FluxMarkdown to review this report." = "تم فتح FluxMarkdown لمراجعة هذا التقرير.";
 "YAML front matter is too large to export completely. Open the source to reduce it before exporting." = "مقدّمة YAML كبيرة جدًا بحيث لا يمكن تصديرها بالكامل. افتح المصدر لتقليصها قبل التصدير.";
+
+/* Round 24 Host App & CLI fixes */
+"Accept External Deletion" = "قبول الحذف الخارجي";
+"Another saved draft version appeared on disk. Both versions were kept; choose Resolve Drafts… to reconcile them." = "ظهرت نسخة مسودة محفوظة أخرى على القرص. تم الاحتفاظ بكلتا النسختين؛ اختر «معالجة المسودات…» للتوفيق بينهما.";
+"Could not remove a saved report snapshot from disk. Keep this window open and try again." = "تعذر حذف لقطة تقرير محفوظة من القرص. أبقِ هذه النافذة مفتوحة وأعد المحاولة.";
+"Error: the current default Markdown handler cannot be serialized into a valid --editor-state snapshot." = "خطأ: تعذر تسلسل معالج Markdown الافتراضي الحالي في لقطة --editor-state صالحة.";
+"Export Limited Preview…" = "تصدير المعاينة المحدودة…";
+"Export Limited TSV Preview?" = "تصدير معاينة TSV محدودة؟";
+"Image analysis is still waiting on storage. View Source to read the in-memory text, or reload once storage responds." = "لا يزال تحليل الصور بانتظار استجابة وحدة التخزين. اختر «عرض المصدر» لقراءة النص الموجود في الذاكرة، أو أعد التحميل فور استجابة التخزين.";
+"Previous file reads are still waiting on storage. Choose another file or wait for storage to respond, then try again." = "لا تزال عمليات قراءة الملفات السابقة بانتظار استجابة وحدة التخزين. اختر ملفًا آخر أو انتظر حتى يستجيب التخزين ثم أعد المحاولة.";
+"Removed superseded local draft files." = "تمت إزالة ملفات المسودة المحلية القديمة.";
+"Retry Cleanup" = "إعادة محاولة التنظيف";
+"Run `FluxMarkdown --repair-quicklook` without `--editor-state` so FluxMarkdown preserves your current default editors directly." = "شغّل `FluxMarkdown --repair-quicklook` بدون `--editor-state` حتى يحتفظ FluxMarkdown بمحرراتك الافتراضية الحالية مباشرة.";
+"Save Current Copy" = "حفظ النسخة الحالية";
+"Save Snapshot…" = "حفظ اللقطة…";
+"Saved draft file was removed on disk" = "تمت إزالة ملف المسودة المحفوظ من القرص";
+"TSV completeness could not be verified; some rows or cells may be omitted from this export." = "تعذر التحقق من اكتمال ملف TSV؛ قد يتم حذف بعض الصفوف أو الخلايا من هذا التصدير.";
+"The previously saved draft file on disk is no longer present. Save your current copy, keep this window open, or accept the external deletion." = "لم يعد ملف المسودة المحفوظ سابقًا على القرص موجودًا. احفظ نسختك الحالية، أو أبقِ هذه النافذة مفتوحة، أو اقبل الحذف الخارجي.";
+"The previously saved draft file on disk was removed. Your current edits remain open in this window." = "تمت إزالة ملف المسودة المحفوظ سابقًا على القرص. لا تزال تعديلاتك الحالية مفتوحة في هذه النافذة.";
+"The saved draft file on disk changed while this window was open. Choose Resolve Drafts… to keep both or select a version." = "تغيّر ملف المسودة المحفوظ على القرص أثناء فتح هذه النافذة. اختر «معالجة المسودات…» للاحتفاظ بكلتا النسختين أو اختيار إحداهما.";
+"This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted." = "تصدير TSV هذا عبارة عن معاينة محدودة (تم بلوغ حد الصفوف أو الخلايا أو 500 كيلوبايت)؛ سيتم حذف بعض الصفوف أو الخلايا.";
+"Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready." = "تم حفظ أحدث مسودة لديك، ولكن تعذر حذف نسخة مؤقتة أقدم من القرص. أعد محاولة التنظيف عندما تكون جاهزًا.";
+"Your previous usage statistics change could not be saved." = "تعذر حفظ التغيير السابق في إحصاءات الاستخدام.";

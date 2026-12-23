@@ -26,6 +26,10 @@ final class PromotionAttributionController {
     var nowProviderForTesting: (() -> Date)?
     var unavailableAvailabilityPresenterForTesting: ((PromotionClaimRequest, @escaping () -> Void) -> Void)?
     var confirmationHookForTesting: ((PromotionClaimRequest, String) -> Void)?
+    /// Optional test seam simulating user confirmation modal return (so clock advance during the
+    /// open dialog can be verified without blocking on a real modal alert, H24-43).
+    var confirmationModalRunnerForTesting: ((PromotionClaimRequest, String) -> Bool)?
+    var redeemExecutorForTesting: ((PromotionClaimRequest, String) -> Void)?
     private init() {
         let handleSettingsChange: (Notification) -> Void = { [weak self] _ in
             guard let self else { return }
@@ -93,6 +97,11 @@ final class PromotionAttributionController {
         }
         lookup { [weak self] availability in
             guard let self, self.generation == generation else { return }
+            let afterLookupNow = (self.nowProviderForTesting ?? Date.init)()
+            if afterLookupNow.timeIntervalSince(request.receivedAt) >= 600 {
+                self.showFailure(.expired, retry: nil)
+                return
+            }
             switch availability {
             case .disabled:
                 let alert = NSAlert(); alert.messageText = ErrorFeedback.text("Usage Statistics Are Off")
@@ -125,20 +134,40 @@ final class PromotionAttributionController {
                     hook(request, installation)
                     return
                 }
-                let alert = NSAlert(); self.confirmation = alert
-                alert.messageText = ErrorFeedback.text("Share This Promotion Source?")
-                alert.informativeText = ErrorFeedback.text("Link this promotion to your random installation identifier to help measure its effectiveness. No document information is sent. This is optional and does not count as reading activity.")
-                alert.addButton(withTitle: ErrorFeedback.text("Share Source"))
-                alert.addButton(withTitle: ErrorFeedback.text("Not Now"))
-                NSApp.activate(ignoringOtherApps: true)
-                let response = alert.runModal(); self.confirmation = nil
-                guard response == .alertFirstButtonReturn, self.generation == generation else { return }
+                let confirmed: Bool
+                if let modalRunner = self.confirmationModalRunnerForTesting {
+                    confirmed = modalRunner(request, installation)
+                } else {
+                    let alert = NSAlert(); self.confirmation = alert
+                    alert.messageText = ErrorFeedback.text("Share This Promotion Source?")
+                    alert.informativeText = ErrorFeedback.text("Link this promotion to your random installation identifier to help measure its effectiveness. No document information is sent. This is optional and does not count as reading activity.")
+                    alert.addButton(withTitle: ErrorFeedback.text("Share Source"))
+                    alert.addButton(withTitle: ErrorFeedback.text("Not Now"))
+                    NSApp.activate(ignoringOtherApps: true)
+                    let response = alert.runModal(); self.confirmation = nil
+                    confirmed = (response == .alertFirstButtonReturn)
+                }
+                guard confirmed, self.generation == generation else { return }
+                let afterConfirmNow = (self.nowProviderForTesting ?? Date.init)()
+                if afterConfirmNow.timeIntervalSince(request.receivedAt) >= 600 {
+                    self.showFailure(.expired, retry: nil)
+                    return
+                }
                 self.send(request, installation: installation, generation: generation)
             }
         }
     }
     private func send(_ request: PromotionClaimRequest, installation: String, generation: UUID) {
         guard self.generation==generation else{return}
+        let now = (nowProviderForTesting ?? Date.init)()
+        if now.timeIntervalSince(request.receivedAt) >= 600 {
+            showFailure(.expired, retry: nil)
+            return
+        }
+        if let executor = redeemExecutorForTesting {
+            executor(request, installation)
+            return
+        }
         client.redeem(request,installationID:installation){[weak self] result in
             guard let self,self.generation==generation else{return}
             switch result {
@@ -148,8 +177,9 @@ final class PromotionAttributionController {
                 alert.addButton(withTitle:ErrorFeedback.text("Close"));alert.runModal()
             case .failure(let error):
                 if [.cancelled, .disabled, .identityChanged].contains(error) { return }
-                // Preserve the original claimID and offer bounded retry on transient telemetry lock timeouts (.unavailable) too (H10-52).
-                let retry: (() -> Void)? = [.network, .service, .unavailable].contains(error) && Date().timeIntervalSince(request.receivedAt) < 600
+                // Preserve the original claimID and offer bounded retry on transient telemetry lock timeouts (.unavailable) too (H10-52, H24-43).
+                let failNow = (self.nowProviderForTesting ?? Date.init)()
+                let retry: (() -> Void)? = [.network, .service, .unavailable].contains(error) && failNow.timeIntervalSince(request.receivedAt) < 600
                     ? { [weak self] in self?.send(request, installation: installation, generation: generation) }
                     : nil
                 self.showFailure(error, retry: retry)
@@ -195,8 +225,16 @@ final class PromotionAttributionController {
     ) {
         if case .failure(let error) = result {
             if [.cancelled, .disabled, .identityChanged].contains(error) { return }
-            let retry: (() -> Void)? = [.network, .service, .unavailable].contains(error) && Date().timeIntervalSince(request.receivedAt) < 600
-                ? { retryAction(request) }
+            let now = (nowProviderForTesting ?? Date.init)()
+            let retry: (() -> Void)? = [.network, .service, .unavailable].contains(error) && now.timeIntervalSince(request.receivedAt) < 600
+                ? { [weak self] in
+                    let retryNow = (self?.nowProviderForTesting ?? Date.init)()
+                    if retryNow.timeIntervalSince(request.receivedAt) >= 600 {
+                        self?.showFailure(.expired, retry: nil)
+                    } else {
+                        retryAction(request)
+                    }
+                }
                 : nil
             showFailure(error, retry: retry)
         }

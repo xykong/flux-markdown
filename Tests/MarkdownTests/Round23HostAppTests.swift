@@ -1509,7 +1509,18 @@ final class Round23HostAppTests: XCTestCase {
         let updatedEntry2 = try XCTUnwrap(store.failedReportSaves.first(where: { $0.id == entry2.id }))
         XCTAssertEqual(updatedEntry2.lastRetryErrorKey, "Could not read the saved report snapshot from local storage.",
                        "H23-18: Failed local spill read must not show circular copy/save advice")
-        XCTAssertFalse(store.copyFailedReportSnapshot(entry2.id, using: { _ in XCTFail("Truncated spill must not copy"); return true }))
+        let copyTruncExp = expectation(description: "truncated copy rejected asynchronously off-main")
+        var copyTruncOK: Bool?
+        _ = store.copyFailedReportSnapshot(
+            entry2.id,
+            using: { _ in XCTFail("Truncated spill must not copy"); return true },
+            completion: { ok in
+                copyTruncOK = ok
+                copyTruncExp.fulfill()
+            }
+        )
+        wait(for: [copyTruncExp], timeout: 3.0)
+        XCTAssertEqual(copyTruncOK, false)
         let updatedAfterCopy = try XCTUnwrap(store.failedReportSaves.first(where: { $0.id == entry2.id }))
         XCTAssertEqual(updatedAfterCopy.lastRetryErrorKey, "Could not read the saved report snapshot from local storage.")
     }

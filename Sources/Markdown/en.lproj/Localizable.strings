@@ -813,3 +813,26 @@
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually.";
 "Opened FluxMarkdown to review this report." = "Opened FluxMarkdown to review this report.";
 "YAML front matter is too large to export completely. Open the source to reduce it before exporting." = "YAML front matter is too large to export completely. Open the source to reduce it before exporting.";
+
+/* Round 24 Host App & CLI fixes */
+"Accept External Deletion" = "Accept External Deletion";
+"Another saved draft version appeared on disk. Both versions were kept; choose Resolve Drafts… to reconcile them." = "Another saved draft version appeared on disk. Both versions were kept; choose Resolve Drafts… to reconcile them.";
+"Could not remove a saved report snapshot from disk. Keep this window open and try again." = "Could not remove a saved report snapshot from disk. Keep this window open and try again.";
+"Error: the current default Markdown handler cannot be serialized into a valid --editor-state snapshot." = "Error: the current default Markdown handler cannot be serialized into a valid --editor-state snapshot.";
+"Export Limited Preview…" = "Export Limited Preview…";
+"Export Limited TSV Preview?" = "Export Limited TSV Preview?";
+"Image analysis is still waiting on storage. View Source to read the in-memory text, or reload once storage responds." = "Image analysis is still waiting on storage. View Source to read the in-memory text, or reload once storage responds.";
+"Previous file reads are still waiting on storage. Choose another file or wait for storage to respond, then try again." = "Previous file reads are still waiting on storage. Choose another file or wait for storage to respond, then try again.";
+"Removed superseded local draft files." = "Removed superseded local draft files.";
+"Retry Cleanup" = "Retry Cleanup";
+"Run `FluxMarkdown --repair-quicklook` without `--editor-state` so FluxMarkdown preserves your current default editors directly." = "Run `FluxMarkdown --repair-quicklook` without `--editor-state` so FluxMarkdown preserves your current default editors directly.";
+"Save Current Copy" = "Save Current Copy";
+"Save Snapshot…" = "Save Snapshot…";
+"Saved draft file was removed on disk" = "Saved draft file was removed on disk";
+"TSV completeness could not be verified; some rows or cells may be omitted from this export." = "TSV completeness could not be verified; some rows or cells may be omitted from this export.";
+"The previously saved draft file on disk is no longer present. Save your current copy, keep this window open, or accept the external deletion." = "The previously saved draft file on disk is no longer present. Save your current copy, keep this window open, or accept the external deletion.";
+"The previously saved draft file on disk was removed. Your current edits remain open in this window." = "The previously saved draft file on disk was removed. Your current edits remain open in this window.";
+"The saved draft file on disk changed while this window was open. Choose Resolve Drafts… to keep both or select a version." = "The saved draft file on disk changed while this window was open. Choose Resolve Drafts… to keep both or select a version.";
+"This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted." = "This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted.";
+"Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready." = "Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready.";
+"Your previous usage statistics change could not be saved." = "Your previous usage statistics change could not be saved.";

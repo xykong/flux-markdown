@@ -28,9 +28,20 @@ case .invalid(let message, let mode):
     exit(2)
 
 case .defaultMDState:
-    let data = try JSONSerialization.data(withJSONObject: QuickLookRegistration.editorState(), options: [.sortedKeys])
-    let delivered = CLITerminalIO.writeBounded(data, to: STDOUT_FILENO)
-    exit(delivered ? 0 : 1)
+    let lang = AppearancePreference.readOnlyUILanguage()
+    switch QuickLookRegistration.captureValidatedEditorState() {
+    case .valid(let state):
+        let data = try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
+        let delivered = CLITerminalIO.writeBounded(data, to: STDOUT_FILENO)
+        exit(delivered ? 0 : 1)
+    case .unrepresentable(let invalidTypes):
+        let errText = CLIErrorGuidance.formatUnrepresentableEditorState(
+            invalidTypes: invalidTypes,
+            languagePreference: lang
+        )
+        _ = CLITerminalIO.writeBounded(Data(errText.utf8), to: STDERR_FILENO)
+        exit(2)
+    }
 
 case .repairQuickLook(let editorStateJSON):
     let lang = AppearancePreference.readOnlyUILanguage()

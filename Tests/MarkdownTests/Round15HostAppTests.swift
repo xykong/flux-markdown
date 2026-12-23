@@ -490,14 +490,13 @@ final class Round15HostAppTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: secondaryURL.path))
 
         // Restore normal reads, reopen, and close WITHOUT editing or choosing a winner ->
-        // H17-02: unchanged close reuses the already-saved protected draft immediately (no 3rd copy!)
-        // and BOTH sentinels survive intact on disk!
+        // H17-02 / H24-11: unchanged close verifies the protected backing copy off-main and
+        // closes cleanly without writing a 3rd copy; BOTH sentinels survive intact on disk!
         FeedbackMaterialWindow.spillFileReaderForTesting = nil
         let w3 = FeedbackMaterialWindow(draft)
         XCTAssertTrue(waitUntil(timeout: 3.0) { !w3.isSpillRestoreInFlightForTesting })
         XCTAssertTrue(w3.hasSpillConflictForTesting, "Opening two readable spill files must surface conflict")
-        XCTAssertTrue(w3.windowShouldClose(w3.window!), "Unchanged protected draft reuses saved disk copy on close")
-        w3.window?.close()
+        XCTAssertFalse(w3.windowShouldClose(w3.window!), "H24-11: Unchanged protected draft verifies backing file off-main before closing")
         XCTAssertTrue(waitUntil(timeout: 3.0) { !w3.isSpillSaveInFlightForTesting && w3.isClosedForTesting })
 
         let primaryText = try String(contentsOf: primaryURL, encoding: .utf8)

@@ -1141,10 +1141,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         // obsolete missing-record warning & refresh-only recovery action!
                         keysToRemove.append(key)
                     }
-                } else if fromExplicitRefresh && failure.primaryAction == .refreshAttachments {
-                    // H22-59: A rescan confirmed local absence. Never infer remote deletion from
-                    // local absence; keep the honest unconfirmed remote-status warning while
-                    // replacing the refresh-only action with Open GitHub Issues!
+                } else if fromExplicitRefresh && (failure.primaryAction == .refreshAttachments || failure.primaryAction == .retryDeleteAttachment) {
+                    // H22-59, H24-23: A rescan confirmed local absence (including after an earlier
+                    // pendingConfirmation/retryDeleteAttachment failure). Never infer remote deletion
+                    // from local absence; keep an honest unresolved-remote warning while transitioning
+                    // away from a dead Refresh/Delete loop to Open GitHub Issues!
                     keysToUpdateToUnresolvedRemote.append((key, failure))
                 }
             case .attachmentReview(let incidentID, let jobKey):
@@ -1164,11 +1165,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             clearStatus(for: key)
         }
         for (key, existing) in keysToUpdateToUnresolvedRemote {
+            let unresolvedMessageKey = existing.primaryAction == .retryDeleteAttachment
+                ? "Local attachment record was already missing. Remote upload status could not be confirmed."
+                : existing.messageKey
             scopedFailures[key] = FollowUpFailure(
                 key: existing.key,
                 incident: existing.incident,
-                messageKey: existing.messageKey,
-                messageArgs: existing.messageArgs,
+                messageKey: unresolvedMessageKey,
+                messageArgs: existing.primaryAction == .retryDeleteAttachment ? [] : existing.messageArgs,
                 recoveryTitle: "Open GitHub Issues",
                 primaryAction: .openGitHubIssuesPage
             )
@@ -1229,6 +1233,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.recordDurableSnapshotBaseline(loaded)
                     }
                     self.clearFailure(for: .historyLoad)
+                }
+                // H24-25: If the user disabled reply checks while initial history was still loading
+                // off-main, reconcile and retire any existing notifications for newly loaded issues.
+                if !self.effectiveEnabled {
+                    let loadedIssueNumbers = Set(
+                        self.state.reports.compactMap(\.issue?.number)
+                        + self.state.unread.map(\.issue.number)
+                        + Array(self.activeNotificationOwnerByIssue.keys)
+                    )
+                    for issueNum in loadedIssueNumbers.sorted() {
+                        self.retireIssueNotification(issueNumber: issueNum)
+                    }
                 }
                 NSApp?.dockTile.badgeLabel = self.unreadCount > 0 ? String(self.unreadCount) : nil
                 // Replay any notification clicks queued during startup initial load, surfacing
@@ -2259,8 +2275,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             persistRevision &+= 1
             persistAsync()
             // Only this activated comment is acknowledged. Dismissing a banner never calls this path.
-            // Retire both pending and delivered notifications when no unread replies remain for this Issue (H6-20, H22-57).
-            retireIssueNotificationIfNoUnread(issueNumber: item.issue.number)
+            // Retire the notification when its recorded owner is acknowledged (preserving a newer
+            // owner) or when no unread replies remain for this Issue (H6-20, H22-57, H24-40).
+            if activeNotificationOwnerByIssue[item.issue.number]?.replyID == item.id {
+                retireIssueNotification(issueNumber: item.issue.number)
+            } else {
+                retireIssueNotificationIfNoUnread(issueNumber: item.issue.number)
+            }
             notifyNewReplies()
             return true
         } else {
@@ -2510,6 +2531,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let expectedKey = job.key
         let incidentID = job.incident.id
         let target = AttachmentJobTarget(incidentID: incidentID, key: expectedKey)
+        let deletingKey = Self.attachmentDeletingKey(incidentID: incidentID, key: expectedKey)
+        // H24-24: Block starting a review while this exact `(incidentID, expectedKey)` is actively
+        // being deleted or has already been confirmed deleted.
+        guard !deletingAttachmentKeys.contains(deletingKey),
+              !confirmedDeletedTargets.contains(target) else {
+            completion?(.superseded)
+            return
+        }
         reviewSequence &+= 1
         let capturedReviewSeq = reviewSequence
         activeReviewTokenByTarget[target] = capturedReviewSeq
@@ -2603,6 +2632,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     }
                     guard let draft = hydratedDraft else {
                         completion?(.changedOrRemoved)
+                        return
+                    }
+                    // H24-24: Recheck active/completed deletion immediately before presentation.
+                    guard !self.deletingAttachmentKeys.contains(deletingKey),
+                          !self.confirmedDeletedTargets.contains(target) else {
+                        completion?(.superseded)
                         return
                     }
                     let reviewOpKey = FollowUpOperationKey.attachmentReview(incidentID, expectedKey)
@@ -3462,8 +3497,42 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             } else {
                                 // Also re-verify the boundary page (`progress.nextPage - 1`) AFTER fetching
                                 // the resumed page(s) in case a row shifted between the pre-check and fetch (H12-03, H13-15).
+                                // H24-26: If rate-limited on this post-check, persist the tentative resumed batch
+                                // with its pending boundary check instead of throwing away the whole batch!
                                 let lastScannedPage = progress.nextPage - 1
-                                guard let postCheck = try await probeSingleDiscoveryPage(page: lastScannedPage, perPage: effectivePerPage) else {
+                                let postCheckOutcome: (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?)?
+                                var postCheckRateLimited = false
+                                do {
+                                    postCheckOutcome = try await probeSingleDiscoveryPage(page: lastScannedPage, perPage: effectivePerPage)
+                                } catch FeedbackGitHubError.rateLimited {
+                                    postCheckOutcome = nil
+                                    postCheckRateLimited = true
+                                }
+                                if postCheckRateLimited {
+                                    didRateLimitResume = true
+                                    rateLimited = true
+                                    anyError = true
+                                    effectiveProgress.pendingBoundaryPage = lastScannedPage
+                                    effectiveProgress.pendingBoundaryLastIssueNumber = progress.lastPageLastIssueNumber ?? progress.firstIssueNumber
+                                    effectiveProgress.pendingBoundaryLastIssueUpdatedAt = progress.lastPageLastIssueUpdatedAt ?? progress.firstIssueUpdatedAt
+                                    let persistedNextPage = resumed.items.isEmpty ? progress.nextPage : resumed.nextPage
+                                    pageResult = (resumed.items, true, persistedNextPage, resumed.lastPageLastRow)
+                                } else if let postCheck = postCheckOutcome {
+                                    guard await canContinue() else { break }
+                                    let postLastNum = postCheck.lastPageLastRow?["number"] as? Int
+                                    let postLastUpd = postCheck.lastPageLastRow?["updated_at"] as? String
+                                    let postStillMatches: Bool
+                                    if let expectedLastNum = progress.lastPageLastIssueNumber {
+                                        postStillMatches = (postLastNum == expectedLastNum && postLastUpd == progress.lastPageLastIssueUpdatedAt)
+                                    } else {
+                                        postStillMatches = (lastScannedPage == 1 && postCheck.items.count == 1 && postLastNum == progress.firstIssueNumber)
+                                    }
+                                    if !postStillMatches {
+                                        pageResult = try await restartDiscoveryFromPage1WithSizeFallback(startingPerPage: effectivePerPage)
+                                    } else {
+                                        pageResult = (resumed.items, resumed.hasMore, resumed.nextPage, resumed.lastPageLastRow)
+                                    }
+                                } else {
                                     guard let smaller = Self.nextSmallerPerPage(after: effectivePerPage) else {
                                         throw FeedbackGitHubError.responseTooLarge
                                     }
@@ -3507,20 +3576,6 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                         if !applied.hasMalformed { anySuccess = true }
                                     }
                                     continue
-                                }
-                                guard await canContinue() else { break }
-                                let postLastNum = postCheck.lastPageLastRow?["number"] as? Int
-                                let postLastUpd = postCheck.lastPageLastRow?["updated_at"] as? String
-                                let postStillMatches: Bool
-                                if let expectedLastNum = progress.lastPageLastIssueNumber {
-                                    postStillMatches = (postLastNum == expectedLastNum && postLastUpd == progress.lastPageLastIssueUpdatedAt)
-                                } else {
-                                    postStillMatches = (lastScannedPage == 1 && postCheck.items.count == 1 && postLastNum == progress.firstIssueNumber)
-                                }
-                                if !postStillMatches {
-                                    pageResult = try await restartDiscoveryFromPage1WithSizeFallback(startingPerPage: effectivePerPage)
-                                } else {
-                                    pageResult = (resumed.items, resumed.hasMore, resumed.nextPage, resumed.lastPageLastRow)
                                 }
                             }
                         } else {
@@ -5314,7 +5369,7 @@ private struct FeedbackFollowUpView: View {
                                 }
                                 Spacer()
                                 Button(ErrorFeedback.text("Review…")) { controller.reviewAttachmentJobWithOutcome(job) }
-                                    .disabled(controller.attachmentRootUnavailable)
+                                    .disabled(controller.attachmentRootUnavailable || controller.isDeletingAttachment(job))
                                 Button(ErrorFeedback.text("Delete")) { controller.deleteAttachmentJob(job) }
                                     .disabled(controller.attachmentRootUnavailable || controller.isDeletingAttachment(job))
                             }
@@ -5335,7 +5390,7 @@ private struct FeedbackFollowUpView: View {
                                     primaryAction: {
                                         if controller.attachmentRootUnavailable {
                                             controller.reloadAttachmentJobs()
-                                        } else {
+                                        } else if !controller.isDeletingAttachment(job) {
                                             controller.reviewAttachmentJobWithOutcome(job)
                                         }
                                     },

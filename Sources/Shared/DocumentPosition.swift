@@ -62,6 +62,17 @@ final class DocumentPositionStore {
     static let shared = DocumentPositionStore()
     static let searchRequests = DocumentPositionStore()
     static let notification = Notification.Name("FluxMarkdown.documentPositionRequested")
+    private static let globalArrivalLock = NSLock()
+    private static var globalArrivalSequence: UInt64 = 0
+
+    /// Allocates a process-wide monotonic arrival sequence shared across external URL events
+    /// and in-app cross-file link clicks so resolution order never overrides user click order (H24-32).
+    static func nextArrivalSequence() -> UInt64 {
+        globalArrivalLock.lock()
+        defer { globalArrivalLock.unlock() }
+        globalArrivalSequence &+= 1
+        return globalArrivalSequence
+    }
     private var requests: [String: (UUID, DocumentPosition)] = [:]
     private var standardizedToCanonical: [String: String] = [:]
     private var order: [String] = []
@@ -145,6 +156,42 @@ final class DocumentPositionStore {
         }
         return id
     }
+    /// Records a position-less arrival (e.g. clicking a cross-file link without a heading/line)
+    /// against the same per-canonical-path high-water mark, returning `false` if superseded by
+    /// a newer arrival and clearing any older pending position when accepted (H24-32).
+    @discardableResult func recordArrivalIfNewer(
+        for url: URL,
+        canonicalPath: String,
+        arrivalSequence: UInt64
+    ) -> Bool {
+        let std = url.standardizedFileURL.path
+        lock.lock(); defer { lock.unlock() }
+        if let existingHigh = highWaterByPath[canonicalPath], arrivalSequence < existingHigh {
+            return false
+        }
+        highWaterByPath[canonicalPath] = arrivalSequence
+        highWaterOrder.removeAll { $0 == canonicalPath }
+        highWaterOrder.append(canonicalPath)
+        while highWaterOrder.count > 256 {
+            let evicted = highWaterOrder.removeFirst()
+            if requests[evicted] == nil {
+                highWaterByPath.removeValue(forKey: evicted)
+            }
+        }
+        requests.removeValue(forKey: canonicalPath)
+        order.removeAll { $0 == canonicalPath }
+        if std == canonicalPath {
+            standardizedToCanonical.removeValue(forKey: std)
+        }
+        return true
+    }
+
+    func isArrivalCurrent(_ arrivalSequence: UInt64, forCanonicalPath canonicalPath: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let existingHigh = highWaterByPath[canonicalPath] else { return true }
+        return arrivalSequence >= existingHigh
+    }
+
     func resetHighWaterForTesting() {
         lock.lock(); defer { lock.unlock() }
         highWaterByPath.removeAll()

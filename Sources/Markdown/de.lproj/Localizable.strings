@@ -813,3 +813,26 @@
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown hat das Öffnen dieses Berichts nicht rechtzeitig bestätigt. Wenn sich das Prüffenster nicht geöffnet hat, wählen Sie den Text unten aus, um ihn manuell zu kopieren.";
 "Opened FluxMarkdown to review this report." = "FluxMarkdown wurde geöffnet, um diesen Bericht zu prüfen.";
 "YAML front matter is too large to export completely. Open the source to reduce it before exporting." = "Das YAML-Frontmatter ist zu groß für einen vollständigen Export. Öffnen Sie die Quelldatei, um es vor dem Export zu verkleinern.";
+
+/* Round 24 Host App & CLI fixes */
+"Accept External Deletion" = "Externe Löschung akzeptieren";
+"Another saved draft version appeared on disk. Both versions were kept; choose Resolve Drafts… to reconcile them." = "Auf dem Datenträger wurde eine weitere gespeicherte Entwurfsversion gefunden. Beide Versionen wurden behalten; wählen Sie „Entwürfe abgleichen…“, um sie abzugleichen.";
+"Could not remove a saved report snapshot from disk. Keep this window open and try again." = "Ein gespeicherter Berichts-Schnappschuss konnte nicht vom Datenträger entfernt werden. Lassen Sie dieses Fenster geöffnet und versuchen Sie es erneut.";
+"Error: the current default Markdown handler cannot be serialized into a valid --editor-state snapshot." = "Fehler: Der aktuelle Standard-Markdown-Handler kann nicht in einen gültigen --editor-state-Schnappschuss serialisiert werden.";
+"Export Limited Preview…" = "Eingeschränkte Vorschau exportieren…";
+"Export Limited TSV Preview?" = "Eingeschränkte TSV-Vorschau exportieren?";
+"Image analysis is still waiting on storage. View Source to read the in-memory text, or reload once storage responds." = "Die Bildanalyse wartet noch auf den Speicher. Wählen Sie „Quelltext anzeigen“, um den Text im Arbeitsspeicher zu lesen, oder laden Sie neu, sobald der Speicher reagiert.";
+"Previous file reads are still waiting on storage. Choose another file or wait for storage to respond, then try again." = "Vorherige Dateilesevorgänge warten noch auf den Speicher. Wählen Sie eine andere Datei oder warten Sie, bis der Speicher reagiert, und versuchen Sie es erneut.";
+"Removed superseded local draft files." = "Veraltete lokale Entwurfsdateien wurden entfernt.";
+"Retry Cleanup" = "Bereinigung wiederholen";
+"Run `FluxMarkdown --repair-quicklook` without `--editor-state` so FluxMarkdown preserves your current default editors directly." = "Führen Sie `FluxMarkdown --repair-quicklook` ohne `--editor-state` aus, damit FluxMarkdown Ihre aktuellen Standardeditoren direkt beibehält.";
+"Save Current Copy" = "Aktuelle Kopie sichern";
+"Save Snapshot…" = "Schnappschuss sichern…";
+"Saved draft file was removed on disk" = "Gespeicherte Entwurfsdatei wurde auf dem Datenträger entfernt";
+"TSV completeness could not be verified; some rows or cells may be omitted from this export." = "Die Vollständigkeit der TSV-Daten konnte nicht überprüft werden; einige Zeilen oder Zellen fehlen möglicherweise in diesem Export.";
+"The previously saved draft file on disk is no longer present. Save your current copy, keep this window open, or accept the external deletion." = "Die zuvor auf dem Datenträger gespeicherte Entwurfsdatei ist nicht mehr vorhanden. Sichern Sie Ihre aktuelle Kopie, lassen Sie dieses Fenster geöffnet oder akzeptieren Sie die externe Löschung.";
+"The previously saved draft file on disk was removed. Your current edits remain open in this window." = "Die zuvor auf dem Datenträger gespeicherte Entwurfsdatei wurde entfernt. Ihre aktuellen Änderungen bleiben in diesem Fenster geöffnet.";
+"The saved draft file on disk changed while this window was open. Choose Resolve Drafts… to keep both or select a version." = "Die gespeicherte Entwurfsdatei auf dem Datenträger hat sich geändert, während dieses Fenster geöffnet war. Wählen Sie „Entwürfe abgleichen…“, um beide Versionen zu behalten oder eine auszuwählen.";
+"This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted." = "Dieser TSV-Export ist eine eingeschränkte Vorschau (Zeilen-, Zellen- oder 500-KB-Limit erreicht); einige Zeilen oder Zellen werden ausgelassen.";
+"Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready." = "Ihr aktueller Entwurf wurde gespeichert, aber eine ältere temporäre Kopie konnte nicht vom Datenträger entfernt werden. Wiederholen Sie die Bereinigung, wenn Sie bereit sind.";
+"Your previous usage statistics change could not be saved." = "Ihre vorherige Änderung der Nutzungsstatistiken konnte nicht gespeichert werden.";

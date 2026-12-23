@@ -84,6 +84,7 @@ final class IncidentNotice: NSView {
     }
 
     var failureKind: FailureKind { draft.incident.kind }
+    internal var draftForTesting: IncidentDraft { draft }
     var incidentScope: UUID { draft.incident.scope }
     var hasRenderingBlocker: Bool { draft.incident.renderingBlocker != nil }
     let attemptSequence: UInt64

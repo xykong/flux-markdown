@@ -156,6 +156,9 @@ final class UpdateRecoveryPanel: NSObject {
         }
     }
 
+    private let activeDirection: NSUserInterfaceLayoutDirection
+    private(set) var disclosureSymbolNameForTesting: String = ""
+
     init(
         draft: IncidentDraft,
         languagePreference: String = ErrorFeedback.preferenceProvider().uiLanguage,
@@ -163,8 +166,8 @@ final class UpdateRecoveryPanel: NSObject {
     ) {
         self.draftForTesting = draft
         self.visibleScreenFrameProviderForTesting = visibleScreenFrameProvider
+        self.activeDirection = InterfaceLayoutDirection.appKit(for: languagePreference)
         super.init()
-        let activeDirection = InterfaceLayoutDirection.appKit(for: languagePreference)
         panel.title = heading.stringValue
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
@@ -305,6 +308,7 @@ final class UpdateRecoveryPanel: NSObject {
             hW, gW, iW, sW, dW, sH, fW, lW, aW
         ])
         Self.applyLayoutDirection(activeDirection, to: container)
+        updateDisclosureIcon()
         panel.initialFirstResponder = download
         resize(animated: false)
     }
@@ -318,9 +322,11 @@ final class UpdateRecoveryPanel: NSObject {
     }
 
     private func updateDisclosureIcon() {
-        let isRTL = (panel.contentView?.userInterfaceLayoutDirection == .rightToLeft)
+        let effectiveDirection = panel.contentView?.userInterfaceLayoutDirection ?? activeDirection
+        let isRTL = (effectiveDirection == .rightToLeft)
         let collapsed = isRTL ? "chevron.backward" : "chevron.forward"
         let name = disclosure.state == .on ? "chevron.down" : collapsed
+        disclosureSymbolNameForTesting = name
         disclosure.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
     }
 

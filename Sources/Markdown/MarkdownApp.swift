@@ -125,6 +125,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         Task { @MainActor in FeedbackFollowUpController.shared.start() }
         ErrorFeedback.restorePendingUploads()
         if !FeedbackPanelStyle.isRunningUnderXCTest {
+            Task { @MainActor in
+                GeneralFeedbackDraftStore.shared.reconcilePersistedFailedSavesOnLaunch()
+            }
             QuickLookRepairController.shared.runStartupReconciliation()
         }
         _ = StarReminderStore.shared
@@ -181,8 +184,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         openDocument: ((URL, @escaping (NSDocument?, Bool, Error?) -> Void) -> Void)? = nil,
         onSuperseded: (() -> Void)? = nil
     ) {
-        nextURLEventArrivalSequence &+= 1
-        let arrivalSeq = nextURLEventArrivalSequence
+        let arrivalSeq = DocumentPositionStore.nextArrivalSequence()
+        nextURLEventArrivalSequence = arrivalSeq
         os_log("Document URL request received; seq=%llu position=%{public}@ placement=%{public}d", type: .info,
                arrivalSeq, request.position == nil ? "none" : "explicit", request.windowPlacement == nil ? 0 : 1)
         let performOpen: (URL, @escaping (NSDocument?, Bool, Error?) -> Void) -> Void = openDocument ?? { url, cb in
@@ -400,6 +403,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                                 FeedbackFollowUpController.shared.thawAfterCancelledTermination()
                                             }
                                             FeedbackMaterialWindow.thawAfterCancelledTermination()
+                                            GeneralFeedbackDraftStore.shared.thawAfterCancelledTermination()
                                         }
                                     }
                                     sender.reply(toApplicationShouldTerminate: launched)
@@ -415,6 +419,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                 FeedbackFollowUpController.shared.thawAfterCancelledTermination()
                             }
                             FeedbackMaterialWindow.thawAfterCancelledTermination()
+                            GeneralFeedbackDraftStore.shared.thawAfterCancelledTermination()
                         }
                         sender.reply(toApplicationShouldTerminate: false)
                     }

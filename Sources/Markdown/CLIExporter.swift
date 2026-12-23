@@ -451,17 +451,20 @@ final class CLIExporter: NSObject {
         } else {
             finalReportText = reportText
         }
-        // H23-13: Carry the completeness state into the stdout success record itself when a
-        // limited TSV PDF succeeds, AND require mandatory stderr warning delivery (exiting with
-        // distinct EX_IOERR = 74 if stderr fails while preserving the published PDF file).
+        // H23-13, H24-36: Place a concise completeness marker at the VERY BEGINNING of the first
+        // stdout record when a limited/unknown TSV PDF succeeds so partial stdout delivery can never
+        // emit an unqualified success line, AND require BOTH stdout and stderr delivery to exit 0.
         let finalMessage: String?
         let requireCompletenessDelivery: Bool
         if effectiveExitCode == 0, effectiveToStdout, let completenessWarning {
+            let marker = completenessWarning.contains("could not be verified") || completenessWarning.contains("无法验证")
+                ? "[COMPLETENESS UNKNOWN] "
+                : "[LIMITED PREVIEW] "
             if let effectiveMessage {
                 let prefix = effectiveMessage.hasSuffix("\n") ? effectiveMessage : (effectiveMessage + "\n")
-                finalMessage = prefix + completenessWarning
+                finalMessage = marker + prefix + completenessWarning
             } else {
-                finalMessage = completenessWarning
+                finalMessage = marker + completenessWarning
             }
             requireCompletenessDelivery = true
         } else {
@@ -505,6 +508,10 @@ final class CLIExporter: NSObject {
         finishOnce(exitCode: 0, message: message, toStdout: true, fromPrintCompletion: true)
     }
 
+    internal func emitFailureForTesting(message: String, exitCode: Int32) {
+        finishOnce(exitCode: exitCode, message: message, toStdout: false, fromPrintCompletion: false)
+    }
+
     /// Bounds terminal stdout/stderr writes behind an independent monotonic deadline so an unread
     /// full pipe can NEVER hang CLI exit after PDF publication or timeout has settled (H17-11, H23-13).
     private func emitTerminalOutputAndExit(
@@ -518,6 +525,7 @@ final class CLIExporter: NSObject {
         let exitLock = NSLock()
         var didExit = false
         var stderrDelivered = !requireCompletenessDelivery
+        var stdoutDelivered = !requireCompletenessDelivery
         let exitCompleted = DispatchSemaphore(value: 0)
         let invokeExitOnce: (Bool) -> Void = { [exitHandler] _ in
             exitLock.lock()
@@ -526,7 +534,7 @@ final class CLIExporter: NSObject {
                 return
             }
             didExit = true
-            let resolvedCode: Int32 = (exitCode == 0 && requireCompletenessDelivery && !stderrDelivered) ? 74 : exitCode
+            let resolvedCode: Int32 = (exitCode == 0 && requireCompletenessDelivery && (!stderrDelivered || !stdoutDelivered)) ? 74 : exitCode
             exitLock.unlock()
             exitHandler(resolvedCode)
             exitCompleted.signal()
@@ -546,7 +554,13 @@ final class CLIExporter: NSObject {
         // Fast synchronous path ONLY when unit test hooks replace stdio without a blocking writer override.
         if terminalOutputWriterForTesting == nil && (messageOutputHandlerForTesting != nil || reportOutputHandlerForTesting != nil) {
             if let message {
-                if let hook = messageOutputHandlerForTesting { hook(message) } else { _ = writeFD(message, messageToStdout) }
+                if let hook = messageOutputHandlerForTesting {
+                    hook(message)
+                    if messageToStdout { exitLock.lock(); stdoutDelivered = true; exitLock.unlock() }
+                } else {
+                    let ok = writeFD(message, messageToStdout)
+                    if messageToStdout { exitLock.lock(); stdoutDelivered = ok; exitLock.unlock() }
+                }
             }
             if let report {
                 if let hook = reportOutputHandlerForTesting {
@@ -561,9 +575,9 @@ final class CLIExporter: NSObject {
             return
         }
 
-        // H22-29: Combine all mandatory bytes per descriptor in deterministic order (headline ->
-        // completeness warning -> guidance/URL/summary on stderr) so headline and report never
-        // race or interleave on a backpressured stderr pipe, while keeping stdout independent.
+        // H22-29, H24-34: Serialize all stderr output (in-flight progress and terminal record)
+        // through `stderrOrderQueue` so an in-flight progress line can NEVER interleave inside the
+        // terminal diagnostic URL or multi-byte UTF-8 text, while keeping stdout independent.
         let stdoutPayload: String? = messageToStdout ? message : nil
         let stderrPayload: String?
         if messageToStdout {
@@ -579,6 +593,9 @@ final class CLIExporter: NSObject {
         if stderrPayload == nil {
             exitLock.lock(); stderrDelivered = true; exitLock.unlock()
         }
+        if stdoutPayload == nil {
+            exitLock.lock(); stdoutDelivered = true; exitLock.unlock()
+        }
 
         let outputGroup = DispatchGroup()
         let boundedBudget = max(0.05, budgetSeconds)
@@ -591,7 +608,7 @@ final class CLIExporter: NSObject {
 
         if let stderrPayload {
             outputGroup.enter()
-            DispatchQueue.global(qos: .userInitiated).async {
+            stderrOrderQueue.async {
                 defer { outputGroup.leave() }
                 let ok = writeFD(stderrPayload, false)
                 exitLock.lock()
@@ -603,7 +620,10 @@ final class CLIExporter: NSObject {
             outputGroup.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { outputGroup.leave() }
-                _ = writeFD(stdoutPayload, true)
+                let ok = writeFD(stdoutPayload, true)
+                exitLock.lock()
+                stdoutDelivered = ok
+                exitLock.unlock()
             }
         }
         let waitResult = outputGroup.wait(timeout: .now() + boundedBudget)
@@ -1022,15 +1042,17 @@ final class CLIExporter: NSObject {
     }()
     private let progressOutputLock = NSLock()
     private var progressWriteInFlight = false
-    private let progressOutputQueue = DispatchQueue(label: "com.xykong.Markdown.CLIProgressStderr", qos: .utility)
+    /// Single ordered serial queue shared by progress lines and terminal stderr diagnostics so
+    /// an in-flight progress write can never split the final diagnostic record (H24-34).
+    private let stderrOrderQueue = DispatchQueue(label: "com.xykong.Markdown.CLITerminalStderr", qos: .userInitiated)
     internal var progressStderrFDForTesting: Int32?
     internal func drainProgressOutputForTesting() {
-        progressOutputQueue.sync {}
+        stderrOrderQueue.sync {}
     }
 
     /// Writes CLI progress lines to stderr off the main thread without ever blocking WebKit,
     /// terminating on SIGPIPE if stderr is closed, writing after terminal settlement starts,
-    /// or accumulating unbounded queues if stderr is an unread full pipe (H19-16, H22-29).
+    /// interleaving with terminal diagnostics, or accumulating unbounded queues (H19-16, H22-29, H24-34).
     internal func writeProgressToStderrBestEffort(_ text: String) {
         guard !isFinished() else { return }
         if let hook = terminalOutputWriterForTesting {
@@ -1046,7 +1068,7 @@ final class CLIExporter: NSObject {
         progressWriteInFlight = true
         progressOutputLock.unlock()
         let targetFD = progressStderrFDForTesting ?? STDERR_FILENO
-        progressOutputQueue.async { [weak self] in
+        stderrOrderQueue.async { [weak self] in
             defer {
                 if let self {
                     self.progressOutputLock.lock()
@@ -1055,7 +1077,12 @@ final class CLIExporter: NSObject {
                 }
             }
             guard let self, !self.isFinished() else { return }
-            _ = CLITerminalIO.writeBounded(Data(text.utf8), to: targetFD, budgetSeconds: 0.25)
+            _ = CLITerminalIO.writeBounded(
+                Data(text.utf8),
+                to: targetFD,
+                budgetSeconds: 0.25,
+                shouldCancelBeforeFirstByte: { [weak self] in self?.isFinished() ?? true }
+            )
         }
     }
 
@@ -1677,6 +1704,75 @@ enum CLIErrorGuidance {
         """
     }
 
+    /// Formats localized guidance when `--default-md-state` observes a system handler outside the
+    /// dotted <=128-byte grammar accepted by `--repair-quicklook` (H24-28).
+    static func formatUnrepresentableEditorState(
+        invalidTypes: [String],
+        languagePreference: String? = nil
+    ) -> String {
+        var incident = ErrorIncident(
+            kind: .quickLook,
+            source: .cli,
+            environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
+            stage: "default-md-state-capture"
+        )
+        incident.reason = .invalidInput
+        let header = localized(
+            "Error: the current default Markdown handler cannot be serialized into a valid --editor-state snapshot.",
+            languagePreference: languagePreference
+        )
+        let nextStep = localized(
+            "Run `FluxMarkdown --repair-quicklook` without `--editor-state` so FluxMarkdown preserves your current default editors directly.",
+            languagePreference: languagePreference
+        )
+        let nextLabel = localized("Next step:", languagePreference: languagePreference)
+        let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
+        let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
+        let typeList = invalidTypes.joined(separator: ", ")
+        return """
+        \(header)
+        Stage: default-md-state-capture (\(typeList))
+        \(nextLabel) \(nextStep)
+        \(reportLabel) \(incident.feedbackURL().absoluteString)
+        \(summaryLabel)
+        \(incident.report)
+
+        """
+    }
+
+    /// Shared TSV completeness decision rule reused by BOTH CLI and native window exports (H24-35).
+    enum TSVCompletenessStatus: Equatable {
+        case complete
+        case limited
+        case unknown
+    }
+
+    static func evaluateTSVCompleteness(
+        statusValue: Any?,
+        evaluationError: Error?,
+        byteTruncated: Bool
+    ) -> TSVCompletenessStatus {
+        if byteTruncated { return .limited }
+        guard evaluationError == nil,
+              let statusDict = statusValue as? [String: Any] else {
+            return .unknown
+        }
+        let rawLimited = statusDict["tsvLimited"]
+        let rawTruncated = statusDict["tsvTruncated"]
+        let limitedBool = QuickLookRegistration.strictBool(rawLimited)
+        let truncatedBool = QuickLookRegistration.strictBool(rawTruncated)
+        if limitedBool == true || truncatedBool == true {
+            return .limited
+        }
+        let hasAnyFlag = (rawLimited != nil) || (rawTruncated != nil)
+        let limitedMalformed = (rawLimited != nil && limitedBool == nil)
+        let truncatedMalformed = (rawTruncated != nil && truncatedBool == nil)
+        guard hasAnyFlag && !limitedMalformed && !truncatedMalformed else {
+            return .unknown
+        }
+        return .complete
+    }
+
     /// Formats an explicit CLI warning whenever a TSV export produced a limited preview
     /// due to byte truncation (500 KiB), row limit (1,000 rows), or cell budget limits (H7-22, H9-44).
     static func formatTSVPreviewWarning(byteTruncated: Bool, rendererLimited: Bool, languagePreference: String? = nil) -> String? {
@@ -1957,9 +2053,15 @@ enum CLITerminalIO {
     /// atomic `PIPE_BUF` (512-byte) chunks on a supervised worker so even a blocking `Darwin.write`
     /// between `poll` and `write` (or on a stalled regular file) returns `false` within `budgetSeconds` (H23-11).
     @discardableResult
-    static func writeBounded(_ data: Data, to fd: Int32, budgetSeconds: TimeInterval = 2.0) -> Bool {
+    static func writeBounded(
+        _ data: Data,
+        to fd: Int32,
+        budgetSeconds: TimeInterval = 2.0,
+        shouldCancelBeforeFirstByte: (() -> Bool)? = nil
+    ) -> Bool {
         installPipePolicy()
         guard !data.isEmpty else { return true }
+        if shouldCancelBeforeFirstByte?() == true { return false }
         let boundedBudget = max(0.02, budgetSeconds)
         let bytes = Array(data)
         let budgetNs = UInt64(boundedBudget * 1_000_000_000.0)
@@ -1980,7 +2082,7 @@ enum CLITerminalIO {
                 stateLock.lock()
                 let abandoned = timedOut
                 stateLock.unlock()
-                if abandoned {
+                if abandoned || (offset == 0 && shouldCancelBeforeFirstByte?() == true) {
                     completedOK = false
                     break
                 }
@@ -1990,8 +2092,12 @@ enum CLITerminalIO {
                     break
                 }
                 let remainingMs = Int32(min(Int64(Int32.max), max(1, Int64((deadlineNs - now) / 1_000_000))))
+                let pollSliceMs = (offset == 0 && shouldCancelBeforeFirstByte != nil) ? min(remainingMs, 25) : remainingMs
                 if let customPoll {
-                    let revents = customPoll(fd, remainingMs)
+                    let revents = customPoll(fd, pollSliceMs)
+                    if revents == 0 && pollSliceMs < remainingMs {
+                        continue
+                    }
                     if revents <= 0 || (revents & Int32(POLLERR | POLLHUP | POLLNVAL)) != 0 {
                         completedOK = false
                         break
@@ -1999,8 +2105,9 @@ enum CLITerminalIO {
                     guard (revents & Int32(POLLOUT)) != 0 else { continue }
                 } else {
                     var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                    let pr = Darwin.poll(&pfd, 1, remainingMs)
+                    let pr = Darwin.poll(&pfd, 1, pollSliceMs)
                     if pr == 0 {
+                        if pollSliceMs < remainingMs { continue }
                         completedOK = false
                         break
                     }
@@ -2020,7 +2127,7 @@ enum CLITerminalIO {
                 stateLock.lock()
                 let abandonedBeforeWrite = timedOut
                 stateLock.unlock()
-                if abandonedBeforeWrite {
+                if abandonedBeforeWrite || (offset == 0 && shouldCancelBeforeFirstByte?() == true) {
                     completedOK = false
                     break
                 }

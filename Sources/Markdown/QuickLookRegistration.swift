@@ -444,9 +444,33 @@ enum QuickLookRegistration {
         return state
     }
 
+    static func isValidBundleIdentifier(_ value: String) -> Bool {
+        value.utf8.count <= 128 &&
+            value.range(of: "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)+$", options: .regularExpression) != nil
+    }
+
     static func validEditorState(_ state: [String: String]) -> Bool {
-        state.allSatisfy { types.contains($0.key) && $0.value.utf8.count <= 128 &&
-            $0.value.range(of: "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)+$", options: .regularExpression) != nil }
+        state.allSatisfy { types.contains($0.key) && isValidBundleIdentifier($0.value) }
+    }
+
+    enum EditorStateCaptureResult: Equatable {
+        case valid([String: String])
+        case unrepresentable(types: [String])
+    }
+
+    /// Captures the default Markdown editor snapshot using the EXACT same validation grammar as
+    /// `--repair-quicklook` so `--default-md-state` never emits JSON that repair will reject (H24-28).
+    /// Absent handlers are omitted cleanly; handlers outside the dotted <=128-byte grammar fail explicitly.
+    static func captureValidatedEditorState(
+        current: (String) -> String? = currentEditor,
+        handlers: [[String: Any]] = savedEditorHandlers()
+    ) -> EditorStateCaptureResult {
+        let raw = editorState(current: current, handlers: handlers)
+        let invalidTypes = raw.keys.filter { !types.contains($0) || !isValidBundleIdentifier(raw[$0] ?? "") }.sorted()
+        guard invalidTypes.isEmpty else {
+            return .unrepresentable(types: invalidTypes)
+        }
+        return .valid(raw)
     }
 
     struct EditorRoleHandlers: Equatable {
@@ -1307,16 +1331,16 @@ enum QuickLookRegistration {
         return "default"
     }
 
-    private static func readTransactionState(at ledgerURL: URL) -> String? {
-        guard case .data(let data) = readBoundedLedgerFile(at: ledgerURL),
+    private static func readTransactionState(at ledgerURL: URL, maxBytes: Int = maxLedgerBytes) -> String? {
+        guard case .data(let data) = readBoundedLedgerFile(at: ledgerURL, maxBytes: maxBytes),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
         return json["transactionState"] as? String
     }
 
-    private static func readTransactionID(at ledgerURL: URL) -> String? {
-        guard case .data(let data) = readBoundedLedgerFile(at: ledgerURL),
+    private static func readTransactionID(at ledgerURL: URL, maxBytes: Int = maxLedgerBytes) -> String? {
+        guard case .data(let data) = readBoundedLedgerFile(at: ledgerURL, maxBytes: maxBytes),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
@@ -1528,6 +1552,8 @@ enum QuickLookRegistration {
             schemaVersion = nil
         }
 
+        let effectiveMaxBytes = recoveredLegacyOversized ? maxLegacyOversizedLedgerRecoveryBytes : maxLedgerBytes
+
         if schemaVersion == 2 {
             guard let txID = json["transactionID"] as? String, !txID.isEmpty else {
                 return false
@@ -1537,8 +1563,11 @@ enum QuickLookRegistration {
                 return false
             }
             if txState == "committed" {
-                if readTransactionID(at: targetURL) == txID {
-                    try? FileManager.default.removeItem(at: targetURL)
+                // Use the same bounded read cap as initial recovery so an oversized committed v2
+                // legacy ledger confirms its transaction ID and retires cleanly on first launch (H24-41).
+                if readTransactionID(at: targetURL, maxBytes: effectiveMaxBytes) == txID {
+                    let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
+                    try? remover(targetURL)
                 }
                 return true
             }
@@ -1555,8 +1584,9 @@ enum QuickLookRegistration {
             // ledger record cleanly without replaying ANY rollback commands.
             if txState == "committed" {
                 let expectedTxID = json["transactionID"] as? String
-                if expectedTxID == nil || readTransactionID(at: targetURL) == expectedTxID {
-                    try? FileManager.default.removeItem(at: targetURL)
+                if expectedTxID == nil || readTransactionID(at: targetURL, maxBytes: effectiveMaxBytes) == expectedTxID {
+                    let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
+                    try? remover(targetURL)
                 }
                 return true
             }
@@ -1626,7 +1656,17 @@ enum QuickLookRegistration {
                                         roleHandlersProvider: roleHandlersProvider,
                                         setRoleHandlerProvider: setRoleHandlerProvider
                                     )
-                                    if !roleErrors.isEmpty {
+                                    // Verify the final live role triple using the same self-ownership check as
+                                    // normal repair so protecting a third-party viewer/editor never retires a
+                                    // ledger while FluxMarkdown still owns the combined `.all` role (H24-27).
+                                    let postLive = roleHandlersProvider(uti)
+                                    let hasDistinctSaved = (preViewer != nil && preEditor != nil && !sameApp(preViewer, preEditor))
+                                    let viewerStillSelf = preViewer.map { !isSelfApp($0) } == true && isSelfApp(postLive.viewer)
+                                    let editorStillSelf = preEditor.map { !isSelfApp($0) } == true && isSelfApp(postLive.editor)
+                                    let allStillSelf = !hasDistinctSaved
+                                        && preAll.map { !isSelfApp($0) } == true
+                                        && isSelfApp(postLive.all ?? currentEditorProvider(uti))
+                                    if !roleErrors.isEmpty || viewerStillSelf || editorStillSelf || allStillSelf {
                                         editorsAllOK = false
                                     }
                                 } else if let preAll, !isSelfApp(preAll) {
@@ -1862,7 +1902,7 @@ enum QuickLookRegistration {
             var terminalDurable = false
             if let terminalData = try? JSONSerialization.data(withJSONObject: json, options: [.sortedKeys]),
                (try? terminalData.write(to: targetURL, options: .atomic)) != nil,
-               readTransactionState(at: targetURL) == "committed",
+               readTransactionState(at: targetURL, maxBytes: effectiveMaxBytes) == "committed",
                (expectedTxID == nil || inspectCurrentTxID() == .present(expectedTxID!)) {
                 terminalDurable = true
             }
