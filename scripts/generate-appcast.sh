@@ -335,6 +335,10 @@ fi
 # Render the complete version section with the existing Markdown parser BEFORE checking existing appcast equality.
 CHANGELOG_HTML=$(node "$SCRIPT_DIR/render-release-notes.cjs" "$CHANGELOG_INPUT" "$FULL_VERSION")
 
+# Pin exact input digest BEFORE reading existing appcast state so write-appcast-item.py rejects
+# stale overwrites under its shared flock if a concurrent standalone edit raced in between (B19-12).
+INITIAL_APPCAST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$APPCAST_FILE")
+
 # Check whether this version or build already exists in appcast.xml, validating minimumSystemVersion,
 # single enclosure, uniqueness across builds, monotonicity, and description parity.
 EXISTING_STATE=$(python3 - "$APPCAST_FILE" "$FULL_VERSION" "$BUILD_NUMBER" "$DOWNLOAD_URL" "$RELEASE_URL" "$FILE_SIZE" "$ED_SIGNATURE" "$CHANGELOG_HTML" "$ALLOW_BACKFILL" <<'PY'
@@ -527,8 +531,9 @@ TEMP_ITEM=$(cat <<EOF
 EOF
 )
 
-# Pass content through stdin, never interpolate release text into executable code.
-printf '%s\n' "$TEMP_ITEM" | python3 "$SCRIPT_DIR/write-appcast-item.py" "$APPCAST_FILE" "$FULL_VERSION"
+# Pass content through stdin, never interpolate release text into executable code; enforce
+# shared-lock input digest verification so concurrent standalone edits are never erased (B19-12).
+printf '%s\n' "$TEMP_ITEM" | python3 "$SCRIPT_DIR/write-appcast-item.py" --expected-input-sha256 "$INITIAL_APPCAST_SHA256" "$APPCAST_FILE" "$FULL_VERSION"
 
 echo "✅ Appcast updated successfully!"
 echo ""

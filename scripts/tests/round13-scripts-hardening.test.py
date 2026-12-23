@@ -1134,23 +1134,34 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             )
             (shims / 'create-dmg').chmod(0o755)
             # hdiutil attach replaces the staged DMG in-place during verification!
+            hdiutil_state = tmp / 'hdiutil-swap-attached.state'
             (shims / 'hdiutil').write_text(
-                '#!/bin/bash\n'
-                'if [ "$1" = "attach" ]; then\n'
-                '  dmg="$2"\n'
-                '  mp=""\n'
-                '  shift 2\n'
-                '  while [ "$#" -gt 0 ]; do\n'
-                '    if [ "$1" = "-mountpoint" ]; then mp="$2"; shift 2; else shift; fi\n'
-                '  done\n'
-                '  mkdir -p "$mp/FluxMarkdown.app"\n'
-                '  printf "tampered-dmg-v2" > "${dmg}.swap"\n'
-                '  mv -f "${dmg}.swap" "$dmg"\n'
-                '  exit 0\n'
-                'fi\n'
-                'if [ "$1" = "detach" ]; then rm -rf "$2"; exit 0; fi\n'
-                'if [ "$1" = "info" ]; then exit 0; fi\n'
-                'exit 0\n',
+                f'#!/bin/bash\n'
+                f'STATE="{hdiutil_state}"\n'
+                f'if [ "$1" = "attach" ]; then\n'
+                f'  dmg="$2"\n'
+                f'  mp=""\n'
+                f'  shift 2\n'
+                f'  while [ "$#" -gt 0 ]; do\n'
+                f'    if [ "$1" = "-mountpoint" ]; then mp="$2"; shift 2; else shift; fi\n'
+                f'  done\n'
+                f'  mkdir -p "$mp/FluxMarkdown.app"\n'
+                f'  printf "tampered-dmg-v2" > "${{dmg}}.swap"\n'
+                f'  mv -f "${{dmg}}.swap" "$dmg"\n'
+                f'  printf "%s\\t%s\\n" "$dmg" "$mp" > "$STATE"\n'
+                f'  exit 0\n'
+                f'fi\n'
+                f'if [ "$1" = "detach" ]; then rm -rf "$2"; rm -f "$STATE"; exit 0; fi\n'
+                f'if [ "$1" = "info" ]; then\n'
+                f'  if [ -f "$STATE" ]; then\n'
+                f'    IFS=$\'\\t\' read -r st_dmg st_mp < "$STATE"\n'
+                f'    printf \'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>images</key><array><dict><key>image-path</key><string>%s</string><key>system-entities</key><array><dict><key>mount-point</key><string>%s</string></dict></array></dict></array></dict></plist>\\n\' "$st_dmg" "$st_mp"\n'
+                f'  else\n'
+                f'    printf \'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>images</key><array/></dict></plist>\\n\'\n'
+                f'  fi\n'
+                f'  exit 0\n'
+                f'fi\n'
+                f'exit 0\n',
                 encoding='utf-8',
             )
             (shims / 'hdiutil').chmod(0o755)

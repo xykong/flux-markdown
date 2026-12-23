@@ -397,47 +397,58 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             shutil.copyfile(staged_tarball, alt_path)
             return alt_path
 
-        for mf_path, is_versioned_file in ((versioned_mf_path, True), (latest_mf_path, False)):
-            if not mf_path.is_file():
-                continue
-            try:
-                mf = json.loads(mf_path.read_text(encoding="utf-8"))
-                if not isinstance(mf, dict):
-                    raise ValueError("manifest root is not a JSON object")
-            except Exception as exc:
-                alt_path = stage_rebuilt_copy()
-                sys.exit(
-                    f"❌ Frozen manifest {mf_path} is unreadable ({exc}); refusing to overwrite {final_tarball}. "
-                    f"Rebuilt copy staged separately at {alt_path}."
-                )
-            mf_ver = mf.get("version")
-            if is_versioned_file:
-                if mf_ver != version:
+        def validate_all_frozen_manifests(stage_label: str) -> None:
+            # B9-09, B15-17, B18-15, B19-24: Validate EVERY applicable frozen manifest (both
+            # versioned `release-manifest-v<version>.json` AND shared `release-manifest.json`
+            # when matching this version) BEFORE returning 0 on identical-bytes match!
+            matched: list[tuple[Path, str]] = []
+            for mf_path, is_versioned_file in ((versioned_mf_path, True), (latest_mf_path, False)):
+                if not mf_path.is_file():
+                    continue
+                try:
+                    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                    if not isinstance(mf, dict):
+                        raise ValueError("manifest root is not a JSON object")
+                except Exception as exc:
                     alt_path = stage_rebuilt_copy()
                     sys.exit(
-                        f"❌ Versioned release manifest {mf_path} declares conflicting version {mf_ver!r} (expected {version!r}); "
-                        f"refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
+                        f"❌ Frozen manifest {mf_path} is unreadable ({stage_label}: {exc}); refusing to overwrite {final_tarball}. "
+                        f"Rebuilt copy staged separately at {alt_path}."
                     )
-            else:
-                if mf_ver != version:
+                mf_ver = mf.get("version")
+                if is_versioned_file:
+                    if mf_ver != version:
+                        alt_path = stage_rebuilt_copy()
+                        sys.exit(
+                            f"❌ Versioned release manifest {mf_path} declares conflicting version {mf_ver!r} (expected {version!r}); "
+                            f"refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
+                        )
+                else:
+                    if mf_ver != version:
+                        continue
+                sha_map = mf.get("sha256")
+                frozen_sha = sha_map.get(tarball_rel_key) if isinstance(sha_map, dict) else None
+                if not isinstance(frozen_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", frozen_sha):
+                    alt_path = stage_rebuilt_copy()
+                    sys.exit(
+                        f"❌ Frozen release manifest {mf_path} is missing a valid 64-hex sha256 for {tarball_rel_key} "
+                        f"(got {frozen_sha!r}); refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
+                    )
+                if sha256 == frozen_sha and final_tarball.is_file() and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == frozen_sha:
+                    matched.append((mf_path, frozen_sha))
                     continue
-            sha_map = mf.get("sha256")
-            frozen_sha = sha_map.get(tarball_rel_key) if isinstance(sha_map, dict) else None
-            if not isinstance(frozen_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", frozen_sha):
                 alt_path = stage_rebuilt_copy()
                 sys.exit(
-                    f"❌ Frozen release manifest {mf_path} is missing a valid 64-hex sha256 for {tarball_rel_key} "
-                    f"(got {frozen_sha!r}); refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
+                    f"❌ Refusing to overwrite frozen MacPorts tarball for v{version}: "
+                    f"manifest {mf_path} binds sha256={frozen_sha}, rebuilt sha256={sha256}. "
+                    f"Existing tarball and macports/Portfile left untouched; rebuilt copy saved at {alt_path}."
                 )
-            if sha256 == frozen_sha and final_tarball.is_file() and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == frozen_sha:
-                print(f"✅ Rebuilt tarball matches frozen manifest {mf_path} (sha256={frozen_sha}); existing tarball and Portfile preserved unchanged.")
+            if matched:
+                names = ", ".join(str(p) for p, _ in matched)
+                print(f"✅ Rebuilt tarball matches frozen manifest(s) {names} (sha256={sha256}); existing tarball and Portfile preserved unchanged.")
                 raise SystemExit(0)
-            alt_path = stage_rebuilt_copy()
-            sys.exit(
-                f"❌ Refusing to overwrite frozen MacPorts tarball for v{version}: "
-                f"manifest {mf_path} binds sha256={frozen_sha}, rebuilt sha256={sha256}. "
-                f"Existing tarball and macports/Portfile left untouched; rebuilt copy saved at {alt_path}."
-            )
+
+        validate_all_frozen_manifests("preflight")
 
         # Re-verify prep record commit binding under the export lock before modifying Portfile (B11-07).
         prep_path = final_tarball.parent / f"prep-v{version}.json"
@@ -606,49 +617,8 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             if deferred_sig:
                 raise SystemExit(128 + deferred_sig[0])
 
-            # B18-15: Re-check frozen release manifests right after staging/barrier before touching
-            # Portfile or final tarball (defense in depth alongside checkout lock coordination).
-            for mf_path, is_versioned_file in ((versioned_mf_path, True), (latest_mf_path, False)):
-                if not mf_path.is_file():
-                    continue
-                try:
-                    mf = json.loads(mf_path.read_text(encoding="utf-8"))
-                    if not isinstance(mf, dict):
-                        raise ValueError("manifest root is not a JSON object")
-                except Exception as exc:
-                    alt_path = stage_rebuilt_copy()
-                    sys.exit(
-                        f"❌ Frozen manifest {mf_path} became unreadable ({exc}); refusing to overwrite {final_tarball}. "
-                        f"Rebuilt copy staged separately at {alt_path}."
-                    )
-                mf_ver = mf.get("version")
-                if is_versioned_file:
-                    if mf_ver != version:
-                        alt_path = stage_rebuilt_copy()
-                        sys.exit(
-                            f"❌ Versioned release manifest {mf_path} declares conflicting version {mf_ver!r} (expected {version!r}); "
-                            f"refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
-                        )
-                else:
-                    if mf_ver != version:
-                        continue
-                sha_map = mf.get("sha256")
-                frozen_sha = sha_map.get(tarball_rel_key) if isinstance(sha_map, dict) else None
-                if not isinstance(frozen_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", frozen_sha):
-                    alt_path = stage_rebuilt_copy()
-                    sys.exit(
-                        f"❌ Frozen release manifest {mf_path} is missing a valid 64-hex sha256 for {tarball_rel_key}; "
-                        f"refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
-                    )
-                if sha256 == frozen_sha and final_tarball.is_file() and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == frozen_sha:
-                    print(f"✅ Rebuilt tarball matches frozen manifest {mf_path} (sha256={frozen_sha}); existing tarball and Portfile preserved unchanged.")
-                    raise SystemExit(0)
-                alt_path = stage_rebuilt_copy()
-                sys.exit(
-                    f"❌ Refusing to overwrite frozen MacPorts tarball for v{version}: "
-                    f"manifest {mf_path} binds sha256={frozen_sha}, rebuilt sha256={sha256}. "
-                    f"Existing tarball and macports/Portfile left untouched; rebuilt copy saved at {alt_path}."
-                )
+            # B18-15 & B19-24: Re-check ALL applicable frozen release manifests right after staging/barrier!
+            validate_all_frozen_manifests("post-stage")
 
             # Re-verify git status/index AND Portfile bytes AFTER large tarball staging completes (B15-06).
             dirty_after = git_portfile_status()
@@ -767,6 +737,22 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             if portfile_swapped and ptmp is not None:
                 if _rename_swap(ptmp, str(portfile)):
                     portfile_swapped = False
+                    # B19-03 (P1): Verify displaced bytes in ptmp match the exact rendered Portfile
+                    # we placed BEFORE allowing `finally` to unlink ptmp! If a user saved a
+                    # concurrent edit to macports/Portfile before failure, retain ptmp and report it!
+                    try:
+                        if Path(ptmp).read_bytes() != text.encode("utf-8"):
+                            sys.stderr.write(
+                                f"⚠️  Concurrent edit displaced from macports/Portfile during rollback; "
+                                f"preserved untouched at {ptmp}\n"
+                            )
+                            ptmp = None
+                    except OSError as read_err:
+                        sys.stderr.write(
+                            f"⚠️  Could not verify displaced macports/Portfile temp after rollback ({read_err}); "
+                            f"preserved untouched at {ptmp}\n"
+                        )
+                        ptmp = None
                 else:
                     sys.stderr.write(
                         f"⚠️  Failed to restore displaced macports/Portfile after abort; "

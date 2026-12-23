@@ -986,6 +986,9 @@ except BaseException:
 readback = json.loads(p.read_text(encoding="utf-8"))
 if readback != payload:
     raise SystemExit("committed transaction readback mismatch")
+if os.environ.get("FLUX_TEST_SIGNAL_AFTER_COMMIT_TXN") == "1":
+    import signal as _sig
+    os.kill(os.getppid(), _sig.SIGTERM)
 PY_COMMIT_TXN
 }
 
@@ -1356,6 +1359,18 @@ def isolate_and_remove_unconfirmed_absent_target() -> str:
 
 def restore_previous_over_staged(record: dict) -> dict:
     bak_src = resolve_verified_backup_source()
+    # B19-07: Persist `phase=rollback`, `bundle_pending=True`, and required `reregister_pending`
+    # / QL rollback flags BEFORE replacing target_app so a crash right after bundle restoration
+    # can NEVER skip LaunchServices/Quick Look re-registration on the next recovery run!
+    record = dict(record)
+    if phase == "install":
+        record = detect_pending_ql_on_disk(record)
+        if os.path.isdir(os.path.join(bak_src, "Contents/PlugIns/MarkdownPreview.appex")):
+            record["reregister_pending"] = True
+    record["phase"] = "rollback"
+    record["bundle_pending"] = True
+    persist_updated_txn(record)
+
     # Optional deterministic test hook right between verifying backup/staged and performing the
     # recovery exchange, allowing B18-01 tests to simulate a third-party installer replacing target.
     ready_f = os.environ.get("FLUX_TEST_RECOVERY_READY_FILE")
@@ -1429,6 +1444,8 @@ def restore_previous_over_staged(record: dict) -> dict:
         record = dict(record)
         record["rollback_slot"] = rb_slot
         sys.stderr.write("ℹ️  Recovered previous FluxMarkdown bundle from interrupted transaction.\n")
+    if os.environ.get("FLUX_TEST_KILL_AFTER_RECOVERY_RESTORE") == "1":
+        os._exit(137)
     return record
 
 
@@ -1453,6 +1470,14 @@ if init_state == "absent":
 # Originally present target:
 if not os.path.lexists(target_app):
     bak_src = resolve_verified_backup_source()
+    if phase == "install":
+        rec = detect_pending_ql_on_disk(rec)
+        if os.path.isdir(os.path.join(bak_src, "Contents/PlugIns/MarkdownPreview.appex")) and (rec.get("ql_prefs_pending") or rec.get("ql_election_pending")):
+            rec["reregister_pending"] = True
+    rec = dict(rec)
+    rec["phase"] = "rollback"
+    rec["bundle_pending"] = True
+    persist_updated_txn(rec)
     rc = libc.renameatx_np(-2, os.fsencode(bak_src), -2, os.fsencode(target_app), RENAME_EXCL)
     if rc != 0:
         err = ctypes.get_errno()
@@ -1460,10 +1485,8 @@ if not os.path.lexists(target_app):
     if dev_ino(target_app) != bak_id:
         sys.exit(f"❌ Restored {target_app} identity mismatch after recovery; retaining {txn_path}.")
     sys.stderr.write(f"ℹ️  Recovered previous FluxMarkdown bundle from interrupted {phase} transaction.\n")
-    if phase == "install":
-        rec = detect_pending_ql_on_disk(rec)
-        if os.path.isdir(os.path.join(target_app, "Contents/PlugIns/MarkdownPreview.appex")) and (rec.get("ql_prefs_pending") or rec.get("ql_election_pending")):
-            rec["reregister_pending"] = True
+    if os.environ.get("FLUX_TEST_KILL_AFTER_RECOVERY_RESTORE") == "1":
+        os._exit(137)
     emit_post_steps(rec, cleanup_stage_if_done=True)
     raise SystemExit(0)
 
@@ -1941,10 +1964,38 @@ PY
     return "$rc"
 }
 
+DEFER_SIGNALS=false
+PENDING_SIGNAL=0
+
 on_signal() {
     local sig="$1"
+    if [ "${DEFER_SIGNALS:-false}" = true ]; then
+        PENDING_SIGNAL="$sig"
+        return 0
+    fi
     SIGNAL_EXIT=$((128 + sig))
     exit "$SIGNAL_EXIT"
+}
+
+is_committed_txn_for_this_run() {
+    [ -n "${TXN_FILE:-}" ] && [ -f "$TXN_FILE" ] && [ ! -L "$TXN_FILE" ] || return 1
+    python3 - "$TXN_FILE" "${TARGET_APP:-}" "${STAGED_OBJECT_ID:-}" "${STAGE_DIR:-}" <<'PY_CHK_COMMIT' 2>/dev/null
+import json, sys
+from pathlib import Path
+txn_p, target_app, staged_id, stage_dir = sys.argv[1:5]
+rec = json.loads(Path(txn_p).read_text(encoding="utf-8"))
+if not isinstance(rec, dict):
+    raise SystemExit(1)
+if rec.get("writer") != "dev" or rec.get("phase") != "committed":
+    raise SystemExit(1)
+if rec.get("target") != target_app:
+    raise SystemExit(1)
+if staged_id and rec.get("staged_id") != staged_id:
+    raise SystemExit(1)
+if stage_dir and rec.get("stage_dir") and rec.get("stage_dir") != stage_dir:
+    raise SystemExit(1)
+raise SystemExit(0)
+PY_CHK_COMMIT
 }
 
 cleanup() {
@@ -1955,6 +2006,13 @@ cleanup() {
     # Shield rollback against a second signal and prevent re-entrant EXIT dispatch (P1-01).
     trap '' HUP INT TERM
     trap - EXIT
+    # B19-02 (P1): Honor a verified durable `phase=committed` journal on disk BEFORE consulting
+    # shell flags so a signal arriving between journal replacement and `INSTALL_COMPLETED=true`
+    # (or during post-commit stage removal) NEVER rolls back or deletes a committed app!
+    if [ "$INSTALL_COMPLETED" != true ] && [ "${COMMIT_TXN_FAILED:-false}" != true ] && is_committed_txn_for_this_run; then
+        INSTALL_COMPLETED=true
+        TXN_OWNED_BY_THIS_RUN=false
+    fi
     if [ "$SIGNAL_EXIT" -ne 0 ]; then
         status="$SIGNAL_EXIT"
     elif [ "$INSTALL_COMPLETED" != true ] && [ "$status" -eq 0 ]; then
@@ -1969,14 +2027,78 @@ cleanup() {
         if [ "${COMMIT_TXN_FAILED:-false}" = true ]; then
             keep_stage=true
             echo "⚠️  Retaining transaction journal $TXN_FILE and recovery materials in $STAGE_DIR after commitment persistence failure." >&2
+        elif [ "$INSTALL_COMPLETED" = true ]; then
+            # Post-commit signal cleanup: retire leftover staging directory and committed journal
+            # cleanly without EVER touching TARGET_APP (B19-02).
+            if [ "$keep_stage" = false ]; then
+                rm -rf "$STAGE_DIR" || true
+            fi
+            if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ] && is_committed_txn_for_this_run; then
+                rm -f "$TXN_FILE" || true
+            fi
+            STAGE_DIR=""
         elif [ "$INSTALL_COMPLETED" != true ]; then
-            # B15-02: Prefer atomic RENAME_SWAP rollback when both the placed target and verified previous.app
-            # exist so TARGET_APP is NEVER absent! On fallback volumes (or swap failure), persist & fsync a
-            # rollback-phase TXN BEFORE isolating TARGET_APP, restore previous.app BEFORE deleting rollback_slot,
-            # and never abort restoration if removing rollback_slot fails!
+            # B15-02, B19-01, B19-05, B19-06: Inspect BOTH staged path, previous.app, AND TARGET_APP
+            # against recorded (INITIAL_TARGET_ID, STAGED_OBJECT_ID) before deciding restoration or
+            # deletion! Reverse mid-swap interruptions cleanly, pin INITIAL_TARGET_ID strictly, and
+            # separate pre-swap syscall failures from post-swap identity mismatches!
             local restored_by_swap=false
             local pending_cleanup_slot=""
-            if [ ! -e "$STAGE_DIR/FluxMarkdown.app" ] && [ ! -L "$STAGE_DIR/FluxMarkdown.app" ] && { [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; } && [ -n "$STAGED_OBJECT_ID" ]; then
+            local mid_swap_ambiguous=false
+            local backup_mismatch_detected=false
+            local rb_swap_mismatch=false
+            local rb_prefs_pending=false
+            local rb_elec_pending=false
+            local rb_rereg_pending=false
+            local rb_txn_active=false
+            local rollback_slot="$STAGE_DIR/rollback-target.app"
+            local prev_bak_id=""
+
+            if [ "$INITIAL_TARGET_STATE" = "present" ] && [ -n "$INITIAL_TARGET_ID" ] && [ -n "$STAGED_OBJECT_ID" ] && { [ -e "$STAGE_DIR/FluxMarkdown.app" ] || [ -L "$STAGE_DIR/FluxMarkdown.app" ]; }; then
+                local ms_target_id="" ms_staged_id="" ms_prev_id=""
+                ms_target_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+                ms_staged_id=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/FluxMarkdown.app" 2>/dev/null || true)
+                ms_prev_id=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
+                if [ "$ms_target_id" = "$STAGED_OBJECT_ID" ] && [ "$ms_staged_id" = "$INITIAL_TARGET_ID" ] && [ -z "$ms_prev_id" ]; then
+                    # B19-01 (P1): Forward RENAME_SWAP ran, then shell + helper were interrupted
+                    # BEFORE rename(staged, previous.app)! Reverse swap to put old app back at target!
+                    local ms_rev_rc=0
+                    python3 - "$STAGE_DIR/FluxMarkdown.app" "$TARGET_APP" "$INITIAL_TARGET_ID" "$STAGED_OBJECT_ID" <<'PY_CLEANUP_MIDSWAP_REV' || ms_rev_rc=$?
+import ctypes, os, sys
+staged_p, target_p, exp_old, exp_new = sys.argv[1:5]
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+if libc.renameatx_np(-2, os.fsencode(staged_p), -2, os.fsencode(target_p), 0x00000002) != 0:
+    raise SystemExit(1)
+st_t = os.lstat(target_p)
+st_s = os.lstat(staged_p)
+if f"{st_t.st_dev}:{st_t.st_ino}" != exp_old or f"{st_s.st_dev}:{st_s.st_ino}" != exp_new:
+    raise SystemExit(2)
+PY_CLEANUP_MIDSWAP_REV
+                    if [ "$ms_rev_rc" -eq 0 ]; then
+                        restored_by_swap=true
+                        PLACED=false
+                        echo "⚠️  Reversed interrupted forward swap in cleanup; previous $TARGET_APP restored untouched." >&2
+                    else
+                        mid_swap_ambiguous=true
+                        keep_stage=true
+                        can_restore_previous=false
+                        echo "⚠️  Could not verify mid-swap reversal (rc=$ms_rev_rc); preserving $STAGE_DIR and $TXN_FILE untouched." >&2
+                    fi
+                elif [ "$ms_target_id" = "$INITIAL_TARGET_ID" ] && [ "$ms_staged_id" = "$STAGED_OBJECT_ID" ] && [ -z "$ms_prev_id" ]; then
+                    : # Pre-placement: original target untouched, staged copy not yet moved.
+                elif [ -z "$ms_target_id" ] && [ "$ms_staged_id" = "$STAGED_OBJECT_ID" ] && [ "$ms_prev_id" = "$INITIAL_TARGET_ID" ]; then
+                    : # Fallback 2-move midpoint (after mv target -> previous.app, before RENAME_EXCL); let exclusive restore put previous.app back.
+                else
+                    mid_swap_ambiguous=true
+                    keep_stage=true
+                    can_restore_previous=false
+                    echo "⚠️  Ambiguous mid-swap state in cleanup (target=${ms_target_id:-absent}, staged=${ms_staged_id:-absent}, prev=${ms_prev_id:-absent}); preserving $STAGE_DIR and $TXN_FILE untouched." >&2
+                fi
+            fi
+
+            if [ "$restored_by_swap" != true ] && [ "$mid_swap_ambiguous" != true ] && [ ! -e "$STAGE_DIR/FluxMarkdown.app" ] && [ ! -L "$STAGE_DIR/FluxMarkdown.app" ] && { [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; } && [ -n "$STAGED_OBJECT_ID" ]; then
                 local pre_iso_id
                 pre_iso_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
                 if [ "$pre_iso_id" != "$STAGED_OBJECT_ID" ]; then
@@ -1987,16 +2109,25 @@ cleanup() {
                     fi
                 else
                     local has_prev_backup=false
-                    local prev_bak_id=""
-                    if [ -d "$STAGE_DIR/previous.app" ] && [ ! -L "$STAGE_DIR/previous.app" ]; then
-                        prev_bak_id=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
-                        if [ -n "$prev_bak_id" ] && validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
-                            has_prev_backup=true
+                    if [ -e "$STAGE_DIR/previous.app" ] || [ -L "$STAGE_DIR/previous.app" ]; then
+                        if [ -d "$STAGE_DIR/previous.app" ] && [ ! -L "$STAGE_DIR/previous.app" ]; then
+                            prev_bak_id=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
                         fi
+                        # B19-05 (P2): Require exact pinned INITIAL_TARGET_ID match — NEVER adopt a substituted backup!
+                        if [ -n "$INITIAL_TARGET_ID" ] && [ "$prev_bak_id" = "$INITIAL_TARGET_ID" ] && validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
+                            has_prev_backup=true
+                        else
+                            backup_mismatch_detected=true
+                            keep_stage=true
+                            can_restore_previous=false
+                            echo "❌ Refusing rollback adoption of $STAGE_DIR/previous.app: identity (${prev_bak_id:-invalid}) does not match pinned original target ID (${INITIAL_TARGET_ID:-empty}); preserving $TARGET_APP, $STAGE_DIR, and $TXN_FILE untouched." >&2
+                        fi
+                    elif [ "$INITIAL_TARGET_STATE" = "present" ]; then
+                        backup_mismatch_detected=true
+                        keep_stage=true
+                        can_restore_previous=false
+                        echo "❌ Previous target backup $STAGE_DIR/previous.app is missing while rolling back upgrade; preserving $TARGET_APP and $TXN_FILE untouched." >&2
                     fi
-                    local rb_prefs_pending=false
-                    local rb_elec_pending=false
-                    local rb_rereg_pending=false
                     local rb_uid
                     rb_uid=$(id -u)
                     if [ -n "$QL_PREFS_WRITE_MARKER" ] && [ -f "$QL_PREFS_WRITE_MARKER" ] && [ -n "$QL_PREFS_SNAPSHOT" ] && [ -f "$QL_PREFS_SNAPSHOT" ]; then
@@ -2008,37 +2139,60 @@ cleanup() {
                     if [ "$has_prev_backup" = true ] && [ -d "$STAGE_DIR/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
                         rb_rereg_pending=true
                     fi
-                    local rb_txn_active=false
                     local rb_backup_path="$STAGE_DIR/previous.app"
-                    local rb_slot="$STAGE_DIR/rollback-target.app"
+                    local rb_slot="$rollback_slot"
 
-                    if [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
+                    if [ "$backup_mismatch_detected" != true ] && [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
                         if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
                             if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
-                                "$rb_backup_path" "$prev_bak_id" "$rb_slot" "$STAGED_OBJECT_ID" \
+                                "$rb_backup_path" "$INITIAL_TARGET_ID" "$rb_slot" "$STAGED_OBJECT_ID" \
                                 "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid"; then
                                 rb_txn_active=true
                             fi
                         fi
-                        if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" "$prev_bak_id" "$STAGED_OBJECT_ID" <<'PY_ROLLBACK_SWAP'
+                        local rb_swap_rc=0
+                        python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" "$INITIAL_TARGET_ID" "$STAGED_OBJECT_ID" <<'PY_ROLLBACK_SWAP' || rb_swap_rc=$?
 import ctypes, os, sys
+from pathlib import Path
 prev_p, target_p, expected_prev, expected_staged = sys.argv[1:5]
+ready_f = os.environ.get("FLUX_TEST_ROLLBACK_SWAP_READY_FILE")
+release_f = os.environ.get("FLUX_TEST_ROLLBACK_SWAP_RELEASE_FILE")
+if ready_f:
+    Path(ready_f).write_text("ready\n", encoding="utf-8")
+if release_f:
+    import time as _t
+    _dl = _t.monotonic() + 10.0
+    while _t.monotonic() < _dl and not Path(release_f).exists():
+        _t.sleep(0.02)
+def dev_ino(p: str) -> str:
+    try:
+        st = os.lstat(p)
+        return f"{st.st_dev}:{st.st_ino}"
+    except OSError:
+        return ""
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
 libc.renameatx_np.restype = ctypes.c_int
 rc = libc.renameatx_np(-2, os.fsencode(prev_p), -2, os.fsencode(target_p), 0x00000002)
 if rc != 0:
     raise SystemExit(1)
-st_t = os.lstat(target_p)
-st_p = os.lstat(prev_p)
-if f"{st_t.st_dev}:{st_t.st_ino}" != expected_prev or f"{st_p.st_dev}:{st_p.st_ino}" != expected_staged:
-    raise SystemExit(2)
+new_t_id = dev_ino(target_p)
+disp_id = dev_ino(prev_p)
+if new_t_id == expected_prev and disp_id == expected_staged:
+    raise SystemExit(0)
+# B19-06 (P2): Post-swap identity mismatch (e.g. intervening app C replaced B)! Reverse verified
+# swap to keep C at target and old A in previous.app, NEVER falling through to 2-rename isolation!
+if new_t_id == expected_prev and disp_id and dev_ino(target_p) == expected_prev and dev_ino(prev_p) == disp_id:
+    if libc.renameatx_np(-2, os.fsencode(prev_p), -2, os.fsencode(target_p), 0x00000002) == 0:
+        if dev_ino(target_p) == disp_id and dev_ino(prev_p) == expected_prev:
+            raise SystemExit(2)
+raise SystemExit(3)
 PY_ROLLBACK_SWAP
-                        then
+                        if [ "$rb_swap_rc" -eq 0 ]; then
                             restored_by_swap=true
                             if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
                                 write_rollback_txn_verified "false" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
-                                    "$rb_backup_path" "$prev_bak_id" "$rb_slot" "$STAGED_OBJECT_ID" \
+                                    "$rb_backup_path" "$INITIAL_TARGET_ID" "$rb_slot" "$STAGED_OBJECT_ID" \
                                     "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid" && rb_txn_active=true || true
                             else
                                 rm -f "$TXN_FILE" || true
@@ -2048,15 +2202,23 @@ PY_ROLLBACK_SWAP
                                 keep_stage=true
                                 echo "⚠️  Previous $TARGET_APP restored atomically, but failed to remove failed staged bundle at $STAGE_DIR/previous.app" >&2
                             fi
+                        elif [ "$rb_swap_rc" -eq 2 ] || [ "$rb_swap_rc" -eq 3 ]; then
+                            rb_swap_mismatch=true
+                            keep_stage=true
+                            can_restore_previous=false
+                            if [ "$rb_swap_rc" -eq 2 ]; then
+                                echo "⚠️  $TARGET_APP ownership changed concurrently before rollback swap; reversed swap so intervening bundle remains at $TARGET_APP, original backup preserved at $STAGE_DIR/previous.app, and journal retained at $TXN_FILE." >&2
+                            else
+                                echo "⚠️  $TARGET_APP ownership changed concurrently before rollback swap and reversal could not be confirmed; preserving $TARGET_APP, $STAGE_DIR/previous.app, and $TXN_FILE untouched." >&2
+                            fi
                         fi
                     fi
-                    if [ "$restored_by_swap" != true ]; then
-                        local rollback_slot="$rb_slot"
+                    if [ "$restored_by_swap" != true ] && [ "$backup_mismatch_detected" != true ] && [ "$rb_swap_mismatch" != true ]; then
                         local allow_fallback_isolate=true
                         if [ "$has_prev_backup" = true ]; then
                             # B16-02: Require verified rollback-phase TXN write BEFORE moving TARGET_APP on fallback volumes!
                             if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
-                                "$rb_backup_path" "$prev_bak_id" "$rollback_slot" "$STAGED_OBJECT_ID" \
+                                "$rb_backup_path" "$INITIAL_TARGET_ID" "$rollback_slot" "$STAGED_OBJECT_ID" \
                                 "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$rb_uid"; then
                                 rb_txn_active=true
                             else
@@ -2097,8 +2259,6 @@ if rc != 0:
     raise SystemExit(1)
 PY_RESTORE_INTERVENING
                                 then
-                                    rm -f "$TXN_FILE" || true
-                                    rb_txn_active=false
                                     echo "⚠️  $TARGET_APP ownership changed before rollback deletion ($moved_id != $STAGED_OBJECT_ID); restored intervening directory untouched and preserving backup at $STAGE_DIR/previous.app" >&2
                                 else
                                     echo "⚠️  $TARGET_APP ownership changed before rollback deletion ($moved_id != $STAGED_OBJECT_ID); preserved intervening directory at $rollback_slot and backup at $STAGE_DIR/previous.app" >&2
@@ -2112,15 +2272,19 @@ PY_RESTORE_INTERVENING
                     fi
                 fi
             fi
-            # Decouple preserving diagnostic files (`keep_stage`) from restoring `previous.app` (B7-13, B15-02),
-            # restore using atomic RENAME_EXCL + dev:ino verification BEFORE removing failed rollback slot,
+            # Decouple preserving diagnostic files (`keep_stage`) from restoring `previous.app` (B7-13, B15-02, B19-05),
+            # restore using atomic RENAME_EXCL + pinned INITIAL_TARGET_ID verification BEFORE removing failed rollback slot,
             # AND re-register restored host & extension with bounded helpers before checking election (B13-07).
             local previous_restored_on_disk="$restored_by_swap"
             if [ "$restored_by_swap" != true ] && [ "$can_restore_previous" = true ] && { [ -e "$STAGE_DIR/previous.app" ] || [ -L "$STAGE_DIR/previous.app" ]; }; then
                 if [ ! -e "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ]; then
                     local prev_id restored_id
                     prev_id=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
-                    if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_RESTORE_EXCL'
+                    if [ -z "$INITIAL_TARGET_ID" ] || [ "$prev_id" != "$INITIAL_TARGET_ID" ] || [ -L "$STAGE_DIR/previous.app" ] || ! validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
+                        backup_mismatch_detected=true
+                        keep_stage=true
+                        echo "❌ Refusing exclusive restore of $STAGE_DIR/previous.app: identity (${prev_id:-invalid}) does not match pinned original target ID (${INITIAL_TARGET_ID:-empty}); preserving $STAGE_DIR and $TXN_FILE untouched." >&2
+                    elif python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_RESTORE_EXCL'
 import ctypes, os, sys
 AT_FDCWD = -2
 RENAME_EXCL = 0x00000004
@@ -2135,10 +2299,10 @@ if rc != 0:
 PY_RESTORE_EXCL
                     then
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
-                        if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
+                        if [ -n "$INITIAL_TARGET_ID" ] && [ "$restored_id" = "$INITIAL_TARGET_ID" ]; then
                             if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
                                 write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
-                                    "$STAGE_DIR/previous.app" "$prev_id" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
+                                    "$STAGE_DIR/previous.app" "$INITIAL_TARGET_ID" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
                                     "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$(id -u)" && rb_txn_active=true || true
                             else
                                 rm -f "$TXN_FILE" || true
@@ -2147,7 +2311,7 @@ PY_RESTORE_EXCL
                             previous_restored_on_disk=true
                         else
                             keep_stage=true
-                            echo "⚠️  Restored $TARGET_APP identity mismatch ($restored_id != $prev_id)." >&2
+                            echo "⚠️  Restored $TARGET_APP identity mismatch ($restored_id != $INITIAL_TARGET_ID)." >&2
                         fi
                     else
                         keep_stage=true
@@ -2234,19 +2398,21 @@ PY_RESTORE_EXCL
                     fi
                 fi
             fi
-            # B17-17: Persist pending user-state (QL prefs/election) rollback records INDEPENDENTLY of
-            # whether a previous bundle existed (including fresh installs where INITIAL_TARGET_STATE=absent)!
+            # B17-17, B19-01, B19-05, B19-06: Persist pending rollback records whenever restoration
+            # is not positively verified against pinned INITIAL_TARGET_ID or user-state recovery remains!
             local bundle_restored_on_disk=false
             if [ "$INITIAL_TARGET_STATE" = "present" ]; then
                 if [ "$previous_restored_on_disk" = true ]; then
                     bundle_restored_on_disk=true
-                elif [ ! -e "$STAGE_DIR/previous.app" ] && [ ! -L "$STAGE_DIR/previous.app" ] && [ "$PLACED" != true ]; then
-                    bundle_restored_on_disk=true
+                elif [ "${mid_swap_ambiguous:-false}" != true ] && [ "${backup_mismatch_detected:-false}" != true ] && [ "${rb_swap_mismatch:-false}" != true ] && [ ! -e "$STAGE_DIR/previous.app" ] && [ ! -L "$STAGE_DIR/previous.app" ] && [ "$PLACED" != true ]; then
+                    local cur_chk_id=""
+                    cur_chk_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+                    if [ -n "$INITIAL_TARGET_ID" ] && [ "$cur_chk_id" = "$INITIAL_TARGET_ID" ]; then
+                        bundle_restored_on_disk=true
+                    fi
                 fi
             else
                 if [ ! -e "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ]; then
-                    bundle_restored_on_disk=true
-                elif [ "$PLACED" != true ]; then
                     bundle_restored_on_disk=true
                 fi
             fi
@@ -2258,7 +2424,7 @@ PY_RESTORE_EXCL
                     local final_bak_path="" final_bak_id=""
                     if [ "$INITIAL_TARGET_STATE" = "present" ]; then
                         final_bak_path="$STAGE_DIR/previous.app"
-                        final_bak_id="${prev_bak_id:-$INITIAL_TARGET_ID}"
+                        final_bak_id="$INITIAL_TARGET_ID"
                     fi
                     write_rollback_txn_verified "$( [ "$bundle_restored_on_disk" = true ] && echo false || echo true )" \
                         "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
@@ -2438,6 +2604,10 @@ if libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), RENAME_SW
     raise SystemExit(1)
 if os.environ.get("FLUX_TEST_SWAP_EXIT_AFTER_SWAP") == "1":
     raise SystemExit(99)
+if os.environ.get("FLUX_TEST_TERM_SHELL_AFTER_SWAP") == "1":
+    import signal as _sig
+    os.kill(os.getppid(), _sig.SIGTERM)
+    os.kill(os.getpid(), _sig.SIGTERM)
 try:
     st = os.lstat(staged)
     got_id = f"{st.st_dev}:{st.st_ino}"
@@ -2788,23 +2958,34 @@ if [ "$FINAL_OBJECT_ID" != "$STAGED_OBJECT_ID" ]; then
     exit 1
 fi
 
-# B18-02: Durably persist and read back `phase=committed` BEFORE removing backups/stage or
-# unlinking the journal so a failed journal unlink can NEVER roll back an already committed app,
-# and a failed commit write retains all recovery materials cleanly!
+# B18-02 & B19-02: Defer signals across commit persistence -> completion flag handoff AND honor
+# the committed journal in EXIT cleanup so a signal during commit or stage removal can NEVER roll
+# back or delete an already committed app!
+DEFER_SIGNALS=true
 if ! write_committed_txn_verified "$INITIAL_TARGET_STATE" "$FWD_BAK_PATH" "$FWD_BAK_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" "$(id -u)" "$STAGE_DIR" "$STAGE_DIR_ID"; then
     COMMIT_TXN_FAILED=true
     KEEP_STAGE_ON_EXIT=true
+    DEFER_SIGNALS=false
     echo "❌ Installation registered, but could not durably record committed transaction state at $TXN_FILE; retaining recovery materials in $STAGE_DIR." >&2
     exit 1
 fi
 TXN_OWNED_BY_THIS_RUN=false
 INSTALL_COMPLETED=true
+DEFER_SIGNALS=false
 if [ "$KEEP_STAGE_ON_EXIT" = false ] && [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
+    if [ "${FLUX_TEST_SIGNAL_DURING_STAGE_CLEANUP:-0}" = "1" ]; then
+        rm -rf "$STAGE_DIR/previous.app" || true
+        kill -TERM $$
+    fi
     rm -rf "$STAGE_DIR" || true
     STAGE_DIR=""
 fi
 if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! rm -f "$TXN_FILE"; then
     echo "⚠️  Installation committed cleanly, but failed to remove committed journal $TXN_FILE; next run will finish cleanup without rolling back." >&2
+fi
+if [ "${PENDING_SIGNAL:-0}" -ne 0 ]; then
+    SIGNAL_EXIT=$((128 + PENDING_SIGNAL))
+    exit "$SIGNAL_EXIT"
 fi
 
 # 7. Post-commit: set as default handler for .md files (all commands supervised with bounded group

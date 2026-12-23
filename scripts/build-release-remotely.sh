@@ -96,7 +96,16 @@ class _InterruptedSignal(BaseException):
         self.signum = signum
 
 
+_defer_signals = False
+_deferred_sig: int | None = None
+
+
 def _handle_signal(signum: int, _frame) -> None:
+    global _deferred_sig
+    if _defer_signals:
+        if _deferred_sig is None:
+            _deferred_sig = signum
+        return
     raise _InterruptedSignal(signum)
 
 
@@ -116,68 +125,99 @@ def _group_alive(pgid: int) -> bool:
         return exc.errno != errno.ESRCH
 
 
-def _terminate_and_reap_group(proc: subprocess.Popen) -> bool:
-    pgid = proc.pid
+def _terminate_and_reap_group(proc: subprocess.Popen, *, restore_handlers: bool = True) -> bool:
+    # B19-18: Suppress secondary signals while reaping our owned process group so a second SIGTERM
+    # during the 1.5s TERM grace period can NEVER escape before SIGKILL and leave a downloader alive!
+    prev = {}
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        prev[sig] = signal.signal(sig, signal.SIG_IGN)
     try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    td = time.monotonic() + 1.5
-    while time.monotonic() < td:
-        if proc.poll() is not None and not _group_alive(pgid):
-            break
-        time.sleep(0.02)
-    if proc.poll() is None or _group_alive(pgid):
+        pgid = proc.pid
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-        kd = time.monotonic() + 2.5
-        while time.monotonic() < kd:
+        td = time.monotonic() + 1.5
+        while time.monotonic() < td:
             if proc.poll() is not None and not _group_alive(pgid):
                 break
             time.sleep(0.02)
-    if proc.poll() is None:
-        try:
-            proc.wait(timeout=0.5)
-        except subprocess.TimeoutExpired:
-            pass
-    for pipe in (proc.stdout, proc.stderr):
-        if pipe is not None:
+        if proc.poll() is None or _group_alive(pgid):
             try:
-                pipe.close()
-            except OSError:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
                 pass
-    return proc.poll() is not None and not _group_alive(pgid)
+            kd = time.monotonic() + 2.5
+            while time.monotonic() < kd:
+                if proc.poll() is not None and not _group_alive(pgid):
+                    break
+                time.sleep(0.02)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        return proc.poll() is not None and not _group_alive(pgid)
+    finally:
+        if restore_handlers:
+            for sig, h in prev.items():
+                signal.signal(sig, h)
 
 
 def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stderr: bool = False) -> tuple[int, str, str]:
+    global _defer_signals, _deferred_sig
     rem = remaining_budget()
     if rem <= 0:
         return 124, '', 'shared remote release build deadline exceeded'
     stdout_target = subprocess.PIPE if capture_stdout else (sys.stderr if stream_to_stderr else subprocess.DEVNULL)
     stderr_target = subprocess.PIPE if capture_stdout else sys.stderr
-    proc = subprocess.Popen(
-        argv,
-        stdout=stdout_target,
-        stderr=stderr_target,
-        text=True,
-        start_new_session=True,
-    )
+    # B19-18: Defer signals across Popen spawn so a signal cannot orphan an unbound child PGID!
+    _defer_signals = True
+    _deferred_sig = None
     try:
+        proc = subprocess.Popen(
+            argv,
+            stdout=stdout_target,
+            stderr=stderr_target,
+            text=True,
+            start_new_session=True,
+        )
+    finally:
+        _defer_signals = False
+    try:
+        if _deferred_sig is not None:
+            sig_hit = _deferred_sig
+            _deferred_sig = None
+            raise _InterruptedSignal(sig_hit)
         out, err = proc.communicate(timeout=rem)
         return proc.returncode, (out or ''), (err or '')
     except subprocess.TimeoutExpired:
-        _terminate_and_reap_group(proc)
+        reaped = _terminate_and_reap_group(proc)
+        if not reaped:
+            sys.stderr.write(f'❌ Timed-out subprocess group pgid={proc.pid} could not be confirmed quiescent.\n')
+            return 125, '', 'subprocess group failed to terminate cleanly'
         return 124, '', ''
     except (_InterruptedSignal, KeyboardInterrupt) as exc:
-        # B17-16: Terminate and reap only our owned local process group while preserving run_state_path!
-        _terminate_and_reap_group(proc)
+        # B17-16 & B19-18: Terminate and reap only our owned local process group with repeat signals
+        # ignored during cleanup, verifying group quiescence while preserving run_state_path!
+        reaped = _terminate_and_reap_group(proc, restore_handlers=False)
         sig_num = exc.signum if isinstance(exc, _InterruptedSignal) else signal.SIGINT
-        sys.stderr.write(
-            f'❌ Remote release build waiter interrupted (signal={sig_num}); '
-            f'reaped local subprocess group and preserved resumable run state at {run_state_path}.\n'
-        )
+        if reaped:
+            sys.stderr.write(
+                f'❌ Remote release build waiter interrupted (signal={sig_num}); '
+                f'reaped local subprocess group and preserved resumable run state at {run_state_path}.\n'
+            )
+        else:
+            sys.stderr.write(
+                f'❌ Remote release build waiter interrupted (signal={sig_num}); '
+                f'WARNING: subprocess group pgid={proc.pid} did not confirm quiescence; preserved state at {run_state_path}.\n'
+            )
         raise SystemExit(128 + sig_num)
 
 
@@ -211,8 +251,11 @@ def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
     if status in ('queued', 'in_progress', 'waiting', 'pending', 'requested'):
         return 'rejoin', info, ''
     if status == 'completed':
+        # B19-17: Never retire a completed run when GitHub returns an empty/null conclusion!
+        if not conclusion:
+            return 'transient-error', None, f'Saved run {run_id} reports status=completed with empty conclusion; waiting for definitive outcome'
         if conclusion != 'success':
-            return 'terminal-retire', None, f'Saved run {run_id} completed with conclusion={conclusion or "unknown"}'
+            return 'terminal-retire', None, f'Saved run {run_id} completed with conclusion={conclusion}'
         # B17-14: Verify exact available non-expired `release-app` artifact BEFORE reusing a completed run!
         art_rc, art_out, art_err = run_bounded(['gh', 'api', '--paginate', '--slurp', f'repos/{target_repo}/actions/runs/{run_id}/artifacts'])
         if art_rc == 124:
@@ -261,41 +304,85 @@ if rc != 0:
     raise SystemExit(1)
 
 
-def reconcile_pending_dispatch(dispatch_token: str) -> tuple[str, str, str, str]:
-    """Reconcile an unknown dispatch outcome by unique dispatch_token (B18-17).
+def _parse_iso_utc(raw: str | None) -> datetime.datetime | None:
+    s = str(raw or '').strip()
+    if not s:
+        return None
+    if s.endswith('Z'):
+        s = s[:-1] + '+00:00'
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.astimezone(datetime.timezone.utc)
+    except ValueError:
+        return None
+
+
+def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '') -> tuple[str, str, str, str]:
+    """Reconcile an unknown dispatch outcome by unique dispatch_token across paginated workflow
+    runs back to dispatch_started_at minus a clock-skew margin under the shared deadline (B18-17, B19-16).
     Returns (status, run_id, run_url, detail) where status is one of:
       'found', 'pending', 'ambiguous', 'timeout', 'transient-error'.
     """
-    rc, out, err = run_bounded([
-        'gh', 'run', 'list',
-        '--workflow', 'release-build.yml',
-        '--repo', target_repo,
-        '--event', 'workflow_dispatch',
-        '--limit', '25',
-        '--json', 'databaseId,displayTitle,headSha,status,conclusion,url',
-    ])
-    if rc == 124:
-        return 'timeout', '', '', f'Timed out reconciling pending workflow dispatch token {dispatch_token}'
-    if rc != 0:
-        return 'transient-error', '', '', f'Could not query workflow runs to reconcile {dispatch_token} (rc={rc}): {(err or out).strip()}'
-    try:
-        runs = json.loads(out)
-    except Exception as exc:
-        return 'transient-error', '', '', f'Malformed JSON from gh run list while reconciling {dispatch_token}: {exc}'
-    if not isinstance(runs, list):
-        return 'transient-error', '', '', f'Unexpected gh run list schema while reconciling {dispatch_token}'
+    per_page = int(os.environ.get('FLUX_TEST_REMOTE_DISPATCH_PAGE_SIZE', '100'))
+    if per_page < 1 or per_page > 100:
+        per_page = 100
+    started_dt = _parse_iso_utc(dispatch_started_at)
+    # 10-minute clock-skew margin before dispatch_started_at so minor clock drift never truncates early.
+    cutoff_dt = (started_dt - datetime.timedelta(minutes=10)) if started_dt is not None else None
     marker = f'[{dispatch_token}]'
-    matches = []
-    for r in runs:
-        if not isinstance(r, dict):
-            continue
-        if str(r.get('headSha') or '').strip() != expected_commit:
-            continue
-        title = str(r.get('displayTitle') or '')
-        if marker in title:
-            rid = str(r.get('databaseId') or '').strip()
-            if re.fullmatch(r'[0-9]+', rid):
-                matches.append((rid, str(r.get('url') or '').strip()))
+    matches: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+    page = 1
+    max_pages = 50
+
+    while page <= max_pages:
+        if remaining_budget() <= 0:
+            return 'timeout', '', '', f'Timed out reconciling pending workflow dispatch token {dispatch_token}'
+        endpoint = (
+            f'repos/{target_repo}/actions/workflows/release-build.yml/runs'
+            f'?event=workflow_dispatch&per_page={per_page}&page={page}'
+        )
+        rc, out, err = run_bounded(['gh', 'api', endpoint])
+        if rc == 124:
+            return 'timeout', '', '', f'Timed out reconciling pending workflow dispatch token {dispatch_token}'
+        if rc != 0:
+            return 'transient-error', '', '', f'Could not query workflow runs page {page} to reconcile {dispatch_token} (rc={rc}): {(err or out).strip()}'
+        try:
+            payload = json.loads(out)
+        except Exception as exc:
+            return 'transient-error', '', '', f'Malformed JSON from workflow runs page {page} while reconciling {dispatch_token}: {exc}'
+        if isinstance(payload, dict) and isinstance(payload.get('workflow_runs'), list):
+            runs = payload['workflow_runs']
+        elif isinstance(payload, list):
+            runs = payload
+        else:
+            return 'transient-error', '', '', f'Unexpected workflow runs schema on page {page} while reconciling {dispatch_token}'
+
+        oldest_created_on_page: datetime.datetime | None = None
+        for r in runs:
+            if not isinstance(r, dict):
+                continue
+            created_dt = _parse_iso_utc(r.get('created_at') or r.get('createdAt'))
+            if created_dt is not None and (oldest_created_on_page is None or created_dt < oldest_created_on_page):
+                oldest_created_on_page = created_dt
+            sha = str(r.get('head_sha') or r.get('headSha') or '').strip()
+            if sha != expected_commit:
+                continue
+            title = str(r.get('display_title') or r.get('displayTitle') or r.get('name') or '')
+            if marker in title:
+                rid = str(r.get('id') or r.get('databaseId') or '').strip()
+                if re.fullmatch(r'[0-9]+', rid) and rid not in seen_ids:
+                    seen_ids.add(rid)
+                    matches.append((rid, str(r.get('html_url') or r.get('url') or '').strip()))
+
+        if len(runs) < per_page:
+            break
+        if cutoff_dt is not None and oldest_created_on_page is not None and oldest_created_on_page < cutoff_dt:
+            break
+        page += 1
+
     if len(matches) == 1:
         return 'found', matches[0][0], matches[0][1], ''
     if len(matches) > 1:
@@ -307,22 +394,34 @@ def reconcile_pending_dispatch(dispatch_token: str) -> tuple[str, str, str, str]
 run_id = ''
 run_url = ''
 rejoined_info = None
-if run_state_path.is_file():
+if run_state_path.exists() or run_state_path.is_symlink():
+    # B19-17: Never treat an unreadable or malformed resumable state file as absence! Preserve it
+    # untouched and refuse to overwrite or dispatch a duplicate remote build!
     try:
+        if run_state_path.is_symlink() or not run_state_path.is_file():
+            raise ValueError('run state path is not a regular file')
         saved = json.loads(run_state_path.read_text(encoding='utf-8'))
-    except Exception:
-        saved = None
+        if not isinstance(saved, dict):
+            raise ValueError('run state root is not a JSON object')
+        if not all(isinstance(saved.get(k), str) and saved.get(k) for k in ('version', 'commit', 'repo')):
+            raise ValueError('run state missing required version/commit/repo fields')
+    except Exception as exc:
+        sys.stderr.write(
+            f'❌ Existing resumable remote build state {run_state_path} is unreadable or malformed ({exc}); '
+            'preserving it untouched without dispatching a duplicate build. Inspect or remove it manually.\n'
+        )
+        raise SystemExit(1)
     if (
-        isinstance(saved, dict)
-        and saved.get('version') == expected_version
+        saved.get('version') == expected_version
         and saved.get('commit') == expected_commit
         and saved.get('repo') == target_repo
     ):
         cand_id = str(saved.get('run_id') or '').strip()
         pending_token = str(saved.get('dispatch_token') or '').strip()
+        pending_started_at = str(saved.get('dispatch_started_at') or '').strip()
         if not re.fullmatch(r'[0-9]+', cand_id) and pending_token:
-            # B18-17: Reconcile previously persisted dispatch intent before ever dispatching a duplicate!
-            rec_status, rec_id, rec_url, rec_detail = reconcile_pending_dispatch(pending_token)
+            # B18-17 & B19-16: Reconcile previously persisted dispatch intent before ever dispatching a duplicate!
+            rec_status, rec_id, rec_url, rec_detail = reconcile_pending_dispatch(pending_token, pending_started_at)
             if rec_status == 'found':
                 cand_id = rec_id
                 saved = dict(saved)
@@ -409,7 +508,7 @@ if not run_id:
     run_id = run_url.rsplit('/', 1)[-1] if run_url else ''
     if not re.fullmatch(r'[0-9]+', run_id):
         # Attempt immediate token reconciliation within remaining budget when gh omits run URL!
-        rec_status, rec_id, rec_url, rec_detail = reconcile_pending_dispatch(dispatch_token)
+        rec_status, rec_id, rec_url, rec_detail = reconcile_pending_dispatch(dispatch_token, dispatch_started_at)
         if rec_status == 'found':
             run_id, run_url = rec_id, rec_url
         else:

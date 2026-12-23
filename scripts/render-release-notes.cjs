@@ -390,8 +390,18 @@ function isPureArtworkInline(inlineTok) {
 function isPureArtworkHtmlBlock(rawContent) {
     const trimmed = String(rawContent || '').trim();
     if (!trimmed) return true;
-    if (/^<!--[\s\S]*-->$/.test(trimmed)) return true;
-    if (/^(?:<\s*(?:p|div|figure|center)\b[^>]*>\s*)?<\s*img\b[^>]*\/?>(?:\s*<\/\s*(?:p|div|figure|center)\s*>)?$/i.test(trimmed)) {
+    // B19-13: Strip individual HTML comment tokens non-greedily so visible text sandwiched
+    // between two comments (`<!-- a -->text<!-- b -->`) is NEVER hidden as a pure comment!
+    let rest = trimmed;
+    while (true) {
+        const next = rest.replace(/<!--[\s\S]*?-->/g, '');
+        if (next === rest) break;
+        rest = next;
+    }
+    if (rest.includes('<!--') || rest.includes('-->')) return false;
+    const remaining = rest.trim();
+    if (!remaining) return true;
+    if (/^(?:<\s*(?:p|div|figure|center)\b[^>]*>\s*)?<\s*img\b[^>]*\/?>(?:\s*<\/\s*(?:p|div|figure|center)\s*>)?$/i.test(remaining)) {
         return true;
     }
     return false;

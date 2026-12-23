@@ -204,17 +204,57 @@ with (out / 'monitor.log').open('w') as log:
             # waits, and reaps the child probe even when process-identity.json was never written (B5-31).
             monitor.terminate()
             try:
-                monitor.wait(timeout=15)
+                monitor.wait(timeout=float(os.environ.get('FLUX_PROFILE_MONITOR_TERM_GRACE_SEC', '15')))
             except subprocess.TimeoutExpired:
-                identity_file = out / 'process-identity.json'
-                if identity_file.exists():
+                # B19-22: Consult probe-launch.json (persisted immediately upon probe launch, even
+                # before WebContent discovery) with fallback to process-identity.json, verify owned
+                # probe identity, terminate/kill the ENTIRE probe process group, and confirm PGID quiescence!
+                def _group_alive(pgid: int) -> bool:
                     try:
-                        saved = json.loads(identity_file.read_text())
+                        os.killpg(pgid, 0)
+                        return True
+                    except ProcessLookupError:
+                        return False
+                    except PermissionError:
+                        return True
+                    except OSError:
+                        return False
+
+                for rec_file in (out / 'probe-launch.json', out / 'process-identity.json'):
+                    if not rec_file.exists():
+                        continue
+                    try:
+                        saved = json.loads(rec_file.read_text())
                         probe_pid = int(saved['probePid'])
+                        probe_pgid = int(saved.get('probePgid') or probe_pid)
                         probe_start = normalize_lstart(saved.get('probeStartedAt'))
-                        # Only signal probePid if its lstart and parent PID still match this monitor (B7-26).
-                        if probe_start and process_lstart(probe_pid) == probe_start and process_ppid(probe_pid) == monitor.pid:
-                            os.kill(probe_pid, signal.SIGKILL)
+                        rec_monitor_pid = saved.get('monitorPid')
+                        monitor_matches = (rec_monitor_pid is None) or (int(rec_monitor_pid) == monitor.pid)
+                        # Verify leader lstart + ppid == monitor.pid (still true for both live and zombie leaders!).
+                        if (
+                            monitor_matches
+                            and probe_pgid > 0
+                            and probe_pgid != os.getpgid(0)
+                            and probe_start
+                            and process_lstart(probe_pid) == probe_start
+                            and process_ppid(probe_pid) == monitor.pid
+                        ):
+                            try:
+                                os.killpg(probe_pgid, signal.SIGTERM)
+                            except ProcessLookupError:
+                                pass
+                            grace_dl = time.monotonic() + 1.0
+                            while time.monotonic() < grace_dl and _group_alive(probe_pgid):
+                                time.sleep(0.05)
+                            if _group_alive(probe_pgid):
+                                try:
+                                    os.killpg(probe_pgid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                                kill_dl = time.monotonic() + 2.0
+                                while time.monotonic() < kill_dl and _group_alive(probe_pgid):
+                                    time.sleep(0.05)
+                            break
                     except (OSError, KeyError, TypeError, ValueError):
                         pass
                 monitor.kill()

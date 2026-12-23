@@ -845,19 +845,32 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             app_fixture = make_disposable_app(tmp / 'dmg-app/FluxMarkdown.app', version='1.2.3', build='3', with_nested=False)
             shims = tmp / 'shims'
             shims.mkdir()
+            hdiutil_state = tmp / 'hdiutil-attached.state'
             (shims / 'hdiutil').write_text(
                 f'#!/bin/bash\n'
+                f'STATE="{hdiutil_state}"\n'
                 f'if [ "$1" = "imageinfo" ]; then exit 0; fi\n'
+                f'if [ "$1" = "info" ]; then\n'
+                f'  if [ -f "$STATE" ]; then\n'
+                f'    IFS=$\'\\t\' read -r st_dmg st_mp < "$STATE"\n'
+                f'    printf \'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>images</key><array><dict><key>image-path</key><string>%s</string><key>system-entities</key><array><dict><key>mount-point</key><string>%s</string></dict></array></dict></array></dict></plist>\\n\' "$st_dmg" "$st_mp"\n'
+                f'  else\n'
+                f'    printf \'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>images</key><array/></dict></plist>\\n\'\n'
+                f'  fi\n'
+                f'  exit 0\n'
+                f'fi\n'
                 f'if [ "$1" = "attach" ]; then\n'
+                f'  dmg="$2"; mp=""\n'
                 f'  while [ "$#" -gt 0 ]; do\n'
                 f'    if [ "$1" = "-mountpoint" ]; then mp="$2"; shift 2; else shift; fi\n'
                 f'  done\n'
                 f'  /usr/bin/ditto "{app_fixture}" "$mp/FluxMarkdown.app"\n'
                 f'  printf "#!/bin/bash\\nexit 0\\n" > "$mp/install-flux-markdown.sh"\n'
                 f'  chmod +x "$mp/install-flux-markdown.sh"\n'
+                f'  printf "%s\\t%s\\n" "$dmg" "$mp" > "$STATE"\n'
                 f'  exit 0\n'
                 f'fi\n'
-                f'if [ "$1" = "detach" ]; then rm -rf "$2"/* 2>/dev/null || true; exit 0; fi\n'
+                f'if [ "$1" = "detach" ]; then rm -rf "$2"/* 2>/dev/null || true; rm -f "$STATE"; exit 0; fi\n'
                 f'exit 0\n',
                 encoding='utf-8',
             )
@@ -1057,16 +1070,29 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
                 f'printf "%s" "signed-dmg-bytes" > "$out"\n',
                 encoding='utf-8',
             )
+            hdiutil_state = tmp / 'hdiutil-submit-attached.state'
             (shims / 'hdiutil').write_text(
                 f'#!/bin/bash\n'
+                f'STATE="{hdiutil_state}"\n'
+                f'if [ "$1" = "info" ]; then\n'
+                f'  if [ -f "$STATE" ]; then\n'
+                f'    IFS=$\'\\t\' read -r st_dmg st_mp < "$STATE"\n'
+                f'    printf \'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>images</key><array><dict><key>image-path</key><string>%s</string><key>system-entities</key><array><dict><key>mount-point</key><string>%s</string></dict></array></dict></array></dict></plist>\\n\' "$st_dmg" "$st_mp"\n'
+                f'  else\n'
+                f'    printf \'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>images</key><array/></dict></plist>\\n\'\n'
+                f'  fi\n'
+                f'  exit 0\n'
+                f'fi\n'
                 f'if [ "$1" = "attach" ]; then\n'
+                f'  dmg="$2"; mp=""\n'
                 f'  while [ "$#" -gt 0 ]; do\n'
                 f'    if [ "$1" = "-mountpoint" ]; then mp="$2"; shift 2; else shift; fi\n'
                 f'  done\n'
                 f'  /usr/bin/ditto "{app_fixture}" "$mp/FluxMarkdown.app"\n'
+                f'  printf "%s\\t%s\\n" "$dmg" "$mp" > "$STATE"\n'
                 f'  exit 0\n'
                 f'fi\n'
-                f'if [ "$1" = "detach" ]; then rm -rf "$2"/* 2>/dev/null || true; exit 0; fi\n'
+                f'if [ "$1" = "detach" ]; then rm -rf "$2"/* 2>/dev/null || true; rm -f "$STATE"; exit 0; fi\n'
                 f'exit 0\n',
                 encoding='utf-8',
             )

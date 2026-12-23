@@ -100,13 +100,23 @@ final class HomebrewTapTests: XCTestCase {
             encoding: .utf8
         )
 
-        // B10-02: Use ONE sanitized environment for ALL git and bash child processes (stripping
-        // GIT_DIR / GIT_WORK_TREE / GIT_INDEX_FILE / GIT_COMMON_DIR / GIT_OBJECT_DIRECTORY /
-        // GIT_ALTERNATE_OBJECT_DIRECTORIES and isolating global/system git config) so the developer's
-        // live Git index or hooks can NEVER be touched even when launched with GIT_INDEX_FILE set.
+        // B10-02 & B19-28: Use ONE sanitized environment for ALL git and bash child processes
+        // (stripping GIT_* variables AND operator release/DMG overrides like FLUX_DMG_PATH /
+        // FLUX_EXPECTED_DMG_SHA256 / HOMEBREW_TAP_* / RELEASE_TARGET_REPO) so neither the live
+        // Git index nor inherited operator release inputs can contaminate fixture execution!
+        let strippedReleaseOverrides: Set<String> = [
+            "GH_REPO",
+            "FLUX_DMG_PATH",
+            "FLUX_EXPECTED_DMG_SHA256",
+            "HOMEBREW_TAP_DIR",
+            "HOMEBREW_TAP_REPO",
+            "FLUX_ALLOW_LOCAL_TAP_ORIGIN",
+            "RELEASE_TARGET_REPO",
+            "GITHUB_REPOSITORY",
+        ]
         func sanitizedEnvironment(extra: [String: String] = [:]) -> [String: String] {
             var env = ProcessInfo.processInfo.environment.filter { key, _ in
-                !key.hasPrefix("GIT_") && key != "GH_REPO"
+                !key.hasPrefix("GIT_") && !strippedReleaseOverrides.contains(key)
             }
             env["GIT_CONFIG_GLOBAL"] = "/dev/null"
             env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -174,6 +184,7 @@ final class HomebrewTapTests: XCTestCase {
         let expectedSHA256 = try XCTUnwrap(shaOut.split(separator: " ").first.map(String.init))
         XCTAssertEqual(expectedSHA256.count, 64)
 
+        let fixtureDMGPath = repo.appendingPathComponent("build/artifacts/FluxMarkdown.dmg").path
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/bash")
         proc.arguments = [repo.appendingPathComponent("scripts/update-homebrew-cask.sh").path, "1.2.3"]
@@ -181,6 +192,8 @@ final class HomebrewTapTests: XCTestCase {
         proc.environment = sanitizedEnvironment(extra: [
             "HOMEBREW_TAP_DIR": tap.path,
             "FLUX_ALLOW_LOCAL_TAP_ORIGIN": "1",
+            "FLUX_DMG_PATH": fixtureDMGPath,
+            "FLUX_EXPECTED_DMG_SHA256": expectedSHA256,
             "CI": "true",
         ])
         proc.standardInput = FileHandle.nullDevice
@@ -211,6 +224,29 @@ final class HomebrewTapTests: XCTestCase {
         let tapContent = try String(contentsOf: tap.appendingPathComponent("Casks/flux-markdown.rb"), encoding: .utf8)
         XCTAssertTrue(tapContent.contains("version \"1.2.3\""))
         XCTAssertTrue(tapContent.contains("sha256 \"\(expectedSHA256)\""), "Tap cask must contain exact DMG sha256")
+    }
+
+    func testOfficialCaskDraftIgnoresConflictingInheritedReleaseOverrides() throws {
+        // B19-28: Even if the parent process environment carries conflicting FLUX_DMG_PATH and
+        // FLUX_EXPECTED_DMG_SHA256 values, the Homebrew tap test harness must isolate and bind
+        // strictly to the fixture DMG and produce identical cask output!
+        let priorPath = ProcessInfo.processInfo.environment["FLUX_DMG_PATH"]
+        let priorSha = ProcessInfo.processInfo.environment["FLUX_EXPECTED_DMG_SHA256"]
+        setenv("FLUX_DMG_PATH", "/nonexistent/operator/FluxMarkdown.dmg", 1)
+        setenv("FLUX_EXPECTED_DMG_SHA256", String(repeating: "0", count: 64), 1)
+        defer {
+            if let priorPath {
+                setenv("FLUX_DMG_PATH", priorPath, 1)
+            } else {
+                unsetenv("FLUX_DMG_PATH")
+            }
+            if let priorSha {
+                setenv("FLUX_EXPECTED_DMG_SHA256", priorSha, 1)
+            } else {
+                unsetenv("FLUX_EXPECTED_DMG_SHA256")
+            }
+        }
+        try testOfficialCaskDraftIsGeneratedOutsideTapCasksDirectoryInIsolatedTempTap()
     }
 
     func testLiveAdjacentHomebrewTapLayoutWhenExplicitlyEnabled() throws {

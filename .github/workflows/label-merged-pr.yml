@@ -773,8 +773,13 @@ jobs:
               `${negHead}(?:${commaIssueItem}){1,5}$`,
               'i'
             );
+            const trailingItemNoFinalComma = `(?:[a-z][a-z'’-]*\\s+(?:(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${listAdv})\\s+){0,2}${issueRefTok}\\s*,?\\s*(?:${listAdv}\\s+){0,2}(?:to\\s+(?:${listAdv}\\s+){0,2})?)`;
+            // B19-27: Accept coordinated negative lists both WITH and WITHOUT an Oxford comma
+            // before final `or`/`nor` (e.g. `does not fix #10, resolve #11 or close #12` and
+            // `neither fixes #10, resolves #11, close #12 nor tracks #13`), while keeping
+            // affirmative comma clauses (`Does not fix #99, closes #46`) labeled!
             const trailingOrSeriesRe = new RegExp(
-              `^\\s*,\\s*(?:(?:${listAdv}\\s+){0,2}(?:to\\s+)?${commaIssueItem}){0,4}(?:or|nor)\\s+(?:${adv}\\s+){0,2}(?:to\\s+(?:${adv}\\s+){0,2})?(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\\s+${issueRefTok}\\b`,
+              `^(?:\\s*,?\\s*|\\s*,\\s*(?:(?:${listAdv}\\s+){0,2}(?:to\\s+)?${commaIssueItem}){0,3}(?:${listAdv}\\s+){0,2}(?:to\\s+)?${trailingItemNoFinalComma})(?:or|nor)\\s+(?:${adv}\\s+){0,2}(?:to\\s+(?:${adv}\\s+){0,2})?(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\\s+${issueRefTok}\\b`,
               'i'
             );
             const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\s+(?:(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#)|#)(\d+)\b/gi;

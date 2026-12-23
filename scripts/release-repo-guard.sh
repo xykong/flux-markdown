@@ -267,18 +267,27 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
                 if not isinstance(image, dict):
                     continue
                 ents = [e for e in (image.get("system-entities") or []) if isinstance(e, dict)]
+                ent_img = str(image.get("image-path") or "").strip()
                 img_matched = False
+                img_explicit_conflict = False
                 if img_real:
-                    ent_img = image.get("image-path")
                     if ent_img and (ent_img == img_raw or os.path.realpath(ent_img) == img_real):
                         img_matched = True
+                    elif ent_img:
+                        img_explicit_conflict = True
                 for ent in ents:
                     ent_mp = ent.get("mount-point")
                     ent_dev = str(ent.get("dev-entry") or "").strip()
                     if mp_raw and ent_mp and (ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real):
-                        print("attached")
+                        # B19-04: Never classify a mountpoint owned by a conflicting backing image as ours!
+                        print("unknown" if img_explicit_conflict else "attached")
                         raise SystemExit(0)
                     if cap_dev and ent_dev and (ent_dev == cap_dev or ent_dev.startswith(cap_dev + "s")):
+                        # B19-04 (P1): If backing_image was supplied and this device now belongs to a
+                        # DIFFERENT backing image path (device reuse after external detach!), NEVER
+                        # classify the unrelated image as owned!
+                        if img_explicit_conflict:
+                            continue
                         print("attached")
                         raise SystemExit(0)
                     if img_matched and (ent_dev or ent_mp):
@@ -292,19 +301,21 @@ if plist_valid:
     print("not-attached" if mp_exists else "absent")
 elif info_rc != 0:
     print("unknown")
+elif img_raw or cap_dev:
+    # B19-15 (P2): When a backing image or captured device is known, an unparseable, truncated,
+    # or empty `hdiutil info -plist` cannot prove absence — preserve evidence as `unknown`!
+    print("unknown")
 elif not mp_exists:
-    # Missing mount directory with non-plist stub output: if backing image was given we cannot confirm
-    # absence when hdiutil info returned arbitrary non-empty invalid text; allow empty stub output.
     print("absent" if not info_text.strip() else "unknown")
 elif same_dev and dir_empty:
-    # Stubbed hdiutil in tests with confirmed empty local directory on same device -> not attached.
+    # Stubbed hdiutil in mount-only tests with confirmed empty local directory on same device -> not attached.
     print("not-attached")
 else:
     print("attached")
 PY_MOUNT_STATE
 }
 
-# Enumerate owned disk devices (dev-entry) for a DMG mountpoint and/or backing image path (B15-16, B16-06).
+# Enumerate owned disk devices (dev-entry) for a DMG mountpoint and/or backing image path (B15-16, B16-06, B19-04).
 _list_owned_dmg_devices() {
     local mount_point="${1:-}"
     local backing_image="${2:-}"
@@ -338,12 +349,16 @@ for image in parsed["images"]:
     if not isinstance(image, dict):
         continue
     ents = [e for e in (image.get("system-entities") or []) if isinstance(e, dict)]
-    matched = False
+    ent_img = str(image.get("image-path") or "").strip()
+    img_matched = False
+    img_explicit_conflict = False
     if img_real:
-        ent_img = image.get("image-path")
         if ent_img and (ent_img == img_raw or os.path.realpath(ent_img) == img_real):
-            matched = True
-    if not matched and (mp_raw or cap_dev):
+            img_matched = True
+        elif ent_img:
+            img_explicit_conflict = True
+    matched = img_matched
+    if not matched and not img_explicit_conflict and (mp_raw or cap_dev):
         for ent in ents:
             ent_mp = ent.get("mount-point")
             ent_dev = str(ent.get("dev-entry") or "").strip()
@@ -367,9 +382,90 @@ for d in seen:
 PY_LIST_DEVS
 }
 
+# Revalidate ownership of a specific detach target (mountpoint or /dev/disk*) right before EVERY
+# retry and BEFORE `-force` so a reused device belonging to an unrelated image is NEVER detached (B19-04).
+# Prints: owned | not-owned | unknown.
+_verify_dmg_target_ownership() {
+    local target="${1:-}"
+    local mount_point="${2:-}"
+    local backing_image="${3:-}"
+    local captured_dev="${4:-}"
+    local deadline_mono="${5:-}"
+    local cmd_budget=""
+    if ! cmd_budget=$(_hdiutil_remaining_budget "$deadline_mono" "${FLUX_HDIUTIL_CMD_TIMEOUT:-15}"); then
+        printf 'unknown\n'
+        return 0
+    fi
+    local info_plist="" info_rc=0
+    info_plist=$(_run_bounded_hdiutil "$cmd_budget" hdiutil info -plist) || info_rc=$?
+    if [ "$info_rc" -ne 0 ]; then
+        printf 'unknown\n'
+        return 0
+    fi
+    python3 - "$target" "$mount_point" "$backing_image" "$captured_dev" "$info_plist" <<'PY_OWN_CHECK'
+import os, plistlib, sys
+
+target_raw, mp_raw, img_raw, cap_dev, info_text = sys.argv[1:6]
+if not info_text.strip().startswith("<?xml"):
+    # Allow mountpoint-only stubbed tests when neither backing_image nor captured_dev is set.
+    if not img_raw and not cap_dev and not info_text.strip() and target_raw == mp_raw:
+        print("owned")
+    else:
+        print("unknown")
+    raise SystemExit(0)
+try:
+    parsed = plistlib.loads(info_text.encode("utf-8"))
+except Exception:
+    print("unknown")
+    raise SystemExit(0)
+if not isinstance(parsed, dict) or not isinstance(parsed.get("images"), list):
+    print("unknown")
+    raise SystemExit(0)
+
+target_real = os.path.realpath(target_raw) if target_raw and os.path.exists(target_raw) else target_raw
+mp_real = os.path.realpath(mp_raw) if mp_raw else ""
+img_real = os.path.realpath(img_raw) if img_raw else ""
+
+for image in parsed["images"]:
+    if not isinstance(image, dict):
+        continue
+    ents = [e for e in (image.get("system-entities") or []) if isinstance(e, dict)]
+    ent_img = str(image.get("image-path") or "").strip()
+    img_matched = False
+    img_explicit_conflict = False
+    if img_real:
+        if ent_img and (ent_img == img_raw or os.path.realpath(ent_img) == img_real):
+            img_matched = True
+        elif ent_img:
+            img_explicit_conflict = True
+    for ent in ents:
+        ent_mp = ent.get("mount-point")
+        ent_dev = str(ent.get("dev-entry") or "").strip()
+        target_hits_mp = bool(ent_mp and (ent_mp == target_raw or os.path.realpath(ent_mp) == target_real))
+        target_hits_dev = bool(ent_dev and (ent_dev == target_raw or ent_dev.startswith(target_raw + "s")))
+        if not (target_hits_mp or target_hits_dev):
+            continue
+        if img_explicit_conflict:
+            print("not-owned")
+            raise SystemExit(0)
+        if img_matched:
+            print("owned")
+            raise SystemExit(0)
+        if target_hits_mp and mp_raw and (ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real):
+            print("owned")
+            raise SystemExit(0)
+        if target_hits_dev and cap_dev and (ent_dev == cap_dev or ent_dev.startswith(cap_dev + "s")):
+            print("owned")
+            raise SystemExit(0)
+
+print("not-owned")
+PY_OWN_CHECK
+}
+
 # Bounded DMG detach helper: enforces finite per-command deadlines AND a shared monotonic cleanup
-# budget across ALL hdiutil info/detach invocations, reaps timed-out utilities, reports unknown state
-# when verification cannot finish, and preserves backing files on uncertainty (B10-29, B13-19, B15-16, B16-06).
+# budget across ALL hdiutil info/detach invocations, reaps timed-out utilities, revalidates device
+# ownership before every retry and `-force`, reports unknown state when verification cannot finish,
+# and preserves backing files on uncertainty (B10-29, B13-19, B15-16, B16-06, B19-04, B19-15).
 detach_dmg_mount_verified() {
     local mount_point="${1:-}"
     local backing_image="${2:-}"
@@ -408,7 +504,8 @@ PY_DL
         return 1
     fi
 
-    # Build owned detach targets: mount_point (if present) plus every owned dev-entry (for unmounted/alternate mounts).
+    # Build owned detach targets strictly from verified owned entries (NEVER blindly queuing an
+    # unverified captured_dev that may now belong to an unrelated disk image, B19-04!).
     local -a detach_targets=()
     if [ -n "$mount_point" ] && [ -e "$mount_point" ]; then
         detach_targets+=("$mount_point")
@@ -417,18 +514,29 @@ PY_DL
     while IFS= read -r owned_dev; do
         [ -n "$owned_dev" ] && detach_targets+=("$owned_dev")
     done < <(_list_owned_dmg_devices "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
-    if [ -n "$captured_dev" ]; then
-        detach_targets+=("$captured_dev")
+    if [ "${#detach_targets[@]}" -eq 0 ] && [ -n "$captured_dev" ] && [ -z "$backing_image" ]; then
+        local cap_own=""
+        cap_own=$(_verify_dmg_target_ownership "$captured_dev" "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+        if [ "$cap_own" = "owned" ]; then
+            detach_targets+=("$captured_dev")
+        fi
     fi
     if [ "${#detach_targets[@]}" -eq 0 ]; then
-        echo "⚠️  DMG reported attached but no owned mountpoint or device could be identified; refusing cleanup." >&2
+        echo "⚠️  DMG reported attached but no owned mountpoint or device could be verified; refusing cleanup." >&2
         return 1
     fi
 
-    local target="" attempt=1 step_budget="" detach_rc=0
+    local target="" attempt=1 step_budget="" detach_rc=0 own_state=""
     for target in "${detach_targets[@]}"; do
         attempt=1
         while [ "$attempt" -le 5 ]; do
+            own_state=$(_verify_dmg_target_ownership "$target" "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+            if [ "$own_state" = "not-owned" ]; then
+                break
+            elif [ "$own_state" = "unknown" ]; then
+                echo "⚠️  Lost verifiable ownership inventory while detaching $target; stopping without forced detach." >&2
+                break 2
+            fi
             if ! step_budget=$(_hdiutil_remaining_budget "$deadline_mono" "$cmd_cap"); then
                 break 2
             fi
@@ -454,6 +562,15 @@ PY_DL
         fi
         if [ "$mid_state" = "unknown" ]; then
             break
+        fi
+        # B19-04 (P1): Revalidate ownership of THIS exact target right before `-force`!
+        own_state=$(_verify_dmg_target_ownership "$target" "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
+        if [ "$own_state" != "owned" ]; then
+            if [ "$own_state" = "unknown" ]; then
+                echo "⚠️  Could not revalidate ownership of $target before forced detach; stopping." >&2
+                break
+            fi
+            continue
         fi
         if ! step_budget=$(_hdiutil_remaining_budget "$deadline_mono" "$cmd_cap"); then
             break

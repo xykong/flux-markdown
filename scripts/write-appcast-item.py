@@ -2,15 +2,49 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import fcntl
+import hashlib
 import os
 from pathlib import Path
 import re
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 
 SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 DEFAULT_MAX_ITEMS = 15
+
+
+@contextlib.contextmanager
+def _appcast_lock(path: Path):
+    """Serialize all mutating appcast.xml reads/computations/replacements via shared flock (B19-12)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.parent / f'.{path.name}.lock'
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _maybe_test_barrier(op_name: str) -> None:
+    """Optional deterministic barrier inside the exclusive appcast lock for concurrency tests."""
+    if os.environ.get('FLUX_TEST_APPCAST_BARRIER_OP') != op_name:
+        return
+    ready = os.environ.get('FLUX_TEST_APPCAST_BARRIER_READY_FILE', '').strip()
+    release = os.environ.get('FLUX_TEST_APPCAST_BARRIER_RELEASE_FILE', '').strip()
+    if ready:
+        Path(ready).write_text(f'{op_name}\n', encoding='utf-8')
+    if release:
+        dl = time.monotonic() + 10.0
+        while time.monotonic() < dl and not Path(release).exists():
+            time.sleep(0.02)
 
 
 def _read_exact_text(path: Path) -> str:
@@ -345,94 +379,114 @@ def verify_baseline_diff(
         raise ValueError('Unexpected edits to unrelated historical items in appcast.xml')
 
 
-def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS):
-    original = _read_exact_text(path)
-    eol = '\r\n' if '\r\n' in original else '\n'
-    item_clean = item.strip('\r\n')
-    if eol == '\r\n':
-        item_clean = item_clean.replace('\r\n', '\n').replace('\n', '\r\n')
-    root = ET.fromstring(original)
-    incoming = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{item_clean}</rss>')
-    if len(incoming) != 1 or incoming[0].tag != 'item':
-        raise ValueError('Expected exactly one release item')
-    version_tag = f'{{{SPARKLE}}}shortVersionString'
-    version_norm = str(version).strip()
-    if _normalized_short_version(incoming[0]) != version_norm or incoming[0].findtext(version_tag) != version_norm:
-        raise ValueError('Release item version mismatch')
-    bare_spans, _ = _find_verified_channel_item_spans(original, include_ws=False)
+def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS, expected_input_sha256=None):
+    with _appcast_lock(path):
+        raw_bytes = path.read_bytes()
+        if expected_input_sha256 is not None:
+            actual_in_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if actual_in_sha != expected_input_sha256:
+                raise ValueError(
+                    f'Stale appcast.xml input detected under lock '
+                    f'(expected {expected_input_sha256[:12]}, got {actual_in_sha[:12]}); refusing overwrite'
+                )
+        original = raw_bytes.decode('utf-8')
+        _maybe_test_barrier('write')
+        eol = '\r\n' if '\r\n' in original else '\n'
+        item_clean = item.strip('\r\n')
+        if eol == '\r\n':
+            item_clean = item_clean.replace('\r\n', '\n').replace('\n', '\r\n')
+        root = ET.fromstring(original)
+        incoming = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{item_clean}</rss>')
+        if len(incoming) != 1 or incoming[0].tag != 'item':
+            raise ValueError('Expected exactly one release item')
+        version_tag = f'{{{SPARKLE}}}shortVersionString'
+        version_norm = str(version).strip()
+        if _normalized_short_version(incoming[0]) != version_norm or incoming[0].findtext(version_tag) != version_norm:
+            raise ValueError('Release item version mismatch')
+        bare_spans, _ = _find_verified_channel_item_spans(original, include_ws=False)
 
-    # Preserve all unrelated bytes (including exact CRLF/LF line endings and adjacent XML comments!),
-    # expanding removal bounds ONLY across actual original whitespace, matching normalized
-    # shortVersionString so whitespace-padded entries are cleanly replaced instead of duplicated (B9-73, B10-28, B13-42, B16-08).
-    rebuilt = []
-    pos = 0
-    for bare_s, bare_e in bare_spans:
-        raw_bare = original[bare_s:bare_e]
-        node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_bare}</rss>')[0]
-        if _normalized_short_version(node) == version_norm:
-            # Expand strictly over real original leading whitespace/blank lines, never over adjacent comments!
-            rem_s, rem_e = _expand_span_across_real_ws(
-                original, bare_s, bare_e, include_leading_blank_lines=True, include_trailing_line=False
+        # Preserve all unrelated bytes (including exact CRLF/LF line endings and adjacent XML comments!),
+        # expanding removal bounds ONLY across actual original whitespace, matching normalized
+        # shortVersionString so whitespace-padded entries are cleanly replaced instead of duplicated (B9-73, B10-28, B13-42, B16-08).
+        rebuilt = []
+        pos = 0
+        for bare_s, bare_e in bare_spans:
+            raw_bare = original[bare_s:bare_e]
+            node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_bare}</rss>')[0]
+            if _normalized_short_version(node) == version_norm:
+                # Expand strictly over real original leading whitespace/blank lines, never over adjacent comments!
+                rem_s, rem_e = _expand_span_across_real_ws(
+                    original, bare_s, bare_e, include_leading_blank_lines=True, include_trailing_line=False
+                )
+                rem_s = max(pos, rem_s)
+                rebuilt.append(original[pos:rem_s])
+                pos = rem_e
+            else:
+                rebuilt.append(original[pos:bare_e])
+                pos = bare_e
+        rebuilt.append(original[pos:])
+        updated = ''.join(rebuilt)
+        # Locate the real `./channel/language` element using comment-masked XML bounds so a commented
+        # `<!-- <language>...</language> -->` example can NEVER absorb the inserted item (B11-14).
+        updated_root = ET.fromstring(updated)
+        channel_langs = updated_root.findall('./channel/language')
+        masked_updated = _mask_xml_comments(updated)
+        lang_matches = list(re.finditer(r'<language\b[^>]*>.*?</language>', masked_updated, re.S))
+        if len(channel_langs) != 1 or len(lang_matches) != 1:
+            raise ValueError(
+                f'Ambiguous or missing appcast language insertion point '
+                f'(XML channel languages={len(channel_langs)}, uncommented matches={len(lang_matches)})'
             )
-            rem_s = max(pos, rem_s)
-            rebuilt.append(original[pos:rem_s])
-            pos = rem_e
-        else:
-            rebuilt.append(original[pos:bare_e])
-            pos = bare_e
-    rebuilt.append(original[pos:])
-    updated = ''.join(rebuilt)
-    # Locate the real `./channel/language` element using comment-masked XML bounds so a commented
-    # `<!-- <language>...</language> -->` example can NEVER absorb the inserted item (B11-14).
-    updated_root = ET.fromstring(updated)
-    channel_langs = updated_root.findall('./channel/language')
-    masked_updated = _mask_xml_comments(updated)
-    lang_matches = list(re.finditer(r'<language\b[^>]*>.*?</language>', masked_updated, re.S))
-    if len(channel_langs) != 1 or len(lang_matches) != 1:
-        raise ValueError(
-            f'Ambiguous or missing appcast language insertion point '
-            f'(XML channel languages={len(channel_langs)}, uncommented matches={len(lang_matches)})'
-        )
-    lang_end = lang_matches[0].end()
-    updated = updated[:lang_end] + eol + eol + item_clean + updated[lang_end:]
-    updated = prune_items(updated, max_items)
-    # Validate parsed XML AND require exactly one active channel item with normalized version match
-    # plus unique normalized shortVersionString and build numbers across the resulting feed (B11-14, B16-08).
-    final_root = ET.fromstring(updated)
-    expected_identity = _channel_item_identity(incoming[0])
-    final_items = final_root.findall('./channel/item')
-    final_matching = [
-        _channel_item_identity(node)
-        for node in final_items
-        if _normalized_short_version(node) == version_norm
-    ]
-    if final_matching != [expected_identity]:
-        raise ValueError(
-            f'Appcast write verification failed: expected single active item {expected_identity!r}, '
-            f'found {final_matching!r}'
-        )
-    seen_versions: set[str] = set()
-    seen_builds: set[int] = set()
-    for idx, node in enumerate(final_items, start=1):
-        nv = _normalized_short_version(node)
-        if nv:
-            if nv in seen_versions:
-                raise ValueError(f'Appcast write verification failed: duplicate normalized version {nv!r}')
-            seen_versions.add(nv)
-        build_val = validate_historical_item_build(node, idx)
-        if build_val is not None:
-            if build_val in seen_builds:
-                raise ValueError(f'Appcast write verification failed: duplicate build number {build_val}')
-            seen_builds.add(build_val)
-    _atomic_write_text(path, updated)
+        lang_end = lang_matches[0].end()
+        updated = updated[:lang_end] + eol + eol + item_clean + updated[lang_end:]
+        updated = prune_items(updated, max_items)
+        # Validate parsed XML AND require exactly one active channel item with normalized version match
+        # plus unique normalized shortVersionString and build numbers across the resulting feed (B11-14, B16-08).
+        final_root = ET.fromstring(updated)
+        expected_identity = _channel_item_identity(incoming[0])
+        final_items = final_root.findall('./channel/item')
+        final_matching = [
+            _channel_item_identity(node)
+            for node in final_items
+            if _normalized_short_version(node) == version_norm
+        ]
+        if final_matching != [expected_identity]:
+            raise ValueError(
+                f'Appcast write verification failed: expected single active item {expected_identity!r}, '
+                f'found {final_matching!r}'
+            )
+        seen_versions: set[str] = set()
+        seen_builds: set[int] = set()
+        for idx, node in enumerate(final_items, start=1):
+            nv = _normalized_short_version(node)
+            if nv:
+                if nv in seen_versions:
+                    raise ValueError(f'Appcast write verification failed: duplicate normalized version {nv!r}')
+                seen_versions.add(nv)
+            build_val = validate_historical_item_build(node, idx)
+            if build_val is not None:
+                if build_val in seen_builds:
+                    raise ValueError(f'Appcast write verification failed: duplicate build number {build_val}')
+                seen_builds.add(build_val)
+        _atomic_write_text(path, updated)
 
 
-def prune_file(path, max_items=DEFAULT_MAX_ITEMS):
-    original = _read_exact_text(path)
-    ET.fromstring(original)
-    updated = prune_items(original, max_items)
-    ET.fromstring(updated)
-    _atomic_write_text(path, updated)
+def prune_file(path, max_items=DEFAULT_MAX_ITEMS, expected_input_sha256=None):
+    with _appcast_lock(path):
+        raw_bytes = path.read_bytes()
+        if expected_input_sha256 is not None:
+            actual_in_sha = hashlib.sha256(raw_bytes).hexdigest()
+            if actual_in_sha != expected_input_sha256:
+                raise ValueError(
+                    f'Stale appcast.xml input detected under lock '
+                    f'(expected {expected_input_sha256[:12]}, got {actual_in_sha[:12]}); refusing prune overwrite'
+                )
+        original = raw_bytes.decode('utf-8')
+        _maybe_test_barrier('prune')
+        ET.fromstring(original)
+        updated = prune_items(original, max_items)
+        ET.fromstring(updated)
+        _atomic_write_text(path, updated)
 
 
 def main(argv=None):
@@ -443,6 +497,8 @@ def main(argv=None):
                         help=f'Maximum items to retain in appcast.xml (default: {DEFAULT_MAX_ITEMS}; 0 keeps all)')
     parser.add_argument('--prune-only', action='store_true',
                         help='Only prune existing items to --max-items without inserting a new item')
+    parser.add_argument('--expected-input-sha256', default=None,
+                        help='Require locked input bytes to match this SHA-256 hex digest before mutating')
     parser.add_argument('--verify-baseline', type=Path, default=None,
                         help='Verify path differs from baseline XML only by version insert/replace and retention pruning')
     parser.add_argument('--require-target', action='store_true',
@@ -459,11 +515,17 @@ def main(argv=None):
             require_target=args.require_target,
         )
     elif args.prune_only:
-        prune_file(args.path, max_items=args.max_items)
+        prune_file(args.path, max_items=args.max_items, expected_input_sha256=args.expected_input_sha256)
     else:
         if not args.version:
             parser.error('version is required unless --prune-only is set')
-        write_item(args.path, args.version, sys.stdin.read(), max_items=args.max_items)
+        write_item(
+            args.path,
+            args.version,
+            sys.stdin.read(),
+            max_items=args.max_items,
+            expected_input_sha256=args.expected_input_sha256,
+        )
 
 
 if __name__ == '__main__':

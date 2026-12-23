@@ -984,6 +984,14 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('This does not fix #10, yet resolves #15.'), [15]);
   assert.deepEqual(await runBody('This is not a bug, fixes #16.'), [16]);
   assert.deepEqual(await runBody('Does not fix #99, closes #46'), [46]);
+
+  // B19-27: Coordinated negative lists WITHOUT an Oxford comma before final `or`/`nor` must
+  // ALSO keep medial references negated while affirmative follow-up clauses remain labeled!
+  assert.deepEqual(await runBody('This does not fix #10, resolve #11 or close #12.'), []);
+  assert.deepEqual(await runBody('This neither fixes #10, resolves #11 nor closes #12.'), []);
+  assert.deepEqual(await runBody('This does not fix #10, resolve #11, close #12 or track #13.'), []);
+  assert.deepEqual(await runBody('This does not fix #10, resolve #11 or close #12. Fixes #14.'), [14]);
+  assert.deepEqual(await runBody('This neither fixes #10, resolves #11 nor closes #12, but it fixes #15.'), [15]);
 });
 
 test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {

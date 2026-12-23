@@ -83,7 +83,16 @@ def validate_layout_matrix(cases: list[dict]) -> dict:
         if row.get("formulas") != 13 or row.get("localScroll") is not True or row.get("referenceValid") is not True:
             raise ValueError(f"Case #{idx} failed layout invariants: {row!r}")
 
-        key = (int(round(float(req_w))), int(round(float(req_z))), str(req_t), str(context), str(lang))
+        # B19-21: Require exact membership in allowed requestedWidth/requestedZoom (no rounding
+        # 1.2/2.4 into 1/2); tolerances apply strictly to measured runtime outputs above!
+        req_w_f = float(req_w)
+        req_z_f = float(req_z)
+        if req_w_f != int(req_w_f) or int(req_w_f) not in EXPECTED_WIDTHS:
+            raise ValueError(f"Case #{idx} requestedWidth ({req_w!r}) must be an exact member of {EXPECTED_WIDTHS}")
+        if req_z_f != int(req_z_f) or int(req_z_f) not in EXPECTED_ZOOMS:
+            raise ValueError(f"Case #{idx} requestedZoom ({req_z!r}) must be an exact member of {EXPECTED_ZOOMS}")
+
+        key = (int(req_w_f), int(req_z_f), str(req_t), str(context), str(lang))
         if key in seen:
             duplicates.append(key)
         else:

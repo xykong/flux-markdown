@@ -337,10 +337,12 @@ _run_bounded_hdiutil "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" hdiutil imageinfo "$DMG_S
 if [ "$IMAGEINFO_RC" -ne 0 ]; then
     if [ "$IMAGEINFO_RC" -eq 124 ]; then
         echo "❌ Timed out inspecting DMG via hdiutil imageinfo; refusing cask update" >&2
+        exit 124
     else
-        echo "❌ Invalid DMG; refusing cask update" >&2
+        echo "❌ Invalid DMG (hdiutil imageinfo rc=$IMAGEINFO_RC); refusing cask update" >&2
+        # B19-14: Never forward raw tool exit codes 2-5 that collide with tap-outcome codes!
+        exit 1
     fi
-    exit "$IMAGEINFO_RC"
 fi
 
 verify_mount=$(mktemp -d)
@@ -350,10 +352,12 @@ verify_mount_dev="$ATTACHED_DMG_DEV"
 if [ "$ATTACH_RC" -ne 0 ]; then
     if [ "$ATTACH_RC" -eq 124 ]; then
         echo "❌ Timed out attaching DMG for cask verification; refusing cask update" >&2
+        exit 124
     else
         echo "❌ Failed to attach DMG for cask verification (rc=$ATTACH_RC); refusing cask update" >&2
+        # B19-14: Map attach failures to exit 1 so publish-release.sh never misclassifies them as tap outcomes 2-5!
+        exit 1
     fi
-    exit "$ATTACH_RC"
 fi
 if [ ! -x "$verify_mount/install-flux-markdown.sh" ]; then
     echo "❌ DMG lacks the executable vendor installer; refusing migration" >&2
@@ -741,15 +745,32 @@ try:
                 official_tmp = None
 except BaseException:
     if not committed:
+        # B19-03 (P1): After ANY compensating reverse swap, verify displaced temp bytes match the
+        # exact generated cask bytes we wrote BEFORE allowing `finally` to unlink; retain and
+        # report any concurrent user edits!
         if official_replaced and official_tmp is not None:
             if _swap_files(official_tmp, str(official_path)):
                 official_replaced = False
+                try:
+                    if pathlib.Path(official_tmp).read_bytes() != updated_official_bytes:
+                        sys.stderr.write(f"⚠️  Concurrent edit displaced from {official_path} during rollback; preserved untouched at {official_tmp}\n")
+                        official_tmp = None
+                except OSError as read_err:
+                    sys.stderr.write(f"⚠️  Could not verify displaced {official_path} rollback temp ({read_err}); preserved untouched at {official_tmp}\n")
+                    official_tmp = None
             else:
                 sys.stderr.write(f"⚠️  Failed to restore displaced {official_path}; preserved at {official_tmp}\n")
                 official_tmp = None
         if tap_replaced and tap_tmp is not None:
             if _swap_files(tap_tmp, str(tap_path)):
                 tap_replaced = False
+                try:
+                    if pathlib.Path(tap_tmp).read_bytes() != expected_tap_bytes:
+                        sys.stderr.write(f"⚠️  Concurrent edit displaced from {tap_path} during rollback; preserved untouched at {tap_tmp}\n")
+                        tap_tmp = None
+                except OSError as read_err:
+                    sys.stderr.write(f"⚠️  Could not verify displaced {tap_path} rollback temp ({read_err}); preserved untouched at {tap_tmp}\n")
+                    tap_tmp = None
             else:
                 sys.stderr.write(f"⚠️  Failed to restore displaced {tap_path}; preserved at {tap_tmp}\n")
                 tap_tmp = None

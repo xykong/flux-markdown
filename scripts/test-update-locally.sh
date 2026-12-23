@@ -731,9 +731,10 @@ if not expected_lstart or not expected_serve_dir:
     sys.exit(1)
 
 stop_budget = float(os.environ.get('FLUX_STOP_SERVER_TIMEOUT_SEC', '5.0'))
-init_deadline = time.monotonic() + stop_budget
+# B19-25: Share ONE finite monotonic deadline across initial identity query, SIGTERM, and polling!
+deadline = time.monotonic() + stop_budget
 try:
-    cur_lstart, cur_cmd = query_identity(pid, init_deadline)
+    cur_lstart, cur_cmd = query_identity(pid, deadline)
 except (OSError, subprocess.SubprocessError):
     if is_pid_absent(pid):
         sys.exit(0)
@@ -751,7 +752,6 @@ try:
 except ProcessLookupError:
     sys.exit(0)
 
-deadline = time.monotonic() + stop_budget
 while time.monotonic() < deadline:
     if is_pid_absent(pid):
         sys.exit(0)

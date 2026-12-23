@@ -307,6 +307,16 @@ if [ -n "$UNSTAGED_NON_APPCAST" ]; then
     exit 1
 fi
 
+# B19-11: Reject staged-only appcast.xml edits (where index differs from BOTH HEAD and working copy)
+# BEFORE generate-appcast.sh or staging can ever overwrite them, and pin the preflight index digest!
+PREFLIGHT_INDEX_APPCAST_SHA=$(git show :appcast.xml 2>/dev/null | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+PREFLIGHT_HEAD_APPCAST_SHA=$(git show HEAD:appcast.xml 2>/dev/null | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+PREFLIGHT_WORK_APPCAST_SHA=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' appcast.xml)
+if [ "$PREFLIGHT_INDEX_APPCAST_SHA" != "$PREFLIGHT_HEAD_APPCAST_SHA" ] && [ "$PREFLIGHT_INDEX_APPCAST_SHA" != "$PREFLIGHT_WORK_APPCAST_SHA" ]; then
+    echo "❌ Refusing publication: staged index contents of appcast.xml differ from both HEAD and working tree; preserve or resolve your staged appcast.xml changes first." >&2
+    exit 1
+fi
+
 # B18-07: Validate EVERY individual commit in base..tip for --feed-only recovery using linear
 # ancestry + NUL-delimited per-commit diff-tree so canceling local commits (e.g. add+revert README)
 # can NEVER be pushed to origin/master alongside appcast.xml!
@@ -843,8 +853,14 @@ if [ "$CURRENT_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
     exit 1
 fi
 python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" --require-target appcast.xml "$NEW_FULL_VERSION"
-# Commit only appcast.xml whether modified in worktree or already staged.
+# Commit only appcast.xml whether modified in worktree or already staged, rechecking pinned index
+# right before staging so a concurrent staged-only appcast edit is NEVER overwritten (B19-11).
 if ! git diff --quiet -- appcast.xml || ! git diff --cached --quiet -- appcast.xml; then
+    CUR_INDEX_APPCAST_SHA=$(git show :appcast.xml 2>/dev/null | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
+    if [ "$CUR_INDEX_APPCAST_SHA" != "$PREFLIGHT_INDEX_APPCAST_SHA" ] && [ "$CUR_INDEX_APPCAST_SHA" != "$FROZEN_APPCAST_SHA256" ]; then
+        echo "❌ Refusing publication: staged index contents of appcast.xml changed mid-publication; preserving staged blob." >&2
+        exit 1
+    fi
     git add -- appcast.xml
     STAGED_APPCAST_SHA256=$(git show :appcast.xml | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
     if [ "$STAGED_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then

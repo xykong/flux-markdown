@@ -436,14 +436,64 @@ def main(argv=None) -> int:
         target_commit, portfile_commit, feed_base = parse_commit_flags(args[1:])
         if feed_base is not None:
             sys.exit('--feed-base is only valid with verify')
+        tag_commit = git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
+        # B19-10: Whenever a commit-bound `portfile_commit` will be recorded in a newly written
+        # manifest (from explicit `--portfile-commit` or `--target-commit`), guarantee it satisfies
+        # `verify_post_tag_history(tag_commit, portfile_commit, prep_only=True)` BEFORE writing
+        # either manifest record, deriving the prep-only Portfile ancestor when target_commit
+        # already includes feed-only `appcast.xml` commits. When neither commit flag is given,
+        # keep working-tree Portfile binding so local verify detects working-tree tampering.
+        resolved_write_pf: str | None = None
+        if portfile_commit is not None:
+            effective_target = target_commit or git_text('rev-parse', '--verify', 'HEAD')
+            verify_post_tag_history(tag_commit, portfile_commit, prep_only=True)
+            if subprocess.run(['git', 'merge-base', '--is-ancestor', portfile_commit, effective_target]).returncode != 0:
+                sys.exit(
+                    f'Explicit --portfile-commit {portfile_commit[:12]} is not an ancestor of '
+                    f'target commit {effective_target[:12]}; refusing manifest creation'
+                )
+            resolved_write_pf = portfile_commit
+        elif target_commit is not None:
+            verify_post_tag_history(tag_commit, target_commit, prep_only=False)
+            derived_pf = tag_commit
+            saw_appcast = False
+            commits = [
+                line.strip()
+                for line in git_text('rev-list', '--reverse', f'{tag_commit}..{target_commit}').splitlines()
+                if line.strip()
+            ]
+            for cid in commits:
+                raw_paths = subprocess.check_output(
+                    ['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', '--root', cid]
+                )
+                paths = {p.decode('utf-8', 'surrogateescape') for p in raw_paths.split(b'\0') if p}
+                if paths == {'macports/Portfile'} and not saw_appcast:
+                    derived_pf = cid
+                elif 'appcast.xml' in paths:
+                    saw_appcast = True
+                    if 'macports/Portfile' in paths:
+                        sys.exit(
+                            f'Commit {cid[:12]} mixes appcast.xml and macports/Portfile; '
+                            'cannot derive a prep-only portfile_commit'
+                        )
+                elif 'macports/Portfile' in paths and saw_appcast:
+                    sys.exit(
+                        f'Commit {cid[:12]} modifies macports/Portfile after an appcast.xml commit; '
+                        'cannot derive a prep-only portfile_commit'
+                    )
+            verify_post_tag_history(tag_commit, derived_pf, prep_only=True)
+            resolved_write_pf = derived_pf
+
         # Formal manifest creation MUST bind to a verified prep-v<version>.json record (B7-05)
         # and refuses non-identical overwrite of an existing versioned manifest (B7-01).
         manifest = build_manifest(
             version,
             require_prep=True,
             target_commit=target_commit,
-            portfile_commit=portfile_commit or target_commit,
+            portfile_commit=resolved_write_pf,
         )
+        if 'portfile_commit' in manifest:
+            verify_post_tag_history(tag_commit, manifest['portfile_commit'], prep_only=True)
         if versioned_record.is_file():
             existing = json.loads(versioned_record.read_text(encoding='utf-8'))
             if existing != manifest:

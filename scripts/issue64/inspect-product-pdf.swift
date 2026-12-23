@@ -122,10 +122,21 @@ if let firstAnchor = anchorRects.first {
     m09TargetRect = anchorRects.dropFirst().reduce(firstAnchor) { $0.union($1) }
 }
 
-// Reject destinations pointing into blank horizontal margins (< 36pt from page edges).
+// Reject destinations pointing into blank horizontal margins (< 36pt from page edges)
+// AND constrain X horizontally against the M09 target rectangle (within a 48pt tolerance to
+// accommodate valid equation-left/number-label offsets while rejecting far-left off-target X, B19-26).
 let marginInset: CGFloat = 36.0
+let horizontalTolerance: CGFloat = 48.0
 guard destPoint.x >= mediaBox.minX + marginInset && destPoint.x <= mediaBox.maxX - marginInset else {
     fputs("Equation-reference destination X (\(destPoint.x)) lands in horizontal blank margin (pageWidth=\(pageWidth))\n", stderr)
+    exit(1)
+}
+let m09HorizontalBand = (
+    minX: max(mediaBox.minX + marginInset, m09TargetRect.minX - horizontalTolerance),
+    maxX: min(mediaBox.maxX - marginInset, m09TargetRect.maxX + horizontalTolerance)
+)
+guard destPoint.x >= m09HorizontalBand.minX && destPoint.x <= m09HorizontalBand.maxX else {
+    fputs("Equation-reference destination X (\(destPoint.x)) falls outside M09 equation horizontal band [\(m09HorizontalBand.minX), \(m09HorizontalBand.maxX)] (m09TargetRect=\(m09TargetRect))\n", stderr)
     exit(1)
 }
 

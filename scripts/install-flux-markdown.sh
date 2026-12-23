@@ -772,6 +772,9 @@ write_committed_txn_verified() {
         close($rfh);
         $rb =~ s/\r?\n\z// if defined $rb;
         die "txn readback mismatch\n" unless defined($rb) && $rb eq $json;
+        if (($ENV{FLUX_TEST_SIGNAL_AFTER_COMMIT_TXN} // "") eq "1") {
+            kill("TERM", getppid());
+        }
     ' -- "$txn_file" "$target" "$init_state" "$bak_path" "$bak_id" "$staged_path" "$stg_id" "$owner_uid" "$stage_dir" "$stage_dir_id" 2>/dev/null
 }
 
@@ -942,6 +945,8 @@ JXA_TXN
                 "ql-domains-after.out",
                 "ql-domains-snap.out",
                 "ql-changes.json",
+                "ql-ledger-live.plist",
+                "ql-ledger-verify.plist",
                 "ql-election-before.json",
                 "ql-election-before.txt",
                 "ql-election-before.out",
@@ -1066,6 +1071,17 @@ JXA_ABS_UNDO
     elif [ ! -e "$target" ] && [ ! -L "$target" ]; then
         local bak_src=""
         if bak_src=$(_resolve_verified_backup_src); then
+            if [ "$rec_phase" = "install" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
+                rec_prefs_p="true"
+                rec_elec_p="true"
+                if [ -d "$bak_src/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                    rec_rereg_p="true"
+                fi
+            fi
+            # B19-07: Persist `phase=rollback` + pending registration/QL flags BEFORE moving bundle!
+            write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
+                "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" || return 1
             if /usr/bin/osascript -l JavaScript - "$bak_src" "$target" <<'JXA_TXN_RESTORE'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
@@ -1080,19 +1096,15 @@ JXA_TXN_RESTORE
                 if [ "$restored_chk_id" = "$rec_backup_id" ]; then
                     bundle_ok=true
                     printf 'Recovered previous FluxMarkdown bundle from interrupted %s transaction.\n' "$rec_phase" >&2
+                    if [ "${FLUX_TEST_KILL_AFTER_RECOVERY_RESTORE:-0}" = "1" ]; then
+                        kill -KILL $$
+                    fi
                 fi
             fi
         fi
         if [ "$bundle_ok" != true ]; then
             printf 'Interrupted %s left %s missing and backup %s could not be verified/restored; retaining %s.\n' "$rec_phase" "$target" "$rec_backup" "$txn_file" >&2
             return 1
-        fi
-        if [ "$rec_phase" = "install" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
-            rec_prefs_p="true"
-            rec_elec_p="true"
-            if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
-                rec_rereg_p="true"
-            fi
         fi
     else
         # B15-11 & B17-04: Target exists — classify its dev:ino against recorded backup_id / staged_id!
@@ -1106,10 +1118,22 @@ JXA_TXN_RESTORE
             fi
         elif [ -n "$rec_staged_id" ] && [ "$cur_target_id" = "$rec_staged_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
             # In BOTH phase=rollback AND phase=install (hard stop after placement before registration!),
-            # restore the verified previous backup back into $target before taking new snapshots!
+            # persist pending re-registration/QL rollback BEFORE restoring the verified previous backup (B19-07)!
             local bak_src=""
             local identity_race_detected=false
             if bak_src=$(_resolve_verified_backup_src); then
+                if [ "$rec_phase" = "install" ]; then
+                    if [ -d "$bak_src/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                        rec_rereg_p="true"
+                    fi
+                    if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
+                        rec_prefs_p="true"
+                        rec_elec_p="true"
+                    fi
+                fi
+                write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
+                    "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" || return 1
                 # Optional deterministic test hook right between verifying backup/staged and
                 # performing the recovery exchange so B18-01 tests can inject third-party bundle C!
                 if [ -n "${FLUX_TEST_RECOVERY_READY_FILE:-}" ]; then
@@ -1159,6 +1183,9 @@ JXA_TXN_RB_SWAP
                             rm -rf "$bak_src" || true
                             bundle_ok=true
                             printf 'Recovered previous FluxMarkdown bundle atomically via RENAME_SWAP.\n' >&2
+                            if [ "${FLUX_TEST_KILL_AFTER_RECOVERY_RESTORE:-0}" = "1" ]; then
+                                kill -KILL $$
+                            fi
                         else
                             identity_race_detected=true
                             printf 'Target %s or displaced backup %s changed identity right after rollback swap; preserving both and %s untouched.\n' "$target" "$bak_src" "$txn_file" >&2
@@ -1205,18 +1232,12 @@ JXA_TXN_RB_FB
                         rec_rb_slot="$fb_slot"
                         bundle_ok=true
                         printf 'Recovered previous FluxMarkdown bundle from interrupted %s transaction.\n' "$rec_phase" >&2
+                        if [ "${FLUX_TEST_KILL_AFTER_RECOVERY_RESTORE:-0}" = "1" ]; then
+                            kill -KILL $$
+                        fi
                     elif [ "$fb_rc" -eq 3 ] || [ "$fb_rc" -eq 4 ]; then
                         printf 'Target %s changed concurrently before fallback rollback (rc=%s, expected staged_id=%s); preserving intervening bundle (%s / %s), backup %s, and %s untouched.\n' "$target" "$fb_rc" "$rec_staged_id" "$target" "$fb_slot" "$bak_src" "$txn_file" >&2
                     fi
-                fi
-            fi
-            if [ "$bundle_ok" = true ] && [ "$rec_phase" = "install" ]; then
-                if [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
-                    rec_rereg_p="true"
-                fi
-                if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
-                    rec_prefs_p="true"
-                    rec_elec_p="true"
                 fi
             fi
         fi
@@ -1905,10 +1926,34 @@ JXA_MATCH
     return "$restore_rc"
 }
 
+defer_signals=false
+pending_signal=0
+
 on_signal() {
     local sig="$1"
+    if [ "${defer_signals:-false}" = true ]; then
+        pending_signal="$sig"
+        return 0
+    fi
     signal_exit=$((128 + sig))
     exit "$signal_exit"
+}
+
+is_committed_txn_for_this_run() {
+    [ -n "${txn_file:-}" ] && [ -f "$txn_file" ] && [ ! -L "$txn_file" ] || return 1
+    /usr/bin/perl -MJSON::PP -e '
+        my ($txn, $target, $staged_id, $stage_dir) = @ARGV;
+        open(my $fh, "<", $txn) or exit 1;
+        my $raw = do { local $/; <$fh> };
+        close($fh);
+        my $rec = eval { JSON::PP->new->decode($raw) };
+        exit 1 unless ref($rec) eq "HASH";
+        exit 1 unless ($rec->{writer} // "") eq "vendor" && ($rec->{phase} // "") eq "committed";
+        exit 1 unless ($rec->{target} // "") eq $target;
+        exit 1 if $staged_id ne "" && ($rec->{staged_id} // "") ne $staged_id;
+        exit 1 if $stage_dir ne "" && ($rec->{stage_dir} // "") ne "" && ($rec->{stage_dir} // "") ne $stage_dir;
+        exit 0;
+    ' -- "$txn_file" "${target:-}" "${staged_object_id:-}" "${owned_work:-}" 2>/dev/null
 }
 
 cleanup() {
@@ -1919,6 +1964,13 @@ cleanup() {
     # Shield rollback against a second signal and prevent re-entrant EXIT dispatch (P1-01).
     trap '' HUP INT TERM
     trap - EXIT
+    # B19-02 (P1): Honor a verified durable `phase=committed` journal on disk BEFORE consulting
+    # shell flags or exit status so a signal arriving during commit or stage removal can NEVER
+    # roll back or delete an already committed application!
+    if [ "$install_completed" != true ] && [ "${commit_txn_failed:-false}" != true ] && is_committed_txn_for_this_run; then
+        install_completed=true
+        txn_owned_by_this_run=false
+    fi
     if [ "$signal_exit" -ne 0 ]; then
         status="$signal_exit"
     elif [ "$install_completed" != true ] && [ "$status" -eq 0 ]; then
@@ -1929,60 +1981,44 @@ cleanup() {
         unresolved_child_ownership=true
         keep_work=true
     fi
-    # B17-05 & B18-02: Restrict rollback cleanup and directory deletion strictly to $owned_work
-    # allocated by THIS invocation, and preserve recovery materials untouched if committed-journal
-    # persistence failed!
+    # B17-05, B18-02, B19-02: Restrict rollback cleanup strictly to $owned_work and NEVER roll back
+    # once committed (even on post-commit signal/non-zero exit)!
     if [ "${commit_txn_failed:-false}" = true ]; then
         keep_work=true
         printf 'Retaining transaction journal %s and recovery materials in %s after commitment persistence failure.\n' "$txn_file" "$owned_work" >&2
-    elif { [ "$status" -ne 0 ] || [ "$install_completed" != true ]; } && [ -n "$owned_work" ] && [ -d "$owned_work" ]; then
+    elif [ "$install_completed" = true ]; then
+        if [ "$keep_work" = false ] && [ -n "$owned_work" ] && [ -d "$owned_work" ]; then
+            rm -rf "$owned_work" || true
+            owned_work=""
+        fi
+        if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ] && is_committed_txn_for_this_run; then
+            rm -f "$txn_file" || true
+        fi
+    elif [ "$install_completed" != true ] && [ -n "$owned_work" ] && [ -d "$owned_work" ]; then
         local can_restore_previous=true
         local restored_by_swap=false
         local pending_cleanup_slot=""
-        # B15-02: Prefer atomic RENAME_SWAP rollback when both placed target and verified previous.app
-        # exist so target is NEVER absent! On fallback volumes, persist & fsync rollback-phase TXN
-        # BEFORE isolating target, restore previous.app BEFORE deleting rollback_slot, and never skip
-        # restoration if removing rollback_slot fails!
-        if [ ! -e "$work/FluxMarkdown.app" ] && [ ! -L "$work/FluxMarkdown.app" ] && { [ -e "$target" ] || [ -L "$target" ]; } && [ -n "$staged_object_id" ]; then
-            local pre_iso_id
-            pre_iso_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
-            if [ "$pre_iso_id" != "$staged_object_id" ]; then
-                if [ -e "$work/previous.app" ] || [ -L "$work/previous.app" ] || [ "$placed" = true ]; then
-                    keep_work=true
-                    can_restore_previous=false
-                    printf 'Target %s ownership changed before rollback deletion (%s != %s); leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "${pre_iso_id:-absent}" "$staged_object_id" "$work" >&2
-                fi
-            else
-                local has_prev_backup=false
-                local prev_bak_id=""
-                if [ -d "$work/previous.app" ] && [ ! -L "$work/previous.app" ]; then
-                    prev_bak_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
-                    if [ -n "$prev_bak_id" ] && validate_flux_bundle_at_path "$work/previous.app"; then
-                        has_prev_backup=true
-                    fi
-                fi
-                local rb_rereg_pending=false
-                local rb_prefs_pending=false
-                local rb_elec_pending=false
-                local rb_txn_active=false
-                local rb_uid
-                rb_uid=$(id -u)
-                local rb_ledger="$work/ql-changes.json"
-                if [ "$has_prev_backup" = true ] && [ -d "$work/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
-                    rb_rereg_pending=true
-                fi
-                if [ "$repair_started" = true ] && [ -f "$rb_ledger" ]; then
-                    rb_prefs_pending=true
-                    rb_elec_pending=true
-                fi
-                local rollback_slot="$work/rollback-target.app"
-                if [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
-                    if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
-                        write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
-                            "$work/previous.app" "$prev_bak_id" "$rollback_slot" "$staged_object_id" \
-                            "$work" "$rb_ledger" "$rb_uid" && rb_txn_active=true || true
-                    fi
-                    if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" "$prev_bak_id" "$staged_object_id" <<'JXA_RB_SWAP' >/dev/null 2>&1
+        local mid_swap_ambiguous=false
+        local backup_mismatch_detected=false
+        local rb_swap_mismatch=false
+        local rb_rereg_pending=false
+        local rb_prefs_pending=false
+        local rb_elec_pending=false
+        local rb_txn_active=false
+        local rollback_slot="$work/rollback-target.app"
+        local prev_bak_id=""
+
+        # B19-01 (P1): Inspect staged path, target, and previous.app against recorded IDs BEFORE
+        # deciding restoration or deletion so interrupting between RENAME_SWAP and rename(staged, previous.app)
+        # reverses the swap cleanly instead of deleting the only previous app!
+        if [ "$initial_target_state" = "present" ] && [ -n "$initial_target_id" ] && [ -n "$staged_object_id" ] && { [ -e "$work/FluxMarkdown.app" ] || [ -L "$work/FluxMarkdown.app" ]; }; then
+            local ms_target_id="" ms_staged_id="" ms_prev_id=""
+            ms_target_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+            ms_staged_id=$(/usr/bin/stat -f '%d:%i' "$work/FluxMarkdown.app" 2>/dev/null || true)
+            ms_prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
+            if [ "$ms_target_id" = "$staged_object_id" ] && [ "$ms_staged_id" = "$initial_target_id" ] && [ -z "$ms_prev_id" ]; then
+                local ms_rev_rc=0
+                /usr/bin/osascript -l JavaScript - "$work/FluxMarkdown.app" "$target" "$initial_target_id" "$staged_object_id" <<'JXA_CLEANUP_MIDSWAP_REV' >/dev/null 2>&1 || ms_rev_rc=$?
 ObjC.import('Foundation');
 ObjC.import('stdlib');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
@@ -1998,12 +2034,121 @@ function run(argv) {
     if ($.renameatx_np(-2, argv[0], -2, argv[1], 2) !== 0) $.exit(1);
     if (devIno(argv[1]) !== argv[2] || devIno(argv[0]) !== argv[3]) $.exit(2);
 }
+JXA_CLEANUP_MIDSWAP_REV
+                if [ "$ms_rev_rc" -eq 0 ]; then
+                    restored_by_swap=true
+                    placed=false
+                    printf 'Reversed interrupted forward swap in cleanup; previous %s restored untouched.\n' "$target" >&2
+                else
+                    mid_swap_ambiguous=true
+                    keep_work=true
+                    can_restore_previous=false
+                    printf 'Could not verify mid-swap reversal (rc=%s); preserving %s and %s untouched.\n' "$ms_rev_rc" "$work" "$txn_file" >&2
+                fi
+            elif [ "$ms_target_id" = "$initial_target_id" ] && [ "$ms_staged_id" = "$staged_object_id" ] && [ -z "$ms_prev_id" ]; then
+                : # Pre-placement: original target untouched, staged copy not yet moved.
+            elif [ -z "$ms_target_id" ] && [ "$ms_staged_id" = "$staged_object_id" ] && [ "$ms_prev_id" = "$initial_target_id" ]; then
+                : # Fallback 2-move midpoint (after mv target -> previous.app, before RENAME_EXCL); let exclusive restore put previous.app back.
+            else
+                mid_swap_ambiguous=true
+                keep_work=true
+                can_restore_previous=false
+                printf 'Ambiguous mid-swap state in cleanup (target=%s, staged=%s, prev=%s); preserving %s and %s untouched.\n' "${ms_target_id:-absent}" "${ms_staged_id:-absent}" "${ms_prev_id:-absent}" "$work" "$txn_file" >&2
+            fi
+        fi
+
+        # B15-02, B19-05, B19-06: Prefer atomic RENAME_SWAP rollback pinned strictly to initial_target_id;
+        # separate pre-swap failures from post-swap identity mismatches!
+        if [ "$restored_by_swap" != true ] && [ "$mid_swap_ambiguous" != true ] && [ ! -e "$work/FluxMarkdown.app" ] && [ ! -L "$work/FluxMarkdown.app" ] && { [ -e "$target" ] || [ -L "$target" ]; } && [ -n "$staged_object_id" ]; then
+            local pre_iso_id
+            pre_iso_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+            if [ "$pre_iso_id" != "$staged_object_id" ]; then
+                if [ -e "$work/previous.app" ] || [ -L "$work/previous.app" ] || [ "$placed" = true ]; then
+                    keep_work=true
+                    can_restore_previous=false
+                    printf 'Target %s ownership changed before rollback deletion (%s != %s); leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "${pre_iso_id:-absent}" "$staged_object_id" "$work" >&2
+                fi
+            else
+                local has_prev_backup=false
+                if [ -e "$work/previous.app" ] || [ -L "$work/previous.app" ]; then
+                    if [ -d "$work/previous.app" ] && [ ! -L "$work/previous.app" ]; then
+                        prev_bak_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
+                    fi
+                    # B19-05 (P2): Require pinned initial_target_id — NEVER adopt a replacement backup!
+                    if [ -n "$initial_target_id" ] && [ "$prev_bak_id" = "$initial_target_id" ] && validate_flux_bundle_at_path "$work/previous.app"; then
+                        has_prev_backup=true
+                    else
+                        backup_mismatch_detected=true
+                        keep_work=true
+                        can_restore_previous=false
+                        printf 'Refusing rollback adoption of %s/previous.app: identity (%s) does not match pinned original target ID (%s); preserving %s, %s, and %s untouched.\n' "$work" "${prev_bak_id:-invalid}" "${initial_target_id:-empty}" "$target" "$work" "$txn_file" >&2
+                    fi
+                elif [ "$initial_target_state" = "present" ]; then
+                    backup_mismatch_detected=true
+                    keep_work=true
+                    can_restore_previous=false
+                    printf 'Previous target backup %s/previous.app is missing while rolling back upgrade; preserving %s and %s untouched.\n' "$work" "$target" "$txn_file" >&2
+                fi
+                local rb_uid
+                rb_uid=$(id -u)
+                local rb_ledger="$work/ql-changes.json"
+                if [ "$has_prev_backup" = true ] && [ -d "$work/previous.app/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                    rb_rereg_pending=true
+                fi
+                if [ "$repair_started" = true ] && [ -f "$rb_ledger" ]; then
+                    rb_prefs_pending=true
+                    rb_elec_pending=true
+                fi
+                if [ "$backup_mismatch_detected" != true ] && [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
+                    if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
+                        write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
+                            "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
+                            "$work" "$rb_ledger" "$rb_uid" && rb_txn_active=true || true
+                    fi
+                    if [ -n "${FLUX_TEST_ROLLBACK_SWAP_READY_FILE:-}" ]; then
+                        printf 'ready\n' > "$FLUX_TEST_ROLLBACK_SWAP_READY_FILE"
+                    fi
+                    if [ -n "${FLUX_TEST_ROLLBACK_SWAP_RELEASE_FILE:-}" ]; then
+                        /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+                            my $f = $ARGV[0];
+                            my $dl = clock_gettime(CLOCK_MONOTONIC) + 10.0;
+                            while (clock_gettime(CLOCK_MONOTONIC) < $dl && !-e $f) { sleep 0.02; }
+                        ' -- "$FLUX_TEST_ROLLBACK_SWAP_RELEASE_FILE"
+                    fi
+                    local rb_swap_rc=0
+                    /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" "$initial_target_id" "$staged_object_id" <<'JXA_RB_SWAP' >/dev/null 2>&1 || rb_swap_rc=$?
+ObjC.import('Foundation');
+ObjC.import('stdlib');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function devIno(path) {
+    var attrs = $.NSFileManager.defaultManager.attributesOfItemAtPathError(path, null);
+    if (!attrs || attrs.isNil()) return '';
+    var d = attrs.objectForKey($.NSFileSystemNumber);
+    var i = attrs.objectForKey($.NSFileSystemFileNumber);
+    if (!d || d.isNil() || !i || i.isNil()) return '';
+    return String(ObjC.unwrap(d)) + ':' + String(ObjC.unwrap(i));
+}
+function run(argv) {
+    var prevP = argv[0], tgtP = argv[1], expPrev = argv[2], expStg = argv[3];
+    if ($.renameatx_np(-2, prevP, -2, tgtP, 2) !== 0) $.exit(1);
+    var newTgtId = devIno(tgtP);
+    var dispId = devIno(prevP);
+    if (newTgtId === expPrev && dispId === expStg) return;
+    // B19-06 (P2): Post-swap identity mismatch (intervening app C)! Reverse verified swap
+    // so C stays at target and original A stays in previous.app without falling through to isolation!
+    if (newTgtId === expPrev && dispId.length > 0 && devIno(tgtP) === expPrev && devIno(prevP) === dispId) {
+        if ($.renameatx_np(-2, prevP, -2, tgtP, 2) === 0 && devIno(tgtP) === dispId && devIno(prevP) === expPrev) {
+            $.exit(2);
+        }
+    }
+    $.exit(3);
+}
 JXA_RB_SWAP
-                    then
+                    if [ "$rb_swap_rc" -eq 0 ]; then
                         restored_by_swap=true
                         if [ "$rb_rereg_pending" = true ] || [ "$rb_prefs_pending" = true ] || [ "$rb_elec_pending" = true ]; then
                             write_rollback_txn_verified "false" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
-                                "$work/previous.app" "$prev_bak_id" "$rollback_slot" "$staged_object_id" \
+                                "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
                                 "$work" "$rb_ledger" "$rb_uid" && rb_txn_active=true || true
                         else
                             rm -f "$txn_file" || true
@@ -2013,14 +2158,23 @@ JXA_RB_SWAP
                             keep_work=true
                             printf 'Previous %s restored atomically, but failed to remove failed staged bundle at %s/previous.app\n' "$target" "$work" >&2
                         fi
+                    elif [ "$rb_swap_rc" -eq 2 ] || [ "$rb_swap_rc" -eq 3 ]; then
+                        rb_swap_mismatch=true
+                        keep_work=true
+                        can_restore_previous=false
+                        if [ "$rb_swap_rc" -eq 2 ]; then
+                            printf 'Target %s ownership changed concurrently before rollback swap; reversed swap so intervening bundle remains at %s, original backup preserved at %s/previous.app, and journal retained at %s.\n' "$target" "$target" "$work" "$txn_file" >&2
+                        else
+                            printf 'Target %s ownership changed concurrently before rollback swap and reversal could not be confirmed; preserving %s, %s/previous.app, and %s untouched.\n' "$target" "$target" "$work" "$txn_file" >&2
+                        fi
                     fi
                 fi
-                if [ "$restored_by_swap" != true ]; then
+                if [ "$restored_by_swap" != true ] && [ "$backup_mismatch_detected" != true ] && [ "$rb_swap_mismatch" != true ]; then
                     local allow_fallback_isolate=true
                     if [ "$has_prev_backup" = true ]; then
                         # B16-02: Require verified rollback-phase TXN write BEFORE moving target on fallback volumes!
                         if write_rollback_txn_verified "true" "$rb_rereg_pending" "$rb_prefs_pending" "$rb_elec_pending" \
-                            "$work/previous.app" "$prev_bak_id" "$rollback_slot" "$staged_object_id" \
+                            "$work/previous.app" "$initial_target_id" "$rollback_slot" "$staged_object_id" \
                             "$work" "$rb_ledger" "$rb_uid"; then
                             rb_txn_active=true
                         else
@@ -2059,8 +2213,6 @@ function run(argv) {
 }
 JXA_RESTORE_INTERVENING
                             then
-                                rm -f "$txn_file" || true
-                                rb_txn_active=false
                                 printf 'Target %s ownership changed before rollback deletion (%s != %s); restored intervening installation untouched and preserving backup at %s/previous.app\n' "$target" "$moved_id" "$staged_object_id" "$work" >&2
                             else
                                 printf 'Target %s ownership changed before rollback deletion (%s != %s); preserved intervening installation at %s and backup at %s/previous.app\n' "$target" "$moved_id" "$staged_object_id" "$rollback_slot" "$work" >&2
@@ -2080,7 +2232,11 @@ JXA_RESTORE_INTERVENING
                 if [ ! -e "$target" ] && [ ! -L "$target" ]; then
                     local prev_id restored_id
                     prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
-                    if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_EXCL'
+                    if [ -z "$initial_target_id" ] || [ "$prev_id" != "$initial_target_id" ] || [ -L "$work/previous.app" ] || ! validate_flux_bundle_at_path "$work/previous.app"; then
+                        backup_mismatch_detected=true
+                        keep_work=true
+                        printf 'Refusing exclusive restore of %s/previous.app: identity (%s) does not match pinned original target ID (%s); preserving %s and %s untouched.\n' "$work" "${prev_id:-invalid}" "${initial_target_id:-empty}" "$work" "$txn_file" >&2
+                    elif /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_EXCL'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) {
@@ -2092,10 +2248,10 @@ function run(argv) {
 JXA_RESTORE_EXCL
                     then
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
-                        if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
+                        if [ -n "$initial_target_id" ] && [ "$restored_id" = "$initial_target_id" ]; then
                             if [ "${rb_rereg_pending:-false}" = true ] || [ "${rb_prefs_pending:-false}" = true ] || [ "${rb_elec_pending:-false}" = true ]; then
                                 write_rollback_txn_verified "false" "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
-                                    "$work/previous.app" "$prev_id" "${rollback_slot:-}" "$staged_object_id" \
+                                    "$work/previous.app" "$initial_target_id" "${rollback_slot:-}" "$staged_object_id" \
                                     "$work" "$work/ql-changes.json" "$(id -u)" && rb_txn_active=true || true
                             else
                                 rm -f "$txn_file" || true
@@ -2104,7 +2260,7 @@ JXA_RESTORE_EXCL
                             previous_restored_on_disk=true
                         else
                             keep_work=true
-                            printf 'Restored %s identity mismatch (%s != %s).\n' "$target" "$restored_id" "$prev_id" >&2
+                            printf 'Restored %s identity mismatch (%s != %s).\n' "$target" "$restored_id" "$initial_target_id" >&2
                         fi
                     else
                         keep_work=true
@@ -2212,19 +2368,21 @@ JXA_RESTORE_EXCL
                 fi
             fi
         fi
-        # B17-17: Persist pending user-state (QL prefs/election) rollback records INDEPENDENTLY of
-        # whether a previous bundle existed (including fresh installs where initial_target_state=absent)!
+        # B17-17, B19-01, B19-05, B19-06: Persist pending rollback records whenever restoration
+        # is not positively verified against pinned initial_target_id or user-state recovery remains!
         local bundle_restored_on_disk=false
         if [ "$initial_target_state" = "present" ]; then
             if [ "$previous_restored_on_disk" = true ]; then
                 bundle_restored_on_disk=true
-            elif [ ! -e "$work/previous.app" ] && [ ! -L "$work/previous.app" ] && [ "$placed" != true ]; then
-                bundle_restored_on_disk=true
+            elif [ "${mid_swap_ambiguous:-false}" != true ] && [ "${backup_mismatch_detected:-false}" != true ] && [ "${rb_swap_mismatch:-false}" != true ] && [ ! -e "$work/previous.app" ] && [ ! -L "$work/previous.app" ] && [ "$placed" != true ]; then
+                local cur_chk_id=""
+                cur_chk_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+                if [ -n "$initial_target_id" ] && [ "$cur_chk_id" = "$initial_target_id" ]; then
+                    bundle_restored_on_disk=true
+                fi
             fi
         else
             if [ ! -e "$target" ] && [ ! -L "$target" ]; then
-                bundle_restored_on_disk=true
-            elif [ "$placed" != true ]; then
                 bundle_restored_on_disk=true
             fi
         fi
@@ -2236,7 +2394,7 @@ JXA_RESTORE_EXCL
                 local final_bak_path="" final_bak_id=""
                 if [ "$initial_target_state" = "present" ]; then
                     final_bak_path="$work/previous.app"
-                    final_bak_id="${prev_bak_id:-$initial_target_id}"
+                    final_bak_id="$initial_target_id"
                 fi
                 write_rollback_txn_verified "$( [ "$bundle_restored_on_disk" = true ] && echo false || echo true )" \
                     "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
@@ -2338,6 +2496,14 @@ function run(argv) {
     var envFlag = $.NSProcessInfo.processInfo.environment.objectForKey('FLUX_TEST_SWAP_EXIT_AFTER_SWAP');
     if (envFlag && !envFlag.isNil() && String(ObjC.unwrap(envFlag)) === '1') {
         $.exit(99);
+    }
+    var termFlag = $.NSProcessInfo.processInfo.environment.objectForKey('FLUX_TEST_TERM_SHELL_AFTER_SWAP');
+    if (termFlag && !termFlag.isNil() && String(ObjC.unwrap(termFlag)) === '1') {
+        ObjC.bindFunction('kill', ['int', ['int', 'int']]);
+        ObjC.bindFunction('getppid', ['int', []]);
+        ObjC.bindFunction('getpid', ['int', []]);
+        $.kill($.getppid(), 15);
+        $.kill($.getpid(), 15);
     }
     if (devIno(staged) !== expectedId) {
         if ($.renameatx_np(-2, staged, -2, target, 2) !== 0) $.exit(4);
@@ -2528,22 +2694,34 @@ if [ "$final_object_id" != "$staged_object_id" ]; then
     exit 1
 fi
 editor_verification=$(printf '%s\n' "$repair_output" | /usr/bin/awk -F= '$1 == "editor_verification" { val = $2 } END { print val }')
-# B18-02: Durably persist and read back `phase=committed` BEFORE deleting backups/stage or unlinking
-# the journal so a failed journal unlink can NEVER roll back an already committed installation!
+# B18-02 & B19-02: Defer signals across commit persistence -> completion flag handoff AND honor
+# the committed journal in EXIT cleanup so a signal during commit or stage removal can NEVER roll
+# back or delete an already committed installation!
+defer_signals=true
 if ! write_committed_txn_verified "$initial_target_state" "$fwd_bak_path" "$fwd_bak_id" "$work/FluxMarkdown.app" "$staged_object_id" "$(id -u)" "$work" "$work_dir_id"; then
     commit_txn_failed=true
     keep_work_on_exit=true
+    defer_signals=false
     printf 'Installation registered, but could not durably record committed transaction state at %s; retaining recovery materials in %s.\n' "$txn_file" "$work" >&2
     exit 1
 fi
 txn_owned_by_this_run=false
 install_completed=true
+defer_signals=false
 if [ "$keep_work_on_exit" = false ] && [ -n "$owned_work" ] && [ -d "$owned_work" ]; then
+    if [ "${FLUX_TEST_SIGNAL_DURING_STAGE_CLEANUP:-0}" = "1" ]; then
+        rm -rf "$owned_work/previous.app" || true
+        kill -TERM $$
+    fi
     rm -rf "$owned_work" || true
     owned_work=""
 fi
 if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! rm -f "$txn_file"; then
     printf 'Warning: installation committed cleanly, but failed to remove committed journal %s; next run will finish cleanup without rolling back.\n' "$txn_file" >&2
+fi
+if [ "${pending_signal:-0}" -ne 0 ]; then
+    signal_exit=$((128 + pending_signal))
+    exit "$signal_exit"
 fi
 case "$editor_verification" in
     preserved)

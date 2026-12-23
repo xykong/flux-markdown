@@ -997,10 +997,12 @@ exit 99
             dist_tree = hashlib.sha256(json.dumps({'index.html': hashlib.sha256(b'<html></html>').hexdigest()}, sort_keys=True).encode('utf-8')).hexdigest()
             run_dir = tmp_focus / 'run'
             run_dir.mkdir()
+            (repo_dir / 'web-renderer').mkdir(exist_ok=True)
             (run_dir / 'start-pin.json').write_text(json.dumps({
                 'startCommit': head_oid,
                 'startStatusSha256': status_sha,
                 'validationSourceHashes': {},
+                'rendererInputTreeHashes': {},
             }), encoding='utf-8')
             (run_dir / 'frozen-dist-pin.json').write_text(json.dumps({'treeDigest': dist_tree}), encoding='utf-8')
             (run_dir / 'report.json').write_text(json.dumps({'nativeInteractiveSuite': 'pending'}), encoding='utf-8')

@@ -199,6 +199,16 @@ try:
             if remaining <= 0:
                 raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
             probe_started_at = process_lstart(p.pid, timeout=min(5.0, remaining))
+            # B19-22: Immediately publish verified probe PGID + lstart + monitorPid BEFORE WebContent
+            # discovery so profile-footprint.py's fallback can terminate and verify the ENTIRE probe
+            # process group even if the monitor stalls before or after process-identity.json!
+            write_json_atomic(out / 'probe-launch.json', {
+                'runId': run_id,
+                'monitorPid': os.getpid(),
+                'probePid': p.pid,
+                'probePgid': probe_pgid,
+                'probeStartedAt': probe_started_at,
+            })
             if monitor_deadline - time.monotonic() <= 0:
                 raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
 
@@ -243,7 +253,9 @@ try:
                         if not (out / 'process-identity.json').exists():
                             write_json_atomic(out / 'process-identity.json', {
                                 'runId': run_id,
+                                'monitorPid': os.getpid(),
                                 'probePid': p.pid,
+                                'probePgid': probe_pgid,
                                 'probeStartedAt': probe_started_at,
                                 'webContentPid': verified_pid,
                                 'identityVerified': True,

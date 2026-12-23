@@ -69,11 +69,24 @@ for rel in src_files:
     dst.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dst)
 status_raw = subprocess.check_output(['git', 'status', '--porcelain', '-z'])
+# B19-20: Snapshot complete web-renderer/ source, test, and configuration input bytes BEFORE build
+# and Jest so a mid-run edit to an already-dirty file can never produce a mixed-renderer pass!
+renderer_input_hashes = {}
+renderer_root = Path('web-renderer')
+excluded_top_dirs = {'dist', 'node_modules', '.vite', 'coverage'}
+for p in sorted(renderer_root.rglob('*')):
+    if not p.is_file() or p.is_symlink():
+        continue
+    rel_parts = p.relative_to(renderer_root).parts
+    if not rel_parts or rel_parts[0] in excluded_top_dirs or p.name == '.DS_Store':
+        continue
+    renderer_input_hashes[p.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
 pinned = {
     'startCommit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
     'startStatusSha256': hashlib.sha256(status_raw).hexdigest(),
     'worktreeDirty': bool(status_raw),
     'validationSourceHashes': hashes,
+    'rendererInputTreeHashes': renderer_input_hashes,
 }
 (out / 'start-pin.json').write_text(json.dumps(pinned, sort_keys=True, indent=2) + '\n', encoding='utf-8')
 PY_PIN
@@ -115,6 +128,23 @@ pin = {
 Path(pin_path).write_text(json.dumps(pin, sort_keys=True, indent=2) + '\n', encoding='utf-8')
 PY_FREEZE_DIST
 npm test --prefix web-renderer -- --runInBand --silent > "$ISSUE64_RUN/jest.log" 2>&1
+python3 - "$ISSUE64_RUN/start-pin.json" <<'PY_VERIFY_RENDERER_INPUTS'
+from pathlib import Path
+import hashlib, json, sys
+start_pin = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
+renderer_root = Path('web-renderer')
+excluded_top_dirs = {'dist', 'node_modules', '.vite', 'coverage'}
+current = {}
+for p in sorted(renderer_root.rglob('*')):
+    if not p.is_file() or p.is_symlink():
+        continue
+    rel_parts = p.relative_to(renderer_root).parts
+    if not rel_parts or rel_parts[0] in excluded_top_dirs or p.name == '.DS_Store':
+        continue
+    current[p.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+if current != start_pin['rendererInputTreeHashes']:
+    raise SystemExit('Renderer source/test/config inputs changed between build and Jest; refusing mixed-renderer report.')
+PY_VERIFY_RENDERER_INPUTS
 swiftc "$FROZEN_VALIDATION_DIR/Tests/Support/TestWindowPolicy.swift" "$FROZEN_VALIDATION_DIR/Sources/Shared/RendererBundleSchemeHandler.swift" "$FROZEN_VALIDATION_DIR/scripts/research/issue64-math/main.swift" -o "$ISSUE64_RUN/probe"
 FLUX_MATH_PROBE_TRACE_RESOURCES=1 FLUX_MATH_PROBE_MISSING_APIS=1 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/math-first-load-compat.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/first-load-compat.json" 2> "$ISSUE64_RUN/first-load-compat.log"
 python3 - "$ISSUE64_RUN" <<'PYCOMPAT'
@@ -276,6 +306,18 @@ if end_status_sha != start_pin['startStatusSha256']:
     raise SystemExit('Working-tree git status changed mid-run; refusing mixed-state report.')
 if end_src_hashes != start_pin['validationSourceHashes']:
     raise SystemExit('Validation source files changed mid-run; refusing mixed-source report.')
+renderer_root = Path('web-renderer')
+excluded_top_dirs = {'dist', 'node_modules', '.vite', 'coverage'}
+end_renderer_hashes = {}
+for rp in sorted(renderer_root.rglob('*')):
+    if not rp.is_file() or rp.is_symlink():
+        continue
+    rel_parts = rp.relative_to(renderer_root).parts
+    if not rel_parts or rel_parts[0] in excluded_top_dirs or rp.name == '.DS_Store':
+        continue
+    end_renderer_hashes[rp.as_posix()] = hashlib.sha256(rp.read_bytes()).hexdigest()
+if end_renderer_hashes != start_pin['rendererInputTreeHashes']:
+    raise SystemExit('Renderer source/test/config inputs changed mid-run; refusing mixed-renderer report.')
 if end_dist_tree != dist_pin['treeDigest']:
     raise SystemExit('Frozen renderer dist changed mid-run; refusing mixed-bundle report.')
 if status=='failed' and any(reason in (out/'native-suite.log').read_text() for reason in [

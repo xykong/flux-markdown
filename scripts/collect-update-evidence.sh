@@ -53,25 +53,47 @@ log_bin="${FLUX_LOG_BIN:-/usr/bin/log}"
 
 COLLECTOR_HAD_ERROR=0
 
+ACTIVE_CAPTURE_PID=""
+on_collector_signal() {
+  local sig="$1"
+  trap '' HUP INT TERM
+  if [ -n "${ACTIVE_CAPTURE_PID:-}" ]; then
+    kill "-$sig" "$ACTIVE_CAPTURE_PID" 2>/dev/null || true
+    wait "$ACTIVE_CAPTURE_PID" 2>/dev/null || true
+  fi
+  exit $((128 + sig))
+}
+trap 'on_collector_signal 1' HUP
+trap 'on_collector_signal 2' INT
+trap 'on_collector_signal 15' TERM
+
 capture() {
   local label=$1
   shift
   local out_file="$output_dir/$label.txt"
   local meta_file="$output_dir/.$label.meta"
   local perl_rc=0 status=1 timed_out=false truncated=false io_err=false collector_error=false
-  # B18-22: Check every sysread/print/close($ofh) and metadata write return value; fail loudly with
-  # collectorError=true (and non-zero script exit) instead of reporting exit=0 after losing evidence!
+  # B18-22 & B19-19: Check every sysread/print/close($ofh) and metadata write return value;
+  # defer HUP/INT/TERM through fork and route signals through bounded owned-PGID teardown
+  # so interrupting evidence collection NEVER leaves the diagnostic command or descendants alive!
   FLUX_EVIDENCE_LABEL="$label" /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
     my ($timeout_raw, $max_bytes_raw, $out_file, $meta_file, @cmd) = @ARGV;
     my $timeout = (defined $timeout_raw && $timeout_raw =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout_raw > 0) ? ($timeout_raw + 0) : 30.0;
     $timeout = 120.0 if $timeout > 120.0;
     my $max_bytes = (defined $max_bytes_raw && $max_bytes_raw =~ /^\d+$/ && $max_bytes_raw > 0) ? int($max_bytes_raw) : 4194304;
 
+    my %sig_num = (HUP => 1, INT => 2, TERM => 15);
+    my $got_sig = 0;
+    for my $sn (keys %sig_num) {
+      $SIG{$sn} = sub { $got_sig = $sig_num{$sn} unless $got_sig; };
+    }
+
     open(my $ofh, ">:raw", $out_file) or exit 97;
     pipe(my $r, my $w) or exit 97;
     my $cpid = fork();
     exit 97 unless defined $cpid;
     if ($cpid == 0) {
+      for my $sn (keys %sig_num) { $SIG{$sn} = "DEFAULT"; }
       close($r);
       close($ofh);
       POSIX::setpgid(0, 0);
@@ -89,6 +111,7 @@ capture() {
     my $dl = clock_gettime(CLOCK_MONOTONIC) + $timeout;
     my ($written, $truncated, $timed_out, $eof, $reaped, $st, $io_err) = (0, 0, 0, 0, 0, 0, 0);
     while (!$reaped || !$eof) {
+      last if $got_sig;
       my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
       if ($rem <= 0) {
         $timed_out = 1;
@@ -98,7 +121,9 @@ capture() {
         my $rin = "";
         vec($rin, fileno($r), 1) = 1;
         my $sl = $rem < 0.05 ? $rem : 0.05;
-        if (select($rin, undef, undef, $sl) > 0) {
+        my $sel = select($rin, undef, undef, $sl);
+        last if $got_sig;
+        if ($sel > 0) {
           my $buf = "";
           my $n = sysread($r, $buf, 8192);
           if (!defined $n) {
@@ -128,6 +153,7 @@ capture() {
       } else {
         my $sl = $rem < 0.02 ? $rem : 0.02;
         sleep($sl) if $sl > 0;
+        last if $got_sig;
       }
       if (!$reaped) {
         my $wp = waitpid($cpid, WNOHANG);
@@ -136,23 +162,37 @@ capture() {
       }
     }
     close($r);
-    if (!$reaped || kill(0, -$cpid)) {
-      kill("TERM", -$cpid); kill("TERM", $cpid);
-      my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
-      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
-        my $wp = waitpid($cpid, WNOHANG);
-        if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
-        sleep 0.02;
-      }
+    {
+      local @SIG{qw(HUP INT TERM)} = ("IGNORE", "IGNORE", "IGNORE");
       if (!$reaped || kill(0, -$cpid)) {
-        kill("KILL", -$cpid); kill("KILL", $cpid);
-        my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
-        while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-          my $wp = waitpid($cpid, WNOHANG);
-          if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+        kill("TERM", -$cpid); kill("TERM", $cpid);
+        my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+        while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+          if (!$reaped) {
+            my $wp = waitpid($cpid, WNOHANG);
+            if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+          }
+          last if $reaped && !kill(0, -$cpid);
           sleep 0.02;
         }
+        if (!$reaped || kill(0, -$cpid)) {
+          kill("KILL", -$cpid); kill("KILL", $cpid);
+          my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+          while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+            if (!$reaped) {
+              my $wp = waitpid($cpid, WNOHANG);
+              if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; }
+            }
+            last if $reaped && !kill(0, -$cpid);
+            sleep 0.02;
+          }
+        }
       }
+    }
+    if ($got_sig) {
+      close($ofh);
+      unlink($meta_file);
+      exit(128 + $got_sig);
     }
     if (!close($ofh)) {
       $io_err = 1;
@@ -179,7 +219,13 @@ capture() {
       exit 98;
     }
     exit($io_err ? 97 : 0);
-  ' -- "$cmd_timeout_sec" "$max_output_bytes" "$out_file" "$meta_file" "$@" || perl_rc=$?
+  ' -- "$cmd_timeout_sec" "$max_output_bytes" "$out_file" "$meta_file" "$@" &
+  ACTIVE_CAPTURE_PID=$!
+  wait "$ACTIVE_CAPTURE_PID" || perl_rc=$?
+  ACTIVE_CAPTURE_PID=""
+  if [ "$perl_rc" -ge 128 ] && [ "$perl_rc" -le 159 ]; then
+    exit "$perl_rc"
+  fi
   local meta_parsed=false
   if [ -f "$meta_file" ]; then
     local raw_st="" raw_to="" raw_tr="" raw_io=""
