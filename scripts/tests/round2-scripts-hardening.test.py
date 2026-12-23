@@ -877,6 +877,17 @@ exit 99
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertEqual(ok.stdout.strip(), 'mathematics-blocker-prepare-export')
 
+            # Localized CLI output (e.g. zh-Hans) emits locale-independent Stage: prepare-export + Rendering blocker: math.
+            log.write_text('错误：文档中存在数学公式渲染错误，已阻止导出。\nStage: prepare-export\nRendering blocker: math\n', encoding='utf-8')
+            ok_zh = subprocess.run([sys.executable, '-c', checker, str(log)], capture_output=True, text=True)
+            self.assertEqual(ok_zh.returncode, 0, ok_zh.stderr)
+            self.assertEqual(ok_zh.stdout.strip(), 'mathematics-blocker-prepare-export')
+
+            # Non-math Rendering blocker must be rejected even if Stage: prepare-export matches.
+            log.write_text('Export blocked by mathematics rendering error\nStage: prepare-export\nRendering blocker: mermaid\n', encoding='utf-8')
+            bad_blocker = subprocess.run([sys.executable, '-c', checker, str(log)], capture_output=True, text=True)
+            self.assertNotEqual(bad_blocker.returncode, 0, 'Non-math rendering blocker must be rejected')
+
     def test_monitor_memory_returns_nonzero_when_measured_workload_fails(self):
         with tempfile.TemporaryDirectory(prefix='flux-mon-') as d:
             tmp = Path(d)

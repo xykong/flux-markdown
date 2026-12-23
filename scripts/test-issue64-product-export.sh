@@ -244,7 +244,11 @@ ISSUE64_INVALID_REASON=$(python3 - "$ISSUE64_EXPORT/invalid.log" <<'PY'
 from pathlib import Path
 import sys
 log = Path(sys.argv[1]).read_text(encoding='utf-8', errors='replace')
-if 'export blocked by mathematics rendering error' not in log.lower():
+blocker_lines = [line.strip().lower() for line in log.splitlines() if line.strip().lower().startswith('rendering blocker:')]
+if blocker_lines:
+    if set(blocker_lines) != {'rendering blocker: math'}:
+        sys.exit(f'Invalid PDF export reported non-math rendering blocker ({blocker_lines!r}):\n' + log)
+elif 'export blocked by mathematics rendering error' not in log.lower():
     sys.exit('Invalid PDF export did not report a mathematics rendering blocker:\n' + log)
 stage_lines = [line.strip().lower() for line in log.splitlines() if line.strip().lower().startswith('stage:')]
 if not stage_lines or set(stage_lines) != {'stage: prepare-export'}:
