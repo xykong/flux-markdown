@@ -226,9 +226,22 @@ export class FollowFile {
     private restoring = false;
     private commitToken = 0;
     private activeCommitToken: number | null = null;
+    private explicitUserInputDuringCommit = false;
+    private userMovedDuringCommit = false;
     private get committing(): boolean { return this.activeCommitToken !== null; }
     private anchor?: { node: Element; line: number | null; tag: string; text: string; top: number; scroll: number };
-    private pause = () => { if (this.active) { this.paused = true; this.captureAnchor(); } };
+    private pause = () => {
+        if (!this.active) return;
+        this.paused = true;
+        if (this.committing) {
+            // Remember explicit reader navigation while a commit is awaiting async diagrams so
+            // subsequent scroll movement retires the pre-commit anchor instead of snapping back (W20-04).
+            this.explicitUserInputDuringCommit = true;
+            this.anchor = undefined;
+            return;
+        }
+        this.captureAnchor();
+    };
     private key = (event: KeyboardEvent) => {
         if (isUnmodifiedKey(event, ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Tab']) ||
             (isCommandOrControlOnly(event) && event.key.toLowerCase() === 'f')) this.pause();
@@ -239,7 +252,14 @@ export class FollowFile {
             (target instanceof Element && target.closest('a, button, input, #toc-container, #search-container'))) this.pause();
     };
     private scroll = () => {
-        if (this.restoring || this.committing) return;
+        if (this.restoring) return;
+        if (this.committing) {
+            if (this.explicitUserInputDuringCommit) {
+                this.userMovedDuringCommit = true;
+                this.anchor = undefined;
+            }
+            return;
+        }
         // Layout, scroll anchoring and our own scrollTo also emit scroll events.
         // Pause on explicit navigation input, not a transient layout coordinate.
         if (this.paused) this.captureAnchor();
@@ -259,12 +279,23 @@ export class FollowFile {
         }
     }
     owns(root: HTMLElement): boolean { return this.root === root; }
-    /** Explicit user-scroll notification from native Ctrl+wheel scrollReadingSurface (S5-12). */
-    notifyUserScroll(): void { this.pause(); }
+    /** Explicit user-scroll notification from native Ctrl+wheel scrollReadingSurface (S5-12, W20-04). */
+    notifyUserScroll(): void {
+        if (this.active && this.committing) {
+            this.paused = true;
+            this.explicitUserInputDuringCommit = true;
+            this.userMovedDuringCommit = true;
+            this.anchor = undefined;
+            return;
+        }
+        this.pause();
+    }
     set(active: boolean): void {
         this.active = active; this.paused = false; this.anchor = undefined;
         this.commitToken++;
         this.activeCommitToken = null;
+        this.explicitUserInputDuringCommit = false;
+        this.userMovedDuringCommit = false;
         if (active) this.observer?.observe(this.root); else this.observer?.disconnect();
         this.settle();
     }
@@ -280,11 +311,19 @@ export class FollowFile {
         }
         const token = ++this.commitToken;
         this.activeCommitToken = token;
+        this.explicitUserInputDuringCommit = false;
+        this.userMovedDuringCommit = false;
         return token;
     }
     endCommit(token?: number): void {
         if (token === undefined || this.activeCommitToken === token) {
+            const movedDuringCommit = this.userMovedDuringCommit;
             this.activeCommitToken = null;
+            this.explicitUserInputDuringCommit = false;
+            this.userMovedDuringCommit = false;
+            if (movedDuringCommit && this.paused) {
+                this.captureAnchor();
+            }
         }
     }
     private visualTop(el: Element): number {

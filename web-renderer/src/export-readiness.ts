@@ -468,13 +468,17 @@ export async function waitForExportReady(
                             return Promise.resolve();
                         }
                         return verifyCompletedZeroWidthImage(img, requireOwnedErrors).then(ok => {
+                            const currentKey = imageCandidateKey(img);
+                            // If the responsive image switched candidates while decode was in flight,
+                            // ignore the stale decode outcome (positive OR negative) and leave this image
+                            // unresolved in resolvedImgSrcInPass so the stability sweep rechecks the new candidate (W20-07).
+                            if (currentKey !== candidateAtStart) {
+                                return;
+                            }
                             if (!ok || isOwnedImageFailure(img, requireOwnedErrors)) {
                                 throw buildImageExportError('Cannot export: an image failed to load', root, img, requireOwnedErrors);
                             }
-                            const currentKey = imageCandidateKey(img);
-                            if (currentKey === candidateAtStart) {
-                                verifiedZeroWidthCandidate.set(img, candidateAtStart);
-                            }
+                            verifiedZeroWidthCandidate.set(img, candidateAtStart);
                             resolvedImgSrcInPass.set(img, candidateAtStart);
                         });
                     }
@@ -491,11 +495,15 @@ export async function waitForExportReady(
                                 return;
                             }
                             verifyCompletedZeroWidthImage(img, requireOwnedErrors).then(ok => {
+                                const settledKey = imageCandidateKey(img);
+                                if (settledKey !== candidateBeforeDecode) {
+                                    // Candidate changed while decode was in flight; let the stability
+                                    // sweep recheck the replacement candidate instead of failing on stale A (W20-07).
+                                    resolve();
+                                    return;
+                                }
                                 if (ok && !isOwnedImageFailure(img, requireOwnedErrors)) {
-                                    const settledKey = imageCandidateKey(img);
-                                    if (settledKey === candidateBeforeDecode) {
-                                        verifiedZeroWidthCandidate.set(img, candidateBeforeDecode);
-                                    }
+                                    verifiedZeroWidthCandidate.set(img, candidateBeforeDecode);
                                     resolvedImgSrcInPass.set(img, candidateBeforeDecode);
                                     resolve();
                                 } else {

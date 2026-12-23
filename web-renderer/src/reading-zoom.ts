@@ -162,6 +162,14 @@ export function clearPinchSession(): void {
     pinch = undefined;
 }
 
+/** Clears any queued diagram-only pinch frame without touching document zoom state (W20-12). */
+export function clearPendingDiagramZoom(): void {
+    pinch = undefined;
+    if (pending?.kind === 'diagram') {
+        pending = undefined;
+    }
+}
+
 function focusedDiagramZoomAt(point: { x: number; y: number }): DiagramTarget | undefined {
     const diagram = diagramZoomAt(point);
     if (!diagram) return undefined;
@@ -245,7 +253,9 @@ export function requestPinchZoom(base: number, delta: number, point: ZoomPoint, 
 /** Smart magnify uses the same default as the diagram's percentage button. */
 export function resetZoomAt(point: ZoomPoint, options?: GestureZoomOptions): number | null {
     if (options?.diagramOnly) {
-        pinch = undefined;
+        // Invalidate any queued focused-diagram pinch frame before resetting to 100% while
+        // preserving unrelated document zoom state (W20-12).
+        clearPendingDiagramZoom();
         const diagram = focusedDiagramZoomAt(point);
         if (!diagram) return null;
         preparePinch(1, 1 / diagram.controls.factor - 1,

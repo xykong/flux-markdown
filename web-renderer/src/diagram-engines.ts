@@ -768,6 +768,27 @@ export async function renderMermaidDiagrams(
             }
         }
 
+        // Collect existing document IDs & heading slugs so Mermaid's internal `<svg id>` never
+        // collides with a Markdown heading fragment or explicit anchor (W20-13).
+        const usedIds = new Set<string>();
+        outputDiv.querySelectorAll('[id]').forEach(el => {
+            const existingId = el.getAttribute('id');
+            if (existingId) usedIds.add(existingId);
+        });
+        outputDiv.querySelectorAll('[data-heading-slug]').forEach(el => {
+            const slug = el.getAttribute('data-heading-slug');
+            if (slug) usedIds.add(slug);
+        });
+        const allocateMermaidSvgId = (base: string): string => {
+            let candidate = `${base}-svg`;
+            let suffix = 1;
+            while (usedIds.has(candidate) || document.getElementById(candidate)) {
+                candidate = `${base}-svg-${++suffix}`;
+            }
+            usedIds.add(candidate);
+            return candidate;
+        };
+
         for (const div of mermaidDivs) {
             if (!isCurrent()) return;
             const stored = originalDiagramSource(div);
@@ -783,9 +804,10 @@ export async function renderMermaidDiagrams(
             const processedCode = preprocessMermaidNewlines(
                 preprocessMermaidGanttTaskColons(code)
             );
-            const id = div.id || `mermaid-${Date.now()}`;
+            const baseId = div.getAttribute('data-mermaid-render-id') || div.id || `flux-mermaid-${++mermaidRenderCounter}`;
+            const svgRenderId = allocateMermaidSvgId(baseId);
             try {
-                const { svg } = await mermaid.render(id + '-svg', processedCode);
+                const { svg } = await mermaid.render(svgRenderId, processedCode);
                 if (!isCurrent()) return;
                 const sanitized = sanitizeDiagramHTML(svg);
                 const verifyTemplate = document.createElement('template');

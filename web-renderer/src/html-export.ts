@@ -294,9 +294,9 @@ function buildCleanPreviewClone(
             el.replaceWith(...Array.from(el.childNodes));
             continue;
         }
-        if (hasOwned(el, 'diff-styled') && el instanceof HTMLElement) {
+        if (hasOwned(el, 'diff-styled') && (el instanceof HTMLElement || el instanceof SVGElement)) {
             const orig = origins.get(el);
-            if (orig instanceof HTMLElement) {
+            if (orig instanceof HTMLElement || orig instanceof SVGElement) {
                 restoreDiffStyledElement(el, orig);
             }
         }

@@ -30,7 +30,11 @@ export function readingRect(target: Element | Range): DOMRect {
     const node = isRange ? target.commonAncestorContainer : target;
     const element = node instanceof Element ? node : node.parentElement;
     const root = element?.closest<HTMLElement>('#markdown-preview');
-    const zoom = parseFloat(root?.style.getPropertyValue('zoom') || '')
+    // CSS zoom is applied exclusively to `#markdown-preview`. Elements outside it (such as a
+    // focused diagram reparented into `#diagram-focus` under `document.body`) use unzoomed
+    // viewport coordinates and must never inherit `--zoom-scale` in legacy WebKit mode (W20-16).
+    if (!root) return rect;
+    const zoom = parseFloat(root.style.getPropertyValue('zoom') || '')
         || parseFloat(document.documentElement.style.getPropertyValue('--zoom-scale') || '')
         || 1;
     if (zoom === 1 || element?.closest('.diagram-tools')) return rect;

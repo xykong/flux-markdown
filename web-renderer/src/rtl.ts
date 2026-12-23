@@ -139,7 +139,15 @@ export function extractVisibleProseFromElement(root: Element): string {
     while ((node = walker.nextNode())) {
         if (node.nodeType === Node.ELEMENT_NODE) {
             const el = node as Element;
-            if (el.tagName === 'IMG' && !isExcludedAncestor(el)) {
+            // Count authored <img alt="..."> identically for loaded AND failed images (which carry
+            // `error-node` for recovery controls) while still excluding UI controls and images nested
+            // inside generated error notices or skipped containers (W20-11).
+            if (
+                el.tagName === 'IMG' &&
+                !el.matches(skipSelector) &&
+                !isRendererOwned(el, 'ui-control') &&
+                !isExcludedAncestor(el.parentElement)
+            ) {
                 const alt = el.getAttribute('alt');
                 if (alt) parts.push(alt);
             }

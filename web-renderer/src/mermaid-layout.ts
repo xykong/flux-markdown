@@ -78,7 +78,11 @@ export function relayoutMermaidRoot(root: HTMLElement): void {
     activeControllersByRoot.get(root)?.layout();
 }
 
-export function installMermaidLayout(root: HTMLElement): () => void {
+export type MermaidLayoutHandle = (() => void) & {
+    sync: () => void;
+};
+
+export function installMermaidLayout(root: HTMLElement): MermaidLayoutHandle {
     const entries: MermaidEntry[] = [];
     // Batch all geometry reads before applying any SVG width writes (W14-17).
     function layout(): void {
@@ -88,6 +92,7 @@ export function installMermaidLayout(root: HTMLElement): () => void {
         const rootClientWidth = root.clientWidth;
         const plannedWidths: Array<{ svg: SVGSVGElement; width: string }> = [];
         for (const entry of entries) {
+            if (!entry.host.isConnected) continue;
             const inFocusDialog = !!entry.host.closest('body > section#diagram-focus[role="dialog"]');
             // Fit against the column at 100%. When the viewport is hidden/collapsed (`clientWidth <= 0`),
             // pass `available = 0` so diagramScale uses the diagram's intrinsic size instead of clamping to 1px (W17).
@@ -125,6 +130,26 @@ export function installMermaidLayout(root: HTMLElement): () => void {
             layout();
         }
     };
+    // Incremental Follow sync: prune detached/replaced hosts and attach newly appended Mermaid
+    // hosts while preserving zoom factor and viewport scroll on all surviving prefix charts (W20-05).
+    const sync = (): void => {
+        for (let i = entries.length - 1; i >= 0; i--) {
+            const entry = entries[i];
+            const inFocus = !!entry.host.closest('body > section#diagram-focus[role="dialog"]');
+            const stillMounted = entry.host.isConnected && (root.contains(entry.host) || inFocus);
+            if (!stillMounted) {
+                entries.splice(i, 1);
+                if (activeEntriesByHost.get(entry.host) === entry) activeEntriesByHost.delete(entry.host);
+                resize?.unobserve(entry.viewport);
+                entry.controls.dispose();
+                if (entry.viewport.isConnected && entry.svg.parentNode === entry.viewport) {
+                    entry.viewport.replaceWith(entry.svg);
+                }
+            }
+        }
+        root.querySelectorAll<HTMLElement>('.mermaid').forEach(host => attachHost(host, { deferLayout: true }));
+        layout();
+    };
     const controller: MermaidRootController = { attach: attachHost, layout };
     activeControllersByRoot.set(root, controller);
     root.querySelectorAll<HTMLElement>('.mermaid').forEach(host => attachHost(host, { deferLayout: true }));
@@ -132,7 +157,7 @@ export function installMermaidLayout(root: HTMLElement): () => void {
     mutation.observe(root, { attributes: true, attributeFilter: ['style', 'class'] });
     window.addEventListener('resize', layout);
     layout();
-    return () => {
+    const dispose = (() => {
         if (activeControllersByRoot.get(root) === controller) activeControllersByRoot.delete(root);
         resize?.disconnect(); mutation.disconnect(); window.removeEventListener('resize', layout);
         entries.forEach(entry => {
@@ -140,5 +165,7 @@ export function installMermaidLayout(root: HTMLElement): () => void {
             entry.controls.dispose();
             entry.viewport.replaceWith(entry.svg);
         });
-    };
+    }) as MermaidLayoutHandle;
+    dispose.sync = sync;
+    return dispose;
 }

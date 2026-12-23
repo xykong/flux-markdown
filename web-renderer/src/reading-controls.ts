@@ -1,13 +1,13 @@
 import { readingRect } from './reading-geometry';
 import { currentRendererLanguage, type SupportedLanguage } from './renderer-strings';
 /** Shared, measured layout for the reading controls (below native window tools). */
-const labels: Record<SupportedLanguage, { tools: string; contents: string; close: string; collapse: string; expand: string }> = {
-    en: { tools: 'Reading controls', contents: 'Contents', close: 'Close contents', collapse: 'Collapse blockquotes', expand: 'Expand blockquotes' },
-    zh: { tools: '阅读工具', contents: '目录', close: '关闭目录', collapse: '折叠引用块', expand: '展开引用块' },
-    de: { tools: 'Lesewerkzeuge', contents: 'Inhalt', close: 'Inhalt schließen', collapse: 'Zitate einklappen', expand: 'Zitate ausklappen' },
-    fr: { tools: 'Outils de lecture', contents: 'Sommaire', close: 'Fermer le sommaire', collapse: 'Replier les citations', expand: 'Déplier les citations' },
-    es: { tools: 'Controles de lectura', contents: 'Índice', close: 'Cerrar índice', collapse: 'Contraer citas', expand: 'Expandir citas' },
-    ar: { tools: 'أدوات القراءة', contents: 'المحتويات', close: 'إغلاق المحتويات', collapse: 'طي الاقتباسات', expand: 'توسيع الاقتباسات' },
+const labels: Record<SupportedLanguage, { tools: string; contents: string; close: string; collapse: string; expand: string; untitledSection: string }> = {
+    en: { tools: 'Reading controls', contents: 'Contents', close: 'Close contents', collapse: 'Collapse blockquotes', expand: 'Expand blockquotes', untitledSection: 'Untitled section' },
+    zh: { tools: '阅读工具', contents: '目录', close: '关闭目录', collapse: '折叠引用块', expand: '展开引用块', untitledSection: '无标题章节' },
+    de: { tools: 'Lesewerkzeuge', contents: 'Inhalt', close: 'Inhalt schließen', collapse: 'Zitate einklappen', expand: 'Zitate ausklappen', untitledSection: 'Unbenannter Abschnitt' },
+    fr: { tools: 'Outils de lecture', contents: 'Sommaire', close: 'Fermer le sommaire', collapse: 'Replier les citations', expand: 'Déplier les citations', untitledSection: 'Section sans titre' },
+    es: { tools: 'Controles de lectura', contents: 'Índice', close: 'Cerrar índice', collapse: 'Contraer citas', expand: 'Expandir citas', untitledSection: 'Sección sin título' },
+    ar: { tools: 'أدوات القراءة', contents: 'المحتويات', close: 'إغلاق المحتويات', collapse: 'طي الاقتباسات', expand: 'توسيع الاقتباسات', untitledSection: 'قسم بلا عنوان' },
 };
 export function readingLabels() {
     return labels[currentRendererLanguage()];

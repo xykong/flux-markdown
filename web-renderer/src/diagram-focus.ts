@@ -1,12 +1,28 @@
 import { diagramForHost } from './diagram-zoom-controls';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { captureReadingState, restoreReadingState, saveReadingState } from './reading-state';
+import { clearPendingDiagramZoom } from './reading-zoom';
 import { isPlainTab } from './keyboard-shortcuts';
+import { isRendererOwned } from './renderer-owned';
 let closeCurrent: ((restoreState?: boolean) => void) | undefined;
 let suspendCurrentForPrint: (() => (() => void) | undefined) | undefined;
 let activeFocusEntry: { host: HTMLElement; placeholder: Comment } | undefined;
 let focusRevision = 0;
 const FOCUS_DIALOG_SELECTOR = 'body > section#diagram-focus[role="dialog"]';
+
+/**
+ * Returns the outermost diagram container that must move together with `host` into and out of
+ * Diagram Focus: if `error-feedback.ts` wrapped `host` in an owned `.error-feedback-region`
+ * (either before opening Focus or during a theme refresh inside Focus), move that region too so
+ * closing Focus or suspending for print never leaves `host` orphaned inside the removed dialog (W20-01).
+ */
+function movableDiagramContainer(host: HTMLElement): HTMLElement {
+    const parent = host.parentElement;
+    if (parent && parent.classList.contains('error-feedback-region') && isRendererOwned(parent, 'ui-wrapper')) {
+        return parent;
+    }
+    return host;
+}
 
 export function stepFocusedDiagram(delta: number | null): boolean {
     const host=document.querySelector(`${FOCUS_DIALOG_SELECTOR} .mermaid, ${FOCUS_DIALOG_SELECTOR} .svg-image-diagram`);
@@ -49,7 +65,8 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     saveReadingState();
     const state=captureReadingState(), factor=entry.controls.factor;
     const previousFocus=document.activeElement as HTMLElement | null;
-    const placeholder=document.createComment('diagram-focus');host.before(placeholder);
+    const initialMovable = movableDiagramContainer(host);
+    const placeholder=document.createComment('diagram-focus');initialMovable.before(placeholder);
     activeFocusEntry = { host, placeholder };
     const dialog=document.createElement('section');dialog.id='diagram-focus';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');
     const s=workflowLabels();dialog.setAttribute('aria-label',s.focus);
@@ -76,7 +93,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         focusExportButtons.push(btn);
         toolbar.append(btn);
     }
-    toolbar.append(close);dialog.append(toolbar,stage);document.body.append(dialog);stage.append(host);
+    toolbar.append(close);dialog.append(toolbar,stage);document.body.append(dialog);stage.append(initialMovable);
     const hidden=Array.from(document.body.children).filter(el=>el!==dialog && el.id!=='zoom-feedback').map(el=>({el,value:el.getAttribute('aria-hidden')}));
     hidden.forEach(({el})=>el.setAttribute('aria-hidden','true'));
     const overflow=document.body.style.overflow;document.body.style.overflow='hidden';
@@ -132,7 +149,10 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         const stageScrollLeft = stage.scrollLeft;
         const stageScrollTop = stage.scrollTop;
         const activeFocus = document.activeElement as HTMLElement | null;
-        placeholder.before(host);
+        const movableForPrint = movableDiagramContainer(host);
+        if (stage.contains(movableForPrint)) {
+            placeholder.before(movableForPrint);
+        }
         entry.controls.setFactor(factor);
         dialog.hidden = true;
         document.body.style.overflow = overflow;
@@ -145,7 +165,10 @@ export function openDiagramFocus(host: HTMLElement): boolean {
             printSuspended = false;
             if (focusRevision !== sessionRevision || !dialog.isConnected) return;
             dialog.hidden = false;
-            stage.append(host);
+            const movableToStage = movableDiagramContainer(host);
+            if (movableToStage.isConnected && !stage.contains(movableToStage)) {
+                stage.append(movableToStage);
+            }
             entry.controls.setFactor(focusFactor);
             stage.scrollLeft = stageScrollLeft;
             stage.scrollTop = stageScrollTop;
@@ -161,9 +184,11 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     closeCurrent=(shouldRestoreState = true)=>{
         closeCurrent=undefined;suspendCurrentForPrint=undefined;activeFocusEntry=undefined;printSuspended=false;
         ++focusRevision;document.removeEventListener('keydown',key,true);
+        clearPendingDiagramZoom();
         focusExportButtons.forEach(btn=>entry.controls.unregisterExportButton(btn));
         if(placeholder.isConnected){
-            if(host.parentNode===stage) placeholder.replaceWith(host);
+            const movable = movableDiagramContainer(host);
+            if(stage.contains(host) && stage.contains(movable)) placeholder.replaceWith(movable);
             else placeholder.remove();
         }
         entry.controls.setFactor(factor);dialog.remove();document.body.style.overflow=overflow;

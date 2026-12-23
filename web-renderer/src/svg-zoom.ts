@@ -6,6 +6,7 @@ import { markRendererOwned } from './renderer-owned';
 
 export type SVGZoomHandle = (() => void) & {
     extend: (roots: readonly Element[]) => void;
+    prune: () => void;
 };
 
 /** Image isolation and the original link remain intact while only its viewport scrolls. */
@@ -60,8 +61,11 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
 
     function layout(): void {
         for (const entry of entries) {
+            if (!entry.host.isConnected) continue;
             // Measure the same automatic baseline as before controls existed.
             // This also handles explicit icon widths and responsive font limits.
+            const prevScrollLeft = entry.viewport.scrollLeft;
+            const prevScrollTop = entry.viewport.scrollTop;
             applyBaselineStyle(entry);
             const focused = !!entry.host.closest('#diagram-focus');
             if (focused) { entry.img.style.maxWidth = 'none'; entry.img.style.width = entry.img.naturalWidth + 'px'; }
@@ -74,6 +78,24 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
             entry.img.style.maxWidth = 'none';
             entry.img.style.width = `${width * entry.controls.factor}px`;
             entry.img.style.height = 'auto';
+            entry.viewport.scrollLeft = prevScrollLeft;
+            entry.viewport.scrollTop = prevScrollTop;
+        }
+    }
+
+    /** Prunes detached/replaced SVG hosts during incremental Follow updates while keeping surviving zoom state intact (W20-05). */
+    function prune(): void {
+        for (let i = entries.length - 1; i >= 0; i--) {
+            const entry = entries[i];
+            const inFocus = !!entry.host.closest('#diagram-focus');
+            const stillMounted = entry.host.isConnected && (root.contains(entry.host) || inFocus);
+            if (!stillMounted) {
+                entries.splice(i, 1);
+                entry.img.removeEventListener('load', layout);
+                entry.img.removeEventListener('error', layout);
+                resize?.unobserve(entry.viewport);
+                entry.controls.dispose();
+            }
         }
     }
 
@@ -97,5 +119,6 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
         }
     }) as SVGZoomHandle;
     dispose.extend = attachFromRoots;
+    dispose.prune = prune;
     return dispose;
 }

@@ -48,7 +48,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: '搜索与导航',
-                items: ['打开 / 关闭搜索', '下一个匹配', '上一个匹配', '关闭搜索', '右上角目录按钮打开 TOC'],
+                items: ['打开搜索', '下一个匹配', '上一个匹配', '关闭搜索', '右上角目录按钮打开 TOC'],
             },
             zoom: {
                 title: '缩放',
@@ -84,7 +84,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: 'Search & Navigation',
-                items: ['Open / close search', 'Next match', 'Previous match', 'Close search', 'TOC button (top-right)'],
+                items: ['Open search', 'Next match', 'Previous match', 'Close search', 'TOC button (top-right)'],
             },
             zoom: {
                 title: 'Zoom',
@@ -120,7 +120,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: 'Suche & Navigation',
-                items: ['Suche öffnen / schließen', 'Nächster Treffer', 'Vorheriger Treffer', 'Suche schließen', 'TOC-Button (oben rechts)'],
+                items: ['Suche öffnen', 'Nächster Treffer', 'Vorheriger Treffer', 'Suche schließen', 'TOC-Button (oben rechts)'],
             },
             zoom: {
                 title: 'Zoom',
@@ -156,7 +156,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: 'Recherche & Navigation',
-                items: ['Ouvrir / fermer la recherche', 'Résultat suivant', 'Résultat précédent', 'Fermer la recherche', 'Bouton TOC (en haut à droite)'],
+                items: ['Ouvrir la recherche', 'Résultat suivant', 'Résultat précédent', 'Fermer la recherche', 'Bouton TOC (en haut à droite)'],
             },
             zoom: {
                 title: 'Zoom',
@@ -192,7 +192,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: 'Búsqueda y navegación',
-                items: ['Abrir / cerrar búsqueda', 'Siguiente coincidencia', 'Coincidencia anterior', 'Cerrar búsqueda', 'Botón de índice (barra superior)'],
+                items: ['Abrir búsqueda', 'Siguiente coincidencia', 'Coincidencia anterior', 'Cerrar búsqueda', 'Botón de índice (barra superior)'],
             },
             zoom: {
                 title: 'Zoom',
@@ -228,7 +228,7 @@ const STRINGS: Record<Lang, I18n> = {
         groups: {
             searchNav: {
                 title: 'البحث والتنقل',
-                items: ['فتح / إغلاق البحث', 'المطابقة التالية', 'المطابقة السابقة', 'إغلاق البحث', 'زر المحتويات (أعلى اليمين)'],
+                items: ['فتح البحث', 'المطابقة التالية', 'المطابقة السابقة', 'إغلاق البحث', 'زر المحتويات (أعلى اليمين)'],
             },
             zoom: {
                 title: 'التكبير',

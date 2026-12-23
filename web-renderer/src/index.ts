@@ -56,7 +56,7 @@ import {
 import './math-compat';
 import { installSVGZoom, type SVGZoomHandle } from './svg-zoom';
 import { constrainSVGImage } from './svg-image-layout';
-import { installMermaidLayout } from './mermaid-layout';
+import { installMermaidLayout, type MermaidLayoutHandle } from './mermaid-layout';
 import './styles/mermaid-layout.css';
 import { preserveLetterSequences } from './typography';
 import { installBlockCopy, blockCopyResult, type CopyController } from './block-copy';
@@ -175,7 +175,7 @@ let activePrintGen = 0;
 let activePrintEpoch = 0;
 let disposeMathLayout: (() => void) | undefined;
 let disposeSVGZoom: SVGZoomHandle | undefined;
-let disposeMermaidLayout: (() => void) | undefined;
+let disposeMermaidLayout: MermaidLayoutHandle | undefined;
 
 interface SourceSelectionAnchor {
     sourceLine: string | null;
@@ -408,6 +408,84 @@ function resolvePreSelectionOffset(pre: HTMLElement, targetOffset: number, skipT
     return { node: pre, offset: 0 };
 }
 
+// Unit-indexed preview selection capture/restore counting both visible text characters AND atomic
+// void/replaced elements (`img`, `br`, `hr`) as 1 unit each, so print round-trips preserve selection
+// boundaries ending or starting around images/breaks even after Find highlight stripping (W20-08).
+const PREVIEW_SELECTION_ATOMIC_TAGS = new Set(['IMG', 'BR', 'HR']);
+
+function capturePreviewSelectionOffset(block: HTMLElement, node: Node, offset: number): number | null {
+    if (compareDomPoints(node, offset, block, 0) <= 0) return 0;
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    let units = 0;
+    for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+        if (cur.nodeType === Node.TEXT_NODE) {
+            const text = cur as Text;
+            if (isTransientPrintControl(text, block)) continue;
+            if (text === node) {
+                return units + Math.max(0, Math.min(offset, text.data.length));
+            }
+            const cmpStart = compareDomPoints(node, offset, text, 0);
+            if (cmpStart <= 0) return units;
+            const cmpEnd = compareDomPoints(node, offset, text, text.data.length);
+            if (cmpEnd >= 0) {
+                units += text.data.length;
+            } else {
+                // Target boundary is inside this text node (impossible unless node === text).
+                return units;
+            }
+        } else if (cur instanceof Element && PREVIEW_SELECTION_ATOMIC_TAGS.has(cur.tagName)) {
+            if (isTransientPrintControl(cur, block)) continue;
+            const parent = cur.parentNode;
+            if (!parent) continue;
+            const childIdx = Array.prototype.indexOf.call(parent.childNodes, cur);
+            if (childIdx < 0) continue;
+            const cmpBefore = compareDomPoints(node, offset, parent, childIdx);
+            if (cmpBefore <= 0) return units;
+            const cmpAfter = compareDomPoints(node, offset, parent, childIdx + 1);
+            if (cmpAfter >= 0) {
+                units += 1;
+            } else {
+                // Boundary inside the void element itself maps to before it.
+                return units;
+            }
+        }
+    }
+    return units;
+}
+
+function resolvePreviewSelectionOffset(block: HTMLElement, targetOffset: number): { node: Node; offset: number } {
+    let remaining = Math.max(0, targetOffset);
+    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    let lastPoint: { node: Node; offset: number } | null = null;
+    for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
+        if (cur.nodeType === Node.TEXT_NODE) {
+            const text = cur as Text;
+            if (isTransientPrintControl(text, block)) continue;
+            if (remaining <= text.data.length) {
+                return { node: text, offset: remaining };
+            }
+            remaining -= text.data.length;
+            lastPoint = { node: text, offset: text.data.length };
+        } else if (cur instanceof Element && PREVIEW_SELECTION_ATOMIC_TAGS.has(cur.tagName)) {
+            if (isTransientPrintControl(cur, block)) continue;
+            const parent = cur.parentNode;
+            if (!parent) continue;
+            const childIdx = Array.prototype.indexOf.call(parent.childNodes, cur);
+            if (childIdx < 0) continue;
+            if (remaining === 0) {
+                return { node: parent, offset: childIdx };
+            }
+            if (remaining === 1) {
+                return { node: parent, offset: childIdx + 1 };
+            }
+            remaining -= 1;
+            lastPoint = { node: parent, offset: childIdx + 1 };
+        }
+    }
+    if (lastPoint) return lastPoint;
+    return { node: block, offset: 0 };
+}
+
 function resolveSourceSelectionPoint(root: HTMLElement, rows: HTMLElement[], anchor: SourceSelectionAnchor): { node: Node; offset: number } | null {
     let row: HTMLElement | undefined;
     if (anchor.sourceLine) {
@@ -590,7 +668,7 @@ window.addEventListener('beforeprint', () => {
                     if (cur instanceof HTMLElement && !isRendererOwned(cur, 'diff-marker') && !isRendererOwned(cur, 'ui-control')) {
                         const blockIdx = blocks.indexOf(cur);
                         if (blockIdx >= 0) {
-                            const charOffset = capturePreSelectionOffset(cur, node, offset, true);
+                            const charOffset = capturePreviewSelectionOffset(cur, node, offset);
                             if (charOffset !== null) return { blockRef: cur, blockIdx, charOffset };
                         }
                     }
@@ -613,8 +691,8 @@ window.addEventListener('beforeprint', () => {
                         if (!startBlock || !endBlock) return;
                         applyRestoredSelection(
                             liveSel,
-                            resolvePreSelectionOffset(startBlock, anchorPt.charOffset, true),
-                            resolvePreSelectionOffset(endBlock, focusPt.charOffset, true)
+                            resolvePreviewSelectionOffset(startBlock, anchorPt.charOffset),
+                            resolvePreviewSelectionOffset(endBlock, focusPt.charOffset)
                         );
                     };
                 }
@@ -1500,14 +1578,38 @@ window.waitForExportReady = (timeoutMs = 15000) => waitForExportReadyInternal(ti
 window.prepareExport = () => { closeDiagramFocus(); return prepareExport(() => waitForExportReadyInternal(15000, true)); };
 window.waitForRenderComplete = async () => {
     const generation = renderGeneration;
-    await currentRender;
-    if (generation !== renderGeneration || renderStatus === 'invalidated') {
+    const signal = activeRenderAbort.signal;
+    const capturedRender = currentRender;
+    // Reject immediately if this generation is already invalidated, and race the captured render
+    // against its render-generation abort signal so a hung obsolete engine promise can never strand
+    // a completion waiter indefinitely (W20-02). Theme-only updates abort `activeThemeAbort` only.
+    if (renderStatus === 'invalidated' || signal.aborted) {
         throw new Error('Document changed during export');
     }
-    if (renderStatus === 'failed') {
+    let onAbort: (() => void) | undefined;
+    try {
+        await Promise.race([
+            capturedRender,
+            new Promise<never>((_, reject) => {
+                if (signal.aborted) {
+                    reject(new Error('Document changed during export'));
+                    return;
+                }
+                onAbort = () => reject(new Error('Document changed during export'));
+                signal.addEventListener('abort', onAbort, { once: true });
+            }),
+        ]);
+    } finally {
+        if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
+    const currentRenderStatus = (): RenderLifecycleStatus => renderStatus;
+    if (generation !== renderGeneration || currentRenderStatus() === 'invalidated') {
+        throw new Error('Document changed during export');
+    }
+    if (currentRenderStatus() === 'failed') {
         throw new Error('Document rendering failed');
     }
-    if (renderStatus !== 'completed' || completedRenderGeneration !== generation) {
+    if (currentRenderStatus() !== 'completed' || completedRenderGeneration !== generation) {
         throw new Error('Document rendering did not complete');
     }
 };
@@ -1539,8 +1641,41 @@ interface DeferredSearchRefresh {
 }
 let deferredSearchRefresh: DeferredSearchRefresh | null = null;
 let selectionPendingSearchRefresh: DeferredSearchRefresh | null = null;
+// Carry the last valid Find match index across overlapping same-document refreshes whose first
+// render called `searchEngine.clear()` before settling, invalidated whenever the user changes
+// query/options/visibility/navigation (`searchUI.getStateRevision()`) or switches documents (W20-03).
+let pendingPreservedSearch: {
+    documentIdentity: string;
+    index: number;
+    revision: number;
+} | null = null;
 let linkFailureNoticeEl: HTMLElement | null = null;
 let disposeLinkFailureFeedback: (() => void) | null = null;
+
+function capturePreservedSearchIndex(
+    sameSearchDoc: boolean,
+    documentIdentity: string
+): { savedSearchIndex: number; savedSearchRevision: number } {
+    const currentRev = searchUI?.getStateRevision() ?? 0;
+    if (!sameSearchDoc || !searchUI?.isSearchVisible() || !searchEngine) {
+        pendingPreservedSearch = null;
+        return { savedSearchIndex: -1, savedSearchRevision: currentRev };
+    }
+    const liveIdx = searchEngine.getCurrentIndex() - 1;
+    if (liveIdx >= 0) {
+        pendingPreservedSearch = { documentIdentity, index: liveIdx, revision: currentRev };
+        return { savedSearchIndex: liveIdx, savedSearchRevision: currentRev };
+    }
+    if (
+        pendingPreservedSearch &&
+        pendingPreservedSearch.documentIdentity === documentIdentity &&
+        pendingPreservedSearch.revision === currentRev
+    ) {
+        return { savedSearchIndex: pendingPreservedSearch.index, savedSearchRevision: currentRev };
+    }
+    pendingPreservedSearch = null;
+    return { savedSearchIndex: -1, savedSearchRevision: currentRev };
+}
 
 function scheduleFocusAwareSearchRefresh(
     outputDiv: HTMLElement,
@@ -1612,11 +1747,13 @@ function scheduleFocusAwareSearchRefresh(
                 };
                 return;
             }
+            pendingPreservedSearch = null;
             searchUI.refresh({ scroll: false, preserveIndex: resolvePreserve() });
         });
         return;
     }
     selectionPendingSearchRefresh = null;
+    pendingPreservedSearch = null;
     searchUI.refresh({ scroll: false, preserveIndex: resolvePreserve() });
 }
 
@@ -1720,6 +1857,7 @@ document.addEventListener('flux-overlay-changed', () => {
 function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
     deferredSearchRefresh = null;
     selectionPendingSearchRefresh = null;
+    pendingPreservedSearch = null;
     hideLinkOpenFailureNotice();
     clearDiagramThemeRefreshCache();
     clearCachedSourceParserRetainedState();
@@ -1747,6 +1885,7 @@ function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
 window.invalidateRender = () => {
     deferredSearchRefresh = null;
     selectionPendingSearchRefresh = null;
+    pendingPreservedSearch = null;
     hideLinkOpenFailureNotice();
     clearDiagramThemeRefreshCache();
     discardStalePrintRestores();
@@ -1772,6 +1911,7 @@ window.invalidateRender = () => {
 window.resetDocumentSurface = () => {
     deferredSearchRefresh = null;
     selectionPendingSearchRefresh = null;
+    pendingPreservedSearch = null;
     hideLinkOpenFailureNotice();
     clearDiagramThemeRefreshCache();
     clearCachedSourceParserRetainedState();
@@ -1864,7 +2004,173 @@ function setViewModeAttribute(mode: 'preview' | 'source'): void {
     document.body?.classList.toggle('source-mode-active', mode === 'source');
 }
 
+function isLocalImageOrigin(value: string | undefined): boolean {
+    return !!value && (isAbsoluteLocalImageSource(value) || !!relativeImageSource(value) || /^local-md:/i.test(value));
+}
+
+function imgZeroWidthProbeKey(img: HTMLImageElement): string {
+    return `${img.currentSrc || ''}\0${img.getAttribute('src') || ''}\0${img.getAttribute('srcset') || ''}`;
+}
+
+/**
+ * Attaches long-lived load/error/recovery listeners for a rendered `<img>` using ONLY extracted
+ * primitive metadata and candidate maps — never capturing the per-render `RenderOptions` object
+ * (which carries `prevContent` and image payload maps across Follow appends — W20-06).
+ */
+function attachRenderedImageLifecycle(
+    img: HTMLImageElement,
+    meta: {
+        originalSrc: string | null;
+        originalSrcset: string | null;
+        presetAbsoluteLocal: boolean;
+        presetLocalProvenance: boolean;
+        presetOriginalPath: string;
+        candidateOriginMap: Map<string, string>;
+        imgOwnCandidates: string[];
+        imgOwnHasLocal: boolean;
+        canChooseImageFolder: boolean;
+        attributeChanged: boolean;
+        hasPicture: boolean;
+    }
+): void {
+    const {
+        originalSrc,
+        originalSrcset,
+        presetAbsoluteLocal,
+        presetLocalProvenance,
+        presetOriginalPath,
+        candidateOriginMap,
+        imgOwnCandidates,
+        imgOwnHasLocal,
+        canChooseImageFolder,
+        attributeChanged,
+        hasPicture,
+    } = meta;
+
+    const resolveFailingOriginal = (): string | undefined => {
+        const failing = img.currentSrc || '';
+        if (failing) {
+            const mapped = candidateOriginMap.get(failing);
+            if (mapped !== undefined) return mapped;
+            try {
+                const normalized = new URL(failing, window.location.href).href;
+                const normMapped = candidateOriginMap.get(normalized);
+                if (normMapped !== undefined) return normMapped;
+            } catch { /* ignore */ }
+            // If currentSrc is explicitly remote, do not misattribute it to an unused local candidate.
+            if (isRemoteImageSource(failing)) return failing;
+            if (isAbsoluteLocalImageSource(failing)) return failing;
+            if (/^local-md:/i.test(failing)) return presetOriginalPath || originalSrc || '/local';
+        }
+        if (presetAbsoluteLocal || presetLocalProvenance) return presetOriginalPath || originalSrc || '/local';
+        if (originalSrc) return originalSrc;
+        if (originalSrcset) return imgOwnCandidates.find(c => isLocalImageOrigin(c)) ?? imgOwnCandidates[0];
+        return undefined;
+    };
+
+    const syncFolderRecoveryAttr = () => {
+        const failingOrig = resolveFailingOriginal();
+        const failingIsLocal = isLocalImageOrigin(failingOrig)
+            || ((presetAbsoluteLocal || presetLocalProvenance) && failingOrig === originalSrc);
+        const activeSrc = img.currentSrc || img.getAttribute('src') || '';
+        const failingIsEmbedded = !failingIsLocal
+            && !(failingOrig && isRemoteImageSource(failingOrig))
+            && ((!!failingOrig && /^data:/i.test(failingOrig)) || /^data:/i.test(activeSrc));
+        if (failingIsLocal) {
+            img.dataset.imageProvenance = 'local';
+        } else if (failingOrig && isRemoteImageSource(failingOrig)) {
+            img.dataset.imageProvenance = 'remote';
+        } else if (failingIsEmbedded) {
+            // Mark literal embedded data-URI payloads so broken embedded images expose a
+            // source-oriented primary recovery action without offering folder access (W12-09).
+            img.dataset.imageProvenance = 'embedded';
+        } else {
+            delete img.dataset.imageProvenance;
+        }
+        if (canChooseImageFolder && failingIsLocal) {
+            img.dataset.chooseImageFolder = 'true';
+        } else {
+            delete img.dataset.chooseImageFolder;
+        }
+    };
+
+    // Set initial attributes from Markdown provenance or img's own src/srcset (not unused <picture> <source> media rules).
+    if (imgOwnHasLocal) {
+        img.dataset.imageProvenance = 'local';
+    } else if (imgOwnCandidates.some(c => isRemoteImageSource(c))) {
+        img.dataset.imageProvenance = 'remote';
+    } else if (imgOwnCandidates.some(c => /^data:/i.test(c))) {
+        img.dataset.imageProvenance = 'embedded';
+    } else {
+        delete img.dataset.imageProvenance;
+    }
+    if (!canChooseImageFolder || !imgOwnHasLocal) {
+        delete img.dataset.chooseImageFolder;
+    } else {
+        img.dataset.chooseImageFolder = 'true';
+    }
+
+    const markFailed = () => {
+        syncFolderRecoveryAttr();
+        img.setAttribute('data-missing-label', rendererLabels().imageNotFound);
+        img.classList.add('image-load-failed');
+        markRendererOwned(img, 'error-node');
+    };
+    const markLoaded = () => {
+        img.removeAttribute('data-missing-label');
+        img.classList.remove('image-load-failed');
+        unmarkRendererOwned(img, 'error-node');
+    };
+    img.addEventListener('error', markFailed);
+    img.addEventListener('load', markLoaded);
+    // User-initiated retry for failed remote images keeps the existing incident until load
+    // succeeds and never invokes local folder selection or automatic retry loops (W11-11).
+    registerLocalRecoveryAction(img, () => {
+        if (!img.isConnected) return;
+        const hostPicture = img.closest('picture');
+        if (hostPicture) {
+            hostPicture.querySelectorAll<HTMLSourceElement>(':scope > source[srcset]').forEach(sourceNode => {
+                const val = sourceNode.getAttribute('srcset');
+                if (val !== null) {
+                    sourceNode.removeAttribute('srcset');
+                    sourceNode.setAttribute('srcset', val);
+                }
+            });
+        }
+        const curSrcset = img.getAttribute('srcset');
+        if (curSrcset !== null) {
+            img.removeAttribute('srcset');
+            img.setAttribute('srcset', curSrcset);
+        }
+        const curSrc = img.getAttribute('src');
+        if (curSrc !== null) {
+            img.removeAttribute('src');
+            img.setAttribute('src', curSrc);
+        }
+    });
+
+    // Catch fast-failing loads (including srcset-only and <picture> images) that errored
+    // before listeners attached and did not trigger a fresh fetch via attribute rewrite.
+    // Verify via decode() when available and recheck candidate identity on settlement so a
+    // stale rejection for an earlier candidate never marks a newer replacement failed (W20-07).
+    if (!attributeChanged && (originalSrc || originalSrcset || hasPicture) && img.complete && img.naturalWidth === 0) {
+        if (typeof img.decode === 'function') {
+            const probeKey = imgZeroWidthProbeKey(img);
+            void verifyCompletedZeroWidthImage(img).then(ok => {
+                if (!ok && img.isConnected && img.complete && img.naturalWidth === 0 && imgZeroWidthProbeKey(img) === probeKey) {
+                    markFailed();
+                }
+            });
+        } else {
+            markFailed();
+        }
+    }
+}
+
 function prepareRenderedImages(roots: readonly Element[], options: RenderOptions): void {
+    // Capture folder capability once as a primitive boolean so retained image listeners never
+    // close over `options` (`prevContent`, `imageData`, `imageAssets`) (W20-06).
+    const canChooseImageFolder = options.canChooseImageFolder === true;
     // Map normalized candidate URLs back to their author-written source strings per <picture>/<img>
     // so failure recovery checks the actual failing `currentSrc` rather than an unused candidate.
     const pictureCandidateOrigins = new WeakMap<Element, Map<string, string>>();
@@ -1975,125 +2281,21 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         const imgOwnCandidates: string[] = [];
         if (originalSrc) imgOwnCandidates.push(originalSrc);
         if (originalSrcset) imgOwnCandidates.push(...parseSrcset(originalSrcset).map(c => c.url));
-        const isLocalOrigin = (value: string | undefined): boolean =>
-            !!value && (isAbsoluteLocalImageSource(value) || !!relativeImageSource(value) || /^local-md:/i.test(value));
-        const imgOwnHasLocal = presetAbsoluteLocal || presetLocalProvenance || imgOwnCandidates.some(c => isLocalOrigin(c));
+        const imgOwnHasLocal = presetAbsoluteLocal || presetLocalProvenance || imgOwnCandidates.some(c => isLocalImageOrigin(c));
 
-        const resolveFailingOriginal = (): string | undefined => {
-            const failing = img.currentSrc || '';
-            if (failing) {
-                const mapped = candidateOriginMap.get(failing);
-                if (mapped !== undefined) return mapped;
-                try {
-                    const normalized = new URL(failing, window.location.href).href;
-                    const normMapped = candidateOriginMap.get(normalized);
-                    if (normMapped !== undefined) return normMapped;
-                } catch { /* ignore */ }
-                // If currentSrc is explicitly remote, do not misattribute it to an unused local candidate.
-                if (isRemoteImageSource(failing)) return failing;
-                if (isAbsoluteLocalImageSource(failing)) return failing;
-                if (/^local-md:/i.test(failing)) return presetOriginalPath || originalSrc || '/local';
-            }
-            if (presetAbsoluteLocal || presetLocalProvenance) return presetOriginalPath || originalSrc || '/local';
-            if (originalSrc) return originalSrc;
-            if (originalSrcset) return imgOwnCandidates.find(c => isLocalOrigin(c)) ?? imgOwnCandidates[0];
-            return undefined;
-        };
-
-        const syncFolderRecoveryAttr = () => {
-            const failingOrig = resolveFailingOriginal();
-            const failingIsLocal = isLocalOrigin(failingOrig)
-                || ((presetAbsoluteLocal || presetLocalProvenance) && failingOrig === originalSrc);
-            const activeSrc = img.currentSrc || img.getAttribute('src') || '';
-            const failingIsEmbedded = !failingIsLocal
-                && !(failingOrig && isRemoteImageSource(failingOrig))
-                && ((!!failingOrig && /^data:/i.test(failingOrig)) || /^data:/i.test(activeSrc));
-            if (failingIsLocal) {
-                img.dataset.imageProvenance = 'local';
-            } else if (failingOrig && isRemoteImageSource(failingOrig)) {
-                img.dataset.imageProvenance = 'remote';
-            } else if (failingIsEmbedded) {
-                // Mark literal embedded data-URI payloads so broken embedded images expose a
-                // source-oriented primary recovery action without offering folder access (W12-09).
-                img.dataset.imageProvenance = 'embedded';
-            } else {
-                delete img.dataset.imageProvenance;
-            }
-            if (options.canChooseImageFolder && failingIsLocal) {
-                img.dataset.chooseImageFolder = 'true';
-            } else {
-                delete img.dataset.chooseImageFolder;
-            }
-        };
-        // Set initial attributes from Markdown provenance or img's own src/srcset (not unused <picture> <source> media rules).
-        if (imgOwnHasLocal) {
-            img.dataset.imageProvenance = 'local';
-        } else if (imgOwnCandidates.some(c => isRemoteImageSource(c))) {
-            img.dataset.imageProvenance = 'remote';
-        } else if (imgOwnCandidates.some(c => /^data:/i.test(c))) {
-            img.dataset.imageProvenance = 'embedded';
-        } else {
-            delete img.dataset.imageProvenance;
-        }
-        if (!options.canChooseImageFolder || !imgOwnHasLocal) {
-            delete img.dataset.chooseImageFolder;
-        } else {
-            img.dataset.chooseImageFolder = 'true';
-        }
-
-        const markFailed = () => {
-            syncFolderRecoveryAttr();
-            img.setAttribute('data-missing-label', rendererLabels().imageNotFound);
-            img.classList.add('image-load-failed');
-            markRendererOwned(img, 'error-node');
-        };
-        const markLoaded = () => {
-            img.removeAttribute('data-missing-label');
-            img.classList.remove('image-load-failed');
-            unmarkRendererOwned(img, 'error-node');
-        };
-        img.addEventListener('error', markFailed);
-        img.addEventListener('load', markLoaded);
-        // User-initiated retry for failed remote images keeps the existing incident until load
-        // succeeds and never invokes local folder selection or automatic retry loops (W11-11).
-        registerLocalRecoveryAction(img, () => {
-            if (!img.isConnected) return;
-            const hostPicture = img.closest('picture');
-            if (hostPicture) {
-                hostPicture.querySelectorAll<HTMLSourceElement>(':scope > source[srcset]').forEach(sourceNode => {
-                    const val = sourceNode.getAttribute('srcset');
-                    if (val !== null) {
-                        sourceNode.removeAttribute('srcset');
-                        sourceNode.setAttribute('srcset', val);
-                    }
-                });
-            }
-            const curSrcset = img.getAttribute('srcset');
-            if (curSrcset !== null) {
-                img.removeAttribute('srcset');
-                img.setAttribute('srcset', curSrcset);
-            }
-            const curSrc = img.getAttribute('src');
-            if (curSrc !== null) {
-                img.removeAttribute('src');
-                img.setAttribute('src', curSrc);
-            }
+        attachRenderedImageLifecycle(img, {
+            originalSrc,
+            originalSrcset,
+            presetAbsoluteLocal,
+            presetLocalProvenance,
+            presetOriginalPath,
+            candidateOriginMap,
+            imgOwnCandidates,
+            imgOwnHasLocal,
+            canChooseImageFolder,
+            attributeChanged,
+            hasPicture: Boolean(picture),
         });
-
-        // Catch fast-failing loads (including srcset-only and <picture> images) that errored
-        // before listeners attached and did not trigger a fresh fetch via attribute rewrite.
-        // Verify via decode() when available so a valid 1x1 PNG at 2x srcset is not misclassified.
-        if (!attributeChanged && (originalSrc || originalSrcset || picture) && img.complete && img.naturalWidth === 0) {
-            if (typeof img.decode === 'function') {
-                void verifyCompletedZeroWidthImage(img).then(ok => {
-                    if (!ok && img.isConnected && img.complete && img.naturalWidth === 0) {
-                        markFailed();
-                    }
-                });
-            } else {
-                markFailed();
-            }
-        }
     });
 
     prepareSVGImages(roots, options);
@@ -2517,9 +2719,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             document.documentElement.setAttribute('data-line-numbers-relative', 'false');
             lastShowLineNumbers = false;
             const sameSearchDoc = lastSearchedDocumentIdentity === documentIdentity;
-            const savedSearchIndex = sameSearchDoc && searchUI?.isSearchVisible() && searchEngine
-                ? (searchEngine.getCurrentIndex() - 1)
-                : -1;
+            const { savedSearchIndex } = capturePreservedSearchIndex(sameSearchDoc, documentIdentity);
             renderedDocumentIdentity = documentIdentity;
             renderedViewMode = 'preview';
             lastSearchedDocumentIdentity = documentIdentity;
@@ -2536,6 +2736,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
             pruneDiagramActions(feedbackGeneration());
             blockquoteCollapse?.setInitialState(false);
+            pendingPreservedSearch = null;
             searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
             readingStatus?.render(text, options.filename);
             updateReadingControlsLayout();
@@ -2936,7 +3137,9 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
                 div.classList.add('mermaid');
                 div.textContent = block.textContent || '';
                 rememberDiagramSource(div, 'mermaid', div.textContent);
-                div.id = `mermaid-${callId}-${index}`;
+                // Keep internal Mermaid render identifiers out of the public `id` fragment namespace
+                // so a Mermaid chart never steals a Markdown heading anchor like `#mermaid-1-0` (W20-13).
+                div.dataset.mermaidRenderId = `flux-mermaid-${callId}-${index}`;
                 copySourceRange(pre, div);
                 pre.replaceWith(div);
             }
@@ -2972,15 +3175,16 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         }
         if (previous && blockCopy) { disposeSelectionCopy?.(); disposeSelectionCopy = undefined; }
         else disposeBlockCopy();
-        disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
-        disposeSVGZoom?.(); disposeSVGZoom = undefined;
-        // Preserve active match index across same-document re-renders ONLY if the user does not
-        // modify query, options, visibility, or navigation while async diagrams are rendering (W5-15, W14-12).
+        // Retain surviving prefix diagram zoom controllers on incremental Follow appends so
+        // zooming an unchanged Mermaid chart or standalone SVG is never reset by tail growth (W20-05).
+        if (!previous) {
+            disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
+            disposeSVGZoom?.(); disposeSVGZoom = undefined;
+        }
+        // Preserve active match index across same-document re-renders (including overlapping calls)
+        // ONLY if the user does not modify query, options, visibility, or navigation (W5-15, W14-12, W20-03).
         const sameSearchDoc = lastSearchedDocumentIdentity === documentIdentity;
-        const savedSearchIndex = sameSearchDoc && searchUI?.isSearchVisible() && searchEngine
-            ? (searchEngine.getCurrentIndex() - 1)
-            : -1;
-        const savedSearchRevision = searchUI?.getStateRevision() ?? 0;
+        const { savedSearchIndex, savedSearchRevision } = capturePreservedSearchIndex(sameSearchDoc, documentIdentity);
         lastSearchedDocumentIdentity = documentIdentity;
         searchEngine?.clear();
         const newRestartLine = lastBlockLine(tokens);
@@ -3127,7 +3331,12 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
         // Dispose any standalone diagram action error notices whose hosts were just replaced (W15-15).
         pruneDiagramActions(feedbackGeneration());
-        disposeSVGZoom = installSVGZoom(outputDiv);
+        if (previous && disposeSVGZoom) {
+            disposeSVGZoom.prune();
+            disposeSVGZoom.extend(roots);
+        } else {
+            disposeSVGZoom = installSVGZoom(outputDiv);
+        }
         disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
         logToSwift(`[renderMarkdown:${callId}] DOM UPDATED successfully`);
 
@@ -3205,7 +3414,9 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             await renderMermaidDiagrams(roots, outputDiv, mermaidTheme, protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted);
             if (!isCurrent()) return;
         }
-        if (outputDiv.querySelector('.mermaid')) {
+        if (previous && disposeMermaidLayout) {
+            disposeMermaidLayout.sync();
+        } else if (outputDiv.querySelector('.mermaid')) {
             disposeMermaidLayout = installMermaidLayout(outputDiv);
         }
 
@@ -3355,9 +3566,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         disposeSVGZoom?.(); disposeSVGZoom = undefined;
         clearDiagramThemeRefreshCache();
         const sameSearchDoc = !!sourceDocIdentity && lastSearchedDocumentIdentity === sourceDocIdentity;
-        const savedSearchIndex = sameSearchDoc && searchUI?.isSearchVisible() && searchEngine
-            ? (searchEngine.getCurrentIndex() - 1)
-            : -1;
+        const { savedSearchIndex } = capturePreservedSearchIndex(sameSearchDoc, sourceDocIdentity);
         lastSearchedDocumentIdentity = sourceDocIdentity;
         searchEngine?.clear();
         logToSwift(`[renderSource:${callId}] START textLen=${text.length}`);
@@ -3422,6 +3631,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             pruneDiagramActions(feedbackGeneration());
             blockquoteCollapse?.reset();
             toc?.render([]);
+            pendingPreservedSearch = null;
             searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
             readingStatus?.render(text, options.filename);
             finishReadingRender(options.readingState, preservedReading, sameSourceDocument ? undefined : options.initialZoom);
@@ -3480,6 +3690,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
                     if (slug) row.dataset.headingSlug = slug;
                 }
             }
+            pendingPreservedSearch = null;
             searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
             disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
             finishReadingRender(options.readingState, preservedReading, sameSourceDocument ? undefined : options.initialZoom);

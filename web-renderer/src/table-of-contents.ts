@@ -152,19 +152,33 @@ export class TableOfContents {
         this.scrollHandler();
     }
 
-    private renderList(headings: HeadingNode[], baseLevel: number): HTMLElement {
+    private renderList(headings: HeadingNode[], baseLevel: number, untitledCounter = { count: 0 }): HTMLElement {
         const list = document.createElement('ul'); list.className = 'toc-list';
+        const labels = readingLabels();
         headings.forEach(heading => {
             const item = document.createElement('li'); item.className = 'toc-item';
             const link = document.createElement('a'); link.className = 'toc-link';
             link.dir = 'auto';
-            link.href = `#${heading.id}`; link.textContent = heading.text; link.title = heading.text;
+            link.href = `#${heading.id}`;
+            const trimmed = heading.text.trim();
+            if (trimmed) {
+                link.textContent = heading.text;
+                link.title = heading.text;
+            } else {
+                // Provide a localized, position-distinguished accessible name for empty headings (W20-17).
+                untitledCounter.count += 1;
+                const fallbackLabel = `${labels.untitledSection} ${untitledCounter.count}`;
+                link.textContent = fallbackLabel;
+                link.title = fallbackLabel;
+                link.setAttribute('aria-label', fallbackLabel);
+                link.dataset.untitledHeading = 'true';
+            }
             link.dataset.level = String(heading.level);
             link.dataset.depth = String(Math.min(5, heading.level - baseLevel));
             link.style.setProperty('--toc-indent', `${Math.min(5, heading.level - baseLevel) * 12}px`);
             link.dataset.target = heading.id;
             item.appendChild(link);
-            if (heading.children.length) item.appendChild(this.renderList(heading.children, baseLevel));
+            if (heading.children.length) item.appendChild(this.renderList(heading.children, baseLevel, untitledCounter));
             list.appendChild(item);
         });
         return list;

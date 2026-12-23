@@ -258,16 +258,19 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 }
             }
 
-            // Case 2: Immediately preceded by a left-flanking Markdown emphasis/strikethrough run
-            // (`*`, `**`, `***`, `_`, `__`, `~~`) that began after `start`, and a matching closing run
-            // appears after the inner `$...$` closes (e.g. `Only $5 for **$x$**.`).
+            // Case 2: Immediately preceded by a left-flanking Markdown emphasis/strikethrough/mark/ins run
+            // (`*`, `**`, `***`, `_`, `__`, `~~`, `==`, `++`) that began after `start`, and a matching closing run
+            // appears after the inner `$...$` closes (e.g. `Only $5 for **$x$**.`, `Only $5 for ==$x$==.`, `Only $5 for ++$x$++.`) (W14-02, W20-10).
+            // Require length >= 2 for `=` and `+` so single math operators (`$5 + x$`, `$5 = x$`) stay valid.
             const prev = state.src[candidateClose - 1];
-            if (prev === '*' || prev === '_' || prev === '~') {
+            if (prev === '*' || prev === '_' || prev === '~' || prev === '=' || prev === '+') {
                 let runStart = candidateClose - 1;
                 while (runStart > start && state.src[runStart - 1] === prev) runStart--;
                 const runLen = candidateClose - runStart;
+                const minRunLen = (prev === '=' || prev === '+') ? 2 : 1;
                 const beforeRun = runStart > 0 ? state.src[runStart - 1] : '';
-                const leftBoundaryOk = runStart > start + 1
+                const leftBoundaryOk = runLen >= minRunLen
+                    && runStart > start + 1
                     && (!beforeRun || /[\s([{"'“‘\-–—:;,.!?/]/.test(beforeRun));
                 if (leftBoundaryOk) {
                     const closingRun = prev.repeat(runLen);
@@ -540,11 +543,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             payload = afterOpenOnFirstLine.slice(0, firstLineCloseIdx);
         } else {
             let sawBlankLine = false;
+            let inBlankSeparatedParagraph = false;
             let crossedMarkdownHeading = false;
             for (last = start + 1; last < end; last++) {
                 const candidate = state.src.slice(state.bMarks[last] + state.tShift[last], state.eMarks[last]).trim();
                 if (!candidate) {
                     sawBlankLine = true;
+                    inBlankSeparatedParagraph = false;
                     continue;
                 }
                 if (state.sCount[last] < state.blkIndent) return false;
@@ -553,7 +558,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 // Check for a new independent display opener BEFORE accepting a trailing closer so
                 // an unclosed `\[unclosed` / `$$unclosed` cannot swallow headings and a later `\[x\]` / `$$x$$` (W9-03).
                 if (startsNewIndependentOpener(candidate)) return false;
-                if (sawBlankLine && state.sCount[last] - state.blkIndent < 4 && /^#{1,6}(?:[ \t]|$)/.test(candidate)) {
+                const atBlockIndent = state.sCount[last] - state.blkIndent < 4;
+                if (sawBlankLine && atBlockIndent && /^#{1,6}(?:[ \t]|$)/.test(candidate)) {
                     crossedMarkdownHeading = true;
                 }
                 const closerIdx = firstUnescapedCloserIndex(candidate);
@@ -561,11 +567,23 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     // Reject lines with an earlier internal closer before the end of the line.
                     if (closerIdx !== candidate.length - close.length) return false;
                     // Reject an unclosed display opener swallowing a blank-line-separated Markdown
-                    // heading into a later independently paired multiline `$$` block (W17-07).
+                    // heading (ATX or Setext) into a later independently paired multiline `$$` block (W17-07, W20-09).
                     if (open === '$$' && candidate === '$$' && crossedMarkdownHeading && hasPairedDisplayBlockFrom(last)) {
                         return false;
                     }
                     break;
+                }
+                // Recognize blank-separated Setext headings (`Chapter\n=======` or `Chapter\n-------`)
+                // at block indentation before consuming a subsequent isolated `$$` opener (W20-09).
+                if (sawBlankLine && atBlockIndent) {
+                    inBlankSeparatedParagraph = true;
+                    sawBlankLine = false;
+                }
+                if (inBlankSeparatedParagraph && last + 1 < end && state.sCount[last + 1] >= state.blkIndent && state.sCount[last + 1] - state.blkIndent < 4) {
+                    const nextLine = state.src.slice(state.bMarks[last + 1] + state.tShift[last + 1], state.eMarks[last + 1]).trim();
+                    if (/^(?:=+|-+)$/.test(nextLine)) {
+                        crossedMarkdownHeading = true;
+                    }
                 }
             }
             if (last === end) return false;

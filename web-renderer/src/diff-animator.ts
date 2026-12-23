@@ -20,10 +20,12 @@ const DIFF_TRACKED_CLASSES = [
   'render-diff-block-modified',
 ];
 
-const diffStyledOriginals = new WeakMap<HTMLElement, SavedDiffStyle>();
-const diffStyledElements = new Set<HTMLElement>();
+export type DiffStyledElement = HTMLElement | SVGElement;
 
-function recordDiffStyledElement(el: HTMLElement, classes: string[]): void {
+const diffStyledOriginals = new WeakMap<DiffStyledElement, SavedDiffStyle>();
+const diffStyledElements = new Set<DiffStyledElement>();
+
+function recordDiffStyledElement(el: DiffStyledElement, classes: string[]): void {
   let saved = diffStyledOriginals.get(el);
   if (!saved) {
     saved = {
@@ -42,7 +44,7 @@ function recordDiffStyledElement(el: HTMLElement, classes: string[]): void {
   markRendererOwned(el, 'diff-styled');
 }
 
-export function restoreDiffStyledElement(target: HTMLElement, original: HTMLElement = target): void {
+export function restoreDiffStyledElement(target: DiffStyledElement, original: DiffStyledElement = target): void {
   const saved = diffStyledOriginals.get(original);
   if (!saved) return;
   for (const cls of saved.classes) {
@@ -128,7 +130,7 @@ function renderCharDiffHtml(oldText: string, newText: string, budget: { remainin
   }).join('');
 }
 
-function freezeBackgroundOnAnimationEnd(el: HTMLElement, color: string, animationCount: number): void {
+function freezeBackgroundOnAnimationEnd(el: DiffStyledElement, color: string, animationCount: number): void {
   let fired = 0;
   const handler = () => {
     fired++;
@@ -337,12 +339,13 @@ export class DiffAnimator {
     const addBg = rootStyle.getPropertyValue('--diff-add-bg').trim();
     const modBg = rootStyle.getPropertyValue('--diff-mod-bg').trim();
 
-    const elements = Array.from(container.querySelectorAll<HTMLElement>('[data-source-line]'));
+    const elements = Array.from(container.querySelectorAll<Element>('[data-source-line]'))
+      .filter((el): el is DiffStyledElement => el instanceof HTMLElement || el instanceof SVGElement);
     const RESTRICTED_MARKER_PARENTS = new Set(['TABLE', 'THEAD', 'TBODY', 'TFOOT', 'TR', 'UL', 'OL', 'DL']);
-    const validMarkerAnchor = (target: HTMLElement): HTMLElement | null => {
-      let anchor: HTMLElement | null = target;
+    const validMarkerAnchor = (target: DiffStyledElement): Element | null => {
+      let anchor: Element | null = target;
       while (anchor && anchor !== container) {
-        const parent: HTMLElement | null = anchor.parentElement;
+        const parent: Element | null = anchor.parentElement;
         if (!parent) return null;
         if (RESTRICTED_MARKER_PARENTS.has(parent.tagName)) {
           anchor = parent;
@@ -355,7 +358,7 @@ export class DiffAnimator {
 
     // Parse source intervals once for both deletion marker placement and block highlighting (W12-07).
     interface MappedBlock {
-      el: HTMLElement;
+      el: DiffStyledElement;
       start: number;
       end: number;
       span: number;
@@ -380,7 +383,7 @@ export class DiffAnimator {
     // valid structural boundary using a single sorted sweep over parsed source intervals (O((E + D) log E))
     // instead of rescanning every block per deletion hunk (W9-23, W12-07).
     const sortedTargets = Array.from(newLinesWithDeletedAbove).sort((a, b) => a - b);
-    const placedBeforeAnchors = new Set<HTMLElement>();
+    const placedBeforeAnchors = new Set<Element>();
     if (sortedTargets.length > 0) {
       const byStart = [...mappedBlocks].sort((a, b) =>
         a.start - b.start || a.span - b.span || a.domOrder - b.domOrder
@@ -447,7 +450,7 @@ export class DiffAnimator {
           heapPop(activeBySpan, lessBySpan);
         }
 
-        let chosen: HTMLElement | null = null;
+        let chosen: DiffStyledElement | null = null;
         if (activeBySpan.length > 0) {
           const minSpan = activeBySpan[0].span;
           const ties: MappedBlock[] = [];

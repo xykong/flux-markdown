@@ -213,7 +213,13 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         // Convert the rendered selection so its destinations survive a standalone paste,
         // ignoring generated footnote reference/backref anchors which do not use link definitions (W8-03).
         if (hasExternalReferenceDependency(node, text)) return undefined;
-        return text && wholly(node) ? text : undefined;
+        // For preformatted `<pre>` blocks (or blocks containing a `<pre>`), require exact
+        // whitespace-aware `whollyPre` coverage so a partial indented selection never restores
+        // unselected leading spaces or blank lines in Copy as Markdown (W20-15).
+        const fullySelected = node.tagName === 'PRE'
+            ? whollyPre(node)
+            : (wholly(node) && Array.from(node.querySelectorAll('pre')).every(pre => whollyPre(pre)));
+        return text && fullySelected ? text : undefined;
     }
     const emittedInlineFootnoteIds = new Set<string>();
     const findFootnoteItemById = (id: string): Element | null => {
