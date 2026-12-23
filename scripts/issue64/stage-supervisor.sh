@@ -105,15 +105,27 @@ run_supervised_stage_rc() {
         my $timeout = $timeout_sec + 0.0;
         $timeout = 0.05 if $timeout < 0.05;
 
+        # B24-33: Handle INT/TERM/HUP across fork & startup handoff so interrupting the supervisor
+        # ALWAYS tears down the child process group with bounded quiescence, and require the
+        # explicit startup byte ("1") so pipe EOF on early parent crash never launches the workload!
+        my $sig_hit = 0;
+        $SIG{INT}  = sub { $sig_hit ||= 2; };
+        $SIG{TERM} = sub { $sig_hit ||= 15; };
+        $SIG{HUP}  = sub { $sig_hit ||= 1; };
+
         pipe(my $gate_r, my $gate_w) or die "pipe failed: $!\n";
         my $pid = fork();
         die "fork failed: $!\n" unless defined $pid;
         if ($pid == 0) {
             close($gate_w);
             setpgid(0, 0);
+            $SIG{INT} = "DEFAULT"; $SIG{TERM} = "DEFAULT"; $SIG{HUP} = "DEFAULT";
             my $go = "";
-            sysread($gate_r, $go, 1);
+            my $nread = sysread($gate_r, $go, 1);
             close($gate_r);
+            if (!defined($nread) || $nread != 1 || $go ne "1") {
+                POSIX::_exit(125);
+            }
             if ($stdout_path ne "-") {
                 open(STDOUT, ">", $stdout_path) or do { warn "open stdout failed: $!\n"; POSIX::_exit(126); };
             }
@@ -127,8 +139,12 @@ run_supervised_stage_rc() {
         close($gate_r);
         setpgid($pid, $pid);
         my $dl = clock_gettime(CLOCK_MONOTONIC) + $timeout;
-        syswrite($gate_w, "1");
-        close($gate_w);
+        if ($sig_hit) {
+            close($gate_w);
+        } else {
+            syswrite($gate_w, "1");
+            close($gate_w);
+        }
 
         my $reaped = 0;
         my $status = 0;
@@ -150,20 +166,21 @@ run_supervised_stage_rc() {
             return 0;
         };
         my $group_alive = sub {
+            $! = 0;
             return (kill(0, -$pid) > 0 || $!{EPERM}) ? 1 : 0;
         };
 
-        while (!$poll_leader->()) {
+        while (!$sig_hit && !$poll_leader->()) {
             if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
                 $timed_out = 1;
                 last;
             }
             sleep(0.02);
         }
-        if ($reaped && !$timed_out && clock_gettime(CLOCK_MONOTONIC) > $dl) {
+        if ($reaped && !$sig_hit && !$timed_out && clock_gettime(CLOCK_MONOTONIC) > $dl) {
             $timed_out = 1;
         }
-        if ($reaped && !$timed_out && $group_alive->()) {
+        if ($reaped && !$sig_hit && !$timed_out && $group_alive->()) {
             my $grace = clock_gettime(CLOCK_MONOTONIC) + 0.05;
             while ($group_alive->() && clock_gettime(CLOCK_MONOTONIC) < $grace) {
                 sleep(0.01);
@@ -172,14 +189,17 @@ run_supervised_stage_rc() {
                 $forced_cleanup = 1;
             }
         }
-        if (!$reaped || $group_alive->()) {
+        if ($sig_hit || !$reaped || $group_alive->()) {
+            $SIG{INT} = "IGNORE"; $SIG{TERM} = "IGNORE"; $SIG{HUP} = "IGNORE";
             kill("TERM", -$pid);
+            kill("TERM", $pid) if !$reaped;
             my $term_dl = clock_gettime(CLOCK_MONOTONIC) + 1.5;
             while ((!$poll_leader->() || $group_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $term_dl) {
                 sleep(0.02);
             }
             if (!$reaped || $group_alive->()) {
                 kill("KILL", -$pid);
+                kill("KILL", $pid) if !$reaped;
                 my $kill_dl = clock_gettime(CLOCK_MONOTONIC) + 2.0;
                 while ((!$poll_leader->() || $group_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $kill_dl) {
                     sleep(0.02);
@@ -188,6 +208,9 @@ run_supervised_stage_rc() {
             if (!$reaped || $group_alive->()) {
                 exit(125);
             }
+        }
+        if ($sig_hit) {
+            exit(128 + $sig_hit);
         }
         if ($timed_out) {
             exit(124);
@@ -210,6 +233,9 @@ run_supervised_stage_rc() {
     elif [ "$rc" -eq 125 ]; then
         _write_incomplete_stage_record "$run_dir" "$stage_name" "unresolved-group" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
         printf 'Issue 64 stage %s left unresolved or forced-cleanup process group\n' "$stage_name" >&2
+    elif [ "$rc" -gt 128 ]; then
+        _write_incomplete_stage_record "$run_dir" "$stage_name" "interrupted" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
+        printf 'Issue 64 stage %s interrupted (rc=%s)\n' "$stage_name" "$rc" >&2
     fi
     return "$rc"
 }

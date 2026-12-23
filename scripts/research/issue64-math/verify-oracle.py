@@ -1,4 +1,6 @@
 """Verify an independently compiled reference directory, not MathJax output."""
+from __future__ import annotations
+
 from pathlib import Path
 import json
 import re
@@ -36,7 +38,9 @@ def _read_brace_group(text: str, start: int) -> tuple[str, int]:
 
 
 def parse_aux_newlabels(aux_text: str, filename: str) -> dict[str, str]:
-    """B22-63: Parse full balanced `\\newlabel{key}{{num}{page}...}` structure and reject duplicates."""
+    """B22-63 & B24-39: Parse full balanced `\\newlabel{key}{{num}{page}[{title}{anchor}{extra}]}`
+    structure, requiring at least the number and page groups, consuming supported optional groups
+    strictly to the end of outer_payload, rejecting stray text and duplicate keys."""
     labels: dict[str, str] = {}
     for lineno, raw_line in enumerate(aux_text.splitlines(), start=1):
         line = raw_line.strip()
@@ -48,7 +52,22 @@ def parse_aux_newlabels(aux_text: str, filename: str) -> dict[str, str]:
             outer_payload, pos = _read_brace_group(line, pos)
             if line[pos:].strip():
                 raise ValueError(f'Unexpected trailing tokens after \\newlabel: {line[pos:]!r}')
-            first_group, _ = _read_brace_group(outer_payload.strip(), 0)
+            inner_payload = outer_payload.strip()
+            inner_pos = 0
+            groups: list[str] = []
+            while inner_pos < len(inner_payload):
+                while inner_pos < len(inner_payload) and inner_payload[inner_pos].isspace():
+                    inner_pos += 1
+                if inner_pos >= len(inner_payload):
+                    break
+                grp, inner_pos = _read_brace_group(inner_payload, inner_pos)
+                groups.append(grp)
+            # Require at least {num} and {page}; standard hyperref/nameref emits up to 5 groups.
+            if len(groups) < 2:
+                raise ValueError(f'Expected at least {{num}}{{page}} groups in \\newlabel payload, got {len(groups)}: {outer_payload!r}')
+            if len(groups) > 5:
+                raise ValueError(f'Unexpected excess groups ({len(groups)}) in \\newlabel payload: {outer_payload!r}')
+            first_group = groups[0]
             # Some LaTeX formats wrap the label number in an extra brace group `{{num}}`.
             num_text = first_group.strip()
             if num_text.startswith('{') and num_text.endswith('}'):

@@ -2,12 +2,16 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 # shellcheck source=scripts/release-repo-guard.sh
 source "$SCRIPT_DIR/release-repo-guard.sh"
 
-VERSION_FILE=".version"
+# B24-19: Anchor .version, build/artifacts, and default tap resolution to the producing checkout
+# (`REPO_ROOT`) rather than the caller's arbitrary working directory!
+VERSION_FILE="$REPO_ROOT/.version"
+ARTIFACTS_DIR="$REPO_ROOT/build/artifacts"
 DMG_PATH="${FLUX_DMG_PATH:-}"
-TAP_DIR="${HOMEBREW_TAP_DIR:-../homebrew-tap}"
+TAP_DIR="${HOMEBREW_TAP_DIR:-$REPO_ROOT/../homebrew-tap}"
 EXPECTED_TAP_REPO="${HOMEBREW_TAP_REPO:-xykong/homebrew-tap}"
 CASK_REL="Casks/flux-markdown.rb"
 OFFICIAL_REL="Drafts/flux-markdown-official.rb"
@@ -49,46 +53,59 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ ! -f "$VERSION_FILE" ]; then
-    echo "❌ Error: Version file not found: $VERSION_FILE" >&2
-    exit 1
-fi
-
-VERSION=$(tr -d '[:space:]' < "$VERSION_FILE")
-if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "❌ Error: Invalid version format in $VERSION_FILE: '$VERSION'" >&2
-    exit 1
-fi
-
-if [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
+if [ "$RESUME_MANUAL" -eq 1 ] && [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
+    # B24-19: Allow --resume-manual <VERSION> to complete an earlier version's preserved handoff
+    # from any working directory AND even after $REPO_ROOT/.version has advanced to a newer release,
+    # validating against that version's frozen manifest and handoff record!
     if [ -z "$REQUESTED_VERSION" ] || ! [[ "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "❌ Error: Invalid requested version format: '$REQUESTED_VERSION'" >&2
         exit 5
     fi
-    if [ "$REQUESTED_VERSION" != "$VERSION" ]; then
-        echo "❌ Error: Requested version ($REQUESTED_VERSION) does not match $VERSION_FILE ($VERSION)." >&2
-        exit 5
+    VERSION="$REQUESTED_VERSION"
+else
+    if [ ! -f "$VERSION_FILE" ]; then
+        echo "❌ Error: Version file not found: $VERSION_FILE" >&2
+        exit 1
+    fi
+
+    VERSION=$(tr -d '[:space:]' < "$VERSION_FILE")
+    if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "❌ Error: Invalid version format in $VERSION_FILE: '$VERSION'" >&2
+        exit 1
+    fi
+
+    if [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
+        if [ -z "$REQUESTED_VERSION" ] || ! [[ "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "❌ Error: Invalid requested version format: '$REQUESTED_VERSION'" >&2
+            exit 5
+        fi
+        if [ "$REQUESTED_VERSION" != "$VERSION" ]; then
+            echo "❌ Error: Requested version ($REQUESTED_VERSION) does not match $VERSION_FILE ($VERSION)." >&2
+            exit 5
+        fi
     fi
 fi
 
-# B13-23: Resolve the same manifest candidates as publish-release.sh (both versioned manifest and
-# latest-only release-manifest.json), failing closed on unreadable, mismatched, or digestless manifests!
-MANIFEST_DMG_META=$(python3 - "$VERSION" "${DMG_PATH:-}" "${FLUX_EXPECTED_DMG_SHA256:-}" <<'PY_HB_MF'
-import json, re, shlex, sys
+# B13-23 & B24-19: Resolve manifest candidates anchored to $ARTIFACTS_DIR (not caller cwd),
+# also capturing MANIFEST_RECORD_SHA256 for B24-18 publisher checkpoint finalization!
+MANIFEST_DMG_META=$(python3 - "$VERSION" "${DMG_PATH:-}" "${FLUX_EXPECTED_DMG_SHA256:-}" "$ARTIFACTS_DIR" "$REPO_ROOT" <<'PY_HB_MF'
+import hashlib, json, os, re, shlex, sys
 from pathlib import Path
 
-version, explicit_dmg, explicit_sha = sys.argv[1:4]
-art_dir = Path("build/artifacts")
+version, explicit_dmg, explicit_sha, art_dir_raw, repo_root_raw = sys.argv[1:6]
+art_dir = Path(art_dir_raw)
+repo_root = Path(repo_root_raw)
 versioned_mf = art_dir / f"release-manifest-v{version}.json"
 latest_mf = art_dir / "release-manifest.json"
 
 def load_matching_manifest(path: Path, *, required_version_match: bool):
     if not (path.exists() or path.is_symlink()):
-        return None
+        return None, ""
     if path.is_symlink() or not path.is_file():
         sys.exit(f"❌ Error: Invalid release manifest entry {path}; refusing Homebrew cask update.")
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = path.read_bytes()
+        data = json.loads(raw.decode("utf-8"))
         if not isinstance(data, dict):
             raise ValueError("manifest root is not a JSON object")
     except Exception as exc:
@@ -97,11 +114,11 @@ def load_matching_manifest(path: Path, *, required_version_match: bool):
     if mver != version:
         if required_version_match:
             sys.exit(f"❌ Error: Versioned manifest {path} version ({mver!r}) does not match {version}.")
-        return None
-    return data
+        return None, ""
+    return data, hashlib.sha256(raw).hexdigest()
 
-v_data = load_matching_manifest(versioned_mf, required_version_match=True)
-l_data = load_matching_manifest(latest_mf, required_version_match=False)
+v_data, v_sha = load_matching_manifest(versioned_mf, required_version_match=True)
+l_data, l_sha = load_matching_manifest(latest_mf, required_version_match=False)
 
 if v_data is not None and l_data is not None and v_data != l_data:
     sys.exit(
@@ -109,6 +126,7 @@ if v_data is not None and l_data is not None and v_data != l_data:
     )
 
 chosen = v_data if v_data is not None else l_data
+chosen_mf_sha = v_sha if v_data is not None else l_sha
 resolved_dmg = explicit_dmg
 resolved_sha = explicit_sha
 
@@ -137,7 +155,7 @@ if chosen is not None:
                 f"❌ Error: Matching release manifest for v{version} has invalid DMG SHA-256 ({bound_sha!r}); refusing cask update."
             )
     if not resolved_dmg:
-        resolved_dmg = bound_dmg
+        resolved_dmg = bound_dmg if os.path.isabs(bound_dmg) else str(repo_root / bound_dmg)
     if resolved_sha and resolved_sha != bound_sha:
         sys.exit(
             f"❌ Error: FLUX_EXPECTED_DMG_SHA256 ({resolved_sha}) disagrees with matching release manifest digest ({bound_sha}); refusing cask update."
@@ -149,10 +167,13 @@ if not resolved_dmg:
     if (art_dir / f"v{version}/FluxMarkdown.dmg").is_file():
         resolved_dmg = str(art_dir / f"v{version}/FluxMarkdown.dmg")
     else:
-        resolved_dmg = "build/artifacts/FluxMarkdown.dmg"
+        resolved_dmg = str(art_dir / "FluxMarkdown.dmg")
+elif not os.path.isabs(resolved_dmg) and not Path(resolved_dmg).exists() and (repo_root / resolved_dmg).exists():
+    resolved_dmg = str(repo_root / resolved_dmg)
 
 print(f"DMG_PATH={shlex.quote(resolved_dmg)}")
 print(f"MANIFEST_BOUND_DMG_SHA={shlex.quote(resolved_sha)}")
+print(f"MANIFEST_RECORD_SHA256={shlex.quote(chosen_mf_sha)}")
 PY_HB_MF
 )
 eval "$MANIFEST_DMG_META"
@@ -385,6 +406,51 @@ PY_RECONCILE_CASK_SHA
             verify_origin_matches_target_repo "$EXPECTED_TAP_REPO" "$TAP_DIR"
         fi
     fi
+    # B24-18: Write version- & digest-bound remote verification receipt and reconcile the
+    # publisher's checkpoint for v$VERSION under its lock when present!
+    record_verified_homebrew_and_finalize_publisher() {
+        local remote_oid="$1"
+        local verified_dmg_sha="${RESUME_EXPECTED_DMG_SHA:-$HANDOFF_DMG_SHA256}"
+        mkdir -p "$ARTIFACTS_DIR"
+        local receipt_file="$ARTIFACTS_DIR/homebrew-verified-v${VERSION}.json"
+        python3 - "$receipt_file" "$VERSION" "$MANIFEST_RECORD_SHA256" "$verified_dmg_sha" "$remote_oid" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" <<'PY_WRITE_HB_REC'
+import json, os, sys, tempfile
+from pathlib import Path
+out_p, ver, mf_sha, dmg_sha, rem_oid, tap_sha, off_sha = sys.argv[1:8]
+payload = {
+    "schema_version": 1,
+    "version": ver,
+    "manifest_sha256": mf_sha,
+    "dmg_sha256": dmg_sha,
+    "remote_master_oid": rem_oid,
+    "rendered_tap_sha256": tap_sha,
+    "rendered_official_sha256": off_sha,
+}
+p = Path(out_p)
+fd, tmp = tempfile.mkstemp(prefix=".hb-verified-", suffix=".tmp", dir=str(p.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY_WRITE_HB_REC
+        if [ -f "$ARTIFACTS_DIR/publication-checkpoint-v${VERSION}.json" ] && [ -x "$SCRIPT_DIR/publish-release.sh" ]; then
+            if ! "$SCRIPT_DIR/publish-release.sh" --finalize-homebrew "$VERSION"; then
+                echo "⚠️  Homebrew remote verification succeeded, but finalizing publication checkpoint failed. Run:" >&2
+                printf '   %s --finalize-homebrew %s\n' "$(printf '%q' "$SCRIPT_DIR/publish-release.sh")" "$(printf '%q' "$VERSION")" >&2
+                return 1
+            fi
+        fi
+        return 0
+    }
+
     CUR_HEAD_OID=$(git rev-parse --verify HEAD)
     if [ "$TAP_HAS_ORIGIN" -eq 1 ]; then
         git fetch origin master
@@ -404,6 +470,7 @@ PY_RECONCILE_CASK_SHA
                 echo "❌ Remote origin/master advertised OID (${ADVERTISED_PRE_OID:-<empty>}) moved away from verified matching commit (${REMOTE_MASTER_PRE})." >&2
                 exit 4
             fi
+            record_verified_homebrew_and_finalize_publisher "$REMOTE_MASTER_PRE"
             rm -f "$PENDING_MANUAL_FILE" || true
             echo "✅ Remote origin/master (${REMOTE_MASTER_PRE}) already matches both rendered v$VERSION cask digests; reconciled without redundant commit or push."
             exit 0
@@ -501,6 +568,7 @@ PY_RESUME_OUTGOING
             echo "❌ Remote origin/master advertised OID (${ADVERTISED_MASTER_OID:-<empty>}) moved away from verified commit (${REMOTE_MASTER_NOW})." >&2
             exit 4
         fi
+        record_verified_homebrew_and_finalize_publisher "$REMOTE_MASTER_NOW"
         rm -f "$PENDING_MANUAL_FILE" || true
         echo "✅ Guarded manual Homebrew tap commit/push completed and verified on origin/master."
         exit 0
@@ -1244,12 +1312,13 @@ PY_SAVE_PENDING
     }
 
     print_manual_commands() {
-        local quoted_dir quoted_script quoted_ver
+        local quoted_repo quoted_dir quoted_script quoted_ver
+        quoted_repo=$(printf '%q' "$REPO_ROOT")
         quoted_dir=$(printf '%q' "$TAP_DIR")
         quoted_script=$(printf '%q' "$SCRIPT_ABS_PATH")
         quoted_ver=$(printf '%q' "$VERSION")
-        printf '   # Guarded commit/push continuation (verifies base commit, rendered digests, committed blobs, and remote readback):\n'
-        printf '   HOMEBREW_TAP_DIR=%s %s --resume-manual %s\n' "$quoted_dir" "$quoted_script" "$quoted_ver"
+        printf '   # Guarded commit/push continuation (anchored to producing checkout; verifies base commit, digests, remote readback, and finalizes publication checkpoint):\n'
+        printf '   (cd %s && HOMEBREW_TAP_DIR=%s %s --resume-manual %s)\n' "$quoted_repo" "$quoted_dir" "$quoted_script" "$quoted_ver"
     }
 
     echo "📝 Changes detected in: ${CHANGED_FILES[*]}"

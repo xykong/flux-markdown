@@ -56,8 +56,11 @@ class AppcastTests(unittest.TestCase):
 - Wrong version
 ''')
 
-    def generate(self, answer='', extra_args=None, extra_env=None):
+    def generate(self, answer='', extra_args=None, extra_env=None, timeout=45.0):
         # Use a clean minimal environment so ambient maintainer vars (e.g. SPARKLE_SIGN_UPDATE) never leak (P3-10).
+        # B24-45: Run child shell script in a test-owned process group under an outer monotonic deadline
+        # with bounded pipe draining and complete TERM -> KILL group reaping!
+        import signal, time
         env = {
             'PATH': os.environ.get('PATH', '/usr/bin:/bin:/usr/sbin:/sbin'),
             'HOME': str(self.root),
@@ -70,7 +73,63 @@ class AppcastTests(unittest.TestCase):
         if extra_env:
             env.update(extra_env)
         cmd = [BASH_BIN, 'scripts/generate-appcast.sh', *(extra_args or []), 'test.dmg']
-        return subprocess.run(cmd, cwd=self.root, input=answer, text=True, capture_output=True, env=env)
+
+        def _group_alive(pgid: int) -> bool:
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+
+        def _reap_group(proc: subprocess.Popen, pgid: int) -> bool:
+            for sig, wait_s in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 2.0)):
+                try:
+                    os.killpg(pgid, sig)
+                except OSError:
+                    pass
+                dl = time.monotonic() + wait_s
+                while time.monotonic() < dl and (proc.poll() is None or _group_alive(pgid)):
+                    time.sleep(0.02)
+                if proc.poll() is not None and not _group_alive(pgid):
+                    return True
+            return proc.poll() is not None and not _group_alive(pgid)
+
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        proc = subprocess.Popen(
+            cmd, cwd=self.root, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, env=env, start_new_session=True,
+        )
+        pgid = proc.pid
+        try:
+            rem = max(0.01, deadline - time.monotonic())
+            out, err = proc.communicate(input=answer, timeout=rem)
+            if time.monotonic() > deadline:
+                quiesced = _reap_group(proc, pgid) if _group_alive(pgid) else True
+                return subprocess.CompletedProcess(cmd, 124 if quiesced else 125, out or '', (err or '') + '\n[test-runner-timeout]\n')
+            if _group_alive(pgid):
+                gd = time.monotonic() + 0.15
+                while _group_alive(pgid) and time.monotonic() < gd:
+                    time.sleep(0.02)
+                if _group_alive(pgid):
+                    _reap_group(proc, pgid)
+                    return subprocess.CompletedProcess(cmd, 125, out or '', (err or '') + '\n[test-runner-lingering-group]\n')
+            return subprocess.CompletedProcess(cmd, proc.returncode, out or '', err or '')
+        except subprocess.TimeoutExpired:
+            quiesced = _reap_group(proc, pgid)
+            try:
+                out, err = proc.communicate(timeout=0.3) if quiesced else ('', '')
+            except subprocess.TimeoutExpired:
+                out, err = '', ''
+            return subprocess.CompletedProcess(
+                cmd,
+                124 if quiesced else 125,
+                out or '',
+                (err or '') + f'\n[test-runner-timeout after {timeout}s; quiesced={quiesced}]\n',
+            )
 
     def items(self):
         return ET.parse(self.root / 'appcast.xml').findall('./channel/item')

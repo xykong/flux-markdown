@@ -78,8 +78,46 @@ def scope_covers_required_cases(raw_scope: object) -> bool:
     return False
 
 
+def validate_pdf_structure_contract(struct: object, expected_pdf_sha: str | None, label: str) -> dict:
+    """B24-36: Shared structural PDF contract matching inspect-product-pdf.swift and
+    test-issue64-product-export.sh: exactly 2 pages, exactly 1 page-2 -> page-2 link with
+    strict boolean destinationVerified=True, and exact pdfSha256 match when supplied."""
+    if not isinstance(struct, dict):
+        raise ValueError(f'{label} structure must be a JSON object (got {struct!r})')
+    if expected_pdf_sha is not None and struct.get('pdfSha256') is not None:
+        struct_sha = str(struct.get('pdfSha256') or '').strip().lower()
+        if struct_sha != expected_pdf_sha:
+            raise ValueError(
+                f'{label} structure.pdfSha256 mismatch (inspected={struct_sha!r}, actual={expected_pdf_sha!r})'
+            )
+    pages = struct.get('pages')
+    if type(pages) is not int or pages != 2:
+        raise ValueError(f'{label} structure failed page-count contract (expected exactly 2 pages, got {pages!r})')
+    links = struct.get('internalLinks')
+    if not isinstance(links, list) or len(links) != 1:
+        raise ValueError(f'{label} structure must contain exactly 1 internal link (got {links!r})')
+    link = links[0]
+    if not isinstance(link, dict):
+        raise ValueError(f'{label} internalLinks[0] must be an object (got {link!r})')
+    if (
+        type(link.get('sourcePage')) is not int
+        or link.get('sourcePage') != 2
+        or type(link.get('destinationPage')) is not int
+        or link.get('destinationPage') != 2
+    ):
+        raise ValueError(
+            f'{label} internalLinks[0] failed page-2 -> page-2 contract '
+            f'(got sourcePage={link.get("sourcePage")!r}, destinationPage={link.get("destinationPage")!r})'
+        )
+    if link.get('destinationVerified') is not True:
+        raise ValueError(
+            f'{label} internalLinks[0] failed destinationVerified contract (got {link.get("destinationVerified")!r})'
+        )
+    return struct
+
+
 def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -> dict:
-    """Validate imported Issue 64 export evidence strictly (B5-32, B9-32, B10-27, B11-40, B11-41)."""
+    """Validate imported Issue 64 export evidence strictly (B5-32, B9-32, B10-27, B11-40, B11-41, B24-36)."""
     if not isinstance(export_evidence, dict):
         raise ValueError('app-export-evidence.json root must be a JSON object')
     invalid_export = export_evidence.get('invalidExport')
@@ -119,14 +157,10 @@ def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -
         raise ValueError(
             f"candidate.pdf SHA-256 mismatch (evidence={expected_candidate_sha!r}, actual={actual_candidate_sha!r})"
         )
-    # B14-20: When structural inspection carries a pdfSha256, require it to match the exact candidate bytes!
+    # B14-20 & B24-36: Validate full structural PDF contract whenever `structure` is present!
     structure = export_evidence.get('structure')
-    if isinstance(structure, dict) and structure.get('pdfSha256') is not None:
-        struct_sha = str(structure.get('pdfSha256') or '').strip().lower()
-        if struct_sha != actual_candidate_sha:
-            raise ValueError(
-                f"structure.pdfSha256 mismatch (inspected={struct_sha!r}, actual={actual_candidate_sha!r})"
-            )
+    if structure is not None:
+        validate_pdf_structure_contract(structure, actual_candidate_sha, 'candidate')
     # B14-28 & B15-32: Validate ALL present runner revision fields as 40-hex commit IDs and require
     # exact agreement across runnerCommit, runnerStartCommit, and runnerEndCommit!
     runner_fields: dict[str, str] = {}
@@ -144,7 +178,7 @@ def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -
             f"Contradictory runner revisions in app-export-evidence.json: {runner_fields!r}"
         )
 
-    # B15-32: Validate recoveryExport PDF hash pair when supplied.
+    # B15-32 & B24-36: Validate recoveryExport PDF hash pair AND structural contract when supplied!
     recovery_export = export_evidence.get('recoveryExport')
     if recovery_export is not None:
         if not isinstance(recovery_export, dict):
@@ -165,6 +199,12 @@ def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -
                 raise ValueError(
                     f"recoveryExport.pdfSha256 mismatch (recovery={rec_sha_raw.strip()!r}, structure={rec_struct_sha_raw.strip()!r})"
                 )
+        if rec_struct is not None:
+            validate_pdf_structure_contract(
+                rec_struct,
+                rec_sha_raw.strip() if isinstance(rec_sha_raw, str) else None,
+                'recovery',
+            )
 
     # B23-42: Strictly require string types BEFORE trimming/validating candidate identity fields
     # (rejecting JSON integers such as 40-digit candidateCommit or 64-digit executableSha256!).
@@ -237,6 +277,8 @@ def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -
         'legacyUnverifiedSourceCommit': (legacy_source_commit if (legacy_source_commit and not candidate_commit) else None),
         'runnerCommit': runner_commit or None,
         'candidateDisplay': candidate_display,
+        'structureComplete': bool(structure is not None),
+        'recoveryStructureComplete': bool(isinstance(recovery_export, dict) and recovery_export.get('structure') is not None),
     }
 
 

@@ -505,11 +505,71 @@ exec /usr/bin/curl "${{args[@]}}"
         target.write_text('#!/bin/bash\nset -e\n' + text + '\n')
         target.chmod(0o755)
 
-    def run_publish(self, extra_env=None):
+    def run_publish(self, extra_env=None, extra_args=None, timeout=60.0):
+        # B24-45: Run child publication script in a test-owned process group under an outer monotonic
+        # deadline with bounded pipe draining and complete TERM -> KILL group reaping!
+        import signal, time
         env = dict(self.env)
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(['bash', 'scripts/publish-release.sh'], cwd=self.root, env=env, capture_output=True, text=True)
+        cmd = ['bash', 'scripts/publish-release.sh', *(extra_args or [])]
+
+        def _group_alive(pgid: int) -> bool:
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+
+        def _reap_group(proc: subprocess.Popen, pgid: int) -> bool:
+            for sig, wait_s in ((signal.SIGTERM, 1.5), (signal.SIGKILL, 2.0)):
+                try:
+                    os.killpg(pgid, sig)
+                except OSError:
+                    pass
+                dl = time.monotonic() + wait_s
+                while time.monotonic() < dl and (proc.poll() is None or _group_alive(pgid)):
+                    time.sleep(0.02)
+                if proc.poll() is not None and not _group_alive(pgid):
+                    return True
+            return proc.poll() is not None and not _group_alive(pgid)
+
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        proc = subprocess.Popen(
+            cmd, cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, start_new_session=True,
+        )
+        pgid = proc.pid
+        try:
+            rem = max(0.01, deadline - time.monotonic())
+            out, err = proc.communicate(timeout=rem)
+            if time.monotonic() > deadline:
+                quiesced = _reap_group(proc, pgid) if _group_alive(pgid) else True
+                return subprocess.CompletedProcess(cmd, 124 if quiesced else 125, out or '', (err or '') + '\n[test-runner-timeout]\n')
+            if _group_alive(pgid):
+                gd = time.monotonic() + 0.15
+                while _group_alive(pgid) and time.monotonic() < gd:
+                    time.sleep(0.02)
+                if _group_alive(pgid):
+                    _reap_group(proc, pgid)
+                    return subprocess.CompletedProcess(cmd, 125, out or '', (err or '') + '\n[test-runner-lingering-group]\n')
+            return subprocess.CompletedProcess(cmd, proc.returncode, out or '', err or '')
+        except subprocess.TimeoutExpired:
+            quiesced = _reap_group(proc, pgid)
+            try:
+                out, err = proc.communicate(timeout=0.3) if quiesced else ('', '')
+            except subprocess.TimeoutExpired:
+                out, err = '', ''
+            return subprocess.CompletedProcess(
+                cmd,
+                124 if quiesced else 125,
+                out or '',
+                (err or '') + f'\n[test-runner-timeout after {timeout}s; quiesced={quiesced}]\n',
+            )
 
     def test_fresh_release_verifies_downloads_and_promotes_by_immutable_id(self):
         # Ambient GH_REPO pointing elsewhere must be ignored!

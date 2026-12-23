@@ -673,7 +673,7 @@ global.window = {
                     (out / f).write_text(json.dumps({
                         'pdfSha256': pdf_sha,
                         'pages': 2,
-                        'internalLinks': [{'destinationVerified': True}],
+                        'internalLinks': [{'sourcePage': 2, 'destinationPage': 2, 'destinationVerified': True}],
                     }), encoding='utf-8')
                 (out / 'asset-closure.json').write_text('{}', encoding='utf-8')
                 if with_prov:

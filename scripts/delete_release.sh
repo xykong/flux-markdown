@@ -583,12 +583,12 @@ if existing is not None:
     else:
         effective_gh_st = gh_st
     prev_rt_st = prior_steps.get("remote_tag")
-    if rt_st == "skipped" and prev_rt_st in ("deleted", "unknown", "still-present", "moved"):
+    if rt_st == "skipped" and prev_rt_st in ("deleted", "unknown", "pending", "still-present", "moved"):
         effective_rt_st = prev_rt_st
     else:
         effective_rt_st = rt_st
     prev_lt_st = prior_steps.get("local_tag")
-    if lt_st == "skipped" and prev_lt_st in ("deleted", "unknown", "still-present", "moved"):
+    if lt_st == "skipped" and prev_lt_st in ("deleted", "unknown", "pending", "still-present", "moved"):
         effective_lt_st = prev_lt_st
     else:
         effective_lt_st = lt_st

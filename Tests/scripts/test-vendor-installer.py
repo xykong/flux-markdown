@@ -109,8 +109,11 @@ elif cmd == "delete":
         self.pluginkit_shim.chmod(0o755)
 
         self.ql_user_lock_file = self.base / 'ql-user.flock'
+        self.ql_user_commit_state_file = self.base / 'ql-user-commit-state.json'
         self._prev_ql_user_lock = os.environ.get('FLUX_QL_USER_LOCK_FILE')
+        self._prev_ql_user_commit_state = os.environ.get('FLUX_QL_USER_COMMIT_STATE_FILE')
         os.environ['FLUX_QL_USER_LOCK_FILE'] = str(self.ql_user_lock_file)
+        os.environ['FLUX_QL_USER_COMMIT_STATE_FILE'] = str(self.ql_user_commit_state_file)
 
         # Shared blocked-system-tool PATH so NO dev installer test can ever leak real
         # qlmanage, open, duti, or swift invocations onto the live host (B5-06).
@@ -128,6 +131,10 @@ elif cmd == "delete":
             os.environ.pop('FLUX_QL_USER_LOCK_FILE', None)
         else:
             os.environ['FLUX_QL_USER_LOCK_FILE'] = self._prev_ql_user_lock
+        if self._prev_ql_user_commit_state is None:
+            os.environ.pop('FLUX_QL_USER_COMMIT_STATE_FILE', None)
+        else:
+            os.environ['FLUX_QL_USER_COMMIT_STATE_FILE'] = self._prev_ql_user_commit_state
         self.temp.cleanup()
 
     def write_open_ack_shim(self, path, expected_app=None):
@@ -270,8 +277,10 @@ elif cmd == "delete":
         return app
 
     def invoke(self, source, receipt_name='receipt', extra_env=None):
-        env = dict(
-            os.environ,
+        env = {k: v for k, v in os.environ.items() if not k.startswith('FLUX_QL_USER_')}
+        env.update(
+            FLUX_QL_USER_LOCK_FILE=str(self.ql_user_lock_file),
+            FLUX_QL_USER_COMMIT_STATE_FILE=str(self.ql_user_commit_state_file),
             FLUX_TEST_RECEIPT=str(self.base / receipt_name),
             FLUX_DEFAULTS_BIN=str(self.defaults_shim),
             FLUX_LSREGISTER_BIN=str(self.noop_shim),

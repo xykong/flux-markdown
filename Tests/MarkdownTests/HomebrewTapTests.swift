@@ -308,6 +308,84 @@ final class HomebrewTapTests: XCTestCase {
         )
     }
 
+    func testB24_43_SubprocessCompletionObservedAfterDeadlineReturns124() {
+        // B24-43: Inject a monotonic clock that observes child completion just BEFORE (48ms)
+        // vs just AFTER (60ms) a 50ms deadline; post-expiry completion MUST return timedOut=true & 124!
+        let deadline: UInt64 = 50_000_000
+
+        var clockBefore: UInt64 = 45_000_000
+        var pollsBefore = 0
+        let beforeOutcome = evaluateBoundedSubprocessWait(
+            mainDeadline: deadline,
+            termGrace: 0.05,
+            killGrace: 0.05,
+            nowNanos: { clockBefore },
+            sleepSeconds: { _ in clockBefore = 48_000_000 },
+            pollLeader: {
+                pollsBefore += 1
+                return pollsBefore >= 2 ? 0 : nil
+            },
+            isGroupAlive: { false },
+            sendTerm: {},
+            sendKill: {}
+        )
+        XCTAssertFalse(beforeOutcome.timedOut)
+        XCTAssertEqual(beforeOutcome.terminationStatus, 0)
+
+        var clockAfter: UInt64 = 45_000_000
+        var pollsAfter = 0
+        var groupAliveAfter = true
+        var termSent = false
+        let afterOutcome = evaluateBoundedSubprocessWait(
+            mainDeadline: deadline,
+            termGrace: 0.05,
+            killGrace: 0.05,
+            nowNanos: { clockAfter },
+            sleepSeconds: { _ in clockAfter = 60_000_000 },
+            pollLeader: {
+                pollsAfter += 1
+                // Child completed between 45ms and 60ms, observed first at 60ms (> 50ms deadline)!
+                return pollsAfter >= 2 ? 0 : nil
+            },
+            isGroupAlive: { groupAliveAfter },
+            sendTerm: {
+                termSent = true
+                groupAliveAfter = false
+            },
+            sendKill: {}
+        )
+        XCTAssertTrue(afterOutcome.timedOut, "Completion first observed past deadline must be marked timedOut")
+        XCTAssertEqual(afterOutcome.terminationStatus, 124, "Post-expiry completion must return 124")
+        XCTAssertTrue(termSent, "Surviving group must still be cleaned up after post-expiry completion")
+    }
+
+    func testB24_44_StalledArchiveExtractorStubTimesOutBoundedlyAndCleansUp() throws {
+        // B24-44: Verify a stalled archive extraction stub under runBoundedSubprocess terminates
+        // boundedly with status 124 and leaves zero surviving children.
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-b24-44-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let stub = tempRoot.appendingPathComponent("stalled-unzip.sh")
+        try "#!/bin/sh\nsleep 30\n".write(to: stub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+
+        let started = Date()
+        let res = try runBoundedSubprocess(
+            executable: stub.path,
+            arguments: ["-Z1", "dummy.zip"],
+            timeout: 0.15,
+            termGrace: 0.15,
+            killGrace: 0.5
+        )
+        let elapsed = Date().timeIntervalSince(started)
+        XCTAssertTrue(res.timedOut)
+        XCTAssertEqual(res.terminationStatus, 124)
+        XCTAssertFalse(res.unresolvedOwnership)
+        XCTAssertLessThan(elapsed, 3.0, "Stalled archive extractor must fail boundedly without hanging XCTest")
+    }
+
     func testLiveAdjacentHomebrewTapLayoutWhenExplicitlyEnabled() throws {
         guard ProcessInfo.processInfo.environment["FLUX_VERIFY_LIVE_HOMEBREW_TAP"] == "1" else {
             throw XCTSkip("Set FLUX_VERIFY_LIVE_HOMEBREW_TAP=1 to verify the adjacent live homebrew-tap checkout.")

@@ -386,6 +386,7 @@ final class Round8HostAppTests: XCTestCase {
         let replied = expectation(description: "diagram saved")
         var replyStatus: String?
         bridge.replyObserver = { _, _, status in
+            guard status != "acknowledged" else { return }
             replyStatus = status
             replied.fulfill()
         }

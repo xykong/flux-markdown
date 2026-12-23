@@ -243,16 +243,17 @@ final class Round2FeedbackConsentTests: XCTestCase {
         )
         XCTAssertTrue(FileManager.default.fileExists(atPath: outsideSentinel.path))
 
-        // Verify the rebuilt ZIP actually contains the updated resource bytes.
-        let zipRead = Process()
-        let outPipe = Pipe()
-        zipRead.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        zipRead.arguments = ["-p", finalURL.path, "shot.png"]
-        zipRead.standardOutput = outPipe
-        try zipRead.run()
-        zipRead.waitUntilExit()
-        XCTAssertEqual(zipRead.terminationStatus, 0)
-        XCTAssertEqual(String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8), "v2-MUTATED-SECRET")
+        // Verify the rebuilt ZIP actually contains the updated resource bytes under bounded execution (B24-44).
+        let zipRead = try runBoundedSubprocess(
+            executable: "/usr/bin/unzip",
+            arguments: ["-p", finalURL.path, "shot.png"],
+            timeout: 15.0
+        )
+        XCTAssertFalse(zipRead.timedOut)
+        XCTAssertFalse(zipRead.killedSurvivingDescendants)
+        XCTAssertFalse(zipRead.unresolvedOwnership)
+        XCTAssertEqual(zipRead.terminationStatus, 0, zipRead.stderrString)
+        XCTAssertEqual(zipRead.stdoutString, "v2-MUTATED-SECRET")
 
         // Negative control (B7-37): if a referenced resource becomes unreadable/deleted before Continue,
         // re-preparation fails closed (attachmentURL/SHA cleared, ZERO POSTs).
@@ -309,14 +310,16 @@ final class Round2FeedbackConsentTests: XCTestCase {
             zip.standardizedFileURL.path.hasPrefix(isolation.attachmentStagingDirectory.standardizedFileURL.path + "/"),
             "Remembered draft ZIP must be staged strictly inside isolated staging root"
         )
-        let unzip = Process()
-        let out = Pipe()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        unzip.arguments = ["-Z1", zip.path]
-        unzip.standardOutput = out
-        try unzip.run()
-        let listing = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        unzip.waitUntilExit()
+        let unzip = try runBoundedSubprocess(
+            executable: "/usr/bin/unzip",
+            arguments: ["-Z1", zip.path],
+            timeout: 15.0
+        )
+        XCTAssertFalse(unzip.timedOut)
+        XCTAssertFalse(unzip.killedSurvivingDescendants)
+        XCTAssertFalse(unzip.unresolvedOwnership)
+        XCTAssertEqual(unzip.terminationStatus, 0, unzip.stderrString)
+        let listing = unzip.stdoutString
         XCTAssertTrue(listing.contains("sample.md"))
         XCTAssertFalse(listing.contains("document.md"))
     }

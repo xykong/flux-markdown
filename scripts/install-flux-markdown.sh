@@ -682,6 +682,7 @@ reconcile_ql_user_pending_commit() {
         my $pc_target = $pc->{target};
         my $pc_txn_file = $pc->{txn_file};
         my $pc_bseq = $pc->{base_commit_seq};
+        my $pc_bepoch = defined($pc->{base_commit_epoch}) && !ref($pc->{base_commit_epoch}) ? $pc->{base_commit_epoch} : "";
         my $pc_uid = $pc->{user_uid};
         my $pc_writer = $pc->{writer} // "vendor";
         die "Malformed pending_commit fields in $path\n"
@@ -703,19 +704,32 @@ reconcile_ql_user_pending_commit() {
         my $t_target = $trec->{target} // "";
         my $t_phase = $trec->{phase} // "install";
         my $t_tx = $trec->{tx_id} // "";
+        my $t_bepoch = defined($trec->{ql_base_commit_epoch}) && !ref($trec->{ql_base_commit_epoch}) ? $trec->{ql_base_commit_epoch} : "";
         die "Pending commit journal $pc_txn_file target mismatch ($t_target != $pc_target)\n" unless $t_target eq $pc_target;
+        my $live_epoch = defined($obj->{epoch}) && !ref($obj->{epoch}) ? $obj->{epoch} : "";
         my $next_seq = int($seq);
         my $next_target = defined($obj->{last_target}) && !ref($obj->{last_target}) ? $obj->{last_target} : "";
         my $next_writer = defined($obj->{last_writer}) && !ref($obj->{last_writer}) ? $obj->{last_writer} : "vendor";
         my $next_tx_id = defined($obj->{last_tx_id}) && !ref($obj->{last_tx_id}) ? $obj->{last_tx_id} : "";
+        my $epoch_matches = 1;
+        if ($live_epoch ne "" && $pc_bepoch ne "" && $pc_bepoch ne $live_epoch) {
+            $epoch_matches = 0;
+        }
+        if ($live_epoch ne "" && $t_bepoch ne "" && $t_bepoch ne $live_epoch) {
+            $epoch_matches = 0;
+        }
         if ($t_phase eq "committed" && ($t_tx eq "" || $t_tx eq $pc_tx)) {
-            if ($next_seq <= int($pc_bseq) && $next_tx_id ne $pc_tx) {
+            if (!$epoch_matches) {
+                warn "Cleared cross-epoch pending Quick Look commit ($pc_tx) for $pc_target without advancing live epoch $live_epoch.\n";
+            } elsif ($next_seq <= int($pc_bseq) && $next_tx_id ne $pc_tx) {
                 $next_seq += 1;
+                $next_target = $pc_target;
+                $next_writer = $pc_writer;
+                $next_tx_id = $pc_tx;
+                warn "Reconciled pending user-wide Quick Look commit ($pc_tx) from $pc_target (commit_seq=$next_seq).\n";
+            } else {
+                warn "Cleared already-counted pending Quick Look commit ($pc_tx) for $pc_target (commit_seq=$next_seq; preserved newer writer metadata).\n";
             }
-            $next_target = $pc_target;
-            $next_writer = $pc_writer;
-            $next_tx_id = $pc_tx;
-            warn "Reconciled pending user-wide Quick Look commit ($pc_tx) from $pc_target (commit_seq=$next_seq).\n";
         } elsif ($t_phase eq "install" || $t_phase eq "rollback") {
             warn "Cleared uncommitted user-wide pending commit ($pc_tx) for $pc_target (phase=$t_phase).\n";
         } else {
@@ -723,7 +737,7 @@ reconcile_ql_user_pending_commit() {
         }
         my $payload = {
             schema_version => 2,
-            epoch => (defined($obj->{epoch}) && !ref($obj->{epoch}) ? $obj->{epoch} : ""),
+            epoch => $live_epoch,
             commit_seq => $next_seq,
             last_target => $next_target,
             last_writer => $next_writer,
@@ -768,7 +782,10 @@ advance_ql_user_commit_seq() {
         };
         my $cur = 0;
         my $epoch = "";
+        my $last_target = "";
+        my $last_writer = "vendor";
         my $last_tx = "";
+        my $existing_pc = undef;
         if (-e $path || -l $path) {
             die "Invalid Quick Look user commit state path $path\n" if -l $path || !-f $path;
             open(my $rfh, "<", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
@@ -780,22 +797,41 @@ advance_ql_user_commit_seq() {
             die "Invalid commit_seq in $path\n" unless defined($seq) && !ref($seq) && $seq =~ /\A\d+\z/;
             $cur = int($seq);
             $epoch = defined($obj->{epoch}) && !ref($obj->{epoch}) ? $obj->{epoch} : "";
+            $last_target = defined($obj->{last_target}) && !ref($obj->{last_target}) ? $obj->{last_target} : "";
+            $last_writer = defined($obj->{last_writer}) && !ref($obj->{last_writer}) ? $obj->{last_writer} : "vendor";
             $last_tx = defined($obj->{last_tx_id}) && !ref($obj->{last_tx_id}) ? $obj->{last_tx_id} : "";
+            $existing_pc = $obj->{pending_commit} if ref($obj->{pending_commit}) eq "HASH";
+        }
+        # B24-04: Never advance an unrelated live Quick Look epoch when replaying an older
+        # committed journal from a prior generation, and preserve newer writer metadata on
+        # idempotent or already-superseded replays!
+        if ($exp_epoch ne "" && $epoch ne "" && $epoch ne $exp_epoch) {
+            warn "Skipped advancing live Quick Look epoch $epoch for prior-epoch journal ($exp_epoch; target=$target).\n";
+            exit 0;
         }
         $epoch = $exp_epoch if $epoch eq "" && $exp_epoch ne "";
         $epoch = $gen_id->() if $epoch eq "";
-        my $next = $cur + 1;
-        if (($tx_id ne "" && $last_tx eq $tx_id) || (defined($min_seq) && $min_seq =~ /\A\d+\z/ && $cur > int($min_seq))) {
-            $next = $cur;
+        my $already_counted = ($tx_id ne "" && $last_tx eq $tx_id)
+            || (defined($min_seq) && $min_seq =~ /\A\d+\z/ && $cur > int($min_seq));
+        my $next = $already_counted ? $cur : ($cur + 1);
+        my $next_target = $already_counted ? $last_target : $target;
+        my $next_writer = $already_counted ? $last_writer : "vendor";
+        my $next_tx = $already_counted ? $last_tx : ($tx_id ne "" ? $tx_id : $last_tx);
+        my $next_pc = $existing_pc;
+        if (defined($next_pc)) {
+            my $pc_tx = defined($next_pc->{tx_id}) && !ref($next_pc->{tx_id}) ? $next_pc->{tx_id} : "";
+            if ($tx_id eq "" || $pc_tx eq "" || $pc_tx eq $tx_id) {
+                $next_pc = undef;
+            }
         }
         my $payload = {
             schema_version => 2,
             epoch => $epoch,
             commit_seq => $next,
-            last_target => $target,
-            last_writer => "vendor",
-            last_tx_id => ($tx_id ne "" ? $tx_id : $last_tx),
-            pending_commit => undef,
+            last_target => $next_target,
+            last_writer => $next_writer,
+            last_tx_id => $next_tx,
+            pending_commit => $next_pc,
         };
         my $json = JSON::PP->new->canonical->encode($payload);
         my $tmp = "$path.tmp.$$";
@@ -816,6 +852,13 @@ ql_rollback_superseded_by_later_commit() {
     local base_seq="${1:-}"
     local base_epoch="${2:-}"
     [ -n "$base_seq" ] || [ -n "$base_epoch" ] || return 1
+    # B24-01: Reconcile any cross-directory pending_commit under the user lock BEFORE deciding
+    # whether a rollback is superseded so a prior destination whose commit readback failed cannot
+    # be overwritten by an older rollback!
+    if ! reconcile_ql_user_pending_commit; then
+        printf 'Warning: could not reconcile pending Quick Look commit state before rollback; preserving pending rollback without blind writes.\n' >&2
+        return 2
+    fi
     local live_presence="" live_seq="" live_epoch=""
     if ! IFS=$'\t' read -r live_presence live_seq live_epoch < <(read_ql_user_commit_state); then
         return 2
@@ -1507,7 +1550,7 @@ write_committed_txn_verified() {
     local base_commit_epoch="${10:-${ql_base_commit_epoch:-}}"
     local tx_id="${11:-${ql_commit_tx_id:-}}"
     if [ "${FLUX_TEST_FAIL_COMMIT_TXN:-0}" = "1" ]; then
-        return 1
+        return 2
     fi
     /usr/bin/perl -MJSON::PP -MIO::Handle -e '
         my ($txn, $target, $init_state, $backup, $bak_id, $staged, $stg_id, $uid, $sdir, $sdir_id, $bseq, $bepoch, $tx_id) = @ARGV;
@@ -1531,16 +1574,21 @@ write_committed_txn_verified() {
         $obj->{ql_base_commit_epoch} = $bepoch if defined($bepoch) && length($bepoch) > 0;
         $obj->{tx_id} = $tx_id if defined($tx_id) && length($tx_id) > 0;
         my $json = JSON::PP->new->canonical->encode($obj);
-        open(my $fh, ">", $tmp) or die "txn open failed: $!\n";
-        print $fh "$json\n" or die "txn write failed: $!\n";
-        $fh->flush() and defined($fh->sync()) or die "txn fsync failed: $!\n";
-        close($fh) or die "txn close failed: $!\n";
-        rename($tmp, $txn) or do { unlink($tmp); die "txn rename failed: $!\n"; };
-        open(my $rfh, "<", $txn) or die "txn readback open failed: $!\n";
+        # Exit 2 strictly for pre-rename failures (destination journal guaranteed untouched);
+        # exit 3 for post-rename/readback failures (destination journal already replaced!).
+        open(my $fh, ">", $tmp) or exit 2;
+        print $fh "$json\n" or do { close($fh); unlink($tmp); exit 2; };
+        $fh->flush() and defined($fh->sync()) or do { close($fh); unlink($tmp); exit 2; };
+        close($fh) or do { unlink($tmp); exit 2; };
+        rename($tmp, $txn) or do { unlink($tmp); exit 2; };
+        if (($ENV{FLUX_TEST_FAIL_COMMIT_TXN_READBACK} // "") eq "1") {
+            exit 3;
+        }
+        open(my $rfh, "<", $txn) or exit 3;
         my $rb = do { local $/; <$rfh> };
         close($rfh);
         $rb =~ s/\r?\n\z// if defined $rb;
-        die "txn readback mismatch\n" unless defined($rb) && $rb eq $json;
+        exit 3 unless defined($rb) && $rb eq $json;
         if (($ENV{FLUX_TEST_KILL_AFTER_COMMIT_TXN} // "") eq "1") {
             kill("KILL", getppid());
             kill("KILL", $$);
@@ -3964,12 +4012,19 @@ if ! record_ql_user_pending_commit "$ql_commit_tx_id" "$target" "$txn_file" "$ql
     printf 'Installation registered, but could not durably record user-wide pending commit state at %s; retaining recovery materials in %s.\n' "$ql_user_commit_state_file" "$work" >&2
     exit 1
 fi
-if ! write_committed_txn_verified "$initial_target_state" "$fwd_bak_path" "$fwd_bak_id" "$work/FluxMarkdown.app" "$staged_object_id" "$(id -u)" "$work" "$work_dir_id" "$ql_base_commit_seq" "$ql_base_commit_epoch" "$ql_commit_tx_id"; then
-    clear_ql_user_pending_commit "$ql_commit_tx_id"
+commit_txn_rc=0
+write_committed_txn_verified "$initial_target_state" "$fwd_bak_path" "$fwd_bak_id" "$work/FluxMarkdown.app" "$staged_object_id" "$(id -u)" "$work" "$work_dir_id" "$ql_base_commit_seq" "$ql_base_commit_epoch" "$ql_commit_tx_id" || commit_txn_rc=$?
+if [ "$commit_txn_rc" -ne 0 ]; then
+    # B24-01: Clear user-wide pending_commit ONLY when commit persistence definitely failed BEFORE
+    # replacing $txn_file (rc=2). On any post-rename/readback/ambiguous failure (rc!=2), keep
+    # pending_commit intact so cross-directory reconciliation preserves ordering under the user lock!
+    if [ "$commit_txn_rc" -eq 2 ]; then
+        clear_ql_user_pending_commit "$ql_commit_tx_id"
+    fi
     commit_txn_failed=true
     keep_work_on_exit=true
     defer_signals=false
-    printf 'Installation registered, but could not durably record committed transaction state at %s; retaining recovery materials in %s.\n' "$txn_file" "$work" >&2
+    printf 'Installation registered, but could not durably record committed transaction state at %s (rc=%s); retaining recovery materials in %s.\n' "$txn_file" "$commit_txn_rc" "$work" >&2
     exit 1
 fi
 if ! advance_ql_user_commit_seq "$target" "$ql_base_commit_seq" "$ql_commit_tx_id" "$ql_base_commit_epoch"; then

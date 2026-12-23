@@ -904,6 +904,7 @@ pc_tx = pc.get("tx_id")
 pc_target = pc.get("target")
 pc_txn_file = pc.get("txn_file")
 pc_bseq = pc.get("base_commit_seq")
+pc_bepoch = pc.get("base_commit_epoch") if isinstance(pc.get("base_commit_epoch"), str) else ""
 pc_uid = pc.get("user_uid")
 pc_writer = pc.get("writer") if isinstance(pc.get("writer"), str) else "dev"
 if (
@@ -925,24 +926,35 @@ if not isinstance(trec, dict) or trec.get("target") != pc_target:
     sys.exit(f"❌ Pending commit journal {pc_txn_file} target mismatch.")
 t_phase = trec.get("phase") or "install"
 t_tx = trec.get("tx_id") or ""
+t_bepoch = trec.get("ql_base_commit_epoch") if isinstance(trec.get("ql_base_commit_epoch"), str) else ""
+live_epoch = obj.get("epoch") if isinstance(obj.get("epoch"), str) else ""
 next_seq = obj["commit_seq"]
 next_target = obj.get("last_target") if isinstance(obj.get("last_target"), str) else ""
 next_writer = obj.get("last_writer") if isinstance(obj.get("last_writer"), str) else "dev"
 next_tx_id = obj.get("last_tx_id") if isinstance(obj.get("last_tx_id"), str) else ""
+epoch_matches = True
+if live_epoch and pc_bepoch and pc_bepoch != live_epoch:
+    epoch_matches = False
+if live_epoch and t_bepoch and t_bepoch != live_epoch:
+    epoch_matches = False
 if t_phase == "committed" and (not t_tx or t_tx == pc_tx):
-    if next_seq <= pc_bseq and next_tx_id != pc_tx:
+    if not epoch_matches:
+        sys.stderr.write(f"ℹ️  Cleared cross-epoch pending Quick Look commit ({pc_tx}) for {pc_target} without advancing live epoch {live_epoch}.\n")
+    elif next_seq <= pc_bseq and next_tx_id != pc_tx:
         next_seq += 1
-    next_target = pc_target
-    next_writer = pc_writer
-    next_tx_id = pc_tx
-    sys.stderr.write(f"ℹ️  Reconciled pending user-wide Quick Look commit ({pc_tx}) from {pc_target} (commit_seq={next_seq}).\n")
+        next_target = pc_target
+        next_writer = pc_writer
+        next_tx_id = pc_tx
+        sys.stderr.write(f"ℹ️  Reconciled pending user-wide Quick Look commit ({pc_tx}) from {pc_target} (commit_seq={next_seq}).\n")
+    else:
+        sys.stderr.write(f"ℹ️  Cleared already-counted pending Quick Look commit ({pc_tx}) for {pc_target} (commit_seq={next_seq}; preserved newer writer metadata).\n")
 elif t_phase in ("install", "rollback"):
     sys.stderr.write(f"ℹ️  Cleared uncommitted user-wide pending commit ({pc_tx}) for {pc_target} (phase={t_phase}).\n")
 else:
     sys.exit(f"❌ Unrecognized phase {t_phase!r} in pending commit journal {pc_txn_file}.")
 payload = {
     "schema_version": 2,
-    "epoch": obj.get("epoch") if isinstance(obj.get("epoch"), str) else "",
+    "epoch": live_epoch,
     "commit_seq": next_seq,
     "last_target": next_target,
     "last_writer": next_writer,
@@ -985,7 +997,10 @@ p = Path(sys.argv[1])
 target, min_seq_raw, tx_id, exp_epoch = sys.argv[2:6]
 cur = 0
 epoch = ""
+last_target = ""
+last_writer = "dev"
 last_tx = ""
+existing_pc = None
 if os.path.lexists(p):
     if os.path.islink(p) or not os.path.isfile(p):
         sys.exit(f"❌ Invalid Quick Look user commit state path {p}")
@@ -994,20 +1009,36 @@ if os.path.lexists(p):
         sys.exit(f"❌ Corrupt Quick Look user commit state {p}")
     cur = obj["commit_seq"]
     epoch = obj.get("epoch") if isinstance(obj.get("epoch"), str) else ""
+    last_target = obj.get("last_target") if isinstance(obj.get("last_target"), str) else ""
+    last_writer = obj.get("last_writer") if isinstance(obj.get("last_writer"), str) else "dev"
     last_tx = obj.get("last_tx_id") if isinstance(obj.get("last_tx_id"), str) else ""
+    if isinstance(obj.get("pending_commit"), dict):
+        existing_pc = obj["pending_commit"]
+# B24-04: Never advance an unrelated live epoch on prior-epoch replay, and preserve newer writer
+# metadata on idempotent or already-superseded replays!
+if exp_epoch and epoch and epoch != exp_epoch:
+    sys.stderr.write(f"ℹ️  Skipped advancing live Quick Look epoch {epoch} for prior-epoch journal ({exp_epoch}; target={target}).\n")
+    raise SystemExit(0)
 if not epoch:
     epoch = exp_epoch or secrets.token_hex(16)
-next_seq = cur + 1
-if (tx_id and last_tx == tx_id) or (min_seq_raw.isdigit() and cur > int(min_seq_raw)):
-    next_seq = cur
+already_counted = bool(tx_id and last_tx == tx_id) or (min_seq_raw.isdigit() and cur > int(min_seq_raw))
+next_seq = cur if already_counted else (cur + 1)
+next_target = last_target if already_counted else target
+next_writer = last_writer if already_counted else "dev"
+next_tx = last_tx if already_counted else (tx_id or last_tx)
+next_pc = existing_pc
+if isinstance(next_pc, dict):
+    pc_tx = next_pc.get("tx_id") if isinstance(next_pc.get("tx_id"), str) else ""
+    if not tx_id or not pc_tx or pc_tx == tx_id:
+        next_pc = None
 payload = {
     "schema_version": 2,
     "epoch": epoch,
     "commit_seq": next_seq,
-    "last_target": target,
-    "last_writer": "dev",
-    "last_tx_id": tx_id or last_tx,
-    "pending_commit": None,
+    "last_target": next_target,
+    "last_writer": next_writer,
+    "last_tx_id": next_tx,
+    "pending_commit": next_pc,
 }
 fd, tmp = tempfile.mkstemp(prefix=".ql-commit.", suffix=".tmp", dir=str(p.parent))
 try:
@@ -1032,6 +1063,11 @@ ql_rollback_superseded_by_later_commit() {
     local base_seq="${1:-}"
     local base_epoch="${2:-}"
     [ -n "$base_seq" ] || [ -n "$base_epoch" ] || return 1
+    # B24-01: Reconcile any cross-directory pending_commit under the user lock BEFORE admitting rollback.
+    if ! reconcile_ql_user_pending_commit; then
+        echo "⚠️  Could not reconcile pending Quick Look commit state before rollback; preserving pending rollback without blind writes." >&2
+        return 2
+    fi
     local live_presence="" live_seq="" live_epoch=""
     if ! IFS=$'\t' read -r live_presence live_seq live_epoch < <(read_ql_user_commit_state); then
         return 2
@@ -1708,7 +1744,7 @@ write_committed_txn_verified() {
     local base_commit_epoch="${10:-${QL_BASE_COMMIT_EPOCH:-}}"
     local tx_id="${11:-${QL_COMMIT_TX_ID:-}}"
     if [ "${FLUX_TEST_FAIL_COMMIT_TXN:-0}" = "1" ]; then
-        return 1
+        return 2
     fi
     python3 - "$TXN_FILE" "$TARGET_APP" "$init_state" "$bak_path" "$bak_id" "$staged_path" "$stg_id" \
         "$owner_uid" "$stage_dir" "$stage_dir_id" "$base_commit_seq" "$base_commit_epoch" "$tx_id" <<'PY_COMMIT_TXN'
@@ -1737,22 +1773,32 @@ if base_epoch:
 if tx_id:
     payload["tx_id"] = tx_id
 p = Path(txn)
-fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
+# Exit 2 strictly for pre-replace failures (destination journal guaranteed untouched);
+# exit 3 for post-replace/readback failures (destination journal already replaced!).
 try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(payload, sort_keys=True) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, p)
-except BaseException:
+    fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
     try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
-readback = json.loads(p.read_text(encoding="utf-8"))
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+except Exception:
+    raise SystemExit(2)
+if os.environ.get("FLUX_TEST_FAIL_COMMIT_TXN_READBACK") == "1":
+    raise SystemExit(3)
+try:
+    readback = json.loads(p.read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(3)
 if readback != payload:
-    raise SystemExit("committed transaction readback mismatch")
+    raise SystemExit(3)
 if os.environ.get("FLUX_TEST_KILL_AFTER_COMMIT_TXN") == "1":
     import signal as _sig
     os.kill(os.getppid(), _sig.SIGKILL)
@@ -2143,7 +2189,10 @@ if phase == "committed":
         import secrets as _secrets
         cur_seq = 0
         cur_epoch = ""
+        last_target = ""
+        last_writer = "dev"
         last_tx = ""
+        existing_pc = None
         if os.path.lexists(commit_state_path):
             if os.path.islink(commit_state_path) or not os.path.isfile(commit_state_path):
                 sys.exit(f"❌ Invalid Quick Look user commit state path {commit_state_path}")
@@ -2152,32 +2201,49 @@ if phase == "committed":
                 sys.exit(f"❌ Corrupt Quick Look user commit state {commit_state_path}")
             cur_seq = cs_obj["commit_seq"]
             cur_epoch = cs_obj.get("epoch") if isinstance(cs_obj.get("epoch"), str) else ""
+            last_target = cs_obj.get("last_target") if isinstance(cs_obj.get("last_target"), str) else ""
+            last_writer = cs_obj.get("last_writer") if isinstance(cs_obj.get("last_writer"), str) else "dev"
             last_tx = cs_obj.get("last_tx_id") if isinstance(cs_obj.get("last_tx_id"), str) else ""
-        if not cur_epoch:
-            cur_epoch = ql_base_epoch_str or _secrets.token_hex(16)
-        if not (rec_tx_id and last_tx == rec_tx_id) and cur_seq <= int(ql_base_seq_str):
-            cs_payload = {
-                "schema_version": 2,
-                "epoch": cur_epoch,
-                "commit_seq": cur_seq + 1,
-                "last_target": target_app,
-                "last_writer": "dev",
-                "last_tx_id": rec_tx_id or last_tx,
-                "pending_commit": None,
-            }
-            fd_cs, tmp_cs = tempfile.mkstemp(prefix=".ql-commit.", suffix=".tmp", dir=str(commit_state_path.parent))
-            try:
-                with os.fdopen(fd_cs, "w", encoding="utf-8") as fh_cs:
-                    fh_cs.write(json.dumps(cs_payload, sort_keys=True) + "\n")
-                    fh_cs.flush()
-                    os.fsync(fh_cs.fileno())
-                os.replace(tmp_cs, commit_state_path)
-            except BaseException:
+            if isinstance(cs_obj.get("pending_commit"), dict):
+                existing_pc = cs_obj["pending_commit"]
+        # B24-04: Do NOT advance an unrelated live epoch when replaying a cleanup-only journal
+        # from an older generation, and preserve newer writer metadata on idempotent replays!
+        if ql_base_epoch_str and cur_epoch and cur_epoch != ql_base_epoch_str:
+            sys.stderr.write(
+                f"ℹ️  Skipped advancing live Quick Look epoch {cur_epoch} for prior-epoch committed journal "
+                f"({ql_base_epoch_str}; target={target_app}).\n"
+            )
+        else:
+            if not cur_epoch:
+                cur_epoch = ql_base_epoch_str or _secrets.token_hex(16)
+            if not (rec_tx_id and last_tx == rec_tx_id) and cur_seq <= int(ql_base_seq_str):
+                next_pc = existing_pc
+                if isinstance(next_pc, dict):
+                    pc_tx = next_pc.get("tx_id") if isinstance(next_pc.get("tx_id"), str) else ""
+                    if not rec_tx_id or not pc_tx or pc_tx == rec_tx_id:
+                        next_pc = None
+                cs_payload = {
+                    "schema_version": 2,
+                    "epoch": cur_epoch,
+                    "commit_seq": cur_seq + 1,
+                    "last_target": target_app,
+                    "last_writer": "dev",
+                    "last_tx_id": rec_tx_id or last_tx,
+                    "pending_commit": next_pc,
+                }
+                fd_cs, tmp_cs = tempfile.mkstemp(prefix=".ql-commit.", suffix=".tmp", dir=str(commit_state_path.parent))
                 try:
-                    os.unlink(tmp_cs)
-                except OSError:
-                    pass
-                raise
+                    with os.fdopen(fd_cs, "w", encoding="utf-8") as fh_cs:
+                        fh_cs.write(json.dumps(cs_payload, sort_keys=True) + "\n")
+                        fh_cs.flush()
+                        os.fsync(fh_cs.fileno())
+                    os.replace(tmp_cs, commit_state_path)
+                except BaseException:
+                    try:
+                        os.unlink(tmp_cs)
+                    except OSError:
+                        pass
+                    raise
     clean_rc = cleanup_verified_stage_dir(allow_previous_backup=(init_state == "present" and bool(bak_id)))
     if clean_rc == 3:
         sys.exit(f"❌ Owned staging cleanup failed for committed transaction {txn_path}; retaining cleanup journal.")
@@ -4308,12 +4374,18 @@ if ! record_ql_user_pending_commit "$QL_COMMIT_TX_ID" "$TARGET_APP" "$TXN_FILE" 
     echo "❌ Installation registered, but could not durably record user-wide pending commit state at $QL_USER_COMMIT_STATE_FILE; retaining recovery materials in $STAGE_DIR." >&2
     exit 1
 fi
-if ! write_committed_txn_verified "$INITIAL_TARGET_STATE" "$FWD_BAK_PATH" "$FWD_BAK_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" "$(id -u)" "$STAGE_DIR" "$STAGE_DIR_ID" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" "$QL_COMMIT_TX_ID"; then
-    clear_ql_user_pending_commit "$QL_COMMIT_TX_ID"
+COMMIT_TXN_RC=0
+write_committed_txn_verified "$INITIAL_TARGET_STATE" "$FWD_BAK_PATH" "$FWD_BAK_ID" "$INSTALLED_APP_PATH" "$STAGED_OBJECT_ID" "$(id -u)" "$STAGE_DIR" "$STAGE_DIR_ID" "$QL_BASE_COMMIT_SEQ" "$QL_BASE_COMMIT_EPOCH" "$QL_COMMIT_TX_ID" || COMMIT_TXN_RC=$?
+if [ "$COMMIT_TXN_RC" -ne 0 ]; then
+    # B24-01: Clear user-wide pending_commit ONLY when commit persistence definitely failed BEFORE
+    # replacing $TXN_FILE (rc=2). Keep pending_commit on any post-replace/readback failure!
+    if [ "$COMMIT_TXN_RC" -eq 2 ]; then
+        clear_ql_user_pending_commit "$QL_COMMIT_TX_ID"
+    fi
     COMMIT_TXN_FAILED=true
     KEEP_STAGE_ON_EXIT=true
     DEFER_SIGNALS=false
-    echo "❌ Installation registered, but could not durably record committed transaction state at $TXN_FILE; retaining recovery materials in $STAGE_DIR." >&2
+    echo "❌ Installation registered, but could not durably record committed transaction state at $TXN_FILE (rc=$COMMIT_TXN_RC); retaining recovery materials in $STAGE_DIR." >&2
     exit 1
 fi
 if ! advance_ql_user_commit_seq "$TARGET_APP" "$QL_BASE_COMMIT_SEQ" "$QL_COMMIT_TX_ID" "$QL_BASE_COMMIT_EPOCH"; then

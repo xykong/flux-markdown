@@ -377,14 +377,20 @@ if [ -n "$PACKAGE_COMMIT" ]; then
         exit 1
     fi
 fi
-detach_dmg_mount_verified "$VERIFY_MOUNT" "$TMP_DMG" "$VERIFY_DEV" || exit 1
+DETACH_RC=0
+detach_dmg_mount_verified "$VERIFY_MOUNT" "$TMP_DMG" "$VERIFY_DEV" || DETACH_RC=$?
+if [ "$DETACH_RC" -ne 0 ]; then
+    # B24-12: Retain staged DMG image and preserve unresolved status (125) on explicit detach failure!
+    RETAIN_TMP_DMG_ON_EXIT=true
+    echo "❌ Failed to detach staged DMG mount $VERIFY_MOUNT (rc=$DETACH_RC); preserving staged image at $TMP_DMG" >&2
+    exit "$DETACH_RC"
+fi
 VERIFY_MOUNT=""
 VERIFY_DEV=""
-VERIFY_MOUNT=""
 
-# B12-35, B13-18, B23-01: Verify staged file identity AND SHA-256 still match the pre-attach snapshot
-# BEFORE atomic os.replace, re-verify destination dev:ino after placement, and optionally emit
-# the verified SHA-256 + path to FLUX_DMG_DIGEST_OUT so release.sh pins the exact checked DMG!
+# B12-35, B13-18, B23-01, B24-10, B24-11: Verify staged file identity AND SHA-256 still match the
+# pre-attach snapshot BEFORE staging/flushing the digest receipt, reject case-only collisions, and
+# retain a reversible backup of any previous DMG so a receipt placement failure restores the prior image!
 DMG_DIGEST_OUT="${FLUX_DMG_DIGEST_OUT:-}"
 python3 - "$TMP_DMG" "$DMG_OUTPUT" "$STAGED_DMG_SNAPSHOT" "$DMG_DIGEST_OUT" <<'PY_PUB_DMG'
 import hashlib, json, os, stat, sys, tempfile
@@ -412,16 +418,28 @@ if (
     )
 if os.path.isdir(dst) and not os.path.islink(dst):
     sys.exit(f"❌ Refusing to publish DMG onto directory destination: {dst}")
+
+def _canon_for_collision(p: Path) -> str:
+    parent_real = os.path.realpath(str(p.parent if str(p.parent) else "."))
+    cand = os.path.join(parent_real, p.name)
+    return os.path.realpath(cand) if os.path.lexists(cand) else os.path.normpath(cand)
+
+dst_p = Path(dst)
+dp: Path | None = None
+dtmp: str | None = None
 if digest_out:
     dp = Path(digest_out)
-    if os.path.realpath(str(dp)) == os.path.realpath(dst):
+    if dp.is_symlink() or (dp.exists() and dp.is_dir()):
+        sys.exit(f"❌ Invalid FLUX_DMG_DIGEST_OUT destination (symlink or directory): {digest_out}")
+    c_dst = _canon_for_collision(dst_p)
+    c_dp = _canon_for_collision(dp)
+    same_parent_case = (
+        os.path.dirname(c_dst) == os.path.dirname(c_dp)
+        and os.path.basename(c_dst).casefold() == os.path.basename(c_dp).casefold()
+    )
+    if c_dst == c_dp or same_parent_case:
         sys.exit(f"❌ FLUX_DMG_DIGEST_OUT ({digest_out}) collides with DMG output path ({dst})")
-os.replace(src, dst)
-st_dst = os.lstat(dst)
-if not stat.S_ISREG(st_dst.st_mode) or (st_dst.st_dev, st_dst.st_ino) != (st_src.st_dev, st_src.st_ino):
-    sys.exit(f"❌ Published DMG at {dst} does not match staged file identity")
-if digest_out:
-    dp = Path(digest_out)
+    # B24-11: Stage and fsync the digest receipt BEFORE touching the existing DMG at dst!
     dp.parent.mkdir(parents=True, exist_ok=True)
     dfd, dtmp = tempfile.mkstemp(prefix=".dmg-sha.", suffix=".tmp", dir=str(dp.parent))
     try:
@@ -430,13 +448,59 @@ if digest_out:
             dh.write(payload)
             dh.flush()
             os.fsync(dh.fileno())
-        os.replace(dtmp, dp)
     except BaseException:
         try:
             os.unlink(dtmp)
         except OSError:
             pass
         raise
+
+# Preserve any pre-existing DMG in a sibling backup slot until BOTH DMG and receipt are placed!
+prev_backup: str | None = None
+dst_p.parent.mkdir(parents=True, exist_ok=True)
+if os.path.lexists(dst) and dp is not None:
+    bfd, prev_backup = tempfile.mkstemp(prefix=".dmg-prev.", suffix=".bak", dir=str(dst_p.parent))
+    os.close(bfd)
+    os.unlink(prev_backup)
+    os.replace(dst, prev_backup)
+
+dmg_replaced = False
+try:
+    os.replace(src, dst)
+    dmg_replaced = True
+    st_dst = os.lstat(dst)
+    if not stat.S_ISREG(st_dst.st_mode) or (st_dst.st_dev, st_dst.st_ino) != (st_src.st_dev, st_src.st_ino):
+        raise RuntimeError(f"Published DMG at {dst} does not match staged file identity")
+    if dp is not None and dtmp is not None:
+        if os.environ.get("FLUX_TEST_FAIL_DMG_RECEIPT_RENAME") == "1":
+            raise OSError("injected DMG receipt rename failure")
+        os.replace(dtmp, dp)
+        dtmp = None
+except BaseException:
+    if dtmp is not None:
+        try:
+            os.unlink(dtmp)
+        except OSError:
+            pass
+    if prev_backup is not None and os.path.lexists(prev_backup):
+        try:
+            if dmg_replaced and os.path.lexists(dst):
+                # Restore displaced previous DMG so previous image+receipt pair stays intact!
+                os.replace(dst, src)
+            os.replace(prev_backup, dst)
+            prev_backup = None
+        except OSError as rb_exc:
+            sys.stderr.write(
+                f"⚠️  Could not restore previous DMG from {prev_backup} to {dst} ({rb_exc}); "
+                f"preserving backup at {prev_backup}.\n"
+            )
+    raise
+finally:
+    if prev_backup is not None and os.path.lexists(prev_backup):
+        try:
+            os.unlink(prev_backup)
+        except OSError:
+            pass
 PY_PUB_DMG
 TMP_DMG=""
 rmdir "$TMP_DMG_STAGE_DIR" 2>/dev/null || true

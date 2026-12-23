@@ -1070,18 +1070,28 @@ finish(){
    [ -n "$samples_lstart" ] && stop_tree "$samples_pid" "$samples_lstart" "$$"
    wait_bounded_ms "$samples_pid" 1500 || :
   fi
-  # Separate true cleanup deadline expiration from intentional SIGTERM/SIGKILL exit codes (B8-12).
+  # B8-12 & B24-20: Record sampling exit code & quiescence unconditionally and classify ANY
+  # unexpected nonzero exit independently of the earlier liveness snapshot, keeping 124 and 125 distinct!
+  local sample_exit="$WAIT_EXIT_CODE" sample_quiesced="no"
   if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
+   sample_exit=124
    sample_state=cleanup-timeout
+   sample_quiesced="no"
    printf 'samples-cleanup-unresolved=yes\n' >> "$safe/collection-health.txt"
-  elif [ ! -f "$raw/samples.stop.quiesced" ] || [ "$WAIT_EXIT_CODE" -eq 125 ]; then
+  elif [ ! -f "$raw/samples.stop.quiesced" ] || [ "$sample_exit" -eq 125 ]; then
    sample_state=cleanup-unresolved
+   sample_quiesced="no"
    printf 'samples-cleanup-unresolved=yes\n' >> "$safe/collection-health.txt"
-  elif [ "$sample_state" = exited-early ] && [ "$WAIT_EXIT_CODE" != 0 ]; then
-   sample_state=exited-error
+  else
+   sample_quiesced="yes"
+   if [ "$sample_exit" -eq 124 ]; then
+    sample_state=timeout
+   elif [ "$sample_exit" -ne 0 ]; then
+    sample_state=exited-error
+   fi
   fi
   samples_pid=;samples_lstart=
-  printf 'process-sampling=%s\n' "$sample_state" >> "$safe/collection-health.txt"
+  printf 'process-sampling=%s\nprocess-sampling exit=%s quiesced=%s\n' "$sample_state" "$sample_exit" "$sample_quiesced" >> "$safe/collection-health.txt"
  fi
  local stream_exit="" stream_quiesced="no"
  if [ -n "$stream_pid" ];then

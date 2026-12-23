@@ -213,6 +213,10 @@ make_private_dmg_snapshot() {
 # Bounded DMG attach helper: attaches read-only under a finite monotonic deadline with -plist,
 # captures any attached whole-disk dev-entry into global ATTACHED_DMG_DEV (even on partial failure),
 # and returns 124 on timeout (B17-02, B17-12).
+# B24-12: Persistent unresolved hdiutil process-group guard so EXIT cleanup can NEVER discard
+# a private backing DMG image after an earlier attach/detach returned 125 (even if a fresh
+# `hdiutil info` inventory happens to report no active attachment!).
+FLUX_HDIUTIL_UNRESOLVED_GROUP=0
 ATTACHED_DMG_DEV=""
 attach_dmg_mount_bounded() {
     local dmg_path="$1"
@@ -221,6 +225,9 @@ attach_dmg_mount_bounded() {
     ATTACHED_DMG_DEV=""
     local attach_out="" attach_rc=0
     attach_out=$(_run_bounded_hdiutil "$timeout_secs" hdiutil attach "$dmg_path" -mountpoint "$mount_point" -nobrowse -readonly -plist) || attach_rc=$?
+    if [ "$attach_rc" -eq 125 ]; then
+        FLUX_HDIUTIL_UNRESOLVED_GROUP=1
+    fi
     if [ -n "$attach_out" ]; then
         ATTACHED_DMG_DEV=$(python3 - "$attach_out" <<'PY_PARSE_ATTACH' 2>/dev/null || true
 import plistlib, sys
@@ -604,9 +611,16 @@ PY_DL
     if [ -z "$mount_point" ] && [ -z "$backing_image" ] && [ -z "$captured_dev" ]; then
         return 0
     fi
+    # B24-12: If an earlier attach or detach left an unresolved hdiutil process group (rc=125),
+    # NEVER consult a fresh inventory to declare the image safe for deletion — preserve it!
+    if [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
+        echo "⚠️  Earlier hdiutil process group remained unresolved (rc=125); preserving backing image ${backing_image:-$mount_point} untouched." >&2
+        return 125
+    fi
     local state
     state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
     if [ "$state" = "unresolved" ]; then
+        FLUX_HDIUTIL_UNRESOLVED_GROUP=1
         echo "⚠️  hdiutil process group remained unresolved while querying DMG attachment state for ${mount_point:-$backing_image}; preserving backing image ${backing_image:-$mount_point}." >&2
         return 125
     fi
@@ -640,6 +654,7 @@ PY_DL
     local owned_devs_out="" list_rc=0
     owned_devs_out=$(_list_owned_dmg_devices "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono") || list_rc=$?
     if [ "$list_rc" -eq 125 ]; then
+        FLUX_HDIUTIL_UNRESOLVED_GROUP=1
         echo "⚠️  hdiutil process group remained unresolved while listing DMG devices; preserving backing image ${backing_image:-$mount_point}." >&2
         return 125
     fi
@@ -651,6 +666,7 @@ PY_DL
         local cap_own=""
         cap_own=$(_verify_dmg_target_ownership "$captured_dev" "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
         if [ "$cap_own" = "unresolved" ]; then
+            FLUX_HDIUTIL_UNRESOLVED_GROUP=1
             echo "⚠️  hdiutil process group remained unresolved while verifying device ownership; preserving backing image ${backing_image:-$mount_point}." >&2
             return 125
         fi
@@ -669,6 +685,7 @@ PY_DL
         while [ "$attempt" -le 5 ]; do
             own_state=$(_verify_dmg_target_ownership "$target" "$mount_point" "$backing_image" "$captured_dev" "$deadline_mono")
             if [ "$own_state" = "unresolved" ]; then
+                FLUX_HDIUTIL_UNRESOLVED_GROUP=1
                 echo "⚠️  hdiutil process group remained unresolved while revalidating $target; stopping and preserving backing image." >&2
                 return 125
             elif [ "$own_state" = "not-owned" ]; then
@@ -680,6 +697,7 @@ PY_DL
             detach_rc=0
             _run_hdiutil_with_deadline "$deadline_mono" "$cmd_cap" hdiutil detach "$target" -quiet >/dev/null || detach_rc=$?
             if [ "$detach_rc" -eq 125 ]; then
+                FLUX_HDIUTIL_UNRESOLVED_GROUP=1
                 echo "⚠️  hdiutil detach left an unresolved utility group for $target; stopping retries and preserving backing image." >&2
                 return 125
             fi

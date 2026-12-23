@@ -373,8 +373,17 @@ print('Evidence:',out)
 print('Not covered by this runner:',', '.join(report['notCovered']))
 PY
 verify_frozen_validation_tree "native-interactive-suite"
-if run_clean_stage_env FLUX_WEBKIT_SOURCE_ROOT="$FROZEN_VALIDATION_DIR" "$FROZEN_VALIDATION_DIR/scripts/test-renderer-webkit.sh" "$FROZEN_DIST" > "$ISSUE64_RUN/native-suite.log" 2>&1; then
+ISSUE64_NATIVE_RC=0
+run_supervised_stage_rc "native-interactive-suite" "${ISSUE64_NATIVE_SUITE_TIMEOUT:-420}" \
+    "$ISSUE64_RUN/native-suite.log" "$ISSUE64_RUN/native-suite.log" "$ISSUE64_RUN" \
+    "FLUX_WEBKIT_SOURCE_ROOT=$FROZEN_VALIDATION_DIR" \
+    -- "$FROZEN_VALIDATION_DIR/scripts/test-renderer-webkit.sh" "$FROZEN_DIST" || ISSUE64_NATIVE_RC=$?
+if [ "$ISSUE64_NATIVE_RC" -eq 0 ]; then
     ISSUE64_NATIVE_STATUS=passed
+elif [ "$ISSUE64_NATIVE_RC" -eq 124 ]; then
+    ISSUE64_NATIVE_STATUS=timed-out
+elif [ "$ISSUE64_NATIVE_RC" -eq 125 ]; then
+    ISSUE64_NATIVE_STATUS=unresolved-group
 else
     ISSUE64_NATIVE_STATUS=failed
 fi

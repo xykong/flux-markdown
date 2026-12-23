@@ -612,7 +612,7 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
         spec.loader.exec_module(mod)
 
         rel_src = (ROOT / 'scripts/release.sh').read_text(encoding='utf-8')
-        rel_py_start = rel_src.index("import re, sys, xml.etree.ElementTree as ET\npath, new_build")
+        rel_py_start = rel_src.index("import importlib.util, re, sys, xml.etree.ElementTree as ET\npath, new_build, writer_script")
         rel_py = rel_src[rel_py_start:rel_src.index('\nPY\n', rel_py_start)]
 
         gen_src = (ROOT / 'scripts/generate-appcast.sh').read_text(encoding='utf-8')
@@ -645,7 +645,7 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f'write-appcast-item.py must reject {name}'):
                     mod.validate_historical_item_build(item_el, 1)
                 # 2. release.sh check
-                r_rel = subprocess.run([sys.executable, '-c', rel_py, str(p), '40'], capture_output=True, text=True)
+                r_rel = subprocess.run([sys.executable, '-c', rel_py, str(p), '40', str(ROOT / 'scripts/write-appcast-item.py')], capture_output=True, text=True)
                 self.assertNotEqual(r_rel.returncode, 0, f'release.sh must reject {name}')
                 # 3. generate-appcast.sh check
                 r_gen = subprocess.run([sys.executable, '-c', gen_py, str(p), '1.0.40', '40', '0'], capture_output=True, text=True)
@@ -1036,17 +1036,21 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
         spec.loader.exec_module(pkt)
 
         cand_sha = 'a' * 64
+        valid_struct = lambda s: {
+            'pdfSha256': s, 'pages': 2,
+            'internalLinks': [{'sourcePage': 2, 'destinationPage': 2, 'destinationVerified': True}],
+        }
         valid_ev = {
             'invalidExport': {'exitCode': 1, 'outputCreated': False, 'reason': 'mathematics-blocker-prepare-export', 'stage': 'prepare-export'},
             'candidatePDFSha256': cand_sha,
-            'structure': {'pdfSha256': cand_sha},
+            'structure': valid_struct(cand_sha),
             'runnerCommit': 'b' * 40,
             'runnerStartCommit': 'b' * 40,
             'runnerEndCommit': 'b' * 40,
             'executableSha256': 'd' * 64,
             'candidateCommit': 'e' * 40,
             'candidateProvenance': 'verified-build-record:build.json',
-            'recoveryExport': {'pdfSha256': 'f' * 64, 'structure': {'pdfSha256': 'f' * 64}},
+            'recoveryExport': {'pdfSha256': 'f' * 64, 'structure': valid_struct('f' * 64)},
         }
         res_valid = pkt.validate_export_evidence(valid_ev, cand_sha)
         self.assertEqual(res_valid['runnerCommit'], 'b' * 40)
@@ -1082,7 +1086,7 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
             cand_a = b'%PDF-1.4\nCAND_A'
             cand_a_sha = hashlib.sha256(cand_a).hexdigest()
             (root / 'output/pdf/issue64-review/candidate.pdf').write_bytes(cand_a)
-            ev_a = dict(valid_ev, candidatePDFSha256=cand_a_sha, structure={'pdfSha256': cand_a_sha})
+            ev_a = dict(valid_ev, candidatePDFSha256=cand_a_sha, structure=valid_struct(cand_a_sha))
             (root / 'output/pdf/issue64-review/app-export-evidence.json').write_text(json.dumps(ev_a), encoding='utf-8')
 
             # Build once cleanly to get exact page A hash, then install matching human-review.json receipt for page A!
@@ -1135,7 +1139,7 @@ class Round15ScriptsHardeningTests(unittest.TestCase):
             cand_b = b'%PDF-1.4\nCAND_B_DISTINCT_PAYLOAD'
             cand_b_sha = hashlib.sha256(cand_b).hexdigest()
             self.assertNotEqual(cand_a_sha, cand_b_sha)
-            ev_b = dict(valid_ev, candidatePDFSha256=cand_b_sha, structure={'pdfSha256': cand_b_sha})
+            ev_b = dict(valid_ev, candidatePDFSha256=cand_b_sha, structure=valid_struct(cand_b_sha))
 
             # Launch Writer A paused right before its final manifest write (holding flock, already holding cand_a in memory!).
             ready_a = root / 'a.ready'

@@ -899,12 +899,20 @@ else
         exit 1
     fi
     if [ -f "$APPCAST_FILE" ]; then
-        python3 - "$APPCAST_FILE" "$build" <<'PY'
-import re, sys, xml.etree.ElementTree as ET
-path, new_build = sys.argv[1], int(sys.argv[2])
+        # B24-14: Run the EXACT shared feed-wide uniqueness validator BEFORE any version mutation,
+        # commit, or tag push so duplicate historical builds (e.g. "049" vs "49") or duplicate
+        # trimmed shortVersionStrings are rejected deterministically up front!
+        python3 - "$APPCAST_FILE" "$build" "$SCRIPT_DIR/write-appcast-item.py" <<'PY'
+import importlib.util, re, sys, xml.etree.ElementTree as ET
+path, new_build, writer_script = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+spec = importlib.util.spec_from_file_location("write_appcast_item", writer_script)
+assert spec and spec.loader
+writer_mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(writer_mod)
+root = ET.parse(path).getroot()
+writer_mod.validate_feed_uniqueness(root, context="Release preflight appcast validation")
 NS = {'s': 'http://www.andymatuschak.org/xml-namespaces/sparkle'}
 SPARKLE_VER_ATTR = f"{{{NS['s']}}}version"
-root = ET.parse(path).getroot()
 max_build = 0
 for idx, item in enumerate(root.findall('./channel/item'), start=1):
     enclosures = item.findall('enclosure')
@@ -1409,6 +1417,16 @@ else
     )
     RELEASE_APP_PATH="$ISOLATED_BUILD_DIR/build/release/FluxMarkdown.app"
     ./scripts/verify-release-entitlements.sh --expected-version "$NEW_FULL_VERSION" "$RELEASE_APP_PATH"
+    # B24-09: Verify BOTH host and Quick Look extension renderer asset closures on the locally built
+    # bundles BEFORE packaging a DMG (matching .github/workflows/release-build.yml)!
+    LOCAL_RENDERER_REF="$ISOLATED_BUILD_DIR/web-renderer"
+    if [ ! -d "$LOCAL_RENDERER_REF/node_modules/@mathjax/mathjax-newcm-font" ]; then
+        LOCAL_RENDERER_REF="$PWD/web-renderer"
+    fi
+    python3 "$ISOLATED_BUILD_DIR/scripts/issue64/asset-closure.py" \
+        "$RELEASE_APP_PATH" \
+        --extension-bundle "$RELEASE_APP_PATH/Contents/PlugIns/MarkdownPreview.appex" \
+        --renderer-dir "$LOCAL_RENDERER_REF"
     export RELEASE_APP_PATH
 fi
 

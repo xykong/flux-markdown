@@ -130,10 +130,16 @@ for idx in range(len(named)):
     for jdx in range(idx + 1, len(named)):
         k1, c1, r1 = named[idx]
         k2, c2, r2 = named[jdx]
-        if c1 == c2:
+        # B24-10: Conservatively reject BOTH exact canonical equality AND same-parent case-only
+        # collisions (e.g. Receipt.json vs receipt.json on case-insensitive macOS APFS/HFS+)!
+        same_parent_case_collision = (
+            os.path.dirname(c1) == os.path.dirname(c2)
+            and os.path.basename(c1).casefold() == os.path.basename(c2).casefold()
+        )
+        if c1 == c2 or same_parent_case_collision:
             sys.exit(
                 f"❌ Refusing MacPorts export: {k1} ({r1}) collides with {k2} ({r2}) "
-                f"(canonical path: {c1}). Supply distinct output paths."
+                f"(canonical path: {c1} vs {c2}). Supply distinct output paths."
             )
 PY_PREFLIGHT_COLLIDE
 

@@ -259,21 +259,78 @@ def _expand_span_across_real_ws(
     return s, e
 
 
+def _locate_xml_structure_spans(raw_bytes: bytes):
+    """B24-15: Locate exact UTF-8 byte spans of real `./channel/item` children, `./channel/language`,
+    and the real closing `</channel>` tag using `xml.parsers.expat`, completely immune to CDATA
+    sections, comments, processing instructions, and attribute values."""
+    import xml.parsers.expat as expat
+
+    parser = expat.ParserCreate()
+    stack: list[str] = []
+    item_starts: dict[int, int] = {}
+    item_spans: list[tuple[int, int]] = []
+    lang_start: int | None = None
+    lang_spans: list[tuple[int, int]] = []
+    channel_close_start: int | None = None
+
+    def _end_tag_after_gt(start_idx: int) -> int:
+        gt = raw_bytes.find(b'>', start_idx)
+        if gt < 0:
+            raise ValueError('Malformed XML closing tag without >')
+        return gt + 1
+
+    def on_start(name, _attrs):
+        nonlocal lang_start
+        byte_idx = parser.CurrentByteIndex
+        if stack == ['rss', 'channel'] and name == 'item':
+            item_starts[len(stack)] = byte_idx
+        elif stack == ['rss', 'channel'] and name == 'language':
+            lang_start = byte_idx
+        stack.append(name)
+
+    def on_end(name):
+        nonlocal lang_start, channel_close_start
+        byte_idx = parser.CurrentByteIndex
+        stack.pop()
+        if stack == ['rss', 'channel'] and name == 'item':
+            s = item_starts.pop(len(stack))
+            e = _end_tag_after_gt(byte_idx)
+            item_spans.append((s, e))
+        elif stack == ['rss', 'channel'] and name == 'language' and lang_start is not None:
+            e = _end_tag_after_gt(byte_idx)
+            lang_spans.append((lang_start, e))
+            lang_start = None
+        elif stack == ['rss'] and name == 'channel':
+            channel_close_start = byte_idx
+
+    parser.StartElementHandler = on_start
+    parser.EndElementHandler = on_end
+    parser.Parse(raw_bytes, True)
+    return item_spans, lang_spans, channel_close_start
+
+
+def _bytes_to_char_offset(raw_bytes: bytes, byte_idx: int) -> int:
+    return len(raw_bytes[:byte_idx].decode('utf-8'))
+
+
 def _find_verified_channel_item_spans(xml_text: str, *, include_ws: bool = False):
-    """Locate exact (start, end) text spans of real `./channel/item` children, expanding only over
-    actual original whitespace so adjacent XML comments are never consumed (B10-28, B13-42)."""
-    root = ET.fromstring(xml_text)
+    """Locate exact (start, end) character spans of real `./channel/item` children via Expat byte
+    offsets, expanding only over actual original whitespace so adjacent XML comments and CDATA
+    sections are preserved byte-for-byte (B10-28, B13-42, B24-15)."""
+    raw_bytes = xml_text.encode('utf-8')
+    root = ET.fromstring(raw_bytes)
     channel_items = root.findall('./channel/item')
-    masked = _mask_xml_comments(xml_text)
-    bare_matches = list(re.finditer(r'<item\b[^>]*>.*?</item>', masked, re.S))
-    if len(bare_matches) != len(channel_items):
+    byte_spans, _, _ = _locate_xml_structure_spans(raw_bytes)
+    if len(byte_spans) != len(channel_items):
         raise ValueError(
-            f'Ambiguous appcast item boundaries (regex matched {len(bare_matches)}, XML channel has {len(channel_items)} items)'
+            f'Ambiguous appcast item boundaries (Expat located {len(byte_spans)}, XML channel has {len(channel_items)} items)'
         )
     spans = []
     identities = []
-    for idx, (m, xml_node) in enumerate(zip(bare_matches, channel_items)):
-        raw_slice = xml_text[m.start():m.end()]
+    for idx, ((bs, be), xml_node) in enumerate(zip(byte_spans, channel_items)):
+        cs = _bytes_to_char_offset(raw_bytes, bs)
+        ce = _bytes_to_char_offset(raw_bytes, be)
+        raw_slice = xml_text[cs:ce]
         parsed = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_slice}</rss>')
         if len(parsed) != 1 or parsed[0].tag != 'item':
             raise ValueError(f'Ambiguous appcast item block at index {idx}')
@@ -285,19 +342,17 @@ def _find_verified_channel_item_spans(xml_text: str, *, include_ws: bool = False
         if include_ws:
             # Expand across real horizontal spaces + trailing newline ONLY when not followed on the
             # same line by a comment/tag (avoid swallowing same-line adjacent comments!).
-            s = m.start()
-            # Only consume leading horizontal whitespace if preceded by start-of-line (not `<!-- keep -->`).
+            s = cs
             ws_s = s
             while ws_s > 0 and xml_text[ws_s - 1] in (' ', '\t'):
                 ws_s -= 1
             if ws_s == 0 or xml_text[ws_s - 1] == '\n':
                 s = ws_s
-            e = m.end()
+            e = ce
             ws_e = e
             while ws_e < len(xml_text) and xml_text[ws_e] in (' ', '\t'):
                 ws_e += 1
             if ws_e < len(xml_text) and xml_text[ws_e] == '\r' and ws_e + 1 < len(xml_text) and xml_text[ws_e + 1] == '\n':
-                # Only absorb trailing EOL if we also started on our own line (so `<!-- a --><item/>` keeps line break cleanly).
                 if s == 0 or xml_text[s - 1] == '\n':
                     e = ws_e + 2
             elif ws_e < len(xml_text) and xml_text[ws_e] == '\n':
@@ -305,7 +360,7 @@ def _find_verified_channel_item_spans(xml_text: str, *, include_ws: bool = False
                     e = ws_e + 1
             spans.append((s, e))
         else:
-            spans.append((m.start(), m.end()))
+            spans.append((cs, ce))
     return spans, identities
 
 
@@ -314,19 +369,37 @@ def prune_items(xml_text, max_items):
         return xml_text
     spans, identities = _find_verified_channel_item_spans(xml_text, include_ws=True)
     expected_count = min(len(spans), max_items)
-    if len(spans) > max_items:
-        kept = []
-        pos = 0
-        for idx, (s, e) in enumerate(spans):
-            kept.append(xml_text[pos:s])
-            if idx < max_items:
-                kept.append(xml_text[s:e])
-            pos = e
-        kept.append(xml_text[pos:])
-        xml_text = ''.join(kept)
+    if len(spans) <= max_items:
+        # B24-15: Preserve feed bytes verbatim when no items are removed!
+        return xml_text
+    kept = []
+    pos = 0
+    for idx, (s, e) in enumerate(spans):
+        kept.append(xml_text[pos:s])
+        if idx < max_items:
+            kept.append(xml_text[s:e])
+        pos = e
+    kept.append(xml_text[pos:])
+    xml_text = ''.join(kept)
     eol = '\r\n' if '\r\n' in xml_text else '\n'
-    # Collapse blank or whitespace-only lines left by removed trailing items while preserving file EOL style.
-    pruned = re.sub(r'(?:[ \t]*\r?\n){2,}([ \t]*</channel>)', lambda m: eol + m.group(1), xml_text)
+    # B24-15: Collapse trailing blank lines ONLY immediately before the REAL closing `</channel>`
+    # tag (located via Expat) so textual `</channel>` inside CDATA is NEVER rewritten!
+    raw_after = xml_text.encode('utf-8')
+    _, _, chan_close_byte = _locate_xml_structure_spans(raw_after)
+    if chan_close_byte is not None:
+        chan_close_char = _bytes_to_char_offset(raw_after, chan_close_byte)
+        prefix = xml_text[:chan_close_char]
+        suffix = xml_text[chan_close_char:]
+        # Walk backwards across horizontal indent of `</channel>` and preceding blank lines.
+        indent_start = len(prefix)
+        while indent_start > 0 and prefix[indent_start - 1] in (' ', '\t'):
+            indent_start -= 1
+        indent = prefix[indent_start:]
+        before_indent = prefix[:indent_start]
+        collapsed_before = re.sub(r'(?:[ \t]*\r?\n){2,}\Z', eol, before_indent)
+        pruned = collapsed_before + indent + suffix
+    else:
+        pruned = xml_text
     after_root = ET.fromstring(pruned)
     after_ids = [_channel_item_identity(node) for node in after_root.findall('./channel/item')]
     if len(after_ids) != expected_count or after_ids != identities[:expected_count]:
@@ -716,18 +789,18 @@ def write_item(
                 pos = bare_e
         rebuilt.append(original[pos:])
         updated = ''.join(rebuilt)
-        # Locate the real `./channel/language` element using comment-masked XML bounds so a commented
-        # `<!-- <language>...</language> -->` example can NEVER absorb the inserted item (B11-14).
-        updated_root = ET.fromstring(updated)
+        # Locate the real `./channel/language` element using Expat offsets so neither commented
+        # examples nor CDATA text can ever absorb the inserted item (B11-14, B24-15).
+        updated_bytes = updated.encode('utf-8')
+        updated_root = ET.fromstring(updated_bytes)
         channel_langs = updated_root.findall('./channel/language')
-        masked_updated = _mask_xml_comments(updated)
-        lang_matches = list(re.finditer(r'<language\b[^>]*>.*?</language>', masked_updated, re.S))
-        if len(channel_langs) != 1 or len(lang_matches) != 1:
+        _, lang_byte_spans, _ = _locate_xml_structure_spans(updated_bytes)
+        if len(channel_langs) != 1 or len(lang_byte_spans) != 1:
             raise ValueError(
                 f'Ambiguous or missing appcast language insertion point '
-                f'(XML channel languages={len(channel_langs)}, uncommented matches={len(lang_matches)})'
+                f'(XML channel languages={len(channel_langs)}, Expat matches={len(lang_byte_spans)})'
             )
-        lang_end = lang_matches[0].end()
+        lang_end = _bytes_to_char_offset(updated_bytes, lang_byte_spans[0][1])
         updated = updated[:lang_end] + eol + eol + item_clean + updated[lang_end:]
         updated = prune_items(updated, max_items)
         # Validate parsed XML AND require exactly one active channel item with normalized version match
@@ -754,7 +827,20 @@ def write_item(
             _atomic_write_text(out_sha_target, written_sha + '\n')
 
 
-def prune_file(path, max_items=DEFAULT_MAX_ITEMS, expected_input_sha256=None):
+def prune_file(
+    path,
+    max_items=DEFAULT_MAX_ITEMS,
+    expected_input_sha256=None,
+    output_sha256_file: Path | None = None,
+):
+    # B24-16: Support --output-sha256-file / APPCAST_DIGEST_OUT identically to write_item,
+    # validating destination distinctness BEFORE locking/mutating and recording the exact post-prune SHA-256!
+    out_sha_target = output_sha256_file
+    if out_sha_target is None:
+        env_out = os.environ.get('APPCAST_DIGEST_OUT', '').strip()
+        if env_out:
+            out_sha_target = Path(env_out)
+    _validate_distinct_digest_output(path, out_sha_target)
     with _appcast_lock(path):
         raw_bytes = path.read_bytes()
         if expected_input_sha256 is not None:
@@ -770,6 +856,9 @@ def prune_file(path, max_items=DEFAULT_MAX_ITEMS, expected_input_sha256=None):
         updated = prune_items(original, max_items)
         ET.fromstring(updated)
         _atomic_publish_checked_appcast(path, updated, raw_bytes)
+        if out_sha_target is not None:
+            written_sha = hashlib.sha256(updated.encode('utf-8')).hexdigest()
+            _atomic_write_text(out_sha_target, written_sha + '\n')
 
 
 def main(argv=None):
@@ -815,7 +904,12 @@ def main(argv=None):
             expected_link=args.expected_link,
         )
     elif args.prune_only:
-        prune_file(args.path, max_items=args.max_items, expected_input_sha256=args.expected_input_sha256)
+        prune_file(
+            args.path,
+            max_items=args.max_items,
+            expected_input_sha256=args.expected_input_sha256,
+            output_sha256_file=args.output_sha256_file,
+        )
     else:
         if not args.version:
             parser.error('version is required unless --prune-only is set')

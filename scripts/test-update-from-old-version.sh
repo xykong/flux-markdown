@@ -149,9 +149,11 @@ PY_VAL_TO
 cleanup() {
     local code=$?
     local detach_ok=true
-    # B18-10: Always reconcile attachment state whenever MOUNT_ATTEMPTED=1, EVEN if $MOUNT_DIR
-    # was not created or removed after a failed device-only attach!
-    if [ "$MOUNT_ATTEMPTED" -eq 1 ]; then
+    # B18-10 & B24-12: Always reconcile attachment state whenever MOUNT_ATTEMPTED=1, and NEVER
+    # discard WORK_DIR if an earlier hdiutil process group remained unresolved (rc=125)!
+    if [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
+        detach_ok=false
+    elif [ "$MOUNT_ATTEMPTED" -eq 1 ]; then
         if detach_dmg_mount_verified "$MOUNT_DIR" "${OLD_DMG:-}" "${ATTACHED_DMG_DEV_SAVED:-}"; then
             MOUNT_ATTEMPTED=0
             ATTACHED_DMG_DEV_SAVED=""
@@ -159,15 +161,15 @@ cleanup() {
             detach_ok=false
         fi
     fi
-    # Never delete WORK_DIR while MOUNT_DIR or an attached disk device remains active (B11-09, B18-10).
-    if [ "$SUCCESS" -ne 1 ] && [ "$detach_ok" = true ] && [ -d "$WORK_DIR" ]; then
+    # Never delete WORK_DIR while MOUNT_DIR or an attached disk device remains active (B11-09, B18-10, B24-12).
+    if [ "$SUCCESS" -ne 1 ] && [ "$detach_ok" = true ] && [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -ne 1 ] && [ -d "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR"
     elif [ "$detach_ok" != true ] && [ -d "$WORK_DIR" ]; then
-        echo "⚠️  Retaining $WORK_DIR while mount/device (${ATTACHED_DMG_DEV_SAVED:-$MOUNT_DIR}) remains active." >&2
+        echo "⚠️  Retaining $WORK_DIR while mount/device (${ATTACHED_DMG_DEV_SAVED:-$MOUNT_DIR}) remains active or unresolved." >&2
         echo "   Detach and clean up manually:" >&2
         printf '   hdiutil detach -force %q && rm -rf %q\n' "${ATTACHED_DMG_DEV_SAVED:-$MOUNT_DIR}" "$WORK_DIR" >&2
         if [ "$code" -eq 0 ]; then
-            code=1
+            code=125
         fi
     fi
     exit "$code"
@@ -228,9 +230,11 @@ fi
 
 ISOLATED_APP="$WORK_DIR/${BUNDLE_NAME%.app}-${OLD_VERSION}.app"
 /usr/bin/ditto "$MOUNTED_APP" "$ISOLATED_APP"
-if ! detach_dmg_mount_verified "$MOUNT_DIR" "$OLD_DMG" "$ATTACHED_DMG_DEV_SAVED"; then
-    echo "❌ Failed to detach DMG mount $MOUNT_DIR; refusing to declare fixture ready." >&2
-    exit 1
+DETACH_RC=0
+detach_dmg_mount_verified "$MOUNT_DIR" "$OLD_DMG" "$ATTACHED_DMG_DEV_SAVED" || DETACH_RC=$?
+if [ "$DETACH_RC" -ne 0 ]; then
+    echo "❌ Failed to detach DMG mount $MOUNT_DIR (rc=$DETACH_RC); refusing to declare fixture ready." >&2
+    exit "$DETACH_RC"
 fi
 MOUNT_ATTEMPTED=0
 ATTACHED_DMG_DEV_SAVED=""

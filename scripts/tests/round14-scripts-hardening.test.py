@@ -528,7 +528,7 @@ class Round14ScriptsHardeningTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='flux-b14-05-') as d:
             tmp = Path(d)
             rel_src = (ROOT / 'scripts/release.sh').read_text(encoding='utf-8')
-            m_start = rel_src.index('python3 - "$APPCAST_FILE" "$build" <<\'PY\'\n') + len('python3 - "$APPCAST_FILE" "$build" <<\'PY\'\n')
+            m_start = rel_src.index('python3 - "$APPCAST_FILE" "$build" "$SCRIPT_DIR/write-appcast-item.py" <<\'PY\'\n') + len('python3 - "$APPCAST_FILE" "$build" "$SCRIPT_DIR/write-appcast-item.py" <<\'PY\'\n')
             m_end = rel_src.index('\nPY\n', m_start)
             rel_py = rel_src[m_start:m_end]
 
@@ -559,7 +559,7 @@ class Round14ScriptsHardeningTests(unittest.TestCase):
                 ('padded-lower', ' 39 ', True),
             ]:
                 ac = make_appcast(build_xml)
-                r_rel = subprocess.run([sys.executable, '-c', rel_py, str(ac), '40'], capture_output=True, text=True, timeout=10)
+                r_rel = subprocess.run([sys.executable, '-c', rel_py, str(ac), '40', str(ROOT / 'scripts/write-appcast-item.py')], capture_output=True, text=True, timeout=10)
                 r_gen = subprocess.run(
                     [sys.executable, '-c', gen_py, str(ac), '1.2.40', '40', 'https://example.com/a.dmg',
                      'https://example.com/rel', '100', 'sig', '<p>ok</p>', '0'],
@@ -1221,7 +1221,7 @@ console.log('OK_B14_07_08');
             '#!/usr/bin/env python3\n'
             'import hashlib, json, pathlib, sys\n'
             'pdf_sha = hashlib.sha256(pathlib.Path(sys.argv[2]).read_bytes()).hexdigest()\n'
-            'print(json.dumps({"pages": 2, "internalLinks": [{"sourcePage": 2, "destinationPage": 2}], "pdfSha256": pdf_sha}))\n'
+            'print(json.dumps({"pages": 2, "internalLinks": [{"sourcePage": 2, "destinationPage": 2, "destinationVerified": True}], "pdfSha256": pdf_sha}))\n'
         )
         normal_exe = (
             '#!/bin/bash\n'
@@ -1364,7 +1364,7 @@ console.log('OK_B14_07_08');
                     'candidatePDFSha256': cand_v1_sha,
                     'executableSha256': 'a' * 64,
                     'runnerCommit': 'b' * 40,
-                    'structure': {'pdfSha256': cand_v1_sha, 'pages': 2},
+                    'structure': {'pdfSha256': cand_v1_sha, 'pages': 2, 'internalLinks': [{'sourcePage': 2, 'destinationPage': 2, 'destinationVerified': True}]},
                     'invalidExport': {'exitCode': 1, 'outputCreated': False, 'reason': 'mathematics-blocker-prepare-export', 'stage': 'prepare-export'},
                 }), encoding='utf-8')
 
@@ -1395,7 +1395,7 @@ console.log('OK_B14_07_08');
                     'candidatePDFSha256': cand_v2_sha,
                     'executableSha256': 'a' * 64,
                     'runnerCommit': 'b' * 40,
-                    'structure': {'pdfSha256': cand_v2_sha, 'pages': 2},
+                    'structure': {'pdfSha256': cand_v2_sha, 'pages': 2, 'internalLinks': [{'sourcePage': 2, 'destinationPage': 2, 'destinationVerified': True}]},
                     'invalidExport': {'exitCode': 1, 'outputCreated': False, 'reason': 'mathematics-blocker-prepare-export', 'stage': 'prepare-export'},
                 }), encoding='utf-8')
                 receipt_path.chmod(0o000)

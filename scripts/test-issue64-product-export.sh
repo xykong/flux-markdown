@@ -171,17 +171,22 @@ def _quiesce_group(proc: subprocess.Popen, pgid: int, allow_grace: bool) -> bool
 proc = None
 pgid = None
 try:
+    # B24-35: Compute ONE absolute monotonic deadline BEFORE spawning the child and verify it
+    # both when completion is observed AND immediately before returning!
+    deadline = time.monotonic() + timeout
     proc = subprocess.Popen(cmd, stdout=out_fh, stderr=err_fh, start_new_session=True)
     pgid = proc.pid
-    deadline = time.monotonic() + timeout
     timed_out = False
     while True:
         rc = proc.poll()
+        now = time.monotonic()
         if rc is not None:
+            if now > deadline:
+                timed_out = True
             break
         if interrupted_sig:
             break
-        rem = deadline - time.monotonic()
+        rem = deadline - now
         if rem <= 0:
             timed_out = True
             break
@@ -219,6 +224,13 @@ try:
             err_fh.flush()
             sys.stderr.write(msg)
             raise SystemExit(125)
+    # B24-35: Final monotonic deadline check before accepting completion!
+    if time.monotonic() > deadline:
+        msg = f"\n[issue64-timeout] stage={stage} exceeded {timeout:g}s deadline (groupQuiesced=True)\n"
+        err_fh.write(msg.encode("utf-8"))
+        err_fh.flush()
+        sys.stderr.write(msg)
+        raise SystemExit(124)
     raise SystemExit(proc.returncode if proc.returncode is not None else 1)
 except BaseException:
     if proc is not None and pgid is not None and (proc.poll() is None or _group_alive(pgid)):
@@ -547,9 +559,9 @@ elif matched_records:
         candidate_commit, chosen_name, candidate_provenance_sha256 = matched_records[0]
         candidate_provenance = f'verified-build-record:{chosen_name}'
 
-# B14-20 & B22-60: Bind BOTH structural inspection JSONs strictly to the final delivered valid.pdf
-# and recovery.pdf bytes AND validate the full typed inspector contract (pages >= 2, non-empty
-# internalLinks with strict boolean destinationVerified=True)!
+# B14-20, B22-60 & B24-36: Bind BOTH structural inspection JSONs strictly to the final delivered
+# valid.pdf and recovery.pdf bytes AND enforce the exact inspector contract (pages == 2,
+# len(internalLinks) == 1, page-2 -> page-2 link with strict boolean destinationVerified=True)!
 def validate_inspector_structure(struct: object, expected_pdf_sha: str, label: str) -> dict:
     if not isinstance(struct, dict):
         raise SystemExit(f'{label} structure JSON is not an object')
@@ -559,18 +571,23 @@ def validate_inspector_structure(struct: object, expected_pdf_sha: str, label: s
             f'{label}.pdf bytes changed after structural inspection (inspected={inspected_sha!r}, final={expected_pdf_sha!r})'
         )
     pages = struct.get('pages')
-    if type(pages) is not int or pages < 2:
-        raise SystemExit(f'{label} structure failed page-count contract (expected int >= 2, got {pages!r})')
+    if type(pages) is not int or pages != 2:
+        raise SystemExit(f'{label} structure failed page-count contract (expected exactly 2 pages, got {pages!r})')
     links = struct.get('internalLinks')
-    if not isinstance(links, list) or len(links) < 1:
-        raise SystemExit(f'{label} structure missing required internalLinks (got {links!r})')
-    for idx, link in enumerate(links):
-        if not isinstance(link, dict):
-            raise SystemExit(f'{label} internalLinks[{idx}] is not an object: {link!r}')
-        if link.get('destinationVerified') is not True:
-            raise SystemExit(
-                f'{label} internalLinks[{idx}] failed destinationVerified contract (got {link.get("destinationVerified")!r})'
-            )
+    if not isinstance(links, list) or len(links) != 1:
+        raise SystemExit(f'{label} structure must contain exactly 1 internal link (got {links!r})')
+    link = links[0]
+    if not isinstance(link, dict):
+        raise SystemExit(f'{label} internalLinks[0] is not an object: {link!r}')
+    if type(link.get('sourcePage')) is not int or link.get('sourcePage') != 2 or type(link.get('destinationPage')) is not int or link.get('destinationPage') != 2:
+        raise SystemExit(
+            f'{label} internalLinks[0] failed page-2 -> page-2 contract '
+            f'(got sourcePage={link.get("sourcePage")!r}, destinationPage={link.get("destinationPage")!r})'
+        )
+    if link.get('destinationVerified') is not True:
+        raise SystemExit(
+            f'{label} internalLinks[0] failed destinationVerified contract (got {link.get("destinationVerified")!r})'
+        )
     return struct
 
 valid_pdf_sha = digest(out / 'valid.pdf')

@@ -231,12 +231,22 @@ def build_manifest(
     shared_dmg_path = 'build/artifacts/FluxMarkdown.dmg'
     if preferred_dmg_path:
         dmg_path = preferred_dmg_path
+        if Path(dmg_path).name != 'FluxMarkdown.dmg':
+            sys.exit(
+                f'Refusing non-canonical DMG basename {Path(dmg_path).name!r} ({dmg_path}); '
+                'public release downloads, Sparkle appcast, and Homebrew cask require basename FluxMarkdown.dmg'
+            )
         if not Path(dmg_path).is_file() or Path(dmg_path).is_symlink():
             sys.exit(f'Required pinned DMG path missing or invalid: {dmg_path}')
     elif Path(versioned_dmg_path).is_file():
         dmg_path = versioned_dmg_path
     else:
         dmg_path = shared_dmg_path
+    if Path(dmg_path).name != 'FluxMarkdown.dmg':
+        sys.exit(
+            f'Refusing non-canonical DMG basename {Path(dmg_path).name!r} ({dmg_path}); '
+            'public release downloads require basename FluxMarkdown.dmg'
+        )
     notes_path = 'release_notes_tmp.md'
 
     # Read each artifact ONCE into memory and reuse its exact digest everywhere so concurrent
@@ -425,6 +435,7 @@ def main(argv=None) -> int:
         expected_manifest_sha = None
         expected_dmg_path = None
         expected_dmg_sha = None
+        repair_latest_alias = False
         i = 0
         while i < len(flag_args):
             tok = flag_args[i]
@@ -439,6 +450,9 @@ def main(argv=None) -> int:
                 i += 2
             elif tok == '--print-snapshot':
                 print_snapshot = True
+                i += 1
+            elif tok == '--repair-latest-alias':
+                repair_latest_alias = True
                 i += 1
             elif tok == '--expected-manifest-sha256' and i + 1 < len(flag_args):
                 expected_manifest_sha = flag_args[i + 1].strip().lower()
@@ -459,15 +473,15 @@ def main(argv=None) -> int:
                 sys.exit(
                     'Usage: release-manifest.py write|verify [--target-commit OID] [--history-commit OID] '
                     '[--portfile-commit OID] [--feed-base OID] [--print-snapshot] [--expected-manifest-sha256 SHA] '
-                    '[--expected-dmg-path PATH] [--expected-dmg-sha256 SHA] '
+                    '[--expected-dmg-path PATH] [--expected-dmg-sha256 SHA] [--repair-latest-alias] '
                     '| verify-history <tag-commit> [target-commit]'
                 )
-        return t_commit, pf_commit, feed_base, print_snapshot, expected_manifest_sha, expected_dmg_path, expected_dmg_sha
+        return t_commit, pf_commit, feed_base, print_snapshot, expected_manifest_sha, expected_dmg_path, expected_dmg_sha, repair_latest_alias
 
     if args and args[0] == 'write':
-        target_commit, portfile_commit, feed_base, print_snapshot, expected_manifest_sha, expected_dmg_path, expected_dmg_sha = parse_commit_flags(args[1:])
-        if feed_base is not None or print_snapshot or expected_manifest_sha is not None:
-            sys.exit('--feed-base, --print-snapshot, and --expected-manifest-sha256 are only valid with verify')
+        target_commit, portfile_commit, feed_base, print_snapshot, expected_manifest_sha, expected_dmg_path, expected_dmg_sha, repair_latest_alias = parse_commit_flags(args[1:])
+        if feed_base is not None or print_snapshot or expected_manifest_sha is not None or repair_latest_alias:
+            sys.exit('--feed-base, --print-snapshot, --expected-manifest-sha256, and --repair-latest-alias are only valid with verify')
         tag_commit = git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
         # B19-10: Whenever a commit-bound `portfile_commit` will be recorded in a newly written
         # manifest (from explicit `--portfile-commit` or `--target-commit`), guarantee it satisfies
@@ -542,8 +556,10 @@ def main(argv=None) -> int:
                 sys.exit(f'Refusing symlinked manifest record {versioned_record}')
             if latest_record.is_symlink():
                 sys.exit(f'Refusing symlinked manifest record {latest_record}')
+            frozen_versioned_bytes: bytes | None = None
             if versioned_record.is_file():
-                existing = json.loads(versioned_record.read_text(encoding='utf-8'))
+                frozen_versioned_bytes = versioned_record.read_bytes()
+                existing = json.loads(frozen_versioned_bytes.decode('utf-8'))
                 if existing != manifest:
                     sys.exit(
                         f'Existing {versioned_record} differs from newly built manifest; '
@@ -557,7 +573,7 @@ def main(argv=None) -> int:
                         'refusing to overwrite frozen release evidence'
                     )
             payload = json.dumps(manifest, indent=2, sort_keys=True) + '\n'
-            if not versioned_record.exists():
+            if frozen_versioned_bytes is None:
                 # Exclusive creation of new versioned manifest via temp + hard-link (O_EXCL semantics).
                 fd_tmp, tmp_name = tempfile.mkstemp(prefix='.release-manifest-', suffix='.tmp', dir=str(versioned_record.parent))
                 try:
@@ -567,8 +583,10 @@ def main(argv=None) -> int:
                         os.fsync(fh_tmp.fileno())
                     try:
                         os.link(tmp_name, versioned_record)
+                        frozen_versioned_bytes = payload.encode('utf-8')
                     except FileExistsError:
-                        existing = json.loads(versioned_record.read_text(encoding='utf-8'))
+                        frozen_versioned_bytes = versioned_record.read_bytes()
+                        existing = json.loads(frozen_versioned_bytes.decode('utf-8'))
                         if existing != manifest:
                             sys.exit(
                                 f'Existing {versioned_record} differs from newly built manifest; '
@@ -579,7 +597,9 @@ def main(argv=None) -> int:
                         os.unlink(tmp_name)
                     except OSError:
                         pass
-            _atomic_write_text(latest_record, payload)
+            # B24-13: Copy the EXACT frozen versioned manifest bytes to the latest alias so raw
+            # SHA-256 digests of versioned and latest records can NEVER diverge!
+            _atomic_write_text(latest_record, frozen_versioned_bytes.decode('utf-8'))
         finally:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)
@@ -587,7 +607,7 @@ def main(argv=None) -> int:
                 os.close(lock_fd)
         return 0
     if args and args[0] == 'verify':
-        target_commit, portfile_commit, feed_base, print_snapshot, expected_manifest_sha, expected_dmg_path, expected_dmg_sha = parse_commit_flags(args[1:])
+        target_commit, portfile_commit, feed_base, print_snapshot, expected_manifest_sha, expected_dmg_path, expected_dmg_sha, repair_latest_alias = parse_commit_flags(args[1:])
         if expected_dmg_path is not None or expected_dmg_sha is not None:
             sys.exit('--expected-dmg-path and --expected-dmg-sha256 are only valid with write')
         record = versioned_record if versioned_record.is_file() else latest_record
@@ -676,9 +696,37 @@ def main(argv=None) -> int:
         if stored != manifest:
             sys.exit('Prepared release changed: refusing publication')
         if versioned_record.is_file() and latest_record.is_file():
-            latest_stored = json.loads(latest_record.read_text(encoding='utf-8'))
-            if latest_stored.get('version') == version and latest_stored != manifest:
-                sys.exit('Shared release-manifest.json disagrees with versioned manifest')
+            if latest_record.is_symlink():
+                sys.exit(f'Refusing symlinked manifest record {latest_record}')
+            latest_raw_bytes = latest_record.read_bytes()
+            latest_stored = json.loads(latest_raw_bytes.decode('utf-8'))
+            if latest_stored.get('version') == version:
+                if latest_stored != manifest:
+                    sys.exit('Shared release-manifest.json disagrees with versioned manifest')
+                if latest_raw_bytes != raw_record_bytes:
+                    if repair_latest_alias:
+                        # B24-13: Explicit alias repair copies exact frozen versioned bytes under lock
+                        # while preserving versioned_record untouched!
+                        import fcntl
+                        lock_path = versioned_record.parent / '.release-manifest.lock'
+                        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                            locked_versioned_bytes = versioned_record.read_bytes()
+                            if locked_versioned_bytes != raw_record_bytes:
+                                sys.exit(f'Frozen manifest {versioned_record} changed during alias repair')
+                            _atomic_write_text(latest_record, locked_versioned_bytes.decode('utf-8'))
+                        finally:
+                            try:
+                                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                            finally:
+                                os.close(lock_fd)
+                    else:
+                        sys.exit(
+                            f'Shared {latest_record} raw bytes differ from frozen {versioned_record} '
+                            '(different JSON formatting produces conflicting manifest SHA-256 digests). '
+                            'Re-run with --repair-latest-alias to copy the exact frozen versioned bytes.'
+                        )
         if print_snapshot:
             print(json.dumps({
                 'manifest_path': str(record),

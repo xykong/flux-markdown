@@ -1,4 +1,6 @@
 """Verify mathematical image suppression against a functioning local image server."""
+from __future__ import annotations
+
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -63,6 +65,12 @@ class MathResourceObservationServer(ThreadingHTTPServer):
                 self.in_flight -= 1
                 if self.in_flight == 0:
                     self.in_flight_idle.notify_all()
+
+    def handle_error(self, request, client_address):
+        # B24-30: Any unexpected handler exception at the server boundary MUST mark the
+        # HTTP observation incomplete so a failed header/body read can NEVER certify zero requests!
+        _, exc, _ = sys.exc_info()
+        self.mark_incomplete(f'Unhandled HTTP handler exception: {type(exc).__name__ if exc else "unknown"}: {exc}')
 
     def mark_incomplete(self, reason: str) -> None:
         with self.requests_lock:
@@ -145,18 +153,45 @@ class _MathResourceHandler(BaseHTTPRequestHandler):
                 self.server.request_records.append({'method': '<PARTIAL>', 'path': '', 'incomplete': True})
             self.server.mark_incomplete('Connection closed with partial HTTP request line')
             return
+        # B24-30: Parse and capture the raw request-line method/path BEFORE header reads so an
+        # interrupted header read (e.g. ConnectionResetError) or blank line NEVER drops evidence
+        # or raises an unhandled unset-attribute exception!
+        decoded_reqline = self.raw_requestline.decode('iso-8859-1', errors='replace').rstrip('\r\n')
+        if not decoded_reqline.strip():
+            self.close_connection = True
+            with self.server.requests_lock:
+                self.server.request_records.append({'method': '<BLANK>', 'path': '', 'incomplete': True})
+            self.server.mark_incomplete('Empty/blank HTTP request line')
+            return
+        req_tokens = decoded_reqline.split()
+        observed_method = req_tokens[0] if len(req_tokens) >= 1 else '<INVALID>'
+        observed_path = req_tokens[1] if len(req_tokens) >= 2 else ''
         try:
             parsed = self.parse_request()
         except (socket.timeout, TimeoutError):
             self.close_connection = True
             with self.server.requests_lock:
-                self.server.request_records.append({'method': '<TIMEOUT>', 'path': str(getattr(self, 'path', '') or ''), 'incomplete': True})
-            self.server.mark_incomplete('Timed out reading HTTP request headers')
+                self.server.request_records.append({'method': observed_method, 'path': observed_path, 'incomplete': True})
+            self.server.mark_incomplete(f'Timed out reading HTTP request headers for {observed_method} {observed_path}')
+            return
+        except OSError as exc:
+            self.close_connection = True
+            with self.server.requests_lock:
+                self.server.request_records.append({'method': observed_method, 'path': observed_path, 'incomplete': True})
+            self.server.mark_incomplete(f'Socket error reading HTTP request headers for {observed_method} {observed_path}: {exc}')
+            return
+        except Exception as exc:
+            self.close_connection = True
+            with self.server.requests_lock:
+                self.server.request_records.append({'method': observed_method, 'path': observed_path, 'incomplete': True})
+            self.server.mark_incomplete(f'Unexpected error parsing HTTP request {observed_method} {observed_path}: {exc}')
             return
         if not parsed:
+            cmd = str(getattr(self, 'command', None) or observed_method or '<INVALID>')
+            pth = str(getattr(self, 'path', None) or observed_path or '')
             with self.server.requests_lock:
-                self.server.request_records.append({'method': self.command or '<INVALID>', 'path': self.path or '', 'incomplete': True})
-            self.server.mark_incomplete(f'Invalid HTTP request ({self.command or "<INVALID>"})')
+                self.server.request_records.append({'method': cmd, 'path': pth, 'incomplete': True})
+            self.server.mark_incomplete(f'Invalid HTTP request ({cmd} {pth})')
             return
         with self.server.requests_lock:
             self.server.request_records.append({'method': str(self.command or ''), 'path': str(self.path or '')})
@@ -164,8 +199,12 @@ class _MathResourceHandler(BaseHTTPRequestHandler):
         if not hasattr(self, mname):
             self.send_error(501, f'Unsupported method ({self.command!r})')
             return
-        getattr(self, mname)()
-        self.wfile.flush()
+        try:
+            getattr(self, mname)()
+            self.wfile.flush()
+        except OSError as exc:
+            self.close_connection = True
+            self.server.mark_incomplete(f'Socket error writing HTTP response for {self.command} {self.path}: {exc}')
 
     def _serve_svg(self, include_body: bool):
         body = b'<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>'
@@ -205,53 +244,164 @@ def _group_alive(pgid: int) -> bool:
         return False
 
 
-def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, str]:
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    pgid = proc.pid
+class _ProbeInterrupted(BaseException):
+    def __init__(self, signum: int):
+        super().__init__(f'Interrupted by signal {signum}')
+        self.signum = signum
+
+
+def _quiesce_probe_group(proc: subprocess.Popen, pgid: int) -> bool:
+    """B24-31 & B24-33: Terminate and reap an entire probe process group with bounded TERM -> KILL
+    waits and return True ONLY when both leader AND group are confirmed quiescent."""
     try:
-        stdout, stderr = proc.communicate(timeout=timeout_sec)
-        rc = proc.returncode
-    except subprocess.TimeoutExpired:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        pass
+    td = time.monotonic() + 1.5
+    while time.monotonic() < td and (proc.poll() is None or _group_alive(pgid)):
+        time.sleep(0.02)
+    if proc.poll() is None or _group_alive(pgid):
         try:
-            os.killpg(pgid, signal.SIGTERM)
+            os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-        td = time.monotonic() + 1.5
-        while time.monotonic() < td and (proc.poll() is None or _group_alive(pgid)):
+        except OSError:
+            pass
+        kd = time.monotonic() + 2.0
+        while time.monotonic() < kd and (proc.poll() is None or _group_alive(pgid)):
             time.sleep(0.02)
-        if proc.poll() is None or _group_alive(pgid):
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            kd = time.monotonic() + 2.0
-            while time.monotonic() < kd and (proc.poll() is None or _group_alive(pgid)):
-                time.sleep(0.02)
+    if proc.poll() is None:
         try:
-            stdout, stderr = proc.communicate(timeout=0.5)
+            proc.wait(timeout=0.2)
         except subprocess.TimeoutExpired:
-            stdout, stderr = '', 'probe timed out and could not be reaped\n'
-        return 124, stdout or '', stderr or ''
-    if _group_alive(pgid):
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
             pass
-        td = time.monotonic() + 1.0
-        while time.monotonic() < td and _group_alive(pgid):
-            time.sleep(0.02)
-        if _group_alive(pgid):
+    return proc.poll() is not None and not _group_alive(pgid)
+
+
+def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, str]:
+    """B24-31 & B24-33: Run probe in its own session with unified cleanup on timeout, signal
+    interruption, or surviving descendants after leader exit. Returns:
+      - leader exit code ONLY on clean completion with confirmed empty group
+      - 124 on reaped timeout
+      - 125 on forced descendant cleanup OR unresolved surviving process group
+      - 128+sig on cleanly quiesced signal interruption."""
+    prev_handlers: dict[int, object] = {}
+    interrupted_sig: int | None = None
+    in_critical_launch = False
+
+    def _on_sig(signum, _frame):
+        nonlocal interrupted_sig
+        interrupted_sig = signum
+        if not in_critical_launch:
+            raise _ProbeInterrupted(signum)
+
+    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        try:
+            prev_handlers[sig] = signal.getsignal(sig)
+            signal.signal(sig, _on_sig)
+        except (ValueError, OSError):
+            pass
+
+    proc: subprocess.Popen | None = None
+    pgid: int | None = None
+    try:
+        deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        in_critical_launch = True
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        pgid = proc.pid
+        in_critical_launch = False
+        if interrupted_sig is not None:
+            raise _ProbeInterrupted(interrupted_sig)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            quiesced = _quiesce_probe_group(proc, pgid)
+            return (124 if quiesced else 125), '', 'probe deadline expired during launch\n'
+        try:
+            stdout, stderr = proc.communicate(timeout=rem)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            quiesced = _quiesce_probe_group(proc, pgid)
             try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
+                stdout, stderr = proc.communicate(timeout=0.2) if quiesced else ('', '')
+            except subprocess.TimeoutExpired:
+                stdout, stderr = '', ''
+            if not quiesced:
+                stderr = (stderr or '') + '\nprobe timed out and process group remained unresolved\n'
+                return 125, stdout or '', stderr
+            return 124, stdout or '', stderr or ''
+        if time.monotonic() > deadline:
+            quiesced = _quiesce_probe_group(proc, pgid) if _group_alive(pgid) else True
+            return (124 if quiesced else 125), stdout or '', (stderr or '') + '\nprobe completed after deadline\n'
+        if _group_alive(pgid):
+            grace_dl = time.monotonic() + 0.15
+            while _group_alive(pgid) and time.monotonic() < grace_dl:
+                time.sleep(0.02)
+            if _group_alive(pgid):
+                quiesced = _quiesce_probe_group(proc, pgid)
+                note = (
+                    'probe leader exited while surviving descendants required forced cleanup'
+                    if quiesced
+                    else 'probe leader exited while surviving descendants remained unresolved'
+                )
+                return 125, stdout or '', (stderr or '') + f'\n{note}\n'
+        return rc, stdout or '', stderr or ''
+    except _ProbeInterrupted as exc:
+        if proc is not None and pgid is not None:
+            quiesced = _quiesce_probe_group(proc, pgid)
+            if not quiesced:
+                return 125, '', f'probe interrupted by signal {exc.signum} and group remained unresolved\n'
+        return 128 + exc.signum, '', f'probe interrupted by signal {exc.signum}\n'
+    except BaseException:
+        if proc is not None and pgid is not None and (proc.poll() is None or _group_alive(pgid)):
+            _quiesce_probe_group(proc, pgid)
+        raise
+    finally:
+        for sig, h in prev_handlers.items():
+            try:
+                signal.signal(sig, h)
+            except (ValueError, OSError):
                 pass
-    return rc, stdout, stderr
+
+
+def validate_probe_outputs(control_raw: str, math_raw: str) -> tuple[dict, dict]:
+    """B24-32: Strictly validate BOTH control-result.json and math-result.json payloads so an
+    empty `{}` or missing case/recovery flag can NEVER pass as a complete HTTP boundary proof!"""
+    try:
+        control_obj = json.loads(control_raw)
+    except Exception as exc:
+        raise ValueError(f'Control probe output is not valid JSON: {exc}') from exc
+    if not isinstance(control_obj, dict) or control_obj.get('loaded') is not True:
+        raise ValueError(f'Control probe did not confirm loaded=true: {control_obj!r}')
+
+    try:
+        math_obj = json.loads(math_raw)
+    except Exception as exc:
+        raise ValueError(f'Math resource probe output is not valid JSON: {exc}') from exc
+    if not isinstance(math_obj, dict):
+        raise ValueError(f'Math resource probe output is not a JSON object: {math_obj!r}')
+    if math_obj.get('recovered') is not True:
+        raise ValueError(f'Math resource probe did not confirm recovered=true: {math_obj!r}')
+    cases = math_obj.get('cases')
+    if not isinstance(cases, list) or len(cases) != 3:
+        raise ValueError(f'Math resource probe must return exactly 3 case records (got {cases!r})')
+    required_flags = ('sourcePreserved', 'followingFormulaRendered', 'exportRejected', 'feedbackTriggerPresent')
+    for idx, case in enumerate(cases):
+        if not isinstance(case, dict):
+            raise ValueError(f'Math resource probe cases[{idx}] is not an object: {case!r}')
+        for flag in required_flags:
+            if case.get(flag) is not True:
+                raise ValueError(
+                    f'Math resource probe cases[{idx}] failed invariant {flag}=true (got {case.get(flag)!r})'
+                )
+    return control_obj, math_obj
 
 
 def evaluate_observation(
@@ -305,10 +455,31 @@ def main(argv: list[str]) -> int:
             (out / (name + '-result.json')).write_text(stdout)
             (out / (name + '.log')).write_text(stderr)
             if rc != 0:
-                raise SystemExit(f'HTTP math resource probe failed for {name} (exit {rc}): {out}')
+                (out / 'report.json').write_text(
+                    json.dumps(
+                        {
+                            'complete': False,
+                            'failedStage': name,
+                            'exitCode': rc,
+                            'transport': 'HTTP on 127.0.0.1 only',
+                        },
+                        indent=2,
+                    ) + '\n'
+                )
+                sys.stderr.write(f'HTTP math resource probe failed for {name} (exit {rc}): {out}\n')
+                return rc if rc in (124, 125) or rc > 128 else 1
 
         ok, snapshot, errors = evaluate_observation(server, drain_timeout=5.0)
         (out / 'requests.json').write_text(json.dumps(snapshot, indent=2) + '\n')
+        try:
+            _, validated_math = validate_probe_outputs(
+                (out / 'control-result.json').read_text(encoding='utf-8'),
+                (out / 'math-result.json').read_text(encoding='utf-8'),
+            )
+        except ValueError as val_exc:
+            ok = False
+            errors = list(errors) + [str(val_exc)]
+            validated_math = None
         if not ok:
             (out / 'report.json').write_text(
                 json.dumps(
@@ -334,7 +505,7 @@ def main(argv: list[str]) -> int:
                     'mathematicalImageRequests': 0,
                     'totalObservedRequests': len(snapshot),
                     'requestLog': snapshot,
-                    'mathCases': json.loads((out / 'math-result.json').read_text()),
+                    'mathCases': validated_math,
                     'transport': 'HTTP on 127.0.0.1 only',
                 },
                 indent=2,

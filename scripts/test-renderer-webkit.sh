@@ -98,7 +98,12 @@ run_bounded_group() {
     ' -- "$budget_sec" "$@"
 }
 
-swiftc Tests/Support/TestWindowPolicy.swift Tests/TestWindowPolicy/main.swift -o "$PROBE_DIR/window-policy"
+COMPILE_TIMEOUT="${FLUX_WEBKIT_COMPILE_TIMEOUT_SECONDS:-120}"
+SWIFTC_BIN="${FLUX_SWIFTC_BIN:-swiftc}"
+
+# B24-34: Supervise BOTH swiftc compilation invocations under bounded process-group deadlines
+# so a stalled compiler never hangs Issue 64 or CI indefinitely!
+run_bounded_group "$COMPILE_TIMEOUT" "$SWIFTC_BIN" Tests/Support/TestWindowPolicy.swift Tests/TestWindowPolicy/main.swift -o "$PROBE_DIR/window-policy"
 run_bounded_group 30 "$PROBE_DIR/window-policy"
-swiftc Tests/Support/TestWindowPolicy.swift Sources/Shared/RendererBundleSchemeHandler.swift Sources/Shared/RendererBridgePolicy.swift Sources/Shared/RendererExportPreparation.swift Sources/Shared/BlockCopyBridge.swift Sources/Shared/DiagramRasterizer.swift Sources/Shared/LocalSchemeHandler.swift Sources/Shared/HTMLEntitiesTable.swift Sources/Shared/MarkdownImageDataCollector.swift Sources/Shared/BoundedFileReader.swift Tests/RendererIntegration/main.swift -o "$PROBE_DIR/probe"
+run_bounded_group "$COMPILE_TIMEOUT" "$SWIFTC_BIN" Tests/Support/TestWindowPolicy.swift Sources/Shared/RendererBundleSchemeHandler.swift Sources/Shared/RendererBridgePolicy.swift Sources/Shared/RendererExportPreparation.swift Sources/Shared/BlockCopyBridge.swift Sources/Shared/DiagramRasterizer.swift Sources/Shared/LocalSchemeHandler.swift Sources/Shared/HTMLEntitiesTable.swift Sources/Shared/MarkdownImageDataCollector.swift Sources/Shared/BoundedFileReader.swift Tests/RendererIntegration/main.swift -o "$PROBE_DIR/probe"
 run_bounded_group "$OUTER_TIMEOUT" "$PROBE_DIR/probe" "${1:-$PWD/web-renderer/dist}" "$PROBE_DIR"

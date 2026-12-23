@@ -3,14 +3,20 @@
 set -euo pipefail
 
 FEED_ONLY=0
+FINALIZE_HOMEBREW_VERSION=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --feed-only)
             FEED_ONLY=1
             shift
             ;;
+        --finalize-homebrew)
+            [ "$#" -ge 2 ] || { echo "❌ Missing version argument for --finalize-homebrew" >&2; exit 1; }
+            FINALIZE_HOMEBREW_VERSION="$2"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: scripts/publish-release.sh [--feed-only]" >&2
+            echo "Usage: scripts/publish-release.sh [--feed-only | --finalize-homebrew VERSION]" >&2
             exit 0
             ;;
         *)
@@ -23,6 +29,118 @@ done
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/release-repo-guard.sh
 source "$SCRIPT_DIR/release-repo-guard.sh"
+
+# B24-18: Guarded checkpoint finalization for manual Homebrew tap completion (--resume-manual).
+# Consumes a version- and manifest-digest-bound remote verification receipt under the release lock
+# so the published version's checkpoint & status advance from pending-manual-commit -> complete!
+if [ -n "$FINALIZE_HOMEBREW_VERSION" ]; then
+    REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+    cd "$REPO_ROOT"
+    if ! [[ "$FINALIZE_HOMEBREW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "❌ Invalid version for --finalize-homebrew: '$FINALIZE_HOMEBREW_VERSION'" >&2
+        exit 1
+    fi
+    acquire_release_operation_lock "xykong/flux-markdown" "$FINALIZE_HOMEBREW_VERSION"
+    trap 'release_release_operation_lock' EXIT
+    python3 - "$REPO_ROOT/build/artifacts" "$FINALIZE_HOMEBREW_VERSION" <<'PY_FINALIZE_HB'
+import hashlib, json, os, re, sys, tempfile
+from pathlib import Path
+
+art_dir, ver = Path(sys.argv[1]), sys.argv[2]
+mf_path = art_dir / f"release-manifest-v{ver}.json"
+if not mf_path.is_file() or mf_path.is_symlink():
+    latest_mf = art_dir / "release-manifest.json"
+    if latest_mf.is_file() and not latest_mf.is_symlink():
+        mf_path = latest_mf
+    else:
+        sys.exit(f"❌ Missing release manifest for v{ver} under {art_dir}; refusing Homebrew checkpoint finalization.")
+mf_bytes = mf_path.read_bytes()
+mf_sha = hashlib.sha256(mf_bytes).hexdigest()
+mf = json.loads(mf_bytes.decode("utf-8"))
+if not isinstance(mf, dict) or mf.get("version") != ver:
+    sys.exit(f"❌ Release manifest {mf_path} does not match v{ver}.")
+sha_map = mf.get("sha256") or {}
+dmg_key = mf.get("dmg_path") or next((k for k in sha_map if k.endswith(".dmg")), "")
+manifest_dmg_sha = sha_map.get(dmg_key, "")
+
+receipt_path = art_dir / f"homebrew-verified-v{ver}.json"
+if not receipt_path.is_file() or receipt_path.is_symlink():
+    sys.exit(f"❌ Missing verified Homebrew completion receipt {receipt_path}; run update-homebrew-cask.sh --resume-manual {ver} first.")
+receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+if not isinstance(receipt, dict) or receipt.get("version") != ver:
+    sys.exit(f"❌ Homebrew completion receipt {receipt_path} version mismatch.")
+if receipt.get("manifest_sha256") and receipt.get("manifest_sha256") != mf_sha:
+    sys.exit(f"❌ Homebrew completion receipt manifest_sha256 ({receipt.get('manifest_sha256')}) disagrees with {mf_path} ({mf_sha}).")
+if manifest_dmg_sha and receipt.get("dmg_sha256") != manifest_dmg_sha:
+    sys.exit(f"❌ Homebrew completion receipt dmg_sha256 ({receipt.get('dmg_sha256')}) disagrees with manifest ({manifest_dmg_sha}).")
+for field, pat in (
+    ("remote_master_oid", r"[0-9a-f]{40}"),
+    ("rendered_tap_sha256", r"[0-9a-f]{64}"),
+    ("rendered_official_sha256", r"[0-9a-f]{64}"),
+):
+    val = receipt.get(field)
+    if not (isinstance(val, str) and re.fullmatch(pat, val)):
+        sys.exit(f"❌ Homebrew completion receipt {receipt_path} has invalid {field!r}.")
+
+cp_path = art_dir / f"publication-checkpoint-v{ver}.json"
+if not cp_path.is_file() or cp_path.is_symlink():
+    sys.exit(f"❌ Missing publication checkpoint {cp_path} for v{ver}.")
+cp = json.loads(cp_path.read_text(encoding="utf-8"))
+if not isinstance(cp, dict) or cp.get("version") != ver or cp.get("manifest_sha256") != mf_sha:
+    sys.exit(f"❌ Publication checkpoint {cp_path} does not match manifest {mf_sha[:12]} for v{ver}.")
+if cp.get("github") != "complete" or cp.get("sparkle") != "complete":
+    sys.exit(f"❌ Cannot mark Homebrew complete for v{ver} while github={cp.get('github')!r} sparkle={cp.get('sparkle')!r}.")
+
+cp["homebrew"] = "complete"
+cp_payload = json.dumps(cp, indent=2, sort_keys=True) + "\n"
+fd, tmp = tempfile.mkstemp(prefix=".pub-cp-", suffix=".tmp", dir=str(art_dir))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(cp_payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, cp_path)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+
+status_line = f"github={cp['github']} sparkle={cp['sparkle']} homebrew=complete (v{ver})\n"
+for st_path in (art_dir / f"publication-status-v{ver}.txt",):
+    sfd, stmp = tempfile.mkstemp(prefix=".status-", suffix=".tmp", dir=str(art_dir))
+    try:
+        with os.fdopen(sfd, "w", encoding="utf-8") as sfh:
+            sfh.write(status_line)
+            sfh.flush()
+            os.fsync(sfh.fileno())
+        os.replace(stmp, st_path)
+    except BaseException:
+        try:
+            os.unlink(stmp)
+        except OSError:
+            pass
+        raise
+latest_status = art_dir / "publication-status.txt"
+if latest_status.is_file() and f"(v{ver}" in latest_status.read_text(encoding="utf-8", errors="replace"):
+    sfd, stmp = tempfile.mkstemp(prefix=".status-", suffix=".tmp", dir=str(art_dir))
+    try:
+        with os.fdopen(sfd, "w", encoding="utf-8") as sfh:
+            sfh.write(status_line)
+            sfh.flush()
+            os.fsync(sfh.fileno())
+        os.replace(stmp, latest_status)
+    except BaseException:
+        try:
+            os.unlink(stmp)
+        except OSError:
+            pass
+        raise
+print(f"✅ Finalized publication checkpoint for v{ver}: github=complete sparkle=complete homebrew=complete (remote tap {receipt['remote_master_oid'][:12]}).")
+PY_FINALIZE_HB
+    exit 0
+fi
 
 mkdir -p build/artifacts
 STATE_FILE="build/artifacts/publication-status.txt"
@@ -457,6 +575,12 @@ print(f"FROZEN_NOTES_SHA256={shlex.quote(sha[notes])}")
 PY
 )
 eval "$MANIFEST_EXPORTS"
+# B24-02: Enforce canonical public DMG asset basename `FluxMarkdown.dmg` BEFORE creating any
+# GitHub draft or uploading assets so the published asset URL matches Sparkle appcast & Homebrew!
+if [ "$(basename "$DMG_PATH")" != "FluxMarkdown.dmg" ]; then
+    echo "❌ Refusing publication: manifest binds DMG basename '$(basename "$DMG_PATH")' ($DMG_PATH), but public download URLs, Sparkle appcast, and Homebrew cask require 'FluxMarkdown.dmg'." >&2
+    exit 1
+fi
 load_existing_checkpoint "$MANIFEST_SHA256"
 
 verify_pinned_manifest_snapshot() {
@@ -1092,9 +1216,15 @@ GITHUB_CHANNEL_STATUS="complete"
 record "github=complete sparkle=pending homebrew=pending (v$NEW_FULL_VERSION)" 1
 
 STAGE=sparkle
-# B22-25: Re-verify the exact GitHub-downloaded DMG bytes against FROZEN_DMG_SHA256,
-# EXPECTED_DMG_LENGTH, and FROZEN_ED_SIGNATURE + TAG_EXPECTED_SPARKLE_KEY BEFORE committing/pushing!
-DOWNLOADED_DMG_FILE="$VERIFY_DIR/$(basename "$DMG_PATH")"
+# B22-25 & B24-02: Re-verify the exact GitHub-downloaded canonical `FluxMarkdown.dmg` bytes
+# (matching EXPECTED_ENCLOSURE_URL's basename) against FROZEN_DMG_SHA256, EXPECTED_DMG_LENGTH,
+# and FROZEN_ED_SIGNATURE + TAG_EXPECTED_SPARKLE_KEY BEFORE committing/pushing!
+ENCLOSURE_ASSET_NAME=$(basename "${EXPECTED_ENCLOSURE_URL%%\?*}")
+if [ "$ENCLOSURE_ASSET_NAME" != "FluxMarkdown.dmg" ] || [ "$(basename "$PRIVATE_DMG_SNAPSHOT")" != "$ENCLOSURE_ASSET_NAME" ]; then
+    echo "❌ Enclosure asset basename ($ENCLOSURE_ASSET_NAME) disagrees with published DMG snapshot ($(basename "$PRIVATE_DMG_SNAPSHOT")); refusing Sparkle publication." >&2
+    exit 1
+fi
+DOWNLOADED_DMG_FILE="$VERIFY_DIR/$ENCLOSURE_ASSET_NAME"
 if [ ! -f "$DOWNLOADED_DMG_FILE" ]; then
     echo "❌ Verified GitHub-downloaded DMG missing at $DOWNLOADED_DMG_FILE; refusing Sparkle publication." >&2
     exit 1

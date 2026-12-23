@@ -1093,14 +1093,14 @@ const watch = require({str(ROOT / 'scripts/feishu-upstream-watch.cjs')!r});
             (root / 'output/pdf/issue64-review/candidate.pdf').write_bytes(cand_a)
             ev_a = {
                 'candidatePDFSha256': cand_a_sha,
-                'structure': {'pdfSha256': cand_a_sha},
+                'structure': {'pdfSha256': cand_a_sha, 'pages': 2, 'internalLinks': [{'sourcePage': 2, 'destinationPage': 2, 'destinationVerified': True}]},
                 'executableSha256': 'a' * 64,
                 'candidateCommit': 'b' * 40,
                 'candidateProvenance': 'verified-build-record:build.json',
                 'runnerCommit': 'c' * 40,
                 'signatureVerified': True,
                 'invalidExport': {'exitCode': 1, 'outputCreated': False, 'reason': 'mathematics-blocker-prepare-export', 'stage': 'prepare-export'},
-                'recoveryExport': {'pdfSha256': 'd' * 64, 'structure': {'pdfSha256': 'd' * 64}},
+                'recoveryExport': {'pdfSha256': 'd' * 64, 'structure': {'pdfSha256': 'd' * 64, 'pages': 2, 'internalLinks': [{'sourcePage': 2, 'destinationPage': 2, 'destinationVerified': True}]}},
                 'assetClosure': {'ok': True},
             }
             (root / 'output/pdf/issue64-review/app-export-evidence.json').write_text(json.dumps(ev_a), encoding='utf-8')

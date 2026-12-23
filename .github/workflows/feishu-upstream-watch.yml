@@ -164,11 +164,12 @@ jobs:
         with:
           script: |
             await require(`${process.env.GITHUB_WORKSPACE}/scripts/feishu-upstream-watch.cjs`).runDeliver({ core });
-      # Persist committed cursor (or baseline/migrated/idle-refresh/resolved state) after delivery succeeds,
-      # baseline init, v1 migration, or periodic idle-refresh renewal (B16-10, B16-11).
+      # Persist committed cursor (or baseline/migrated/idle-refresh/inconsistency-update/resolved state)
+      # after delivery succeeds, baseline init, v1 migration, digest migration, inconsistency observation/clearance,
+      # or periodic renewal (B16-10, B16-11, B24-23).
       - id: save-committed
         name: Persist committed upstream cursor
-        if: steps.prepare.outputs.state_status != 'connection-test-only' && ((steps.prepare.outputs.has_pending == 'true' && steps.deliver.outcome == 'success') || (steps.prepare.outputs.has_pending == 'false' && (steps.prepare.outputs.state_status == 'baseline-initialized' || steps.prepare.outputs.state_status == 'migrated-v1' || steps.prepare.outputs.state_status == 'migrated-digests' || steps.prepare.outputs.state_status == 'idle-refresh')) || (github.event.inputs.resolve_pending && github.event.inputs.resolve_pending != 'none' && steps.prepare.outcome == 'success' && (steps.prepare.outputs.has_pending != 'true' || steps.deliver.outcome == 'success')))
+        if: steps.prepare.outputs.state_status != 'connection-test-only' && ((steps.prepare.outputs.has_pending == 'true' && steps.deliver.outcome == 'success') || (steps.prepare.outputs.has_pending == 'false' && (steps.prepare.outputs.state_status == 'baseline-initialized' || steps.prepare.outputs.state_status == 'migrated-v1' || steps.prepare.outputs.state_status == 'migrated-digests' || steps.prepare.outputs.state_status == 'idle-refresh' || steps.prepare.outputs.state_status == 'inconsistency-cleared' || (steps.prepare.outputs.state_status == 'inconsistent-regression' && steps.prepare.outputs.state_persisted == 'true'))) || (github.event.inputs.resolve_pending && github.event.inputs.resolve_pending != 'none' && steps.prepare.outcome == 'success' && (steps.prepare.outputs.has_pending != 'true' || steps.deliver.outcome == 'success')))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .upstream-watch/state.json

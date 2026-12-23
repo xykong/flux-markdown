@@ -221,6 +221,36 @@ def _atomic_write_text(dest: Path, text: str) -> None:
         raise
 
 
+def _canon_path(p: Path) -> str:
+    parent_real = os.path.realpath(str(p.parent if str(p.parent) else "."))
+    cand = os.path.join(parent_real, p.name)
+    return os.path.realpath(cand) if os.path.lexists(cand) else os.path.normpath(cand)
+
+
+def _paths_collide(p1: Path, p2: Path) -> bool:
+    c1, c2 = _canon_path(p1), _canon_path(p2)
+    if c1 == c2:
+        return True
+    return os.path.dirname(c1) == os.path.dirname(c2) and os.path.basename(c1).casefold() == os.path.basename(c2).casefold()
+
+
+def validate_distinct_io_paths(files: list[Path], output_path: Path | None, bundle_output_path: Path | None) -> None:
+    """B24-40: Reject overlapping summary/bundle outputs or outputs aliasing any input file BEFORE
+    reading or writing anything so summary writes can never overwrite raw case evidence!"""
+    if output_path is not None and bundle_output_path is not None and _paths_collide(output_path, bundle_output_path):
+        raise ValueError(
+            f'Refusing overlapping --output ({output_path}) and --bundle-output ({bundle_output_path}) destinations'
+        )
+    for label, out_p in (('--output', output_path), ('--bundle-output', bundle_output_path)):
+        if out_p is None:
+            continue
+        for fp in files:
+            if _paths_collide(out_p, fp):
+                raise ValueError(
+                    f'Refusing {label} ({out_p}) because it overlaps input evidence file ({fp})'
+                )
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_args = list(sys.argv[1:] if argv is None else argv)
     output_path: Path | None = None
@@ -245,6 +275,10 @@ def main(argv: list[str] | None = None) -> int:
     if not positional:
         sys.exit("Usage: verify-math-layout-matrix.py [--output SUMMARY_JSON] [--bundle-output BUNDLE_JSON] <layout-json-or-dir> [...]")
     files = collect_case_files(positional)
+    try:
+        validate_distinct_io_paths(files, output_path, bundle_output_path)
+    except ValueError as exc:
+        sys.exit(str(exc))
     cases: list[dict] = []
     for fp in files:
         data = json.loads(

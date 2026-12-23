@@ -204,13 +204,23 @@ def _terminate_and_reap_group(proc: subprocess.Popen, *, restore_handlers: bool 
                 signal.signal(sig, h)
 
 
-def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stderr: bool = False) -> tuple[int, str, str]:
+class _PreLaunchDeadlineExpired(Exception):
+    """B24-07: Distinct pre-launch deadline sentinel that can never collide with child exit code 126."""
+
+
+def run_bounded(
+    argv: list[str],
+    *,
+    capture_stdout: bool = True,
+    stream_to_stderr: bool = False,
+    raise_on_prelaunch: bool = False,
+) -> tuple[int, str, str]:
     global _defer_signals, _deferred_sig
     rem = remaining_budget()
     if rem <= 0:
-        # B23-12: Return distinct status 126 when deadline expired BEFORE Popen starts so callers
-        # know zero subprocess was spawned (and can safely retire pre-launch dispatch intent!).
-        return 126, '', 'shared remote release build deadline exceeded before launch'
+        if raise_on_prelaunch:
+            raise _PreLaunchDeadlineExpired('shared remote release build deadline exceeded before launch')
+        return 124, '', 'shared remote release build deadline exceeded before launch'
     stdout_target = subprocess.PIPE if capture_stdout else (sys.stderr if stream_to_stderr else subprocess.DEVNULL)
     stderr_target = subprocess.PIPE if capture_stdout else sys.stderr
     # B19-18, B22-18, B23-13: Reset _deferred_sig BEFORE enabling deferral, recompute remaining
@@ -387,29 +397,31 @@ def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
     return 'transient-error', None, f'Unrecognized run status {status!r} for run {run_id}'
 
 
-# B18-08: Run GitHub repository access preflight UNDER the shared monotonic deadline!
-rc, actual_repo_out, err = run_bounded(['gh', 'api', f'repos/{target_repo}', '--jq', '.full_name'])
-if rc == 124:
-    sys.stderr.write(f'❌ Timed out verifying GitHub repository access for {target_repo} after {timeout_total:.1f}s.\n')
-    raise SystemExit(124)
-if rc != 0:
-    sys.stderr.write(f'❌ Error: Cannot access GitHub repository {target_repo} (refusing to infer missing releases from auth/repo errors):\n')
-    if err:
-        sys.stderr.write(err)
-    raise SystemExit(1)
-actual_repo = actual_repo_out.strip()
-if actual_repo.lower() != target_repo.lower():
-    sys.stderr.write(f"❌ Error: GitHub API resolved repository '{actual_repo}', expected '{target_repo}'.\n")
-    raise SystemExit(1)
-rc, _, err = run_bounded(['gh', 'api', f'repos/{target_repo}/releases?per_page=1'])
-if rc == 124:
-    sys.stderr.write(f'❌ Timed out reading GitHub releases inventory for {target_repo} after {timeout_total:.1f}s.\n')
-    raise SystemExit(124)
-if rc != 0:
-    sys.stderr.write(f'❌ Error: Cannot read GitHub releases inventory for {target_repo}:\n')
-    if err:
-        sys.stderr.write(err)
-    raise SystemExit(1)
+# B24-08: Defer GitHub repository access preflight until INSIDE `_run_remote_build()` under the run
+# lock and AFTER offline promotion sidecar recovery completes!
+def _preflight_github_repo_access() -> None:
+    rc, actual_repo_out, err = run_bounded(['gh', 'api', f'repos/{target_repo}', '--jq', '.full_name'])
+    if rc == 124:
+        sys.stderr.write(f'❌ Timed out verifying GitHub repository access for {target_repo} after {timeout_total:.1f}s.\n')
+        raise SystemExit(124)
+    if rc != 0:
+        sys.stderr.write(f'❌ Error: Cannot access GitHub repository {target_repo} (refusing to infer missing releases from auth/repo errors):\n')
+        if err:
+            sys.stderr.write(err)
+        raise SystemExit(1)
+    actual_repo = actual_repo_out.strip()
+    if actual_repo.lower() != target_repo.lower():
+        sys.stderr.write(f"❌ Error: GitHub API resolved repository '{actual_repo}', expected '{target_repo}'.\n")
+        raise SystemExit(1)
+    rc, _, err = run_bounded(['gh', 'api', f'repos/{target_repo}/releases?per_page=1'])
+    if rc == 124:
+        sys.stderr.write(f'❌ Timed out reading GitHub releases inventory for {target_repo} after {timeout_total:.1f}s.\n')
+        raise SystemExit(124)
+    if rc != 0:
+        sys.stderr.write(f'❌ Error: Cannot read GitHub releases inventory for {target_repo}:\n')
+        if err:
+            sys.stderr.write(err)
+        raise SystemExit(1)
 
 
 def _parse_iso_utc(raw: str | None) -> datetime.datetime | None:
@@ -561,8 +573,54 @@ def _persist_partitioned_state(path: Path, records: dict[str, dict], active_key:
     atomic_write_json(path, payload)
 
 
+def _recover_interrupted_promotions(build_root: Path, target_run_id: str | None = None) -> None:
+    """B24-08: Recover any interrupted two-rename promotion sidecar offline under the run lock BEFORE
+    any network work or new promotion! Never swallow restore errors: fail loudly while preserving
+    both displaced previous bundle and sidecar."""
+    if not build_root.is_dir():
+        return
+    pattern = f'.remote-release-{target_run_id}.promotion.json' if target_run_id else '.remote-release-*.promotion.json'
+    for promo_state_path in sorted(build_root.glob(pattern)):
+        if promo_state_path.is_symlink() or not promo_state_path.is_file():
+            sys.stderr.write(f'❌ Invalid remote promotion recovery sidecar {promo_state_path}; refusing to proceed.\n')
+            raise SystemExit(1)
+        try:
+            pstate = json.loads(promo_state_path.read_text(encoding='utf-8'))
+            if not isinstance(pstate, dict):
+                raise ValueError('promotion sidecar root is not a JSON object')
+            out_raw = str(pstate.get('output_dir') or '').strip()
+            prev_raw = str(pstate.get('displaced_prev') or '').strip()
+            rec_run_id = str(pstate.get('run_id') or '').strip()
+            if not out_raw or not prev_raw:
+                raise ValueError('promotion sidecar missing output_dir or displaced_prev')
+            output_dir = Path(out_raw)
+            prev_loc = Path(prev_raw)
+            if not output_dir.exists() and not output_dir.is_symlink():
+                if not prev_loc.exists():
+                    raise FileNotFoundError(f'displaced previous directory missing at {prev_loc}')
+                if os.environ.get('FLUX_TEST_FAIL_PROMOTION_RESTORE') == '1':
+                    raise OSError('injected promotion restore failure')
+                os.replace(prev_loc, output_dir)
+                sys.stderr.write(f'ℹ️  Recovered interrupted remote extraction {output_dir} from {prev_loc}.\n')
+            promo_state_path.unlink(missing_ok=True)
+            stale_parent = prev_loc.parent
+            if rec_run_id and stale_parent.name.startswith(f'.remote-release-{rec_run_id}-stale-') and stale_parent.is_dir():
+                import shutil as _shutil
+                _shutil.rmtree(stale_parent, ignore_errors=True)
+        except Exception as exc:
+            sys.stderr.write(
+                f'❌ Failed to recover interrupted remote promotion sidecar {promo_state_path} ({exc}); '
+                'preserving displaced output and sidecar untouched without overwriting.\n'
+            )
+            raise SystemExit(1)
+
+
 def _run_remote_build() -> None:
     import shutil
+    build_root = cwd / 'build'
+    # B24-08: Always recover any interrupted local promotion offline BEFORE network calls!
+    _recover_interrupted_promotions(build_root)
+    _preflight_github_repo_access()
     run_id = ''
     run_url = ''
     rejoined_info = None
@@ -676,14 +734,18 @@ def _run_remote_build() -> None:
             'run_url': '',
         }
         _persist_partitioned_state(run_state_path, records, cur_key)
-        rc, out, err = run_bounded([
-            'gh', 'workflow', 'run', 'release-build.yml',
-            '--repo', target_repo, '--ref', ref,
-            '-f', f'dispatch_token={dispatch_token}',
-        ])
-        if rc == 126:
-            # B23-12: Deadline expired BEFORE Popen started `gh` — zero remote dispatch happened!
-            # Atomically clear ONLY this identity's dispatching entry while preserving all sibling identities!
+        try:
+            rc, out, err = run_bounded(
+                [
+                    'gh', 'workflow', 'run', 'release-build.yml',
+                    '--repo', target_repo, '--ref', ref,
+                    '-f', f'dispatch_token={dispatch_token}',
+                ],
+                raise_on_prelaunch=True,
+            )
+        except _PreLaunchDeadlineExpired:
+            # B23-12 & B24-07: Deadline expired strictly BEFORE Popen started `gh` — zero remote
+            # dispatch happened! Clear ONLY this identity's unlaunched dispatch intent.
             records.pop(cur_key, None)
             _persist_partitioned_state(run_state_path, records)
             sys.stderr.write(
@@ -856,24 +918,15 @@ def _run_remote_build() -> None:
             sys.stderr.write(f'❌ Shared remote release build deadline exceeded after final verification for run {run_id}; preserving previous extraction.\n')
             raise SystemExit(124)
 
-        # B23-14: Recover any previously interrupted two-rename promotion sidecar BEFORE promoting,
-        # and prefer atomic macOS renameatx_np(RENAME_SWAP) when replacing an existing output_dir!
-        # If fallback two-rename is used, persist the displaced previous path in a durable recovery
-        # sidecar and defer signals across both renames so SIGTERM NEVER leaves output_dir hidden!
+        # B23-14 & B24-08: Re-check any promotion sidecar for this run (failing closed if unresolved!)
+        # and re-check the monotonic deadline BEFORE promoting the extracted app!
         import ctypes as _ctypes
         output_dir = build_root / f'remote-release-{run_id}'
         promo_state_path = build_root / f'.remote-release-{run_id}.promotion.json'
-        if promo_state_path.is_file() and not promo_state_path.is_symlink():
-            try:
-                pstate = json.loads(promo_state_path.read_text(encoding='utf-8'))
-                prev_loc = Path(str(pstate.get('displaced_prev') or ''))
-                if not output_dir.exists() and not output_dir.is_symlink() and prev_loc.exists():
-                    os.replace(prev_loc, output_dir)
-                promo_state_path.unlink(missing_ok=True)
-                if prev_loc.parent.name.startswith(f'.remote-release-{run_id}-stale-'):
-                    shutil.rmtree(prev_loc.parent, ignore_errors=True)
-            except Exception:
-                pass
+        _recover_interrupted_promotions(build_root, target_run_id=run_id)
+        if remaining_budget() <= 0:
+            sys.stderr.write(f'❌ Shared remote release build deadline exceeded before promoting extraction for run {run_id}; preserving previous extraction.\n')
+            raise SystemExit(124)
 
         def _atomic_swap_dirs(src_dir: Path, dst_dir: Path) -> bool:
             if os.environ.get('FLUX_TEST_DISABLE_RENAME_SWAP') == '1':

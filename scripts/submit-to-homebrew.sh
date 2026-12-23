@@ -61,8 +61,11 @@ MOUNT_DIR=""
 MOUNT_DEV=""
 KEEP_WORK_ON_EXIT=0
 cleanup() {
+    local code=$?
     local detach_ok=true
-    if [ -n "$MOUNT_DIR" ] || [ -n "${DMG_FILE:-}" ] || [ -n "$MOUNT_DEV" ]; then
+    if [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
+        detach_ok=false
+    elif [ -n "$MOUNT_DIR" ] || [ -n "${DMG_FILE:-}" ] || [ -n "$MOUNT_DEV" ]; then
         if detach_dmg_mount_verified "${MOUNT_DIR:-}" "${DMG_FILE:-}" "${MOUNT_DEV:-}"; then
             MOUNT_DIR=""
             MOUNT_DEV=""
@@ -70,11 +73,14 @@ cleanup() {
             detach_ok=false
         fi
     fi
-    if [ "$KEEP_WORK_ON_EXIT" -eq 0 ] && [ "$detach_ok" = true ] && [ -d "$WORK_DIR" ]; then
+    if [ "$KEEP_WORK_ON_EXIT" -eq 0 ] && [ "$detach_ok" = true ] && [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -ne 1 ] && [ -d "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR"
     elif [ -d "$WORK_DIR" ]; then
         echo "📝 Retained temporary Homebrew submission directory: $WORK_DIR" >&2
         echo "   Cleanup: rm -rf $(printf '%q' "$WORK_DIR")" >&2
+    fi
+    if [ "$detach_ok" != true ] && [ "$code" -eq 0 ]; then
+        exit 125
     fi
 }
 trap cleanup EXIT

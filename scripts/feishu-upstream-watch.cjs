@@ -217,6 +217,31 @@ function hasValidCursorTransition(pending) {
   return parseCanonicalCursorTransition(pending) !== null;
 }
 
+/**
+ * B24-22: Enforce monotonic comment cursor ordering BEFORE saving a retry, applying delivered
+ * resolution (structured or legacy), or sending a webhook so a stale pending record can NEVER
+ * send a duplicate notification or roll back a newer delivered cursor!
+ */
+function assertCursorTransitionMonotonic(state, transition, context = 'pending transition') {
+  if (!transition || transition.kind !== 'comment') return;
+  if (!isPlainObject(state.comments)) return;
+  const prevTs = state.comments[transition.commentId];
+  if (!prevTs) return;
+  const cmp = compareTimestampInstants(transition.updatedAt, prevTs);
+  if (cmp === null) {
+    throw new Error(
+      `Invalid ISO-8601 timestamp during ${context} for comment #${transition.commentId} ` +
+      `(stored=${prevTs}, candidate=${transition.updatedAt}).`
+    );
+  }
+  if (cmp < 0) {
+    throw new Error(
+      `Refusing stale ${context} that would roll back comment #${transition.commentId} cursor ` +
+      `from ${prevTs} to older ${transition.updatedAt}; resolve explicitly after verifying Feishu history.`
+    );
+  }
+}
+
 function resolvePendingIfRequested(state, issue, comments, save, resolvePending, legacyCursor = '') {
   if (!state.pending) return 'none';
   const action = String(resolvePending || '').trim().toLowerCase();
@@ -230,6 +255,7 @@ function resolvePendingIfRequested(state, issue, comments, save, resolvePending,
   }
   if (action === 'delivered') {
     if (hasNextState) {
+      assertCursorTransitionMonotonic(state, canonicalTransition, 'resolve_pending=delivered');
       if (canonicalTransition.kind === 'metadata') {
         state.metadata = canonicalTransition.metadata;
       } else {
@@ -286,6 +312,11 @@ function resolvePendingIfRequested(state, issue, comments, save, resolvePending,
         );
       }
       const confirmedUpdatedAt = validateIsoTimestamp(cursor.slice(prefix.length).trim(), target);
+      assertCursorTransitionMonotonic(
+        state,
+        { kind: 'comment', commentId, updatedAt: confirmedUpdatedAt },
+        'legacy resolve_pending=delivered'
+      );
       if (!isPlainObject(state.comments)) state.comments = {};
       state.comments[commentId] = confirmedUpdatedAt;
       if (liveComment && sameTimestampInstant(liveComment.updated_at, confirmedUpdatedAt)) {
@@ -324,6 +355,7 @@ function resolvePendingIfRequested(state, issue, comments, save, resolvePending,
         `resolve_pending=delivered AND explicit legacy_cursor confirmation.`
       );
     }
+    assertCursorTransitionMonotonic(state, canonicalTransition, 'resolve_pending=retry');
     // Keep the stored pending object (original text + exact cursor transition) intact so retry
     // replays the exact failed notification instead of losing deleted/edited upstream content.
     save();
@@ -739,6 +771,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   }
 
   if (!isPlainObject(state.comments)) state.comments = {};
+  const priorInconsistentJson = JSON.stringify(isPlainObject(state.inconsistentObservations) ? state.inconsistentObservations : null);
   let migratedCommentDigests = false;
   const inconsistentObservations = [];
   for (const c of comments) {
@@ -805,33 +838,13 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     return { status: 'pending-prepared', hasPending: true, url: c.html_url, generation: state.generation };
   }
 
-  if (restoredFromV1 || pendingAction === 'resolved' || pendingAction === 'cleared') {
-    advanceGeneration(state, effectiveFloor);
-    save();
-    if (restoredFromV1) {
-      return { status: 'migrated-v1', hasPending: false, generation: state.generation, inconsistentObservations };
-    }
-  } else if (migratedCommentDigests) {
-    // B23-49: When legacy v2 timestamp-only comment entries were migrated to populate content digests,
-    // bump generation and return a persisted status (`migrated-digests`) so CI commits the migrated
-    // hashes into remote cache & generation artifacts instead of losing them on the next run!
-    advanceGeneration(state, effectiveFloor);
-    save();
-    return { status: 'migrated-digests', hasPending: false, generation: state.generation, inconsistentObservations };
-  }
+  const afterInconsistentJson = JSON.stringify(isPlainObject(state.inconsistentObservations) ? state.inconsistentObservations : null);
+  const inconsistentObservationsChanged = afterInconsistentJson !== priorInconsistentJson;
 
-  if (inconsistentObservations.length > 0) {
-    save();
-    return {
-      status: 'inconsistent-regression',
-      hasPending: false,
-      generation: Number.isInteger(state.generation) ? state.generation : 0,
-      inconsistentObservations,
-    };
-  }
-
-  // B16-10: Renew the latest verified committed generation artifact well before its 90-day
-  // retention expires so normal quiet periods never cause the last generation record to vanish!
+  // B16-10 & B24-23: Evaluate checkpoint renewal BEFORE returning `inconsistent-regression` so
+  // repeated stale upstream observations NEVER prevent renewing an expiring generation artifact,
+  // and persist BOTH new/updated inconsistent observations AND cleared inconsistencies!
+  let renewalDue = false;
   if (authGen && authGen.known && authMax > 0) {
     const nowMs = Number.isFinite(options.nowMs) ? Number(options.nowMs) : Date.now();
     const renewAfterDays = Number.isFinite(options.renewalIntervalDays) ? Number(options.renewalIntervalDays) : 45;
@@ -841,14 +854,53 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     const expiresMs = authGen.latestExpiresAt ? Date.parse(authGen.latestExpiresAt) : NaN;
     const dueByAge = Number.isFinite(createdMs) && (nowMs - createdMs >= renewAfterDays * dayMs);
     const dueByExpiry = Number.isFinite(expiresMs) && (expiresMs - nowMs <= minRemainingDays * dayMs);
-    if (dueByAge || dueByExpiry) {
-      advanceGeneration(state, effectiveFloor);
-      save();
-      return { status: 'idle-refresh', hasPending: false, generation: state.generation };
-    }
+    renewalDue = dueByAge || dueByExpiry;
   }
 
-  return { status: 'up-to-date', hasPending: false, generation: Number.isInteger(state.generation) ? state.generation : 0 };
+  if (restoredFromV1 || pendingAction === 'resolved' || pendingAction === 'cleared') {
+    advanceGeneration(state, effectiveFloor);
+    save();
+    if (restoredFromV1) {
+      return { status: 'migrated-v1', hasPending: false, persisted: true, generation: state.generation, inconsistentObservations };
+    }
+  } else if (migratedCommentDigests) {
+    // B23-49: When legacy v2 timestamp-only comment entries were migrated to populate content digests,
+    // bump generation and return a persisted status (`migrated-digests`) so CI commits the migrated
+    // hashes into remote cache & generation artifacts instead of losing them on the next run!
+    advanceGeneration(state, effectiveFloor);
+    save();
+    return { status: 'migrated-digests', hasPending: false, persisted: true, generation: state.generation, inconsistentObservations };
+  }
+
+  if (inconsistentObservations.length > 0) {
+    const shouldPersist = renewalDue || inconsistentObservationsChanged;
+    if (shouldPersist) {
+      advanceGeneration(state, effectiveFloor);
+    }
+    save();
+    return {
+      status: 'inconsistent-regression',
+      hasPending: false,
+      persisted: shouldPersist,
+      renewed: renewalDue,
+      generation: Number.isInteger(state.generation) ? state.generation : 0,
+      inconsistentObservations,
+    };
+  }
+
+  if (inconsistentObservationsChanged) {
+    advanceGeneration(state, effectiveFloor);
+    save();
+    return { status: 'inconsistency-cleared', hasPending: false, persisted: true, renewed: renewalDue, generation: state.generation };
+  }
+
+  if (renewalDue) {
+    advanceGeneration(state, effectiveFloor);
+    save();
+    return { status: 'idle-refresh', hasPending: false, persisted: true, renewed: true, generation: state.generation };
+  }
+
+  return { status: 'up-to-date', hasPending: false, persisted: false, generation: Number.isInteger(state.generation) ? state.generation : 0 };
 }
 
 /**
@@ -868,21 +920,14 @@ async function deliverPending(state, send, save) {
       `refusing to send without advancing cursor. Use resolve_pending=reprepare or resolve_pending=delivered with legacy_cursor.`
     );
   }
+  // B24-22: Reject stale/regressing pending comment transitions BEFORE invoking the external sender!
+  assertCursorTransitionMonotonic(state, canonicalTransition, 'pending delivery');
   const pending = state.pending;
   await send(pending.text, pending);
   if (canonicalTransition.kind === 'metadata') {
     state.metadata = canonicalTransition.metadata;
   } else {
     if (!isPlainObject(state.comments)) state.comments = {};
-    const prevTs = state.comments[canonicalTransition.commentId];
-    if (prevTs) {
-      const cmp = compareTimestampInstants(canonicalTransition.updatedAt, prevTs);
-      if (cmp !== null && cmp < 0) {
-        throw new Error(
-          `Refusing to roll back comment #${canonicalTransition.commentId} cursor from ${prevTs} to older ${canonicalTransition.updatedAt}`
-        );
-      }
-    }
     state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
     if (canonicalTransition.contentSha256) {
       if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
@@ -1040,6 +1085,7 @@ async function runPrepare({ github, context, core, stateStore = null, sendImpl =
   });
   core.setOutput('has_pending', result.hasPending ? 'true' : 'false');
   core.setOutput('state_status', result.status);
+  core.setOutput('state_persisted', result.persisted ? 'true' : 'false');
   core.setOutput('generation', String(result.generation || state.generation || 0));
   core.info(`Upstream watch prepare completed: ${result.status} (generation=${result.generation || state.generation || 0})`);
   return result;

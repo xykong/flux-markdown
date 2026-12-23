@@ -100,21 +100,26 @@ fail() {
 cleanup() {
     local code=$?
     local detach_ok=true
-    if [ -n "$cleanup_mount" ] || [ -n "$cleanup_dmg_snapshot" ] || [ -n "$cleanup_dev" ]; then
-        if detach_dmg_mount_verified "${cleanup_mount:-}" "${cleanup_dmg_snapshot:-}" "${cleanup_dev:-}"; then
+    local detach_rc=0
+    if [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
+        detach_ok=false
+        detach_rc=125
+    elif [ -n "$cleanup_mount" ] || [ -n "$cleanup_dmg_snapshot" ] || [ -n "$cleanup_dev" ]; then
+        detach_dmg_mount_verified "${cleanup_mount:-}" "${cleanup_dmg_snapshot:-}" "${cleanup_dev:-}" || detach_rc=$?
+        if [ "$detach_rc" -eq 0 ]; then
             cleanup_mount=""
             cleanup_dev=""
         else
             detach_ok=false
         fi
     fi
-    if [ "$detach_ok" = true ] && [ -n "$cleanup_dmg_snapshot_dir" ] && [ -d "$cleanup_dmg_snapshot_dir" ]; then
+    if [ "$detach_ok" = true ] && [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -ne 1 ] && [ -n "$cleanup_dmg_snapshot_dir" ] && [ -d "$cleanup_dmg_snapshot_dir" ]; then
         rm -rf "$cleanup_dmg_snapshot_dir" 2>/dev/null || true
         cleanup_dmg_snapshot_dir=""
         cleanup_dmg_snapshot=""
     fi
     if [ "$detach_ok" != true ] && [ "$code" -eq 0 ]; then
-        exit 1
+        exit "${detach_rc:-1}"
     fi
 }
 trap cleanup EXIT
@@ -133,8 +138,13 @@ if [[ "$TARGET_PATH" == *.dmg ]]; then
     attach_dmg_mount_bounded "$cleanup_dmg_snapshot" "$cleanup_mount" "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" || attach_rc=$?
     cleanup_dev="$ATTACHED_DMG_DEV"
     if [ "$attach_rc" -ne 0 ]; then
+        if [ "$attach_rc" -eq 125 ]; then
+            echo "❌ Unresolved hdiutil process group while attaching DMG for release verification (rc=125): $TARGET_PATH; preserving private snapshot at $cleanup_dmg_snapshot" >&2
+            exit 125
+        fi
         if [ "$attach_rc" -eq 124 ]; then
-            fail "Timed out attaching DMG for release verification: $TARGET_PATH"
+            echo "❌ Timed out attaching DMG for release verification: $TARGET_PATH" >&2
+            exit 124
         fi
         fail "Failed to attach DMG for release verification (rc=$attach_rc): $TARGET_PATH"
     fi
@@ -381,14 +391,17 @@ for arch in "${REQUIRED_ARCHS[@]}"; do
     verify_entitlements_for_arch "$LAUNCHER_PATH" "FluxMarkdownSearchLauncher.xpc" "$arch"
 done
 
-# Explicitly detach any mounted DMG BEFORE reporting success so a busy mount or unmounted device fails verification (B11-09, B17-12).
+# Explicitly detach any mounted DMG BEFORE reporting success so a busy mount or unmounted device fails verification (B11-09, B17-12, B24-12).
 if [ -n "$cleanup_mount" ] || [ -n "$cleanup_dmg_snapshot" ] || [ -n "$cleanup_dev" ]; then
-    if ! detach_dmg_mount_verified "${cleanup_mount:-}" "${cleanup_dmg_snapshot:-}" "${cleanup_dev:-}"; then
-        fail "Failed to detach temporary DMG mount ${cleanup_mount:-$cleanup_dmg_snapshot}; refusing to report clean verification."
+    explicit_detach_rc=0
+    detach_dmg_mount_verified "${cleanup_mount:-}" "${cleanup_dmg_snapshot:-}" "${cleanup_dev:-}" || explicit_detach_rc=$?
+    if [ "$explicit_detach_rc" -ne 0 ]; then
+        echo "❌ Failed to detach temporary DMG mount ${cleanup_mount:-$cleanup_dmg_snapshot} (rc=$explicit_detach_rc); refusing to report clean verification." >&2
+        exit "$explicit_detach_rc"
     fi
     cleanup_mount=""
     cleanup_dev=""
-    if [ -n "$cleanup_dmg_snapshot_dir" ] && [ -d "$cleanup_dmg_snapshot_dir" ]; then
+    if [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -ne 1 ] && [ -n "$cleanup_dmg_snapshot_dir" ] && [ -d "$cleanup_dmg_snapshot_dir" ]; then
         rm -rf "$cleanup_dmg_snapshot_dir" 2>/dev/null || true
         cleanup_dmg_snapshot_dir=""
         cleanup_dmg_snapshot=""

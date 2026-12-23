@@ -479,14 +479,22 @@ try:
                 remaining = monitor_deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
-                trace = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
-                reported = web_content_pid(trace)
+                trace_before = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
+                reported_before = web_content_pid(trace_before)
+                phases_before = [line for line in trace_before.splitlines() if 'MEMPHASE' in line]
+                phase_before = phases_before[-1] if phases_before else 'startup'
+                sample_t_before = time.monotonic() - start
                 procs = processes(timeout=min(5.0, remaining))
+                sample_t_after = time.monotonic() - start
+                trace_after = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
+                reported_after = web_content_pid(trace_after)
+                phases_after = [line for line in trace_after.splitlines() if 'MEMPHASE' in line]
+                phase_after = phases_after[-1] if phases_after else 'startup'
                 if p.poll() is not None:
                     break
+                reported = reported_after if reported_after is not None else reported_before
                 if reported is not None:
                     inspect_reported(reported, procs, post_exit=False)
-                phases = [line for line in trace.splitlines() if 'MEMPHASE' in line]
                 if identity_verified and verified_pid is not None:
                     proc_info = procs.get(verified_pid)
                     alive = (
@@ -495,9 +503,23 @@ try:
                         and proc_info['startedAt'] == verified_started_at
                         and 'com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent' in proc_info['executable']
                     )
-                    samples.append({'seconds': round(time.monotonic() - start, 2),
-                                    'rssKiB': proc_info['rssKiB'] if alive else 0,
-                                    'processExists': alive, 'phase': phases[-1] if phases else 'startup'})
+                    # B24-38: Bracket EVERY RSS snapshot with phase & PID markers on BOTH sides of
+                    # `processes()` so a phase transition (e.g. loaded-0 -> cleared-0) occurring
+                    # during process collection is explicitly flagged as ambiguous rather than
+                    # misattributed to the preceding phase!
+                    phase_ambiguous = (phase_before != phase_after) or (
+                        reported_before is not None and reported_after is not None and reported_before != reported_after
+                    )
+                    samples.append({
+                        'seconds': round(sample_t_after, 2),
+                        'secondsBefore': round(sample_t_before, 2),
+                        'rssKiB': proc_info['rssKiB'] if alive else 0,
+                        'processExists': alive,
+                        'phase': 'ambiguous-transition' if phase_ambiguous else phase_after,
+                        'phaseBefore': phase_before,
+                        'phaseAfter': phase_after,
+                        'phaseTransitionAmbiguous': phase_ambiguous,
+                    })
                 remaining_after = monitor_deadline - time.monotonic()
                 if remaining_after <= 0:
                     raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')

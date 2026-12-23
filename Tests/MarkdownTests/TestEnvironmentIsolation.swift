@@ -169,11 +169,114 @@ struct BoundedSubprocessResult {
     var stderrString: String { String(decoding: stderr, as: UTF8.self) }
 }
 
-private func monotonicDeadlineNanos(after seconds: TimeInterval) -> UInt64 {
+private func monotonicDeadlineNanos(after seconds: TimeInterval, from startNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) -> UInt64 {
     let clamped = max(0.01, seconds.isFinite ? seconds : 0.01)
     let deltaNanos = UInt64(clamped * 1_000_000_000.0)
-    let (deadline, overflow) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(deltaNanos)
+    let (deadline, overflow) = startNanos.addingReportingOverflow(deltaNanos)
     return overflow ? UInt64.max : deadline
+}
+
+/// B24-43: Testable monotonic deadline & group-quiescence coordinator shared by `runBoundedSubprocess`.
+/// Computes ONE absolute deadline BEFORE launch, timestamps every observed completion against that
+/// deadline (treating post-expiry completions as timedOut -> 124), and always enforces bounded
+/// descendant teardown even after expiry.
+internal struct BoundedWaitOutcome {
+    let terminationStatus: Int32
+    let timedOut: Bool
+    let killedSurvivingDescendants: Bool
+    let unresolvedOwnership: Bool
+    let leaderReaped: Bool
+}
+
+internal func evaluateBoundedSubprocessWait(
+    mainDeadline: UInt64,
+    termGrace: TimeInterval,
+    killGrace: TimeInterval,
+    nowNanos: () -> UInt64,
+    sleepSeconds: (TimeInterval) -> Void,
+    pollLeader: () -> Int32?,
+    isGroupAlive: () -> Bool,
+    sendTerm: () -> Void,
+    sendKill: () -> Void
+) -> BoundedWaitOutcome {
+    var leaderReaped = false
+    var rawStatus: Int32 = 0
+    var timedOut = false
+    var killedSurvivingDescendants = false
+    var unresolvedOwnership = false
+
+    func checkLeader() -> Bool {
+        if leaderReaped { return true }
+        if let st = pollLeader() {
+            rawStatus = st
+            leaderReaped = true
+            return true
+        }
+        return false
+    }
+
+    while true {
+        if checkLeader() {
+            if nowNanos() > mainDeadline {
+                timedOut = true
+            }
+            break
+        }
+        if nowNanos() >= mainDeadline {
+            timedOut = true
+            break
+        }
+        sleepSeconds(0.01)
+    }
+
+    // If the leader exited before deadline, give a brief monotonic grace for normal kernel group
+    // teardown; any process still alive in the group is an unsupervised descendant and MUST be
+    // terminated and reaped before returning so delayed children cannot mutate fixtures afterwards!
+    if leaderReaped && !timedOut && isGroupAlive() {
+        let exitTeardownGrace = monotonicDeadlineNanos(after: 0.02, from: nowNanos())
+        while isGroupAlive() && nowNanos() < exitTeardownGrace {
+            sleepSeconds(0.005)
+        }
+        if isGroupAlive() {
+            killedSurvivingDescendants = true
+        }
+    }
+
+    if !leaderReaped || isGroupAlive() {
+        sendTerm()
+        let termDeadline = monotonicDeadlineNanos(after: max(0.05, termGrace), from: nowNanos())
+        while (!checkLeader() || isGroupAlive()) && nowNanos() < termDeadline {
+            sleepSeconds(0.01)
+        }
+        if !leaderReaped || isGroupAlive() {
+            sendKill()
+            let killDeadline = monotonicDeadlineNanos(after: max(0.05, killGrace), from: nowNanos())
+            while (!checkLeader() || isGroupAlive()) && nowNanos() < killDeadline {
+                sleepSeconds(0.01)
+            }
+        }
+        if !leaderReaped || isGroupAlive() {
+            unresolvedOwnership = true
+        }
+    }
+
+    if unresolvedOwnership {
+        return BoundedWaitOutcome(
+            terminationStatus: 125,
+            timedOut: timedOut,
+            killedSurvivingDescendants: killedSurvivingDescendants,
+            unresolvedOwnership: true,
+            leaderReaped: leaderReaped
+        )
+    }
+    let exitCode: Int32 = timedOut ? 124 : decodeWaitStatus(rawStatus)
+    return BoundedWaitOutcome(
+        terminationStatus: exitCode,
+        timedOut: timedOut,
+        killedSurvivingDescendants: killedSurvivingDescendants,
+        unresolvedOwnership: false,
+        leaderReaped: leaderReaped
+    )
 }
 
 private func processGroupIsAlive(_ pgid: pid_t) -> Bool {
@@ -217,6 +320,8 @@ func runBoundedSubprocess(
     termGrace: TimeInterval = 1.0,
     killGrace: TimeInterval = 1.5
 ) throws -> BoundedSubprocessResult {
+    // B24-43: Compute ONE absolute monotonic deadline BEFORE spawning the child process!
+    let mainDeadline = monotonicDeadlineNanos(after: max(0.05, timeout))
     let tmpDir = FileManager.default.temporaryDirectory
         .appendingPathComponent("flux-subproc-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -287,64 +392,35 @@ func runBoundedSubprocess(
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(spawnRc))
     }
 
-    var leaderReaped = false
+    var rawReaped = false
     var rawStatus: Int32 = 0
-    var timedOut = false
-    var killedSurvivingDescendants = false
-    var unresolvedOwnership = false
-
-    let mainDeadline = monotonicDeadlineNanos(after: max(0.05, timeout))
-    while !pollLeaderReaped(childPid, reaped: &leaderReaped, rawStatus: &rawStatus)
-        && DispatchTime.now().uptimeNanoseconds < mainDeadline {
-        Thread.sleep(forTimeInterval: 0.01)
-    }
-    if !leaderReaped {
-        timedOut = true
-    }
-
-    // If the leader exited before deadline, give a brief monotonic grace for normal kernel group
-    // teardown; any process still alive in `-childPid` is an unsupervised descendant and MUST be
-    // terminated and reaped before returning so delayed children cannot mutate fixtures afterwards!
-    if leaderReaped && !timedOut && processGroupIsAlive(childPid) {
-        let exitTeardownGrace = monotonicDeadlineNanos(after: 0.02)
-        while processGroupIsAlive(childPid) && DispatchTime.now().uptimeNanoseconds < exitTeardownGrace {
-            Thread.sleep(forTimeInterval: 0.005)
-        }
-        if processGroupIsAlive(childPid) {
-            killedSurvivingDescendants = true
-        }
-    }
-
-    if !leaderReaped || processGroupIsAlive(childPid) {
-        _ = kill(-childPid, SIGTERM)
-        let termDeadline = monotonicDeadlineNanos(after: max(0.05, termGrace))
-        while (!pollLeaderReaped(childPid, reaped: &leaderReaped, rawStatus: &rawStatus) || processGroupIsAlive(childPid))
-            && DispatchTime.now().uptimeNanoseconds < termDeadline {
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-        if !leaderReaped || processGroupIsAlive(childPid) {
-            _ = kill(-childPid, SIGKILL)
-            let killDeadline = monotonicDeadlineNanos(after: max(0.05, killGrace))
-            while (!pollLeaderReaped(childPid, reaped: &leaderReaped, rawStatus: &rawStatus) || processGroupIsAlive(childPid))
-                && DispatchTime.now().uptimeNanoseconds < killDeadline {
-                Thread.sleep(forTimeInterval: 0.01)
+    let outcome = evaluateBoundedSubprocessWait(
+        mainDeadline: mainDeadline,
+        termGrace: termGrace,
+        killGrace: killGrace,
+        nowNanos: { DispatchTime.now().uptimeNanoseconds },
+        sleepSeconds: { Thread.sleep(forTimeInterval: $0) },
+        pollLeader: {
+            if pollLeaderReaped(childPid, reaped: &rawReaped, rawStatus: &rawStatus) {
+                return rawStatus
             }
-        }
-        if !leaderReaped || processGroupIsAlive(childPid) {
-            unresolvedOwnership = true
-        }
-    }
+            return nil
+        },
+        isGroupAlive: { processGroupIsAlive(childPid) },
+        sendTerm: { _ = kill(-childPid, SIGTERM) },
+        sendKill: { _ = kill(-childPid, SIGKILL) }
+    )
 
     let outData = (try? Data(contentsOf: outURL)) ?? Data()
     let errData = (try? Data(contentsOf: errURL)) ?? Data()
 
-    if unresolvedOwnership {
+    if outcome.unresolvedOwnership {
         let record: [String: Any] = [
             "executable": executable,
             "pid": Int(childPid),
             "pgid": Int(childPid),
-            "timedOut": timedOut,
-            "leaderReaped": leaderReaped,
+            "timedOut": outcome.timedOut,
+            "leaderReaped": outcome.leaderReaped,
             "groupAlive": processGroupIsAlive(childPid),
         ]
         if let jsonData = try? JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted, .sortedKeys]) {
@@ -352,23 +428,22 @@ func runBoundedSubprocess(
         }
         return BoundedSubprocessResult(
             terminationStatus: 125,
-            timedOut: timedOut,
+            timedOut: outcome.timedOut,
             stdout: outData,
             stderr: errData,
-            killedSurvivingDescendants: killedSurvivingDescendants,
+            killedSurvivingDescendants: outcome.killedSurvivingDescendants,
             unresolvedOwnership: true,
             preservedEvidenceDirectory: tmpDir
         )
     }
 
     try? FileManager.default.removeItem(at: tmpDir)
-    let exitCode: Int32 = timedOut ? 124 : decodeWaitStatus(rawStatus)
     return BoundedSubprocessResult(
-        terminationStatus: exitCode,
-        timedOut: timedOut,
+        terminationStatus: outcome.terminationStatus,
+        timedOut: outcome.timedOut,
         stdout: outData,
         stderr: errData,
-        killedSurvivingDescendants: killedSurvivingDescendants,
+        killedSurvivingDescendants: outcome.killedSurvivingDescendants,
         unresolvedOwnership: false,
         preservedEvidenceDirectory: nil
     )

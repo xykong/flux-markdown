@@ -1716,26 +1716,133 @@ while true; do
       job_rc=0
       CAPTURE_BUDGET_SEC="$rem_sec" capture_stdout_only "sample-$sample-$domain-$job" "${FLUX_LAUNCHCTL_BIN:-/bin/launchctl}" print "$domain/$uid/com.xykong.Markdown-sparkle-$job" || job_rc=$?
       if [ "$job_rc" -eq 0 ] && [ "$(/usr/bin/stat -f %z "$raw/sample-$sample-$domain-$job.txt")" -lt 32768 ]; then
+        # B24-21: Parse ONLY direct top-level fields of the launchd job block (brace depth == 1
+        # for standard braced launchctl output, or top-level scalars when no braces appear at all)
+        # so nested `{ state = active; pid = 456 }` sub-objects can NEVER attribute foreign states
+        # or PIDs to the Sparkle updater job; mark conflicting, malformed, or truncated records ambiguous!
         /usr/bin/awk -v sample="$sample" -v domain="$domain" -v job="$job" '
-          $1 == "state" && $2 == "=" {
-            raw = $0
-            sub(/^[[:space:]]*state[[:space:]]*=[[:space:]]*/, "", raw)
-            sub(/[[:space:]]+$/, "", raw)
-            gsub(/[[:space:]]+/, " ", raw)
-            norm = "unknown"
-            if (raw == "running") norm = "running"
-            else if (raw == "waiting") norm = "waiting"
-            else if (raw == "exited") norm = "exited"
-            else if (raw == "not running") norm = "not_running"
-            else if (raw == "spawn scheduled") norm = "spawn_scheduled"
-            else if (raw == "pending") norm = "pending"
-            else if (raw == "pending spawn") norm = "pending_spawn"
-            else if (raw == "active") norm = "active"
-            else if (raw == "inactive") norm = "inactive"
-            print "sample=" sample " domain=" domain " job=" job " state=" norm
+          function count_open(s,   t) { t = s; return gsub(/[{]/, "", t) }
+          function count_close(s,   t) { t = s; return gsub(/[}]/, "", t) }
+          function record_scalar(line, prefix) {
+            if ($1 == "state" && $2 == "=") {
+              raw = line
+              sub(/^[[:space:]]*state[[:space:]]*=[[:space:]]*/, "", raw)
+              sub(/[[:space:]]+$/, "", raw)
+              gsub(/[[:space:]]+/, " ", raw)
+              norm = "unknown"
+              if (raw == "running") norm = "running"
+              else if (raw == "waiting") norm = "waiting"
+              else if (raw == "exited") norm = "exited"
+              else if (raw == "not running") norm = "not_running"
+              else if (raw == "spawn scheduled") norm = "spawn_scheduled"
+              else if (raw == "pending") norm = "pending"
+              else if (raw == "pending spawn") norm = "pending_spawn"
+              else if (raw == "active") norm = "active"
+              else if (raw == "inactive") norm = "inactive"
+              if (prefix == "b") {
+                if (b_state_count == 0) b_state_val = norm
+                else if (b_state_val != norm) b_state_conflict = 1
+                b_state_count++
+              } else {
+                if (f_state_count == 0) f_state_val = norm
+                else if (f_state_val != norm) f_state_conflict = 1
+                f_state_count++
+              }
+            } else if ($1 == "pid" && $2 == "=" && $3 ~ /^[0-9]+$/ && NF == 3) {
+              if (prefix == "b") {
+                if (b_pid_count == 0) b_pid_val = $3
+                else if (b_pid_val != $3) b_pid_conflict = 1
+                b_pid_count++
+              } else {
+                if (f_pid_count == 0) f_pid_val = $3
+                else if (f_pid_val != $3) f_pid_conflict = 1
+                f_pid_count++
+              }
+            } else if ($1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=" && $5 ~ /^-?[0-9]+$/ && NF == 5) {
+              if (prefix == "b") {
+                if (b_exit_count == 0) b_exit_val = $5
+                else if (b_exit_val != $5) b_exit_conflict = 1
+                b_exit_count++
+              } else {
+                if (f_exit_count == 0) f_exit_val = $5
+                else if (f_exit_val != $5) f_exit_conflict = 1
+                f_exit_count++
+              }
+            }
           }
-          $1 == "pid" && $2 == "=" && $3 ~ /^[0-9]+$/ { print $3 >> pids; print "sample=" sample " domain=" domain " job=" job " pid=" $3 }
-          $1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=" && $5 ~ /^-?[0-9]+$/ { print "sample=" sample " domain=" domain " job=" job " lastExit=" $5 }
+          BEGIN {
+            depth = 0; saw_brace = 0; seen_root = 0; root_closed = 0; malformed = 0
+            b_state_count = 0; b_state_val = ""; b_state_conflict = 0
+            b_pid_count = 0; b_pid_val = ""; b_pid_conflict = 0
+            b_exit_count = 0; b_exit_val = ""; b_exit_conflict = 0
+            f_state_count = 0; f_state_val = ""; f_state_conflict = 0
+            f_pid_count = 0; f_pid_val = ""; f_pid_conflict = 0
+            f_exit_count = 0; f_exit_val = ""; f_exit_conflict = 0
+          }
+          {
+            line = $0
+            opens = count_open(line)
+            closes = count_close(line)
+            if (opens > 0 || closes > 0) {
+              saw_brace = 1
+              if (!seen_root) {
+                if (opens > 0 && closes <= opens && (f_state_count + f_pid_count + f_exit_count) == 0) {
+                  seen_root = 1
+                  depth = opens - closes
+                  if (depth == 0) root_closed = 1
+                } else {
+                  malformed = 1
+                }
+              } else if (root_closed) {
+                malformed = 1
+              } else {
+                depth += opens - closes
+                if (depth < 0) malformed = 1
+                else if (depth == 0) root_closed = 1
+              }
+              next
+            }
+            if (!saw_brace) {
+              record_scalar(line, "f")
+            } else if (seen_root && !root_closed && depth == 1) {
+              record_scalar(line, "b")
+            }
+          }
+          END {
+            if (saw_brace) {
+              if (!seen_root || !root_closed || depth != 0 || malformed) {
+                print "sample=" sample " domain=" domain " job=" job " launchctlAmbiguous=true"
+                exit 0
+              }
+              state_count = b_state_count; state_val = b_state_val; state_conflict = b_state_conflict
+              pid_count = b_pid_count; pid_val = b_pid_val; pid_conflict = b_pid_conflict
+              exit_count = b_exit_count; exit_val = b_exit_val; exit_conflict = b_exit_conflict
+            } else {
+              state_count = f_state_count; state_val = f_state_val; state_conflict = f_state_conflict
+              pid_count = f_pid_count; pid_val = f_pid_val; pid_conflict = f_pid_conflict
+              exit_count = f_exit_count; exit_val = f_exit_val; exit_conflict = f_exit_conflict
+              if ((state_count + pid_count + exit_count) == 0) {
+                print "sample=" sample " domain=" domain " job=" job " launchctlAmbiguous=true"
+                exit 0
+              }
+            }
+            if (state_conflict) {
+              print "sample=" sample " domain=" domain " job=" job " state=ambiguous"
+            } else if (state_count > 0) {
+              print "sample=" sample " domain=" domain " job=" job " state=" state_val
+            }
+            if (pid_conflict) {
+              print "sample=" sample " domain=" domain " job=" job " pid=ambiguous"
+            } else if (pid_count > 0) {
+              print pid_val >> pids
+              print "sample=" sample " domain=" domain " job=" job " pid=" pid_val
+            }
+            if (exit_conflict) {
+              print "sample=" sample " domain=" domain " job=" job " lastExit=ambiguous"
+            } else if (exit_count > 0) {
+              print "sample=" sample " domain=" domain " job=" job " lastExit=" exit_val
+            }
+          }
         ' pids="$raw/pids.txt" "$raw/sample-$sample-$domain-$job.txt" >> "$safe/jobs.txt"
       else
         printf 'sample=%s domain=%s job=%s launchctlFailed=true exit=%s\n' "$sample" "$domain" "$job" "$job_rc" >> "$safe/jobs.txt"

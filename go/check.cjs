@@ -158,6 +158,21 @@ function parseActiveScriptTags(html, htmlPath) {
       continue;
     }
 
+    // B24-25: Skip HTML5 raw-text and escapable raw-text element bodies (textarea, title, style,
+    // xmp, iframe, noembed, noframes) so example `<script>` markup inside text-only elements can
+    // never be mistaken for an executable script tag!
+    if (!selfClosing && (tagName === 'textarea' || tagName === 'title' || tagName === 'style' || tagName === 'xmp' || tagName === 'iframe' || tagName === 'noembed' || tagName === 'noframes')) {
+      const rest = html.slice(j);
+      const closeRe = new RegExp(`</${tagName}(?:\\s[^>]*)?>`, 'i');
+      const closeMatch = rest.match(closeRe);
+      if (closeMatch) {
+        i = j + closeMatch.index + closeMatch[0].length;
+      } else {
+        i = html.length;
+      }
+      continue;
+    }
+
     i = j;
   }
 

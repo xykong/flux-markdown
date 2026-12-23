@@ -24,6 +24,40 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def _clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """B24-03: Construct a child environment stripped of ALL inherited GIT_* overrides so temporary
+    fixture repositories can never mutate an outer checkout's config, index, or refs."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_CONFIG_GLOBAL'] = os.devnull
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _init_isolated_repo(repo: Path, env: dict[str, str]) -> None:
+    """Initialize a temp Git repo and verify git-dir/index stay inside `repo` BEFORE config/add/commit."""
+    subprocess.run(['git', 'init', '-q', '-b', 'master'], cwd=repo, env=env, check=True)
+    resolved_git_dir = Path(
+        subprocess.check_output(['git', 'rev-parse', '--absolute-git-dir'], cwd=repo, env=env, text=True).strip()
+    ).resolve()
+    repo_resolved = repo.resolve()
+    if not resolved_git_dir.is_relative_to(repo_resolved):
+        raise RuntimeError(f'Refusing Git fixture outside {repo_resolved}: resolved git-dir={resolved_git_dir}')
+    subprocess.run(['git', 'config', 'user.email', 't@example.com'], cwd=repo, env=env, check=True)
+    subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, env=env, check=True)
+    subprocess.run(['git', 'add', '.'], cwd=repo, env=env, check=True)
+    subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=repo, env=env, check=True)
+
+
+def _clean_appcast_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """B24-41: Strip ambient APPCAST_* variables (notably APPCAST_DIGEST_OUT) before invoking write-appcast-item.py."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith('APPCAST_')}
+    if extra:
+        env.update(extra)
+    return env
+
+
 def _load_py_module(path: Path, name: str):
     spec = importlib.util.spec_from_file_location(name, str(path))
     assert spec and spec.loader
@@ -96,12 +130,9 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
                 f'                    size    {len(tarball_bytes)}\n',
                 encoding='utf-8',
             )
-            subprocess.run(['git', 'init', '-q', '-b', 'master'], cwd=repo, check=True)
-            subprocess.run(['git', 'config', 'user.email', 't@example.com'], cwd=repo, check=True)
-            subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
-            subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
-            subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=repo, check=True)
-            subprocess.run(['git', 'tag', 'v1.2.3'], cwd=repo, check=True)
+            git_env = _clean_git_env()
+            _init_isolated_repo(repo, git_env)
+            subprocess.run(['git', 'tag', 'v1.2.3'], cwd=repo, env=git_env, check=True)
 
             dmg = repo / 'build/artifacts/FluxMarkdown.dmg'
             dmg.write_bytes(b'dummy-dmg-bytes-v1')
@@ -110,8 +141,8 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
             tarball.write_bytes(b'dummy-tarball')
             notes = repo / 'release_notes_tmp.md'
             notes.write_text('# Notes\n', encoding='utf-8')
-            head_oid = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, text=True).strip()
-            tag_oid = subprocess.check_output(['git', 'rev-parse', 'v1.2.3'], cwd=repo, text=True).strip()
+            head_oid = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo, env=git_env, text=True).strip()
+            tag_oid = subprocess.check_output(['git', 'rev-parse', 'v1.2.3'], cwd=repo, env=git_env, text=True).strip()
             (repo / 'build/artifacts/prep-v1.2.3.json').write_text(json.dumps({
                 'version': '1.2.3',
                 'tag': 'v1.2.3',
@@ -129,7 +160,7 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
                     '--expected-dmg-path', str(dmg),
                     '--expected-dmg-sha256', '0' * 64,
                 ],
-                cwd=repo, capture_output=True, text=True,
+                cwd=repo, env=git_env, capture_output=True, text=True,
             )
             self.assertNotEqual(bad_res.returncode, 0)
             self.assertFalse(manifest.exists())
@@ -141,7 +172,7 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
                     '--expected-dmg-path', str(dmg),
                     '--expected-dmg-sha256', good_sha,
                 ],
-                cwd=repo, capture_output=True, text=True,
+                cwd=repo, env=git_env, capture_output=True, text=True,
             )
             self.assertEqual(ok_res.returncode, 0, ok_res.stdout + ok_res.stderr)
             self.assertTrue(manifest.is_file())
@@ -216,27 +247,68 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
                 },
             }), encoding='utf-8')
 
-            # Provide stub macOS tools (codesign, lsregister, pluginkit, qlmanage, defaults, xattr, ditto)
+            # B24-05 & B24-06: Use explicit FLUX_DEFAULTS_BIN / FLUX_PLUGINKIT_BIN / FLUX_LSREGISTER_BIN
+            # shims plus clean env overriding BOTH FLUX_QL_USER_LOCK_FILE and FLUX_QL_USER_COMMIT_STATE_FILE
+            # so neither the host plug-in DB, host preferences, nor ambient user commit state is touched!
             stub_bin = tmp / 'bin'
             stub_bin.mkdir()
-            for tool in ('codesign', 'pluginkit', 'qlmanage', 'defaults', 'xattr'):
-                p = stub_bin / tool
-                p.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
-                p.chmod(0o755)
+            shim_calls_log = tmp / 'shim-calls.log'
+            defaults_shim = stub_bin / 'defaults'
+            defaults_shim.write_text(textwrap.dedent(f"""\
+                #!/bin/sh
+                printf 'defaults %s\\n' "$*" >> "{shim_calls_log}"
+                if [ "${{1:-}}" = "export" ]; then
+                    if [ "${{3:-}}" != "" ] && [ "${{3:-}}" != "-" ]; then
+                        cat <<'PLIST' > "$3"
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+                <plist version="1.0"><dict></dict></plist>
+                PLIST
+                    else
+                        cat <<'PLIST'
+                <?xml version="1.0" encoding="UTF-8"?>
+                <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+                <plist version="1.0"><dict></dict></plist>
+                PLIST
+                    fi
+                fi
+                exit 0
+            """), encoding='utf-8')
+            defaults_shim.chmod(0o755)
+            pluginkit_shim = stub_bin / 'pluginkit'
+            pluginkit_shim.write_text(textwrap.dedent(f"""\
+                #!/bin/sh
+                printf 'pluginkit %s\\n' "$*" >> "{shim_calls_log}"
+                exit 0
+            """), encoding='utf-8')
+            pluginkit_shim.chmod(0o755)
+            lsregister_shim = stub_bin / 'lsregister'
+            lsregister_shim.write_text(textwrap.dedent(f"""\
+                #!/bin/sh
+                printf 'lsregister %s\\n' "$*" >> "{shim_calls_log}"
+                exit 0
+            """), encoding='utf-8')
+            lsregister_shim.chmod(0o755)
 
-            env = dict(os.environ)
-            env['HOME'] = str(fake_home)
-            env['PATH'] = f'{stub_bin}:/usr/bin:/bin:/usr/sbin:/sbin'
-            env['FLUX_QL_USER_LOCK_FILE'] = str(lock_file)
-            env['FLUX_INSTALL_SKIP_CODESIGN_VERIFY'] = '1'
-            env['FLUX_INSTALL_SKIP_LSREGISTER'] = '1'
-            env['FLUX_INSTALL_SKIP_QL_RESET'] = '1'
+            env = {
+                'HOME': str(fake_home),
+                'PATH': f'{stub_bin}:/usr/bin:/bin:/usr/sbin:/sbin',
+                'TMPDIR': str(tmp),
+                'FLUX_QL_USER_LOCK_FILE': str(lock_file),
+                'FLUX_QL_USER_COMMIT_STATE_FILE': str(state_file),
+                'FLUX_DEFAULTS_BIN': str(defaults_shim),
+                'FLUX_PLUGINKIT_BIN': str(pluginkit_shim),
+                'FLUX_LSREGISTER_BIN': str(lsregister_shim),
+            }
 
             res = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src_app), '--appdir', str(dest_a.parent)],
                 capture_output=True, text=True, env=env, timeout=30,
             )
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            shim_calls = shim_calls_log.read_text(encoding='utf-8') if shim_calls_log.is_file() else ''
+            self.assertIn('defaults export', shim_calls)
+            self.assertIn('pluginkit ', shim_calls)
             after_state = json.loads(state_file.read_text(encoding='utf-8'))
             # Pending commit bumped 1 -> 2, and dest A's commit bumped 2 -> 3, clearing pending_commit!
             self.assertGreaterEqual(after_state['commit_seq'], 3, after_state)
@@ -272,7 +344,7 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
     # MARK: - B23-12..B23-26: Release pipeline, DMG guard, MacPorts, Sparkle, Appcast, Delete, Homebrew
     def test_b23_12_to_b23_18_remote_build_dmg_guard_macports_publish(self):
         remote_txt = (ROOT / 'scripts/build-release-remotely.sh').read_text(encoding='utf-8')
-        self.assertIn('return 126,', remote_txt)
+        self.assertIn('_PreLaunchDeadlineExpired', remote_txt)
         self.assertIn('RENAME_SWAP', remote_txt)
         self.assertIn('.promotion.json', remote_txt)
 
@@ -311,7 +383,8 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
             )
             self.assertEqual(r.stdout.strip(), 'unknown', r.stdout + r.stderr)
 
-        # B23-17: MacPorts exporter rejects colliding output/Portfile/intent/digest paths BEFORE writing!
+        # B23-17 & B24-03 & B24-42: MacPorts exporter rejects colliding output/Portfile/intent/digest
+        # paths BEFORE writing using valid 1-arg CLI invocation + FLUX_PORTFILE_DIGEST_OUT alias!
         with tempfile.TemporaryDirectory(prefix='flux-b23-17-') as d:
             tmp = Path(d)
             repo = tmp / 'repo'
@@ -321,19 +394,19 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
             portfile = repo / 'macports/Portfile'
             orig_port = '# original portfile\nversion 1.0.0\n'
             portfile.write_text(orig_port, encoding='utf-8')
-            subprocess.run(['git', 'init', '-q', '-b', 'master'], cwd=repo, check=True)
-            subprocess.run(['git', 'config', 'user.email', 't@example.com'], cwd=repo, check=True)
-            subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo, check=True)
-            subprocess.run(['git', 'add', '.'], cwd=repo, check=True)
-            subprocess.run(['git', 'commit', '-q', '-m', 'init'], cwd=repo, check=True)
-            # Collide tarball output with macports/Portfile via relative alias!
-            env = dict(os.environ)
-            env['FLUX_PORTFILE_INTENT_OUT'] = str(tmp / 'intent.json')
+            git_env = _clean_git_env({
+                'FLUX_PORTFILE_INTENT_OUT': str(tmp / 'intent.json'),
+                'FLUX_PORTFILE_DIGEST_OUT': './macports/../macports/Portfile',
+            })
+            _init_isolated_repo(repo, git_env)
             r_col = subprocess.run(
-                ['/bin/bash', str(repo / 'scripts/create_macports_tarball.sh'), '1.2.3', './macports/../macports/Portfile'],
-                cwd=repo, capture_output=True, text=True, env=env,
+                ['/bin/bash', str(repo / 'scripts/create_macports_tarball.sh'), '1.2.3'],
+                cwd=repo, capture_output=True, text=True, env=git_env,
             )
             self.assertNotEqual(r_col.returncode, 0)
+            combined_col = r_col.stdout + r_col.stderr
+            self.assertIn('Portfile', combined_col, combined_col)
+            self.assertIn('FLUX_PORTFILE_DIGEST_OUT', combined_col, combined_col)
             self.assertEqual(portfile.read_text(encoding='utf-8'), orig_port)
 
         # B23-16 & B23-18: Verify MacPorts immutable resume + full 3-input snapshot in publish-release.sh.
@@ -376,9 +449,10 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
                   <enclosure url="https://github.com/xykong/flux-markdown/releases/download/v1.5.0/FluxMarkdown.dmg" length="456" type="application/octet-stream" sparkle:edSignature="dGVzdHNpZw=="/>
                 </item>
             """)
+            appcast_env = _clean_appcast_env()
             r_dup = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), str(appcast), '1.5.0'],
-                input=new_item_xml, capture_output=True, text=True,
+                input=new_item_xml, capture_output=True, text=True, env=appcast_env,
             )
             self.assertEqual(r_dup.returncode, 0, r_dup.stdout + r_dup.stderr)
             tree = ET.parse(appcast)
@@ -405,7 +479,7 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
             new_item_170 = new_item_xml.replace('1.5.0', '1.7.0').replace('200', '300')
             r_bad = subprocess.run(
                 [sys.executable, str(ROOT / 'scripts/write-appcast-item.py'), str(bad_appcast), '1.7.0'],
-                input=new_item_170, capture_output=True, text=True,
+                input=new_item_170, capture_output=True, text=True, env=appcast_env,
             )
             self.assertNotEqual(r_bad.returncode, 0)
             self.assertEqual(bad_appcast.read_text(encoding='utf-8'), bad_xml)
@@ -582,7 +656,7 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
         good_rec = {
             'pdfSha256': pdf_sha,
             'candidatePDFSha256': pdf_sha,
-            'structure': {'pdfSha256': pdf_sha, 'pages': 2, 'internalLinks': [{'destinationVerified': True}]},
+            'structure': {'pdfSha256': pdf_sha, 'pages': 2, 'internalLinks': [{'sourcePage': 2, 'destinationPage': 2, 'destinationVerified': True}]},
             'invalidExport': {'exitCode': 1, 'outputCreated': False, 'reason': 'mathematics-blocker-prepare-export', 'stage': 'prepare-export'},
             'candidateCommit': '1' * 40,
             'sourceCommit': '1' * 40,

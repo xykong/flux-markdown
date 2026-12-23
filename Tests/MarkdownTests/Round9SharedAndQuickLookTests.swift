@@ -369,12 +369,15 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
         XCTAssertNotEqual(reopenDraft.attachmentZipSHA256, initialJob.zipSHA256)
         let unzipDir = iso.rootDirectory.appendingPathComponent("unzip-q9-02")
         try FileManager.default.createDirectory(at: unzipDir, withIntermediateDirectories: true)
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        proc.arguments = ["-x", "-k", builtZip.path, unzipDir.path]
-        try proc.run()
-        proc.waitUntilExit()
-        XCTAssertEqual(proc.terminationStatus, 0)
+        let dittoRes = try runBoundedSubprocess(
+            executable: "/usr/bin/ditto",
+            arguments: ["-x", "-k", builtZip.path, unzipDir.path],
+            timeout: 15.0
+        )
+        XCTAssertFalse(dittoRes.timedOut)
+        XCTAssertFalse(dittoRes.killedSurvivingDescendants)
+        XCTAssertFalse(dittoRes.unresolvedOwnership)
+        XCTAssertEqual(dittoRes.terminationStatus, 0, dittoRes.stderrString)
         let diagText = try String(contentsOf: unzipDir.appendingPathComponent("diagnostics.txt"), encoding: .utf8)
         XCTAssertTrue(diagText.contains("Notes B"), "Archived diagnostics.txt must match edited Notes B")
 
@@ -590,14 +593,17 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
         bridge.cancelAll()
         releaseFirstWrite.signal()
 
-        XCTAssertTrue(waitUntil(timeout: 5.0) { replies.count == 2 })
+        XCTAssertTrue(waitUntil(timeout: 5.0) {
+            replies.filter { $0.status != "acknowledged" }.count == 2
+        })
+        let terminalReplies = replies.filter { $0.status != "acknowledged" }
         writeLock.lock()
         let executed = writtenURLs
         writeLock.unlock()
         XCTAssertEqual(executed, [file1], "Second queued write must be cancelled before executing writer")
         XCTAssertEqual(try String(contentsOf: file2, encoding: .utf8), "OLD-2", "Cancelled second write must not overwrite destination")
-        XCTAssertEqual(replies.first(where: { $0.id == "1" })?.status, "saved", "Already-committed first write must report truthful saved status")
-        XCTAssertEqual(replies.first(where: { $0.id == "2" })?.status, "cancelled")
+        XCTAssertEqual(terminalReplies.first(where: { $0.id == "1" })?.status, "saved", "Already-committed first write must report truthful saved status")
+        XCTAssertEqual(terminalReplies.first(where: { $0.id == "2" })?.status, "cancelled")
     }
 
     // MARK: - Q9-06: Preference migration and concurrent flush never deadlock
@@ -1151,12 +1157,15 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
         let job = try preparePersistedJob(for: draft)
         let unzipDir = iso.rootDirectory.appendingPathComponent("unzip-q9-21")
         try FileManager.default.createDirectory(at: unzipDir, withIntermediateDirectories: true)
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
-        proc.arguments = ["-x", "-k", job.zip.path, unzipDir.path]
-        try proc.run()
-        proc.waitUntilExit()
-        XCTAssertEqual(proc.terminationStatus, 0)
+        let dittoRes = try runBoundedSubprocess(
+            executable: "/usr/bin/ditto",
+            arguments: ["-x", "-k", job.zip.path, unzipDir.path],
+            timeout: 15.0
+        )
+        XCTAssertFalse(dittoRes.timedOut)
+        XCTAssertFalse(dittoRes.killedSurvivingDescendants)
+        XCTAssertFalse(dittoRes.unresolvedOwnership)
+        XCTAssertEqual(dittoRes.terminationStatus, 0, dittoRes.stderrString)
         XCTAssertTrue(FileManager.default.fileExists(atPath: unzipDir.appendingPathComponent("plot#1.png").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: unzipDir.appendingPathComponent("100%.png").path))
     }

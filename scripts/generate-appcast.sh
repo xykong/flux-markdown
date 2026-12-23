@@ -153,8 +153,11 @@ DMG_SNAPSHOT_DIR=""
 DMG_SNAPSHOT=""
 DMG_DEV=""
 cleanup() {
+    local code=$?
     local detach_ok=true
-    if [ -n "$DMG_MOUNT" ] || [ -n "$DMG_SNAPSHOT" ] || [ -n "$DMG_DEV" ]; then
+    if [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
+        detach_ok=false
+    elif [ -n "$DMG_MOUNT" ] || [ -n "$DMG_SNAPSHOT" ] || [ -n "$DMG_DEV" ]; then
         if detach_dmg_mount_verified "${DMG_MOUNT:-}" "${DMG_SNAPSHOT:-}" "${DMG_DEV:-}"; then
             DMG_MOUNT=""
             DMG_DEV=""
@@ -162,13 +165,16 @@ cleanup() {
             detach_ok=false
         fi
     fi
-    if [ "$detach_ok" = true ] && [ -n "$DMG_SNAPSHOT_DIR" ] && [ -d "$DMG_SNAPSHOT_DIR" ]; then
+    if [ "$detach_ok" = true ] && [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -ne 1 ] && [ -n "$DMG_SNAPSHOT_DIR" ] && [ -d "$DMG_SNAPSHOT_DIR" ]; then
         rm -rf "$DMG_SNAPSHOT_DIR" 2>/dev/null || true
         DMG_SNAPSHOT_DIR=""
         DMG_SNAPSHOT=""
     fi
     if [ -n "$TMP_WORK" ] && [ -d "$TMP_WORK" ]; then
         rm -rf "$TMP_WORK"
+    fi
+    if [ "$detach_ok" != true ] && [ "$code" -eq 0 ]; then
+        exit 125
     fi
 }
 trap cleanup EXIT
@@ -322,7 +328,11 @@ if [ "$SHOULD_VERIFY_KEY" -eq 1 ]; then
         fi
         PACKAGED_PLIST="$DMG_MOUNT/FluxMarkdown.app/Contents/Info.plist"
         VERIFY_PUBKEY=$(read_plist_sparkle_config "$PACKAGED_PLIST")
-        detach_dmg_mount_verified "${DMG_MOUNT:-}" "${DMG_SNAPSHOT:-}" "${DMG_DEV:-}" || exit 1
+        DETACH_RC=0
+        detach_dmg_mount_verified "${DMG_MOUNT:-}" "${DMG_SNAPSHOT:-}" "${DMG_DEV:-}" || DETACH_RC=$?
+        if [ "$DETACH_RC" -ne 0 ]; then
+            exit "$DETACH_RC"
+        fi
         DMG_MOUNT=""
         DMG_DEV=""
     else

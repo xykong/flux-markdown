@@ -1827,7 +1827,7 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                 'candidatePDFSha256': hashlib.sha256(cand_orig).hexdigest(),
                 'runnerCommit': 'c' * 40,
                 'exportMode': 'app-cli',
-                'structure': {'pdfSha256': hashlib.sha256(cand_orig).hexdigest()},
+                'structure': {'pdfSha256': hashlib.sha256(cand_orig).hexdigest(), 'pages': 2, 'internalLinks': [{'sourcePage': 2, 'destinationPage': 2, 'destinationVerified': True}]},
                 'invalidExport': {
                     'exitCode': 1,
                     'outputCreated': False,
