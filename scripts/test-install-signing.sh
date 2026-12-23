@@ -67,7 +67,18 @@ with tempfile.TemporaryDirectory(prefix="flux-install-signing-test-") as td:
             "CFBundleShortVersionString": "1.2.3",
         }))
         exe = bundle / "Contents/MacOS" / exe_name
-        exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        if exe_name == "FluxMarkdown":
+            exe.write_text(
+                '#!/bin/bash\n'
+                'if [ "$1" = "--register-only" ] && [ "$#" -eq 1 ] && [ -n "${FLUX_REGISTER_ONLY_ACK_TOKEN:-}" ]; then\n'
+                '  printf "flux_register_only_ack=%s\\n" "$FLUX_REGISTER_ONLY_ACK_TOKEN"\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 2\n',
+                encoding="utf-8",
+            )
+        else:
+            exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
         exe.chmod(0o755)
 
     # Create a modified copy of install.sh whose /usr/bin/codesign calls route to our recorder shim
@@ -155,18 +166,30 @@ sys.exit(0)
         t.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
         t.chmod(0o755)
     open_shim = shims / "open"
+    expected_installed_app = apps / "FluxMarkdown.app"
     open_shim.write_text(
         '#!/bin/bash\n'
-        'ack_file=""; ack_token=""\n'
+        'set -euo pipefail\n'
+        'saw_W=0; saw_n=0; saw_g=0; ack_file=""; env_kv=""; target_app=""; saw_args=0\n'
+        'forwarded=()\n'
         'while [ "$#" -gt 0 ]; do\n'
+        '  if [ "$saw_args" -eq 1 ]; then forwarded+=("$1"); shift; continue; fi\n'
         '  case "$1" in\n'
+        '    -W) saw_W=1; shift ;;\n'
+        '    -n) saw_n=1; shift ;;\n'
+        '    -g) saw_g=1; shift ;;\n'
         '    -o|--stdout) ack_file="$2"; shift 2 ;;\n'
-        '    --env) case "$2" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${2#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; esac; shift 2 ;;\n'
-        '    *) shift ;;\n'
+        '    --env) env_kv="$2"; shift 2 ;;\n'
+        '    --args) saw_args=1; shift ;;\n'
+        '    -*) echo "unexpected open flag: $1" >&2; exit 64 ;;\n'
+        '    *) target_app="$1"; shift ;;\n'
         '  esac\n'
         'done\n'
-        'if [ -n "$ack_file" ] && [ -n "$ack_token" ]; then printf "flux_register_only_ack=%s\\n" "$ack_token" > "$ack_file"; fi\n'
-        'exit 0\n',
+        f'if [ "$saw_W" -ne 1 ] || [ "$saw_n" -ne 1 ] || [ "$saw_g" -ne 1 ] || [ "$saw_args" -ne 1 ] || [ -z "$ack_file" ] || [ "$target_app" != "{expected_installed_app}" ]; then\n'
+        '  echo "invalid open registration invocation" >&2; exit 65\n'
+        'fi\n'
+        'case "$env_kv" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${env_kv#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; *) exit 66 ;; esac\n'
+        'FLUX_REGISTER_ONLY_ACK_TOKEN="$ack_token" "$target_app/Contents/MacOS/FluxMarkdown" "${forwarded[@]}" > "$ack_file"\n',
         encoding="utf-8",
     )
     open_shim.chmod(0o755)

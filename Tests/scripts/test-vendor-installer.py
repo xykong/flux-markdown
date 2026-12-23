@@ -130,19 +130,41 @@ elif cmd == "delete":
             os.environ['FLUX_QL_USER_LOCK_FILE'] = self._prev_ql_user_lock
         self.temp.cleanup()
 
-    def write_open_ack_shim(self, path):
+    def write_open_ack_shim(self, path, expected_app=None):
+        expected_bundle = str(expected_app) if expected_app is not None else str(self.apps / 'FluxMarkdown.app')
         path.write_text(
             '#!/bin/bash\n'
-            'ack_file=""; ack_token=""\n'
+            'set -euo pipefail\n'
+            'saw_W=0; saw_n=0; saw_g=0; ack_file=""; env_kv=""; target_app=""; saw_args=0\n'
+            'forwarded=()\n'
             'while [ "$#" -gt 0 ]; do\n'
+            '  if [ "$saw_args" -eq 1 ]; then forwarded+=("$1"); shift; continue; fi\n'
             '  case "$1" in\n'
+            '    -W) saw_W=1; shift ;;\n'
+            '    -n) saw_n=1; shift ;;\n'
+            '    -g) saw_g=1; shift ;;\n'
             '    -o|--stdout) ack_file="$2"; shift 2 ;;\n'
-            '    --env) case "$2" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${2#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; esac; shift 2 ;;\n'
-            '    *) shift ;;\n'
+            '    --env) env_kv="$2"; shift 2 ;;\n'
+            '    --args) saw_args=1; shift ;;\n'
+            '    -*) echo "unexpected open flag: $1" >&2; exit 64 ;;\n'
+            '    *) target_app="$1"; shift ;;\n'
             '  esac\n'
             'done\n'
-            'if [ -n "$ack_file" ] && [ -n "$ack_token" ]; then printf "flux_register_only_ack=%s\\n" "$ack_token" > "$ack_file"; fi\n'
-            'exit 0\n'
+            f'expected_bundle="{expected_bundle}"\n'
+            'if [ "$saw_W" -ne 1 ] || [ "$saw_n" -ne 1 ] || [ "$saw_g" -ne 1 ] || [ "$saw_args" -ne 1 ]; then\n'
+            '  echo "open missing required -W -n -g --args flags" >&2; exit 65\n'
+            'fi\n'
+            'if [ -z "$ack_file" ] || [ "$target_app" != "$expected_bundle" ]; then\n'
+            '  echo "open target mismatch: got=$target_app want=$expected_bundle" >&2; exit 66\n'
+            'fi\n'
+            'case "$env_kv" in\n'
+            '  FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${env_kv#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;;\n'
+            '  *) echo "open missing FLUX_REGISTER_ONLY_ACK_TOKEN env" >&2; exit 67 ;;\n'
+            'esac\n'
+            'if [ ! -x "$target_app/Contents/MacOS/FluxMarkdown" ]; then\n'
+            '  echo "target host binary missing: $target_app" >&2; exit 68\n'
+            'fi\n'
+            'FLUX_REGISTER_ONLY_ACK_TOKEN="$ack_token" "$target_app/Contents/MacOS/FluxMarkdown" "${forwarded[@]}" > "$ack_file"\n'
         )
         path.chmod(0o755)
 
@@ -236,6 +258,10 @@ elif cmd == "delete":
             f'{mutate_cmd}'
             'printf \'%s\\nMID=%s\\n\' "$*" "$MID_ORDER" > "$FLUX_TEST_RECEIPT"\n'
             f'exit {"42" if failure else "0"};;\n'
+            '--register-only)\n'
+            '  if [ "$#" -ne 1 ] || [ -z "${FLUX_REGISTER_ONLY_ACK_TOKEN:-}" ]; then exit 2; fi\n'
+            '  printf "flux_register_only_ack=%s\\n" "$FLUX_REGISTER_ONLY_ACK_TOKEN"\n'
+            '  exit 0;;\n'
             '*) exit 2;;\n'
             'esac\n'
         )
@@ -620,8 +646,13 @@ elif cmd == "delete":
         for installer in ('vendor', 'dev'):
             with self.subTest(installer=installer):
                 target = self.apps / 'FluxMarkdown.app'
-                if target.exists():
+                if target.exists() or target.is_symlink():
                     subprocess.run(['/bin/rm', '-rf', str(target)], check=True)
+                txn_p = self.apps / '.flux-install.txn.json'
+                if txn_p.exists() or txn_p.is_symlink():
+                    txn_p.unlink()
+                for stale in list(self.apps.glob('.flux-*install.*')):
+                    subprocess.run(['/bin/rm', '-rf', str(stale)], check=True)
                 self.app(self.apps, 'old', with_nested_bundle=(installer == 'dev'))
                 concurrent_src = self.app(self.base / f'concurrent-{installer}', 'concurrent', with_nested_bundle=(installer == 'dev'))
                 intended_src = self.app(self.base / f'intended-{installer}', 'intended', with_nested_bundle=(installer == 'dev'))
@@ -783,8 +814,13 @@ elif cmd == "delete":
         for installer in ('vendor', 'dev'):
             with self.subTest(installer=installer):
                 target = self.apps / 'FluxMarkdown.app'
-                if target.exists():
+                if target.exists() or target.is_symlink():
                     subprocess.run(['/bin/rm', '-rf', str(target)], check=True)
+                txn_p = self.apps / '.flux-install.txn.json'
+                if txn_p.exists() or txn_p.is_symlink():
+                    txn_p.unlink()
+                for stale in list(self.apps.glob('.flux-*install.*')):
+                    subprocess.run(['/bin/rm', '-rf', str(stale)], check=True)
                 self.app(self.apps, 'old', with_nested_bundle=(installer == 'dev'))
                 self.prefs_file.write_bytes(plistlib.dumps({
                     'unrelatedSetting': 'preserve-me',
@@ -793,12 +829,13 @@ elif cmd == "delete":
                 }))
                 tool_dir = self.base / f'b501-{installer}'
                 tool_dir.mkdir(exist_ok=True)
-                # Failing `rm` shim returning 17 ONLY when attempting to remove installed target app!
+                # Failing `rm` shim returning 17 ONLY when removing failed staged rollback bundle
+                # (either rollback-target.app on fallback volumes or swapped-out previous.app after RENAME_SWAP)!
                 rm_shim = tool_dir / 'rm'
                 rm_shim.write_text(
                     f'#!/bin/bash\n'
                     f'for arg in "$@"; do\n'
-                    f'  if [ "$arg" = "{target}" ] || [[ "$arg" == */rollback-target.app ]]; then\n'
+                    f'  if [ "$arg" = "{target}" ] || [[ "$arg" == */rollback-target.app ]] || [[ "$arg" == */previous.app ]]; then\n'
                     f'    printf "Simulated rm failure\\n" >&2\n'
                     f'    exit 17\n'
                     f'  fi\n'
@@ -822,33 +859,46 @@ elif cmd == "delete":
                     mutate_prefs=True,
                     with_nested_bundle=(installer == 'dev'),
                 )
-                env = dict(
-                    os.environ,
-                    PATH=f'{tool_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
-                    FLUX_TEST_RECEIPT=str(tool_dir / 'receipt'),
-                    FLUX_INSTALL_APPDIR=str(self.apps),
-                    FLUX_DEFAULTS_BIN=str(self.defaults_shim),
-                    FLUX_LSREGISTER_BIN=str(self.noop_shim),
-                    FLUX_PLUGINKIT_BIN=str(self.pluginkit_shim),
-                )
-                cmd = (
-                    ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(self.apps)]
-                    if installer == 'vendor'
-                    else ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)]
-                )
-                res = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
-                # Primary exit code (42) must be preserved (NOT replaced by rm's 17)!
-                self.assertEqual(res.returncode, 42, f'{installer} lost primary exit code: rc={res.returncode} err={res.stderr}')
-                # Quick Look preferences MUST still be rolled back!
-                prefs = plistlib.loads(self.prefs_file.read_bytes())
-                self.assertEqual(prefs['displayOrder'], ['com.other.QuickLook'])
-                self.assertIs(prefs['userHasOrdered'], False)
-                # Backup path MUST be preserved and reported on stderr!
-                self.assertIn('previous.app', res.stderr)
-                stage_dirs = list(self.apps.glob('.flux-*install.*'))
-                self.assertTrue(any((d / 'previous.app').is_dir() for d in stage_dirs), f'Backup previous.app not preserved for {installer}')
-                for d in stage_dirs:
-                    subprocess.run(['/bin/rm', '-rf', str(d)], check=True)
+                for mode_name, disable_swap in (('swap', '0'), ('fallback', '1')):
+                    if target.exists() or target.is_symlink():
+                        subprocess.run(['/bin/rm', '-rf', str(target)], check=True)
+                    self.app(self.apps, 'old', with_nested_bundle=(installer == 'dev'))
+                    self.prefs_file.write_bytes(plistlib.dumps({
+                        'unrelatedSetting': 'preserve-me',
+                        'displayOrder': ['com.other.QuickLook'],
+                        'userHasOrdered': False,
+                    }))
+                    env = dict(
+                        os.environ,
+                        PATH=f'{tool_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
+                        FLUX_TEST_DISABLE_RENAME_SWAP=disable_swap,
+                        FLUX_TEST_RECEIPT=str(tool_dir / 'receipt'),
+                        FLUX_INSTALL_APPDIR=str(self.apps),
+                        FLUX_DEFAULTS_BIN=str(self.defaults_shim),
+                        FLUX_LSREGISTER_BIN=str(self.noop_shim),
+                        FLUX_PLUGINKIT_BIN=str(self.pluginkit_shim),
+                    )
+                    cmd = (
+                        ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(self.apps)]
+                        if installer == 'vendor'
+                        else ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)]
+                    )
+                    res = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=30)
+                    # Primary exit code (42) must be preserved (NOT replaced by rm's 17)!
+                    self.assertEqual(res.returncode, 42, f'{installer}/{mode_name} lost primary exit code: rc={res.returncode} err={res.stderr}')
+                    # Quick Look preferences MUST still be rolled back!
+                    prefs = plistlib.loads(self.prefs_file.read_bytes())
+                    self.assertEqual(prefs['displayOrder'], ['com.other.QuickLook'])
+                    self.assertIs(prefs['userHasOrdered'], False)
+                    # B15-02: Even when deleting the failed staged bundle fails, the prior working app
+                    # MUST STILL be restored at `target` (never left missing!) and stage dir retained!
+                    self.assertEqual((target / 'Contents/Resources/marker').read_text(), 'old', f'{installer}/{mode_name} must restore old app even when rm fails')
+                    stage_dirs = list(self.apps.glob('.flux-*install.*'))
+                    expected_leftover = 'previous.app' if disable_swap == '0' else 'rollback-target.app'
+                    self.assertIn(expected_leftover, res.stderr, f'{installer}/{mode_name}: expected leftover warning on stderr: {res.stderr}')
+                    self.assertTrue(any((d / expected_leftover).is_dir() for d in stage_dirs), f'Unremovable {expected_leftover} not retained for {installer}/{mode_name}')
+                    for d in stage_dirs:
+                        subprocess.run(['/bin/rm', '-rf', str(d)], check=True)
 
     # MARK: - B5-02: Interrupting dev installer post-commit duti does not roll back committed app
 

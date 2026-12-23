@@ -31,6 +31,7 @@ lock_timeout="${FLUX_INSTALL_LOCK_TIMEOUT:-60}"
 # installers targeting different APP_DIRs never overlap Quick Look preference/election writes!
 ql_user_lock_file="${FLUX_QL_USER_LOCK_FILE:-${HOME}/Library/Caches/com.xykong.Markdown/ql-transaction.flock}"
 ql_user_unresolved_file="${ql_user_lock_file}.unresolved-owner"
+export FLUX_QL_USER_UNRESOLVED_FILE="$ql_user_unresolved_file"
 ql_user_lock_acquired=false
 lock_file="$app_dir/.flux-install.flock"
 lock_acquired=false
@@ -125,12 +126,22 @@ use IO::Handle;
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use POSIX qw(:sys_wait_h :errno_h);
 
-my ($timeout, $out_path, $err_path, $unresolved_path, $marker_path, @cmd) = @ARGV;
+my ($timeout, $out_path, $err_path, $unresolved_path, $user_unresolved_path, $marker_path, @cmd) = @ARGV;
 $timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
+$user_unresolved_path = ($ENV{FLUX_QL_USER_UNRESOLVED_FILE} // "") unless defined $user_unresolved_path && length($user_unresolved_path);
+my @owner_paths = ();
+my %seen_owner = ();
+for my $p ($unresolved_path, $user_unresolved_path) {
+    next unless defined $p && length($p);
+    next if $seen_owner{$p}++;
+    push @owner_paths, $p;
+}
 
-# B14-12: Refuse to launch another helper or overwrite an existing unresolved ownership marker!
-if (defined $unresolved_path && length($unresolved_path) && (-e $unresolved_path || -l $unresolved_path)) {
-    exit 125;
+# B14-12 & B15-03: Refuse to launch another helper or overwrite ANY existing unresolved ownership marker!
+for my $p (@owner_paths) {
+    if (-e $p || -l $p) {
+        exit 125;
+    }
 }
 
 my $interrupted_sig = 0;
@@ -197,36 +208,50 @@ my $write_atomic_owner = sub {
     }
     return 1;
 };
+my $write_all_owners = sub {
+    my $all_ok = 1;
+    for my $p (@owner_paths) {
+        if (!$write_atomic_owner->($p)) {
+            $all_ok = 0;
+        }
+    }
+    return $all_ok;
+};
 my $retire_owner = sub {
-    return unless defined $unresolved_path && length($unresolved_path);
-    if (open(my $rf, "<", $unresolved_path)) {
-        my $cur = <$rf>;
-        close($rf);
-        $cur =~ s/^\s+|\s+$//g if defined $cur;
-        unlink($unresolved_path) if defined $cur && $cur eq "$pid";
+    for my $p (@owner_paths) {
+        if (open(my $rf, "<", $p)) {
+            my $cur = <$rf>;
+            close($rf);
+            $cur =~ s/^\s+|\s+$//g if defined $cur;
+            unlink($p) if defined $cur && $cur eq "$pid";
+        }
     }
 };
 my $mark_unresolved_extra = sub {
     if (defined $marker_path && length($marker_path)) {
         $write_atomic_owner->($marker_path);
     }
-    if (defined $unresolved_path && length($unresolved_path)) {
-        $write_atomic_owner->($unresolved_path);
-    }
+    $write_all_owners->();
 };
 
-# Checked prerequisite: persist in-flight group ownership BEFORE releasing child to exec!
-if (!$write_atomic_owner->($unresolved_path)) {
+# Checked prerequisite (B15-03): persist BOTH destination and per-user group ownership BEFORE releasing child!
+if (!$write_all_owners->()) {
     close($gate_w);
     kill "KILL", -$pid;
     kill "KILL", $pid;
     my $kd = $now->() + 2.0;
+    my $pre_reaped = 0;
     while ($now->() < $kd) {
         my $w = waitpid($pid, WNOHANG);
-        last if ($w == $pid || $w < 0) && !$group_alive->();
+        if ($w == $pid || $w < 0) { $pre_reaped = 1; }
+        last if $pre_reaped && !$group_alive->();
         sleep 0.02;
     }
-    $mark_unresolved_extra->();
+    if ($pre_reaped && !$group_alive->()) {
+        $retire_owner->();
+    } else {
+        $mark_unresolved_extra->();
+    }
     exit 125;
 }
 my $nw = POSIX::write(fileno($gate_w), "G", 1);
@@ -330,13 +355,10 @@ run_bounded_cmd_streams() {
         return 125
     fi
     local rc=0
-    /usr/bin/perl -e "$PERL_GROUP_SUPERVISOR" -- "$timeout_sec" "$out_file" "$err_file" "$lock_unresolved_file" "" "$@" || rc=$?
+    /usr/bin/perl -e "$PERL_GROUP_SUPERVISOR" -- "$timeout_sec" "$out_file" "$err_file" "$lock_unresolved_file" "${ql_user_unresolved_file:-}" "" "$@" || rc=$?
     if [ "$rc" -eq 125 ]; then
         unresolved_child_ownership=true
         keep_work_on_exit=true
-        if [ -f "$lock_unresolved_file" ] && [ ! -e "$ql_user_unresolved_file" ] && [ ! -L "$ql_user_unresolved_file" ]; then
-            cp -f "$lock_unresolved_file" "${ql_user_unresolved_file}.tmp.$$" 2>/dev/null && mv -f "${ql_user_unresolved_file}.tmp.$$" "$ql_user_unresolved_file" 2>/dev/null || true
-        fi
     fi
     return "$rc"
 }
@@ -658,8 +680,9 @@ release_lock() {
     fi
 }
 
-# B14-10: Reconcile any interrupted two-step placement transaction record under the installer lock
-# so a SIGKILL between backup move and exclusive placement automatically restores the prior bundle!
+# B14-10, B15-02, B15-11: Reconcile any interrupted forward-placement OR rollback transaction record
+# under the installer lock! Never unlink the journal when target is occupied by a foreign object;
+# classify target against both backup_id and staged_id and validate the bundle before retiring!
 reconcile_interrupted_install_txn() {
     if [ ! -e "$txn_file" ] && [ ! -L "$txn_file" ]; then
         return 0
@@ -677,7 +700,11 @@ function run(argv) {
     var j = JSON.parse(ObjC.unwrap($.NSString.alloc.initWithDataEncoding(d, $.NSUTF8StringEncoding)));
     if (!j || typeof j !== 'object' || Array.isArray(j)) return 'CORRUPT';
     if (typeof j.target !== 'string' || typeof j.backup !== 'string' || typeof j.backup_id !== 'string') return 'CORRUPT';
-    return j.target + '\t' + j.backup + '\t' + j.backup_id;
+    var phase = (j.phase === undefined || j.phase === null) ? 'install' : j.phase;
+    if (phase !== 'install' && phase !== 'rollback') return 'CORRUPT';
+    var stagedId = (typeof j.staged_id === 'string') ? j.staged_id : '';
+    var rbSlot = (typeof j.rollback_slot === 'string') ? j.rollback_slot : '';
+    return [j.target, j.backup, j.backup_id, phase, stagedId, rbSlot].join('\t');
 }
 JXA_TXN
     )
@@ -685,8 +712,8 @@ JXA_TXN
         printf 'Corrupt interrupted-install transaction record %s; inspect and recover manually.\n' "$txn_file" >&2
         return 1
     fi
-    local rec_target="" rec_backup="" rec_backup_id=""
-    IFS=$'\t' read -r rec_target rec_backup rec_backup_id <<< "$txn_fields"
+    local rec_target="" rec_backup="" rec_backup_id="" rec_phase="" rec_staged_id="" rec_rb_slot=""
+    IFS=$'\t' read -r rec_target rec_backup rec_backup_id rec_phase rec_staged_id rec_rb_slot <<< "$txn_fields"
     if [ "$rec_target" != "$target" ]; then
         printf 'Interrupted-install transaction target mismatch (%s != %s); inspect manually.\n' "$rec_target" "$target" >&2
         return 1
@@ -705,17 +732,83 @@ function run(argv) {
 }
 JXA_TXN_RESTORE
                 then
-                    rm -f "$txn_file" || true
-                    printf 'Recovered previous FluxMarkdown bundle from interrupted installation.\n' >&2
-                    return 0
+                    local restored_chk_id=""
+                    restored_chk_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+                    if [ "$restored_chk_id" = "$rec_backup_id" ]; then
+                        rm -f "$txn_file" || true
+                        printf 'Recovered previous FluxMarkdown bundle from interrupted %s transaction.\n' "$rec_phase" >&2
+                        return 0
+                    fi
                 fi
             fi
         fi
-        printf 'Interrupted installation left %s missing and backup %s could not be verified/restored.\n' "$target" "$rec_backup" >&2
+        printf 'Interrupted %s left %s missing and backup %s could not be verified/restored; retaining %s.\n' "$rec_phase" "$target" "$rec_backup" "$txn_file" >&2
         return 1
     fi
-    rm -f "$txn_file" || true
-    return 0
+
+    # B15-11: Target exists — classify its dev:ino against recorded backup_id / staged_id and validate!
+    local cur_target_id=""
+    cur_target_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+    if [ "$rec_phase" = "rollback" ]; then
+        if [ -n "$cur_target_id" ] && [ "$cur_target_id" = "$rec_backup_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+            rm -f "$txn_file" || true
+            return 0
+        fi
+        if [ -n "$rec_staged_id" ] && [ "$cur_target_id" = "$rec_staged_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+            if [ -d "$rec_backup" ] && [ ! -L "$rec_backup" ]; then
+                local cur_bak_id=""
+                cur_bak_id=$(/usr/bin/stat -f '%d:%i' "$rec_backup" 2>/dev/null || true)
+                if [ "$cur_bak_id" = "$rec_backup_id" ] && validate_flux_bundle_at_path "$rec_backup"; then
+                    if [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
+                        if /usr/bin/osascript -l JavaScript - "$rec_backup" "$target" <<'JXA_TXN_RB_SWAP' >/dev/null 2>&1
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) { if ($.renameatx_np(-2, argv[0], -2, argv[1], 2) !== 0) $.exit(1); }
+JXA_TXN_RB_SWAP
+                        then
+                            if [ "$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)" = "$rec_backup_id" ]; then
+                                rm -f "$txn_file" || true
+                                printf 'Completed interrupted rollback atomically via RENAME_SWAP.\n' >&2
+                                return 0
+                            fi
+                        fi
+                    fi
+                    local fb_slot="${rec_rb_slot:-$(/usr/bin/dirname "$rec_backup")/rollback-recovered.app}"
+                    if [ -e "$fb_slot" ] || [ -L "$fb_slot" ]; then
+                        fb_slot="$(/usr/bin/dirname "$rec_backup")/rollback-recovered-$$.app"
+                    fi
+                    if /usr/bin/osascript -l JavaScript - "$target" "$fb_slot" "$rec_backup" <<'JXA_TXN_RB_FB' >/dev/null 2>&1
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    if ($.renameatx_np(-2, argv[0], -2, argv[1], 4) !== 0) $.exit(1);
+    if ($.renameatx_np(-2, argv[2], -2, argv[0], 4) !== 0) $.exit(2);
+}
+JXA_TXN_RB_FB
+                    then
+                        if [ "$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)" = "$rec_backup_id" ]; then
+                            rm -f "$txn_file" || true
+                            printf 'Recovered previous FluxMarkdown bundle from interrupted rollback.\n' >&2
+                            return 0
+                        fi
+                    fi
+                fi
+            fi
+        fi
+        printf 'Foreign or unrecognized object occupies %s (id=%s) while interrupted rollback backup %s (id=%s) is pending; retaining %s and backup untouched.\n' "$target" "${cur_target_id:-unknown}" "$rec_backup" "$rec_backup_id" "$txn_file" >&2
+        return 1
+    fi
+
+    if [ -n "$cur_target_id" ] && [ "$cur_target_id" = "$rec_backup_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+        rm -f "$txn_file" || true
+        return 0
+    fi
+    if [ -n "$rec_staged_id" ] && [ "$cur_target_id" = "$rec_staged_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+        rm -f "$txn_file" || true
+        return 0
+    fi
+    printf 'Foreign or unrecognized object occupies %s (id=%s) while interrupted installation backup %s (id=%s) is pending; retaining %s and backup untouched. Remove the obstruction and retry.\n' "$target" "${cur_target_id:-unknown}" "$rec_backup" "$rec_backup_id" "$txn_file" >&2
+    return 1
 }
 
 # Classify domain presence distinctly into ok / absent / failed using bounded command execution (B11-05, B14-12).
@@ -856,10 +949,10 @@ restore_ql_keys_if_changed() {
         local unresolved_marker="$work/.unresolved-child-ownership"
         rm -f "$unresolved_marker" || true
         local jxa_rc=0
-        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$work/ql-ledger-live.plist" "$work/ql-ledger-verify.plist" "$unresolved_marker" "$lock_unresolved_file" "$PERL_GROUP_SUPERVISOR" <<'JXA_LEDGER' || jxa_rc=$?
+        /usr/bin/osascript -l JavaScript - "$defaults_bin" "$ql_domain" "$ledger_file" "$work/ql-ledger-live.plist" "$work/ql-ledger-verify.plist" "$unresolved_marker" "$lock_unresolved_file" "${ql_user_unresolved_file:-}" "$PERL_GROUP_SUPERVISOR" <<'JXA_LEDGER' || jxa_rc=$?
 ObjC.import('Foundation');
 function run(argv) {
-    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], livePath = argv[3], verifyPath = argv[4], unresolvedMarker = argv[5], lockUnresolvedPath = argv[6], perlSupervisor = argv[7];
+    var defaultsBin = argv[0], domain = argv[1], ledgerPath = argv[2], livePath = argv[3], verifyPath = argv[4], unresolvedMarker = argv[5], lockUnresolvedPath = argv[6], userUnresolvedPath = argv[7], perlSupervisor = argv[8];
     var fm = $.NSFileManager.defaultManager;
     var ledgerData = $.NSData.dataWithContentsOfFile(ledgerPath);
     if (!ledgerData || ledgerData.isNil()) throw Error('Could not read change ledger');
@@ -870,11 +963,16 @@ function run(argv) {
         for (var i = 0; i < v.length; i++) if (typeof v[i] !== 'string') return false;
         return true;
     }
-    // B13-09: Strictly validate the entire Quick Look ledger BEFORE issuing ANY preference write
-    // or deletion. Permit deletion ONLY when hasPre* === false is explicitly proven; reject
-    // missing/mistyped written* or pre* fields without touching live defaults.
+    // B13-09 & B15-04: Strictly validate the entire Quick Look ledger BEFORE issuing ANY preference write
+    // or deletion. Reject contradictory non-null pre* values when hasPre* === false!
     if (typeof ledger.wroteDisplayOrder !== 'boolean' || typeof ledger.wroteUserHasOrdered !== 'boolean') {
         throw Error('Incomplete Quick Look change ledger: wroteDisplayOrder/wroteUserHasOrdered must be booleans');
+    }
+    if (ledger.hasPreDisplayOrder === false && ledger.preDisplayOrder !== undefined && ledger.preDisplayOrder !== null) {
+        throw Error('Contradictory Quick Look change ledger: hasPreDisplayOrder=false with non-null preDisplayOrder');
+    }
+    if (ledger.hasPreUserHasOrdered === false && ledger.preUserHasOrdered !== undefined && ledger.preUserHasOrdered !== null) {
+        throw Error('Contradictory Quick Look change ledger: hasPreUserHasOrdered=false with non-null preUserHasOrdered');
     }
     if (ledger.wroteDisplayOrder) {
         if (!isStrictStringArray(ledger.writtenDisplayOrder)) {
@@ -923,7 +1021,7 @@ function run(argv) {
         fm.createFileAtPathContentsAttributes(errFile, $.NSData.data, $({ NSFilePosixPermissions: 0o600 }));
         var task = $.NSTask.alloc.init;
         task.executableURL = $.NSURL.fileURLWithPath('/usr/bin/perl');
-        var fullArgs = ['-e', perlSupervisor, '--', String(cmdTimeoutSec), outFile, errFile, lockUnresolvedPath, unresolvedMarker, defaultsBin].concat(args);
+        var fullArgs = ['-e', perlSupervisor, '--', String(cmdTimeoutSec), outFile, errFile, lockUnresolvedPath, userUnresolvedPath, unresolvedMarker, defaultsBin].concat(args);
         task.arguments = $(fullArgs);
         var launched = false;
         try {
@@ -1299,8 +1397,12 @@ cleanup() {
     fi
     if { [ "$status" -ne 0 ] || [ "$install_completed" != true ]; } && [ -n "$work" ] && [ -d "$work" ]; then
         local can_restore_previous=true
-        # B13-05: Skip public isolation completely when the private staged bundle is still in place
-        # (placement never happened), and before isolating check live target dev:ino == staged_object_id!
+        local restored_by_swap=false
+        local pending_cleanup_slot=""
+        # B15-02: Prefer atomic RENAME_SWAP rollback when both placed target and verified previous.app
+        # exist so target is NEVER absent! On fallback volumes, persist & fsync rollback-phase TXN
+        # BEFORE isolating target, restore previous.app BEFORE deleting rollback_slot, and never skip
+        # restoration if removing rollback_slot fails!
         if [ ! -e "$work/FluxMarkdown.app" ] && [ ! -L "$work/FluxMarkdown.app" ] && { [ -e "$target" ] || [ -L "$target" ]; } && [ -n "$staged_object_id" ]; then
             local pre_iso_id
             pre_iso_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
@@ -1311,10 +1413,58 @@ cleanup() {
                     printf 'Target %s ownership changed before rollback deletion (%s != %s); leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "${pre_iso_id:-absent}" "$staged_object_id" "$work" >&2
                 fi
             else
-            # B12-04: Atomically move current public path to a private rollback slot via RENAME_EXCL
-            # and verify moved object identity against staged_object_id BEFORE any recursive deletion!
-            local rollback_slot="$work/rollback-target.app"
-            if /usr/bin/osascript -l JavaScript - "$target" "$rollback_slot" <<'JXA_STAGE_ROLLBACK'
+                local has_prev_backup=false
+                local prev_bak_id=""
+                if [ -d "$work/previous.app" ] && [ ! -L "$work/previous.app" ]; then
+                    prev_bak_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
+                    if [ -n "$prev_bak_id" ] && validate_flux_bundle_at_path "$work/previous.app"; then
+                        has_prev_backup=true
+                    fi
+                fi
+                if [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
+                    if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" "$prev_bak_id" "$staged_object_id" <<'JXA_RB_SWAP' >/dev/null 2>&1
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function devIno(path) {
+    var attrs = $.NSFileManager.defaultManager.attributesOfItemAtPathError(path, null);
+    if (!attrs || attrs.isNil()) return '';
+    var d = attrs.objectForKey($.NSFileSystemNumber);
+    var i = attrs.objectForKey($.NSFileSystemFileNumber);
+    if (!d || d.isNil() || !i || i.isNil()) return '';
+    return String(ObjC.unwrap(d)) + ':' + String(ObjC.unwrap(i));
+}
+function run(argv) {
+    if ($.renameatx_np(-2, argv[0], -2, argv[1], 2) !== 0) $.exit(1);
+    if (devIno(argv[1]) !== argv[2] || devIno(argv[0]) !== argv[3]) $.exit(2);
+}
+JXA_RB_SWAP
+                    then
+                        restored_by_swap=true
+                        rm -f "$txn_file" || true
+                        if ! rm -rf "$work/previous.app"; then
+                            keep_work=true
+                            printf 'Previous %s restored atomically, but failed to remove failed staged bundle at %s/previous.app\n' "$target" "$work" >&2
+                        fi
+                    fi
+                fi
+                if [ "$restored_by_swap" != true ]; then
+                    local rollback_slot="$work/rollback-target.app"
+                    if [ "$has_prev_backup" = true ]; then
+                        /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+                            my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id) = @ARGV;
+                            my $tmp = "$txn.tmp.$$";
+                            open(my $fh, ">", $tmp) or die "txn open failed: $!\n";
+                            my $json = JSON::PP->new->canonical->encode({
+                                phase => "rollback", target => $target, backup => $backup,
+                                backup_id => $bak_id, rollback_slot => $rb_slot, staged_id => $stg_id
+                            });
+                            print $fh "$json\n" or die "txn write failed: $!\n";
+                            $fh->flush() and defined($fh->sync()) or die "txn fsync failed: $!\n";
+                            close($fh) or die "txn close failed: $!\n";
+                            rename($tmp, $txn) or die "txn rename failed: $!\n";
+                        ' -- "$txn_file" "$target" "$work/previous.app" "$prev_bak_id" "$rollback_slot" "$staged_object_id" 2>/dev/null || true
+                    fi
+                    if /usr/bin/osascript -l JavaScript - "$target" "$rollback_slot" <<'JXA_STAGE_ROLLBACK'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) {
@@ -1322,21 +1472,19 @@ function run(argv) {
     if (rc !== 0) throw Error('rollback isolation RENAME_EXCL failed rc=' + rc);
 }
 JXA_STAGE_ROLLBACK
-            then
-                local moved_id
-                moved_id=$(/usr/bin/stat -f '%d:%i' "$rollback_slot" 2>/dev/null || true)
-                if [ "$moved_id" = "$staged_object_id" ]; then
-                    if rm -rf "$rollback_slot"; then
-                        placed=true
-                    else
-                        keep_work=true
-                        can_restore_previous=false
-                        printf 'Failed to remove staged rollback bundle %s; backup preserved at %s/previous.app\n' "$rollback_slot" "$work" >&2
-                    fi
-                else
-                    keep_work=true
-                    can_restore_previous=false
-                    if /usr/bin/osascript -l JavaScript - "$rollback_slot" "$target" <<'JXA_RESTORE_INTERVENING'
+                    then
+                        local moved_id
+                        moved_id=$(/usr/bin/stat -f '%d:%i' "$rollback_slot" 2>/dev/null || true)
+                        if [ "$moved_id" = "$staged_object_id" ]; then
+                            placed=true
+                            pending_cleanup_slot="$rollback_slot"
+                            if [ "${FLUX_TEST_EXIT_AFTER_ROLLBACK_ISOLATE:-0}" = "1" ]; then
+                                kill -KILL $$
+                            fi
+                        else
+                            keep_work=true
+                            can_restore_previous=false
+                            if /usr/bin/osascript -l JavaScript - "$rollback_slot" "$target" <<'JXA_RESTORE_INTERVENING'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) {
@@ -1344,26 +1492,27 @@ function run(argv) {
     if (rc !== 0) throw Error('restore intervening RENAME_EXCL failed rc=' + rc);
 }
 JXA_RESTORE_INTERVENING
-                    then
-                        printf 'Target %s ownership changed before rollback deletion (%s != %s); restored intervening installation untouched and preserving backup at %s/previous.app\n' "$target" "$moved_id" "$staged_object_id" "$work" >&2
-                    else
-                        printf 'Target %s ownership changed before rollback deletion (%s != %s); preserved intervening installation at %s and backup at %s/previous.app\n' "$target" "$moved_id" "$staged_object_id" "$rollback_slot" "$work" >&2
+                            then
+                                rm -f "$txn_file" || true
+                                printf 'Target %s ownership changed before rollback deletion (%s != %s); restored intervening installation untouched and preserving backup at %s/previous.app\n' "$target" "$moved_id" "$staged_object_id" "$work" >&2
+                            else
+                                printf 'Target %s ownership changed before rollback deletion (%s != %s); preserved intervening installation at %s and backup at %s/previous.app\n' "$target" "$moved_id" "$staged_object_id" "$rollback_slot" "$work" >&2
+                            fi
+                        fi
+                    elif [ "$placed" = true ]; then
+                        keep_work=true
+                        can_restore_previous=false
+                        printf 'Could not isolate %s into private rollback slot; leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "$work" >&2
                     fi
                 fi
-            elif [ "$placed" = true ]; then
-                keep_work=true
-                can_restore_previous=false
-                printf 'Could not isolate %s into private rollback slot; leaving current installation untouched and preserving backup at %s/previous.app\n' "$target" "$work" >&2
-            fi
             fi
         fi
-        if [ "$can_restore_previous" = true ]; then
+        local previous_restored_on_disk="$restored_by_swap"
+        if [ "$restored_by_swap" != true ] && [ "$can_restore_previous" = true ]; then
             if [ -e "$work/previous.app" ] || [ -L "$work/previous.app" ]; then
                 if [ ! -e "$target" ] && [ ! -L "$target" ]; then
                     local prev_id restored_id
                     prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
-                    # Atomic exclusive restore via renameatx_np(RENAME_EXCL) + dev:ino check so a
-                    # concurrent installer creating target cannot cause previous.app nesting (B7-18).
                     if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_EXCL'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
@@ -1378,6 +1527,28 @@ JXA_RESTORE_EXCL
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
                         if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
                             rm -f "$txn_file" || true
+                            previous_restored_on_disk=true
+                        else
+                            keep_work=true
+                            printf 'Restored %s identity mismatch (%s != %s).\n' "$target" "$restored_id" "$prev_id" >&2
+                        fi
+                    else
+                        keep_work=true
+                        printf 'Failed to restore previous %s; backup preserved at %s/previous.app\n' "$target" "$work" >&2
+                    fi
+                else
+                    keep_work=true
+                    printf 'Target %s already exists; preserving previous installation backup at %s/previous.app\n' "$target" "$work" >&2
+                fi
+            fi
+        fi
+        if [ -n "$pending_cleanup_slot" ] && { [ -e "$pending_cleanup_slot" ] || [ -L "$pending_cleanup_slot" ]; }; then
+            if ! rm -rf "$pending_cleanup_slot"; then
+                keep_work=true
+                printf 'Failed to remove staged rollback bundle %s; retaining staging directory %s\n' "$pending_cleanup_slot" "$work" >&2
+            fi
+        fi
+        if [ "$previous_restored_on_disk" = true ]; then
                             local rereg_ok=true
                             if [ "$unresolved_child_ownership" = true ]; then
                                 rereg_ok=false
@@ -1420,21 +1591,8 @@ JXA_RESTORE_EXCL
                             else
                                 printf '%s\n' 'Registration failed; previous application bundle restored on disk, but re-registration recovery failed (see warnings above).' >&2
                             fi
-                        else
-                            keep_work=true
-                            printf 'Restored %s identity mismatch (%s != %s).\n' "$target" "$restored_id" "$prev_id" >&2
-                        fi
-                    else
-                        keep_work=true
-                        printf 'Registration failed and restoring the previous application failed; backup preserved at %s/previous.app\n' "$work" >&2
-                    fi
-                else
-                    keep_work=true
-                    printf 'Target %s already exists; backup preserved at %s/previous.app\n' "$target" "$work" >&2
-                fi
-            elif [ "$placed" = true ]; then
-                printf '%s\n' 'Registration failed; incomplete installation removed.' >&2
-            fi
+        elif [ "$placed" = true ] && [ ! -e "$work/previous.app" ] && [ ! -L "$work/previous.app" ] && [ ! -e "$target" ] && [ ! -L "$target" ]; then
+            printf '%s\n' 'Registration failed; incomplete installation removed.' >&2
         fi
         if [ "$repair_started" = true ]; then
             if [ "$unresolved_child_ownership" = true ]; then
@@ -1539,12 +1697,16 @@ function run(argv) {
     if ($.renameatx_np(-2, staged, -2, target, 2) !== 0) {
         $.exit(1);
     }
+    var envFlag = $.NSProcessInfo.processInfo.environment.objectForKey('FLUX_TEST_SWAP_EXIT_AFTER_SWAP');
+    if (envFlag && !envFlag.isNil() && String(ObjC.unwrap(envFlag)) === '1') {
+        $.exit(99);
+    }
     if (devIno(staged) !== expectedId) {
-        $.renameatx_np(-2, staged, -2, target, 2);
+        if ($.renameatx_np(-2, staged, -2, target, 2) !== 0) $.exit(4);
         $.exit(2);
     }
     if ($.rename(staged, prev) !== 0) {
-        $.renameatx_np(-2, staged, -2, target, 2);
+        if ($.renameatx_np(-2, staged, -2, target, 2) !== 0) $.exit(4);
         $.exit(3);
     }
 }
@@ -1552,19 +1714,102 @@ JXA_SWAP
         if [ "$swap_rc" -eq 0 ]; then
             placed=true
             if ! validate_flux_bundle_at_path "$work/previous.app"; then
-                /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_UNSWAP' >/dev/null 2>&1 || true
+                unswap_rc=0
+                /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" "$staged_object_id" <<'JXA_UNSWAP' >/dev/null 2>&1 || unswap_rc=$?
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
-function run(argv) { $.renameatx_np(-2, argv[0], -2, argv[1], 2); }
+function devIno(path) {
+    var attrs = $.NSFileManager.defaultManager.attributesOfItemAtPathError(path, null);
+    if (!attrs || attrs.isNil()) return '';
+    var d = attrs.objectForKey($.NSFileSystemNumber);
+    var i = attrs.objectForKey($.NSFileSystemFileNumber);
+    if (!d || d.isNil() || !i || i.isNil()) return '';
+    return String(ObjC.unwrap(d)) + ':' + String(ObjC.unwrap(i));
+}
+function run(argv) {
+    if ($.renameatx_np(-2, argv[0], -2, argv[1], 2) !== 0) $.exit(1);
+    if (devIno(argv[0]) !== argv[2]) $.exit(2);
+}
 JXA_UNSWAP
-                placed=false
-                printf 'Target %s failed bundle validation during atomic swap; restored untouched and aborting.\n' "$target" >&2
+                if [ "$unswap_rc" -eq 0 ]; then
+                    placed=false
+                    rm -rf "$work/previous.app" 2>/dev/null || keep_work_on_exit=true
+                    printf 'Target %s failed bundle validation during atomic swap; restored untouched and aborting.\n' "$target" >&2
+                else
+                    keep_work_on_exit=true
+                    printf 'Target %s failed bundle validation during atomic swap and compensating restore failed; preserving %s untouched.\n' "$target" "$work" >&2
+                fi
                 exit 1
             fi
             swap_completed=true
-        elif [ "$swap_rc" -eq 2 ]; then
-            printf 'Target %s changed during atomic swap; restored untouched and aborting.\n' "$target" >&2
-            exit 1
+        else
+            # B15-01: Classify BOTH paths (and previous.app) by dev:ino on EVERY abnormal swap exit!
+            cur_target_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+            cur_staged_id=$(/usr/bin/stat -f '%d:%i' "$work/FluxMarkdown.app" 2>/dev/null || true)
+            cur_prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
+            if [ "$swap_rc" -eq 1 ] && [ "$cur_target_id" = "$initial_target_id" ] && [ "$cur_staged_id" = "$staged_object_id" ] && [ -z "$cur_prev_id" ]; then
+                : # Positively confirmed no swap happened; safe to enter fallback below.
+            elif [ "$swap_rc" -eq 2 ] && [ "$cur_staged_id" = "$staged_object_id" ] && [ -z "$cur_prev_id" ]; then
+                printf 'Target %s changed during atomic swap; restored untouched and aborting.\n' "$target" >&2
+                exit 1
+            elif [ "$cur_target_id" = "$staged_object_id" ] && [ "$cur_staged_id" = "$initial_target_id" ] && [ -z "$cur_prev_id" ]; then
+                rev_rc=0
+                /usr/bin/osascript -l JavaScript - "$work/FluxMarkdown.app" "$target" "$initial_target_id" "$staged_object_id" <<'JXA_REV_SWAP' >/dev/null 2>&1 || rev_rc=$?
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function devIno(path) {
+    var attrs = $.NSFileManager.defaultManager.attributesOfItemAtPathError(path, null);
+    if (!attrs || attrs.isNil()) return '';
+    var d = attrs.objectForKey($.NSFileSystemNumber);
+    var i = attrs.objectForKey($.NSFileSystemFileNumber);
+    if (!d || d.isNil() || !i || i.isNil()) return '';
+    return String(ObjC.unwrap(d)) + ':' + String(ObjC.unwrap(i));
+}
+function run(argv) {
+    if ($.renameatx_np(-2, argv[0], -2, argv[1], 2) !== 0) $.exit(1);
+    if (devIno(argv[1]) !== argv[2] || devIno(argv[0]) !== argv[3]) $.exit(2);
+}
+JXA_REV_SWAP
+                if [ "$rev_rc" -eq 0 ]; then
+                    printf 'Atomic swap helper exited abnormally (rc=%s) after swapping; reversed swap and restored previous %s.\n' "$swap_rc" "$target" >&2
+                    exit 1
+                else
+                    keep_work_on_exit=true
+                    printf 'Atomic swap helper exited abnormally (rc=%s) after swapping and reversal failed; preserving all bundles in %s.\n' "$swap_rc" "$work" >&2
+                    exit 1
+                fi
+            elif [ "$cur_target_id" = "$staged_object_id" ] && [ "$cur_prev_id" = "$initial_target_id" ]; then
+                rev_rc=0
+                /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" "$initial_target_id" "$staged_object_id" <<'JXA_REV_PREV' >/dev/null 2>&1 || rev_rc=$?
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function devIno(path) {
+    var attrs = $.NSFileManager.defaultManager.attributesOfItemAtPathError(path, null);
+    if (!attrs || attrs.isNil()) return '';
+    var d = attrs.objectForKey($.NSFileSystemNumber);
+    var i = attrs.objectForKey($.NSFileSystemFileNumber);
+    if (!d || d.isNil() || !i || i.isNil()) return '';
+    return String(ObjC.unwrap(d)) + ':' + String(ObjC.unwrap(i));
+}
+function run(argv) {
+    if ($.renameatx_np(-2, argv[0], -2, argv[1], 2) !== 0) $.exit(1);
+    if (devIno(argv[1]) !== argv[2] || devIno(argv[0]) !== argv[3]) $.exit(2);
+}
+JXA_REV_PREV
+                if [ "$rev_rc" -eq 0 ]; then
+                    rm -rf "$work/previous.app" 2>/dev/null || keep_work_on_exit=true
+                    printf 'Atomic swap helper exited abnormally (rc=%s); reversed verified swap and restored previous %s.\n' "$swap_rc" "$target" >&2
+                    exit 1
+                else
+                    keep_work_on_exit=true
+                    printf 'Atomic swap helper exited abnormally (rc=%s) and reversal failed; preserving all bundles in %s.\n' "$swap_rc" "$work" >&2
+                    exit 1
+                fi
+            else
+                keep_work_on_exit=true
+                printf 'Atomic swap helper exited abnormally (rc=%s) with ambiguous state (target=%s, staged=%s, prev=%s); preserving all objects in %s without falling back.\n' "$swap_rc" "${cur_target_id:-absent}" "${cur_staged_id:-absent}" "${cur_prev_id:-absent}" "$work" >&2
+                exit 1
+            fi
         fi
     fi
     if [ "$swap_completed" != true ]; then

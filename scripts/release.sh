@@ -399,12 +399,20 @@ SPARKLE_VER_ATTR = f"{{{NS['s']}}}version"
 root = ET.parse(path).getroot()
 max_build = 0
 for idx, item in enumerate(root.findall('./channel/item'), start=1):
-    ver_elem = item.find('s:version', namespaces=NS)
     enclosures = item.findall('enclosure')
+    if len(enclosures) > 1:
+        sys.exit(f"❌ Error: Historical appcast item #{idx} contains multiple <enclosure> elements ({len(enclosures)}); refusing release.")
+    ver_elems = item.findall('s:version', namespaces=NS)
+    if len(ver_elems) > 1:
+        sys.exit(f"❌ Error: Historical appcast item #{idx} contains duplicate <sparkle:version> elements ({len(ver_elems)}); refusing release.")
     attr_vals = [e.attrib[SPARKLE_VER_ATTR] for e in enclosures if SPARKLE_VER_ATTR in e.attrib]
     raw_candidates = []
-    if ver_elem is not None:
-        raw_candidates.append(ver_elem.text or '')
+    for ve in ver_elems:
+        if list(ve):
+            sys.exit(f"❌ Error: Historical appcast item #{idx} <sparkle:version> contains nested XML children; refusing release.")
+        if ve.attrib:
+            sys.exit(f"❌ Error: Historical appcast item #{idx} <sparkle:version> contains unexpected attributes; refusing release.")
+        raw_candidates.append(ve.text or '')
     raw_candidates.extend(attr_vals)
     if not raw_candidates:
         continue
@@ -438,19 +446,23 @@ PY
         exit 1
     fi
 
-    echo "📝 Extracting user-facing release notes and validating CHANGELOG.md..."
+    echo "📝 Extracting user-facing release notes and validating pinned CHANGELOG.md blob..."
     mkdir -p build/artifacts
     TMP_NOTES=$(mktemp "build/artifacts/.release-notes-v${NEW_FULL_VERSION}.XXXXXX")
     DATE_STR=$(date "+%Y-%m-%d")
     TEMP_CHANGELOG=$(mktemp "build/artifacts/.changelog-v${NEW_FULL_VERSION}.XXXXXX")
+    PINNED_CHANGELOG_BLOB=$(mktemp "build/artifacts/.pinned-changelog-v${NEW_FULL_VERSION}.XXXXXX")
+    git show "${BASE_COMMIT}:CHANGELOG.md" > "$PINNED_CHANGELOG_BLOB"
+    BASE_VERSION_BLOB_SHA=$(git show "${BASE_COMMIT}:.version" | shasum -a 256 | awk '{print $1}')
+    BASE_CHANGELOG_BLOB_SHA=$(shasum -a 256 "$PINNED_CHANGELOG_BLOB" | awk '{print $1}')
 
-    # Use the shared CommonMark AST extractor in scripts/render-release-notes.cjs so GitHub release
-    # notes and Sparkle HTML share identical H2 boundaries, list-marker filtering, and link reference
-    # definitions (B7-11, B8-07, B8-08, B8-22).
-    if ! node scripts/render-release-notes.cjs --extract-unreleased "$CHANGELOG_FILE" "$NEW_FULL_VERSION" "$DATE_STR" "$TEMP_CHANGELOG" > "$TMP_NOTES"; then
-        rm -f "$TMP_NOTES" "$TEMP_CHANGELOG"
+    # B15-05: Render strictly from the pinned BASE_COMMIT:CHANGELOG.md blob so edits saved after
+    # preflight can neither silently enter the release nor be overwritten!
+    if ! node scripts/render-release-notes.cjs --extract-unreleased "$PINNED_CHANGELOG_BLOB" "$NEW_FULL_VERSION" "$DATE_STR" "$TEMP_CHANGELOG" > "$TMP_NOTES"; then
+        rm -f "$TMP_NOTES" "$TEMP_CHANGELOG" "$PINNED_CHANGELOG_BLOB"
         exit 1
     fi
+    rm -f "$PINNED_CHANGELOG_BLOB"
 
     if ! node scripts/render-release-notes.cjs --verify-parity "$TMP_NOTES" "$TEMP_CHANGELOG" "$NEW_FULL_VERSION"; then
         echo "❌ Error: GitHub release notes and Sparkle appcast notes failed parity preflight; aborting before touching .version or git." >&2
@@ -502,8 +514,95 @@ except BaseException:
     raise
 PY_INTENT
 
-    echo "$NEW_FULL_VERSION" > "$VERSION_FILE"
-    mv "$TEMP_CHANGELOG" "$CHANGELOG_FILE"
+    # B15-05: Re-verify HEAD, index, and both original working files match BASE_COMMIT right before
+    # atomic exchange (RENAME_SWAP retaining displaced files), restoring & aborting on any concurrent edit!
+    python3 - "$BASE_COMMIT" "$VERSION_FILE" "$CHANGELOG_FILE" "$NEW_FULL_VERSION" "$TEMP_CHANGELOG" "$BASE_VERSION_BLOB_SHA" "$BASE_CHANGELOG_BLOB_SHA" <<'PY_EXCHANGE_BUMP'
+import ctypes, hashlib, os, shutil, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+base_commit, ver_path_s, cl_path_s, new_ver, temp_cl_s, exp_ver_sha, exp_cl_sha = sys.argv[1:8]
+ver_path = Path(ver_path_s)
+cl_path = Path(cl_path_s)
+temp_cl = Path(temp_cl_s)
+
+cur_head = subprocess.check_output(['git', 'rev-parse', '--verify', 'HEAD'], text=True).strip()
+if cur_head != base_commit:
+    sys.exit(f"❌ HEAD moved during release preflight ({cur_head} != {base_commit}); aborting before touching working files.")
+idx_diff = subprocess.check_output(['git', 'diff', '--cached', '--name-only'], text=True).strip()
+if idx_diff:
+    sys.exit(f"❌ Staged git index changed during release preflight ({idx_diff!r}); aborting before touching working files.")
+cur_ver_sha = hashlib.sha256(ver_path.read_bytes()).hexdigest()
+cur_cl_sha = hashlib.sha256(cl_path.read_bytes()).hexdigest()
+if cur_ver_sha != exp_ver_sha or cur_cl_sha != exp_cl_sha:
+    sys.exit("❌ Detected concurrent edit to .version or CHANGELOG.md after preflight; preserving working edits untouched and aborting.")
+
+ver_mode = stat.S_IMODE(ver_path.stat().st_mode)
+cl_mode = stat.S_IMODE(cl_path.stat().st_mode)
+
+vfd, ver_stage = tempfile.mkstemp(prefix='.version.swap.', dir=str(ver_path.parent))
+os.fchmod(vfd, ver_mode)
+with os.fdopen(vfd, 'w', encoding='utf-8') as vf:
+    vf.write(new_ver + '\n')
+    vf.flush()
+    os.fsync(vf.fileno())
+
+cfd, cl_stage = tempfile.mkstemp(prefix='.CHANGELOG.swap.', dir=str(cl_path.parent))
+os.fchmod(cfd, cl_mode)
+with os.fdopen(cfd, 'wb') as cf:
+    cf.write(temp_cl.read_bytes())
+    cf.flush()
+    os.fsync(cf.fileno())
+
+libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+RENAME_SWAP = 0x00000002
+
+
+def swap_pair(a: str, b: str) -> bool:
+    return libc.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), RENAME_SWAP) == 0
+
+
+ver_swapped = False
+cl_swapped = False
+try:
+    if not swap_pair(ver_stage, str(ver_path)):
+        raise OSError('RENAME_SWAP failed for .version')
+    ver_swapped = True
+    if hashlib.sha256(Path(ver_stage).read_bytes()).hexdigest() != exp_ver_sha:
+        raise ValueError('concurrent edit detected on .version during atomic swap')
+
+    if not swap_pair(cl_stage, str(cl_path)):
+        raise OSError('RENAME_SWAP failed for CHANGELOG.md')
+    cl_swapped = True
+    if hashlib.sha256(Path(cl_stage).read_bytes()).hexdigest() != exp_cl_sha:
+        raise ValueError('concurrent edit detected on CHANGELOG.md during atomic swap')
+
+    post_head = subprocess.check_output(['git', 'rev-parse', '--verify', 'HEAD'], text=True).strip()
+    post_idx = subprocess.check_output(['git', 'diff', '--cached', '--name-only'], text=True).strip()
+    if post_head != base_commit or post_idx:
+        raise ValueError('git HEAD or index mutated during atomic bump exchange')
+except BaseException as exc:
+    if cl_swapped:
+        if not swap_pair(cl_stage, str(cl_path)):
+            sys.stderr.write(f"⚠️  Could not restore displaced CHANGELOG.md; preserved at {cl_stage}\n")
+            cl_stage = None
+    if ver_swapped:
+        if not swap_pair(ver_stage, str(ver_path)):
+            sys.stderr.write(f"⚠️  Could not restore displaced .version; preserved at {ver_stage}\n")
+            ver_stage = None
+    for leftover in (ver_stage, cl_stage):
+        if leftover and os.path.exists(leftover):
+            try: os.unlink(leftover)
+            except OSError: pass
+    sys.exit(f"❌ Release version bump aborted without discarding concurrent edits: {exc}")
+
+for displaced in (ver_stage, cl_stage, str(temp_cl)):
+    try:
+        os.unlink(displaced)
+    except OSError:
+        pass
+PY_EXCHANGE_BUMP
 
     echo "💾 Committing version bump (path-limited)..."
     COMMIT_PATHS=("$VERSION_FILE" "$CHANGELOG_FILE")

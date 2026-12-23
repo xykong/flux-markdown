@@ -44,12 +44,12 @@ PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
 mono_now_ms() {
     /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)'
 }
-# B14-15: Bound every ps identity query with a CLOCK_MONOTONIC deadline so a slow/hung ps
-# can never block before wait_bounded starts or during trap cleanup.
+# B14-15 & B15-25: Bound every ps identity query with ONE CLOCK_MONOTONIC deadline, own process
+# group (setpgid), and non-blocking pipe drain (select + sysread) with 64 KiB cap!
 bounded_ps_field() {
     local pid=$1 field=$2 budget_ms=${3:-400}
     [ -n "$pid" ] || return 0
-    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
         my ($ps_bin, $pid, $field, $budget_ms) = @ARGV;
         $budget_ms = 400 unless defined $budget_ms && $budget_ms =~ /^\d+$/ && $budget_ms > 0;
         pipe(my $r, my $w) or exit 0;
@@ -57,29 +57,57 @@ bounded_ps_field() {
         if (!defined $cpid) { close($r); close($w); exit 0; }
         if ($cpid == 0) {
             close($r);
+            POSIX::setpgid(0, 0);
             open(STDOUT, ">&", $w) or exit 127;
             open(STDERR, ">", "/dev/null");
             exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "${field}=");
             exit 127;
         }
         close($w);
+        POSIX::setpgid($cpid, $cpid);
+        my $fl = fcntl($r, F_GETFL, 0);
+        fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
         my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
-        my $reaped = 0;
-        while (1) {
-            my $wp = waitpid($cpid, WNOHANG);
-            if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
-            last if clock_gettime(CLOCK_MONOTONIC) >= $dl;
-            sleep 0.01;
+        my ($reaped, $eof, $status, $out, $max_bytes) = (0, 0, 0, "", 65536);
+        while (!$reaped || !$eof) {
+            my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
+            last if $rem <= 0;
+            if (!$eof) {
+                my $rin = "";
+                vec($rin, fileno($r), 1) = 1;
+                my $sl = $rem < 0.02 ? $rem : 0.02;
+                if (select($rin, undef, undef, $sl) > 0) {
+                    my $buf = "";
+                    my $n = sysread($r, $buf, 4096);
+                    if (!defined $n) { if ($! != EAGAIN && $! != EINTR) { $eof = 1; } }
+                    elsif ($n == 0) { $eof = 1; }
+                    else {
+                        my $room = $max_bytes - length($out);
+                        $out .= substr($buf, 0, $room) if $room > 0;
+                        last if length($out) >= $max_bytes;
+                    }
+                }
+            } else {
+                my $sl = $rem < 0.01 ? $rem : 0.01;
+                sleep($sl) if $sl > 0;
+            }
+            if (!$reaped) {
+                my $wp = waitpid($cpid, WNOHANG);
+                if ($wp == $cpid) { $status = $?; $reaped = 1; }
+                elsif ($wp < 0) { $status = 1 << 8; $reaped = 1; }
+            }
         }
-        if (!$reaped) {
-            kill("KILL", $cpid);
-            waitpid($cpid, 0);
+        if (!$reaped || !$eof) {
+            kill("KILL", -$cpid); kill("KILL", $cpid);
             close($r);
+            my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
+            while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                my $wp = waitpid($cpid, WNOHANG);
+                if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+                sleep 0.01;
+            }
             exit 0;
         }
-        my $status = $?;
-        local $/;
-        my $out = <$r> // "";
         close($r);
         exit 0 if $status != 0;
         if ($field eq "lstart") {
@@ -132,7 +160,7 @@ wait_bounded() {
     fi
     local budget_ms=$(( max_ticks * 200 ))
     local poll_rc=0
-    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
         my ($pid, $budget_ms, $ps_bin) = @ARGV;
         my $deadline = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
         while (kill(0, $pid)) {
@@ -144,6 +172,7 @@ wait_bounded() {
                 my $ps_pid = fork();
                 if (defined $ps_pid && $ps_pid == 0) {
                     close($r);
+                    POSIX::setpgid(0, 0);
                     open(STDOUT, ">&", $w) or exit 127;
                     open(STDERR, ">", "/dev/null");
                     exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "stat=");
@@ -151,21 +180,44 @@ wait_bounded() {
                 }
                 close($w);
                 if (defined $ps_pid) {
+                    POSIX::setpgid($ps_pid, $ps_pid);
+                    my $fl = fcntl($r, F_GETFL, 0);
+                    fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
                     my $ps_dl = clock_gettime(CLOCK_MONOTONIC) + $ps_budget;
-                    my $reaped = 0;
-                    while (1) {
-                        my $wp = waitpid($ps_pid, WNOHANG);
-                        if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
-                        last if clock_gettime(CLOCK_MONOTONIC) >= $ps_dl;
-                        sleep 0.02;
+                    my ($reaped, $eof, $out) = (0, 0, "");
+                    while (!$reaped || !$eof) {
+                        my $ps_rem = $ps_dl - clock_gettime(CLOCK_MONOTONIC);
+                        last if $ps_rem <= 0;
+                        if (!$eof) {
+                            my $rin = "";
+                            vec($rin, fileno($r), 1) = 1;
+                            my $sl = $ps_rem < 0.02 ? $ps_rem : 0.02;
+                            if (select($rin, undef, undef, $sl) > 0) {
+                                my $buf = "";
+                                my $n = sysread($r, $buf, 1024);
+                                if (!defined $n) { if ($! != EAGAIN && $! != EINTR) { $eof = 1; } }
+                                elsif ($n == 0) { $eof = 1; }
+                                else { $out .= substr($buf, 0, 1024 - length($out)) if length($out) < 1024; }
+                            }
+                        } else {
+                            sleep($ps_rem < 0.01 ? $ps_rem : 0.01);
+                        }
+                        if (!$reaped) {
+                            my $wp = waitpid($ps_pid, WNOHANG);
+                            if ($wp == $ps_pid || $wp < 0) { $reaped = 1; }
+                        }
                     }
-                    if (!$reaped) {
-                        kill("KILL", $ps_pid);
-                        waitpid($ps_pid, 0);
+                    if (!$reaped || !$eof) {
+                        kill("KILL", -$ps_pid); kill("KILL", $ps_pid);
+                        my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.1;
+                        while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                            my $wp = waitpid($ps_pid, WNOHANG);
+                            if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
+                            sleep 0.01;
+                        }
                     } else {
-                        local $/;
-                        $stat = <$r> // "";
-                        $stat =~ s/\s+//g;
+                        $out =~ s/\s+//g;
+                        $stat = $out;
                     }
                 }
                 close($r);
@@ -178,10 +230,11 @@ wait_bounded() {
         }
         exit 0;
     ' -- "$pid" "$budget_ms" "${PS_BIN:-/bin/ps}" || poll_rc=$?
-    if [ "$poll_rc" -eq 124 ]; then
+    # B15-22: ONLY fall through to blocking `wait "$pid"` when poll_rc == 0 (confirmed exit/zombie)!
+    if [ "$poll_rc" -ne 0 ]; then
         WAIT_TIMED_OUT=1
-        WAIT_EXIT_CODE=124
-        return 124
+        WAIT_EXIT_CODE="$poll_rc"
+        return "$poll_rc"
     fi
     local rc=0
     wait "$pid" 2>/dev/null || rc=$?

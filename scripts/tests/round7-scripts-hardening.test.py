@@ -374,15 +374,17 @@ class Round7ScriptsHardeningTests(unittest.TestCase):
             apps.mkdir()
             prefs = tmp / 'ql.plist'
             fail_del_flag = tmp / 'fail-delete'
+            del_log = tmp / 'defaults-delete.log'
             defaults_shim = tmp / 'defaults'
             defaults_shim.write_text(f'''#!/usr/bin/env python3
 import pathlib, plistlib, sys
 store = pathlib.Path({str(prefs)!r})
 fail_del = pathlib.Path({str(fail_del_flag)!r})
+del_log = pathlib.Path({str(del_log)!r})
 cmd = sys.argv[1] if len(sys.argv) > 1 else ""
 if cmd == "domains":
-    print("com.apple.preferences.extensions.QuickLook" if store.exists() else ""); sys.exit(0)
-if cmd == "export":
+    print("com.apple.preferences.extensions.QuickLook" if store.exists() else "")
+elif cmd == "export":
     if not store.exists():
         sys.stderr.write("Domain com.apple.preferences.extensions.QuickLook does not exist\\n"); sys.exit(1)
     out = sys.argv[3]; data = store.read_bytes()
@@ -394,6 +396,8 @@ elif cmd == "write":
     d[key] = sys.argv[5:] if kind == "-array" else (sys.argv[5].lower() in ("true","1","yes"))
     store.write_bytes(plistlib.dumps(d))
 elif cmd == "delete":
+    with del_log.open("a", encoding="utf-8") as lh:
+        lh.write(" ".join(sys.argv[1:]) + "\\n")
     if fail_del.exists():
         sys.stderr.write("simulated delete permission failure\\n"); sys.exit(1)
     d = plistlib.loads(store.read_bytes()) if store.exists() else {{}}
@@ -426,7 +430,14 @@ elif cmd == "delete":
                 subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(src)], check=True, capture_output=True)
                 return src
 
-            base_env = dict(os.environ, FLUX_DEFAULTS_BIN=str(defaults_shim), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(noop))
+            # B15-37: Always route installer subprocesses through isolated per-case FLUX_QL_USER_LOCK_FILE!
+            case_user_lock = tmp / 'ql-user.flock'
+            base_env = clean_git_env(
+                FLUX_QL_USER_LOCK_FILE=str(case_user_lock),
+                FLUX_DEFAULTS_BIN=str(defaults_shim),
+                FLUX_LSREGISTER_BIN=str(noop),
+                FLUX_PLUGINKIT_BIN=str(noop),
+            )
 
             # B7-14: Original [A, B]; user externally reorders to [Flux, B, A, C] with NO ledger written -> MUST preserve [Flux, B, A, C]!
             prefs.write_bytes(plistlib.dumps({'displayOrder': ['com.a.QL', 'com.b.QL'], 'userHasOrdered': False}))
@@ -443,19 +454,47 @@ elif cmd == "delete":
                 'No-ledger rollback must NEVER overwrite user-reordered [Flux, B, A, C]',
             )
 
-            # B7-15: Keys initially absent, repair writes both + ledger, then delete fails -> rollback MUST fail and preserve snapshot!
+            # B7-15 & B15-38: Keys initially absent, repair writes complete typed ledger + both keys,
+            # then delete fails -> verify actual `defaults delete` ran (NO validation error!), rollback fails,
+            # and preserved `.flux-install.*` DIRECTORY contains original ql-domain-before.plist!
             prefs.write_bytes(plistlib.dumps({'unrelated': 'keep'}))
             fail_del_flag.write_text('1')
             src_b715 = make_src(
                 'src-b715',
-                'printf \'{"hasPreDisplayOrder":false,"preDisplayOrder":null,"wroteDisplayOrder":true,"writtenDisplayOrder":["com.xykong.Markdown.QuickLook"],"hasPreUserHasOrdered":false,"preUserHasOrdered":null,"wroteUserHasOrdered":true}\' > "$FLUX_QL_CHANGE_LEDGER"\n'
+                'printf \'{"hasPreDisplayOrder":false,"preDisplayOrder":null,"wroteDisplayOrder":true,"writtenDisplayOrder":["com.xykong.Markdown.QuickLook"],"hasPreUserHasOrdered":false,"preUserHasOrdered":null,"wroteUserHasOrdered":true,"writtenUserHasOrdered":true}\' > "$FLUX_QL_CHANGE_LEDGER"\n'
                 '"$FLUX_DEFAULTS_BIN" write com.apple.preferences.extensions.QuickLook displayOrder -array com.xykong.Markdown.QuickLook\n'
                 '"$FLUX_DEFAULTS_BIN" write com.apple.preferences.extensions.QuickLook userHasOrdered -bool true',
             )
             r15 = subprocess.run(['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src_b715), '--appdir', str(apps)], env=base_env, capture_output=True, text=True, timeout=30)
             self.assertEqual(r15.returncode, 42)
             self.assertIn('Quick Look preference recovery failed', r15.stderr)
-            self.assertTrue(list(apps.glob('.flux-install.*')), 'Work dir with QL snapshot must be preserved when ledger delete fails')
+            self.assertNotIn('Incomplete Quick Look change ledger', r15.stderr, 'B15-38: Complete typed ledger must reach actual delete path, not fail validation')
+            self.assertTrue(del_log.is_file(), 'B15-38: Rollback must actually invoke defaults delete')
+            del_calls = del_log.read_text(encoding='utf-8')
+            self.assertIn('delete com.apple.preferences.extensions.QuickLook displayOrder', del_calls)
+            self.assertIn('delete com.apple.preferences.extensions.QuickLook userHasOrdered', del_calls)
+            self.assertIn('displayOrder delete failed', r15.stderr)
+            preserved_dirs = [p for p in apps.glob('.flux-install.*') if p.is_dir()]
+            self.assertTrue(preserved_dirs, 'B15-38: Must preserve actual .flux-install.* work DIRECTORY (not just .flux-install.flock)')
+            snap_plists = [d / 'ql-domain-before.plist' for d in preserved_dirs if (d / 'ql-domain-before.plist').is_file()]
+            self.assertTrue(snap_plists, 'B15-38: Preserved work dir must contain original ql-domain-before.plist')
+            self.assertEqual(plistlib.loads(snap_plists[0].read_bytes()), {'unrelated': 'keep'})
+
+            # Separate negative control (B15-38): malformed ledger missing writtenUserHasOrdered is rejected BEFORE delete!
+            del_log.unlink()
+            for pd in preserved_dirs:
+                shutil.rmtree(pd)
+            prefs.write_bytes(plistlib.dumps({'unrelated': 'keep'}))
+            src_b715_bad = make_src(
+                'src-b715-bad',
+                'printf \'{"hasPreDisplayOrder":false,"preDisplayOrder":null,"wroteDisplayOrder":true,"writtenDisplayOrder":["com.xykong.Markdown.QuickLook"],"hasPreUserHasOrdered":false,"preUserHasOrdered":null,"wroteUserHasOrdered":true}\' > "$FLUX_QL_CHANGE_LEDGER"\n'
+                '"$FLUX_DEFAULTS_BIN" write com.apple.preferences.extensions.QuickLook displayOrder -array com.xykong.Markdown.QuickLook\n'
+                '"$FLUX_DEFAULTS_BIN" write com.apple.preferences.extensions.QuickLook userHasOrdered -bool true',
+            )
+            r15_bad = subprocess.run(['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src_b715_bad), '--appdir', str(apps)], env=base_env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r15_bad.returncode, 42)
+            self.assertIn('Incomplete Quick Look change ledger', r15_bad.stderr)
+            self.assertFalse(del_log.exists(), 'Malformed ledger must be rejected before any defaults delete call')
 
     def test_b7_20_entitlements_plistlib_expansion_handles_ampersand_in_home(self):
         # Extract and execute the ACTUAL production PY_ENT expansion blocks from BOTH

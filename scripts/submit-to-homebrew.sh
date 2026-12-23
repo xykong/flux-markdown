@@ -61,8 +61,8 @@ MOUNT_DIR=""
 KEEP_WORK_ON_EXIT=0
 cleanup() {
     local detach_ok=true
-    if [ -n "$MOUNT_DIR" ] && [ -e "$MOUNT_DIR" ]; then
-        if detach_dmg_mount_verified "$MOUNT_DIR" "${DMG_FILE:-}"; then
+    if [ -n "$MOUNT_DIR" ] || [ -n "${DMG_FILE:-}" ]; then
+        if detach_dmg_mount_verified "${MOUNT_DIR:-}" "${DMG_FILE:-}"; then
             MOUNT_DIR=""
         else
             detach_ok=false
@@ -301,27 +301,51 @@ git fetch upstream master
 
 BRANCH="add-flux-markdown-${CASK_VERSION}"
 UPSTREAM_MASTER_OID=$(git rev-parse --verify upstream/master)
-# B10-15 & B14-22: Inspect existing open PR metadata AND verify its base branch, exact head commit,
-# single-file diff, and Casks/f/flux-markdown.rb bytes against the freshly frozen cask before exiting 0!
-EXISTING_PR_JSON=$(gh pr list --repo Homebrew/homebrew-cask --head "${GITHUB_USER}:${BRANCH}" --state open --json url,number,baseRefName,headRefOid 2>/dev/null || true)
-EXISTING_PR_META=$(python3 - "$EXISTING_PR_JSON" <<'PY_OPEN_PR'
-import json, sys
-raw = sys.argv[1].strip()
-if not raw:
-    raise SystemExit(0)
+# B10-15, B14-22, B15-18: Authoritatively query open PRs for ${GITHUB_USER}:${BRANCH}, fail closed
+# on ANY gh CLI / JSON / schema / ambiguity error BEFORE mutating branches, validate owner/branch/base,
+# and permit fresh submission ONLY on a verified empty JSON list `[]`!
+PR_LIST_ERR_FILE="$WORK_DIR/gh-pr-list.err"
+PR_LIST_RC=0
+EXISTING_PR_JSON=$(gh pr list --repo Homebrew/homebrew-cask --head "${GITHUB_USER}:${BRANCH}" --state open --json url,number,baseRefName,headRefOid,headRefName,headRepositoryOwner 2>"$PR_LIST_ERR_FILE") || PR_LIST_RC=$?
+if [ "$PR_LIST_RC" -ne 0 ]; then
+    echo "❌ Failed to query existing open Homebrew PRs for ${GITHUB_USER}:${BRANCH} (rc=$PR_LIST_RC); refusing to assume none exist:" >&2
+    cat "$PR_LIST_ERR_FILE" >&2 || true
+    exit 1
+fi
+EXISTING_PR_META=$(python3 - "$EXISTING_PR_JSON" "$GITHUB_USER" "$BRANCH" <<'PY_OPEN_PR'
+import json, re, sys
+raw, expected_owner, expected_branch = sys.argv[1:4]
+if not raw.strip():
+    sys.exit("❌ Open Homebrew PR lookup returned empty output; refusing to assume no PR exists.")
 try:
     items = json.loads(raw)
-except Exception:
+except Exception as exc:
+    sys.exit(f"❌ Open Homebrew PR lookup returned malformed JSON ({exc}); refusing to proceed.")
+if not isinstance(items, list):
+    sys.exit(f"❌ Open Homebrew PR lookup returned non-list JSON ({type(items).__name__}); refusing to proceed.")
+if not items:
     raise SystemExit(0)
-if not isinstance(items, list) or not items:
-    raise SystemExit(0)
-pr = items[0] if isinstance(items[0], dict) else {}
+if len(items) > 1:
+    urls = [str(it.get("url") or "") for it in items if isinstance(it, dict)]
+    sys.exit(f"❌ Open Homebrew PR lookup returned multiple ambiguous PRs ({urls!r}); resolve manually.")
+pr = items[0]
+if not isinstance(pr, dict):
+    sys.exit("❌ Open Homebrew PR entry is not a JSON object; refusing to proceed.")
 url = str(pr.get("url") or "").strip()
-if not url:
-    raise SystemExit(0)
-num = str(pr.get("number") or "").strip()
+num = pr.get("number")
 base = str(pr.get("baseRefName") or "").strip()
 head_oid = str(pr.get("headRefOid") or "").strip()
+head_ref = str(pr.get("headRefName") or "").strip()
+head_owner_obj = pr.get("headRepositoryOwner")
+head_owner = str(head_owner_obj.get("login") if isinstance(head_owner_obj, dict) else (head_owner_obj or "")).strip()
+if not url or not isinstance(num, int) or num <= 0:
+    sys.exit(f"❌ Open Homebrew PR entry missing required url/number fields: {pr!r}")
+if head_ref and head_ref != expected_branch:
+    sys.exit(f"❌ Open Homebrew PR headRefName mismatch (got {head_ref!r}, expected {expected_branch!r}): {url}")
+if head_owner and head_owner.lower() != expected_owner.lower():
+    sys.exit(f"❌ Open Homebrew PR headRepositoryOwner mismatch (got {head_owner!r}, expected {expected_owner!r}): {url}")
+if base != "master" or not re.fullmatch(r"[0-9a-f]{40}", head_oid):
+    sys.exit(f"❌ Open Homebrew PR ({url}) has unexpected base={base!r} or headRefOid={head_oid!r}; inspect manually.")
 print(f"{url}\t{num}\t{base}\t{head_oid}")
 PY_OPEN_PR
 )

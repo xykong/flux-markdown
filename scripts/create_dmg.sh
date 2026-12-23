@@ -47,8 +47,8 @@ done
 cleanup() {
     local code=$?
     local detach_ok=true
-    if [ -n "$VERIFY_MOUNT" ] && [ -e "$VERIFY_MOUNT" ]; then
-        if detach_dmg_mount_verified "$VERIFY_MOUNT" "${TMP_DMG:-}"; then
+    if [ -n "$VERIFY_MOUNT" ] || [ -n "${TMP_DMG:-}" ]; then
+        if detach_dmg_mount_verified "${VERIFY_MOUNT:-}" "${TMP_DMG:-}"; then
             VERIFY_MOUNT=""
         else
             detach_ok=false
@@ -180,6 +180,19 @@ for mf in candidates:
         bound_paths.append(canonical_path(str(data["dmg_path"])))
     if any(same_target(target_canon, bp) for bp in bound_paths):
         mver = str(data.get("version") or version)
+        # B15-15: Manifest-bound versioned artifacts (build/artifacts/v<version>/...) remain
+        # immutable across ALL channel states (even after GitHub+Sparkle checkpoint while Homebrew
+        # may still need the local frozen DMG). Only unbound convenience paths may be reused.
+        versioned_dir = canonical_path(f"build/artifacts/v{mver}")
+        is_versioned_artifact = (target_canon.parent == versioned_dir) or (
+            target_canon.parent.name.startswith("v") and target_canon.parent.parent == canonical_path("build/artifacts")
+        )
+        if is_versioned_artifact:
+            sys.exit(
+                f"❌ Refusing to overwrite versioned manifest-bound DMG {target_canon} (manifest {mf}): "
+                f"versioned release artifacts remain immutable across all channel states. "
+                f"Pass --output build/artifacts/standalone/FluxMarkdown.dmg for standalone packaging."
+            )
         cp = art_dir / f"publication-checkpoint-v{mver}.json"
         published = False
         if cp.is_file():
@@ -191,6 +204,7 @@ for mf in candidates:
                     and cp_data.get("manifest_sha256") == mf_sha
                     and cp_data.get("github") == "complete"
                     and cp_data.get("sparkle") == "complete"
+                    and cp_data.get("homebrew") == "complete"
                 ):
                     published = True
             except Exception as exc:
@@ -199,7 +213,7 @@ for mf in candidates:
                 )
         if not published:
             sys.exit(
-                f"❌ Refusing to overwrite {target_canon}: path is bound by frozen unpublished release manifest {mf}. "
+                f"❌ Refusing to overwrite {target_canon}: path is bound by frozen release manifest {mf}. "
                 f"Pass --output build/artifacts/standalone/FluxMarkdown.dmg for standalone packaging."
             )
 PY_FROZEN_DMG

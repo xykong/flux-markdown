@@ -553,15 +553,80 @@ jobs:
                   i++;
                   continue;
                 }
-                // Blockquotes (including CommonMark §5.1 lazy continuation lines) are quoted context.
+                // Blockquotes (including CommonMark §5.1 lazy continuation lines ONLY when the
+                // quoted block actually ends with an open paragraph — NOT after a quoted ATX
+                // heading, thematic break, HTML block, indented code block, or closed fence! B15-50).
                 if (isBlockquoteLine(rawLine)) {
                   flush();
+                  const stripAllQuoteMarkers = (ln) => {
+                    let cur = ln;
+                    while (isBlockquoteLine(cur)) {
+                      cur = cur.replace(/^[ ]{0,3}>[ ]?/, '');
+                    }
+                    return cur;
+                  };
+                  let quotedFence = null;
+                  let quoteEndsWithOpenParagraph = false;
+                  const advanceQuoteState = (quotedRaw) => {
+                    const inner = stripAllQuoteMarkers(quotedRaw);
+                    if (quotedFence) {
+                      const closeRe = new RegExp(`^[ ]{0,3}${quotedFence.ch}{${quotedFence.len},}[ \\t]*$`);
+                      if (closeRe.test(inner)) {
+                        quotedFence = null;
+                      }
+                      quoteEndsWithOpenParagraph = false;
+                      return;
+                    }
+                    if (!inner.trim()) {
+                      quoteEndsWithOpenParagraph = false;
+                      return;
+                    }
+                    const opened = matchOpenFence(inner);
+                    if (opened) {
+                      quotedFence = opened;
+                      quoteEndsWithOpenParagraph = false;
+                      return;
+                    }
+                    if (quoteEndsWithOpenParagraph && isSetextUnderline(inner)) {
+                      quoteEndsWithOpenParagraph = false;
+                      return;
+                    }
+                    if (!quoteEndsWithOpenParagraph && expandLeadingColumns(inner).col >= 4) {
+                      quoteEndsWithOpenParagraph = false;
+                      return;
+                    }
+                    if (isAtxHeading(inner) || isThematicBreak(inner) || matchHtmlBlockType(inner, quoteEndsWithOpenParagraph) > 0) {
+                      quoteEndsWithOpenParagraph = false;
+                      return;
+                    }
+                    const li = matchListItem(inner);
+                    if (li) {
+                      const first = li.firstLine;
+                      quoteEndsWithOpenParagraph = Boolean(
+                        first.trim()
+                        && expandLeadingColumns(first).col < 4
+                        && !isAtxHeading(first)
+                        && !isThematicBreak(first)
+                        && !matchOpenFence(first)
+                        && matchHtmlBlockType(first, false) === 0
+                      );
+                      return;
+                    }
+                    quoteEndsWithOpenParagraph = true;
+                  };
+                  advanceQuoteState(rawLine);
                   i++;
                   while (i < n) {
                     if (!lines[i].trim()) { i++; break; }
-                    if (isBlockquoteLine(lines[i])) { i++; continue; }
-                    if (interruptsParagraph(lines[i])) break;
-                    // Lazy continuation line belonging to the blockquote paragraph.
+                    if (isBlockquoteLine(lines[i])) {
+                      advanceQuoteState(lines[i]);
+                      i++;
+                      continue;
+                    }
+                    // Lazy continuation applies ONLY when the quoted block ended in an open paragraph!
+                    if (!quoteEndsWithOpenParagraph || quotedFence || interruptsParagraph(lines[i]) || isSetextUnderline(lines[i])) {
+                      break;
+                    }
                     i++;
                   }
                   continue;
@@ -703,17 +768,24 @@ jobs:
             for (const paragraph of proseParagraphs) {
               pattern.lastIndex = 0;
               for (const match of paragraph.matchAll(pattern)) {
-                const rawPrefix = paragraph.slice(Math.max(0, match.index - 160), match.index);
+                const rawPrefix = paragraph.slice(Math.max(0, match.index - 320), match.index);
+                // B15-35: Tokenize supported full GitHub issue URLs into `#<num>` BEFORE scanning
+                // for sentence/clause punctuation `.` so the dot in `github.com` never truncates
+                // coordinated negations like `Does not fix https://github.com/.../issues/20 or resolve #30`!
+                const tokenizedPrefix = rawPrefix.replace(
+                  /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
+                  '#$1'
+                );
                 // Restrict negation check to the current clause (after sentence/clause punctuation,
                 // keeping soft line breaks within the same paragraph in the same clause — B9-33, B12-23).
                 const clauseSep = Math.max(
-                  rawPrefix.lastIndexOf('.'),
-                  rawPrefix.lastIndexOf(','),
-                  rawPrefix.lastIndexOf(';'),
-                  rawPrefix.lastIndexOf('!'),
-                  rawPrefix.lastIndexOf('?')
+                  tokenizedPrefix.lastIndexOf('.'),
+                  tokenizedPrefix.lastIndexOf(','),
+                  tokenizedPrefix.lastIndexOf(';'),
+                  tokenizedPrefix.lastIndexOf('!'),
+                  tokenizedPrefix.lastIndexOf('?')
                 );
-                const prefix = clauseSep >= 0 ? rawPrefix.slice(clauseSep + 1) : rawPrefix;
+                const prefix = clauseSep >= 0 ? tokenizedPrefix.slice(clauseSep + 1) : tokenizedPrefix;
                 if (negationRe.test(prefix)) continue;
                 const num = parseInt(match[1], 10);
                 if (num > 0) issueSet.add(num);

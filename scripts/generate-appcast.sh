@@ -330,16 +330,22 @@ for idx, item in enumerate(items, start=1):
         sys.exit(f"❌ Appcast item {item.findtext('s:shortVersionString', namespaces=NS)!r} contains multiple <enclosure> elements")
     raw_ver = item.findtext('s:shortVersionString', namespaces=NS)
     item_ver = (raw_ver or '').strip()
-    ver_elem = item.find('s:version', namespaces=NS)
+    ver_elems = item.findall('s:version', namespaces=NS)
     attr_vals = [e.attrib[SPARKLE_VER_ATTR] for e in enclosures if SPARKLE_VER_ATTR in e.attrib]
     if item_ver == version:
         matches.append(item)
     else:
-        # B14-05: Trim XML whitespace and require canonical ASCII decimal builds on every declared
-        # <sparkle:version> element or enclosure attribute so padded/multiline entries never evade checks.
+        # B14-05 & B15-12: Enumerate ALL direct <sparkle:version> elements and enclosure attributes,
+        # rejecting duplicates, nested child markup, unexpected attributes, or conflicting builds.
+        if len(ver_elems) > 1:
+            sys.exit(f"❌ Historical appcast item #{idx} ({raw_ver!r}) contains duplicate <sparkle:version> elements ({len(ver_elems)}); refusing appcast update")
         raw_candidates = []
-        if ver_elem is not None:
-            raw_candidates.append(ver_elem.text or '')
+        for ve in ver_elems:
+            if list(ve):
+                sys.exit(f"❌ Historical appcast item #{idx} ({raw_ver!r}) <sparkle:version> contains nested XML children; refusing appcast update")
+            if ve.attrib:
+                sys.exit(f"❌ Historical appcast item #{idx} ({raw_ver!r}) <sparkle:version> contains unexpected attributes; refusing appcast update")
+            raw_candidates.append(ve.text or '')
         raw_candidates.extend(attr_vals)
         if not raw_candidates:
             continue

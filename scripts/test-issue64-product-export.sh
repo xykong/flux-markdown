@@ -37,7 +37,7 @@ run_supervised_step() {
     local stage="$1" timeout_sec="$2" out_file="$3" err_file="$4"
     shift 4
     python3 - "$stage" "$timeout_sec" "$out_file" "$err_file" "$@" <<'PY_SUP'
-import os, signal, subprocess, sys, time
+import errno, os, signal, subprocess, sys, time
 
 stage, timeout_raw, out_path, err_path = sys.argv[1:5]
 cmd = sys.argv[5:]
@@ -51,42 +51,118 @@ else:
     out_fh = open(out_path, "wb")
     err_fh = open(err_path, "wb")
 
+interrupted_sig = 0
+
+def _on_sig(signum, _frame):
+    global interrupted_sig
+    if interrupted_sig == 0:
+        interrupted_sig = signum
+
+for _s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    if signal.getsignal(_s) != signal.SIG_IGN:
+        signal.signal(_s, _on_sig)
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+def _quiesce_group(proc: subprocess.Popen, pgid: int, allow_grace: bool) -> bool:
+    """Confirm leader reaped AND entire process group quiescent; escalate TERM -> KILL as needed (B15-28)."""
+    if allow_grace and _group_alive(pgid):
+        gd = time.monotonic() + 0.25
+        while time.monotonic() < gd and _group_alive(pgid):
+            time.sleep(0.02)
+    if proc.poll() is not None and not _group_alive(pgid):
+        return True
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    td = time.monotonic() + 2.0
+    while time.monotonic() < td:
+        if proc.poll() is not None and not _group_alive(pgid):
+            return True
+        time.sleep(0.05)
+    if proc.poll() is None or _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        kd = time.monotonic() + 5.0
+        while time.monotonic() < kd:
+            if proc.poll() is not None and not _group_alive(pgid):
+                return True
+            time.sleep(0.05)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+    return proc.poll() is not None and not _group_alive(pgid)
+
+proc = None
+pgid = None
 try:
     proc = subprocess.Popen(cmd, stdout=out_fh, stderr=err_fh, start_new_session=True)
+    pgid = proc.pid
     deadline = time.monotonic() + timeout
     timed_out = False
     while True:
         rc = proc.poll()
         if rc is not None:
             break
+        if interrupted_sig:
+            break
         rem = deadline - time.monotonic()
         if rem <= 0:
             timed_out = True
             break
         time.sleep(min(0.05, rem))
+
+    if interrupted_sig:
+        quiesced = _quiesce_group(proc, pgid, allow_grace=False)
+        if not quiesced:
+            msg = f"\n[issue64-unresolved-group] stage={stage} pgid={pgid} survived interruption cleanup\n"
+            err_fh.write(msg.encode("utf-8")); err_fh.flush(); sys.stderr.write(msg)
+            raise SystemExit(125)
+        raise SystemExit(128 + interrupted_sig)
+
     if timed_out:
-        try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        grace = time.monotonic() + 2.0
-        while proc.poll() is None and time.monotonic() < grace:
-            time.sleep(0.05)
-        if proc.poll() is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
-        msg = f"\n[issue64-timeout] stage={stage} exceeded {timeout:g}s deadline\n"
+        quiesced = _quiesce_group(proc, pgid, allow_grace=False)
+        msg = f"\n[issue64-timeout] stage={stage} exceeded {timeout:g}s deadline (groupQuiesced={quiesced})\n"
         err_fh.write(msg.encode("utf-8"))
         err_fh.flush()
         sys.stderr.write(msg)
-        raise SystemExit(124)
+        raise SystemExit(124 if quiesced else 125)
+
+    # Leader exited normally: confirm entire process group is quiescent (B15-28)!
+    if _group_alive(pgid):
+        # Allow a tiny natural teardown grace; if any descendant remains alive past grace, kill group and fail!
+        gd = time.monotonic() + 0.25
+        while time.monotonic() < gd and _group_alive(pgid):
+            time.sleep(0.02)
+        if _group_alive(pgid):
+            quiesced = _quiesce_group(proc, pgid, allow_grace=False)
+            msg = (
+                f"\n[issue64-descendant-leak] stage={stage} leader exited rc={proc.returncode} "
+                f"while descendant process group pgid={pgid} remained running (groupQuiesced={quiesced})\n"
+            )
+            err_fh.write(msg.encode("utf-8"))
+            err_fh.flush()
+            sys.stderr.write(msg)
+            raise SystemExit(125)
     raise SystemExit(proc.returncode if proc.returncode is not None else 1)
+except BaseException:
+    if proc is not None and pgid is not None and (proc.poll() is None or _group_alive(pgid)):
+        _quiesce_group(proc, pgid, allow_grace=False)
+    raise
 finally:
     out_fh.close()
     if not same_stream:
@@ -94,9 +170,15 @@ finally:
 PY_SUP
 }
 
-# B14-28: Capture starting runner checkout state AND snapshot all runner scripts BEFORE running any export!
+# B14-28 & B15-29: Capture starting runner checkout commit AND exact SHA-256 of raw `git status --porcelain -z`
+# bytes in Python (never shell command substitution which strips trailing newlines!) BEFORE running any export!
 START_RUNNER_COMMIT=$(git rev-parse HEAD)
-START_RUNNER_STATUS=$(git status --porcelain)
+IFS=$'\t' read -r START_RUNNER_STATUS_SHA START_RUNNER_DIRTY < <(python3 - <<'PY_GIT_ST'
+import hashlib, subprocess
+raw = subprocess.check_output(['git', 'status', '--porcelain', '-z'])
+print(f"{hashlib.sha256(raw).hexdigest()}\t{1 if raw else 0}")
+PY_GIT_ST
+)
 FROZEN_SCRIPTS_DIR="$SNAPSHOT_DIR/scripts"
 mkdir -p "$FROZEN_SCRIPTS_DIR"
 cp "$PROJECT_ROOT/scripts/issue64/asset-closure.py" "$FROZEN_SCRIPTS_DIR/asset-closure.py"
@@ -179,7 +261,7 @@ run_supervised_step recovery-inspect "$INSPECTOR_TIMEOUT" "$ISSUE64_EXPORT/recov
 
 python3 - "$ISSUE64_EXPORT" "$FROZEN_APP" "$ISSUE64_INVALID_EXIT" "$ISSUE64_INVALID_REASON" \
     "$INITIAL_EXE_SHA" "$INITIAL_INDEX_SHA" "$FROZEN_FIXTURE" "$INITIAL_FIXTURE_SHA" \
-    "$START_RUNNER_COMMIT" "$START_RUNNER_STATUS" "$FROZEN_INSPECTOR" "$INITIAL_INSPECTOR_SHA" <<'PY'
+    "$START_RUNNER_COMMIT" "$START_RUNNER_STATUS_SHA" "$START_RUNNER_DIRTY" "$FROZEN_INSPECTOR" "$INITIAL_INSPECTOR_SHA" <<'PY'
 from pathlib import Path
 import hashlib, json, os, re, subprocess, sys
 
@@ -190,9 +272,10 @@ initial_index_sha = sys.argv[6].strip().lower()
 frozen_fixture = Path(sys.argv[7])
 initial_fixture_sha = sys.argv[8].strip().lower()
 start_runner_commit = sys.argv[9].strip()
-start_runner_status = sys.argv[10]
-frozen_inspector = Path(sys.argv[11])
-initial_inspector_sha = sys.argv[12].strip().lower()
+start_runner_status_sha = sys.argv[10].strip().lower()
+runner_dirty = (sys.argv[11].strip() == '1')
+frozen_inspector = Path(sys.argv[12])
+initial_inspector_sha = sys.argv[13].strip().lower()
 digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 executable_sha = digest(app / 'Contents/MacOS/FluxMarkdown')
 index_sha = digest(app / 'Contents/Resources/dist/index.html')
@@ -215,16 +298,16 @@ if inspector_sha != initial_inspector_sha:
         f'Frozen PDF inspector changed during export validation ({initial_inspector_sha} -> {inspector_sha})'
     )
 end_runner_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-end_runner_status = subprocess.check_output(['git', 'status', '--porcelain'], text=True)
+end_runner_status_raw = subprocess.check_output(['git', 'status', '--porcelain', '-z'])
+end_runner_status_sha = hashlib.sha256(end_runner_status_raw).hexdigest()
 if end_runner_commit != start_runner_commit:
     raise SystemExit(
         f'Runner checkout HEAD changed during Issue 64 export validation ({start_runner_commit} -> {end_runner_commit}); refusing mixed-revision report.'
     )
-if end_runner_status != start_runner_status:
+if end_runner_status_sha != start_runner_status_sha:
     raise SystemExit(
         'Runner checkout working-tree status changed during Issue 64 export validation; refusing mixed-state report.'
     )
-runner_dirty = bool(start_runner_status.strip())
 
 # Separate checkout runnerCommit from candidate binary provenance (B8-17): only record a
 # candidateCommit when an explicit build provenance record binds that commit to the exact

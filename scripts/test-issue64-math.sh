@@ -7,6 +7,28 @@ ISSUE64_RUN=$(mktemp -d "$ISSUE64_EVIDENCE_ROOT/run.XXXXXX")
 trap 'printf "Issue 64 validation failed; inspect logs in %s\n" "$ISSUE64_RUN" >&2' ERR
 printf 'Issue 64 evidence directory: %s\n' "$ISSUE64_RUN"
 cd "$PROJECT_ROOT"
+# B15-30: Pin starting commit, raw git status digest, and validation source hashes at entry!
+python3 - "$ISSUE64_RUN" <<'PY_PIN'
+from pathlib import Path
+import hashlib, json, subprocess, sys
+out = Path(sys.argv[1])
+src_files = [
+    'scripts/test-issue64-math.sh',
+    'scripts/issue64/asset-closure.py',
+    'scripts/issue64/asset-closure.js',
+    'scripts/issue64/resource-failure.js',
+    'scripts/research/issue64-math/main.swift',
+    'web-renderer/vite.config.ts',
+]
+status_raw = subprocess.check_output(['git', 'status', '--porcelain', '-z'])
+pinned = {
+    'startCommit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+    'startStatusSha256': hashlib.sha256(status_raw).hexdigest(),
+    'worktreeDirty': bool(status_raw),
+    'validationSourceHashes': {n: hashlib.sha256(Path(n).read_bytes()).hexdigest() for n in src_files},
+}
+(out / 'start-pin.json').write_text(json.dumps(pinned, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+PY_PIN
 python3 - "$ISSUE64_RUN" <<'PY'
 from pathlib import Path
 import json, hashlib, base64, sys
@@ -26,9 +48,27 @@ payload={'original':original,'valid':valid,'invalid':r'$\unknownMarkdownPreviewC
 (out/'input.json').write_text(json.dumps(payload))
 PY
 npm run --prefix web-renderer build > "$ISSUE64_RUN/build.log" 2>&1
+# B15-30: Freeze a private immutable snapshot of web-renderer/dist ONCE after build and pass THAT
+# frozen tree to EVERY probe, asset-closure check, fault test, and test-renderer-webkit.sh!
+FROZEN_DIST="$ISSUE64_RUN/frozen-dist"
+python3 - "$FROZEN_DIST" "$ISSUE64_RUN/frozen-dist-pin.json" <<'PY_FREEZE_DIST'
+from pathlib import Path
+import hashlib, json, shutil, sys
+dst, pin_path = Path(sys.argv[1]), Path(sys.argv[2])
+shutil.copytree(Path('web-renderer/dist'), dst)
+files = {}
+for p in sorted(dst.rglob('*')):
+    if p.is_file():
+        files[str(p.relative_to(dst))] = hashlib.sha256(p.read_bytes()).hexdigest()
+pin = {
+    'bundleIndexSha256': files['index.html'],
+    'treeDigest': hashlib.sha256(json.dumps(files, sort_keys=True).encode('utf-8')).hexdigest(),
+}
+Path(pin_path).write_text(json.dumps(pin, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+PY_FREEZE_DIST
 npm test --prefix web-renderer -- --runInBand --silent > "$ISSUE64_RUN/jest.log" 2>&1
 swiftc Tests/Support/TestWindowPolicy.swift Sources/Shared/RendererBundleSchemeHandler.swift scripts/research/issue64-math/main.swift -o "$ISSUE64_RUN/probe"
-FLUX_MATH_PROBE_TRACE_RESOURCES=1 FLUX_MATH_PROBE_MISSING_APIS=1 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$PROJECT_ROOT/web-renderer/dist" "$PROJECT_ROOT/scripts/issue64/math-first-load-compat.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/first-load-compat.json" 2> "$ISSUE64_RUN/first-load-compat.log"
+FLUX_MATH_PROBE_TRACE_RESOURCES=1 FLUX_MATH_PROBE_MISSING_APIS=1 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/math-first-load-compat.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/first-load-compat.json" 2> "$ISSUE64_RUN/first-load-compat.log"
 python3 - "$ISSUE64_RUN" <<'PYCOMPAT'
 from pathlib import Path
 import sys
@@ -40,7 +80,7 @@ glyph=[i for i,line in enumerate(lines) if line.startswith('RESOURCE_REQUEST dou
 if not (engine and glyph and removed<ready<min(engine) and ready<min(glyph)):
     raise SystemExit('Compatibility/import ordering not proven')
 PYCOMPAT
-"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$PROJECT_ROOT/web-renderer/dist" "$PROJECT_ROOT/scripts/issue64/math-resource-boundary.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/math-resource-boundary.json" 2> "$ISSUE64_RUN/math-resource-boundary.log"
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/math-resource-boundary.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/math-resource-boundary.json" 2> "$ISSUE64_RUN/math-resource-boundary.log"
 if [ ! -r "$ISSUE64_RUN/math-resource-boundary.log" ]; then
     printf 'Missing math-resource-boundary.log\n' >&2
     exit 1
@@ -49,40 +89,72 @@ if grep -Fq 'FORBIDDEN_MATH_RESOURCE_REQUEST' "$ISSUE64_RUN/math-resource-bounda
     printf 'Unsupported mathematical image initiated a resource request\n' >&2
     exit 1
 fi
-python3 scripts/issue64/verify-math-resource-http.py "$ISSUE64_RUN/probe" "$PROJECT_ROOT/web-renderer/dist" "$ISSUE64_RUN/http-resource-boundary" > "$ISSUE64_RUN/http-resource-boundary-run.log" 2>&1
+python3 scripts/issue64/verify-math-resource-http.py "$ISSUE64_RUN/probe" "$FROZEN_DIST" "$ISSUE64_RUN/http-resource-boundary" > "$ISSUE64_RUN/http-resource-boundary-run.log" 2>&1
 for ISSUE64_WIDTH in 320 600 960; do
     for ISSUE64_ZOOM in 1 2; do
         for ISSUE64_THEME in light dark; do
-            FLUX_MATH_PROBE_WIDTH="$ISSUE64_WIDTH" FLUX_MATH_PROBE_ZOOM="$ISSUE64_ZOOM" FLUX_MATH_PROBE_THEME="$ISSUE64_THEME" "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$PROJECT_ROOT/web-renderer/dist" "$PROJECT_ROOT/scripts/issue64/math-layout.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.json" 2> "$ISSUE64_RUN/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.log"
+            FLUX_MATH_PROBE_WIDTH="$ISSUE64_WIDTH" FLUX_MATH_PROBE_ZOOM="$ISSUE64_ZOOM" FLUX_MATH_PROBE_THEME="$ISSUE64_THEME" "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/math-layout.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.json" 2> "$ISSUE64_RUN/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.log"
         done
     done
 done
-python3 scripts/issue64/asset-closure.py > "$ISSUE64_RUN/asset-closure.json"
-"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$PROJECT_ROOT/web-renderer/dist" "$PROJECT_ROOT/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 60 > "$ISSUE64_RUN/asset-runtime.json" 2> "$ISSUE64_RUN/asset-runtime.log"
-python3 - "$ISSUE64_RUN" <<'PY'
+python3 scripts/issue64/asset-closure.py "$FROZEN_DIST" > "$ISSUE64_RUN/asset-closure.json"
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 60 > "$ISSUE64_RUN/asset-runtime.json" 2> "$ISSUE64_RUN/asset-runtime.log"
+python3 - "$ISSUE64_RUN" "$FROZEN_DIST" <<'PY'
 from pathlib import Path
 import json, shutil, subprocess, sys
-out=Path(sys.argv[1]);fault=out/'missing-glyph-bundle'
-shutil.copytree('web-renderer/dist',fault)
+out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2]);fault=out/'missing-glyph-bundle'
+shutil.copytree(frozen_dist,fault)
 modules=json.loads((out/'asset-closure.json').read_text())['modules']
 missing=next(name for name in modules if Path(name).name.startswith('double-struck-'))
 (fault/missing).unlink()
+(out/'missing-glyph-path.txt').write_text(missing, encoding='utf-8')
 result=subprocess.run([sys.executable,'scripts/issue64/asset-closure.py',str(fault)],capture_output=True,text=True)
 if not (result.returncode and 'Missing or escaping bundled resource' in result.stderr):
     raise SystemExit('Missing glyph escaped static verification')
 (out/'asset-fault-static.log').write_text(result.stderr)
 PY
-if "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$ISSUE64_RUN/missing-glyph-bundle" "$PROJECT_ROOT/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 30 > "$ISSUE64_RUN/asset-fault-runtime.json" 2> "$ISSUE64_RUN/asset-fault-runtime.log"; then
-    printf 'Missing glyph escaped native module verification\n' >&2
-    exit 1
-fi
-if [ ! -r "$ISSUE64_RUN/asset-fault-runtime.log" ] || ! grep -Eqi 'Importing a module script failed|Failed to fetch dynamically imported module|error loading dynamically imported module' "$ISSUE64_RUN/asset-fault-runtime.log"; then
-    printf 'Native glyph fault failed for an unexpected reason\n' >&2
-    exit 1
-fi
+# B15-31: Require exact script-exception exit code 1 (NOT timeout exit 2!) AND exact structured
+# module path match against the deleted `double-struck-*` relative path!
+FAULT_RC=0
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$ISSUE64_RUN/missing-glyph-bundle" "$PROJECT_ROOT/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 30 > "$ISSUE64_RUN/asset-fault-runtime.json" 2> "$ISSUE64_RUN/asset-fault-runtime.log" || FAULT_RC=$?
+python3 - "$ISSUE64_RUN" "$FAULT_RC" <<'PY_VERIFY_FAULT'
+from pathlib import Path
+import json, re, sys
+out = Path(sys.argv[1])
+fault_rc = int(sys.argv[2])
+if fault_rc == 0:
+    raise SystemExit('Missing glyph escaped native module verification')
+if fault_rc != 1:
+    raise SystemExit(f'Native glyph fault exited with unexpected code {fault_rc} (expected 1; timeouts=2 and crashes are rejected)')
+expected_module = (out / 'missing-glyph-path.txt').read_text(encoding='utf-8').strip()
+log_text = (out / 'asset-fault-runtime.log').read_text(encoding='utf-8', errors='replace')
+err_pat = re.compile(r'Importing a module script failed|Failed to fetch dynamically imported module|error loading dynamically imported module', re.I)
+matched = False
+for line in log_text.splitlines():
+    idx = line.find('ISSUE64_IMPORT_FAILURE ')
+    if idx < 0:
+        continue
+    raw_json = line[idx + len('ISSUE64_IMPORT_FAILURE '):].strip()
+    try:
+        rec = json.loads(raw_json)
+    except Exception:
+        continue
+    if (
+        isinstance(rec, dict)
+        and rec.get('stage') == 'module-import'
+        and rec.get('module') == expected_module
+        and err_pat.search(str(rec.get('message') or ''))
+    ):
+        matched = True
+        break
+if not matched:
+    raise SystemExit(
+        f'Native glyph fault did not match expected deleted module {expected_module!r} with module-import failure:\n{log_text}'
+    )
+PY_VERIFY_FAULT
 FLUX_MATH_PROBE_FEEDBACK_RECORDING=1 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$ISSUE64_RUN/missing-glyph-bundle" "$PROJECT_ROOT/scripts/issue64/resource-failure.js" "$ISSUE64_RUN/asset-closure.json" 30 > "$ISSUE64_RUN/resource-failure.json" 2> "$ISSUE64_RUN/resource-failure.log"
-"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$PROJECT_ROOT/web-renderer/dist" "$PROJECT_ROOT/scripts/issue64/math-reference-geometry.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/reference-geometry.json" 2> "$ISSUE64_RUN/reference-geometry.log"
-"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$PROJECT_ROOT/web-renderer/dist" "$PROJECT_ROOT/scripts/issue64/production-corpus.js" "$ISSUE64_RUN/input.json" 90 > "$ISSUE64_RUN/production.json" 2> "$ISSUE64_RUN/production.log"
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/math-reference-geometry.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/reference-geometry.json" 2> "$ISSUE64_RUN/reference-geometry.log"
+"$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$PROJECT_ROOT/scripts/issue64/production-corpus.js" "$ISSUE64_RUN/input.json" 90 > "$ISSUE64_RUN/production.json" 2> "$ISSUE64_RUN/production.log"
 python3 - "$ISSUE64_RUN" <<'PY'
 from pathlib import Path
 import json,sys
@@ -94,14 +166,16 @@ csp='<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; s
 (out/'production-summary.json').write_text(json.dumps(result,indent=2)+'\n')
 PY
 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/offline.html' "$ISSUE64_RUN" "$PROJECT_ROOT/scripts/issue64/offline-export.js" "$ISSUE64_RUN/input.json" 30 > "$ISSUE64_RUN/offline.json" 2> "$ISSUE64_RUN/offline.log"
-python3 - "$ISSUE64_RUN" <<'PY'
+python3 - "$ISSUE64_RUN" "$FROZEN_DIST" <<'PY'
 from pathlib import Path
 import json,sys,subprocess,hashlib
-out=Path(sys.argv[1])
+out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2])
 if 'CSP ' in (out/'offline.log').read_text():
     raise SystemExit('Offline export requested blocked resources')
-report={'sourceCommit':subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip(),'platform':subprocess.check_output(['sw_vers','-productVersion'],text=True).strip(),'architecture':subprocess.check_output(['uname','-m'],text=True).strip(),'bundleIndexSha256':hashlib.sha256(Path('web-renderer/dist/index.html').read_bytes()).hexdigest(),'production':json.loads((out/'production-summary.json').read_text()),'offline':json.loads((out/'offline.json').read_text()),'notCovered':['actual selected App/QuickLook/Finder UI','VoiceOver speech','PDF visual inspection','memory acceptance','independent reviewer sign-off']}
-report['assetClosure']={'static':json.loads((out/'asset-closure.json').read_text()),'native':json.loads((out/'asset-runtime.json').read_text()),'missingGlyphDetected':{'static':True,'native':True}}
+start_pin=json.loads((out/'start-pin.json').read_text(encoding='utf-8'))
+dist_pin=json.loads((out/'frozen-dist-pin.json').read_text(encoding='utf-8'))
+report={'sourceCommit':start_pin['startCommit'],'startCommit':start_pin['startCommit'],'platform':subprocess.check_output(['sw_vers','-productVersion'],text=True).strip(),'architecture':subprocess.check_output(['uname','-m'],text=True).strip(),'bundleIndexSha256':dist_pin['bundleIndexSha256'],'frozenBundleTreeSha256':dist_pin['treeDigest'],'production':json.loads((out/'production-summary.json').read_text()),'offline':json.loads((out/'offline.json').read_text()),'notCovered':['actual selected App/QuickLook/Finder UI','VoiceOver speech','PDF visual inspection','memory acceptance','independent reviewer sign-off']}
+report['assetClosure']={'static':json.loads((out/'asset-closure.json').read_text()),'native':json.loads((out/'asset-runtime.json').read_text()),'missingGlyphDetected':{'static':True,'native':True,'module':(out/'missing-glyph-path.txt').read_text(encoding='utf-8').strip()}}
 report['resourceFailure']=json.loads((out/'resource-failure.json').read_text())
 report['mathResourceBoundary']=json.loads((out/'math-resource-boundary.json').read_text())
 report['mathResourceBoundary']['sentinelResourceRequests']=(out/'math-resource-boundary.log').read_text().count('FORBIDDEN_MATH_RESOURCE_REQUEST')
@@ -114,22 +188,39 @@ report['unverifiedOutOfScope']=[
 report['referenceGeometry']=json.loads((out/'reference-geometry.json').read_text())
 report['firstLoadCompatibility']=json.loads((out/'first-load-compat.json').read_text())
 report['nativeInteractiveSuite']='pending'
-report['worktreeDirty']=bool(subprocess.check_output(['git','status','--porcelain'],text=True).strip())
-report['validationSourceHashes']={name:hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in ['scripts/test-issue64-math.sh','scripts/issue64/asset-closure.py','scripts/issue64/asset-closure.js','scripts/issue64/resource-failure.js','scripts/research/issue64-math/main.swift','web-renderer/vite.config.ts']}
+report['worktreeDirty']=start_pin['worktreeDirty']
+report['validationSourceHashes']=start_pin['validationSourceHashes']
 (out/'report.json').write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
 print('PASS noninteractive renderer and standalone-HTML checks; native interaction remains pending')
 print('Evidence:',out)
 print('Not covered by this runner:',', '.join(report['notCovered']))
 PY
-if env -u FLUX_WEBKIT_CASE_FILTER scripts/test-renderer-webkit.sh > "$ISSUE64_RUN/native-suite.log" 2>&1; then
+if env -u FLUX_WEBKIT_CASE_FILTER scripts/test-renderer-webkit.sh "$FROZEN_DIST" > "$ISSUE64_RUN/native-suite.log" 2>&1; then
     ISSUE64_NATIVE_STATUS=passed
 else
     ISSUE64_NATIVE_STATUS=failed
 fi
-python3 - "$ISSUE64_RUN" "$ISSUE64_NATIVE_STATUS" <<'PYNATIVE'
+python3 - "$ISSUE64_RUN" "$ISSUE64_NATIVE_STATUS" "$FROZEN_DIST" <<'PYNATIVE'
 from pathlib import Path
-import json,sys
-out=Path(sys.argv[1]);p=out/'report.json';report=json.loads(p.read_text());status=sys.argv[2]
+import hashlib,json,subprocess,sys
+out=Path(sys.argv[1]);p=out/'report.json';report=json.loads(p.read_text());status=sys.argv[2];frozen_dist=Path(sys.argv[3])
+# B15-30: Verify checkout revision, working-tree status, source hashes, and frozen dist tree
+# did NOT drift between entry and final interactive suite completion!
+start_pin=json.loads((out/'start-pin.json').read_text(encoding='utf-8'))
+dist_pin=json.loads((out/'frozen-dist-pin.json').read_text(encoding='utf-8'))
+end_commit=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
+end_status_sha=hashlib.sha256(subprocess.check_output(['git','status','--porcelain','-z'])).hexdigest()
+end_src_hashes={n:hashlib.sha256(Path(n).read_bytes()).hexdigest() for n in start_pin['validationSourceHashes']}
+end_dist_files={str(fp.relative_to(frozen_dist)):hashlib.sha256(fp.read_bytes()).hexdigest() for fp in sorted(frozen_dist.rglob('*')) if fp.is_file()}
+end_dist_tree=hashlib.sha256(json.dumps(end_dist_files,sort_keys=True).encode('utf-8')).hexdigest()
+if end_commit != start_pin['startCommit']:
+    raise SystemExit(f"Checkout HEAD switched mid-run ({start_pin['startCommit']} -> {end_commit}); refusing mixed-revision report.")
+if end_status_sha != start_pin['startStatusSha256']:
+    raise SystemExit('Working-tree git status changed mid-run; refusing mixed-state report.')
+if end_src_hashes != start_pin['validationSourceHashes']:
+    raise SystemExit('Validation source files changed mid-run; refusing mixed-source report.')
+if end_dist_tree != dist_pin['treeDigest']:
+    raise SystemExit('Frozen renderer dist changed mid-run; refusing mixed-bundle report.')
 if status=='failed' and any(reason in (out/'native-suite.log').read_text() for reason in [
     'Environment: native test window did not become active',
     'Environment: foreground test interaction is disabled by window policy',
@@ -138,6 +229,7 @@ if status=='failed' and any(reason in (out/'native-suite.log').read_text() for r
     'Foreground WebKit document did not receive focus',
     'window did not become key/active',
 ]):status='blocked-environment'
+report['endCommit']=end_commit
 report['nativeInteractiveSuite']=status
 p.write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
 print('Native interactive suite:',status)

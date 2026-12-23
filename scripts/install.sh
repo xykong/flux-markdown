@@ -40,6 +40,7 @@ SWIFT_TMP_DIR=""
 # B14-11: Shared per-user Quick Look transaction lock (FD 8) acquired BEFORE directory lock (FD 9)!
 QL_USER_LOCK_FILE="${FLUX_QL_USER_LOCK_FILE:-${HOME}/Library/Caches/com.xykong.Markdown/ql-transaction.flock}"
 QL_USER_UNRESOLVED_FILE="${QL_USER_LOCK_FILE}.unresolved-owner"
+export FLUX_QL_USER_UNRESOLVED_FILE="$QL_USER_UNRESOLVED_FILE"
 QL_USER_LOCK_ACQUIRED=false
 LOCK_FILE="$APP_DIR/.flux-install.flock"
 LOCK_ACQUIRED=false
@@ -98,12 +99,22 @@ use IO::Handle;
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use POSIX qw(:sys_wait_h :errno_h);
 
-my ($timeout, $out_path, $err_path, $unresolved_path, @cmd) = @ARGV;
+my ($timeout, $out_path, $err_path, $unresolved_path, $user_unresolved_path, @cmd) = @ARGV;
 $timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
+$user_unresolved_path = ($ENV{FLUX_QL_USER_UNRESOLVED_FILE} // "") unless defined $user_unresolved_path && length($user_unresolved_path);
+my @owner_paths = ();
+my %seen_owner = ();
+for my $p ($unresolved_path, $user_unresolved_path) {
+    next unless defined $p && length($p);
+    next if $seen_owner{$p}++;
+    push @owner_paths, $p;
+}
 
-# B14-12: Refuse to launch another helper or overwrite an existing unresolved ownership marker!
-if (defined $unresolved_path && length($unresolved_path) && (-e $unresolved_path || -l $unresolved_path)) {
-    exit 125;
+# B14-12 & B15-03: Refuse to launch another helper or overwrite ANY existing unresolved ownership marker!
+for my $p (@owner_paths) {
+    if (-e $p || -l $p) {
+        exit 125;
+    }
 }
 
 my $interrupted_sig = 0;
@@ -150,9 +161,10 @@ my $group_alive = sub {
     return 1 if $! == POSIX::EPERM;
     return 0;
 };
-my $write_atomic_owner = sub {
-    return 1 unless defined $unresolved_path && length($unresolved_path);
-    my $tmp = "$unresolved_path.tmp.$$";
+my $write_one_owner = sub {
+    my ($p) = @_;
+    return 1 unless defined $p && length($p);
+    my $tmp = "$p.tmp.$$";
     open(my $uf, ">", $tmp) or return 0;
     if (!(print $uf "$pid\n") || !$uf->flush() || !defined($uf->sync())) {
         close($uf);
@@ -163,32 +175,46 @@ my $write_atomic_owner = sub {
         unlink($tmp);
         return 0;
     }
-    if (!rename($tmp, $unresolved_path)) {
+    if (!rename($tmp, $p)) {
         unlink($tmp);
         return 0;
     }
     return 1;
 };
+my $write_atomic_owner = sub {
+    my $all_ok = 1;
+    for my $p (@owner_paths) {
+        if (!$write_one_owner->($p)) {
+            $all_ok = 0;
+        }
+    }
+    return $all_ok;
+};
 my $retire_owner = sub {
-    return unless defined $unresolved_path && length($unresolved_path);
-    if (open(my $rf, "<", $unresolved_path)) {
-        my $cur = <$rf>;
-        close($rf);
-        $cur =~ s/^\s+|\s+$//g if defined $cur;
-        unlink($unresolved_path) if defined $cur && $cur eq "$pid";
+    for my $p (@owner_paths) {
+        if (open(my $rf, "<", $p)) {
+            my $cur = <$rf>;
+            close($rf);
+            $cur =~ s/^\s+|\s+$//g if defined $cur;
+            unlink($p) if defined $cur && $cur eq "$pid";
+        }
     }
 };
 
+# B15-03: Publish BOTH destination and shared per-user ownership markers BEFORE opening execution gate!
 if (!$write_atomic_owner->()) {
     close($gate_w);
     kill "KILL", -$pid;
     kill "KILL", $pid;
     my $kd = $now->() + 2.0;
+    my $pre_reaped = 0;
     while ($now->() < $kd) {
         my $w = waitpid($pid, WNOHANG);
-        last if ($w == $pid || $w < 0) && !$group_alive->();
+        if ($w == $pid || $w < 0) { $pre_reaped = 1; }
+        last if $pre_reaped && !$group_alive->();
         sleep 0.02;
     }
+    $retire_owner->() if $pre_reaped && !$group_alive->();
     exit 125;
 }
 my $nw = POSIX::write(fileno($gate_w), "G", 1);
@@ -305,9 +331,12 @@ def _py_install_signal_deferral():
 
 _py_install_signal_deferral()
 
-def run_supervised_bytes(argv, timeout_val, unresolved_path):
-    if unresolved_path and (_os.path.exists(unresolved_path) or _os.path.islink(unresolved_path)):
-        return (125, b"", b"")
+def run_supervised_bytes(argv, timeout_val, unresolved_path, user_unresolved_path=""):
+    if not user_unresolved_path:
+        user_unresolved_path = _os.environ.get("FLUX_QL_USER_UNRESOLVED_FILE", "")
+    for _up in (unresolved_path, user_unresolved_path):
+        if _up and (_os.path.exists(_up) or _os.path.islink(_up)):
+            return (125, b"", b"")
     perl_src = _os.environ["FLUX_INSTALL_PERL_SUPERVISOR"]
     t_str = f"{timeout_val:g}" if (_m.isfinite(timeout_val) and 0 < timeout_val <= 120) else "15"
     out_fd, out_p = _tf.mkstemp(prefix=".flux-sup-out-")
@@ -316,7 +345,7 @@ def run_supervised_bytes(argv, timeout_val, unresolved_path):
     _os.close(err_fd)
     try:
         proc = _sp.Popen(
-            ["/usr/bin/perl", "-e", perl_src, "--", t_str, out_p, err_p, unresolved_path, *argv],
+            ["/usr/bin/perl", "-e", perl_src, "--", t_str, out_p, err_p, unresolved_path, user_unresolved_path, *argv],
             close_fds=True,
         )
         while True:
@@ -350,13 +379,10 @@ run_bounded_cmd() {
         return 125
     fi
     local rc=0
-    /usr/bin/perl -e "$PERL_GROUP_SUPERVISOR" -- "$CMD_TIMEOUT" "$out_file" "$out_file" "$LOCK_UNRESOLVED_FILE" "$@" || rc=$?
+    /usr/bin/perl -e "$PERL_GROUP_SUPERVISOR" -- "$CMD_TIMEOUT" "$out_file" "$out_file" "$LOCK_UNRESOLVED_FILE" "${QL_USER_UNRESOLVED_FILE:-}" "$@" || rc=$?
     if [ "$rc" -eq 125 ]; then
         UNRESOLVED_CHILD_OWNERSHIP=true
         KEEP_STAGE_ON_EXIT=true
-        if [ -f "$LOCK_UNRESOLVED_FILE" ] && [ ! -e "$QL_USER_UNRESOLVED_FILE" ] && [ ! -L "$QL_USER_UNRESOLVED_FILE" ]; then
-            cp -f "$LOCK_UNRESOLVED_FILE" "${QL_USER_UNRESOLVED_FILE}.tmp.$$" 2>/dev/null && mv -f "${QL_USER_UNRESOLVED_FILE}.tmp.$$" "$QL_USER_UNRESOLVED_FILE" 2>/dev/null || true
-        fi
     fi
     return "$rc"
 }
@@ -852,7 +878,9 @@ release_install_lock() {
     fi
 }
 
-# B14-10: Reconcile any interrupted two-step placement transaction record under the installer lock!
+# B14-10, B15-02, B15-11: Reconcile any interrupted forward-placement OR rollback transaction record
+# under the installer lock! Never unlink the journal when TARGET_APP is occupied by an unrecognized
+# foreign object; classify TARGET_APP against both backup_id and staged_id and validate the bundle first.
 reconcile_interrupted_install_txn() {
     if [ ! -e "$TXN_FILE" ] && [ ! -L "$TXN_FILE" ]; then
         return 0
@@ -873,27 +901,111 @@ except Exception as exc:
 if not isinstance(rec, dict) or rec.get("target") != target_app or not isinstance(rec.get("backup"), str) or not isinstance(rec.get("backup_id"), str):
     sys.exit(f"❌ Malformed interrupted-install transaction record {txn_path}; inspect manually.")
 
-if not os.path.lexists(target_app):
-    bak = rec["backup"]
+phase = rec.get("phase", "install")
+if phase not in ("install", "rollback"):
+    sys.exit(f"❌ Unsupported transaction phase {phase!r} in {txn_path}; inspect manually.")
+bak = rec["backup"]
+bak_id = rec["backup_id"]
+staged_id = rec.get("staged_id") if isinstance(rec.get("staged_id"), str) else ""
+
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+RENAME_SWAP = 0x00000002
+RENAME_EXCL = 0x00000004
+
+
+def dev_ino(path: str) -> str:
+    try:
+        st = os.lstat(path)
+        return f"{st.st_dev}:{st.st_ino}"
+    except OSError:
+        return ""
+
+
+def is_valid_flux_bundle(path: str) -> bool:
+    if not os.path.isdir(path) or os.path.islink(path):
+        return False
+    info_p = Path(path) / "Contents/Info.plist"
+    if not info_p.is_file() or os.path.islink(info_p):
+        return False
+    try:
+        return plistlib.loads(info_p.read_bytes()).get("CFBundleIdentifier") == "com.xykong.Markdown"
+    except Exception:
+        return False
+
+
+def verify_backup() -> None:
     if not os.path.isdir(bak) or os.path.islink(bak):
-        sys.exit(f"❌ Interrupted installation left {target_app} absent and backup {bak} is missing.")
-    st = os.lstat(bak)
-    cur_id = f"{st.st_dev}:{st.st_ino}"
-    if cur_id != rec["backup_id"]:
-        sys.exit(f"❌ Interrupted installation backup identity mismatch ({cur_id} != {rec['backup_id']}).")
-    info_p = Path(bak) / "Contents/Info.plist"
-    if not info_p.is_file() or plistlib.loads(info_p.read_bytes()).get("CFBundleIdentifier") != "com.xykong.Markdown":
-        sys.exit(f"❌ Interrupted installation backup {bak} is not a valid FluxMarkdown bundle.")
-    libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-    libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    libc.renameatx_np.restype = ctypes.c_int
-    rc = libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_app), 0x00000004)
+        sys.exit(f"❌ Interrupted installation backup {bak} is missing; retaining transaction record {txn_path}.")
+    cur_bak = dev_ino(bak)
+    if cur_bak != bak_id:
+        sys.exit(f"❌ Interrupted installation backup identity mismatch ({cur_bak} != {bak_id}); retaining {txn_path}.")
+    if not is_valid_flux_bundle(bak):
+        sys.exit(f"❌ Interrupted installation backup {bak} is not a valid FluxMarkdown bundle; retaining {txn_path}.")
+
+
+if not os.path.lexists(target_app):
+    verify_backup()
+    rc = libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_app), RENAME_EXCL)
     if rc != 0:
         err = ctypes.get_errno()
-        sys.exit(f"❌ Failed to restore interrupted installation backup {bak} -> {target_app} ({os.strerror(err)}).")
-    sys.stderr.write("ℹ️  Recovered previous FluxMarkdown bundle from interrupted installation.\n")
+        sys.exit(f"❌ Failed to restore interrupted installation backup {bak} -> {target_app} ({os.strerror(err)}); retaining {txn_path}.")
+    if dev_ino(target_app) != bak_id:
+        sys.exit(f"❌ Restored {target_app} identity mismatch after recovery; retaining {txn_path}.")
+    txn_path.unlink(missing_ok=True)
+    sys.stderr.write(f"ℹ️  Recovered previous FluxMarkdown bundle from interrupted {phase} transaction.\n")
+    raise SystemExit(0)
 
-txn_path.unlink(missing_ok=True)
+# B15-11: Target exists — positively classify its dev:ino against backup_id / staged_id and validate
+# bundle identity BEFORE retiring the transaction. Retain BOTH transaction and backup on foreign obstruction!
+cur_target_id = dev_ino(target_app)
+if phase == "rollback":
+    if cur_target_id == bak_id and is_valid_flux_bundle(target_app):
+        txn_path.unlink(missing_ok=True)
+        raise SystemExit(0)
+    if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
+        verify_backup()
+        if os.environ.get("FLUX_TEST_DISABLE_RENAME_SWAP") != "1":
+            if libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_app), RENAME_SWAP) == 0:
+                if dev_ino(target_app) == bak_id:
+                    txn_path.unlink(missing_ok=True)
+                    sys.stderr.write("ℹ️  Completed interrupted rollback atomically via RENAME_SWAP.\n")
+                    raise SystemExit(0)
+        # Fallback two-step recovery during rollback reconciliation
+        rb_slot = rec.get("rollback_slot") or (os.path.join(os.path.dirname(bak), "rollback-recovered.app"))
+        if os.path.lexists(rb_slot):
+            rb_slot = os.path.join(os.path.dirname(bak), f"rollback-recovered-{os.getpid()}.app")
+        rc1 = libc.renameatx_np(-2, os.fsencode(target_app), -2, os.fsencode(rb_slot), RENAME_EXCL)
+        if rc1 != 0:
+            err = ctypes.get_errno()
+            sys.exit(f"❌ Could not isolate failed bundle at {target_app} during rollback recovery ({os.strerror(err)}); retaining {txn_path}.")
+        rc2 = libc.renameatx_np(-2, os.fsencode(bak), -2, os.fsencode(target_app), RENAME_EXCL)
+        if rc2 != 0:
+            err = ctypes.get_errno()
+            sys.exit(f"❌ Could not restore verified backup {bak} -> {target_app} ({os.strerror(err)}); retaining {txn_path}.")
+        if dev_ino(target_app) != bak_id:
+            sys.exit(f"❌ Restored {target_app} identity mismatch during rollback recovery; retaining {txn_path}.")
+        txn_path.unlink(missing_ok=True)
+        sys.stderr.write("ℹ️  Recovered previous FluxMarkdown bundle from interrupted rollback.\n")
+        raise SystemExit(0)
+    sys.exit(
+        f"❌ Foreign or unrecognized object occupies {target_app} (id={cur_target_id or 'unknown'}) while interrupted rollback backup "
+        f"{bak} (id={bak_id}) is pending; retaining {txn_path} and backup untouched. Remove the obstruction and retry."
+    )
+
+# Forward install phase: retire ONLY if target matches either recorded valid bundle identity!
+if cur_target_id == bak_id and is_valid_flux_bundle(target_app):
+    txn_path.unlink(missing_ok=True)
+    raise SystemExit(0)
+if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
+    txn_path.unlink(missing_ok=True)
+    raise SystemExit(0)
+
+sys.exit(
+    f"❌ Foreign or unrecognized object occupies {target_app} (id={cur_target_id or 'unknown'}) while interrupted installation backup "
+    f"{bak} (id={bak_id}) is pending; retaining {txn_path} and backup untouched. Remove the obstruction and retry."
+)
 PY_TXN_REC
 }
 
@@ -1017,14 +1129,20 @@ if journal is None and snap.get("state") not in ("ok", "absent"):
     sys.stderr.write("⚠️  Quick Look preference rollback refused: initial snapshot was incomplete.\n")
     raise SystemExit(1)
 
-# B13-09: Strictly validate the entire Quick Look journal BEFORE issuing ANY preference write or
-# deletion. Require actual booleans, typed written values for every recorded write, and typed prior
-# values whenever hasPre* is true. Permit deletion ONLY when hasPre* is explicitly False!
+# B13-09 & B15-04: Strictly validate the entire Quick Look journal BEFORE issuing ANY preference write
+# or deletion. Require actual booleans, typed written values for every recorded write, typed prior
+# values whenever hasPre* is true, AND reject contradictory non-null pre* values when hasPre* is false!
 if isinstance(journal, dict):
     w_ord = journal.get("wroteDisplayOrder")
     w_flg = journal.get("wroteUserHasOrdered")
     if type(w_ord) is not bool or type(w_flg) is not bool:
         sys.stderr.write("⚠️  Incomplete Quick Look preference journal: wroteDisplayOrder/wroteUserHasOrdered must be booleans; refusing mutation.\n")
+        raise SystemExit(1)
+    if journal.get("hasPreDisplayOrder") is False and journal.get("preDisplayOrder") is not None:
+        sys.stderr.write("⚠️  Contradictory Quick Look preference journal: hasPreDisplayOrder=false with non-null preDisplayOrder; refusing mutation.\n")
+        raise SystemExit(1)
+    if journal.get("hasPreUserHasOrdered") is False and journal.get("preUserHasOrdered") is not None:
+        sys.stderr.write("⚠️  Contradictory Quick Look preference journal: hasPreUserHasOrdered=false with non-null preUserHasOrdered; refusing mutation.\n")
         raise SystemExit(1)
     if w_ord:
         wr_ord = journal.get("writtenDisplayOrder")
@@ -1214,8 +1332,12 @@ cleanup() {
     fi
     if [ -n "$STAGE_DIR" ] && [ -d "$STAGE_DIR" ]; then
         if [ "$INSTALL_COMPLETED" != true ]; then
-            # B13-05: Skip public isolation when the private staged bundle is still in place
-            # (placement never occurred), and check live dev:ino == STAGED_OBJECT_ID before moving!
+            # B15-02: Prefer atomic RENAME_SWAP rollback when both the placed target and verified previous.app
+            # exist so TARGET_APP is NEVER absent! On fallback volumes (or swap failure), persist & fsync a
+            # rollback-phase TXN BEFORE isolating TARGET_APP, restore previous.app BEFORE deleting rollback_slot,
+            # and never abort restoration if removing rollback_slot fails!
+            local restored_by_swap=false
+            local pending_cleanup_slot=""
             if [ ! -e "$STAGE_DIR/FluxMarkdown.app" ] && [ ! -L "$STAGE_DIR/FluxMarkdown.app" ] && { [ -e "$TARGET_APP" ] || [ -L "$TARGET_APP" ]; } && [ -n "$STAGED_OBJECT_ID" ]; then
                 local pre_iso_id
                 pre_iso_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
@@ -1226,10 +1348,67 @@ cleanup() {
                         echo "⚠️  $TARGET_APP ownership changed before rollback deletion (${pre_iso_id:-absent} != $STAGED_OBJECT_ID); leaving current target untouched and preserving backup at $STAGE_DIR/previous.app" >&2
                     fi
                 else
-                # B12-04: Move current public path into a private rollback slot via RENAME_EXCL and
-                # verify the moved object matches STAGED_OBJECT_ID BEFORE any recursive deletion!
-                local rollback_slot="$STAGE_DIR/rollback-target.app"
-                if python3 - "$TARGET_APP" "$rollback_slot" <<'PY_STAGE_ROLLBACK'
+                    local has_prev_backup=false
+                    local prev_bak_id=""
+                    if [ -d "$STAGE_DIR/previous.app" ] && [ ! -L "$STAGE_DIR/previous.app" ]; then
+                        prev_bak_id=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
+                        if [ -n "$prev_bak_id" ] && validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
+                            has_prev_backup=true
+                        fi
+                    fi
+                    if [ "$has_prev_backup" = true ] && [ "${FLUX_TEST_DISABLE_RENAME_SWAP:-0}" != "1" ]; then
+                        if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" "$prev_bak_id" "$STAGED_OBJECT_ID" <<'PY_ROLLBACK_SWAP'
+import ctypes, os, sys
+prev_p, target_p, expected_prev, expected_staged = sys.argv[1:5]
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+rc = libc.renameatx_np(-2, os.fsencode(prev_p), -2, os.fsencode(target_p), 0x00000002)
+if rc != 0:
+    raise SystemExit(1)
+st_t = os.lstat(target_p)
+st_p = os.lstat(prev_p)
+if f"{st_t.st_dev}:{st_t.st_ino}" != expected_prev or f"{st_p.st_dev}:{st_p.st_ino}" != expected_staged:
+    raise SystemExit(2)
+PY_ROLLBACK_SWAP
+                        then
+                            restored_by_swap=true
+                            rm -f "$TXN_FILE" || true
+                            if ! rm -rf "$STAGE_DIR/previous.app"; then
+                                keep_stage=true
+                                echo "⚠️  Previous $TARGET_APP restored atomically, but failed to remove failed staged bundle at $STAGE_DIR/previous.app" >&2
+                            fi
+                        fi
+                    fi
+                    if [ "$restored_by_swap" != true ]; then
+                        local rollback_slot="$STAGE_DIR/rollback-target.app"
+                        if [ "$has_prev_backup" = true ]; then
+                            python3 - "$TXN_FILE" "$TARGET_APP" "$STAGE_DIR/previous.app" "$prev_bak_id" "$rollback_slot" "$STAGED_OBJECT_ID" <<'PY_RB_TXN' || true
+import json, os, sys, tempfile
+from pathlib import Path
+txn, target, bak, bak_id, rb_slot, stg_id = sys.argv[1:7]
+p = Path(txn)
+fd, tmp = tempfile.mkstemp(prefix=".txn.", suffix=".tmp", dir=str(p.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "phase": "rollback",
+            "target": target,
+            "backup": bak,
+            "backup_id": bak_id,
+            "rollback_slot": rb_slot,
+            "staged_id": stg_id,
+        }, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+except BaseException:
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
+PY_RB_TXN
+                        fi
+                        if python3 - "$TARGET_APP" "$rollback_slot" <<'PY_STAGE_ROLLBACK'
 import ctypes, os, sys
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
@@ -1238,21 +1417,19 @@ rc = libc.renameatx_np(-2, os.fsencode(sys.argv[1]), -2, os.fsencode(sys.argv[2]
 if rc != 0:
     raise SystemExit(1)
 PY_STAGE_ROLLBACK
-                then
-                    local moved_id
-                    moved_id=$(/usr/bin/stat -f '%d:%i' "$rollback_slot" 2>/dev/null || true)
-                    if [ "$moved_id" = "$STAGED_OBJECT_ID" ]; then
-                        if rm -rf "$rollback_slot"; then
-                            PLACED=true
-                        else
-                            keep_stage=true
-                            can_restore_previous=false
-                            echo "❌ Failed to remove staged rollback bundle $rollback_slot; preserving previous app backup at $STAGE_DIR/previous.app" >&2
-                        fi
-                    else
-                        keep_stage=true
-                        can_restore_previous=false
-                        if python3 - "$rollback_slot" "$TARGET_APP" <<'PY_RESTORE_INTERVENING'
+                        then
+                            local moved_id
+                            moved_id=$(/usr/bin/stat -f '%d:%i' "$rollback_slot" 2>/dev/null || true)
+                            if [ "$moved_id" = "$STAGED_OBJECT_ID" ]; then
+                                PLACED=true
+                                pending_cleanup_slot="$rollback_slot"
+                                if [ "${FLUX_TEST_EXIT_AFTER_ROLLBACK_ISOLATE:-0}" = "1" ]; then
+                                    kill -KILL $$
+                                fi
+                            else
+                                keep_stage=true
+                                can_restore_previous=false
+                                if python3 - "$rollback_slot" "$TARGET_APP" <<'PY_RESTORE_INTERVENING'
 import ctypes, os, sys
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
@@ -1261,23 +1438,26 @@ rc = libc.renameatx_np(-2, os.fsencode(sys.argv[1]), -2, os.fsencode(sys.argv[2]
 if rc != 0:
     raise SystemExit(1)
 PY_RESTORE_INTERVENING
-                        then
-                            echo "⚠️  $TARGET_APP ownership changed before rollback deletion ($moved_id != $STAGED_OBJECT_ID); restored intervening directory untouched and preserving backup at $STAGE_DIR/previous.app" >&2
-                        else
-                            echo "⚠️  $TARGET_APP ownership changed before rollback deletion ($moved_id != $STAGED_OBJECT_ID); preserved intervening directory at $rollback_slot and backup at $STAGE_DIR/previous.app" >&2
+                                then
+                                    rm -f "$TXN_FILE" || true
+                                    echo "⚠️  $TARGET_APP ownership changed before rollback deletion ($moved_id != $STAGED_OBJECT_ID); restored intervening directory untouched and preserving backup at $STAGE_DIR/previous.app" >&2
+                                else
+                                    echo "⚠️  $TARGET_APP ownership changed before rollback deletion ($moved_id != $STAGED_OBJECT_ID); preserved intervening directory at $rollback_slot and backup at $STAGE_DIR/previous.app" >&2
+                                fi
+                            fi
+                        elif [ "$PLACED" = true ]; then
+                            keep_stage=true
+                            can_restore_previous=false
+                            echo "⚠️  Could not isolate $TARGET_APP into private rollback slot; leaving current target untouched and preserving backup at $STAGE_DIR/previous.app" >&2
                         fi
                     fi
-                elif [ "$PLACED" = true ]; then
-                    keep_stage=true
-                    can_restore_previous=false
-                    echo "⚠️  Could not isolate $TARGET_APP into private rollback slot; leaving current target untouched and preserving backup at $STAGE_DIR/previous.app" >&2
-                fi
                 fi
             fi
-            # Decouple preserving diagnostic files (`keep_stage`) from restoring `previous.app` (B7-13),
-            # restore using atomic RENAME_EXCL + dev:ino verification (B7-18), AND re-register restored
-            # host & extension with bounded helpers before checking election (B13-07).
-            if [ "$can_restore_previous" = true ] && { [ -e "$STAGE_DIR/previous.app" ] || [ -L "$STAGE_DIR/previous.app" ]; }; then
+            # Decouple preserving diagnostic files (`keep_stage`) from restoring `previous.app` (B7-13, B15-02),
+            # restore using atomic RENAME_EXCL + dev:ino verification BEFORE removing failed rollback slot,
+            # AND re-register restored host & extension with bounded helpers before checking election (B13-07).
+            local previous_restored_on_disk="$restored_by_swap"
+            if [ "$restored_by_swap" != true ] && [ "$can_restore_previous" = true ] && { [ -e "$STAGE_DIR/previous.app" ] || [ -L "$STAGE_DIR/previous.app" ]; }; then
                 if [ ! -e "$TARGET_APP" ] && [ ! -L "$TARGET_APP" ]; then
                     local prev_id restored_id
                     prev_id=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
@@ -1298,40 +1478,7 @@ PY_RESTORE_EXCL
                         restored_id=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
                         if [ -n "$prev_id" ] && [ "$restored_id" = "$prev_id" ]; then
                             rm -f "$TXN_FILE" || true
-                            local rereg_ok=true
-                            if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ]; then
-                                rereg_ok=false
-                                keep_stage=true
-                                echo "⚠️  Skipped restored LaunchServices/Quick Look re-registration because a previous helper has unresolved child ownership." >&2
-                            elif [ -d "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" ]; then
-                                local rereg_ls_out="$STAGE_DIR/rereg-ls.out" rereg_pk_out="$STAGE_DIR/rereg-pk.out"
-                                local rereg_ls_rc=0 rereg_pk_rc=0
-                                run_bounded_cmd "$rereg_ls_out" "$LSREGISTER_BIN" -f "$TARGET_APP" || rereg_ls_rc=$?
-                                if [ "$rereg_ls_rc" -eq 0 ]; then
-                                    rm -f "$rereg_ls_out" || true
-                                else
-                                    rereg_ok=false
-                                    keep_stage=true
-                                    if [ "$rereg_ls_rc" -eq 125 ]; then UNRESOLVED_CHILD_OWNERSHIP=true; fi
-                                    echo "⚠️  Restored LaunchServices registration failed (rc=$rereg_ls_rc); failure log preserved at $rereg_ls_out" >&2
-                                fi
-                                if [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ]; then
-                                    run_bounded_cmd "$rereg_pk_out" "$PLUGINKIT_BIN" -a "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" || rereg_pk_rc=$?
-                                    if [ "$rereg_pk_rc" -eq 0 ]; then
-                                        rm -f "$rereg_pk_out" || true
-                                    else
-                                        rereg_ok=false
-                                        keep_stage=true
-                                        if [ "$rereg_pk_rc" -eq 125 ]; then UNRESOLVED_CHILD_OWNERSHIP=true; fi
-                                        echo "⚠️  Restored Quick Look plugin re-registration failed (rc=$rereg_pk_rc); failure log preserved at $rereg_pk_out" >&2
-                                    fi
-                                fi
-                            fi
-                            if [ "$rereg_ok" = true ]; then
-                                echo "⚠️  Installation failed; previous $TARGET_APP restored and re-registered." >&2
-                            else
-                                echo "⚠️  Installation failed; previous $TARGET_APP restored on disk, but re-registration recovery was incomplete (see warnings above)." >&2
-                            fi
+                            previous_restored_on_disk=true
                         else
                             keep_stage=true
                             echo "⚠️  Restored $TARGET_APP identity mismatch ($restored_id != $prev_id)." >&2
@@ -1343,6 +1490,48 @@ PY_RESTORE_EXCL
                 else
                     keep_stage=true
                     echo "⚠️  $TARGET_APP already exists; preserving previous app backup at $STAGE_DIR/previous.app" >&2
+                fi
+            fi
+            if [ -n "$pending_cleanup_slot" ] && { [ -e "$pending_cleanup_slot" ] || [ -L "$pending_cleanup_slot" ]; }; then
+                if ! rm -rf "$pending_cleanup_slot"; then
+                    keep_stage=true
+                    echo "⚠️  Failed to remove staged rollback bundle $pending_cleanup_slot; retaining staging directory $STAGE_DIR" >&2
+                fi
+            fi
+            if [ "$previous_restored_on_disk" = true ]; then
+                local rereg_ok=true
+                if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ]; then
+                    rereg_ok=false
+                    keep_stage=true
+                    echo "⚠️  Skipped restored LaunchServices/Quick Look re-registration because a previous helper has unresolved child ownership." >&2
+                elif [ -d "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" ]; then
+                    local rereg_ls_out="$STAGE_DIR/rereg-ls.out" rereg_pk_out="$STAGE_DIR/rereg-pk.out"
+                    local rereg_ls_rc=0 rereg_pk_rc=0
+                    run_bounded_cmd "$rereg_ls_out" "$LSREGISTER_BIN" -f "$TARGET_APP" || rereg_ls_rc=$?
+                    if [ "$rereg_ls_rc" -eq 0 ]; then
+                        rm -f "$rereg_ls_out" || true
+                    else
+                        rereg_ok=false
+                        keep_stage=true
+                        if [ "$rereg_ls_rc" -eq 125 ]; then UNRESOLVED_CHILD_OWNERSHIP=true; fi
+                        echo "⚠️  Restored LaunchServices registration failed (rc=$rereg_ls_rc); failure log preserved at $rereg_ls_out" >&2
+                    fi
+                    if [ "$UNRESOLVED_CHILD_OWNERSHIP" != true ]; then
+                        run_bounded_cmd "$rereg_pk_out" "$PLUGINKIT_BIN" -a "$TARGET_APP/Contents/PlugIns/MarkdownPreview.appex" || rereg_pk_rc=$?
+                        if [ "$rereg_pk_rc" -eq 0 ]; then
+                            rm -f "$rereg_pk_out" || true
+                        else
+                            rereg_ok=false
+                            keep_stage=true
+                            if [ "$rereg_pk_rc" -eq 125 ]; then UNRESOLVED_CHILD_OWNERSHIP=true; fi
+                            echo "⚠️  Restored Quick Look plugin re-registration failed (rc=$rereg_pk_rc); failure log preserved at $rereg_pk_out" >&2
+                        fi
+                    fi
+                fi
+                if [ "$rereg_ok" = true ]; then
+                    echo "⚠️  Installation failed; previous $TARGET_APP restored and re-registered." >&2
+                else
+                    echo "⚠️  Installation failed; previous $TARGET_APP restored on disk, but re-registration recovery was incomplete (see warnings above)." >&2
                 fi
             fi
             local ql_keys_rc=0
@@ -1528,38 +1717,116 @@ libc.renameatx_np.restype = ctypes.c_int
 RENAME_SWAP = 0x00000002
 if libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), RENAME_SWAP) != 0:
     raise SystemExit(1)
+if os.environ.get("FLUX_TEST_SWAP_EXIT_AFTER_SWAP") == "1":
+    raise SystemExit(99)
 try:
     st = os.lstat(staged)
     got_id = f"{st.st_dev}:{st.st_ino}"
 except OSError:
     got_id = ""
 if got_id != expected_id:
-    libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), RENAME_SWAP)
+    if libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), RENAME_SWAP) != 0:
+        raise SystemExit(4)
     raise SystemExit(2)
 try:
     os.rename(staged, prev_path)
 except OSError:
-    libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), RENAME_SWAP)
+    if libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), RENAME_SWAP) != 0:
+        raise SystemExit(4)
     raise SystemExit(3)
 PY_SWAP
         if [ "$SWAP_RC" -eq 0 ]; then
             PLACED=true
             if ! validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
-                python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_UNSWAP' >/dev/null 2>&1 || true
+                UNSWAP_RC=0
+                python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" "$STAGED_OBJECT_ID" <<'PY_UNSWAP' >/dev/null 2>&1 || UNSWAP_RC=$?
 import ctypes, os, sys
+prev_p, target_p, expected_staged = sys.argv[1:4]
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
 libc.renameatx_np.restype = ctypes.c_int
-libc.renameatx_np(-2, os.fsencode(sys.argv[1]), -2, os.fsencode(sys.argv[2]), 0x00000002)
+if libc.renameatx_np(-2, os.fsencode(prev_p), -2, os.fsencode(target_p), 0x00000002) != 0:
+    raise SystemExit(1)
+st_p = os.lstat(prev_p)
+if f"{st_p.st_dev}:{st_p.st_ino}" != expected_staged:
+    raise SystemExit(2)
 PY_UNSWAP
-                PLACED=false
-                echo "❌ Target $TARGET_APP failed bundle validation during atomic swap; restored untouched and aborting." >&2
+                if [ "$UNSWAP_RC" -eq 0 ]; then
+                    PLACED=false
+                    rm -rf "$STAGE_DIR/previous.app" 2>/dev/null || KEEP_STAGE_ON_EXIT=true
+                    echo "❌ Target $TARGET_APP failed bundle validation during atomic swap; restored untouched and aborting." >&2
+                else
+                    KEEP_STAGE_ON_EXIT=true
+                    echo "❌ Target $TARGET_APP failed bundle validation during atomic swap and compensating restore could not be confirmed; preserving $STAGE_DIR untouched." >&2
+                fi
                 exit 1
             fi
             SWAP_COMPLETED=true
-        elif [ "$SWAP_RC" -eq 2 ]; then
-            echo "❌ Target $TARGET_APP changed during atomic swap; restored untouched and aborting." >&2
-            exit 1
+        else
+            # B15-01: Classify BOTH paths (and previous.app) by dev:ino on EVERY abnormal swap exit!
+            # Enter two-move fallback ONLY when positively confirmed NO swap took place (SWAP_RC==1 and
+            # target still == INITIAL_TARGET_ID and staged still == STAGED_OBJECT_ID and previous absent).
+            CUR_TARGET_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+            CUR_STAGED_ID=$(/usr/bin/stat -f '%d:%i' "$INSTALLED_APP_PATH" 2>/dev/null || true)
+            CUR_PREV_ID=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
+            if [ "$SWAP_RC" -eq 1 ] && [ "$CUR_TARGET_ID" = "$INITIAL_TARGET_ID" ] && [ "$CUR_STAGED_ID" = "$STAGED_OBJECT_ID" ] && [ -z "$CUR_PREV_ID" ]; then
+                : # Confirmed swap never happened (e.g. volume lacks RENAME_SWAP); safe to fall back below.
+            elif [ "$SWAP_RC" -eq 2 ] && [ "$CUR_STAGED_ID" = "$STAGED_OBJECT_ID" ] && [ -z "$CUR_PREV_ID" ]; then
+                echo "❌ Target $TARGET_APP changed during atomic swap; restored untouched and aborting." >&2
+                exit 1
+            elif [ "$CUR_TARGET_ID" = "$STAGED_OBJECT_ID" ] && [ "$CUR_STAGED_ID" = "$INITIAL_TARGET_ID" ] && [ -z "$CUR_PREV_ID" ]; then
+                # Swap succeeded right before helper exited/interrupted prior to rename -> reverse verified swap!
+                REV_RC=0
+                python3 - "$INSTALLED_APP_PATH" "$TARGET_APP" "$INITIAL_TARGET_ID" "$STAGED_OBJECT_ID" <<'PY_REV_SWAP' || REV_RC=$?
+import ctypes, os, sys
+staged, target, exp_old, exp_new = sys.argv[1:5]
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+if libc.renameatx_np(-2, os.fsencode(staged), -2, os.fsencode(target), 0x00000002) != 0:
+    raise SystemExit(1)
+st_t = os.lstat(target)
+st_s = os.lstat(staged)
+if f"{st_t.st_dev}:{st_t.st_ino}" != exp_old or f"{st_s.st_dev}:{st_s.st_ino}" != exp_new:
+    raise SystemExit(2)
+PY_REV_SWAP
+                if [ "$REV_RC" -eq 0 ]; then
+                    echo "❌ Atomic swap helper exited abnormally (rc=$SWAP_RC) after swapping; reversed swap and restored previous $TARGET_APP." >&2
+                    exit 1
+                else
+                    KEEP_STAGE_ON_EXIT=true
+                    echo "❌ Atomic swap helper exited abnormally (rc=$SWAP_RC) after swapping and reversal failed; preserving all bundles in $STAGE_DIR." >&2
+                    exit 1
+                fi
+            elif [ "$CUR_TARGET_ID" = "$STAGED_OBJECT_ID" ] && [ "$CUR_PREV_ID" = "$INITIAL_TARGET_ID" ]; then
+                REV_RC=0
+                python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" "$INITIAL_TARGET_ID" "$STAGED_OBJECT_ID" <<'PY_REV_PREV' || REV_RC=$?
+import ctypes, os, sys
+prev_p, target, exp_old, exp_new = sys.argv[1:5]
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+if libc.renameatx_np(-2, os.fsencode(prev_p), -2, os.fsencode(target), 0x00000002) != 0:
+    raise SystemExit(1)
+st_t = os.lstat(target)
+st_p = os.lstat(prev_p)
+if f"{st_t.st_dev}:{st_t.st_ino}" != exp_old or f"{st_p.st_dev}:{st_p.st_ino}" != exp_new:
+    raise SystemExit(2)
+PY_REV_PREV
+                if [ "$REV_RC" -eq 0 ]; then
+                    rm -rf "$STAGE_DIR/previous.app" 2>/dev/null || KEEP_STAGE_ON_EXIT=true
+                    echo "❌ Atomic swap helper exited abnormally (rc=$SWAP_RC); reversed verified swap and restored previous $TARGET_APP." >&2
+                    exit 1
+                else
+                    KEEP_STAGE_ON_EXIT=true
+                    echo "❌ Atomic swap helper exited abnormally (rc=$SWAP_RC) and reversal failed; preserving all bundles in $STAGE_DIR." >&2
+                    exit 1
+                fi
+            else
+                KEEP_STAGE_ON_EXIT=true
+                echo "❌ Atomic swap helper exited abnormally (rc=$SWAP_RC) with ambiguous state (target=${CUR_TARGET_ID:-absent}, staged=${CUR_STAGED_ID:-absent}, prev=${CUR_PREV_ID:-absent}); preserving all objects in $STAGE_DIR without falling back." >&2
+                exit 1
+            fi
         fi
     fi
     if [ "$SWAP_COMPLETED" != true ]; then

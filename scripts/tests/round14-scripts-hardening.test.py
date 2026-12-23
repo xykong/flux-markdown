@@ -44,21 +44,41 @@ def git_run(cwd: Path, *args: str, check: bool = True) -> str:
     return res.stdout.strip()
 
 
-def make_open_ack_shim(path: Path, *, emit_ack: bool = True) -> Path:
-    body = (
-        '#!/bin/bash\n'
-        'ack_file=""; ack_token=""\n'
-        'while [ "$#" -gt 0 ]; do\n'
-        '  case "$1" in\n'
-        '    -o|--stdout) ack_file="$2"; shift 2 ;;\n'
-        '    --env) case "$2" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${2#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; esac; shift 2 ;;\n'
-        '    *) shift ;;\n'
-        '  esac\n'
-        'done\n'
-    )
-    if emit_ack:
-        body += 'if [ -n "$ack_file" ] && [ -n "$ack_token" ]; then printf "flux_register_only_ack=%s\\n" "$ack_token" > "$ack_file"; fi\n'
-    body += 'exit 0\n'
+def make_open_ack_shim(path: Path, *, emit_ack: bool = True, expected_app: Path | None = None) -> Path:
+    # B15-41: Validate the full open invocation (-W -n -g -o <ack> --env FLUX_REGISTER_ONLY_ACK_TOKEN=...
+    # <target> --args --register-only) and forward --args to the isolated fake host executable!
+    if not emit_ack:
+        body = '#!/bin/bash\nexit 0\n'
+    else:
+        exp_check = (
+            f'if [ "$target_app" != "{expected_app}" ]; then echo "wrong open target: $target_app" >&2; exit 66; fi\n'
+            if expected_app is not None else ''
+        )
+        body = (
+            '#!/bin/bash\n'
+            'set -euo pipefail\n'
+            'saw_W=0; saw_n=0; saw_g=0; ack_file=""; env_kv=""; target_app=""; saw_args=0\n'
+            'forwarded=()\n'
+            'while [ "$#" -gt 0 ]; do\n'
+            '  if [ "$saw_args" -eq 1 ]; then forwarded+=("$1"); shift; continue; fi\n'
+            '  case "$1" in\n'
+            '    -W) saw_W=1; shift ;;\n'
+            '    -n) saw_n=1; shift ;;\n'
+            '    -g) saw_g=1; shift ;;\n'
+            '    -o|--stdout) ack_file="$2"; shift 2 ;;\n'
+            '    --env) env_kv="$2"; shift 2 ;;\n'
+            '    --args) saw_args=1; shift ;;\n'
+            '    -*) echo "unexpected open flag: $1" >&2; exit 64 ;;\n'
+            '    *) target_app="$1"; shift ;;\n'
+            '  esac\n'
+            'done\n'
+            'if [ "$saw_W" -ne 1 ] || [ "$saw_n" -ne 1 ] || [ "$saw_g" -ne 1 ] || [ "$saw_args" -ne 1 ] || [ -z "$ack_file" ]; then\n'
+            '  echo "open missing required flags" >&2; exit 65\n'
+            'fi\n'
+            f'{exp_check}'
+            'case "$env_kv" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) ack_token="${env_kv#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; *) exit 67 ;; esac\n'
+            'FLUX_REGISTER_ONLY_ACK_TOKEN="$ack_token" "$target_app/Contents/MacOS/FluxMarkdown" "${forwarded[@]}" > "$ack_file"\n'
+        )
     path.write_text(body, encoding='utf-8')
     path.chmod(0o755)
     return path
@@ -108,7 +128,15 @@ def make_disposable_app(
     (contents / 'Resources/marker').write_text(marker, encoding='utf-8')
     exe = contents / 'MacOS/FluxMarkdown'
     exe.write_text(
-        exe_body or '#!/bin/bash\nif [ "$1" = "--default-md-state" ]; then echo "{}"; exit 0; fi\nexit 0\n',
+        exe_body or (
+            '#!/bin/bash\n'
+            'if [ "$1" = "--default-md-state" ]; then echo "{}"; exit 0; fi\n'
+            'if [ "$1" = "--register-only" ] && [ "$#" -eq 1 ] && [ -n "${FLUX_REGISTER_ONLY_ACK_TOKEN:-}" ]; then\n'
+            '  printf "flux_register_only_ack=%s\\n" "$FLUX_REGISTER_ONLY_ACK_TOKEN"\n'
+            '  exit 0\n'
+            'fi\n'
+            'exit 2\n'
+        ),
         encoding='utf-8',
     )
     exe.chmod(0o755)
@@ -169,6 +197,15 @@ class Round14ScriptsHardeningTests(unittest.TestCase):
                 (repo / 'scripts' / name).chmod(0o755)
             (repo / '.version').write_text('1.2.3\n', encoding='utf-8')
             (repo / 'macports').mkdir()
+            # B15-39: Include minimal valid export tree + offline npm/xcodegen shims so clean control
+            # succeeds AND dirty macports/Portfile reaches the actual dirty-Portfile guard!
+            (repo / 'web-renderer').mkdir()
+            (repo / 'web-renderer/package.json').write_text('{"name":"test","version":"1.0.0"}\n', encoding='utf-8')
+            (repo / 'web-renderer/package-lock.json').write_text('{"lockfileVersion":3}\n', encoding='utf-8')
+            (repo / 'project.yml').write_text('name: FluxMarkdown\n', encoding='utf-8')
+            (repo / 'Sources/Markdown').mkdir(parents=True)
+            (repo / 'Sources/Markdown/UpdateDelegate.swift').write_text('import Cocoa\n', encoding='utf-8')
+            (repo / 'Sources/Markdown/MarkdownApp.swift').write_text('import SwiftUI\n', encoding='utf-8')
             orig_portfile = (
                 'PortSystem          1.0\n'
                 'github.setup        xykong flux-markdown 1.2.2 v\n'
@@ -183,21 +220,44 @@ class Round14ScriptsHardeningTests(unittest.TestCase):
             tag_commit = git_run(repo, 'rev-parse', 'HEAD')
             git_run(repo, 'tag', 'v1.2.3', tag_commit)
 
-            # 1. Dirty worktree edit to macports/Portfile must be refused AND preserved untouched!
+            fake_tools = tmp / 'fake-tools'
+            fake_tools.mkdir()
+            (fake_tools / 'npm').write_text('#!/bin/bash\nif [ "$1" = "run" ] && [ "$2" = "build" ]; then mkdir -p dist; echo ok > dist/index.html; fi\nexit 0\n', encoding='utf-8')
+            (fake_tools / 'npm').chmod(0o755)
+            (fake_tools / 'xcodegen').write_text('#!/bin/bash\nmkdir -p FluxMarkdown.xcodeproj\nexit 0\n', encoding='utf-8')
+            (fake_tools / 'xcodegen').chmod(0o755)
+            export_env = clean_git_env(PATH=f'{fake_tools}:{os.environ.get("PATH", "/usr/bin:/bin")}')
+
+            # 1a. Dirty worktree edit to macports/Portfile must reach the ACTUAL dirty-Portfile guard and be preserved!
             dirty_portfile = orig_portfile.replace('12.0', '14.0')
             (repo / 'macports/Portfile').write_text(dirty_portfile, encoding='utf-8')
             res_dirty = subprocess.run(
                 ['/bin/bash', str(repo / 'scripts/create_macports_tarball.sh'), '1.2.3', '--commit', tag_commit],
-                cwd=repo, env=clean_git_env(), capture_output=True, text=True, timeout=20,
+                cwd=repo, env=export_env, capture_output=True, text=True, timeout=20,
             )
             self.assertNotEqual(res_dirty.returncode, 0, 'Dirty macports/Portfile must be refused before rendering')
+            self.assertIn('Refusing to overwrite locally modified or staged macports/Portfile', res_dirty.stderr,
+                          f'B15-39: Must fail specifically at dirty-Portfile guard (got: {res_dirty.stderr})')
             self.assertEqual((repo / 'macports/Portfile').read_text(encoding='utf-8'), dirty_portfile,
                              'Refusal must preserve the user working-tree Portfile edit untouched')
+            self.assertFalse((repo / 'build/artifacts/FluxMarkdown-1.2.3-macports-source.tar.gz').exists(),
+                             'Dirty refusal must not publish tarball')
+
+            # 1b. Positive clean control: restoring Portfile makes the exact same export tree SUCCEED!
+            git_run(repo, 'checkout', '--', 'macports/Portfile')
+            res_clean = subprocess.run(
+                ['/bin/bash', str(repo / 'scripts/create_macports_tarball.sh'), '1.2.3', '--commit', tag_commit],
+                cwd=repo, env=export_env, capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(res_clean.returncode, 0, f'B15-39: Clean control must succeed: {res_clean.stdout}\n{res_clean.stderr}')
+            self.assertTrue((repo / 'build/artifacts/FluxMarkdown-1.2.3-macports-source.tar.gz').is_file())
+            self.assertIn('github.setup        xykong flux-markdown 1.2.3 v', (repo / 'macports/Portfile').read_text(encoding='utf-8'))
+            (repo / 'build/artifacts/FluxMarkdown-1.2.3-macports-source.tar.gz').unlink()
 
             # 2. verify-portfile-blob must reject a Portfile commit with matching checksums but sneaky 12.0 -> 14.0 edit!
             git_run(repo, 'checkout', '--', 'macports/Portfile')
             art = repo / 'build/artifacts'
-            art.mkdir(parents=True)
+            art.mkdir(parents=True, exist_ok=True)
             tarball = art / 'FluxMarkdown-1.2.3-macports-source.tar.gz'
             tar_bytes = b'b14-02-tarball-content'
             tarball.write_bytes(tar_bytes)
@@ -881,16 +941,16 @@ console.log('OK_B14_07_08');
             )
             pk_spy.chmod(0o755)
             dev_cases = [
-                ('valid-use-disabled', {'wroteElection': 'use', 'priorElection': 'disabled'}, 0, True),
-                ('valid-use-default', {'wroteElection': 'use', 'priorElection': 'default'}, 0, True),
-                ('malformed-empty-obj', {}, 1, False),
-                ('malformed-null-prior', {'wroteElection': 'use', 'priorElection': None}, 1, False),
-                ('malformed-int-prior', {'wroteElection': 'use', 'priorElection': 1}, 1, False),
-                ('malformed-bad-prior', {'wroteElection': 'use', 'priorElection': 'bogus'}, 1, False),
-                ('malformed-bad-wrote', {'wroteElection': 'ignore', 'priorElection': 'disabled'}, 1, False),
-                ('malformed-root-arr', [], 1, False),
+                ('valid-use-disabled', {'wroteElection': 'use', 'priorElection': 'disabled'}, 0, True, 'ignore', '-'),
+                ('valid-use-default', {'wroteElection': 'use', 'priorElection': 'default'}, 0, True, 'default', ' '),
+                ('malformed-empty-obj', {}, 1, False, None, None),
+                ('malformed-null-prior', {'wroteElection': 'use', 'priorElection': None}, 1, False, None, None),
+                ('malformed-int-prior', {'wroteElection': 'use', 'priorElection': 1}, 1, False, None, None),
+                ('malformed-bad-prior', {'wroteElection': 'use', 'priorElection': 'bogus'}, 1, False, None, None),
+                ('malformed-bad-wrote', {'wroteElection': 'ignore', 'priorElection': 'disabled'}, 1, False, None, None),
+                ('malformed-root-arr', [], 1, False, None, None),
             ]
-            for name, payload, exp_rc, expect_pk in dev_cases:
+            for name, payload, exp_rc, expect_pk, exp_flag, exp_state in dev_cases:
                 if pk_invoked.exists():
                     pk_invoked.unlink()
                 pk_state.write_text('+', encoding='utf-8')
@@ -909,9 +969,35 @@ console.log('OK_B14_07_08');
                 r = subprocess.run(['/bin/bash', '-c', script], capture_output=True, text=True, timeout=10)
                 self.assertEqual(r.returncode, exp_rc, f'dev/{name}: rc={r.returncode}, out={r.stdout!r}, err={r.stderr!r}')
                 if expect_pk:
-                    self.assertTrue(pk_invoked.is_file(), f'dev/{name}: valid journal should query/restore pluginkit')
+                    # B15-42: Assert initial -m query, exact -e ignore/default write, second -m readback, and final state!
+                    lines = pk_invoked.read_text(encoding='utf-8').splitlines()
+                    self.assertGreaterEqual(len(lines), 3, f'dev/{name}: expected query -> -e -> readback, got {lines!r}')
+                    self.assertTrue(lines[0].startswith('-m '), f'dev/{name}: first call must be -m query: {lines!r}')
+                    self.assertEqual(lines[1], f'-e {exp_flag} -i com.xykong.Markdown.QuickLook', f'dev/{name}: wrong -e write: {lines!r}')
+                    self.assertTrue(lines[2].startswith('-m '), f'dev/{name}: third call must be -m readback: {lines!r}')
+                    self.assertEqual(pk_state.read_text(encoding='utf-8').strip('\n'), exp_state, f'dev/{name}: final state mismatch')
                 else:
                     self.assertFalse(pk_invoked.exists(), f'dev/{name}: malformed journal MUST NOT invoke pluginkit!')
+
+            # B15-42 negative control: pluginkit -e exits 0 WITHOUT changing state (`+` stays `+`) -> rollback MUST fail!
+            pk_noop_write = tmp / 'pk-noop-write'
+            pk_noop_write.write_text(
+                f'#!/bin/bash\n'
+                f'if [ "$1" = "-m" ]; then echo "+    com.xykong.Markdown.QuickLook(1.2.3) Path = {tmp}/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex"; fi\n'
+                f'exit 0\n',
+                encoding='utf-8',
+            )
+            pk_noop_write.chmod(0o755)
+            p_noop = tmp / 'dev-noop-rb.json'
+            p_noop.write_text(json.dumps({'wroteElection': 'use', 'priorElection': 'disabled'}), encoding='utf-8')
+            r_noop = subprocess.run(
+                ['/bin/bash', '-c', (
+                    f'#!/bin/bash\nset -u\nPLUGINKIT_BIN="{pk_noop_write}"\nTARGET_APP="{tmp}/FluxMarkdown.app"\n'
+                    f'CMD_TIMEOUT="5"\nLOCK_UNRESOLVED_FILE="{tmp}/unres"\n{runner_slice}\n{restore_fn}\nrestore_ql_election "{p_noop}"\n'
+                )],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertNotEqual(r_noop.returncode, 0, 'B15-42: pluginkit -e exiting 0 without changing live state MUST fail rollback!')
 
     # MARK: - B14-14: Dev installer rolls back when `open` exits 0 without host completion ack
 
@@ -959,8 +1045,8 @@ console.log('OK_B14_07_08');
             self.assertIn('missing per-run ack', r_noack.stderr)
             self.assertEqual((apps / 'FluxMarkdown.app/Contents/Resources/marker').read_text(encoding='utf-8'), 'old-safe')
 
-            # Positive control: open writes matching flux_register_only_ack=<token> -> commits!
-            make_open_ack_shim(tools / 'open', emit_ack=True)
+            # Positive control: open validates full args + forwards --register-only to fake host -> commits!
+            make_open_ack_shim(tools / 'open', emit_ack=True, expected_app=apps / 'FluxMarkdown.app')
             r_ok = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(new_src)],
                 cwd=ROOT, env=env, capture_output=True, text=True, timeout=25,
@@ -987,7 +1073,8 @@ console.log('OK_B14_07_08');
                     f'start=$SECONDS; FLUX_PS_BIN="{hung_ps}"\n'
                     f'{u_cap}\n'
                     f'CAPTURE_BUDGET_SEC=1 capture slow /bin/sleep 20; rc=$?\n'
-                    f'for urec in "${{unresolved_captures[@]}}"; do up="${{urec%%|*}}"; kill -9 "$up" 2>/dev/null || :; done\n'
+                    f'for urec in "${{unresolved_captures[@]}}"; do up="${{urec%%|*}}"; ur="${{urec#*|}}"; ul="${{ur%%|*}}"; '
+                    f'if [ -n "$up" ] && [ -n "$ul" ] && [ "$(/bin/ps -p "$up" -o lstart= 2>/dev/null | tr -s " " | sed "s/^ *//;s/ *$//")" = "$ul" ]; then kill -9 "$up" 2>/dev/null || :; fi; done\n'
                     f'exit $rc\n'
                 )],
                 capture_output=True, text=True, timeout=10,
@@ -1004,7 +1091,8 @@ console.log('OK_B14_07_08');
                     f'FLUX_PS_BIN="{hung_ps}"; finish(){{ :; }}\n'
                     f'{q_cap}\n'
                     f'capture slow 1 /bin/sleep 20; rc=$?\n'
-                    f'for urec in "${{unresolved_captures[@]}}"; do up="${{urec%%|*}}"; kill -9 "$up" 2>/dev/null || :; done\n'
+                    f'for urec in "${{unresolved_captures[@]}}"; do up="${{urec%%|*}}"; ur="${{urec#*|}}"; ul="${{ur%%|*}}"; '
+                    f'if [ -n "$up" ] && [ -n "$ul" ] && [ "$(/bin/ps -p "$up" -o lstart= 2>/dev/null | tr -s " " | sed "s/^ *//;s/ *$//")" = "$ul" ]; then kill -9 "$up" 2>/dev/null || :; fi; done\n'
                     f'exit $rc\n'
                 )],
                 capture_output=True, text=True, timeout=10,
@@ -1061,14 +1149,9 @@ console.log('OK_B14_07_08');
             q_health = (tmp / 'q16-safe/collection-health.txt').read_text(encoding='utf-8')
             self.assertIn('slow exit=124 timeout=yes', q_health, f'B14-16: must report timeout=yes even when watchdog skipped marker:\n{q_health}')
             qpid = int(q_child_pid.read_text(encoding='utf-8').strip())
-            try:
-                with self.assertRaises(ProcessLookupError, msg='B14-16: finish() must kill retained timed-out capture after ps recovers'):
-                    os.kill(qpid, 0)
-            finally:
-                try:
-                    os.kill(qpid, signal.SIGKILL)
-                except OSError:
-                    pass
+            # B15-43: Never send unconditional SIGKILL after confirming ProcessLookupError!
+            with self.assertRaises(ProcessLookupError, msg='B14-16: finish() must kill retained timed-out capture after ps recovers'):
+                os.kill(qpid, 0)
 
             # 2b. diagnose-update.sh
             u_fin = u_src[u_src.index('finalize() {'):u_src.index('  metadata final')]
@@ -1087,14 +1170,8 @@ console.log('OK_B14_07_08');
             )
             self.assertEqual(r_u16.returncode, 0, r_u16.stderr)
             upid = int(u_child_pid.read_text(encoding='utf-8').strip())
-            try:
-                with self.assertRaises(ProcessLookupError, msg='B14-16: finalize() must kill retained timed-out capture after ps recovers'):
-                    os.kill(upid, 0)
-            finally:
-                try:
-                    os.kill(upid, signal.SIGKILL)
-                except OSError:
-                    pass
+            with self.assertRaises(ProcessLookupError, msg='B14-16: finalize() must kill retained timed-out capture after ps recovers'):
+                os.kill(upid, 0)
 
     # MARK: - B14-20, B14-27, B14-28: Issue 64 PDF digest binding, step deadlines, and runner checkout pinning
 
@@ -1336,26 +1413,21 @@ console.log('OK_B14_07_08');
             else:
                 sys.modules['fitz'] = prev_fitz
 
-    # MARK: - B14-22: Official Homebrew submission shortcut rejects stale open PR content/base/diff mismatch
+    # MARK: - B14-22 & B15-40: Execute ACTUAL production open-PR verifier in submit-to-homebrew.sh
 
     def test_b14_22_submit_to_homebrew_rejects_stale_open_pr_mismatch(self):
         sub_src = (ROOT / 'scripts/submit-to-homebrew.sh').read_text(encoding='utf-8')
-        # Verify open-PR shortcut inspects baseRefName, headRefOid, single-file diff, and exact byte match
-        self.assertIn('baseRefName,headRefOid', sub_src)
-        self.assertIn('EXISTING_PR_HEAD_OID', sub_src)
-        self.assertIn('PR_DIFF_FILES', sub_src)
+        # B15-40: Extract and EXECUTE the actual production open-PR lookup & verification block
+        # with a stubbed `gh` CLI and local fixture refs (never a hand-rolled reimplementation)!
+        block_start = sub_src.index('BRANCH="add-flux-markdown-${CASK_VERSION}"')
+        block_end = sub_src.index('KEEP_WORK_ON_EXIT=1')
+        prod_open_pr_block = sub_src[block_start:block_end]
+
         with tempfile.TemporaryDirectory(prefix='flux-b14-22-') as d:
             tmp = Path(d)
-            repo = tmp / 'repo'
-            repo.mkdir()
-            (repo / 'scripts').mkdir()
-            shutil.copy2(ROOT / 'scripts/submit-to-homebrew.sh', repo / 'scripts/submit-to-homebrew.sh')
-            (repo / 'scripts/submit-to-homebrew.sh').chmod(0o755)
             cask_bytes = b'cask "flux-markdown" do\n  version "1.2.3"\n  sha256 "' + (b'a' * 64) + b'"\nend\n'
-            tap = tmp / 'homebrew-tap'
-            (tap / 'Drafts').mkdir(parents=True)
-            (tap / 'Drafts/flux-markdown-official.rb').write_bytes(cask_bytes)
-            # Extract and run the exact open-PR verification block against a bare/local git repo with stale vs matching PR!
+            frozen = tmp / 'frozen-cask.rb'
+            frozen.write_bytes(cask_bytes)
             hc = tmp / 'homebrew-cask'
             hc.mkdir()
             git_run(hc, 'init', '-b', 'master')
@@ -1368,27 +1440,82 @@ console.log('OK_B14_07_08');
             base_oid = git_run(hc, 'rev-parse', 'HEAD')
             git_run(hc, 'update-ref', 'refs/remotes/upstream/master', base_oid)
 
-            # Branch 1: Stale cask bytes (wrong sha256)
             git_run(hc, 'checkout', '-b', 'pr-stale')
             (hc / 'Casks/f/flux-markdown.rb').write_bytes(cask_bytes.replace(b'a' * 64, b'b' * 64))
             git_run(hc, 'add', '.')
             git_run(hc, 'commit', '-m', 'stale cask')
             stale_oid = git_run(hc, 'rev-parse', 'HEAD')
 
-            # Branch 2: Exact matching cask bytes
             git_run(hc, 'checkout', '-b', 'pr-match', base_oid)
             (hc / 'Casks/f/flux-markdown.rb').write_bytes(cask_bytes)
             git_run(hc, 'add', '.')
             git_run(hc, 'commit', '-m', 'exact cask')
             match_oid = git_run(hc, 'rev-parse', 'HEAD')
+            git_run(hc, 'checkout', 'master')
 
-            # Exercise exact verification logic from submit-to-homebrew.sh
-            frozen = tap / 'Drafts/flux-markdown-official.rb'
-            for oid, expect_match in ((stale_oid, False), (match_oid, True)):
-                diff_files = git_run(hc, 'diff', '--name-only', f'upstream/master...{oid}').splitlines()
-                self.assertEqual(diff_files, ['Casks/f/flux-markdown.rb'])
-                pr_blob = subprocess.check_output(['git', 'show', f'{oid}:Casks/f/flux-markdown.rb'], cwd=hc, env=clean_git_env())
-                self.assertEqual(pr_blob == frozen.read_bytes(), expect_match)
+            def run_prod_block(gh_exit: int, gh_stdout: str) -> subprocess.CompletedProcess:
+                tools = tmp / f'gh-bin-{abs(hash((gh_exit, gh_stdout))) % 100000}'
+                tools.mkdir(exist_ok=True)
+                gh_stub = tools / 'gh'
+                payload_file = tools / 'gh-out.txt'
+                payload_file.write_text(gh_stdout, encoding='utf-8')
+                gh_stub.write_text(
+                    f'#!/bin/bash\ncat "{payload_file}"\nexit {gh_exit}\n',
+                    encoding='utf-8',
+                )
+                gh_stub.chmod(0o755)
+                work = tmp / f'work-{abs(hash((gh_exit, gh_stdout))) % 100000}'
+                work.mkdir(exist_ok=True)
+                harness = (
+                    f'#!/bin/bash\nset -euo pipefail\n'
+                    f'CASK_VERSION="1.2.3"\nGITHUB_USER="xykong"\n'
+                    f'WORK_DIR="{work}"\nFROZEN_CASK="{frozen}"\n'
+                    f'cd "{hc}"\n'
+                    f'{prod_open_pr_block}\n'
+                    f'echo "PROCEEDED_TO_NEW_SUBMISSION"\n'
+                )
+                return subprocess.run(
+                    ['/bin/bash', '-c', harness],
+                    env=clean_git_env(PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin'),
+                    capture_output=True, text=True, timeout=15,
+                )
+
+            # 1. Matching open PR -> exits 0 and does NOT proceed to new submission or create branch!
+            r_match = run_prod_block(0, json.dumps([{
+                'url': 'https://github.com/Homebrew/homebrew-cask/pull/999',
+                'number': 999, 'baseRefName': 'master', 'headRefOid': match_oid,
+                'headRefName': 'add-flux-markdown-1.2.3', 'headRepositoryOwner': {'login': 'xykong'},
+            }]))
+            self.assertEqual(r_match.returncode, 0, r_match.stdout + r_match.stderr)
+            self.assertIn('already exists and matches frozen cask', r_match.stdout)
+            self.assertNotIn('PROCEEDED_TO_NEW_SUBMISSION', r_match.stdout)
+
+            # 2. Stale bytes PR -> MUST fail (non-zero) via production `cmp -s`!
+            r_stale = run_prod_block(0, json.dumps([{
+                'url': 'https://github.com/Homebrew/homebrew-cask/pull/998',
+                'number': 998, 'baseRefName': 'master', 'headRefOid': stale_oid,
+                'headRefName': 'add-flux-markdown-1.2.3', 'headRepositoryOwner': {'login': 'xykong'},
+            }]))
+            self.assertNotEqual(r_stale.returncode, 0)
+            self.assertIn('differs from the freshly verified frozen cask', r_stale.stderr)
+
+            # 3. Wrong base branch -> MUST fail!
+            r_base = run_prod_block(0, json.dumps([{
+                'url': 'https://github.com/Homebrew/homebrew-cask/pull/997',
+                'number': 997, 'baseRefName': 'develop', 'headRefOid': match_oid,
+                'headRefName': 'add-flux-markdown-1.2.3', 'headRepositoryOwner': {'login': 'xykong'},
+            }]))
+            self.assertNotEqual(r_base.returncode, 0)
+
+            # 4. Failed `gh pr list` CLI call -> MUST fail closed (NOT proceed to new submission — B15-18)!
+            r_err = run_prod_block(1, '')
+            self.assertNotEqual(r_err.returncode, 0)
+            self.assertNotIn('PROCEEDED_TO_NEW_SUBMISSION', r_err.stdout)
+
+            # 5. Verified empty JSON list `[]` -> cleanly proceeds to new submission!
+            r_empty = run_prod_block(0, '[]')
+            self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+            self.assertIn('PROCEEDED_TO_NEW_SUBMISSION', r_empty.stdout)
 
 
 if __name__ == '__main__':

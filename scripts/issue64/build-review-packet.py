@@ -12,6 +12,61 @@ _COMMIT_HEX_RE = re.compile(r'^[0-9a-f]{40}$')
 _SHA256_HEX_RE = re.compile(r'^[0-9a-f]{64}$')
 # B12-42: Match percent-encoded or plain record identifiers emitted by test-issue64-product-export.sh.
 _VERIFIED_PROVENANCE_RE = re.compile(r'^verified-build-record:(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})+$')
+# B15-34: Fixed required Issue 64 case contract (M01..M13) keyed strictly by ID, never positional index.
+_REQUIRED_CASE_IDS = tuple(f'M{i:02d}' for i in range(1, 14))
+_REQUIRED_CASE_ID_SET = frozenset(_REQUIRED_CASE_IDS)
+_CASE_NAMES = {
+    'M01': '能量公式', 'M02': '不等式', 'M03': '根号与上标', 'M04': '勾股公式',
+    'M05': '积分', 'M06': '求和', 'M07': '三行对齐与分式', 'M08': '矩阵与分段函数',
+    'M09': '公式编号', 'M10': '编号引用', 'M11': '数学代码块', 'M12': '故意错误的公式',
+    'M13': 'MathML 公式',
+}
+_CASE_HINTS = {
+    'M01': '核对 c 的平方。', 'M02': '核对大于号方向。', 'M03': '根号应覆盖 x²。',
+    'M04': '三个平方均为上标。', 'M05': '核对上下限、负指数和根号。', 'M06': '核对上下限与分母 2。',
+    'M07': '应有三行；分式和“条件概率”完整。', 'M08': '矩阵两行两列，分段函数两行。',
+    'M09': '右侧编号应为 (1)。', 'M10': '显示为 (1)，并对应上一条公式。',
+    'M11': 'E 为粗体，ε 的下标为 0。', 'M12': '故意写错的命令不应成功导出。',
+    'M13': '三个变量的指数均为 2。',
+}
+
+
+def validate_cases_contract(cases: object) -> list[dict]:
+    """Require exactly one entry for each fixed case ID M01..M13 without duplicates or unknown IDs (B15-34)."""
+    if not isinstance(cases, list):
+        raise ValueError('math-cases.json must be a JSON array')
+    seen: set[str] = set()
+    validated: list[dict] = []
+    for idx, entry in enumerate(cases):
+        if not isinstance(entry, dict):
+            raise ValueError(f'math-cases.json entry #{idx} must be an object')
+        ident = entry.get('id')
+        tex = entry.get('tex')
+        if not isinstance(ident, str) or ident not in _REQUIRED_CASE_ID_SET:
+            raise ValueError(f'Unknown or invalid Issue 64 case ID at index {idx}: {ident!r}')
+        if ident in seen:
+            raise ValueError(f'Duplicate Issue 64 case ID: {ident!r}')
+        if not isinstance(tex, str) or not tex.strip():
+            raise ValueError(f'Missing or empty tex payload for Issue 64 case {ident!r}')
+        seen.add(ident)
+        validated.append(entry)
+    missing = [cid for cid in _REQUIRED_CASE_IDS if cid not in seen]
+    if missing:
+        raise ValueError(f'Missing required Issue 64 case IDs: {missing!r}')
+    return validated
+
+
+def scope_covers_required_cases(raw_scope: object) -> bool:
+    """Compare review receipt scope strictly against fixed M01..M13 contract (B15-34)."""
+    if isinstance(raw_scope, str):
+        norm = raw_scope.strip()
+        if norm in ('all', 'M01-M13', 'M01–M13'):
+            return True
+        tokens = {tok.strip() for tok in norm.replace(',', ' ').split() if tok.strip()}
+        return _REQUIRED_CASE_ID_SET.issubset(tokens)
+    if isinstance(raw_scope, list) and all(isinstance(x, str) for x in raw_scope):
+        return _REQUIRED_CASE_ID_SET.issubset(set(raw_scope))
+    return False
 
 
 def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -> dict:
@@ -63,18 +118,49 @@ def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -
             raise ValueError(
                 f"structure.pdfSha256 mismatch (inspected={struct_sha!r}, actual={actual_candidate_sha!r})"
             )
-    # B14-28: Reject mixed-revision runner evidence when start/end runner commits disagree.
-    start_rc = str(export_evidence.get('runnerStartCommit') or '').strip()
-    end_rc = str(export_evidence.get('runnerEndCommit') or '').strip()
-    if start_rc and end_rc and start_rc != end_rc:
+    # B14-28 & B15-32: Validate ALL present runner revision fields as 40-hex commit IDs and require
+    # exact agreement across runnerCommit, runnerStartCommit, and runnerEndCommit!
+    runner_fields: dict[str, str] = {}
+    for field_name in ('runnerCommit', 'runnerStartCommit', 'runnerEndCommit'):
+        raw_val = export_evidence.get(field_name)
+        if raw_val is None:
+            continue
+        if not isinstance(raw_val, str) or not _COMMIT_HEX_RE.fullmatch(raw_val.strip()):
+            raise ValueError(
+                f"Malformed {field_name} in app-export-evidence.json (expected 40 lowercase hex chars, got {raw_val!r})"
+            )
+        runner_fields[field_name] = raw_val.strip()
+    if len(set(runner_fields.values())) > 1:
         raise ValueError(
-            f"Mixed runner revision in app-export-evidence.json (start={start_rc!r}, end={end_rc!r})"
+            f"Contradictory runner revisions in app-export-evidence.json: {runner_fields!r}"
         )
+
+    # B15-32: Validate recoveryExport PDF hash pair when supplied.
+    recovery_export = export_evidence.get('recoveryExport')
+    if recovery_export is not None:
+        if not isinstance(recovery_export, dict):
+            raise ValueError('Malformed recoveryExport in app-export-evidence.json (expected object)')
+        rec_sha_raw = recovery_export.get('pdfSha256')
+        rec_struct = recovery_export.get('structure')
+        rec_struct_sha_raw = rec_struct.get('pdfSha256') if isinstance(rec_struct, dict) else None
+        if rec_struct is not None and not isinstance(rec_struct, dict):
+            raise ValueError('Malformed recoveryExport.structure in app-export-evidence.json (expected object)')
+        if rec_sha_raw is not None:
+            if not isinstance(rec_sha_raw, str) or not _SHA256_HEX_RE.fullmatch(rec_sha_raw.strip()):
+                raise ValueError(f'Malformed recoveryExport.pdfSha256: {rec_sha_raw!r}')
+        if rec_struct_sha_raw is not None:
+            if not isinstance(rec_struct_sha_raw, str) or not _SHA256_HEX_RE.fullmatch(rec_struct_sha_raw.strip()):
+                raise ValueError(f'Malformed recoveryExport.structure.pdfSha256: {rec_struct_sha_raw!r}')
+        if rec_sha_raw is not None and rec_struct_sha_raw is not None:
+            if rec_sha_raw.strip() != rec_struct_sha_raw.strip():
+                raise ValueError(
+                    f"recoveryExport.pdfSha256 mismatch (recovery={rec_sha_raw.strip()!r}, structure={rec_struct_sha_raw.strip()!r})"
+                )
 
     raw_candidate_commit = str(export_evidence.get('candidateCommit') or '').strip()
     legacy_source_commit = str(export_evidence.get('sourceCommit') or '').strip()
     raw_provenance = str(export_evidence.get('candidateProvenance') or '').strip()
-    runner_commit = str(export_evidence.get('runnerCommit') or '').strip()
+    runner_commit = next(iter(runner_fields.values()), '')
     executable_sha = str(export_evidence.get('executableSha256') or '').strip()
 
     # B11-40: Apply the same strict 40-hex commit, 64-hex executable digest, and non-empty record-ID
@@ -155,11 +241,30 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def build_review_packet(root: Path) -> Path:
+    import fcntl
     import fitz
+    import os
+    import time
 
     out = root / 'output/pdf/issue64-review'
     items = out / 'items'; items.mkdir(parents=True, exist_ok=True)
-    cases = json.loads((root / 'docs/research/issue64/math-cases.json').read_text())
+    lock_path = out / '.build-review-packet.lock'
+    # B15-33: Serialize the entire read, render, publication, receipt validation, and final
+    # manifest write per output directory with an exclusive OS flock!
+    with open(lock_path, 'w', encoding='utf-8') as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            return _build_review_packet_locked(root, out, items, fitz, os, time)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _build_review_packet_locked(root: Path, out: Path, items: Path, fitz, os, time) -> Path:
+    raw_cases = json.loads((root / 'docs/research/issue64/math-cases.json').read_text())
+    try:
+        cases = validate_cases_contract(raw_cases)
+    except ValueError as exc:
+        raise SystemExit(str(exc))
     reference_path = root / 'output/pdf/issue64-independent-reference.pdf'
     candidate_path = out / 'candidate.pdf'
     numbering_path = out / 'numbering-contracts.pdf'
@@ -200,11 +305,9 @@ def build_review_packet(root: Path) -> Path:
     'M04': (0,(186,347,285.5,373)), 'M05': (0,(218,431,378,484)), 'M06': (0,(222,540,372,599)),
     'M07': (1,(113,118,485,271)), 'M08': (1,(134,325,460,381)), 'M09': (1,(244,432,540,465)),
     'M10': (1,(170.5,476,193.2,503)), 'M11': (1,(247,558,348,605)), 'M13': (0,(53,200,163,229))}
-    names = ['能量公式','不等式','根号与上标','勾股公式','积分','求和','三行对齐与分式','矩阵与分段函数','公式编号','编号引用','数学代码块','故意错误的公式','MathML 公式']
-    hints = ['核对 c 的平方。','核对大于号方向。','根号应覆盖 x²。','三个平方均为上标。','核对上下限、负指数和根号。','核对上下限与分母 2。','应有三行；分式和“条件概率”完整。','矩阵两行两列，分段函数两行。','右侧编号应为 (1)。','显示为 (1)，并对应上一条公式。','E 为粗体，ε 的下标为 0。','故意写错的命令不应成功导出。','三个变量的指数均为 2。']
     def uri_bytes(data: bytes, mime: str) -> str:
         return 'data:' + mime + ';base64,' + base64.b64encode(data).decode()
-    # B14-21: Render ALL crops and HTML into memory FIRST before modifying any visible output!
+    # B14-21 & B15-34: Render ALL crops and HTML into memory FIRST, keyed strictly by case ID!
     crop_buffers: dict[Path, bytes] = {}
     def crop(document, page_number, box, filename, scale):
         path = items / filename
@@ -213,8 +316,10 @@ def build_review_packet(root: Path) -> Path:
         crop_buffers[path] = png_bytes
         return f'<button type="button" class="formula-image" aria-label="放大公式"><img alt="公式图像" style="width:{(box[2]-box[0])*scale}px" src="{uri_bytes(png_bytes,"image/png")}"></button>'
     rows=[]
-    for index,case in enumerate(cases):
+    for case in cases:
         ident=case['id']
+        case_name = _CASE_NAMES[ident]
+        case_hint = _CASE_HINTS[ident]
         if ident in reference_boxes:
             expected=crop(reference,0,reference_boxes[ident],ident+'-reference.png',2)
         elif ident=='M13':
@@ -226,7 +331,7 @@ def build_review_packet(root: Path) -> Path:
         else:
             actual='<div class="behavior actual"><strong>App 已拒绝导出</strong><p>未生成 PDF 文件。</p><small>来自实际 App 导出验证记录，不是错误界面截图。</small></div>'
         options=''.join(f'<label class="choice"><input type="radio" name="{ident}" value="{label}"><span>{label}</span></label>' for label in ['一致','不一致','内容一致，但排版有问题','无法判断'])
-        rows.append(f'''<tr data-case="{ident}"><td><div class="item-label"><b>{ident}</b> {names[index]}</div><div class="visual">{expected}</div><p class="hint">{hints[index]}</p></td><td><div class="app-label">{names[index]}</div><div class="visual">{actual}</div></td><td class="feedback"><fieldset><legend class="sr-only">{ident} 的反馈</legend>{options}</fieldset><textarea aria-label="{ident} 补充说明" placeholder="补充说明（可不填）" rows="2"></textarea><details><summary>查看原始输入</summary><pre>{html.escape(case['tex'])}</pre></details></td></tr>''')
+        rows.append(f'''<tr data-case="{ident}"><td><div class="item-label"><b>{ident}</b> {case_name}</div><div class="visual">{expected}</div><p class="hint">{case_hint}</p></td><td><div class="app-label">{case_name}</div><div class="visual">{actual}</div></td><td class="feedback"><fieldset><legend class="sr-only">{ident} 的反馈</legend>{options}</fieldset><textarea aria-label="{ident} 补充说明" placeholder="补充说明（可不填）" rows="2"></textarea><details><summary>查看原始输入</summary><pre>{html.escape(case['tex'])}</pre></details></td></tr>''')
     page=r'''<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Issue 64 · 逐项公式对比</title>
 <style>*{box-sizing:border-box}body{margin:0;background:#f4f6fa;color:#17212e;font:16px/1.55 system-ui,sans-serif}main{max-width:1680px;margin:auto;padding:24px}h1{font-size:28px;margin:0 0 8px}.intro{margin:0 0 18px;color:#4b586a}.table-wrap{overflow:visible;border:1px solid #d8e0ea;border-radius:12px;background:white}table{border-collapse:collapse;width:100%;min-width:1050px;table-layout:fixed}col.compare{width:37%}col.feedback-col{width:26%}th{background:#eaf0f8;text-align:left;padding:16px 20px;font-size:18px;position:sticky;top:0;z-index:1}tr{scroll-margin-top:72px}td{vertical-align:top;padding:20px;border-top:1px solid #dce3ed}td+td{border-left:1px solid #e5eaf1}.item-label,.app-label{font-size:15px;margin-bottom:16px}.item-label b{color:#1c5cac;margin-right:8px}.app-label{color:#66758a}.visual{min-height:90px;display:flex;align-items:center;justify-content:center;padding:10px 0}.formula-image{border:0;padding:0;background:white;cursor:zoom-in;max-width:100%}.formula-image img{display:block;max-width:100%;height:auto}.hint{font-size:14px;color:#637087;margin:12px 0 0}.native-math{font-size:25px}.behavior{width:100%;background:#f7f8fa;padding:16px;border-radius:8px;font-size:15px}.behavior p{margin:6px 0}.behavior small{color:#66758a}.actual{background:#fff5e4}fieldset{border:0;margin:0;padding:0}.choice{display:flex;align-items:flex-start;gap:8px;padding:6px 0;cursor:pointer;font-size:15px}.choice input{margin-top:5px;accent-color:#155dcc}.feedback textarea{width:100%;margin-top:8px;border:1px solid #c8d2df;border-radius:6px;padding:8px;font:14px/1.5 system-ui;resize:vertical}details{font-size:13px;color:#69768a;margin-top:10px}summary{cursor:pointer}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px}.sr-only{position:absolute;clip:rect(0,0,0,0);width:1px;height:1px;overflow:hidden}.footer{margin-top:20px;padding:20px;background:white;border:1px solid #dce3ed;border-radius:12px}.footer p{margin:0 0 12px}.primary{background:#155dcc;color:white;border:0;border-radius:7px;padding:10px 18px;font:16px system-ui;cursor:pointer}.progress{font-size:14px;color:#526075;margin-left:12px}#report{display:block;width:100%;min-height:180px;margin-top:14px;padding:12px;font:14px/1.6 system-ui;border:1px solid #c8d2df;border-radius:6px}#report[hidden]{display:none}.sources a{display:inline-block;margin:6px 20px 6px 0;color:#155dcc}dialog{max-width:94vw;max-height:92vh;border:1px solid #9ca8b7;border-radius:10px;padding:20px}dialog::backdrop{background:#0008}dialog img{display:block;max-width:85vw;max-height:75vh;width:auto;height:auto}dialog button{float:right;margin-bottom:12px;padding:6px 12px}tr.done{background:#fbfdff}@media(max-width:1100px){.table-wrap{overflow-x:auto}main{padding:12px}h1{font-size:24px}}@media print{.feedback,.footer{display:none}table{min-width:0}th,td{position:static}}</style>
 <main><h1>逐项公式对比</h1><p class="intro">每行只看一项：对比左、中两列，在右侧选择。字体和字号不同可以接受；重点看公式内容、结构和编号。</p>
@@ -285,19 +390,6 @@ def build_review_packet(root: Path) -> Path:
             receipt = json.loads(receipt_bytes.decode('utf-8'))
         except Exception:
             receipt = None
-        expected_case_ids = {case['id'] for case in cases}
-
-        def _scope_covers_all(raw_scope) -> bool:
-            if isinstance(raw_scope, str):
-                norm = raw_scope.strip()
-                if norm in ('all', f'M01-M{len(cases):02d}', f'M01–M{len(cases):02d}'):
-                    return True
-                tokens = {tok.strip() for tok in norm.replace(',', ' ').split() if tok.strip()}
-                return expected_case_ids.issubset(tokens)
-            if isinstance(raw_scope, list) and all(isinstance(x, str) for x in raw_scope):
-                return expected_case_ids.issubset(set(raw_scope))
-            return False
-
         if not isinstance(receipt, dict):
             manifest['reviewStatus'] = 'invalid'
         elif receipt.get('reviewedPageSha256') != expected_page_sha:
@@ -319,13 +411,33 @@ def build_review_packet(root: Path) -> Path:
                 and isinstance(reviewed_at, str)
                 and bool(reviewed_at.strip())
             ):
-                if _scope_covers_all(scope):
+                if scope_covers_required_cases(scope):
                     manifest['reviewerSignOff'] = True
                     manifest['reviewStatus'] = 'approved'
                 else:
                     manifest['reviewStatus'] = 'partial'
             else:
                 manifest['reviewStatus'] = 'invalid'
+
+    # Optional test sync hook right before final manifest publication (B15-33).
+    pause_ready = os.environ.get('FLUX_TEST_PACKET_READY_FILE')
+    pause_release = os.environ.get('FLUX_TEST_PACKET_RELEASE_FILE')
+    if pause_ready:
+        Path(pause_ready).write_text('ready\n', encoding='utf-8')
+    if pause_release:
+        dl = time.monotonic() + 10.0
+        while time.monotonic() < dl and not Path(pause_release).exists():
+            time.sleep(0.02)
+
+    # B15-33: Re-verify on-disk index, crops, and receipt digests right before publishing approval!
+    if manifest['reviewerSignOff']:
+        if hashlib.sha256(index_path.read_bytes()).hexdigest() != expected_page_sha:
+            raise SystemExit('index.html mutated on disk before final manifest approval; refusing stale approval.')
+        for crop_path, expected_buf in crop_buffers.items():
+            if hashlib.sha256(crop_path.read_bytes()).hexdigest() != hashlib.sha256(expected_buf).hexdigest():
+                raise SystemExit(f'{crop_path.name} mutated on disk before final manifest approval; refusing stale approval.')
+        if not receipt_path.is_file() or hashlib.sha256(receipt_path.read_bytes()).hexdigest() != manifest.get('reviewReceiptSha256'):
+            raise SystemExit('human-review.json mutated on disk before final manifest approval; refusing stale approval.')
 
     # Atomically write + fsync final manifest.json last so it can never be truncated mid-write!
     _atomic_write_bytes(manifest_path, (json.dumps(manifest, indent=2) + '\n').encode('utf-8'))

@@ -622,10 +622,9 @@ PY_RB_STATUS
     return 0
 }
 
-# B11-20, B12-17, B13-02, B13-17: Inspect active, legacy, AND archived incarnation journals on
-# EVERY attempt (even when a replacement GitHub release B is currently visible!) so unresolved prior
-# deletion attempts are NEVER bypassed and an unidentified unresolved record is NEVER masked by
-# unrelated numeric IDs in another journal.
+# B11-20, B12-17, B13-02, B13-17, B15-19: Validate EVERY active, legacy, AND archived matching
+# deletion recovery journal strictly BEFORE initial plan; halt immediately with the exact failing
+# path on unreadable, malformed, non-object, or misattributed archives instead of skipping them!
 PRIOR_UNRESOLVED_RELEASE_IDS=()
 PRIOR_UNRESOLVED_MISSING_ID=false
 PRIOR_SCAN_OUT=$(python3 - "$DELETE_RECOVERY_FILE" "$LEGACY_RECOVERY_FILE" "$TARGET_REPO" "$VERSION" "$SAFE_DELETE_REPO" "${RELEASE_ID:-}" <<'PY_PRIOR_UNRES'
@@ -637,21 +636,32 @@ candidates = [rec_p, leg_p]
 if rec_p.parent.is_dir():
     candidates.extend(sorted(rec_p.parent.glob(f"delete-recovery-{safe_repo}-v{ver}-*.json")))
 
+parsed_records = []
+for cand in candidates:
+    if not cand.exists() and not cand.is_symlink():
+        continue
+    if cand.is_symlink() or not cand.is_file():
+        sys.exit(f"❌ Matching deletion recovery journal {cand} is not a regular file; preserving evidence and aborting.")
+    try:
+        data = json.loads(cand.read_text(encoding="utf-8"))
+    except Exception as exc:
+        sys.exit(f"❌ Matching deletion recovery journal {cand} is unreadable or malformed ({exc}); preserving evidence and aborting.")
+    if not isinstance(data, dict):
+        sys.exit(f"❌ Matching deletion recovery journal {cand} is not a JSON object; preserving evidence and aborting.")
+    rec_repo = str(data.get("repo") or "").strip().lower()
+    rec_ver = data.get("version")
+    if rec_repo != repo or rec_ver != ver:
+        sys.exit(
+            f"❌ Matching deletion recovery journal {cand} is misattributed to ({rec_repo or '<unknown>'}, v{rec_ver}) "
+            f"instead of ({repo}, v{ver}); preserving evidence and aborting."
+        )
+    parsed_records.append((cand, data))
+
 reconciled = set()
 unresolved_ids = []
 missing_id_unresolved = False
 
-for cand in candidates:
-    if not cand.is_file():
-        continue
-    try:
-        data = json.loads(cand.read_text(encoding="utf-8"))
-    except Exception:
-        continue
-    if not isinstance(data, dict):
-        continue
-    if str(data.get("repo") or "").strip().lower() != repo or data.get("version") != ver:
-        continue
+for _cand, data in parsed_records:
     for rid in (data.get("reconciled_release_ids") or []):
         if isinstance(rid, int) and rid > 0:
             reconciled.add(rid)
@@ -660,17 +670,7 @@ for cand in candidates:
     if st == "deleted" and isinstance(rid, int) and rid > 0:
         reconciled.add(rid)
 
-for cand in candidates:
-    if not cand.is_file():
-        continue
-    try:
-        data = json.loads(cand.read_text(encoding="utf-8"))
-    except Exception:
-        continue
-    if not isinstance(data, dict):
-        continue
-    if str(data.get("repo") or "").strip().lower() != repo or data.get("version") != ver:
-        continue
+for _cand, data in parsed_records:
     record_carried_ids = [
         uid for uid in (data.get("unresolved_release_ids") or [])
         if isinstance(uid, int) and uid > 0

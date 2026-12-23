@@ -21,47 +21,50 @@ resolve_canonical_release_repo() {
     export TARGET_REPO CANONICAL_TARGET_REPO
 }
 
-# Query actual attachment state for a DMG mountpoint (B13-19):
+# Query actual attachment state for a DMG mountpoint AND/OR backing image device (B13-19, B15-16):
 # Prints one of: absent | not-attached | attached | unknown
+# Inspects hdiutil info -plist by backing image path and device entries INDEPENDENTLY of whether
+# mount_point exists, so an unmounted-but-still-attached disk device is detected and detached!
 _query_dmg_mount_state() {
-    local mount_point="$1"
+    local mount_point="${1:-}"
     local backing_image="${2:-}"
-    if [ -z "$mount_point" ] || [ ! -e "$mount_point" ]; then
+    local captured_dev="${3:-}"
+    if [ -z "$mount_point" ] && [ -z "$backing_image" ] && [ -z "$captured_dev" ]; then
         printf 'absent\n'
         return 0
     fi
     local info_plist="" info_rc=0
     info_plist=$(hdiutil info -plist 2>/dev/null) || info_rc=$?
-    python3 - "$mount_point" "$backing_image" "$info_rc" "$info_plist" <<'PY_MOUNT_STATE'
+    python3 - "$mount_point" "$backing_image" "$captured_dev" "$info_rc" "$info_plist" <<'PY_MOUNT_STATE'
 import os, plistlib, sys
 
-mp_raw, img_raw, info_rc_raw, info_text = sys.argv[1:5]
+mp_raw, img_raw, cap_dev_raw, info_rc_raw, info_text = sys.argv[1:6]
 info_rc = int(info_rc_raw)
-if not os.path.exists(mp_raw):
-    print("absent")
-    raise SystemExit(0)
-
-mp_real = os.path.realpath(mp_raw)
+mp_exists = bool(mp_raw) and os.path.exists(mp_raw)
+mp_real = os.path.realpath(mp_raw) if mp_raw else ""
 img_real = os.path.realpath(img_raw) if img_raw else ""
+cap_dev = cap_dev_raw.strip()
 
-# 1. OS mount-boundary check: a mounted filesystem has a different st_dev than its parent directory.
-same_dev = False
-dir_empty = False
-try:
-    st_mp = os.lstat(mp_raw)
-    st_parent = os.lstat(os.path.dirname(os.path.abspath(mp_raw)) or "/")
-    same_dev = (st_mp.st_dev == st_parent.st_dev)
-    if os.path.isdir(mp_raw) and not os.path.islink(mp_raw):
-        dir_empty = (len(os.listdir(mp_raw)) == 0)
-except OSError:
-    print("unknown")
-    raise SystemExit(0)
+# 1. OS mount-boundary check when mount_point exists: mounted filesystem has different st_dev than parent.
+same_dev = True
+dir_empty = True
+if mp_exists:
+    try:
+        st_mp = os.lstat(mp_raw)
+        st_parent = os.lstat(os.path.dirname(os.path.abspath(mp_raw)) or "/")
+        same_dev = (st_mp.st_dev == st_parent.st_dev)
+        if os.path.isdir(mp_raw) and not os.path.islink(mp_raw):
+            dir_empty = (len(os.listdir(mp_raw)) == 0)
+        else:
+            dir_empty = False
+    except OSError:
+        print("unknown")
+        raise SystemExit(0)
+    if not same_dev:
+        print("attached")
+        raise SystemExit(0)
 
-if not same_dev:
-    print("attached")
-    raise SystemExit(0)
-
-# 2. Authoritative hdiutil info -plist inspection when available.
+# 2. Authoritative hdiutil info -plist inspection (runs EVEN when mount_point is absent/unmounted!).
 plist_valid = False
 if info_rc == 0 and info_text.strip().startswith("<?xml"):
     try:
@@ -71,53 +74,121 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
             for image in parsed["images"]:
                 if not isinstance(image, dict):
                     continue
-                for ent in (image.get("system-entities") or []):
-                    if not isinstance(ent, dict):
-                        continue
-                    ent_mp = ent.get("mount-point")
-                    if ent_mp and (ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real):
-                        print("attached")
-                        raise SystemExit(0)
+                ents = [e for e in (image.get("system-entities") or []) if isinstance(e, dict)]
+                img_matched = False
                 if img_real:
                     ent_img = image.get("image-path")
-                    if ent_img and os.path.realpath(ent_img) == img_real:
-                        for ent in (image.get("system-entities") or []):
-                            if isinstance(ent, dict) and ent.get("mount-point"):
-                                ent_mp = ent["mount-point"]
-                                if ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real:
-                                    print("attached")
-                                    raise SystemExit(0)
+                    if ent_img and (ent_img == img_raw or os.path.realpath(ent_img) == img_real):
+                        img_matched = True
+                for ent in ents:
+                    ent_mp = ent.get("mount-point")
+                    ent_dev = str(ent.get("dev-entry") or "").strip()
+                    if mp_raw and ent_mp and (ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real):
+                        print("attached")
+                        raise SystemExit(0)
+                    if cap_dev and ent_dev and (ent_dev == cap_dev or ent_dev.startswith(cap_dev + "s")):
+                        print("attached")
+                        raise SystemExit(0)
+                    if img_matched and (ent_dev or ent_mp):
+                        # Backing image still owns a live device (even if unmounted or mounted elsewhere!) (B15-16).
+                        print("attached")
+                        raise SystemExit(0)
     except Exception:
         plist_valid = False
 
 if plist_valid:
-    print("not-attached")
-elif info_rc == 0 and same_dev and dir_empty:
-    # Stubbed hdiutil in tests with confirmed empty local directory on same device -> not attached.
-    print("not-attached")
+    print("not-attached" if mp_exists else "absent")
 elif info_rc != 0:
     print("unknown")
+elif not mp_exists:
+    # Missing mount directory with non-plist stub output: if backing image was given we cannot confirm
+    # absence when hdiutil info returned arbitrary non-empty invalid text; allow empty stub output.
+    print("absent" if not info_text.strip() else "unknown")
+elif same_dev and dir_empty:
+    # Stubbed hdiutil in tests with confirmed empty local directory on same device -> not attached.
+    print("not-attached")
 else:
-    # Non-empty directory with unparseable/stubbed hdiutil info -> treat as attached so detach runs.
     print("attached")
 PY_MOUNT_STATE
 }
 
-# Bounded DMG detach helper: queries actual attachment state before/after detach, cleans empty
-# pre-mount directories cleanly without false errors, checks rmdir, and preserves backing files
-# whenever attachment state remains active or unknown (B10-29, B13-19).
-detach_dmg_mount_verified() {
-    local mount_point="$1"
+# Enumerate owned disk devices (dev-entry) for a DMG mountpoint and/or backing image path (B15-16).
+_list_owned_dmg_devices() {
+    local mount_point="${1:-}"
     local backing_image="${2:-}"
-    if [ -z "$mount_point" ] || [ ! -e "$mount_point" ]; then
+    local captured_dev="${3:-}"
+    local info_plist="" info_rc=0
+    info_plist=$(hdiutil info -plist 2>/dev/null) || info_rc=$?
+    [ "$info_rc" -eq 0 ] || return 0
+    python3 - "$mount_point" "$backing_image" "$captured_dev" "$info_plist" <<'PY_LIST_DEVS'
+import os, plistlib, sys
+
+mp_raw, img_raw, cap_dev, info_text = sys.argv[1:5]
+if not info_text.strip().startswith("<?xml"):
+    raise SystemExit(0)
+try:
+    parsed = plistlib.loads(info_text.encode("utf-8"))
+except Exception:
+    raise SystemExit(0)
+if not isinstance(parsed, dict) or not isinstance(parsed.get("images"), list):
+    raise SystemExit(0)
+
+mp_real = os.path.realpath(mp_raw) if mp_raw else ""
+img_real = os.path.realpath(img_raw) if img_raw else ""
+seen = []
+
+for image in parsed["images"]:
+    if not isinstance(image, dict):
+        continue
+    ents = [e for e in (image.get("system-entities") or []) if isinstance(e, dict)]
+    matched = False
+    if img_real:
+        ent_img = image.get("image-path")
+        if ent_img and (ent_img == img_raw or os.path.realpath(ent_img) == img_real):
+            matched = True
+    if not matched and (mp_raw or cap_dev):
+        for ent in ents:
+            ent_mp = ent.get("mount-point")
+            ent_dev = str(ent.get("dev-entry") or "").strip()
+            if mp_raw and ent_mp and (ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real):
+                matched = True
+                break
+            if cap_dev and ent_dev and (ent_dev == cap_dev or ent_dev.startswith(cap_dev + "s")):
+                matched = True
+                break
+    if not matched:
+        continue
+    # Prefer top-level whole-disk dev-entry (e.g. /dev/disk4 before /dev/disk4s1).
+    devs = [str(e.get("dev-entry") or "").strip() for e in ents if str(e.get("dev-entry") or "").strip()]
+    devs.sort(key=lambda d: (len(d), d))
+    for d in devs:
+        if d not in seen:
+            seen.append(d)
+
+for d in seen:
+    print(d)
+PY_LIST_DEVS
+}
+
+# Bounded DMG detach helper: queries actual attachment state across BOTH mountpoint AND owned backing
+# image / disk devices (even when mount directory is missing or volume was unmounted without detach!),
+# detaches only owned targets, verifies disappearance, and preserves backing files on uncertainty (B10-29, B13-19, B15-16).
+detach_dmg_mount_verified() {
+    local mount_point="${1:-}"
+    local backing_image="${2:-}"
+    local captured_dev="${3:-}"
+    if [ -z "$mount_point" ] && [ -z "$backing_image" ] && [ -z "$captured_dev" ]; then
         return 0
     fi
     local state
-    state=$(_query_dmg_mount_state "$mount_point" "$backing_image")
+    state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev")
     if [ "$state" = "absent" ]; then
         return 0
     fi
     if [ "$state" = "not-attached" ]; then
+        if [ -z "$mount_point" ] || [ ! -e "$mount_point" ]; then
+            return 0
+        fi
         if [ -d "$mount_point" ] && [ ! -L "$mount_point" ]; then
             if rmdir "$mount_point" 2>/dev/null && [ ! -e "$mount_point" ]; then
                 return 0
@@ -127,36 +198,66 @@ detach_dmg_mount_verified() {
         fi
         return 1
     fi
-
-    local attempt=1
-    local detach_rc=1
-    while [ "$attempt" -le 5 ]; do
-        if hdiutil detach "$mount_point" -quiet >/dev/null 2>&1; then
-            detach_rc=0
-            break
-        fi
-        sleep 0.4
-        attempt=$((attempt + 1))
-    done
-    if [ "$detach_rc" -ne 0 ]; then
-        if hdiutil detach -force "$mount_point" -quiet >/dev/null 2>&1; then
-            detach_rc=0
-        fi
+    if [ "$state" = "unknown" ]; then
+        echo "⚠️  Could not determine DMG attachment state for ${mount_point:-$backing_image}; refusing to remove backing image." >&2
+        return 1
     fi
 
+    # Build owned detach targets: mount_point (if present) plus every owned dev-entry (for unmounted/alternate mounts).
+    local -a detach_targets=()
+    if [ -n "$mount_point" ] && [ -e "$mount_point" ]; then
+        detach_targets+=("$mount_point")
+    fi
+    local owned_dev=""
+    while IFS= read -r owned_dev; do
+        [ -n "$owned_dev" ] && detach_targets+=("$owned_dev")
+    done < <(_list_owned_dmg_devices "$mount_point" "$backing_image" "$captured_dev")
+    if [ -n "$captured_dev" ]; then
+        detach_targets+=("$captured_dev")
+    fi
+    if [ "${#detach_targets[@]}" -eq 0 ]; then
+        echo "⚠️  DMG reported attached but no owned mountpoint or device could be identified; refusing cleanup." >&2
+        return 1
+    fi
+
+    local target="" attempt=1
+    for target in "${detach_targets[@]}"; do
+        attempt=1
+        while [ "$attempt" -le 5 ]; do
+            if hdiutil detach "$target" -quiet >/dev/null 2>&1; then
+                break
+            fi
+            sleep 0.4
+            attempt=$((attempt + 1))
+        done
+        local mid_state
+        mid_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev")
+        if [ "$mid_state" = "absent" ] || [ "$mid_state" = "not-attached" ]; then
+            break
+        fi
+        hdiutil detach -force "$target" -quiet >/dev/null 2>&1 || true
+        mid_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev")
+        if [ "$mid_state" = "absent" ] || [ "$mid_state" = "not-attached" ]; then
+            break
+        fi
+    done
+
     local post_state
-    post_state=$(_query_dmg_mount_state "$mount_point" "$backing_image")
+    post_state=$(_query_dmg_mount_state "$mount_point" "$backing_image" "$captured_dev")
     if [ "$post_state" = "absent" ]; then
         return 0
     fi
     if [ "$post_state" = "not-attached" ]; then
+        if [ -z "$mount_point" ] || [ ! -e "$mount_point" ]; then
+            return 0
+        fi
         if [ -d "$mount_point" ] && [ ! -L "$mount_point" ] && rmdir "$mount_point" 2>/dev/null && [ ! -e "$mount_point" ]; then
             return 0
         fi
         echo "⚠️  DMG detached but mount directory could not be removed cleanly: $mount_point" >&2
         return 1
     fi
-    echo "⚠️  Failed to detach DMG mount (state=$post_state): $mount_point (detach manually with: hdiutil detach -force '$mount_point')" >&2
+    echo "⚠️  Failed to detach DMG mount/device (state=$post_state): ${mount_point:-$backing_image}" >&2
     return 1
 }
 

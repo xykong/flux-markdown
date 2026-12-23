@@ -944,14 +944,9 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             self.assertLess(elapsed, 3.8, f'Fractional timeout 0.4s must abort BEFORE the full 4.0s sleep (took {elapsed:.2f}s)')
             self.assertTrue(stray_pid_file.is_file(), 'B14-18: Verification pluginkit -m query must have spawned the stray worker')
             spid = int(stray_pid_file.read_text(encoding='utf-8').strip())
-            try:
-                with self.assertRaises(ProcessLookupError, msg='B13-10: Stray worker left by normal pluginkit exit must be reaped'):
-                    os.kill(spid, 0)
-            finally:
-                try:
-                    os.kill(spid, signal.SIGKILL)
-                except OSError:
-                    pass
+            # B15-43: Never send an unconditional SIGKILL to a numeric PID after confirming it disappeared!
+            with self.assertRaises(ProcessLookupError, msg='B13-10: Stray worker left by normal pluginkit exit must be reaped'):
+                os.kill(spid, 0)
 
         # 4. B13-11: Empty .flux-install.unresolved-owner blocks dev install (fail closed)!
         with tempfile.TemporaryDirectory(prefix='flux-b13-11d-') as d:
@@ -1228,14 +1223,9 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual(r_ql.returncode, 0, r_ql.stderr)
             self.assertTrue(worker_pid_f.is_file(), 'Worker should have started')
             wpid = int(worker_pid_f.read_text(encoding='utf-8').strip())
-            try:
-                with self.assertRaises(ProcessLookupError, msg='B13-31: Detached TERM-ignoring worker must be killed on timeout'):
-                    os.kill(wpid, 0)
-            finally:
-                try:
-                    os.kill(wpid, signal.SIGKILL)
-                except OSError:
-                    pass
+            # B15-43: Never send unconditional SIGKILL after confirming ProcessLookupError!
+            with self.assertRaises(ProcessLookupError, msg='B13-31: Detached TERM-ignoring worker must be killed on timeout'):
+                os.kill(wpid, 0)
 
         # 4. B13-34 & B14-19: Double SIGTERM to monitor-memory.py while probe ignores TERM still kills probe,
         #    writes samples.json, releases lock — asserted BEFORE emergency fallback teardown, with negative control!
@@ -1411,21 +1401,26 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                     time.sleep(0.05)
                 self.assertTrue(cap_started.is_file(), 'Capture child did not start')
                 cpid = int(cap_pid_f.read_text(encoding='utf-8').strip())
+                cpid_lstart = subprocess.check_output(['/bin/ps', '-p', str(cpid), '-o', 'lstart='], text=True).strip()
                 t0 = time.monotonic()
                 os.kill(p29.pid, signal.SIGTERM)
                 p29.communicate(timeout=10)
                 self.assertLess(time.monotonic() - t0, 4.0, 'Parent-only SIGTERM must interrupt hung capture promptly')
                 with self.assertRaises(ProcessLookupError, msg='B13-29: Hung capture child must be reaped by finalize()'):
                     os.kill(cpid, 0)
+                cpid = None
             finally:
                 if p29.poll() is None:
                     p29.kill()
                     p29.wait(timeout=5)
-                if cap_pid_f.is_file():
-                    try:
-                        os.kill(int(cap_pid_f.read_text(encoding='utf-8').strip()), signal.SIGKILL)
-                    except (OSError, ValueError):
-                        pass
+                if locals().get('cpid') is not None:
+                    # B15-43: Only signal fallback if exact lstart identity still matches!
+                    cur_ls = subprocess.run(['/bin/ps', '-p', str(cpid), '-o', 'lstart='], capture_output=True, text=True)
+                    if cur_ls.returncode == 0 and ' '.join(cur_ls.stdout.split()) == ' '.join(cpid_lstart.split()):
+                        try:
+                            os.kill(cpid, signal.SIGKILL)
+                        except OSError:
+                            pass
 
         # 8. B13-33 & B14-01 (P1): verify_truncation.sh retains QL_PID/QL_LSTART across transient ps outage and
         #    kills it in cleanup() once ps recovers, using ONLY a dedicated fixture WORK_DIR so an inherited
@@ -1489,14 +1484,9 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                 self.assertEqual(sentinel_file.read_text(encoding='utf-8'), 'keep-unrelated-work')
                 self.assertFalse(vt_work.exists(), f'{case_name}: dedicated fixture WORK_DIR should be removed by cleanup')
                 qpid = int(child_pid_f.read_text(encoding='utf-8').strip())
-                try:
-                    with self.assertRaises(ProcessLookupError, msg=f'{case_name}: Retained QL_PID must be killed on trap cleanup after ps recovers'):
-                        os.kill(qpid, 0)
-                finally:
-                    try:
-                        os.kill(qpid, signal.SIGKILL)
-                    except OSError:
-                        pass
+                # B15-43: Never send unconditional SIGKILL after confirming disappearance!
+                with self.assertRaises(ProcessLookupError, msg=f'{case_name}: Retained QL_PID must be killed on trap cleanup after ps recovers'):
+                    os.kill(qpid, 0)
 
 
 if __name__ == '__main__':

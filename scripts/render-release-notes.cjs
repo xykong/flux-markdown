@@ -498,27 +498,28 @@ function collectNormalizedSemantics(markdownText) {
             walkInline(t);
             const normalized = renderInlinePreservingCodeWhitespace(t.children || []);
             items.push(normalized);
-            blocks.push(`inline@${t.level}:${normalized}`);
+            blocks.push(JSON.stringify(['inline', t.level, normalized]));
         } else if (t.type === 'fence') {
-            // Preserve fenced command/code blocks with language info & exact content (B10-09).
+            // Preserve fenced command/code blocks with unambiguous JSON-encoded fields so colons
+            // can never collide across the language info / content boundary (B10-09, B15-14).
             const info = (t.info || '').trim();
             const content = String(t.content || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
-            blocks.push(`fence@${t.level}:${info}:${content}`);
+            blocks.push(JSON.stringify(['fence', t.level, info, content]));
         } else if (t.type === 'code_block') {
             const content = String(t.content || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
-            blocks.push(`code_block@${t.level}:${content}`);
+            blocks.push(JSON.stringify(['code_block', t.level, content]));
         } else if (t.type === 'html_block') {
-            blocks.push(`html@${t.level}:${String(t.content || '').trim()}`);
+            blocks.push(JSON.stringify(['html', t.level, String(t.content || '').trim()]));
         } else if (t.type === 'heading_open' || t.type === 'heading_close') {
-            blocks.push(`${t.type}@${t.level}:${t.tag}`);
+            blocks.push(JSON.stringify([t.type, t.level, t.tag]));
         } else if (t.type === 'ordered_list_open') {
             const startAttr = t.attrGet('start') || '1';
-            blocks.push(`ordered_list_open@${t.level}:start=${startAttr}`);
+            blocks.push(JSON.stringify(['ordered_list_open', t.level, startAttr]));
         } else if (t.type === 'th_open' || t.type === 'td_open') {
             const styleAttr = t.attrGet('style') || '';
-            blocks.push(`${t.type}@${t.level}:${styleAttr}`);
+            blocks.push(JSON.stringify([t.type, t.level, styleAttr]));
         } else {
-            blocks.push(`${t.type}@${t.level}:${t.tag || ''}`);
+            blocks.push(JSON.stringify([t.type, t.level, t.tag || '']));
         }
     }
     links.sort((a, b) => (a.href === b.href ? a.text.localeCompare(b.text) : a.href.localeCompare(b.href)));

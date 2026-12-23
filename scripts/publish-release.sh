@@ -410,20 +410,34 @@ if expected_mode in ("published", "just-published") and raw_draft:
 notes_bytes = Path(notes_path).read_bytes()
 if hashlib.sha256(notes_bytes).hexdigest() != frozen_notes_sha:
     sys.exit("❌ release_notes_tmp.md mutated after preflight")
-expected_body = notes_bytes.decode("utf-8").strip()
-remote_body = (data.get("body") or "").strip()
+
+
+def normalize_outer_blank_lines(text: str) -> str:
+    # B15-13: Normalize only line endings and outer blank lines, preserving leading horizontal
+    # indentation on content lines (e.g. 4-space indented code blocks)!
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+raw_remote_body = data.get("body") or ""
+expected_body = normalize_outer_blank_lines(notes_bytes.decode("utf-8"))
+remote_body = normalize_outer_blank_lines(raw_remote_body)
 if expected_mode in ("draft", "just-published"):
     if remote_body != expected_body:
         sys.exit(f"❌ {expected_mode} release body differs from frozen release notes")
 else:
-    # B9-16: On resumed already-published releases, allow approved celebration artwork or metadata
-    # tweaks while rejecting empty bodies or missing frozen items/links/attributions.
-    if not remote_body:
+    # B9-16 & B15-13: On resumed already-published releases, pass raw body to structural verifier
+    # so leading code-block indentation is preserved and verified faithfully.
+    if not remote_body.strip():
         sys.exit("❌ Published release body is empty; manual review required before marking GitHub complete")
     if remote_body != expected_body:
         if Path(notes_verifier).is_file() and (Path(notes_verifier).parent.parent / "web-renderer/node_modules/markdown-it").is_dir():
             with tempfile.NamedTemporaryFile(prefix=".pub-body-", suffix=".md", mode="w", encoding="utf-8", delete=False) as tf:
-                tf.write(remote_body)
+                tf.write(raw_remote_body)
                 tmp_body = tf.name
             try:
                 chk = subprocess.run(["node", notes_verifier, "--verify-published-body", tmp_body, notes_path, version], capture_output=True, text=True)
@@ -432,11 +446,11 @@ else:
             finally:
                 Path(tmp_body).unlink(missing_ok=True)
         else:
-            # Lightweight fallback when markdown-it is absent in minimal test fixtures: verify non-empty
-            # body still retains all markdown lines/handles/links from expected_body.
-            for line in expected_body.splitlines():
-                stripped = line.strip()
-                if stripped and stripped not in remote_body:
+            # Lightweight fallback when markdown-it is absent in minimal test fixtures: require
+            # non-empty content lines (including leading horizontal indentation!) to match verbatim.
+            remote_lines = remote_body.split("\n")
+            for line in expected_body.split("\n"):
+                if line.strip() and line not in remote_lines:
                     sys.exit("❌ Published release body is missing frozen release-note content; manual review required")
 
 raw_assets = [a for a in (data.get("assets") or []) if isinstance(a, dict) and a.get("name")]
@@ -587,10 +601,17 @@ if is_draft:
     notes_bytes = Path(notes_path).read_bytes()
     if hashlib.sha256(notes_bytes).hexdigest() != frozen_notes_sha:
         sys.exit("❌ release_notes_tmp.md mutated after preflight")
-    expected_body = notes_bytes.decode("utf-8").strip()
-    remote_body = (data.get("body") or "").strip()
+    def _norm_outer_blanks(t: str) -> str:
+        ls = t.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        while ls and not ls[0].strip():
+            ls.pop(0)
+        while ls and not ls[-1].strip():
+            ls.pop()
+        return "\n".join(ls)
+    expected_body = _norm_outer_blanks(notes_bytes.decode("utf-8"))
+    remote_body = _norm_outer_blanks(data.get("body") or "")
     need_notes = "no"
-    if not remote_body:
+    if not remote_body.strip():
         need_notes = "yes"
     elif remote_body != expected_body:
         sys.exit("❌ Existing draft body differs from release_notes_tmp.md; resolve conflict manually")

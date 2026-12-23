@@ -187,14 +187,14 @@ release_tap_lock() {
 
 unmount_dmg() {
     local detach_ok=true
-    if [ -n "${verify_mount:-}" ] && [ -e "$verify_mount" ]; then
-        if detach_dmg_mount_verified "$verify_mount" "${DMG_SNAPSHOT:-}"; then
+    if [ -n "${verify_mount:-}" ] || [ -n "${DMG_SNAPSHOT:-}" ]; then
+        if detach_dmg_mount_verified "${verify_mount:-}" "${DMG_SNAPSHOT:-}"; then
             verify_mount=""
         else
             detach_ok=false
         fi
     fi
-    # Remove snapshot ONLY after detach is confirmed so an active mount never loses its backing file (B10-29, B13-19).
+    # Remove snapshot ONLY after detach is confirmed so an active mount never loses its backing file (B10-29, B13-19, B15-16).
     if [ "$detach_ok" = true ] && [ -n "${DMG_SNAPSHOT_DIR:-}" ] && [ -d "$DMG_SNAPSHOT_DIR" ]; then
         rm -rf "$DMG_SNAPSHOT_DIR" 2>/dev/null || true
         DMG_SNAPSHOT_DIR=""
@@ -206,6 +206,10 @@ cleanup_all() {
     if [ -n "${DIGESTS_FILE:-}" ] && [ -f "$DIGESTS_FILE" ]; then
         rm -f "$DIGESTS_FILE" 2>/dev/null || true
         DIGESTS_FILE=""
+    fi
+    if [ -n "${PREFLIGHT_OFFICIAL_SNAP:-}" ] && [ -f "$PREFLIGHT_OFFICIAL_SNAP" ]; then
+        rm -f "$PREFLIGHT_OFFICIAL_SNAP" 2>/dev/null || true
+        PREFLIGHT_OFFICIAL_SNAP=""
     fi
     unmount_dmg
     release_tap_lock
@@ -282,6 +286,8 @@ fi
 echo "✅ Calculated SHA256: $SHA256"
 echo ""
 
+TAP_PREFLIGHT_HEAD=$(git -C "$TAP_DIR" rev-parse --verify HEAD)
+PREFLIGHT_HALF_UPDATE=0
 if [ "$ALLOW_DIRTY" -ne 1 ]; then
     TAP_STATUS=$(git -C "$TAP_DIR" status --porcelain --untracked-files=no)
     if [ -n "$TAP_STATUS" ]; then
@@ -312,9 +318,17 @@ PY_RESUME
             printf '%s\n' "$TAP_STATUS" >&2
             exit 1
         fi
+        PREFLIGHT_HALF_UPDATE=1
         echo "ℹ️  Detected provable half-completed cask update for v$VERSION; resuming official draft update."
     fi
 fi
+
+# B15-07: Capture exact preflight baseline bytes and digests BEFORE DMG mount/verify and network fetch
+# so concurrent edits saved during mount or fetch are NEVER overwritten or silently included in the release!
+PREFLIGHT_TAP_SHA=$(shasum -a 256 "$CASK_FILE" | awk '{print $1}')
+PREFLIGHT_OFFICIAL_SHA=$(shasum -a 256 "$OFFICIAL_CASK_FILE" | awk '{print $1}')
+PREFLIGHT_OFFICIAL_SNAP=$(mktemp)
+cp "$OFFICIAL_CASK_FILE" "$PREFLIGHT_OFFICIAL_SNAP"
 
 if ! hdiutil imageinfo "$DMG_SNAPSHOT" >/dev/null 2>&1; then
     echo "❌ Invalid DMG; refusing cask update" >&2
@@ -352,16 +366,23 @@ if git -C "$TAP_DIR" remote get-url origin >/dev/null 2>&1; then
     TAP_REMOTE_BASE_OID=$(git -C "$TAP_DIR" rev-parse --verify FETCH_HEAD)
 fi
 
-# 2. Render AND strictly validate BOTH cask files in memory BEFORE writing either file atomically.
+# 2. Render AND strictly validate BOTH cask files from preflight baseline BEFORE atomic exchange (B15-07).
 echo "🔧 Rendering, validating, and converging BOTH tap cask and official cask draft..."
 DIGESTS_FILE=$(mktemp)
-python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" "$DIGESTS_FILE" "$TAP_HAS_ORIGIN" "$TAP_PRE_UPDATE_HEAD" "$TAP_REMOTE_BASE_OID" <<'PY_CASK'
+python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" "$DIGESTS_FILE" "$TAP_HAS_ORIGIN" "$TAP_PRE_UPDATE_HEAD" "$TAP_REMOTE_BASE_OID" "$TAP_DIR" "$TAP_PREFLIGHT_HEAD" "$PREFLIGHT_TAP_SHA" "$PREFLIGHT_OFFICIAL_SHA" "$PREFLIGHT_OFFICIAL_SNAP" "$ALLOW_DIRTY" "$PREFLIGHT_HALF_UPDATE" "$CASK_REL" <<'PY_CASK'
 from __future__ import annotations
 
-import hashlib, os, pathlib, re, signal, stat, sys, tempfile
+import ctypes, hashlib, os, pathlib, re, signal, stat, subprocess, sys, tempfile
 
-version, checksum, tap_path_str, official_path_str, digests_out_path, tap_has_origin_raw, tap_pre_head, tap_remote_base = sys.argv[1:9]
+(
+    version, checksum, tap_path_str, official_path_str, digests_out_path,
+    tap_has_origin_raw, tap_pre_head, tap_remote_base, tap_dir_str,
+    tap_preflight_head, preflight_tap_sha, preflight_official_sha,
+    preflight_official_snap_str, allow_dirty_raw, preflight_half_raw, cask_rel,
+) = sys.argv[1:17]
 tap_has_origin = (tap_has_origin_raw == "1")
+allow_dirty = (allow_dirty_raw == "1")
+preflight_half = (preflight_half_raw == "1")
 expected_download_url = 'https://github.com/xykong/flux-markdown/releases/download/v#{version}/FluxMarkdown.dmg'
 expected_tap_livecheck_url = 'https://raw.githubusercontent.com/xykong/flux-markdown/master/appcast.xml'
 
@@ -562,12 +583,44 @@ expected_tap = template.replace("@VERSION@", version).replace("@SHA256@", checks
 
 tap_path = pathlib.Path(tap_path_str)
 official_path = pathlib.Path(official_path_str)
+preflight_official_bytes = pathlib.Path(preflight_official_snap_str).read_bytes()
+
+# B15-07: Revalidate HEAD, index cleanliness, and BOTH cask files against preflight baseline AFTER fetch!
+if tap_pre_head != tap_preflight_head:
+    sys.exit(
+        f"❌ homebrew-tap HEAD moved during preflight/fetch ({tap_preflight_head} -> {tap_pre_head}); "
+        f"refusing to overwrite or mix concurrent changes."
+    )
+if not allow_dirty:
+    idx_changes = subprocess.check_output(["git", "-C", tap_dir_str, "diff", "--cached", "--name-only"], text=True).strip()
+    if idx_changes:
+        sys.exit(f"❌ homebrew-tap git index changed during preflight/fetch ({idx_changes!r}); aborting.")
+    wt_status = [
+        l for l in subprocess.check_output(
+            ["git", "-C", tap_dir_str, "status", "--porcelain", "--untracked-files=no"], text=True
+        ).splitlines() if l.strip()
+    ]
+    allowed_wt = [f" M {cask_rel}"] if preflight_half else []
+    if wt_status != allowed_wt:
+        sys.exit(
+            f"❌ Detected concurrent tracked change in homebrew-tap during preflight/fetch ({wt_status!r}); "
+            f"preserving working edits untouched and aborting."
+        )
+
 original_tap_bytes = tap_path.read_bytes()
 original_official_bytes = official_path.read_bytes()
+if hashlib.sha256(original_tap_bytes).hexdigest() != preflight_tap_sha:
+    sys.exit(
+        f"❌ Detected concurrent edit to {tap_path} during preflight/fetch; preserving your edit untouched and aborting."
+    )
+if hashlib.sha256(original_official_bytes).hexdigest() != preflight_official_sha or original_official_bytes != preflight_official_bytes:
+    sys.exit(
+        f"❌ Detected concurrent edit to {official_path} during preflight/fetch; preserving your edit untouched and aborting."
+    )
 original_tap_mode = stat.S_IMODE(tap_path.stat().st_mode)
 original_official_mode = stat.S_IMODE(official_path.stat().st_mode)
 original_tap = original_tap_bytes.decode("utf-8")
-original_official = original_official_bytes.decode("utf-8")
+original_official = preflight_official_bytes.decode("utf-8")
 
 updated_official, v_subs, s_subs = replace_top_level_metadata(original_official, version, checksum)
 if v_subs != 1 or s_subs != 1:
@@ -592,12 +645,22 @@ if (need_tap or need_official) and tap_has_origin and tap_pre_head != tap_remote
         f"refusing to modify casks or mix unrelated local work into cask update."
     )
 
-# Stage & fsync BOTH temp files (preserving exact POSIX file modes) and defer HUP/INT/TERM across
-# the two-file replace/rollback window so neither a signal nor an error leaves split cask files
-# or alters original CRLF bytes/permissions on rollback (P2-10, B5-13).
+# B15-07: Stage & fsync BOTH temp files and exchange via atomic RENAME_SWAP retaining the displaced
+# originals so a concurrent save during exchange is NEVER lost; verify displaced bytes match
+# preflight digests BEFORE unlinking backups, rolling back cleanly on ANY mismatch or signal!
+_libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+_libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+_libc.renameatx_np.restype = ctypes.c_int
+
+
+def _swap_files(a: str, b: str) -> bool:
+    return _libc.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), 0x00000002) == 0
+
+
 tap_tmp = None
 official_tmp = None
 tap_replaced = False
+official_replaced = False
 deferred_sig: list[int] = []
 prev_handlers: dict[int, object] = {}
 
@@ -619,23 +682,39 @@ try:
         raise SystemExit(128 + deferred_sig[0])
 
     if tap_tmp is not None:
-        os.replace(tap_tmp, tap_path)
-        tap_tmp = None
+        if not _swap_files(tap_tmp, str(tap_path)):
+            raise OSError(f"Atomic RENAME_SWAP failed for {tap_path}")
         tap_replaced = True
+        if pathlib.Path(tap_tmp).read_bytes() != original_tap_bytes:
+            raise ValueError(f"Concurrent edit detected on {tap_path} during atomic exchange")
     if deferred_sig and official_tmp is not None:
-        # Interrupted strictly between first and second replace: roll back tap to preserve exact pair consistency.
-        atomic_write_bytes(tap_path, original_tap_bytes, original_tap_mode)
-        tap_replaced = False
         raise SystemExit(128 + deferred_sig[0])
     if official_tmp is not None:
-        os.replace(official_tmp, official_path)
+        if not _swap_files(official_tmp, str(official_path)):
+            raise OSError(f"Atomic RENAME_SWAP failed for {official_path}")
+        official_replaced = True
+        if pathlib.Path(official_tmp).read_bytes() != original_official_bytes:
+            raise ValueError(f"Concurrent edit detected on {official_path} during atomic exchange")
+    # Verified both displaced files matched preflight originals; safe to clean them up!
+    if tap_tmp is not None:
+        os.unlink(tap_tmp)
+        tap_tmp = None
+    if official_tmp is not None:
+        os.unlink(official_tmp)
         official_tmp = None
 except BaseException:
-    if tap_replaced:
-        try:
-            atomic_write_bytes(tap_path, original_tap_bytes, original_tap_mode)
-        except OSError as rollback_err:
-            sys.stderr.write(f"⚠️  Failed to roll back {tap_path} after second cask replace failure: {rollback_err}\n")
+    if official_replaced and official_tmp is not None:
+        if _swap_files(official_tmp, str(official_path)):
+            official_replaced = False
+        else:
+            sys.stderr.write(f"⚠️  Failed to restore displaced {official_path}; preserved at {official_tmp}\n")
+            official_tmp = None
+    if tap_replaced and tap_tmp is not None:
+        if _swap_files(tap_tmp, str(tap_path)):
+            tap_replaced = False
+        else:
+            sys.stderr.write(f"⚠️  Failed to restore displaced {tap_path}; preserved at {tap_tmp}\n")
+            tap_tmp = None
     raise
 finally:
     for leftover in (tap_tmp, official_tmp):

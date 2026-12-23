@@ -12,21 +12,99 @@ HTTP_PID=""
 HTTP_LSTART=""
 SUCCESS=0
 
+LOCAL_PS_BIN="${FLUX_LOCAL_UPDATE_PS_BIN:-${FLUX_STOP_SERVER_PS_BIN:-/bin/ps}}"
+mono_now_ms() {
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)'
+}
+# B15-27: Bound EVERY shell ps query with a shared CLOCK_MONOTONIC deadline + non-blocking drain!
+bounded_ps_field() {
+    local pid=$1 field=$2 budget_ms=${3:-400}
+    [ -n "$pid" ] && [ "$budget_ms" -gt 0 ] 2>/dev/null || return 0
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
+        my ($ps_bin, $pid, $field, $budget_ms) = @ARGV;
+        pipe(my $r, my $w) or exit 0;
+        my $cpid = fork();
+        if (!defined $cpid) { close($r); close($w); exit 0; }
+        if ($cpid == 0) {
+            close($r);
+            POSIX::setpgid(0, 0);
+            $ENV{LC_ALL} = "C";
+            open(STDOUT, ">&", $w) or exit 127;
+            open(STDERR, ">", "/dev/null");
+            exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "${field}=");
+            exit 127;
+        }
+        close($w);
+        POSIX::setpgid($cpid, $cpid);
+        my $fl = fcntl($r, F_GETFL, 0);
+        fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
+        my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+        my ($reaped, $eof, $status, $out) = (0, 0, 0, "");
+        while (!$reaped || !$eof) {
+            my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
+            last if $rem <= 0;
+            if (!$eof) {
+                my $rin = "";
+                vec($rin, fileno($r), 1) = 1;
+                my $sl = $rem < 0.02 ? $rem : 0.02;
+                if (select($rin, undef, undef, $sl) > 0) {
+                    my $buf = "";
+                    my $n = sysread($r, $buf, 4096);
+                    if (!defined $n) { if ($! != EAGAIN && $! != EINTR) { $eof = 1; } }
+                    elsif ($n == 0) { $eof = 1; }
+                    else { $out .= substr($buf, 0, 4096 - length($out)) if length($out) < 4096; }
+                }
+            } else {
+                sleep($rem < 0.01 ? $rem : 0.01);
+            }
+            if (!$reaped) {
+                my $wp = waitpid($cpid, WNOHANG);
+                if ($wp == $cpid) { $status = $?; $reaped = 1; }
+                elsif ($wp < 0) { $status = 1 << 8; $reaped = 1; }
+            }
+        }
+        if (!$reaped || !$eof) {
+            kill("KILL", -$cpid); kill("KILL", $cpid);
+            close($r);
+            my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.1;
+            while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                my $wp = waitpid($cpid, WNOHANG);
+                if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+                sleep 0.01;
+            }
+            exit 0;
+        }
+        close($r);
+        exit 0 if $status != 0;
+        if ($field eq "lstart") { $out =~ s/\s+/ /g; $out =~ s/^ //; $out =~ s/ $//; }
+        else { $out =~ s/\s+//g; }
+        print $out;
+        exit 0;
+    ' -- "$LOCAL_PS_BIN" "$pid" "$field" "$budget_ms" 2>/dev/null || true
+}
 pid_lstart() {
-    LC_ALL=C /bin/ps -p "$1" -o lstart= 2>/dev/null | /usr/bin/tr -s ' ' | /usr/bin/sed 's/^ *//;s/ *$//'
+    bounded_ps_field "$1" lstart "${2:-400}"
 }
 pid_lstart_retry() {
-    local pid=$1 val="" i=0
+    local pid=$1 total_budget_ms=${2:-800} val="" i=0 dl_ms now_ms rem_ms call_ms
+    dl_ms=$(( $(mono_now_ms) + total_budget_ms ))
     while [ "$i" -lt 6 ]; do
-        val=$(pid_lstart "$pid")
+        now_ms=$(mono_now_ms)
+        rem_ms=$(( dl_ms - now_ms ))
+        [ "$rem_ms" -gt 0 ] || break
+        call_ms=$(( rem_ms < 250 ? rem_ms : 250 ))
+        val=$(pid_lstart "$pid" "$call_ms")
         if [ -n "$val" ]; then printf '%s' "$val"; return 0; fi
         kill -0 "$pid" 2>/dev/null || return 0
+        now_ms=$(mono_now_ms)
+        rem_ms=$(( dl_ms - now_ms ))
+        [ "$rem_ms" -gt 50 ] || break
         sleep 0.05
         i=$((i+1))
     done
 }
 pid_ppid() {
-    LC_ALL=C /bin/ps -p "$1" -o ppid= 2>/dev/null | /usr/bin/tr -d ' '
+    bounded_ps_field "$1" ppid "${2:-400}"
 }
 stop_owned_http_server() {
     [ -n "$HTTP_PID" ] || return 0
@@ -36,19 +114,34 @@ stop_owned_http_server() {
         HTTP_LSTART=""
         return 0
     fi
-    if [ -z "$HTTP_LSTART" ] || [ "$(pid_lstart "$HTTP_PID")" != "$HTTP_LSTART" ] || [ "$(pid_ppid "$HTTP_PID")" != "$$" ]; then
+    local stop_dl_ms=$(( $(mono_now_ms) + ${FLUX_LOCAL_UPDATE_STOP_BUDGET_MS:-3000} ))
+    local rem_ms
+    rem_ms=$(( stop_dl_ms - $(mono_now_ms) ))
+    [ "$rem_ms" -gt 0 ] || return 1
+    local q_ms=$(( rem_ms < 400 ? rem_ms : 400 ))
+    if [ -z "$HTTP_LSTART" ] || [ "$(pid_lstart "$HTTP_PID" "$q_ms")" != "$HTTP_LSTART" ]; then
+        return 1
+    fi
+    rem_ms=$(( stop_dl_ms - $(mono_now_ms) ))
+    [ "$rem_ms" -gt 0 ] || return 1
+    q_ms=$(( rem_ms < 400 ? rem_ms : 400 ))
+    if [ "$(pid_ppid "$HTTP_PID" "$q_ms")" != "$$" ]; then
         return 1
     fi
     kill -TERM "$HTTP_PID" >/dev/null 2>&1 || true
-    local ticks=0
-    while kill -0 "$HTTP_PID" 2>/dev/null && [ "$ticks" -lt 25 ]; do
+    while kill -0 "$HTTP_PID" 2>/dev/null; do
+        rem_ms=$(( stop_dl_ms - $(mono_now_ms) ))
+        [ "$rem_ms" -gt 600 ] || break
         sleep 0.1
-        ticks=$((ticks + 1))
     done
     if kill -0 "$HTTP_PID" 2>/dev/null; then
-        if [ "$(pid_lstart "$HTTP_PID")" = "$HTTP_LSTART" ] && [ "$(pid_ppid "$HTTP_PID")" = "$$" ]; then
-            kill -KILL "$HTTP_PID" >/dev/null 2>&1 || true
-            sleep 0.1
+        rem_ms=$(( stop_dl_ms - $(mono_now_ms) ))
+        if [ "$rem_ms" -gt 0 ]; then
+            q_ms=$(( rem_ms < 250 ? rem_ms : 250 ))
+            if [ "$(pid_lstart "$HTTP_PID" "$q_ms")" = "$HTTP_LSTART" ] && [ "$(pid_ppid "$HTTP_PID" "$q_ms")" = "$$" ]; then
+                kill -KILL "$HTTP_PID" >/dev/null 2>&1 || true
+                sleep 0.1
+            fi
         fi
     fi
     if kill -0 "$HTTP_PID" 2>/dev/null; then
@@ -219,15 +312,37 @@ HANDOFF_FILE="$WORK_DIR/server-handoff.ready"
 
 python3 -c '
 import functools, http.server, json, os, pathlib, socketserver, subprocess, sys, threading, time
-serve_dir, info_path, pid_path, parent_pid_str, handoff_path = sys.argv[1:6]
+serve_dir, info_path, pid_path, parent_pid_str, handoff_path, ps_bin = sys.argv[1:7]
 parent_pid = int(parent_pid_str)
 handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=serve_dir)
 class QuietServer(socketserver.TCPServer):
     allow_reuse_address = True
 with QuietServer(("127.0.0.1", 0), handler) as httpd:
+    # B15-27: Start parent watcher BEFORE any blocking setup or ps query so early parent exit
+    # can never orphan a bound server even if ps stalls!
+    serving = threading.Event()
+    def watch_parent():
+        while not os.path.exists(handoff_path):
+            alive = (os.getppid() == parent_pid)
+            if alive:
+                try:
+                    os.kill(parent_pid, 0)
+                except OSError:
+                    alive = False
+            if not alive:
+                if serving.is_set():
+                    httpd.shutdown()
+                else:
+                    os._exit(0)
+                return
+            time.sleep(0.1)
+    threading.Thread(target=watch_parent, daemon=True).start()
     port = httpd.server_address[1]
     pid = os.getpid()
-    lstart = " ".join(subprocess.check_output(["/bin/ps", "-p", str(pid), "-o", "lstart="], text=True, env=dict(os.environ, LC_ALL="C")).split())
+    try:
+        lstart = " ".join(subprocess.check_output([ps_bin, "-p", str(pid), "-o", "lstart="], text=True, timeout=2.0, env=dict(os.environ, LC_ALL="C")).split())
+    except (OSError, subprocess.SubprocessError):
+        lstart = ""
     pathlib.Path(pid_path).write_text(str(pid), encoding="utf-8")
     tmp_info = info_path + ".tmp"
     pathlib.Path(tmp_info).write_text(
@@ -235,24 +350,12 @@ with QuietServer(("127.0.0.1", 0), handler) as httpd:
         encoding="utf-8",
     )
     os.replace(tmp_info, info_path)
-    # Monitor parent liveness until explicit handoff so early interruption never orphans the server (B8-25).
-    def watch_parent():
-        while not os.path.exists(handoff_path):
-            if os.getppid() != parent_pid:
-                httpd.shutdown()
-                return
-            try:
-                os.kill(parent_pid, 0)
-            except OSError:
-                httpd.shutdown()
-                return
-            time.sleep(0.1)
-    threading.Thread(target=watch_parent, daemon=True).start()
+    serving.set()
     httpd.serve_forever()
-' "$SERVE_DIR" "$SERVER_INFO" "$SERVER_PID_FILE" "$$" "$HANDOFF_FILE" >/dev/null 2>&1 &
+' "$SERVE_DIR" "$SERVER_INFO" "$SERVER_PID_FILE" "$$" "$HANDOFF_FILE" "$LOCAL_PS_BIN" >/dev/null 2>&1 &
 HTTP_PID=$!
-# Capture child identity immediately at launch BEFORE waiting for server.json (B8-25).
-HTTP_LSTART=$(pid_lstart_retry "$HTTP_PID")
+# Capture child identity with ONE bounded monotonic budget BEFORE waiting for server.json (B8-25, B15-27).
+HTTP_LSTART=$(pid_lstart_retry "$HTTP_PID" 800)
 
 PORT=""
 for _ in $(seq 1 50); do
@@ -555,9 +658,23 @@ def is_pid_absent(target_pid):
     except PermissionError:
         return False
 
-def query_identity(target_pid):
-    lstart_out = subprocess.check_output([ps_bin, '-p', str(target_pid), '-o', 'lstart='], text=True, stderr=subprocess.DEVNULL, timeout=5)
-    args_out = subprocess.check_output([ps_bin, '-p', str(target_pid), '-o', 'args='], text=True, stderr=subprocess.DEVNULL, timeout=5)
+def query_identity(target_pid, deadline_ts):
+    rem1 = deadline_ts - time.monotonic()
+    if rem1 <= 0:
+        raise subprocess.TimeoutExpired([ps_bin], 0)
+    lstart_out = subprocess.check_output(
+        [ps_bin, '-p', str(target_pid), '-o', 'lstart='],
+        text=True, stderr=subprocess.DEVNULL, timeout=rem1,
+    )
+    rem2 = deadline_ts - time.monotonic()
+    if rem2 <= 0:
+        raise subprocess.TimeoutExpired([ps_bin], 0)
+    args_out = subprocess.check_output(
+        [ps_bin, '-p', str(target_pid), '-o', 'args='],
+        text=True, stderr=subprocess.DEVNULL, timeout=rem2,
+    )
+    if time.monotonic() > deadline_ts:
+        raise subprocess.TimeoutExpired([ps_bin], 0)
     return ' '.join(lstart_out.split()), args_out
 
 if is_pid_absent(pid):
@@ -567,12 +684,14 @@ if not expected_lstart or not expected_serve_dir:
     sys.stderr.write(f'Refusing to stop server pid={pid}: incomplete identity record; retaining workspace.\n')
     sys.exit(1)
 
+stop_budget = float(os.environ.get('FLUX_STOP_SERVER_TIMEOUT_SEC', '5.0'))
+init_deadline = time.monotonic() + stop_budget
 try:
-    cur_lstart, cur_cmd = query_identity(pid)
+    cur_lstart, cur_cmd = query_identity(pid, init_deadline)
 except (OSError, subprocess.SubprocessError):
     if is_pid_absent(pid):
         sys.exit(0)
-    sys.stderr.write(f'Refusing to stop server pid={pid}: failed to query process identity; retaining workspace.\n')
+    sys.stderr.write(f'Refusing to stop server pid={pid}: failed to query process identity within budget; retaining workspace.\n')
     sys.exit(1)
 
 if cur_lstart != expected_lstart or 'SimpleHTTPRequestHandler' not in cur_cmd or expected_serve_dir not in cur_cmd:
@@ -586,21 +705,26 @@ try:
 except ProcessLookupError:
     sys.exit(0)
 
-deadline = time.monotonic() + 5.0
+deadline = time.monotonic() + stop_budget
 while time.monotonic() < deadline:
     if is_pid_absent(pid):
         sys.exit(0)
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        break
     try:
-        poll_lstart, _ = query_identity(pid)
-        if poll_lstart and poll_lstart != expected_lstart:
-            # Original process exited and PID was reused.
+        poll_lstart, _ = query_identity(pid, deadline)
+        if time.monotonic() <= deadline and poll_lstart and poll_lstart != expected_lstart:
+            # Original process exited and PID was reused within the budget.
             sys.exit(0)
     except (OSError, subprocess.SubprocessError):
-        if is_pid_absent(pid):
+        if is_pid_absent(pid) and time.monotonic() <= deadline:
             sys.exit(0)
-    time.sleep(0.1)
+    sleep_s = min(0.1, max(0.0, deadline - time.monotonic()))
+    if sleep_s > 0:
+        time.sleep(sleep_s)
 
-sys.stderr.write(f'Local update server pid={pid} did not exit within 5s after SIGTERM; retaining workspace.\n')
+sys.stderr.write(f'Local update server pid={pid} did not exit within {stop_budget:g}s after SIGTERM; retaining workspace.\n')
 sys.exit(1)
 PY
 STOP_EOF

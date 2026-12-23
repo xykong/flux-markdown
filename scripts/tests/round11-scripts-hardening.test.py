@@ -1086,7 +1086,7 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
                 f'if [ "$1" = "api" ] && [ "$2" = "user" ]; then echo "testuser"; exit 0; fi\n'
                 f'if [ "$1" = "repo" ] && [ "$2" = "view" ]; then exit 0; fi\n'
                 f'if [ "$1" = "repo" ] && [ "$2" = "clone" ]; then git clone "{fork_bare}" "$4"; exit 0; fi\n'
-                f'if [ "$1" = "pr" ] && [ "$2" = "list" ]; then echo ""; exit 0; fi\n'
+                f'if [ "$1" = "pr" ] && [ "$2" = "list" ]; then echo "[]"; exit 0; fi\n'
                 f'if [ "$1" = "pr" ] && [ "$2" = "create" ]; then echo "$*" >> "{pr_log}"; echo "https://pr"; exit 0; fi\n'
                 f'exit 99\n',
                 encoding='utf-8',

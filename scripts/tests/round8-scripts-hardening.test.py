@@ -375,7 +375,13 @@ elif cmd == "delete":
             noop = tmp / 'noop'
             noop.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
             noop.chmod(0o755)
-            base_env = dict(os.environ, FLUX_DEFAULTS_BIN=str(defaults_shim), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(noop))
+            # B15-37: Always construct installer subprocess env through fixture helper isolating per-user lock!
+            base_env = clean_git_env(
+                FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user.flock'),
+                FLUX_DEFAULTS_BIN=str(defaults_shim),
+                FLUX_LSREGISTER_BIN=str(noop),
+                FLUX_PLUGINKIT_BIN=str(noop),
+            )
 
             # 1. B8-09: userHasOrdered initially absent; repair writes ledger + both keys then fails;
             #    while displayOrder is restored, external writer sets userHasOrdered=False -> rollback MUST keep False (NOT delete it!).
@@ -613,22 +619,43 @@ global.window = {
 
     def test_b8_17_product_export_separates_runner_and_candidate_provenance(self):
         script_text = (ROOT / 'scripts/test-issue64-product-export.sh').read_text(encoding='utf-8')
-        self.assertIn("'runnerCommit': runner_commit", script_text)
+        self.assertIn("'runnerCommit': start_runner_commit", script_text)
         self.assertIn("'candidateCommit': candidate_commit", script_text)
         self.assertIn("'candidateProvenance': candidate_provenance", script_text)
         # Execute the exact embedded provenance resolution block against two apps with distinct executable hashes!
         m = re.search(
-            r"python3 - \"\$ISSUE64_EXPORT\" \"\$FROZEN_APP\" \"\$ISSUE64_INVALID_EXIT\" \"\$ISSUE64_INVALID_REASON\" \"\$INITIAL_EXE_SHA\" \"\$INITIAL_INDEX_SHA\" \"\$FROZEN_FIXTURE\" \"\$INITIAL_FIXTURE_SHA\" <<'PY'\n(.*?)\nPY",
+            r"python3 - \"\$ISSUE64_EXPORT\" \"\$FROZEN_APP\" \"\$ISSUE64_INVALID_EXIT\" \"\$ISSUE64_INVALID_REASON\" \\\n"
+            r"    \"\$INITIAL_EXE_SHA\" \"\$INITIAL_INDEX_SHA\" \"\$FROZEN_FIXTURE\" \"\$INITIAL_FIXTURE_SHA\" \\\n"
+            r"    \"\$START_RUNNER_COMMIT\" \"\$START_RUNNER_STATUS_SHA\" \"\$START_RUNNER_DIRTY\" \"\$FROZEN_INSPECTOR\" \"\$INITIAL_INSPECTOR_SHA\" <<'PY'\n(.*?)\nPY",
             script_text,
             re.S,
         )
         self.assertIsNotNone(m)
         with tempfile.TemporaryDirectory(prefix='flux-r8-prov-') as d:
             tmp = Path(d)
+            fake_repo = tmp / 'repo'
+            fake_repo.mkdir()
+            git_env = clean_git_env()
+            subprocess.run(['git', 'init', '-b', 'master'], cwd=fake_repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=fake_repo, env=git_env, check=True)
+            subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=fake_repo, env=git_env, check=True)
+            (fake_repo / 'README.md').write_text('hi\n', encoding='utf-8')
+            subprocess.run(['git', 'add', '.'], cwd=fake_repo, env=git_env, check=True)
+            subprocess.run(['git', 'commit', '-m', 'init'], cwd=fake_repo, env=git_env, check=True, capture_output=True)
+            runner_commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=fake_repo, env=git_env, text=True).strip()
+            runner_status_raw = subprocess.check_output(['git', 'status', '--porcelain', '-z'], cwd=fake_repo, env=git_env)
+            runner_status_sha = hashlib.sha256(runner_status_raw).hexdigest()
+            runner_dirty = '1' if runner_status_raw else '0'
             fixture_p = tmp / 'valid-original-syntax.md'
             fixture_bytes = b'# Fixture\n$x^2$\n'
             fixture_p.write_bytes(fixture_bytes)
             fixture_sha = hashlib.sha256(fixture_bytes).hexdigest()
+            inspector_p = tmp / 'inspect.swift'
+            inspector_bytes = b'// inspector\n'
+            inspector_p.write_bytes(inspector_bytes)
+            inspector_sha = hashlib.sha256(inspector_bytes).hexdigest()
+            pdf_bytes = b'%PDF-1.4\n'
+            pdf_sha = hashlib.sha256(pdf_bytes).hexdigest()
             for label, content, with_prov in (('appA', b'binary-A', False), ('appB', b'binary-B', True)):
                 app = tmp / f'{label}/FluxMarkdown.app'
                 (app / 'Contents/MacOS').mkdir(parents=True)
@@ -641,30 +668,39 @@ global.window = {
                 out = tmp / f'out-{label}'
                 out.mkdir()
                 for f in ('valid.pdf', 'recovery.pdf'):
-                    (out / f).write_bytes(b'%PDF-1.4\n')
-                for f in ('structure.json', 'recovery-structure.json', 'asset-closure.json'):
-                    (out / f).write_text('{}', encoding='utf-8')
+                    (out / f).write_bytes(pdf_bytes)
+                for f in ('structure.json', 'recovery-structure.json'):
+                    (out / f).write_text(json.dumps({'pdfSha256': pdf_sha}), encoding='utf-8')
+                (out / 'asset-closure.json').write_text('{}', encoding='utf-8')
                 if with_prov:
                     Path(str(app) + '.provenance.json').write_text(json.dumps({
                         'commit': '1' * 40,
                         'executableSha256': exe_sha,
                     }), encoding='utf-8')
                 subprocess.run(
-                    [sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export', exe_sha, index_sha, str(fixture_p), fixture_sha],
-                    input=m.group(1), cwd=ROOT, text=True, check=True,
+                    [
+                        sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export',
+                        exe_sha, index_sha, str(fixture_p), fixture_sha,
+                        runner_commit, runner_status_sha, runner_dirty, str(inspector_p), inspector_sha,
+                    ],
+                    input=m.group(1), cwd=fake_repo, env=git_env, text=True, check=True,
                 )
                 rep = json.loads((out / 'report.json').read_text(encoding='utf-8'))
                 if not with_prov:
                     self.assertIsNone(rep['candidateCommit'])
                     self.assertEqual(rep['candidateProvenance'], 'unknown')
-                    self.assertTrue(len(rep['runnerCommit']) == 40)
+                    self.assertEqual(rep['runnerCommit'], runner_commit)
                 else:
                     self.assertEqual(rep['candidateCommit'], '1' * 40)
                     self.assertIn('verified-build-record', rep['candidateProvenance'])
                     # Negative control (B9-31): mutated executable hash must fail non-zero.
                     bad = subprocess.run(
-                        [sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export', '0' * 64, index_sha, str(fixture_p), fixture_sha],
-                        input=m.group(1), cwd=ROOT, capture_output=True, text=True,
+                        [
+                            sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export',
+                            '0' * 64, index_sha, str(fixture_p), fixture_sha,
+                            runner_commit, runner_status_sha, runner_dirty, str(inspector_p), inspector_sha,
+                        ],
+                        input=m.group(1), cwd=fake_repo, env=git_env, capture_output=True, text=True,
                     )
                     self.assertNotEqual(bad.returncode, 0)
                     self.assertIn('Frozen candidate executable changed', bad.stderr)

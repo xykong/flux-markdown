@@ -322,28 +322,14 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         size = len(data)
         rmd160 = compute_rmd160(data)
 
-        # B9-09: Respect any frozen release manifest for this version; never silently overwrite a
-        # frozen tarball or Portfile with rebuilt bytes whose timestamps/digest differ.
-        manifest_candidates = [
-            final_tarball.parent / f"release-manifest-v{version}.json",
-            final_tarball.parent / "release-manifest.json",
-        ]
+        # B9-09 & B15-17: Respect any frozen release manifest for this version; treat versioned
+        # `release-manifest-v<version>.json` strictly by filename (rejecting conflicting version,
+        # missing tarball key, or non-64-hex sha256) and validate matching `release-manifest.json` too!
+        versioned_mf_path = final_tarball.parent / f"release-manifest-v{version}.json"
+        latest_mf_path = final_tarball.parent / "release-manifest.json"
         tarball_rel_key = f"build/artifacts/FluxMarkdown-{version}-macports-source.tar.gz"
-        for mf_path in manifest_candidates:
-            if not mf_path.is_file():
-                continue
-            try:
-                mf = json.loads(mf_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                sys.exit(f"❌ Frozen manifest {mf_path} is unreadable ({exc}); refusing to overwrite {final_tarball}")
-            if mf.get("version") != version:
-                continue
-            frozen_sha = (mf.get("sha256") or {}).get(tarball_rel_key)
-            if not frozen_sha:
-                continue
-            if sha256 == frozen_sha and final_tarball.is_file() and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == frozen_sha:
-                print(f"✅ Rebuilt tarball matches frozen manifest {mf_path} (sha256={frozen_sha}); existing tarball and Portfile preserved unchanged.")
-                raise SystemExit(0)
+
+        def stage_rebuilt_copy() -> str:
             alt_fd, alt_path = tempfile.mkstemp(
                 prefix=f".FluxMarkdown-{version}-rebuilt-mismatch-",
                 suffix=".tar.gz",
@@ -351,6 +337,44 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             )
             os.close(alt_fd)
             shutil.copyfile(staged_tarball, alt_path)
+            return alt_path
+
+        for mf_path, is_versioned_file in ((versioned_mf_path, True), (latest_mf_path, False)):
+            if not mf_path.is_file():
+                continue
+            try:
+                mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                if not isinstance(mf, dict):
+                    raise ValueError("manifest root is not a JSON object")
+            except Exception as exc:
+                alt_path = stage_rebuilt_copy()
+                sys.exit(
+                    f"❌ Frozen manifest {mf_path} is unreadable ({exc}); refusing to overwrite {final_tarball}. "
+                    f"Rebuilt copy staged separately at {alt_path}."
+                )
+            mf_ver = mf.get("version")
+            if is_versioned_file:
+                if mf_ver != version:
+                    alt_path = stage_rebuilt_copy()
+                    sys.exit(
+                        f"❌ Versioned release manifest {mf_path} declares conflicting version {mf_ver!r} (expected {version!r}); "
+                        f"refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
+                    )
+            else:
+                if mf_ver != version:
+                    continue
+            sha_map = mf.get("sha256")
+            frozen_sha = sha_map.get(tarball_rel_key) if isinstance(sha_map, dict) else None
+            if not isinstance(frozen_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", frozen_sha):
+                alt_path = stage_rebuilt_copy()
+                sys.exit(
+                    f"❌ Frozen release manifest {mf_path} is missing a valid 64-hex sha256 for {tarball_rel_key} "
+                    f"(got {frozen_sha!r}); refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
+                )
+            if sha256 == frozen_sha and final_tarball.is_file() and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == frozen_sha:
+                print(f"✅ Rebuilt tarball matches frozen manifest {mf_path} (sha256={frozen_sha}); existing tarball and Portfile preserved unchanged.")
+                raise SystemExit(0)
+            alt_path = stage_rebuilt_copy()
             sys.exit(
                 f"❌ Refusing to overwrite frozen MacPorts tarball for v{version}: "
                 f"manifest {mf_path} binds sha256={frozen_sha}, rebuilt sha256={sha256}. "
@@ -394,6 +418,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 "your edits were left untouched."
             )
 
+        pre_write_stat = os.lstat(portfile)
         pre_write_worktree_bytes = portfile.read_bytes()
         tag_pf_proc = subprocess.run(
             ["git", "show", f"{archive_commit}:macports/Portfile"],
@@ -469,22 +494,9 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 pass
             raise
 
-        # Re-check immediately before committing either file that the working copy / index of
-        # macports/Portfile was not edited after our template read (B14-02).
-        dirty_after = git_portfile_status()
-        if dirty_after or portfile.read_bytes() != pre_write_worktree_bytes:
-            try:
-                os.unlink(ptmp)
-            except OSError:
-                pass
-            sys.exit(
-                "❌ Detected concurrent edit to macports/Portfile during MacPorts export; "
-                "aborting before replacing tarball or Portfile so your edits are preserved."
-            )
-
-        # Stage final tarball copy in destination directory, distinguish fresh vs pre-existing tarball,
-        # defer HUP/INT/TERM across the two-file swap, remove newly created tar on second-step failure,
-        # and NEVER delete a pre-existing backup if rollback fails (B5-15).
+        # B15-06: Stage ALL large tarball copies FIRST, then recheck git status/index and perform
+        # an atomic RENAME_SWAP on macports/Portfile comparing the displaced live bytes against
+        # pre_write_worktree_bytes so a concurrent Portfile edit saved during copying is NEVER lost!
         had_existing_tar = final_tarball.is_file()
         tar_mode = stat.S_IMODE(final_tarball.stat().st_mode) if had_existing_tar else 0o644
         fd, tmp_tar = tempfile.mkstemp(prefix=f".{final_tarball.name}.", suffix=".tmp", dir=str(final_tarball.parent))
@@ -493,12 +505,21 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         tar_backup = None
         preserve_tar_backup = False
         tar_replaced = False
+        portfile_swapped = False
         deferred_sig = []
         prev_handlers = {}
 
         def _defer_sig(signum, _frame):
             if not deferred_sig:
                 deferred_sig.append(signum)
+
+        import ctypes
+        _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        _libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        _libc.renameatx_np.restype = ctypes.c_int
+
+        def _rename_swap(a: str, b: str) -> bool:
+            return _libc.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), 0x00000002) == 0
 
         try:
             for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -513,18 +534,91 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 os.fchmod(bfd, tar_mode)
                 os.close(bfd)
                 shutil.copyfile(final_tarball, tar_backup)
+            # Optional deterministic test sync hook right after large tarball staging completes (B15-06).
+            ready_hook = os.environ.get("FLUX_TEST_MACPORTS_READY_FILE")
+            release_hook = os.environ.get("FLUX_TEST_MACPORTS_RELEASE_FILE")
+            if ready_hook:
+                Path(ready_hook).write_text("ready\n", encoding="utf-8")
+            if release_hook:
+                import time as _t
+                _dl = _t.monotonic() + 10.0
+                while _t.monotonic() < _dl and not Path(release_hook).exists():
+                    _t.sleep(0.02)
+
+            if deferred_sig:
+                raise SystemExit(128 + deferred_sig[0])
+
+            # Re-verify git status/index AND Portfile bytes AFTER large tarball staging completes (B15-06).
+            dirty_after = git_portfile_status()
+            if dirty_after or portfile.read_bytes() != pre_write_worktree_bytes:
+                sys.exit(
+                    "❌ Detected concurrent edit to macports/Portfile during MacPorts export; "
+                    "aborting before replacing tarball or Portfile so your edits are preserved."
+                )
+
+            # Atomically exchange staged Portfile with working Portfile so any last-microsecond edit
+            # lands safely in `ptmp` instead of being discarded!
+            if not _rename_swap(ptmp, str(portfile)):
+                raise OSError(f"Atomic RENAME_SWAP failed for {portfile}")
+            portfile_swapped = True
+            displaced_pf_stat = os.lstat(ptmp)
+            displaced_pf_bytes = Path(ptmp).read_bytes()
+            idx_after = subprocess.run(
+                ["git", "diff", "--cached", "--name-only", "--", "macports/Portfile"],
+                capture_output=True, text=True, cwd=str(portfile.parent.parent),
+            )
+            if (
+                (displaced_pf_stat.st_dev, displaced_pf_stat.st_ino) != (pre_write_stat.st_dev, pre_write_stat.st_ino)
+                or displaced_pf_bytes != pre_write_worktree_bytes
+                or idx_after.returncode != 0
+                or idx_after.stdout.strip()
+            ):
+                raise ValueError("Concurrent edit to macports/Portfile detected during atomic exchange")
+
             if deferred_sig:
                 raise SystemExit(128 + deferred_sig[0])
 
             os.replace(tmp_tar, final_tarball)
             tmp_tar = None
             tar_replaced = True
-            if deferred_sig and ptmp is not None:
-                raise SystemExit(128 + deferred_sig[0])
-            if ptmp is not None:
-                os.replace(ptmp, portfile)
-                ptmp = None
+
+            # B12-14: Freeze exact verified rendered Portfile digest when requested by scripts/release.sh
+            # inside the rollback transaction so digest write failure rolls back both tarball and Portfile.
+            digest_out = os.environ.get("FLUX_PORTFILE_DIGEST_OUT", "").strip()
+            if digest_out:
+                rendered_pf_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                dp = Path(digest_out)
+                dp.parent.mkdir(parents=True, exist_ok=True)
+                dfd, dtmp = tempfile.mkstemp(prefix=".pf-sha.", suffix=".tmp", dir=str(dp.parent))
+                try:
+                    with os.fdopen(dfd, "w", encoding="utf-8") as dh:
+                        dh.write(rendered_pf_sha + "\n")
+                        dh.flush()
+                        os.fsync(dh.fileno())
+                    os.replace(dtmp, dp)
+                except BaseException:
+                    try:
+                        os.unlink(dtmp)
+                    except OSError:
+                        pass
+                    raise
+
+            # Verified Portfile, tarball, and optional digest committed cleanly; safe to remove displaced original.
+            try:
+                os.unlink(ptmp)
+            except OSError:
+                pass
+            ptmp = None
         except BaseException:
+            if portfile_swapped and ptmp is not None:
+                if _rename_swap(ptmp, str(portfile)):
+                    portfile_swapped = False
+                else:
+                    sys.stderr.write(
+                        f"⚠️  Failed to restore displaced macports/Portfile after abort; "
+                        f"displaced original preserved at {ptmp}\n"
+                    )
+                    ptmp = None
             if tar_replaced:
                 if had_existing_tar:
                     if tar_backup is not None and os.path.exists(tar_backup):
@@ -562,27 +656,6 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
 
         if deferred_sig:
             raise SystemExit(128 + deferred_sig[0])
-
-        # B12-14: Freeze exact verified rendered Portfile digest when requested by scripts/release.sh
-        # so the committed Portfile Git blob is verified against it before pushing.
-        digest_out = os.environ.get("FLUX_PORTFILE_DIGEST_OUT", "").strip()
-        if digest_out:
-            rendered_pf_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
-            dp = Path(digest_out)
-            dp.parent.mkdir(parents=True, exist_ok=True)
-            dfd, dtmp = tempfile.mkstemp(prefix=".pf-sha.", suffix=".tmp", dir=str(dp.parent))
-            try:
-                with os.fdopen(dfd, "w", encoding="utf-8") as dh:
-                    dh.write(rendered_pf_sha + "\n")
-                    dh.flush()
-                    os.fsync(dh.fileno())
-                os.replace(dtmp, dp)
-            except BaseException:
-                try:
-                    os.unlink(dtmp)
-                except OSError:
-                    pass
-                raise
 
         print("")
         print(f"✅ Created: {final_tarball}")

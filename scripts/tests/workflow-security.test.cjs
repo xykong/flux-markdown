@@ -953,6 +953,20 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('Does not fully address or fix #10.'), []);
   assert.deepEqual(await runBody('This will neither fix #10 nor resolve #11. Fixes #12.'), [12]);
   assert.deepEqual(await runBody('Does not address #10 or fix #11, but resolves #13.'), [13]);
+
+  // B15-35: Full GitHub issue URL dot (`github.com`) must NOT break coordinated negation, while a
+  // real sentence period after the full URL MUST still start a new affirmative clause!
+  assert.deepEqual(await runBody('Does not fix #20 or resolve #30'), []);
+  assert.deepEqual(await runBody('Does not fix https://github.com/xykong/flux-markdown/issues/20 or resolve #30'), []);
+  assert.deepEqual(await runBody('Neither fixes https://github.com/xykong/flux-markdown/issues/20 nor resolves https://github.com/xykong/flux-markdown/issues/30'), []);
+  assert.deepEqual(await runBody('Does not fix https://github.com/xykong/flux-markdown/issues/20. Fixes #30.'), [30]);
+
+  // B15-50: Quoted ATX heading or closed fenced code block has NO open paragraph to lazily continue,
+  // whereas an ordinary quoted paragraph still swallows lazy continuation and a blank line still ends it!
+  assert.deepEqual(await runBody('> # Note\nFixes #32'), [32]);
+  assert.deepEqual(await runBody('> ```\n> code\n> ```\nFixes #31'), [31]);
+  assert.deepEqual(await runBody('> quoted paragraph line\nFixes #33'), []);
+  assert.deepEqual(await runBody('> quoted paragraph line\n\nFixes #34'), [34]);
 });
 
 test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {

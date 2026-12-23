@@ -381,6 +381,7 @@ function advanceGeneration(state, floor = 0) {
  */
 function prepareNextDelivery(state, issue, comments, save, options = {}) {
   const allowBaselineInit = options.allowBaselineInit !== undefined ? Boolean(options.allowBaselineInit) : true;
+  const reconcileV1Migration = Boolean(options.reconcileV1Migration);
   const restoredFromV1 = Boolean(options.restoredFromV1);
   const authGen = options.authoritativeGeneration || null;
   const authMax = (authGen && authGen.known && Number.isInteger(authGen.maxGeneration)) ? authGen.maxGeneration : 0;
@@ -392,6 +393,23 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   const restoredGen = Number.isInteger(state.generation) && state.generation >= 0 ? state.generation : 0;
   const isEstablishedWatcher = Boolean(state.version) || restoredGen > 0 || restoredFromV1 || authExpiredCount > 0 || authExpiredMax > 0;
 
+  if (reconcileV1Migration && allowBaselineInit) {
+    throw new Error(
+      'Refusing to combine reconcile_v1_migration=true with initialize_baseline=true; choose reconcile_v1_migration=true to preserve unseen v1 deltas or initialize_baseline=true to reset.'
+    );
+  }
+  if (reconcileV1Migration && (!restoredFromV1 || !state.version)) {
+    throw new Error(
+      'reconcile_v1_migration=true requires a restored legacy v1 state snapshot; refusing unverified migration.'
+    );
+  }
+
+  // Compute unseen delta summary for diagnostic clarity when refusing unverified v1 migration (B15-36).
+  const unseenCommentIds = (state && state.version && state.comments && typeof state.comments === 'object')
+    ? comments.filter(c => state.comments[c.id] !== c.updated_at).map(c => c.id)
+    : [];
+  const unseenMetadataChanged = Boolean(state && state.version && state.metadata && state.metadata !== metadata(issue));
+
   if (authGen) {
     if (!authGen.known && (!allowBaselineInit || Boolean(state.version))) {
       throw new Error(
@@ -401,14 +419,28 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
           : `refusing automatic delivery to prevent replay. Re-run with initialize_baseline=true after manual verification.`)
       );
     }
-    // B12-24: Distinguish an empty/all-expired generation inventory for an established watcher
-    // from an initial bootstrap! If no active generation artifact exists while state was restored
-    // or prior artifacts expired, refuse automatic delivery until explicit reconciliation.
-    if (authGen.known && authMax === 0 && isEstablishedWatcher && !allowBaselineInit) {
+    // B12-24 & B15-36: Distinguish an empty/all-expired generation inventory for an established watcher
+    // from an initial bootstrap! For a restored v1 snapshot with a genuinely empty pre-v2 generation
+    // inventory (effectiveFloor === 0 && authExpiredCount === 0), require explicit `reconcile_v1_migration=true`
+    // (which preserves & delivers unseen deltas!) rather than forcing a baseline reset that absorbs them.
+    const verifiedReconciledV1 = (
+      reconcileV1Migration
+      && restoredFromV1
+      && Boolean(state.version)
+      && authGen.known
+      && effectiveFloor === 0
+      && authExpiredCount === 0
+    );
+    if (authGen.known && authMax === 0 && isEstablishedWatcher && !allowBaselineInit && !verifiedReconciledV1) {
+      const deltaNote = (unseenCommentIds.length > 0 || unseenMetadataChanged)
+        ? ` Unseen local v1 deltas detected (comments=${JSON.stringify(unseenCommentIds)}, metadataChanged=${unseenMetadataChanged}).`
+        : '';
+      const guidance = (restoredFromV1 && effectiveFloor === 0 && authExpiredCount === 0)
+        ? 'Re-run with reconcile_v1_migration=true to preserve and deliver unseen v1 deltas, or initialize_baseline=true to reset and absorb them after verifying Feishu.'
+        : 'Re-run with initialize_baseline=true after verifying Feishu.';
       throw new Error(
         `Authoritative generation inventory is empty or all-expired (expiredCount=${authExpiredCount}, restoredGeneration=${restoredGen}) ` +
-        `for an established watcher; refusing automatic delivery without a verified authoritative generation floor. ` +
-        `Re-run with initialize_baseline=true after verifying Feishu.`
+        `for an established watcher; refusing automatic delivery without a verified authoritative generation floor.${deltaNote} ${guidance}`
       );
     }
     if (authGen.known && effectiveFloor > 0) {
@@ -642,19 +674,23 @@ function makeSender(issueTitle, sendImpl = sendMessage) {
   );
 }
 
-async function runPrepare({ github, context, core }) {
+async function runPrepare({ github, context, core, stateStore = null }) {
   const target = { owner: 'jenkins-infra', repo: 'repository-permissions-updater', issue_number: 5412 };
   const issue = (await github.rest.issues.get(target)).data;
   const comments = await github.paginate(github.rest.issues.listComments, { ...target, per_page: 100 });
   const file = '.upstream-watch/state.json';
-  const exists = fs.existsSync(file);
-  const state = exists ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+  const state = stateStore
+    ? stateStore.read()
+    : (fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {});
   const allowBaselineInit = context.payload.inputs?.initialize_baseline === 'true' || process.env.UPSTREAM_ALLOW_BASELINE_INIT === 'true';
+  const reconcileV1Migration = context.payload.inputs?.reconcile_v1_migration === 'true' || process.env.UPSTREAM_RECONCILE_V1_MIGRATION === 'true';
   const resolvePending = context.payload.inputs?.resolve_pending || process.env.UPSTREAM_RESOLVE_PENDING || 'none';
   const legacyCursor = context.payload.inputs?.legacy_cursor || process.env.UPSTREAM_LEGACY_CURSOR || '';
   const matchedKey = String(process.env.UPSTREAM_CACHE_MATCHED_KEY || '');
   const restoredFromV1 = matchedKey.startsWith('upstream-5412-v1-');
-  const save = () => writeFileAtomic(file, JSON.stringify(state));
+  const save = stateStore
+    ? () => stateStore.write(state)
+    : () => writeFileAtomic(file, JSON.stringify(state));
 
   if (context.payload.inputs?.test_connection === 'true') {
     const send = makeSender(issue.title);
@@ -671,6 +707,7 @@ async function runPrepare({ github, context, core }) {
   const authoritativeGeneration = await queryAuthoritativeMaxGeneration({ github, context });
   const result = prepareNextDelivery(state, issue, comments, save, {
     allowBaselineInit,
+    reconcileV1Migration,
     resolvePending,
     legacyCursor,
     restoredFromV1,

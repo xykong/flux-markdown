@@ -592,15 +592,34 @@ exit 99
             fault_dir = tmp / 'pyfault'
             fault_dir.mkdir()
             (fault_dir / 'sitecustomize.py').write_text(
-                'import os\n'
-                '_orig_replace = os.replace\n'
-                '_seen = 0\n'
-                'def _fault_replace(src, dst):\n'
-                '    global _seen\n'
-                '    if str(dst).endswith("flux-markdown-official.rb"):\n'
-                '        raise OSError("injected second replace failure")\n'
-                '    return _orig_replace(src, dst)\n'
-                'os.replace = _fault_replace\n',
+                'import ctypes\n'
+                '_orig_cdll = ctypes.CDLL\n'
+                'class _Swap:\n'
+                '    def __init__(self, fn):\n'
+                '        self._fn = fn\n'
+                '    @property\n'
+                '    def argtypes(self): return self._fn.argtypes\n'
+                '    @argtypes.setter\n'
+                '    def argtypes(self, v): self._fn.argtypes = v\n'
+                '    @property\n'
+                '    def restype(self): return self._fn.restype\n'
+                '    @restype.setter\n'
+                '    def restype(self, v): self._fn.restype = v\n'
+                '    def __call__(self, fd1, p1, fd2, p2, flags):\n'
+                '        if b"flux-markdown-official.rb" in (p1 or b"") or b"flux-markdown-official.rb" in (p2 or b""):\n'
+                '            return -1\n'
+                '        return self._fn(fd1, p1, fd2, p2, flags)\n'
+                'class _WrapLib:\n'
+                '    def __init__(self, inner):\n'
+                '        self._inner = inner\n'
+                '        self._swap = None\n'
+                '    def __getattr__(self, name):\n'
+                '        if name == "renameatx_np":\n'
+                '            if self._swap is None:\n'
+                '                self._swap = _Swap(getattr(self._inner, name))\n'
+                '            return self._swap\n'
+                '        return getattr(self._inner, name)\n'
+                'ctypes.CDLL = lambda *a, **kw: _WrapLib(_orig_cdll(*a, **kw))\n',
                 encoding='utf-8',
             )
             r_fail = subprocess.run(
@@ -609,8 +628,8 @@ exit 99
                 env=clean_git_env(env, PYTHONPATH=str(fault_dir)),
                 capture_output=True, text=True
             )
-            self.assertNotEqual(r_fail.returncode, 0)
-            self.assertEqual((tap / 'Casks/flux-markdown.rb').read_text(), orig_tap_before_fail, 'Tap cask must roll back when official replace fails')
+            self.assertEqual(r_fail.returncode, 1, f'Expected failure exit 1 on official swap fault, got {r_fail.returncode}: {r_fail.stdout}\n{r_fail.stderr}')
+            self.assertEqual((tap / 'Casks/flux-markdown.rb').read_text(), orig_tap_before_fail, 'Tap cask must roll back when official swap fails')
             self.assertEqual((tap / 'Drafts/flux-markdown-official.rb').read_text(), orig_off_before_fail)
 
             # P2-10: If a hard crash left ONLY tap cask matching target 1.2.4 (and official untouched),
@@ -946,13 +965,39 @@ exit 99
 
         # P3-25: Real native probe focus-loss message classifies as blocked-environment!
         import re
-        m = re.search(r"python3 - \"\$ISSUE64_RUN\" \"\$ISSUE64_NATIVE_STATUS\" <<'PYNATIVE'\n(.*?)\nPYNATIVE", math_sh, re.S)
+        m = re.search(r"python3 - \"\$ISSUE64_RUN\" \"\$ISSUE64_NATIVE_STATUS\" \"\$FROZEN_DIST\" <<'PYNATIVE'\n(.*?)\nPYNATIVE", math_sh, re.S)
         self.assertIsNotNone(m)
         with tempfile.TemporaryDirectory(prefix='flux-focus-') as d:
-            run_dir = Path(d)
+            tmp_focus = Path(d)
+            repo_dir = tmp_focus / 'repo'
+            repo_dir.mkdir()
+            git_env = clean_git_env()
+            subprocess.run(['git', 'init', '-b', 'master'], cwd=repo_dir, env=git_env, check=True, capture_output=True)
+            subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=repo_dir, env=git_env, check=True)
+            subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=repo_dir, env=git_env, check=True)
+            (repo_dir / 'README.md').write_text('hi\n', encoding='utf-8')
+            subprocess.run(['git', 'add', '.'], cwd=repo_dir, env=git_env, check=True)
+            subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo_dir, env=git_env, check=True, capture_output=True)
+            head_oid = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=repo_dir, env=git_env, text=True).strip()
+            status_sha = hashlib.sha256(subprocess.check_output(['git', 'status', '--porcelain', '-z'], cwd=repo_dir, env=git_env)).hexdigest()
+            frozen_dist = tmp_focus / 'dist'
+            frozen_dist.mkdir()
+            (frozen_dist / 'index.html').write_text('<html></html>', encoding='utf-8')
+            dist_tree = hashlib.sha256(json.dumps({'index.html': hashlib.sha256(b'<html></html>').hexdigest()}, sort_keys=True).encode('utf-8')).hexdigest()
+            run_dir = tmp_focus / 'run'
+            run_dir.mkdir()
+            (run_dir / 'start-pin.json').write_text(json.dumps({
+                'startCommit': head_oid,
+                'startStatusSha256': status_sha,
+                'validationSourceHashes': {},
+            }), encoding='utf-8')
+            (run_dir / 'frozen-dist-pin.json').write_text(json.dumps({'treeDigest': dist_tree}), encoding='utf-8')
             (run_dir / 'report.json').write_text(json.dumps({'nativeInteractiveSuite': 'pending'}), encoding='utf-8')
             (run_dir / 'native-suite.log').write_text('Error: Foreground WebKit document did not receive focus\n', encoding='utf-8')
-            r = subprocess.run([sys.executable, '-c', m.group(1), str(run_dir), 'failed'], capture_output=True, text=True)
+            r = subprocess.run(
+                [sys.executable, '-c', m.group(1), str(run_dir), 'failed', str(frozen_dist)],
+                cwd=repo_dir, env=git_env, capture_output=True, text=True,
+            )
             self.assertEqual(r.returncode, 0, r.stderr)
             report = json.loads((run_dir / 'report.json').read_text(encoding='utf-8'))
             self.assertEqual(report['nativeInteractiveSuite'], 'blocked-environment')

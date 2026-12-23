@@ -1,4 +1,6 @@
 """Insert an already-rendered item as data, without interpreting its contents."""
+from __future__ import annotations
+
 import argparse
 import os
 from pathlib import Path
@@ -184,6 +186,42 @@ def _extract_item_blocks(xml_text: str):
     skeleton = ''.join(parts)
     skeleton = re.sub(r'(?:[ \t]*\r?\n)+', '\n', skeleton).strip()
     return skeleton, items
+
+
+def validate_historical_item_build(node: ET.Element, idx: int) -> int | None:
+    """Shared strict historical appcast <item> build validator (B14-05, B15-12):
+    Enumerates ALL direct <sparkle:version> elements and <enclosure> attributes, rejects duplicate
+    <sparkle:version> elements, nested child markup, unexpected attributes, non-decimal values, or
+    conflicting builds across elements/attributes."""
+    ns = {'s': SPARKLE}
+    sparkle_ver_attr = f'{{{SPARKLE}}}version'
+    enclosures = node.findall('enclosure')
+    if len(enclosures) > 1:
+        raise ValueError(f'Historical appcast item #{idx} contains multiple <enclosure> elements ({len(enclosures)})')
+    ver_elems = node.findall('s:version', namespaces=ns)
+    if len(ver_elems) > 1:
+        raise ValueError(f'Historical appcast item #{idx} contains duplicate <sparkle:version> elements ({len(ver_elems)})')
+    raw_candidates = []
+    for ve in ver_elems:
+        if list(ve):
+            raise ValueError(f'Historical appcast item #{idx} <sparkle:version> contains nested XML children')
+        if ve.attrib:
+            raise ValueError(f'Historical appcast item #{idx} <sparkle:version> contains unexpected attributes: {sorted(ve.attrib.keys())!r}')
+        raw_candidates.append(ve.text or '')
+    for enc in enclosures:
+        if sparkle_ver_attr in enc.attrib:
+            raw_candidates.append(enc.attrib[sparkle_ver_attr])
+    if not raw_candidates:
+        return None
+    parsed = set()
+    for raw_val in raw_candidates:
+        trimmed = raw_val.strip()
+        if not re.fullmatch(r'[0-9]+', trimmed):
+            raise ValueError(f'Historical appcast item #{idx} has invalid sparkle:version ({raw_val!r})')
+        parsed.add(int(trimmed))
+    if len(parsed) != 1:
+        raise ValueError(f'Historical appcast item #{idx} has conflicting sparkle:version values ({raw_candidates!r})')
+    return next(iter(parsed))
 
 
 def validate_managed_item_element(node: ET.Element, target_version: str) -> None:

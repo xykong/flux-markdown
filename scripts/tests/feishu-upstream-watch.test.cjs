@@ -783,3 +783,134 @@ test('B14-06: initialize_baseline=true combined with resolve_pending=retry on st
   assert.equal(autoNext.status, 'up-to-date');
   assert.deepEqual(sent, []);
 });
+
+test('B15-36: runPrepare with pristine v1 fixtures enforces authoritativeGeneration and supports reconciled v1 migration preserving unseen comments', async () => {
+  const { runPrepare } = require('../feishu-upstream-watch.cjs');
+  const issue = {
+    title: 'Hosting request',
+    state: 'open',
+    state_reason: null,
+    labels: [{ name: 'hosting-request' }],
+    html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412',
+  };
+  const newComment = {
+    id: 9,
+    user: { login: 'maintainer' },
+    body: 'Please verify new comment 9',
+    updated_at: '2026-11-15T10:00:00Z',
+    html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-9',
+  };
+
+  function makePristineV1() {
+    return {
+      version: 1,
+      metadata: JSON.stringify([issue.title, issue.state, issue.state_reason, ['hosting-request']]),
+      comments: {},
+    };
+  }
+
+  function makeHarness({ artifacts = [], comments = [newComment], initialState, inputs = {}, failArtifacts = false }) {
+    let stored = structuredClone(initialState);
+    const outputs = {};
+    const logs = [];
+    const github = {
+      rest: {
+        issues: {
+          get: async () => ({ data: issue }),
+          listComments: () => {},
+        },
+        actions: {
+          listArtifactsForRepo: async () => {
+            if (failArtifacts) throw new Error('API 503 unavailable');
+            return { data: { artifacts } };
+          },
+        },
+      },
+      paginate: async (fn) => {
+        if (fn === github.rest.issues.listComments) return comments;
+        if (fn === github.rest.actions.listArtifactsForRepo) {
+          if (failArtifacts) throw new Error('API 503 unavailable');
+          return artifacts;
+        }
+        return [];
+      },
+    };
+    const context = { repo: { owner: 'xykong', repo: 'flux-markdown' }, payload: { inputs } };
+    const core = {
+      setOutput: (k, v) => { outputs[k] = v; },
+      info: (m) => logs.push(m),
+      warning: (m) => logs.push(m),
+    };
+    const stateStore = {
+      read: () => structuredClone(stored),
+      write: (next) => { stored = structuredClone(next); },
+      get: () => stored,
+    };
+    return { github, context, core, stateStore, outputs, logs };
+  }
+
+  const prevMatched = process.env.UPSTREAM_CACHE_MATCHED_KEY;
+  process.env.UPSTREAM_CACHE_MATCHED_KEY = 'upstream-5412-v1-abc';
+  try {
+    // 1. Pristine v1 + empty generation inventory WITHOUT explicit flag -> refuses automatic delivery AND surfaces unseen comment ID 9!
+    const hEmpty = makeHarness({ artifacts: [], initialState: makePristineV1(), inputs: {} });
+    await assert.rejects(
+      () => runPrepare(hEmpty),
+      (err) => {
+        assert.match(err.message, /Unseen local v1 deltas detected \(comments=\[9\]/i);
+        assert.match(err.message, /reconcile_v1_migration=true/i);
+        return true;
+      }
+    );
+
+    // 2. Pristine v1 + unavailable inventory -> refuses even WITH reconcile_v1_migration=true!
+    const hUnavail = makeHarness({ failArtifacts: true, initialState: makePristineV1(), inputs: { reconcile_v1_migration: 'true' } });
+    await assert.rejects(() => runPrepare(hUnavail), /Cannot establish authoritative latest cursor generation/i);
+
+    // 3. Pristine v1 + positive generation floor -> refuses even WITH reconcile_v1_migration=true (never bypasses v2 floor)!
+    const hFloor = makeHarness({
+      artifacts: [{ name: 'upstream-5412-gen-3-committed-100-1', expired: false }],
+      initialState: makePristineV1(),
+      inputs: { reconcile_v1_migration: 'true' },
+    });
+    await assert.rejects(() => runPrepare(hFloor), /behind authoritative latest generation \(3\)/i);
+
+    // 4. Pristine v1 + genuinely empty inventory + explicit reconcile_v1_migration=true -> preserves & queues unseen comment 9!
+    const hMigNew = makeHarness({
+      artifacts: [],
+      comments: [newComment],
+      initialState: makePristineV1(),
+      inputs: { reconcile_v1_migration: 'true' },
+    });
+    const resNew = await runPrepare(hMigNew);
+    assert.equal(resNew.status, 'pending-prepared');
+    assert.equal(resNew.hasPending, true);
+    assert.equal(resNew.url, newComment.html_url);
+    assert.equal(hMigNew.outputs.has_pending, 'true');
+    assert.equal(hMigNew.outputs.generation, '1');
+    assert.equal(hMigNew.stateStore.get().pending.url, newComment.html_url);
+
+    // 5. Independent pristine v1 + no new comments + explicit reconcile_v1_migration=true -> checkpoints clean migrated-v1!
+    const hMigClean = makeHarness({
+      artifacts: [],
+      comments: [],
+      initialState: makePristineV1(),
+      inputs: { reconcile_v1_migration: 'true' },
+    });
+    const resClean = await runPrepare(hMigClean);
+    assert.equal(resClean.status, 'migrated-v1');
+    assert.equal(resClean.hasPending, false);
+    assert.equal(hMigClean.outputs.generation, '1');
+
+    // 6. Combining reconcile_v1_migration=true with initialize_baseline=true -> rejected!
+    const hCombo = makeHarness({
+      artifacts: [],
+      initialState: makePristineV1(),
+      inputs: { reconcile_v1_migration: 'true', initialize_baseline: 'true' },
+    });
+    await assert.rejects(() => runPrepare(hCombo), /Refusing to combine reconcile_v1_migration=true with initialize_baseline=true/i);
+  } finally {
+    if (prevMatched === undefined) delete process.env.UPSTREAM_CACHE_MATCHED_KEY;
+    else process.env.UPSTREAM_CACHE_MATCHED_KEY = prevMatched;
+  }
+});

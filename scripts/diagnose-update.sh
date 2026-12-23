@@ -99,45 +99,81 @@ packaging_failed=0
 PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
 PGREP_BIN="${FLUX_PGREP_BIN:-/usr/bin/pgrep}"
 
-# B14-15: Bound EVERY ps/pgrep invocation with a CLOCK_MONOTONIC deadline so slow or hung
-# process-inspection queries can never exceed capture or cleanup budgets.
+# B14-15 & B15-25: Bound EVERY ps/pgrep invocation with ONE shared CLOCK_MONOTONIC deadline,
+# own process group (setpgid), non-blocking pipe drain (select + sysread) with a 64 KiB cap,
+# and group SIGKILL on expiry so inherited stdout holders or large outputs can NEVER stall!
 bounded_ps_field() {
   local pid=$1 field=$2 budget_ms=${3:-400}
   [ -n "$pid" ] || return 0
-  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
     my ($ps_bin, $pid, $field, $budget_ms) = @ARGV;
     $budget_ms = 400 unless defined $budget_ms && $budget_ms =~ /^\d+$/ && $budget_ms > 0;
     my $cpid;
-    $SIG{TERM} = sub { kill("KILL", $cpid) if defined $cpid; exit 143; };
-    $SIG{INT}  = sub { kill("KILL", $cpid) if defined $cpid; exit 130; };
+    my $kill_grp = sub {
+      return unless defined $cpid;
+      kill("KILL", -$cpid);
+      kill("KILL", $cpid);
+    };
+    $SIG{TERM} = sub { $kill_grp->(); exit 143; };
+    $SIG{INT}  = sub { $kill_grp->(); exit 130; };
     pipe(my $r, my $w) or exit 0;
     $cpid = fork();
     if (!defined $cpid) { close($r); close($w); exit 0; }
     if ($cpid == 0) {
       close($r);
+      POSIX::setpgid(0, 0);
       open(STDOUT, ">&", $w) or exit 127;
       open(STDERR, ">", "/dev/null");
       exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "${field}=");
       exit 127;
     }
     close($w);
+    POSIX::setpgid($cpid, $cpid);
+    my $flags = fcntl($r, F_GETFL, 0);
+    fcntl($r, F_SETFL, $flags | O_NONBLOCK) if defined $flags;
     my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
-    my $reaped = 0;
-    while (1) {
-      my $wp = waitpid($cpid, WNOHANG);
-      if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
-      last if clock_gettime(CLOCK_MONOTONIC) >= $dl;
-      sleep 0.01;
+    my ($reaped, $eof, $status, $out, $max_bytes) = (0, 0, 0, "", 65536);
+    while (!$reaped || !$eof) {
+      my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
+      last if $rem <= 0;
+      if (!$eof) {
+        my $rin = "";
+        vec($rin, fileno($r), 1) = 1;
+        my $sl = $rem < 0.02 ? $rem : 0.02;
+        if (select($rin, undef, undef, $sl) > 0) {
+          my $buf = "";
+          my $n = sysread($r, $buf, 4096);
+          if (!defined $n) {
+            if ($! != EAGAIN && $! != EINTR) { $eof = 1; }
+          } elsif ($n == 0) {
+            $eof = 1;
+          } else {
+            my $room = $max_bytes - length($out);
+            $out .= substr($buf, 0, $room) if $room > 0;
+            if (length($out) >= $max_bytes) { last; }
+          }
+        }
+      } else {
+        my $sl = $rem < 0.01 ? $rem : 0.01;
+        sleep($sl) if $sl > 0;
+      }
+      if (!$reaped) {
+        my $wp = waitpid($cpid, WNOHANG);
+        if ($wp == $cpid) { $status = $?; $reaped = 1; }
+        elsif ($wp < 0) { $status = 1 << 8; $reaped = 1; }
+      }
     }
-    if (!$reaped) {
-      kill("KILL", $cpid);
-      waitpid($cpid, 0);
+    if (!$reaped || !$eof) {
+      $kill_grp->();
       close($r);
+      my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
+      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+        my $wp = waitpid($cpid, WNOHANG);
+        if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+        sleep 0.01;
+      }
       exit 0;
     }
-    my $status = $?;
-    local $/;
-    my $out = <$r> // "";
     close($r);
     exit 0 if $status != 0;
     if ($field eq "lstart") {
@@ -154,40 +190,75 @@ bounded_ps_field() {
 bounded_pgrep_children() {
   local ppid=$1 budget_ms=${2:-400}
   [ -n "$ppid" ] || return 0
-  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
     my ($pgrep_bin, $ppid, $budget_ms) = @ARGV;
     $budget_ms = 400 unless defined $budget_ms && $budget_ms =~ /^\d+$/ && $budget_ms > 0;
     my $cpid;
-    $SIG{TERM} = sub { kill("KILL", $cpid) if defined $cpid; exit 143; };
-    $SIG{INT}  = sub { kill("KILL", $cpid) if defined $cpid; exit 130; };
+    my $kill_grp = sub {
+      return unless defined $cpid;
+      kill("KILL", -$cpid);
+      kill("KILL", $cpid);
+    };
+    $SIG{TERM} = sub { $kill_grp->(); exit 143; };
+    $SIG{INT}  = sub { $kill_grp->(); exit 130; };
     pipe(my $r, my $w) or exit 0;
     $cpid = fork();
     if (!defined $cpid) { close($r); close($w); exit 0; }
     if ($cpid == 0) {
       close($r);
+      POSIX::setpgid(0, 0);
       open(STDOUT, ">&", $w) or exit 127;
       open(STDERR, ">", "/dev/null");
       exec { $pgrep_bin } ($pgrep_bin, "-P", $ppid);
       exit 127;
     }
     close($w);
+    POSIX::setpgid($cpid, $cpid);
+    my $flags = fcntl($r, F_GETFL, 0);
+    fcntl($r, F_SETFL, $flags | O_NONBLOCK) if defined $flags;
     my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
-    my $reaped = 0;
-    while (1) {
-      my $wp = waitpid($cpid, WNOHANG);
-      if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
-      last if clock_gettime(CLOCK_MONOTONIC) >= $dl;
-      sleep 0.01;
+    my ($reaped, $eof, $status, $out, $max_bytes) = (0, 0, 0, "", 65536);
+    while (!$reaped || !$eof) {
+      my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
+      last if $rem <= 0;
+      if (!$eof) {
+        my $rin = "";
+        vec($rin, fileno($r), 1) = 1;
+        my $sl = $rem < 0.02 ? $rem : 0.02;
+        if (select($rin, undef, undef, $sl) > 0) {
+          my $buf = "";
+          my $n = sysread($r, $buf, 4096);
+          if (!defined $n) {
+            if ($! != EAGAIN && $! != EINTR) { $eof = 1; }
+          } elsif ($n == 0) {
+            $eof = 1;
+          } else {
+            my $room = $max_bytes - length($out);
+            $out .= substr($buf, 0, $room) if $room > 0;
+            if (length($out) >= $max_bytes) { last; }
+          }
+        }
+      } else {
+        my $sl = $rem < 0.01 ? $rem : 0.01;
+        sleep($sl) if $sl > 0;
+      }
+      if (!$reaped) {
+        my $wp = waitpid($cpid, WNOHANG);
+        if ($wp == $cpid) { $status = $?; $reaped = 1; }
+        elsif ($wp < 0) { $status = 1 << 8; $reaped = 1; }
+      }
     }
-    if (!$reaped) {
-      kill("KILL", $cpid);
-      waitpid($cpid, 0);
+    if (!$reaped || !$eof) {
+      $kill_grp->();
       close($r);
+      my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
+      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+        my $wp = waitpid($cpid, WNOHANG);
+        if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+        sleep 0.01;
+      }
       exit 0;
     }
-    my $status = $?;
-    local $/;
-    my $out = <$r> // "";
     close($r);
     exit 0 if $status != 0;
     my @pids = ($out =~ /\b(\d+)\b/g);
@@ -263,11 +334,16 @@ wait_bounded_ms() {
     return 0
   fi
   local poll_rc=0
-  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
     my ($pid, $budget_ms, $ps_bin) = @ARGV;
     my $ps_pid;
-    $SIG{TERM} = sub { kill("KILL", $ps_pid) if defined $ps_pid; exit 143; };
-    $SIG{INT}  = sub { kill("KILL", $ps_pid) if defined $ps_pid; exit 130; };
+    my $kill_ps = sub {
+      return unless defined $ps_pid;
+      kill("KILL", -$ps_pid);
+      kill("KILL", $ps_pid);
+    };
+    $SIG{TERM} = sub { $kill_ps->(); exit 143; };
+    $SIG{INT}  = sub { $kill_ps->(); exit 130; };
     my $deadline = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
     while (kill(0, $pid)) {
       my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
@@ -278,6 +354,7 @@ wait_bounded_ms() {
         $ps_pid = fork();
         if (defined $ps_pid && $ps_pid == 0) {
           close($r);
+          POSIX::setpgid(0, 0);
           open(STDOUT, ">&", $w) or exit 127;
           open(STDERR, ">", "/dev/null");
           exec { $ps_bin } ($ps_bin, "-p", $pid, "-o", "stat=");
@@ -285,21 +362,44 @@ wait_bounded_ms() {
         }
         close($w);
         if (defined $ps_pid) {
+          POSIX::setpgid($ps_pid, $ps_pid);
+          my $fl = fcntl($r, F_GETFL, 0);
+          fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
           my $ps_dl = clock_gettime(CLOCK_MONOTONIC) + $ps_budget;
-          my $reaped = 0;
-          while (1) {
-            my $wp = waitpid($ps_pid, WNOHANG);
-            if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
-            last if clock_gettime(CLOCK_MONOTONIC) >= $ps_dl;
-            sleep 0.02;
+          my ($reaped, $eof, $out) = (0, 0, "");
+          while (!$reaped || !$eof) {
+            my $ps_rem = $ps_dl - clock_gettime(CLOCK_MONOTONIC);
+            last if $ps_rem <= 0;
+            if (!$eof) {
+              my $rin = "";
+              vec($rin, fileno($r), 1) = 1;
+              my $sl = $ps_rem < 0.02 ? $ps_rem : 0.02;
+              if (select($rin, undef, undef, $sl) > 0) {
+                my $buf = "";
+                my $n = sysread($r, $buf, 1024);
+                if (!defined $n) { if ($! != EAGAIN && $! != EINTR) { $eof = 1; } }
+                elsif ($n == 0) { $eof = 1; }
+                else { $out .= substr($buf, 0, 1024 - length($out)) if length($out) < 1024; }
+              }
+            } else {
+              sleep($ps_rem < 0.01 ? $ps_rem : 0.01);
+            }
+            if (!$reaped) {
+              my $wp = waitpid($ps_pid, WNOHANG);
+              if ($wp == $ps_pid || $wp < 0) { $reaped = 1; }
+            }
           }
-          if (!$reaped) {
-            kill("KILL", $ps_pid);
-            waitpid($ps_pid, 0);
+          if (!$reaped || !$eof) {
+            $kill_ps->();
+            my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.1;
+            while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+              my $wp = waitpid($ps_pid, WNOHANG);
+              if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
+              sleep 0.01;
+            }
           } else {
-            local $/;
-            $stat = <$r> // "";
-            $stat =~ s/\s+//g;
+            $out =~ s/\s+//g;
+            $stat = $out;
           }
         }
         $ps_pid = undef;
@@ -316,10 +416,12 @@ wait_bounded_ms() {
   active_wait_pid=$!
   wait "$active_wait_pid" || poll_rc=$?
   active_wait_pid=
-  if [ "$poll_rc" -eq 124 ]; then
+  # B15-22: ONLY fall through to blocking `wait "$pid"` when poll_rc == 0 (confirmed exit/zombie).
+  # On ANY non-zero poll exit (124, 143, 130, etc.), treat wait as inconclusive/timed-out and return!
+  if [ "$poll_rc" -ne 0 ]; then
     WAIT_TIMED_OUT=1
-    WAIT_EXIT_CODE=124
-    return 124
+    WAIT_EXIT_CODE="$poll_rc"
+    return "$poll_rc"
   fi
   local rc=0
   wait "$pid" 2>/dev/null || rc=$?
@@ -398,31 +500,70 @@ stop_tree() {
   [ "${#_TREE_NODES[@]}" -gt 0 ] || return 0
   local entry node nlstart nppid idx=0 any_alive=0 child child_lstart q_ms
   # Pass 1: SIGTERM top-down (root first, requiring ppid match on root; snapshotted descendants by lstart).
+  local root_ok=1
   for entry in "${_TREE_NODES[@]}"; do
     node="${entry%%|*}"
     local rest="${entry#*|}"
     nlstart="${rest%%|*}"
     nppid="${rest#*|}"
     if [ "$idx" -eq 0 ]; then
-      _signal_verified_node TERM "$node" "$nlstart" "$nppid" "$stop_dl_ms"
+      q_ms=$(_stop_remaining_ms "$stop_dl_ms") || { root_ok=0; break; }
+      if [ "$(pid_lstart_retry "$node" "$q_ms")" != "$nlstart" ]; then
+        [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+        root_ok=0
+        break
+      fi
+      if [ -n "$nppid" ]; then
+        q_ms=$(_stop_remaining_ms "$stop_dl_ms") || { root_ok=0; break; }
+        if [ "$(pid_ppid_retry "$node" "$q_ms")" != "$nppid" ]; then
+          [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+          root_ok=0
+          break
+        fi
+      fi
+      kill -TERM "$node" 2>/dev/null || :
     else
       _signal_verified_node TERM "$node" "$nlstart" "" "$stop_dl_ms"
     fi
     idx=$((idx + 1))
   done
+  [ "$root_ok" -eq 1 ] || return 0
   sleep 0.1
-  # Sweep any child spawned between snapshot and root SIGTERM.
+  # B15-08: Revalidate saved parent lstart (and root ppid) BEFORE enumerating children in the sweep,
+  # and require child expected_ppid == node before signaling so reused PIDs can NEVER lose unrelated children!
+  idx=0
   for entry in "${_TREE_NODES[@]}"; do
     node="${entry%%|*}"
+    local rest="${entry#*|}"
+    nlstart="${rest%%|*}"
+    nppid="${rest#*|}"
     if kill -0 "$node" 2>/dev/null; then
+      q_ms=$(_stop_remaining_ms "$stop_dl_ms") || break
+      local cur_nlstart cur_nppid
+      cur_nlstart=$(pid_lstart "$node" "$q_ms")
+      if [ -z "$cur_nlstart" ] || [ "$cur_nlstart" != "$nlstart" ]; then
+        [ -n "$cur_nlstart" ] && [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+        idx=$((idx + 1))
+        continue
+      fi
+      if [ "$idx" -eq 0 ] && [ -n "$nppid" ]; then
+        q_ms=$(_stop_remaining_ms "$stop_dl_ms") || break
+        cur_nppid=$(pid_ppid "$node" "$q_ms")
+        if [ -z "$cur_nppid" ] || [ "$cur_nppid" != "$nppid" ]; then
+          [ -n "$cur_nppid" ] && [ -n "${safe:-}" ] && [ -d "${safe:-}" ] && echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+          idx=$((idx + 1))
+          continue
+        fi
+      fi
       any_alive=1
       q_ms=$(_stop_remaining_ms "$stop_dl_ms") || break
       for child in $(bounded_pgrep_children "$node" "$q_ms"); do
         q_ms=$(_stop_remaining_ms "$stop_dl_ms") || break
         child_lstart=$(pid_lstart "$child" "$q_ms")
-        [ -n "$child_lstart" ] && _signal_verified_node KILL "$child" "$child_lstart" "" "$stop_dl_ms"
+        [ -n "$child_lstart" ] && _signal_verified_node KILL "$child" "$child_lstart" "$node" "$stop_dl_ms"
       done
     fi
+    idx=$((idx + 1))
   done
   if [ "$any_alive" -eq 1 ]; then
     idx=0
@@ -444,8 +585,151 @@ stop_tree() {
 }
 # Each capture has a bounded watchdog (default 5s, capped by remaining observation budget via
 # CAPTURE_BUDGET_SEC — B12-27) and 32 KiB output cap.
+# B15-24: Enable pipefail locally so a failing ps producer NEVER reports exit=0 through awk!
 process_snapshot() {
-  /bin/ps -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$app/Contents/" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" 'index($0,app) || index($0,cache)'
+  (
+    set -o pipefail
+    "${PS_BIN:-/bin/ps}" -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$app/Contents/" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" 'index($0,app) || index($0,cache)'
+  )
+}
+# B15-21: Parent-owned supervisor for open-ended background collectors (e.g. `log stream`) with an
+# explicit stop-file channel AND an independent monotonic lifetime ceiling so even an initial
+# identity-query outage can never leave a runaway collector behind.
+start_supervised_stream() {
+  local stop_file=$1 max_life_sec=$2 out_file=$3
+  shift 3
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+    my ($stop_file, $max_life, $out_file, @cmd) = @ARGV;
+    $max_life = 120 unless defined $max_life && $max_life =~ /^\d+$/ && $max_life > 0;
+    my $orig_ppid = getppid();
+    my $stop_req = 0;
+    $SIG{TERM} = sub { $stop_req = 1; };
+    $SIG{INT}  = sub { $stop_req = 1; };
+    $SIG{HUP}  = sub { $stop_req = 1; };
+    my $cpid = fork();
+    exit 1 unless defined $cpid;
+    if ($cpid == 0) {
+      POSIX::setpgid(0, 0);
+      open(STDOUT, ">", $out_file) or exit 127;
+      open(STDERR, ">&STDOUT") or exit 127;
+      exec { $cmd[0] } @cmd;
+      exit 127;
+    }
+    POSIX::setpgid($cpid, $cpid);
+    my $dl = clock_gettime(CLOCK_MONOTONIC) + $max_life;
+    my ($reaped, $st) = (0, 0);
+    while (!$reaped) {
+      my $wp = waitpid($cpid, WNOHANG);
+      if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
+      if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
+      if ($stop_req || -e $stop_file || getppid() != $orig_ppid || clock_gettime(CLOCK_MONOTONIC) >= $dl) { last; }
+      sleep 0.05;
+    }
+    if (!$reaped) {
+      kill("TERM", -$cpid); kill("TERM", $cpid);
+      my $td = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
+        my $wp = waitpid($cpid, WNOHANG);
+        if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+        sleep 0.05;
+      }
+      if (!$reaped || kill(0, -$cpid)) {
+        kill("KILL", -$cpid); kill("KILL", $cpid);
+        my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.5;
+        while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+          my $wp = waitpid($cpid, WNOHANG);
+          if ($wp == $cpid || $wp < 0) { $st = $?; $reaped = 1; last; }
+          sleep 0.05;
+        }
+      }
+      exit 0;
+    }
+    exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
+  ' -- "$stop_file" "$max_life_sec" "$out_file" "$@" &
+}
+# B15-26: Run a packaging/verification step under ONE shared monotonic deadline, killing its
+# entire process group on expiry so finalization never hangs with INT/TERM ignored!
+run_packaging_step_bounded() {
+  local dl_ms=$1
+  shift
+  local rem_ms=$(( dl_ms - $(mono_now_ms) ))
+  [ "$rem_ms" -gt 0 ] || return 124
+  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+    my ($budget_ms, @cmd) = @ARGV;
+    my $cpid = fork();
+    exit 1 unless defined $cpid;
+    if ($cpid == 0) {
+      POSIX::setpgid(0, 0);
+      open(STDOUT, ">", "/dev/null");
+      open(STDERR, ">", "/dev/null");
+      exec { $cmd[0] } @cmd;
+      exit 127;
+    }
+    POSIX::setpgid($cpid, $cpid);
+    my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
+    my ($reaped, $st) = (0, 0);
+    while (1) {
+      my $wp = waitpid($cpid, WNOHANG);
+      if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
+      if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
+      last if clock_gettime(CLOCK_MONOTONIC) >= $dl;
+      sleep 0.02;
+    }
+    if (!$reaped) {
+      kill("TERM", -$cpid); kill("TERM", $cpid);
+      my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
+        my $wp = waitpid($cpid, WNOHANG);
+        if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+        sleep 0.02;
+      }
+      if (!$reaped || kill(0, -$cpid)) {
+        kill("KILL", -$cpid); kill("KILL", $cpid);
+        my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+        while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+          my $wp = waitpid($cpid, WNOHANG);
+          if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+          sleep 0.02;
+        }
+      }
+      exit 124;
+    }
+    exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
+  ' -- "$rem_ms" "$@"
+}
+# B15-20: Reusable bounded drain for retained timed-out captures (used in baseline subshell,
+# pre-archive finalization, AND post-archive finalization writing survivors outside frozen members).
+drain_unresolved_captures() {
+  local checks_log="${1:-$safe/checks.txt}"
+  local session_log="${2:-$safe/session.txt}"
+  if [ "${#unresolved_captures[@]}" -eq 0 ]; then
+    return 0
+  fi
+  local urec upid ustart uppid ulabel urest
+  for urec in "${unresolved_captures[@]}"; do
+    upid="${urec%%|*}"
+    urest="${urec#*|}"
+    ustart="${urest%%|*}"
+    urest="${urest#*|}"
+    uppid="${urest%%|*}"
+    ulabel="${urest#*|}"
+    [ -n "$upid" ] || continue
+    if kill -0 "$upid" 2>/dev/null; then
+      if [ -n "$ustart" ]; then
+        stop_tree "$upid" "$ustart" "$uppid" 1500
+        wait_bounded "$upid" 10 || :
+      else
+        wait_bounded "$upid" 5 || :
+      fi
+      if [ "$WAIT_TIMED_OUT" -eq 1 ] || kill -0 "$upid" 2>/dev/null; then
+        printf '%s cleanupSurvivor=true\n' "$ulabel" >> "$checks_log"
+        [ -n "$session_log" ] && echo 'unresolvedCaptureSurvivor=true' >> "$session_log"
+      fi
+    else
+      wait "$upid" 2>/dev/null || :
+    fi
+  done
+  unresolved_captures=()
 }
 capture() {
   if [ "${IN_BASELINE:-0}" = 1 ] && [ -f "$raw/baseline.stop" ]; then
@@ -486,11 +770,17 @@ capture() {
     rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
     wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1500 ))
     wait_bounded_ms "$pid" "$wait_ms" || :
+    local completed_ms
+    completed_ms=$(mono_now_ms)
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       status=124
       : > "$raw/$label.timeout"
       # B14-16: Retain timed-out capture identity for final cleanup instead of forgetting it!
       unresolved_captures+=("${pid}|${pid_start}|${self_pid}|${label}")
+    elif [ "$completed_ms" -gt "$cap_deadline_ms" ]; then
+      # B15-23: Completion past original monotonic deadline is ALWAYS marked timed out!
+      status=124
+      : > "$raw/$label.timeout"
     else
       status="$WAIT_EXIT_CODE"
     fi
@@ -561,10 +851,15 @@ capture_stdout_only() {
     rem_ms=$(( cap_deadline_ms - $(mono_now_ms) ))
     wait_ms=$(( (rem_ms > 0 ? rem_ms : 0) + 1500 ))
     wait_bounded_ms "$pid" "$wait_ms" || :
+    local completed_ms
+    completed_ms=$(mono_now_ms)
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       status=124
       : > "$raw/$label.timeout"
       unresolved_captures+=("${pid}|${pid_start}|${self_pid}|${label}")
+    elif [ "$completed_ms" -gt "$cap_deadline_ms" ]; then
+      status=124
+      : > "$raw/$label.timeout"
     else
       status="$WAIT_EXIT_CODE"
     fi
@@ -606,7 +901,8 @@ metadata() {
   done
 }
 baseline() {
-  trap - INT TERM EXIT
+  trap 'drain_unresolved_captures "$raw/baseline-survivors.txt" ""' EXIT
+  trap 'drain_unresolved_captures "$raw/baseline-survivors.txt" ""; exit 143' INT TERM
   IN_BASELINE=1
   local framework="$app/Contents/Frameworks/Sparkle.framework" component i=0
   capture system /usr/bin/sw_vers
@@ -643,6 +939,7 @@ baseline() {
   else
     echo 'recentCrashMetadataRecords=unavailable' >> "$safe/environment.txt"
   fi
+  drain_unresolved_captures "$safe/checks.txt" "$safe/session.txt"
   : > "$raw/baseline.complete"
 }
 artifacts_and_crashes() {
@@ -716,36 +1013,14 @@ finalize() {
     fi
   fi
   active_guard_pid=; active_guard_lstart=
-  # B14-16: Retry identity-verified cleanup on every previously timed-out capture that was still alive!
-  if [ "${#unresolved_captures[@]}" -gt 0 ]; then
-    local urec upid ustart uppid ulabel urest
-    for urec in "${unresolved_captures[@]}"; do
-      upid="${urec%%|*}"
-      urest="${urec#*|}"
-      ustart="${urest%%|*}"
-      urest="${urest#*|}"
-      uppid="${urest%%|*}"
-      ulabel="${urest#*|}"
-      [ -n "$upid" ] || continue
-      if kill -0 "$upid" 2>/dev/null; then
-        if [ -n "$ustart" ]; then
-          stop_tree "$upid" "$ustart" "$uppid" 1500
-          wait_bounded "$upid" 10 || :
-        else
-          wait_bounded "$upid" 5 || :
-        fi
-        if [ "$WAIT_TIMED_OUT" -eq 1 ] || kill -0 "$upid" 2>/dev/null; then
-          printf '%s cleanupSurvivor=true\n' "$ulabel" >> "$safe/checks.txt"
-          echo 'unresolvedCaptureSurvivor=true' >> "$safe/session.txt"
-        fi
-      else
-        wait "$upid" 2>/dev/null || :
-      fi
-    done
-    unresolved_captures=()
-  fi
+  # B14-16 & B15-20: Drain retained timed-out captures before final collection!
+  drain_unresolved_captures "$safe/checks.txt" "$safe/session.txt"
   if [ -n "$stream_pid" ] && [ "$stream_dead" = 0 ]; then
-    stop_tree "$stream_pid" "$stream_lstart" "$$"
+    # B15-21: Signal stop-file channel FIRST so open-ended stream exits even if initial lstart was empty!
+    : > "$raw/stream.stop"
+    if [ -n "$stream_lstart" ]; then
+      stop_tree "$stream_pid" "$stream_lstart" "$$"
+    fi
     wait_bounded "$stream_pid" 15 || :
     # Separate true cleanup timeout from intentional SIGKILL/SIGTERM exit codes (B8-12).
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
@@ -872,8 +1147,10 @@ JXA_VALID
       /bin/cp "$raw/incident-summary.validated.json" "$safe/incidents.json"
     fi
   fi
-  capture final-integrity /usr/bin/codesign --verify --deep --strict "$app"
-  capture final-processes process_snapshot
+  capture final-integrity /usr/bin/codesign --verify --deep --strict "$app" || :
+  capture final-processes process_snapshot || :
+  # B15-20: Drain ANY timed-out captures from final collection BEFORE freezing shareable/!
+  drain_unresolved_captures "$safe/checks.txt" "$safe/session.txt"
   allowed=","
   if [ -f "$raw/pids.txt" ]; then allowed=",$(/usr/bin/sort -un "$raw/pids.txt" | /usr/bin/tr '\n' ',')"; fi
   summarize "$raw/events.log" "$allowed" "$app" > "$safe/events.txt"
@@ -890,18 +1167,28 @@ Only attach shareable.zip. Raw evidence requires a separate deliberate review/ex
 NOTE
   # Explicitly label the private evidence directory; it is never in the zip.
   printf 'PRIVATE RAW DATA — do not attach by default. May contain paths, URLs and unrelated activity.\n' > "$raw/README.txt"
-  # Unfinished checks are visible as missing completions; stream readiness never implies system-log access.
-  # Write to a temp archive, verify integrity, then atomically replace; propagate failure exit status (B7-31).
+  # B15-26: Supervise BOTH ditto creation AND unzip -tq verification under ONE shared monotonic deadline!
   local zip_tmp="$output/shareable.zip.tmp"
+  local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
+  local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
+  local pkg_stage=""
   /bin/rm -f "$zip_tmp"
-  if /usr/bin/ditto --norsrc --noextattr -c -k --keepParent "$safe" "$zip_tmp" \
-     && /usr/bin/unzip -tq "$zip_tmp" >/dev/null 2>&1 \
-     && /bin/mv -f "$zip_tmp" "$output/shareable.zip"; then
+  if ! run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_DITTO_BIN:-/usr/bin/ditto}" --norsrc --noextattr -c -k --keepParent "$safe" "$zip_tmp"; then
+    pkg_stage="create-zip"
+  elif ! run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -tq "$zip_tmp"; then
+    pkg_stage="verify-zip"
+  elif ! /bin/mv -f "$zip_tmp" "$output/shareable.zip"; then
+    pkg_stage="publish-zip"
+  fi
+  # B15-20: Drain any lingering captures AFTER packaging too, recording outside frozen shareable/.
+  drain_unresolved_captures "$raw/packaging-survivors.txt" ""
+  if [ -z "$pkg_stage" ]; then
     printf '\nFinished. Attach only: %s/shareable.zip\nPrivate raw evidence: %s/raw (do not attach by default)\n' "$output" "$output"
   else
     packaging_failed=1
     /bin/rm -f "$zip_tmp" "$output/shareable.zip"
-    echo "Packaging failed; safe files remain at $safe" >&2
+    printf 'packagingFailedStage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
+    echo "Packaging failed at stage '$pkg_stage'; safe files remain at $safe" >&2
   fi
 }
 on_exit() {
@@ -916,7 +1203,9 @@ trap 'stop_reason=interrupted; exit 0' INT TERM
 trap on_exit EXIT
 printf 'collector=%s\nsession=%s\nstartUTC=%s\nrequestedSeconds=%s\nlocation=%s\n' "$VERSION" "$session" "$(/bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$duration" "$([ "$app" = /Applications/FluxMarkdown.app ] && echo applications || echo other)" > "$safe/session.txt"
 predicate='subsystem == "org.sparkle-project.Sparkle" OR (subsystem == "com.markdownquicklook.app" AND category == "Updater") OR process == "Autoupdate" OR process == "Updater" OR ((process == "launchd" OR process == "amfid" OR process == "syspolicyd" OR process == "taskgated-helper" OR process == "sandboxd") AND (eventMessage CONTAINS[c] "com.xykong.Markdown" OR eventMessage CONTAINS[c] "FluxMarkdown" OR eventMessage CONTAINS[c] "Autoupdate"))'
-(ulimit -f 8192; exec /usr/bin/log stream --style compact --level debug --predicate "$predicate") > "$raw/events.log" 2>&1 & stream_pid=$!
+# B15-21: Supervise open-ended `log stream` with stop channel + independent lifetime ceiling!
+start_supervised_stream "$raw/stream.stop" "$((duration + 60))" "$raw/events.log" /bin/bash -c 'ulimit -f 8192; exec /usr/bin/log stream --style compact --level debug --predicate "$1"' _ "$predicate"
+stream_pid=$!
 stream_lstart=$(pid_lstart_retry "$stream_pid" 800)
 metadata initial
 baseline & baseline_pid=$!
@@ -959,17 +1248,23 @@ while true; do
     baseline_pid=; baseline_lstart=
   fi
   sample=$((sample+1))
-  CAPTURE_BUDGET_SEC="$rem_sec" capture "sample-$sample-processes" process_snapshot
-  # Match exact executable locations; unrelated Sparkle processes stay private.
-  /usr/bin/awk -v sample="$sample" -v app="$app" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" '
-    { line=$0; sub(/^[ ]*[0-9]+[ ]+[0-9]+[ ]+[^ ]+[ ]+/,"",line)
-      if (line == app "/Contents/MacOS/FluxMarkdown" ||
-          line == app "/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" ||
-          line == app "/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater" || (index(line,cache)==1 && line ~ /\/Updater.app\/Contents\/MacOS\/Updater$/)) {
-        print $1 >> pids
-        print "sample=" sample " pid=" $1 " ppid=" $2 " elapsed=" $3 " component=" (line ~ /Autoupdate$/ ? "installer" : line ~ /Updater$/ ? "agent" : "host")
-      }
-    }' pids="$raw/pids.txt" "$raw/sample-$sample-processes.txt" >> "$safe/processes.txt"
+  snap_rc=0
+  CAPTURE_BUDGET_SEC="$rem_sec" capture "sample-$sample-processes" process_snapshot || snap_rc=$?
+  # B15-24: Only feed verified exit=0 process snapshots into pids.txt and safe/processes.txt!
+  if [ "$snap_rc" -eq 0 ]; then
+    # Match exact executable locations; unrelated Sparkle processes stay private.
+    /usr/bin/awk -v sample="$sample" -v app="$app" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" '
+      { line=$0; sub(/^[ ]*[0-9]+[ ]+[0-9]+[ ]+[^ ]+[ ]+/,"",line)
+        if (line == app "/Contents/MacOS/FluxMarkdown" ||
+            line == app "/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" ||
+            line == app "/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater" || (index(line,cache)==1 && line ~ /\/Updater.app\/Contents\/MacOS\/Updater$/)) {
+          print $1 >> pids
+          print "sample=" sample " pid=" $1 " ppid=" $2 " elapsed=" $3 " component=" (line ~ /Autoupdate$/ ? "installer" : line ~ /Updater$/ ? "agent" : "host")
+        }
+      }' pids="$raw/pids.txt" "$raw/sample-$sample-processes.txt" >> "$safe/processes.txt"
+  else
+    printf 'sample=%s processSnapshotFailed=true exit=%s\n' "$sample" "$snap_rc" >> "$safe/processes.txt"
+  fi
   budget_exhausted=0
   for domain in gui user; do
     for job in updater progress; do

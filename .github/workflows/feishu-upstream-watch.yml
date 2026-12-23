@@ -10,7 +10,11 @@ on:
         type: boolean
         default: false
       initialize_baseline:
-        description: Explicitly initialize or reset the baseline cursor after cache eviction (must be used with resolve_pending=none)
+        description: Explicitly initialize or reset the baseline cursor after cache eviction (absorbs current state without notifying; must be used with resolve_pending=none)
+        type: boolean
+        default: false
+      reconcile_v1_migration:
+        description: Explicitly migrate a restored v1 cache snapshot when no v2 generation floor exists, preserving and delivering unseen deltas (cannot be combined with initialize_baseline=true)
         type: boolean
         default: false
       resolve_pending:
@@ -62,6 +66,7 @@ jobs:
           UPSTREAM_CACHE_HIT: ${{ steps.restore-state.outputs.cache-hit }}
           UPSTREAM_CACHE_MATCHED_KEY: ${{ steps.restore-state.outputs.cache-matched-key }}
           UPSTREAM_ALLOW_BASELINE_INIT: ${{ github.event.inputs.initialize_baseline || 'false' }}
+          UPSTREAM_RECONCILE_V1_MIGRATION: ${{ github.event.inputs.reconcile_v1_migration || 'false' }}
           UPSTREAM_RESOLVE_PENDING: ${{ github.event.inputs.resolve_pending || 'none' }}
           UPSTREAM_LEGACY_CURSOR: ${{ github.event.inputs.legacy_cursor || '' }}
         with:

@@ -3,7 +3,17 @@
 const input = JSON.parse(source);
 if (!input.modules.length) throw new Error('No dynamic mathematical modules enumerated');
 for (const file of input.modules) {
-    await import(new URL(file, document.baseURI).href);
+    try {
+        await import(new URL(file, document.baseURI).href);
+    } catch (err) {
+        const payload = JSON.stringify({
+            stage: 'module-import',
+            module: file,
+            message: String((err && err.message) || err || ''),
+        });
+        console.error('ISSUE64_IMPORT_FAILURE ' + payload);
+        throw new Error('ISSUE64_IMPORT_FAILURE ' + payload);
+    }
 }
 await window.renderMarkdown('$\\mathbb{abcdefghijklmnopqrstuvwxyz}$', {context:'app'});
 await window.waitForExportReady();
