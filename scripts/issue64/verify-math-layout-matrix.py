@@ -80,6 +80,19 @@ def validate_layout_matrix(cases: list[dict]) -> dict:
             )
         if row.get("theme") != req_t:
             raise ValueError(f"Case #{idx} rendered theme ({row.get('theme')!r}) disagrees with requestedTheme ({req_t!r})")
+        # B20-20: Validate the actual computed containing-block direction independently against uiLanguage!
+        if lang not in EXPECTED_LANGUAGES:
+            raise ValueError(f"Case #{idx} invalid uiLanguage: {lang!r}")
+        expected_dir = "rtl" if lang == "ar" else "ltr"
+        doc_dir = row.get("documentDirection")
+        if doc_dir != expected_dir:
+            raise ValueError(
+                f"Case #{idx} documentDirection ({doc_dir!r}) disagrees with expected {expected_dir!r} for uiLanguage={lang!r}"
+            )
+        if "computedDirection" in row and row.get("computedDirection") != expected_dir:
+            raise ValueError(
+                f"Case #{idx} computedDirection ({row.get('computedDirection')!r}) disagrees with expected {expected_dir!r} for uiLanguage={lang!r}"
+            )
         if row.get("formulas") != 13 or row.get("localScroll") is not True or row.get("referenceValid") is not True:
             raise ValueError(f"Case #{idx} failed layout invariants: {row!r}")
 

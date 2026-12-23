@@ -22,6 +22,29 @@ fi
 TAG="v$VERSION"
 
 resolve_canonical_release_repo
+
+# B20-03: Resolve and bind to the primary repository checkout root once so running delete_release.sh
+# from a nested subdirectory (e.g. scripts/) never misses root deletion journals or appcast.xml,
+# and running from a linked worktree cannot split recovery history across checkouts!
+REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || {
+    echo "❌ Error: delete_release.sh must be run inside a Git checkout of $TARGET_REPO." >&2
+    exit 1
+}
+if [ -z "$REPO_ROOT" ] || [ ! -d "$REPO_ROOT" ]; then
+    echo "❌ Error: Could not resolve checkout root for $TARGET_REPO." >&2
+    exit 1
+fi
+cd "$REPO_ROOT"
+GIT_DIR_ABS=$(cd "$(git rev-parse --git-dir)" && pwd -P)
+GIT_COMMON_ABS=$(cd "$(git rev-parse --git-common-dir)" && pwd -P)
+if [ "$GIT_DIR_ABS" != "$GIT_COMMON_ABS" ]; then
+    MAIN_ROOT=$(cd "$GIT_COMMON_ABS/.." && pwd -P)
+    if [ -d "$MAIN_ROOT" ] && [ -e "$MAIN_ROOT/.git" ]; then
+        echo "❌ Error: Running delete_release.sh from a linked worktree ($REPO_ROOT) could split deletion recovery journals from the primary checkout ($MAIN_ROOT). Re-run from $MAIN_ROOT." >&2
+        exit 1
+    fi
+fi
+
 verify_origin_matches_target_repo
 verify_github_repo_access
 

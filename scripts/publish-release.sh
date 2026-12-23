@@ -37,6 +37,7 @@ STAGE=preflight
 VERIFY_DIR=""
 TMP_BASELINE=""
 TMP_NOTES_PATCH=""
+TMP_APPCAST_DIGEST=""
 COMPLETED=0
 LOCK_HELD=0
 CHECKOUT_LOCK_HELD=0
@@ -188,6 +189,9 @@ cleanup() {
     fi
     if [ -n "$TMP_NOTES_PATCH" ] && [ -f "$TMP_NOTES_PATCH" ]; then
         rm -f "$TMP_NOTES_PATCH"
+    fi
+    if [ -n "$TMP_APPCAST_DIGEST" ] && [ -f "$TMP_APPCAST_DIGEST" ]; then
+        rm -f "$TMP_APPCAST_DIGEST"
     fi
     release_release_operation_lock
     LOCK_HELD=0
@@ -469,13 +473,31 @@ verify_remote_master_pushable_for_sparkle
 verify_github_repo_access
 
 ./scripts/verify-release-entitlements.sh --expected-version "$NEW_FULL_VERSION" "$DMG_PATH"
+# B20-02: Compute exact expected artifact delivery metadata from the frozen DMG and bind
+# FROZEN_APPCAST_SHA256 to the exact bytes written or matched UNDER the appcast lock during
+# generation (never re-hashing an unlocked live file after generation returns!).
+EXPECTED_DMG_LENGTH=$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).stat().st_size)' "$DMG_PATH")
+EXPECTED_BUILD_NUM=$(printf '%s' "$NEW_FULL_VERSION" | cut -d'.' -f3)
+EXPECTED_ENCLOSURE_URL="https://github.com/${TARGET_REPO}/releases/download/${TAG}/FluxMarkdown.dmg"
+EXPECTED_RELEASE_LINK="https://github.com/${TARGET_REPO}/releases/tag/${TAG}"
+TMP_APPCAST_DIGEST=$(mktemp)
 # Fail before making a release public if signing key/packaged key/tag changelog or appcast conflicts occur.
-APPCAST_REQUIRE_PACKAGED_KEY=1 APPCAST_REQUIRE_TAG_CHANGELOG=1 \
+APPCAST_REQUIRE_PACKAGED_KEY=1 APPCAST_REQUIRE_TAG_CHANGELOG=1 APPCAST_DIGEST_OUT="$TMP_APPCAST_DIGEST" \
     ./scripts/generate-appcast.sh --from-tag --require-packaged-key "$DMG_PATH"
-python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" --require-target appcast.xml "$NEW_FULL_VERSION"
-# Freeze the exact generated appcast.xml SHA-256 right after signature & baseline validation so
-# any post-preflight modification to the target item is caught before commit/push (P2-04).
-FROZEN_APPCAST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' appcast.xml)
+FROZEN_APPCAST_SHA256=$(tr -d '[:space:]' < "$TMP_APPCAST_DIGEST" 2>/dev/null || true)
+if ! [[ "$FROZEN_APPCAST_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "❌ Appcast generation did not record a verified locked SHA-256 digest ('$FROZEN_APPCAST_SHA256'); refusing publication." >&2
+    exit 1
+fi
+python3 "$SCRIPT_DIR/write-appcast-item.py" \
+    --verify-baseline "$TMP_BASELINE" \
+    --require-target \
+    --expected-sha256 "$FROZEN_APPCAST_SHA256" \
+    --expected-enclosure-url "$EXPECTED_ENCLOSURE_URL" \
+    --expected-enclosure-length "$EXPECTED_DMG_LENGTH" \
+    --expected-build "$EXPECTED_BUILD_NUM" \
+    --expected-link "$EXPECTED_RELEASE_LINK" \
+    appcast.xml "$NEW_FULL_VERSION"
 
 STAGE=github
 ASSETS=("$DMG_PATH" "$MACPORTS_TARBALL")
@@ -852,7 +874,15 @@ if [ "$CURRENT_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
     echo "❌ appcast.xml changed after preflight validation (expected $FROZEN_APPCAST_SHA256, got $CURRENT_APPCAST_SHA256); refusing commit/push." >&2
     exit 1
 fi
-python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" --require-target appcast.xml "$NEW_FULL_VERSION"
+python3 "$SCRIPT_DIR/write-appcast-item.py" \
+    --verify-baseline "$TMP_BASELINE" \
+    --require-target \
+    --expected-sha256 "$FROZEN_APPCAST_SHA256" \
+    --expected-enclosure-url "$EXPECTED_ENCLOSURE_URL" \
+    --expected-enclosure-length "$EXPECTED_DMG_LENGTH" \
+    --expected-build "$EXPECTED_BUILD_NUM" \
+    --expected-link "$EXPECTED_RELEASE_LINK" \
+    appcast.xml "$NEW_FULL_VERSION"
 # Commit only appcast.xml whether modified in worktree or already staged, rechecking pinned index
 # right before staging so a concurrent staged-only appcast edit is NEVER overwritten (B19-11).
 if ! git diff --quiet -- appcast.xml || ! git diff --cached --quiet -- appcast.xml; then

@@ -231,8 +231,12 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                 'python3 scripts/write-appcast-item.py appcast.xml 1.2.3 <<\'XML\'\n'
                 '    <item>\n'
                 '      <title>Version 1.2.3</title>\n'
+                '      <link>https://github.com/xykong/flux-markdown/releases/tag/v1.2.3</link>\n'
+                '      <pubDate>Wed, 23 Dec 2026 00:00:00 +0000</pubDate>\n'
+                '      <description><![CDATA[<p>Fix feed-only</p>]]></description>\n'
                 '      <sparkle:version>3</sparkle:version>\n'
                 '      <sparkle:shortVersionString>1.2.3</sparkle:shortVersionString>\n'
+                '      <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>\n'
                 '      <enclosure url="https://github.com/xykong/flux-markdown/releases/download/v1.2.3/FluxMarkdown.dmg" length="13" type="application/octet-stream" sparkle:edSignature="sig=="/>\n'
                 '    </item>\n'
                 'XML\n',
@@ -1676,6 +1680,9 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                 'let ctx = CGContext(consumer: consumer, mediaBox: &media, nil)!\n'
                 'ctx.beginPDFPage(nil); ctx.endPDFPage()\n'
                 'ctx.beginPDFPage(nil)\n'
+                'ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)\n'
+                'ctx.fill(CGRect(x: 255, y: h - 460, width: 220, height: 18))\n'
+                'ctx.fill(CGRect(x: 174, y: h - 498, width: 14, height: 14))\n'
                 'let annRect = CGRect(x: x0, y: h - y1Top, width: x1 - x0, height: y1Top - y0Top)\n'
                 'ctx.addDestination("eq-target" as CFString, at: CGPoint(x: 340, y: h - 445))\n'
                 'ctx.setDestination("eq-target" as CFString, for: annRect)\n'
@@ -1712,6 +1719,7 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                                     'requestedZoom': z, 'effectiveZoom': z,
                                     'requestedTheme': t, 'effectiveAppearance': t,
                                     'prefersDarkMedia': (t == 'dark'),
+                                    'documentDirection': ('rtl' if l == 'ar' else 'ltr'),
                                     'width': w / z, 'zoom': z, 'formulas': 13,
                                     'localScroll': True, 'referenceValid': True,
                                 })

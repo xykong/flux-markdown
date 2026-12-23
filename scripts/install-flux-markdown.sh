@@ -793,11 +793,12 @@ write_rollback_txn_verified() {
     local init_state="${12:-present}"
     local stage_dir="${13:-$ql_work}"
     local stage_dir_id="${14:-${work_dir_id:-}}"
+    local staged_path="${15:-${work:+$work/FluxMarkdown.app}}"
     if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
         return 1
     fi
     /usr/bin/perl -MJSON::PP -MIO::Handle -e '
-        my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id, $bp, $rp, $pp, $ep, $qw, $ql, $uid, $init_state, $sdir, $sdir_id) = @ARGV;
+        my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id, $bp, $rp, $pp, $ep, $qw, $ql, $uid, $init_state, $sdir, $sdir_id, $staged_p) = @ARGV;
         my $tmp = "$txn.tmp.$$";
         my $obj = {
             schema_version => 2,
@@ -808,6 +809,7 @@ write_rollback_txn_verified() {
             backup => $backup,
             backup_id => $bak_id,
             rollback_slot => $rb_slot,
+            staged => $staged_p,
             staged_id => $stg_id,
             stage_dir => $sdir,
             stage_dir_id => $sdir_id,
@@ -831,7 +833,7 @@ write_rollback_txn_verified() {
         $rb =~ s/\r?\n\z// if defined $rb;
         die "txn readback mismatch\n" unless defined($rb) && $rb eq $json;
     ' -- "$txn_file" "$target" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
-         "$bundle_p" "$rereg_p" "$ql_prefs_p" "$ql_elec_p" "$ql_work" "$ql_ledger" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" 2>/dev/null
+         "$bundle_p" "$rereg_p" "$ql_prefs_p" "$ql_elec_p" "$ql_work" "$ql_ledger" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" 2>/dev/null
 }
 
 # B14-10, B15-02, B15-11, B16-03, B17-03, B17-04, B17-05, B17-17: Reconcile any interrupted forward-placement
@@ -871,6 +873,7 @@ function run(argv) {
     var stagedPath = (typeof j.staged === 'string') ? j.staged : '';
     var stagedId = (typeof j.staged_id === 'string') ? j.staged_id : '';
     var rbSlot = (typeof j.rollback_slot === 'string') ? j.rollback_slot : '';
+    var bundleP = (j.bundle_pending === true) ? 'true' : 'false';
     var reregP = (j.reregister_pending === true) ? 'true' : 'false';
     var prefsP = (j.ql_prefs_pending === true) ? 'true' : 'false';
     var elecP = (j.ql_election_pending === true) ? 'true' : 'false';
@@ -879,7 +882,7 @@ function run(argv) {
     var uid = (typeof j.user_uid === 'string') ? j.user_uid : '';
     var stageDir = (typeof j.stage_dir === 'string' && j.stage_dir.length > 0) ? j.stage_dir : qlWork;
     var stageDirId = (typeof j.stage_dir_id === 'string') ? j.stage_dir_id : '';
-    return [j.target, j.backup, j.backup_id, phase, initState, stagedPath, stagedId, rbSlot, reregP, prefsP, elecP, qlWork, qlLedger, uid, stageDir, stageDirId].join('\x1f');
+    return [j.target, j.backup, j.backup_id, phase, initState, stagedPath, stagedId, rbSlot, bundleP, reregP, prefsP, elecP, qlWork, qlLedger, uid, stageDir, stageDirId].join('\x1f');
 }
 JXA_TXN
     )
@@ -898,8 +901,8 @@ JXA_TXN
             ;;
     esac
     local rec_target="" rec_backup="" rec_backup_id="" rec_phase="" rec_init_state="" rec_staged_path="" rec_staged_id="" rec_rb_slot=""
-    local rec_rereg_p="false" rec_prefs_p="false" rec_elec_p="false" rec_ql_work="" rec_ql_ledger="" rec_uid="" rec_stage_dir="" rec_stage_dir_id=""
-    IFS=$'\x1f' read -r rec_target rec_backup rec_backup_id rec_phase rec_init_state rec_staged_path rec_staged_id rec_rb_slot rec_rereg_p rec_prefs_p rec_elec_p rec_ql_work rec_ql_ledger rec_uid rec_stage_dir rec_stage_dir_id <<< "$txn_fields"
+    local rec_bundle_p="false" rec_rereg_p="false" rec_prefs_p="false" rec_elec_p="false" rec_ql_work="" rec_ql_ledger="" rec_uid="" rec_stage_dir="" rec_stage_dir_id=""
+    IFS=$'\x1f' read -r rec_target rec_backup rec_backup_id rec_phase rec_init_state rec_staged_path rec_staged_id rec_rb_slot rec_bundle_p rec_rereg_p rec_prefs_p rec_elec_p rec_ql_work rec_ql_ledger rec_uid rec_stage_dir rec_stage_dir_id <<< "$txn_fields"
     if [ "$rec_target" != "$target" ]; then
         printf 'Interrupted-install transaction target mismatch (%s != %s); inspect manually.\n' "$rec_target" "$target" >&2
         return 1
@@ -1078,10 +1081,12 @@ JXA_ABS_UNDO
                     rec_rereg_p="true"
                 fi
             fi
-            # B19-07: Persist `phase=rollback` + pending registration/QL flags BEFORE moving bundle!
+            # B19-07 & B20-04: Persist `phase=rollback`, resolved `bak_src`, preserved `staged`,
+            # and pending registration/QL flags BEFORE moving bundle!
+            rec_backup="$bak_src"
             write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
-                "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" || return 1
+                "$bak_src" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" || return 1
             if /usr/bin/osascript -l JavaScript - "$bak_src" "$target" <<'JXA_TXN_RESTORE'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
@@ -1131,9 +1136,12 @@ JXA_TXN_RESTORE
                         rec_elec_p="true"
                     fi
                 fi
+                # B20-04: Persist resolved `bak_src` and preserved `staged` so an interruption before
+                # reverse exchange never loses the live backup path!
+                rec_backup="$bak_src"
                 write_rollback_txn_verified "true" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
-                    "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" || return 1
+                    "$bak_src" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+                    "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" || return 1
                 # Optional deterministic test hook right between verifying backup/staged and
                 # performing the recovery exchange so B18-01 tests can inject third-party bundle C!
                 if [ -n "${FLUX_TEST_RECOVERY_READY_FILE:-}" ]; then
@@ -1251,15 +1259,32 @@ JXA_TXN_RB_FB
         if [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
             local rb_cur_id=""
             rb_cur_id=$(/usr/bin/stat -f '%d:%i' "$rec_rb_slot" 2>/dev/null || true)
-            if [ ! -L "$rec_rb_slot" ] && [ -n "$rec_staged_id" ] && [ "$rb_cur_id" = "$rec_staged_id" ]; then
-                rm -rf "$rec_rb_slot" || true
-            else
+            if [ -L "$rec_rb_slot" ] || [ -z "$rec_staged_id" ] || [ "$rb_cur_id" != "$rec_staged_id" ]; then
                 printf 'Refusing to remove rollback slot %s: identity (%s) does not match recorded staged_id (%s); preserving %s and %s untouched.\n' "$rec_rb_slot" "${rb_cur_id:-unknown}" "${rec_staged_id:-empty}" "$rec_rb_slot" "$txn_file" >&2
                 return 1
             fi
         fi
+        # B20-01: Persist a terminal rollback record with all pending flags clear BEFORE deleting
+        # rollback slots or staging inputs; skip rewrite only when already terminal on disk.
+        if [ "$rec_phase" != "rollback" ] || [ "$rec_bundle_p" = "true" ]; then
+            if ! write_rollback_txn_verified "false" "false" "false" "false" \
+                "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+                "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path"; then
+                printf 'Failed to persist terminal rollback completion record %s; retaining %s and replay inputs.\n' "$txn_file" "${rec_stage_dir:-$rec_ql_work}" >&2
+                return 1
+            fi
+        fi
+        if [ -n "$rec_rb_slot" ] && { [ -e "$rec_rb_slot" ] || [ -L "$rec_rb_slot" ]; }; then
+            rm -rf "$rec_rb_slot" || true
+        fi
         _cleanup_verified_vendor_stage_dir 0
-        rm -f "$txn_file" || true
+        if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
+            kill -KILL $$
+        fi
+        if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! rm -f "$txn_file"; then
+            printf 'Completed rollback recovery and persisted terminal journal %s, but failed to unlink %s; next run will retire it cleanly.\n' "$txn_file" "$txn_file" >&2
+            return 1
+        fi
         return 0
     fi
 
@@ -1268,7 +1293,7 @@ JXA_TXN_RB_FB
     # identity matches rec_staged_id before removal!
     write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
         "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" || true
+        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" || true
 
     local cur_uid
     cur_uid=$(id -u)
@@ -1311,13 +1336,17 @@ JXA_TXN_RB_FB
             all_post_ok=false
             printf 'Interrupted rollback Quick Look journal belongs to uid=%s (current uid=%s); retaining %s.\n' "$rec_uid" "$cur_uid" "$txn_file" >&2
         elif [ -n "$rec_ql_work" ] && [ -d "$rec_ql_work" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
-            # B17-05: Pass replay paths explicitly without mutating global $work so SIGTERM during
-            # replay can NEVER cause cleanup() to delete the previous attempt's evidence directory!
+            # B17-05 & B20-05: Pass replay paths explicitly without mutating global $work, and treat
+            # malformed/unusable ledgers (rc=65) as incomplete recovery — NEVER discarding evidence or
+            # announcing recovery success!
             if [ "$rec_prefs_p" = "true" ]; then
                 local kp_rc=0
                 restore_ql_keys_if_changed "$rec_ql_work" "$rec_ql_ledger" "$rec_ql_work/ql-domain-before.plist" "ok" || kp_rc=$?
-                if [ "$kp_rc" -eq 0 ] || [ "$kp_rc" -eq 65 ]; then
+                if [ "$kp_rc" -eq 0 ]; then
                     rec_prefs_p="false"
+                elif [ "$kp_rc" -eq 65 ]; then
+                    all_post_ok=false
+                    printf 'Interrupted rollback Quick Look preference ledger %s is malformed or unusable (rc=65); retaining %s and %s untouched without blind writes.\n' "$rec_ql_ledger" "$rec_ql_work" "$txn_file" >&2
                 else
                     all_post_ok=false
                     printf 'Interrupted rollback Quick Look preference restoration failed (rc=%s); retaining %s.\n' "$kp_rc" "$txn_file" >&2
@@ -1326,8 +1355,11 @@ JXA_TXN_RB_FB
             if [ "$rec_elec_p" = "true" ]; then
                 local ep_rc=0
                 restore_ql_election_if_changed "$rec_ql_work" "$rec_ql_ledger" || ep_rc=$?
-                if [ "$ep_rc" -eq 0 ] || [ "$ep_rc" -eq 65 ]; then
+                if [ "$ep_rc" -eq 0 ]; then
                     rec_elec_p="false"
+                elif [ "$ep_rc" -eq 65 ]; then
+                    all_post_ok=false
+                    printf 'Interrupted rollback Quick Look election ledger %s is malformed or unusable (rc=65); retaining %s and %s untouched without blind writes.\n' "$rec_ql_ledger" "$rec_ql_work" "$txn_file" >&2
                 else
                     all_post_ok=false
                     printf 'Interrupted rollback Quick Look election restoration failed (rc=%s); retaining %s.\n' "$ep_rc" "$txn_file" >&2
@@ -1340,14 +1372,28 @@ JXA_TXN_RB_FB
     fi
 
     if [ "$all_post_ok" = true ] && [ "$rec_rereg_p" = "false" ] && [ "$rec_prefs_p" = "false" ] && [ "$rec_elec_p" = "false" ]; then
+        # B20-01: Persist and read back a terminal rollback record with all pending flags cleared
+        # BEFORE deleting any staging directory or replay inputs! Retain inputs on persistence failure.
+        if ! write_rollback_txn_verified "false" "false" "false" "false" \
+            "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
+            "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path"; then
+            printf 'Failed to persist terminal rollback completion record %s; retaining %s and replay inputs.\n' "$txn_file" "${rec_stage_dir:-$rec_ql_work}" >&2
+            return 1
+        fi
         _cleanup_verified_vendor_stage_dir 0
-        rm -f "$txn_file" || true
+        if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
+            kill -KILL $$
+        fi
+        if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! rm -f "$txn_file"; then
+            printf 'Completed rollback recovery and persisted terminal journal %s, but failed to unlink %s; next run will retire it cleanly.\n' "$txn_file" "$txn_file" >&2
+            return 1
+        fi
         printf 'Completed interrupted rollback re-registration and Quick Look preference recovery.\n' >&2
         return 0
     fi
     write_rollback_txn_verified "false" "$rec_rereg_p" "$rec_prefs_p" "$rec_elec_p" \
         "$rec_backup" "$rec_backup_id" "$rec_rb_slot" "$rec_staged_id" \
-        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" || true
+        "$rec_ql_work" "$rec_ql_ledger" "$rec_uid" "$rec_init_state" "$rec_stage_dir" "$rec_stage_dir_id" "$rec_staged_path" || true
     return 1
 }
 
@@ -2031,6 +2077,8 @@ function devIno(path) {
     return String(ObjC.unwrap(d)) + ':' + String(ObjC.unwrap(i));
 }
 function run(argv) {
+    var failFlag = $.NSProcessInfo.processInfo.environment.objectForKey('FLUX_TEST_FAIL_CLEANUP_MIDSWAP_REV');
+    if (failFlag && !failFlag.isNil() && String(ObjC.unwrap(failFlag)) === '1') $.exit(1);
     if ($.renameatx_np(-2, argv[0], -2, argv[1], 2) !== 0) $.exit(1);
     if (devIno(argv[1]) !== argv[2] || devIno(argv[0]) !== argv[3]) $.exit(2);
 }
@@ -2391,15 +2439,24 @@ JXA_RESTORE_EXCL
                 rm -f "$txn_file" || true
             else
                 keep_work=true
+                # B20-04: Preserve both backup and staged paths (and resolve actual backup location
+                # when mid-swap reversal failed while the old bundle still resides at staged)!
                 local final_bak_path="" final_bak_id=""
                 if [ "$initial_target_state" = "present" ]; then
                     final_bak_path="$work/previous.app"
                     final_bak_id="$initial_target_id"
+                    if [ ! -e "$work/previous.app" ] && [ ! -L "$work/previous.app" ] && [ -d "$work/FluxMarkdown.app" ] && [ ! -L "$work/FluxMarkdown.app" ]; then
+                        local cur_stg_bak_id=""
+                        cur_stg_bak_id=$(/usr/bin/stat -f '%d:%i' "$work/FluxMarkdown.app" 2>/dev/null || true)
+                        if [ -n "$initial_target_id" ] && [ "$cur_stg_bak_id" = "$initial_target_id" ]; then
+                            final_bak_path="$work/FluxMarkdown.app"
+                        fi
+                    fi
                 fi
                 write_rollback_txn_verified "$( [ "$bundle_restored_on_disk" = true ] && echo false || echo true )" \
                     "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                     "$final_bak_path" "$final_bak_id" "${rollback_slot:-}" "$staged_object_id" \
-                    "$work" "$work/ql-changes.json" "$(id -u)" "$initial_target_state" || true
+                    "$work" "$work/ql-changes.json" "$(id -u)" "$initial_target_state" "$work" "$work_dir_id" "$work/FluxMarkdown.app" || true
             fi
         fi
     fi

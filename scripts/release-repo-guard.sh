@@ -266,7 +266,7 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
             for image in parsed["images"]:
                 if not isinstance(image, dict):
                     continue
-                ents = [e for e in (image.get("system-entities") or []) if isinstance(e, dict)]
+                raw_entities = image.get("system-entities")
                 ent_img = str(image.get("image-path") or "").strip()
                 img_matched = False
                 img_explicit_conflict = False
@@ -275,6 +275,15 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
                         img_matched = True
                     elif ent_img:
                         img_explicit_conflict = True
+                if not isinstance(raw_entities, list):
+                    if img_matched:
+                        # B20-09: Matching backing image with missing/malformed system-entities
+                        # cannot prove detachment — classify as unknown and retain snapshot!
+                        print("unknown")
+                        raise SystemExit(0)
+                    continue
+                ents = [e for e in raw_entities if isinstance(e, dict)]
+                matched_usable_entity = False
                 for ent in ents:
                     ent_mp = ent.get("mount-point")
                     ent_dev = str(ent.get("dev-entry") or "").strip()
@@ -292,8 +301,14 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
                         raise SystemExit(0)
                     if img_matched and (ent_dev or ent_mp):
                         # Backing image still owns a live device (even if unmounted or mounted elsewhere!) (B15-16).
+                        matched_usable_entity = True
                         print("attached")
                         raise SystemExit(0)
+                if img_matched and not matched_usable_entity:
+                    # B20-09: Matching backing image with empty or entity-less system-entities
+                    # cannot prove detachment — classify as unknown and retain snapshot!
+                    print("unknown")
+                    raise SystemExit(0)
     except Exception:
         plist_valid = False
 

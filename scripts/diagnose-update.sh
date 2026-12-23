@@ -652,20 +652,24 @@ start_supervised_stream() {
     exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
   ' -- "$stop_file" "$max_life_sec" "$out_file" "$@" &
 }
-# B15-26: Run a packaging/verification step under ONE shared monotonic deadline, killing its
-# entire process group on expiry so finalization never hangs with INT/TERM ignored!
-run_packaging_step_bounded() {
-  local dl_ms=$1
-  shift
+# B15-26 & B20-15: Run a packaging/verification step under ONE shared monotonic deadline, killing
+# its entire owned process group on expiry AND verifying group quiescence on every leader exit!
+run_packaging_step_bounded_out() {
+  local dl_ms=$1 out_file=$2
+  shift 2
   local rem_ms=$(( dl_ms - $(mono_now_ms) ))
   [ "$rem_ms" -gt 0 ] || return 124
   /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
-    my ($budget_ms, @cmd) = @ARGV;
+    my ($budget_ms, $out_file, @cmd) = @ARGV;
     my $cpid = fork();
     exit 1 unless defined $cpid;
     if ($cpid == 0) {
       POSIX::setpgid(0, 0);
-      open(STDOUT, ">", "/dev/null");
+      if (defined $out_file && length($out_file)) {
+        open(STDOUT, ">", $out_file) or exit 127;
+      } else {
+        open(STDOUT, ">", "/dev/null");
+      }
       open(STDERR, ">", "/dev/null");
       exec { $cmd[0] } @cmd;
       exit 127;
@@ -683,24 +687,57 @@ run_packaging_step_bounded() {
     if (!$reaped) {
       kill("TERM", -$cpid); kill("TERM", $cpid);
       my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
-      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
-        my $wp = waitpid($cpid, WNOHANG);
-        if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+      while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+        if (!$reaped) {
+          my $wp = waitpid($cpid, WNOHANG);
+          if ($wp == $cpid || $wp < 0) { $reaped = 1; }
+        }
+        last if $reaped && !kill(0, -$cpid);
         sleep 0.02;
       }
       if (!$reaped || kill(0, -$cpid)) {
         kill("KILL", -$cpid); kill("KILL", $cpid);
         my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
-        while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-          my $wp = waitpid($cpid, WNOHANG);
-          if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+        while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+          if (!$reaped) {
+            my $wp = waitpid($cpid, WNOHANG);
+            if ($wp == $cpid || $wp < 0) { $reaped = 1; }
+          }
+          last if $reaped && !kill(0, -$cpid);
           sleep 0.02;
         }
       }
       exit 124;
     }
+    if (kill(0, -$cpid)) {
+      my $now = clock_gettime(CLOCK_MONOTONIC);
+      my $rem = $dl - $now;
+      my $nat_dl = $now + ($rem > 0 ? ($rem < 0.15 ? $rem : 0.15) : 0);
+      while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
+      if (kill(0, -$cpid)) {
+        kill("TERM", -$cpid);
+        $now = clock_gettime(CLOCK_MONOTONIC);
+        $rem = $dl - $now;
+        my $t_wait = $rem > 0 ? ($rem < 0.5 ? $rem : 0.5) : 0.1;
+        my $td = $now + $t_wait;
+        while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
+      }
+      if (kill(0, -$cpid)) {
+        kill("KILL", -$cpid);
+        my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+        while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
+      }
+      if (kill(0, -$cpid)) {
+        exit 125;
+      }
+    }
     exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
-  ' -- "$rem_ms" "$@"
+  ' -- "$rem_ms" "$out_file" "$@"
+}
+run_packaging_step_bounded() {
+  local dl_ms=$1
+  shift
+  run_packaging_step_bounded_out "$dl_ms" "" "$@"
 }
 # B15-20: Reusable bounded drain for retained timed-out captures (used in baseline subshell,
 # pre-archive finalization, AND post-archive finalization writing survivors outside frozen members).
@@ -1282,19 +1319,89 @@ Only attach shareable.zip. Raw evidence requires a separate deliberate review/ex
 NOTE
   # Explicitly label the private evidence directory; it is never in the zip.
   printf 'PRIVATE RAW DATA — do not attach by default. May contain paths, URLs and unrelated activity.\n' > "$raw/README.txt"
-  # B15-26: Supervise BOTH ditto creation AND unzip -tq verification under ONE shared monotonic deadline!
+  # B15-26 & B20-16: Freeze the expected shareable/ relative file inventory before packaging, then
+  # supervise ditto creation, unzip -tq integrity test, exact member-set / duplicate-member check,
+  # and byte-for-byte payload comparison under ONE shared monotonic deadline!
   local zip_tmp="$output/shareable.zip.tmp"
   local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
   local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
   local pkg_stage=""
-  /bin/rm -f "$zip_tmp"
-  if ! run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_DITTO_BIN:-/usr/bin/ditto}" --norsrc --noextattr -c -k --keepParent "$safe" "$zip_tmp"; then
+  local expected_list="$raw/zip-expected.txt"
+  local members_raw="$raw/zip-members.raw"
+  local extracted_tmp="$raw/zip-member.tmp"
+  /bin/rm -f "$zip_tmp" "$expected_list" "$members_raw" "$extracted_tmp"
+  if ! /usr/bin/perl -MFile::Find -e '
+    my ($safe_dir, $out_file) = @ARGV;
+    my @rels;
+    find({ wanted => sub {
+      return unless -f $_ && !-l $_;
+      my $p = $File::Find::name;
+      $p =~ s/^\Q$safe_dir\E\/?// or return;
+      push @rels, $p if length($p);
+    }, no_chdir => 1 }, $safe_dir);
+    my %have = map { $_ => 1 } @rels;
+    for my $req (qw(README.txt checks.txt events.txt session.txt)) {
+      exit 1 unless $have{$req};
+    }
+    @rels = sort @rels;
+    open(my $fh, ">", $out_file) or exit 1;
+    for my $r (@rels) { print $fh "$r\n" or exit 1; }
+    close($fh) or exit 1;
+  ' -- "$safe" "$expected_list"; then
+    pkg_stage="freeze-expected"
+  elif ! run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_DITTO_BIN:-/usr/bin/ditto}" --norsrc --noextattr -c -k --keepParent "$safe" "$zip_tmp"; then
     pkg_stage="create-zip"
   elif ! run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -tq "$zip_tmp"; then
     pkg_stage="verify-zip"
-  elif ! /bin/mv -f "$zip_tmp" "$output/shareable.zip"; then
-    pkg_stage="publish-zip"
+  elif ! run_packaging_step_bounded_out "$pkg_dl_ms" "$members_raw" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -Z1 "$zip_tmp"; then
+    pkg_stage="list-zip"
+  elif ! /usr/bin/perl -e '
+    my ($exp_file, $raw_file) = @ARGV;
+    open(my $efh, "<", $exp_file) or exit 1;
+    my @expected = map { chomp; "shareable/$_" } <$efh>;
+    close($efh);
+    open(my $rfh, "<", $raw_file) or exit 1;
+    my @entries = map { chomp; $_ } <$rfh>;
+    close($rfh);
+    my %seen;
+    my @files;
+    for my $e (@entries) {
+      next if $e eq "";
+      exit 1 if $seen{$e}++; # reject duplicate ZIP entries
+      if ($e =~ m{/$}) {
+        exit 1 unless $e eq "shareable/" || $e =~ m{^shareable/[^/]+/$};
+        next;
+      }
+      push @files, $e;
+    }
+    @files = sort @files;
+    @expected = sort @expected;
+    exit 1 unless scalar(@files) == scalar(@expected);
+    for (my $i = 0; $i < @expected; $i++) {
+      exit 1 unless $files[$i] eq $expected[$i];
+    }
+  ' -- "$expected_list" "$members_raw"; then
+    pkg_stage="verify-zip-members"
+  else
+    local rel_entry=""
+    while IFS= read -r rel_entry; do
+      [ -n "$rel_entry" ] || continue
+      if ! run_packaging_step_bounded_out "$pkg_dl_ms" "$extracted_tmp" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -p "$zip_tmp" "shareable/$rel_entry"; then
+        pkg_stage="extract-zip-member"
+        break
+      fi
+      if ! run_packaging_step_bounded "$pkg_dl_ms" /usr/bin/cmp -s "$extracted_tmp" "$safe/$rel_entry"; then
+        pkg_stage="verify-zip-bytes"
+        break
+      fi
+    done < "$expected_list"
+    if [ -z "$pkg_stage" ]; then
+      if ! /bin/mv -f "$zip_tmp" "$output/shareable.zip"; then
+        pkg_stage="publish-zip"
+      fi
+    fi
   fi
+  /bin/rm -f "$expected_list" "$members_raw" "$extracted_tmp"
   # B15-20: Drain any lingering captures AFTER packaging too, recording outside frozen shareable/.
   drain_unresolved_captures "$raw/packaging-survivors.txt" ""
   if [ -z "$pkg_stage" ]; then

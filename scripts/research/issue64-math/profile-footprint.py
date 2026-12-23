@@ -67,6 +67,7 @@ here = Path(__file__).resolve().parent
 out = Path(sys.argv[2]).resolve()
 out.mkdir(parents=True, exist_ok=False)
 monitor = None
+lifetime_w: int | None = None
 terminated_signum: int | None = None
 with (out / 'monitor.log').open('w') as log:
     workload = sys.argv[4] if len(sys.argv) > 4 else str(here / 'memory-footprint.js')
@@ -84,15 +85,25 @@ with (out / 'monitor.log').open('w') as log:
     try:
         if _TERMINATION_SIGNAL is not None:
             raise _DriverTerminationSignal(_TERMINATION_SIGNAL)
+        lifetime_r, lifetime_w = os.pipe()
+        os.set_inheritable(lifetime_r, True)
+        monitor_env = dict(os.environ)
+        monitor_env['FLUX_DRIVER_LIFETIME_FD'] = str(lifetime_r)
         _LAUNCHING_MONITOR = True
         try:
             monitor = subprocess.Popen(
                 [sys.executable, str(here / 'monitor-memory.py'), sys.argv[1], str(out), sys.argv[3], workload],
                 stdout=log,
                 stderr=log,
+                env=monitor_env,
+                pass_fds=(lifetime_r,),
             )
         finally:
             _LAUNCHING_MONITOR = False
+            try:
+                os.close(lifetime_r)
+            except OSError:
+                pass
         if _TERMINATION_SIGNAL is not None:
             raise _DriverTerminationSignal(_TERMINATION_SIGNAL)
         deadline = time.monotonic() + 120
@@ -195,69 +206,119 @@ with (out / 'monitor.log').open('w') as log:
     except _DriverTerminationSignal as sig_exc:
         terminated_signum = sig_exc.signum
     finally:
-        # Ignore secondary signals during single bounded descendant cleanup (B12-29, B18-12).
+        # Ignore secondary signals during single bounded descendant cleanup (B12-29, B18-12, B20-18).
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        if monitor is not None and monitor.poll() is None:
-            # Signal monitor-memory.py with SIGTERM first; its signal handler cleanly terminates,
-            # waits, and reaps the child probe even when process-identity.json was never written (B5-31).
-            monitor.terminate()
+        if 'lifetime_w' in globals() and lifetime_w is not None:
             try:
-                monitor.wait(timeout=float(os.environ.get('FLUX_PROFILE_MONITOR_TERM_GRACE_SEC', '15')))
-            except subprocess.TimeoutExpired:
-                # B19-22: Consult probe-launch.json (persisted immediately upon probe launch, even
-                # before WebContent discovery) with fallback to process-identity.json, verify owned
-                # probe identity, terminate/kill the ENTIRE probe process group, and confirm PGID quiescence!
-                def _group_alive(pgid: int) -> bool:
-                    try:
-                        os.killpg(pgid, 0)
-                        return True
-                    except ProcessLookupError:
-                        return False
-                    except PermissionError:
-                        return True
-                    except OSError:
-                        return False
+                os.close(lifetime_w)
+            except OSError:
+                pass
+            lifetime_w = None
 
-                for rec_file in (out / 'probe-launch.json', out / 'process-identity.json'):
-                    if not rec_file.exists():
+        def _group_alive(pgid: int) -> bool:
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except ProcessLookupError:
+                return False
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+
+        def _process_pgid(pid_val: int):
+            try:
+                r_pg = subprocess.run(['/bin/ps', '-o', 'pgid=', '-p', str(pid_val)], capture_output=True, text=True, timeout=5)
+                s_pg = r_pg.stdout.strip()
+                return int(s_pg) if r_pg.returncode == 0 and s_pg.isdigit() else None
+            except Exception:
+                return None
+
+        def _process_command(pid_val: int) -> str:
+            try:
+                r_cmd = subprocess.run(['/bin/ps', '-o', 'command=', '-p', str(pid_val)], capture_output=True, text=True, timeout=5)
+                return r_cmd.stdout.strip() if r_cmd.returncode == 0 else ''
+            except Exception:
+                return ''
+
+        def _cleanup_verified_probe_group(mon_pid: int, monitor_exited: bool) -> None:
+            # B19-22 & B20-18: Consult probe-launch.json (published immediately after Popen, even
+            # before process_lstart completes) and process-identity.json; verify identity for BOTH
+            # live/suspended monitor AND abruptly exited monitor (where probe was reparented to PID 1)!
+            for rec_file in (out / 'probe-launch.json', out / 'process-identity.json'):
+                if not rec_file.exists():
+                    continue
+                try:
+                    saved = json.loads(rec_file.read_text())
+                    probe_pid = int(saved['probePid'])
+                    probe_pgid = int(saved.get('probePgid') or probe_pid)
+                    probe_start = normalize_lstart(saved.get('probeStartedAt'))
+                    probe_exec = str(saved.get('probeExecutable') or '').strip()
+                    rec_monitor_pid = saved.get('monitorPid')
+                    monitor_matches = (rec_monitor_pid is None) or (int(rec_monitor_pid) == mon_pid)
+                    if not (monitor_matches and probe_pgid > 0 and probe_pgid != os.getpgid(0)):
                         continue
-                    try:
-                        saved = json.loads(rec_file.read_text())
-                        probe_pid = int(saved['probePid'])
-                        probe_pgid = int(saved.get('probePgid') or probe_pid)
-                        probe_start = normalize_lstart(saved.get('probeStartedAt'))
-                        rec_monitor_pid = saved.get('monitorPid')
-                        monitor_matches = (rec_monitor_pid is None) or (int(rec_monitor_pid) == monitor.pid)
-                        # Verify leader lstart + ppid == monitor.pid (still true for both live and zombie leaders!).
-                        if (
-                            monitor_matches
-                            and probe_pgid > 0
-                            and probe_pgid != os.getpgid(0)
-                            and probe_start
-                            and process_lstart(probe_pid) == probe_start
-                            and process_ppid(probe_pid) == monitor.pid
+                    cur_ppid = process_ppid(probe_pid)
+                    cur_pgid = _process_pgid(probe_pid)
+                    cur_lstart = process_lstart(probe_pid)
+                    identity_ok = False
+                    if probe_start:
+                        # Standard verified case: lstart matches AND either monitor still owns probe
+                        # OR monitor exited abruptly and probe was reparented to init/launchd (ppid==1)
+                        # while remaining leader of probe_pgid!
+                        if cur_lstart == probe_start and (
+                            cur_ppid == mon_pid
+                            or (monitor_exited and cur_ppid == 1 and cur_pgid == probe_pgid)
                         ):
+                            identity_ok = True
+                    elif not monitor_exited and cur_ppid == mon_pid and cur_pgid == probe_pgid:
+                        # Monitor suspended/stalled right after Popen BEFORE process_lstart returned:
+                        # live child directly parented by our suspended monitor with exact probe_pgid!
+                        if not probe_exec:
+                            identity_ok = True
+                        else:
+                            cmd = _process_command(probe_pid)
+                            identity_ok = (probe_exec in cmd) or (Path(probe_exec).name in cmd)
+                    if identity_ok:
+                        try:
+                            os.killpg(probe_pgid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        grace_dl = time.monotonic() + 1.0
+                        while time.monotonic() < grace_dl and _group_alive(probe_pgid):
+                            time.sleep(0.05)
+                        if _group_alive(probe_pgid):
                             try:
-                                os.killpg(probe_pgid, signal.SIGTERM)
+                                os.killpg(probe_pgid, signal.SIGKILL)
                             except ProcessLookupError:
                                 pass
-                            grace_dl = time.monotonic() + 1.0
-                            while time.monotonic() < grace_dl and _group_alive(probe_pgid):
+                            kill_dl = time.monotonic() + 2.0
+                            while time.monotonic() < kill_dl and _group_alive(probe_pgid):
                                 time.sleep(0.05)
-                            if _group_alive(probe_pgid):
-                                try:
-                                    os.killpg(probe_pgid, signal.SIGKILL)
-                                except ProcessLookupError:
-                                    pass
-                                kill_dl = time.monotonic() + 2.0
-                                while time.monotonic() < kill_dl and _group_alive(probe_pgid):
-                                    time.sleep(0.05)
-                            break
-                    except (OSError, KeyError, TypeError, ValueError):
-                        pass
-                monitor.kill()
-                monitor.wait(timeout=5)
+                        break
+                except (OSError, KeyError, TypeError, ValueError):
+                    pass
+
+        if monitor is not None:
+            if monitor.poll() is None:
+                # Signal monitor-memory.py with SIGTERM first; its signal handler cleanly terminates,
+                # waits, and reaps the child probe even when process-identity.json was never written (B5-31).
+                monitor.terminate()
+                try:
+                    monitor.wait(timeout=float(os.environ.get('FLUX_PROFILE_MONITOR_TERM_GRACE_SEC', '15')))
+                except subprocess.TimeoutExpired:
+                    _cleanup_verified_probe_group(monitor.pid, monitor_exited=False)
+                    monitor.kill()
+                    monitor.wait(timeout=5)
+                else:
+                    # Monitor exited after TERM; still verify no orphaned probe remains if it died abnormally!
+                    if monitor.returncode != 0:
+                        _cleanup_verified_probe_group(monitor.pid, monitor_exited=True)
+            else:
+                # B20-18: Monitor already exited abruptly (e.g. SIGKILL/crash) before teardown —
+                # clean up its verified reparented probe process group instead of skipping fallback!
+                _cleanup_verified_probe_group(monitor.pid, monitor_exited=True)
 if terminated_signum is not None:
     raise SystemExit(128 + terminated_signum)

@@ -948,19 +948,49 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             with self.assertRaises(ProcessLookupError, msg='B13-10: Stray worker left by normal pluginkit exit must be reaped'):
                 os.kill(spid, 0)
 
-        # 4. B13-11: Empty .flux-install.unresolved-owner blocks dev install (fail closed)!
+        # 4. B13-11 & B20-22: Empty .flux-install.unresolved-owner blocks dev install (fail closed)
+        # with ALL host integrations stubbed, verifying marker-specific error, unchanged empty marker
+        # bytes, no placement at target, and ZERO host registration/cache/open calls!
         with tempfile.TemporaryDirectory(prefix='flux-b13-11d-') as d:
             tmp = Path(d)
             apps = tmp / 'Applications'
             apps.mkdir()
+            tools = tmp / 'bin'
+            tools.mkdir()
+            host_log = tmp / 'host-calls.log'
+            for tool in ('lsregister', 'pluginkit', 'defaults', 'qlmanage', 'open', 'duti'):
+                stub = tools / tool
+                stub.write_text(
+                    f'#!/bin/bash\nprintf "%s %s\\n" "{tool}" "$*" >> "{host_log}"\nexit 0\n',
+                    encoding='utf-8',
+                )
+                stub.chmod(0o755)
             src = make_disposable_app(tmp / 'src/FluxMarkdown.app', marker='new', with_nested=True)
-            (apps / '.flux-install.unresolved-owner').write_text('', encoding='utf-8')
+            marker_p = apps / '.flux-install.unresolved-owner'
+            marker_p.write_bytes(b'')
             r_emp = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)],
-                env=clean_git_env(FLUX_INSTALL_APPDIR=str(apps), FLUX_INSTALL_LOCK_TIMEOUT='1'),
+                env=clean_git_env(
+                    FLUX_INSTALL_APPDIR=str(apps),
+                    FLUX_INSTALL_LOCK_TIMEOUT='1',
+                    FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user.flock'),
+                    FLUX_LSREGISTER_BIN=str(tools / 'lsregister'),
+                    FLUX_PLUGINKIT_BIN=str(tools / 'pluginkit'),
+                    FLUX_DEFAULTS_BIN=str(tools / 'defaults'),
+                    PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin',
+                ),
                 capture_output=True, text=True, timeout=10,
             )
             self.assertNotEqual(r_emp.returncode, 0, 'Empty ownership marker must block dev installer')
+            self.assertIn('unresolved-owner', r_emp.stderr.lower(), f'Must report marker-specific error: {r_emp.stderr}')
+            self.assertTrue(marker_p.is_file(), 'Empty ownership marker must remain on disk untouched')
+            self.assertEqual(marker_p.read_bytes(), b'', 'Empty ownership marker bytes must be preserved unchanged')
+            self.assertFalse((apps / 'FluxMarkdown.app').exists(), 'App must NOT be placed when marker blocks install')
+            self.assertEqual(
+                host_log.read_text(encoding='utf-8') if host_log.exists() else '',
+                '',
+                'Zero host integration commands (lsregister/pluginkit/defaults/qlmanage/open/duti) may run when marker blocks install',
+            )
 
     # MARK: - B13-18, B13-19, B13-20, B13-21, B13-22, B13-23, B13-42: DMG, Appcast, Release Notes, Homebrew
 

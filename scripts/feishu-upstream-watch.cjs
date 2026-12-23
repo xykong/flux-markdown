@@ -386,6 +386,7 @@ function advanceGeneration(state, floor = 0) {
  * sends the webhook, so runner loss or stale prefix-cache restores never double-send (B10-22).
  */
 function prepareNextDelivery(state, issue, comments, save, options = {}) {
+  const explicitBaselineInit = options.allowBaselineInit === true;
   const allowBaselineInit = options.allowBaselineInit !== undefined ? Boolean(options.allowBaselineInit) : true;
   const reconcileV1Migration = Boolean(options.reconcileV1Migration);
   const restoredFromV1 = Boolean(options.restoredFromV1);
@@ -466,11 +467,12 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
   }
 
-  // B14-06: Reject combining initialize_baseline=true with resolve_pending!=none on stale/missing
-  // state (or with resolve_pending=retry at all), and when initialize_baseline=true with
-  // resolve_pending=none is requested for stale/missing state, rebuild the verified baseline BEFORE
-  // inspecting any obsolete pending record.
+  // B14-06 & B20-14: Reject combining initialize_baseline=true with resolve_pending!=none on
+  // stale/missing state (or with resolve_pending=retry at all). When initialize_baseline=true
+  // with resolve_pending=none is explicitly requested, ALWAYS absorb current upstream metadata
+  // and comments without notification (even when restoredGen === effectiveFloor)!
   const requestedResolvePending = String(options.resolvePending || 'none').trim().toLowerCase();
+  const explicitResetBaseline = explicitBaselineInit && requestedResolvePending === 'none';
   const needsReconcileBaseline = allowBaselineInit && (
     !state.version
     || (effectiveFloor > 0 && restoredGen < effectiveFloor)
@@ -486,7 +488,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
   }
 
-  if (needsReconcileBaseline) {
+  if (explicitResetBaseline || needsReconcileBaseline) {
     delete state.pending;
     Object.assign(state, {
       version: 1,

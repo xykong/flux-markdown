@@ -48,8 +48,10 @@ mkdir -p "$(dirname "$run_state_file")"
 # lost response reconciles cleanly without duplicate builds!
 exec python3 - "$TARGET_REPO" "$ref" "$expected_commit" "$expected_version" "$run_state_file" "$deadline_seconds" "$SCRIPT_DIR/verify-release-entitlements.sh" "$PWD" <<'PY_REMOTE_BUILD'
 from __future__ import annotations
+import contextlib
 import datetime
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -71,6 +73,38 @@ deadline = time.monotonic() + timeout_total
 
 def remaining_budget() -> float:
     return deadline - time.monotonic()
+
+
+@contextlib.contextmanager
+def acquire_remote_state_lock(state_path: Path):
+    """B20-10: Dedicated per-state-file exclusive OS flock (distinct from release.sh's repo/version
+    locks) held from before lookup through artifact verification so concurrent direct CLI
+    invocations never overwrite each other's run ID or extract into the same directory concurrently."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = state_path.with_suffix(state_path.suffix + '.lock')
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if remaining_budget() <= 0:
+                    sys.stderr.write(
+                        f'❌ Timed out waiting for remote build state lock {lock_path} after {timeout_total:.1f}s.\n'
+                    )
+                    raise SystemExit(124)
+                time.sleep(min(0.05, max(0.005, remaining_budget())))
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 
 def atomic_write_json(path: Path, payload: dict) -> None:
@@ -222,8 +256,18 @@ def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stder
 
 
 def _is_definitive_not_found(err_text: str) -> bool:
-    low = err_text.lower()
-    return ('http 404' in low) or ('not found' in low and '404' in low) or ('could not find' in low and 'run' in low)
+    """B20-12: Require explicit, unambiguous HTTP 404 status evidence with NO conflicting non-404
+    HTTP status (so e.g. `HTTP 502 upstream not found for /actions/runs/40417` or a statusless
+    `could not find run` message NEVER retires a live remote build!)."""
+    statuses: set[int] = set()
+    for pat in (
+        r'\bhttp(?:/\d(?:\.\d)?)?\s+([1-5][0-9]{2})\b',
+        r'\bstatus(?:\s+code)?\s*[:=]\s*([1-5][0-9]{2})\b',
+        r'"status"\s*:\s*"?([1-5][0-9]{2})"?\b',
+    ):
+        for m in re.finditer(pat, err_text, flags=re.IGNORECASE):
+            statuses.add(int(m.group(1)))
+    return statuses == {404}
 
 
 def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
@@ -391,228 +435,273 @@ def reconcile_pending_dispatch(dispatch_token: str, dispatch_started_at: str = '
     return 'pending', '', '', f'No workflow run matching dispatch token {dispatch_token} is visible yet on {target_repo}'
 
 
-run_id = ''
-run_url = ''
-rejoined_info = None
-if run_state_path.exists() or run_state_path.is_symlink():
-    # B19-17: Never treat an unreadable or malformed resumable state file as absence! Preserve it
-    # untouched and refuse to overwrite or dispatch a duplicate remote build!
-    try:
-        if run_state_path.is_symlink() or not run_state_path.is_file():
-            raise ValueError('run state path is not a regular file')
-        saved = json.loads(run_state_path.read_text(encoding='utf-8'))
-        if not isinstance(saved, dict):
-            raise ValueError('run state root is not a JSON object')
-        if not all(isinstance(saved.get(k), str) and saved.get(k) for k in ('version', 'commit', 'repo')):
-            raise ValueError('run state missing required version/commit/repo fields')
-    except Exception as exc:
-        sys.stderr.write(
-            f'❌ Existing resumable remote build state {run_state_path} is unreadable or malformed ({exc}); '
-            'preserving it untouched without dispatching a duplicate build. Inspect or remove it manually.\n'
-        )
-        raise SystemExit(1)
-    if (
-        saved.get('version') == expected_version
-        and saved.get('commit') == expected_commit
-        and saved.get('repo') == target_repo
-    ):
-        cand_id = str(saved.get('run_id') or '').strip()
-        pending_token = str(saved.get('dispatch_token') or '').strip()
-        pending_started_at = str(saved.get('dispatch_started_at') or '').strip()
-        if not re.fullmatch(r'[0-9]+', cand_id) and pending_token:
-            # B18-17 & B19-16: Reconcile previously persisted dispatch intent before ever dispatching a duplicate!
-            rec_status, rec_id, rec_url, rec_detail = reconcile_pending_dispatch(pending_token, pending_started_at)
-            if rec_status == 'found':
-                cand_id = rec_id
-                saved = dict(saved)
-                saved['run_id'] = rec_id
-                saved['run_url'] = rec_url
-                saved['dispatch_state'] = 'dispatched'
-                atomic_write_json(run_state_path, saved)
-                sys.stderr.write(f'ℹ️  Reconciled pending dispatch token {pending_token} -> run {rec_id} ({rec_url}).\n')
-            elif rec_status == 'timeout':
-                sys.stderr.write(f'❌ {rec_detail}; preserving dispatch intent at {run_state_path} without duplicate dispatch.\n')
-                raise SystemExit(124)
-            elif rec_status == 'pending':
+def _run_remote_build() -> None:
+    run_id = ''
+    run_url = ''
+    rejoined_info = None
+    if run_state_path.exists() or run_state_path.is_symlink():
+        # B19-17 & B20-11: Never treat an unreadable, malformed, or structurally incomplete
+        # resumable state file as absence! Preserve it untouched and refuse duplicate dispatch!
+        try:
+            if run_state_path.is_symlink() or not run_state_path.is_file():
+                raise ValueError('run state path is not a regular file')
+            saved = json.loads(run_state_path.read_text(encoding='utf-8'))
+            if not isinstance(saved, dict):
+                raise ValueError('run state root is not a JSON object')
+            if not all(isinstance(saved.get(k), str) and saved.get(k) for k in ('version', 'commit', 'repo')):
+                raise ValueError('run state missing required version/commit/repo fields')
+        except Exception as exc:
+            sys.stderr.write(
+                f'❌ Existing resumable remote build state {run_state_path} is unreadable or malformed ({exc}); '
+                'preserving it untouched without dispatching a duplicate build. Inspect or remove it manually.\n'
+            )
+            raise SystemExit(1)
+        if (
+            saved.get('version') == expected_version
+            and saved.get('commit') == expected_commit
+            and saved.get('repo') == target_repo
+        ):
+            raw_run_id = saved.get('run_id')
+            raw_token = saved.get('dispatch_token')
+            raw_state = saved.get('dispatch_state')
+            if raw_run_id is not None and not isinstance(raw_run_id, (str, int)) or isinstance(raw_run_id, bool):
                 sys.stderr.write(
-                    f'❌ Dispatch identification pending for token {pending_token} ({rec_detail}); '
-                    f'preserving {run_state_path} without dispatching a duplicate build. '
-                    'Retry once GitHub indexes the run, or remove the intent file if you verified no run was created.\n'
+                    f'❌ Existing resumable remote build state {run_state_path} has invalid run_id type ({raw_run_id!r}); '
+                    'preserving it untouched without dispatching a duplicate build.\n'
                 )
                 raise SystemExit(1)
-            else:
+            if raw_token is not None and not isinstance(raw_token, str):
                 sys.stderr.write(
-                    f'❌ Could not reconcile pending dispatch token {pending_token} ({rec_detail}); '
-                    f'preserving {run_state_path} without dispatching a duplicate build.\n'
+                    f'❌ Existing resumable remote build state {run_state_path} has invalid dispatch_token ({raw_token!r}); '
+                    'preserving it untouched without dispatching a duplicate build.\n'
                 )
                 raise SystemExit(1)
-        if re.fullmatch(r'[0-9]+', cand_id):
-            disposition, info, detail = inspect_existing_run(cand_id)
-            if disposition == 'rejoin' and info is not None:
-                rejoined_info = info
-                run_id = cand_id
-                run_url = str(rejoined_info.get('url') or saved.get('run_url') or '')
-                sys.stderr.write(f'ℹ️  Rejoining existing remote release build run {run_id} for {expected_commit[:12]} ({run_url})\n')
-            elif disposition == 'terminal-retire':
-                sys.stderr.write(f'ℹ️  Retiring unusable remote build run {cand_id}: {detail}; dispatching a fresh build for {expected_commit[:12]}.\n')
-                run_state_path.unlink(missing_ok=True)
-            elif disposition == 'timeout':
-                sys.stderr.write(f'❌ {detail}; state preserved at {run_state_path} for resume.\n')
-                raise SystemExit(124)
-            else:
-                # B17-15: Preserve saved run ID and exit retryably on transient lookup errors without duplicate dispatch!
+            if raw_state is not None and (not isinstance(raw_state, str) or raw_state.strip() not in ('', 'dispatching', 'dispatched')):
                 sys.stderr.write(
-                    f'❌ Could not verify saved remote build run {cand_id} ({detail}); '
-                    f'preserving {run_state_path} without dispatching a duplicate build. Retry once GitHub API recovers.\n'
+                    f'❌ Existing resumable remote build state {run_state_path} has unsupported dispatch_state ({raw_state!r}); '
+                    'preserving it untouched without dispatching a duplicate build.\n'
                 )
                 raise SystemExit(1)
+            cand_id = str(raw_run_id if raw_run_id is not None else '').strip()
+            pending_token = str(raw_token or '').strip()
+            dispatch_state = str(raw_state or '').strip()
+            pending_started_at = str(saved.get('dispatch_started_at') or '').strip()
+            if cand_id and not re.fullmatch(r'[0-9]+', cand_id):
+                sys.stderr.write(
+                    f'❌ Existing resumable remote build state {run_state_path} has non-numeric run_id ({cand_id!r}); '
+                    'preserving it untouched without dispatching a duplicate build.\n'
+                )
+                raise SystemExit(1)
+            if not cand_id and not pending_token:
+                sys.stderr.write(
+                    f'❌ Existing resumable remote build state {run_state_path} is structurally incomplete '
+                    f'(dispatch_state={dispatch_state or "<unset>"} with empty run_id and missing dispatch_token); '
+                    'preserving it untouched without dispatching a duplicate build.\n'
+                )
+                raise SystemExit(1)
+            if not cand_id and pending_token:
+                # B18-17 & B19-16: Reconcile previously persisted dispatch intent before ever dispatching a duplicate!
+                rec_status, rec_id, rec_url, rec_detail = reconcile_pending_dispatch(pending_token, pending_started_at)
+                if rec_status == 'found':
+                    cand_id = rec_id
+                    saved = dict(saved)
+                    saved['run_id'] = rec_id
+                    saved['run_url'] = rec_url
+                    saved['dispatch_state'] = 'dispatched'
+                    atomic_write_json(run_state_path, saved)
+                    sys.stderr.write(f'ℹ️  Reconciled pending dispatch token {pending_token} -> run {rec_id} ({rec_url}).\n')
+                elif rec_status == 'timeout':
+                    sys.stderr.write(f'❌ {rec_detail}; preserving dispatch intent at {run_state_path} without duplicate dispatch.\n')
+                    raise SystemExit(124)
+                elif rec_status == 'pending':
+                    sys.stderr.write(
+                        f'❌ Dispatch identification pending for token {pending_token} ({rec_detail}); '
+                        f'preserving {run_state_path} without dispatching a duplicate build. '
+                        'Retry once GitHub indexes the run, or remove the intent file if you verified no run was created.\n'
+                    )
+                    raise SystemExit(1)
+                else:
+                    sys.stderr.write(
+                        f'❌ Could not reconcile pending dispatch token {pending_token} ({rec_detail}); '
+                        f'preserving {run_state_path} without dispatching a duplicate build.\n'
+                    )
+                    raise SystemExit(1)
+            if re.fullmatch(r'[0-9]+', cand_id):
+                disposition, info, detail = inspect_existing_run(cand_id)
+                if disposition == 'rejoin' and info is not None:
+                    rejoined_info = info
+                    run_id = cand_id
+                    run_url = str(rejoined_info.get('url') or saved.get('run_url') or '')
+                    sys.stderr.write(f'ℹ️  Rejoining existing remote release build run {run_id} for {expected_commit[:12]} ({run_url})\n')
+                elif disposition == 'terminal-retire':
+                    sys.stderr.write(f'ℹ️  Retiring unusable remote build run {cand_id}: {detail}; dispatching a fresh build for {expected_commit[:12]}.\n')
+                    run_state_path.unlink(missing_ok=True)
+                elif disposition == 'timeout':
+                    sys.stderr.write(f'❌ {detail}; state preserved at {run_state_path} for resume.\n')
+                    raise SystemExit(124)
+                else:
+                    # B17-15: Preserve saved run ID and exit retryably on transient lookup errors without duplicate dispatch!
+                    sys.stderr.write(
+                        f'❌ Could not verify saved remote build run {cand_id} ({detail}); '
+                        f'preserving {run_state_path} without dispatching a duplicate build. Retry once GitHub API recovers.\n'
+                    )
+                    raise SystemExit(1)
 
-if not run_id:
-    # B18-17: Persist a durable dispatch intent with a unique operation token BEFORE calling GitHub
-    # so a lost/timed-out dispatch response can reconcile and rejoin on resume without duplicating builds!
-    dispatch_token = f'flux-{expected_version}-{uuid.uuid4().hex[:12]}'
-    dispatch_started_at = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-    atomic_write_json(run_state_path, {
-        'version': expected_version,
-        'ref': ref,
-        'commit': expected_commit,
-        'repo': target_repo,
-        'dispatch_state': 'dispatching',
-        'dispatch_token': dispatch_token,
-        'dispatch_started_at': dispatch_started_at,
-        'run_id': '',
-        'run_url': '',
-    })
-    rc, out, err = run_bounded([
-        'gh', 'workflow', 'run', 'release-build.yml',
-        '--repo', target_repo, '--ref', ref,
-        '-f', f'dispatch_token={dispatch_token}',
-    ])
+    if not run_id:
+        # B18-17: Persist a durable dispatch intent with a unique operation token BEFORE calling GitHub
+        # so a lost/timed-out dispatch response can reconcile and rejoin on resume without duplicating builds!
+        dispatch_token = f'flux-{expected_version}-{uuid.uuid4().hex[:12]}'
+        dispatch_started_at = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        atomic_write_json(run_state_path, {
+            'version': expected_version,
+            'ref': ref,
+            'commit': expected_commit,
+            'repo': target_repo,
+            'dispatch_state': 'dispatching',
+            'dispatch_token': dispatch_token,
+            'dispatch_started_at': dispatch_started_at,
+            'run_id': '',
+            'run_url': '',
+        })
+        rc, out, err = run_bounded([
+            'gh', 'workflow', 'run', 'release-build.yml',
+            '--repo', target_repo, '--ref', ref,
+            '-f', f'dispatch_token={dispatch_token}',
+        ])
+        if rc == 124:
+            sys.stderr.write(
+                f'❌ Timed out dispatching remote release build after {timeout_total:.1f}s '
+                f'(dispatch_token={dispatch_token}); preserved intent at {run_state_path} for reconciliation on resume.\n'
+            )
+            raise SystemExit(124)
+        if rc != 0:
+            if err:
+                sys.stderr.write(err)
+            sys.stderr.write(
+                f'❌ Failed to dispatch remote release build workflow (rc={rc}, dispatch_token={dispatch_token}); '
+                f'preserved intent at {run_state_path} so resume can reconcile before any retry.\n'
+            )
+            raise SystemExit(rc or 1)
+        run_url = out.strip().splitlines()[-1].strip() if out.strip() else ''
+        if run_url:
+            sys.stderr.write(run_url + '\n')
+        run_id = run_url.rsplit('/', 1)[-1] if run_url else ''
+        if not re.fullmatch(r'[0-9]+', run_id):
+            # Attempt immediate token reconciliation within remaining budget when gh omits run URL!
+            rec_status, rec_id, rec_url, rec_detail = reconcile_pending_dispatch(dispatch_token, dispatch_started_at)
+            if rec_status == 'found':
+                run_id, run_url = rec_id, rec_url
+            else:
+                sys.stderr.write(
+                    f'Missing workflow run ID (dispatch_token={dispatch_token}; {rec_detail}); '
+                    f'preserved intent at {run_state_path} for reconciliation on resume.\n'
+                )
+                raise SystemExit(124 if rec_status == 'timeout' else 1)
+        # Persist run ID + pinned commit BEFORE waiting so local timeout or interruption can rejoin cleanly (B16-05).
+        atomic_write_json(run_state_path, {
+            'version': expected_version,
+            'ref': ref,
+            'commit': expected_commit,
+            'repo': target_repo,
+            'dispatch_state': 'dispatched',
+            'dispatch_token': dispatch_token,
+            'dispatch_started_at': dispatch_started_at,
+            'run_id': run_id,
+            'run_url': run_url,
+        })
+
+    already_succeeded = (
+        rejoined_info is not None
+        and str(rejoined_info.get('status') or '').strip().lower() == 'completed'
+        and str(rejoined_info.get('conclusion') or '').strip().lower() == 'success'
+    )
+
+    if not already_succeeded:
+        rc, _, _ = run_bounded(['gh', 'run', 'watch', run_id, '--repo', target_repo, '--exit-status'], capture_stdout=False, stream_to_stderr=True)
+        if rc == 124:
+            sys.stderr.write(
+                f'❌ Remote release build watch timed out after {timeout_total:.1f}s (run_id={run_id}); '
+                f'reaped local waiter and recorded resumable run at {run_state_path}.\n'
+            )
+            raise SystemExit(124)
+        if rc != 0:
+            sys.stderr.write(f'❌ Remote release build run {run_id} failed (rc={rc}).\n')
+            raise SystemExit(rc)
+
+    rc, out, err = run_bounded(['gh', 'run', 'view', run_id, '--repo', target_repo, '--json', 'headSha', '--jq', '.headSha'])
     if rc == 124:
-        sys.stderr.write(
-            f'❌ Timed out dispatching remote release build after {timeout_total:.1f}s '
-            f'(dispatch_token={dispatch_token}); preserved intent at {run_state_path} for reconciliation on resume.\n'
-        )
+        sys.stderr.write(f'❌ Timed out reading remote build metadata for run {run_id}; recorded resumable run at {run_state_path}.\n')
         raise SystemExit(124)
     if rc != 0:
         if err:
             sys.stderr.write(err)
-        sys.stderr.write(
-            f'❌ Failed to dispatch remote release build workflow (rc={rc}, dispatch_token={dispatch_token}); '
-            f'preserved intent at {run_state_path} so resume can reconcile before any retry.\n'
-        )
         raise SystemExit(rc or 1)
-    run_url = out.strip().splitlines()[-1].strip() if out.strip() else ''
-    if run_url:
-        sys.stderr.write(run_url + '\n')
-    run_id = run_url.rsplit('/', 1)[-1] if run_url else ''
-    if not re.fullmatch(r'[0-9]+', run_id):
-        # Attempt immediate token reconciliation within remaining budget when gh omits run URL!
-        rec_status, rec_id, rec_url, rec_detail = reconcile_pending_dispatch(dispatch_token, dispatch_started_at)
-        if rec_status == 'found':
-            run_id, run_url = rec_id, rec_url
-        else:
-            sys.stderr.write(
-                f'Missing workflow run ID (dispatch_token={dispatch_token}; {rec_detail}); '
-                f'preserved intent at {run_state_path} for reconciliation on resume.\n'
-            )
-            raise SystemExit(124 if rec_status == 'timeout' else 1)
-    # Persist run ID + pinned commit BEFORE waiting so local timeout or interruption can rejoin cleanly (B16-05).
-    atomic_write_json(run_state_path, {
-        'version': expected_version,
-        'ref': ref,
-        'commit': expected_commit,
-        'repo': target_repo,
-        'dispatch_state': 'dispatched',
-        'dispatch_token': dispatch_token,
-        'dispatch_started_at': dispatch_started_at,
-        'run_id': run_id,
-        'run_url': run_url,
-    })
+    actual_commit = out.strip()
+    if actual_commit != expected_commit:
+        sys.stderr.write('Workflow commit mismatch\n')
+        raise SystemExit(1)
 
-already_succeeded = (
-    rejoined_info is not None
-    and str(rejoined_info.get('status') or '').strip().lower() == 'completed'
-    and str(rejoined_info.get('conclusion') or '').strip().lower() == 'success'
-)
-
-if not already_succeeded:
-    rc, _, _ = run_bounded(['gh', 'run', 'watch', run_id, '--repo', target_repo, '--exit-status'], capture_stdout=False, stream_to_stderr=True)
+    output_dir = cwd / f'build/remote-release-{run_id}'
+    output_dir.mkdir(parents=True, exist_ok=True)
+    rc, out, err = run_bounded(['gh', 'run', 'download', run_id, '--repo', target_repo, '-n', 'release-app', '-D', str(output_dir)])
     if rc == 124:
-        sys.stderr.write(
-            f'❌ Remote release build watch timed out after {timeout_total:.1f}s (run_id={run_id}); '
-            f'reaped local waiter and recorded resumable run at {run_state_path}.\n'
-        )
+        sys.stderr.write(f'❌ Timed out downloading remote release artifact for run {run_id}; recorded resumable run at {run_state_path}.\n')
         raise SystemExit(124)
     if rc != 0:
-        sys.stderr.write(f'❌ Remote release build run {run_id} failed (rc={rc}).\n')
-        raise SystemExit(rc)
+        if err:
+            sys.stderr.write(err)
+        raise SystemExit(rc or 1)
 
-rc, out, err = run_bounded(['gh', 'run', 'view', run_id, '--repo', target_repo, '--json', 'headSha', '--jq', '.headSha'])
-if rc == 124:
-    sys.stderr.write(f'❌ Timed out reading remote build metadata for run {run_id}; recorded resumable run at {run_state_path}.\n')
-    raise SystemExit(124)
-if rc != 0:
-    if err:
-        sys.stderr.write(err)
-    raise SystemExit(rc or 1)
-actual_commit = out.strip()
-if actual_commit != expected_commit:
-    sys.stderr.write('Workflow commit mismatch\n')
-    raise SystemExit(1)
+    if (output_dir / 'commit.txt').read_text(encoding='utf-8').strip() != expected_commit:
+        raise SystemExit(1)
+    if (output_dir / 'version.txt').read_text(encoding='utf-8').strip() != expected_version:
+        raise SystemExit(1)
+    checksum = (output_dir / 'SHA256SUMS').read_text(encoding='utf-8').split()[0]
+    actual_zip_sha = hashlib.sha256((output_dir / 'FluxMarkdown.app.zip').read_bytes()).hexdigest()
+    if actual_zip_sha != checksum:
+        raise SystemExit(1)
 
-output_dir = cwd / f'build/remote-release-{run_id}'
-output_dir.mkdir(parents=True, exist_ok=True)
-rc, out, err = run_bounded(['gh', 'run', 'download', run_id, '--repo', target_repo, '-n', 'release-app', '-D', str(output_dir)])
-if rc == 124:
-    sys.stderr.write(f'❌ Timed out downloading remote release artifact for run {run_id}; recorded resumable run at {run_state_path}.\n')
-    raise SystemExit(124)
-if rc != 0:
-    if err:
-        sys.stderr.write(err)
-    raise SystemExit(rc or 1)
+    # B18-08: Supervise post-download extraction, plist inspection, and entitlement verification under
+    # the SAME shared monotonic deadline and owned-PGID reaping so no phase can hold release locks forever!
+    rc, _, err = run_bounded(['ditto', '-x', '-k', str(output_dir / 'FluxMarkdown.app.zip'), str(output_dir)])
+    if rc == 124:
+        sys.stderr.write(f'❌ Timed out extracting remote release bundle for run {run_id}; recorded resumable run at {run_state_path}.\n')
+        raise SystemExit(124)
+    if rc != 0:
+        if err:
+            sys.stderr.write(err)
+        raise SystemExit(rc or 1)
 
-if (output_dir / 'commit.txt').read_text(encoding='utf-8').strip() != expected_commit:
-    raise SystemExit(1)
-if (output_dir / 'version.txt').read_text(encoding='utf-8').strip() != expected_version:
-    raise SystemExit(1)
-checksum = (output_dir / 'SHA256SUMS').read_text(encoding='utf-8').split()[0]
-actual_zip_sha = hashlib.sha256((output_dir / 'FluxMarkdown.app.zip').read_bytes()).hexdigest()
-if actual_zip_sha != checksum:
-    raise SystemExit(1)
+    app_path = output_dir / 'FluxMarkdown.app'
+    rc, plist_out, err = run_bounded([
+        '/usr/libexec/PlistBuddy', '-c', 'Print :CFBundleShortVersionString',
+        str(app_path / 'Contents/Info.plist'),
+    ])
+    if rc == 124:
+        sys.stderr.write(f'❌ Timed out reading Info.plist version from remote release bundle for run {run_id}.\n')
+        raise SystemExit(124)
+    if rc != 0:
+        if err:
+            sys.stderr.write(err)
+        raise SystemExit(rc or 1)
+    plist_ver = plist_out.strip()
+    if plist_ver != expected_version:
+        raise SystemExit(1)
 
-# B18-08: Supervise post-download extraction, plist inspection, and entitlement verification under
-# the SAME shared monotonic deadline and owned-PGID reaping so no phase can hold release locks forever!
-rc, _, err = run_bounded(['ditto', '-x', '-k', str(output_dir / 'FluxMarkdown.app.zip'), str(output_dir)])
-if rc == 124:
-    sys.stderr.write(f'❌ Timed out extracting remote release bundle for run {run_id}; recorded resumable run at {run_state_path}.\n')
-    raise SystemExit(124)
-if rc != 0:
-    if err:
-        sys.stderr.write(err)
-    raise SystemExit(rc or 1)
+    rc, _, _ = run_bounded([verify_script, '--expected-version', expected_version, str(app_path)], capture_stdout=False, stream_to_stderr=True)
+    if rc == 124:
+        sys.stderr.write(f'❌ Timed out verifying remote release entitlements/signatures for run {run_id}; recorded resumable run at {run_state_path}.\n')
+        raise SystemExit(124)
+    if rc != 0:
+        raise SystemExit(rc or 1)
+    print(str(app_path))
 
-app_path = output_dir / 'FluxMarkdown.app'
-rc, plist_out, err = run_bounded([
-    '/usr/libexec/PlistBuddy', '-c', 'Print :CFBundleShortVersionString',
-    str(app_path / 'Contents/Info.plist'),
-])
-if rc == 124:
-    sys.stderr.write(f'❌ Timed out reading Info.plist version from remote release bundle for run {run_id}.\n')
-    raise SystemExit(124)
-if rc != 0:
-    if err:
-        sys.stderr.write(err)
-    raise SystemExit(rc or 1)
-plist_ver = plist_out.strip()
-if plist_ver != expected_version:
-    raise SystemExit(1)
 
-rc, _, _ = run_bounded([verify_script, '--expected-version', expected_version, str(app_path)], capture_stdout=False, stream_to_stderr=True)
-if rc == 124:
-    sys.stderr.write(f'❌ Timed out verifying remote release entitlements/signatures for run {run_id}; recorded resumable run at {run_state_path}.\n')
-    raise SystemExit(124)
-if rc != 0:
-    raise SystemExit(rc or 1)
-print(str(app_path))
+try:
+    with acquire_remote_state_lock(run_state_path):
+        _run_remote_build()
+except (_InterruptedSignal, KeyboardInterrupt) as _exc:
+    _sig_num = _exc.signum if isinstance(_exc, _InterruptedSignal) else signal.SIGINT
+    sys.stderr.write(f'❌ Remote release build interrupted (signal={_sig_num}); state preserved at {run_state_path}.\n')
+    raise SystemExit(128 + _sig_num)
 PY_REMOTE_BUILD

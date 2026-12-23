@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import email.utils
 import fcntl
 import hashlib
 import os
@@ -15,6 +16,9 @@ import xml.etree.ElementTree as ET
 
 SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 DEFAULT_MAX_ITEMS = 15
+_RFC2822_ENGLISH_RE = re.compile(
+    r'^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} [+-]\d{4}$'
+)
 
 
 @contextlib.contextmanager
@@ -263,10 +267,19 @@ def validate_historical_item_build(node: ET.Element, idx: int) -> int | None:
     return next(iter(parsed))
 
 
-def validate_managed_item_element(node: ET.Element, target_version: str) -> None:
-    """Shared strict appcast <item> validator (B7-10, B12-18, B13-21):
+def validate_managed_item_element(
+    node: ET.Element,
+    target_version: str,
+    *,
+    expected_enclosure_url: str | None = None,
+    expected_enclosure_length: int | None = None,
+    expected_build: str | None = None,
+    expected_link: str | None = None,
+) -> None:
+    """Shared strict appcast <item> validator (B7-10, B12-18, B13-21, B20-02):
     Enforces allowed direct child tags, leaf-only scalar elements (ZERO nested XML children inside
-    description/version/title/etc.), strictly empty <enclosure>, and whitespace-only structural text/tails."""
+    description/version/title/etc.), strictly empty <enclosure>, whitespace-only structural text/tails,
+    AND exact presence of ALL mandatory Sparkle delivery fields (including <enclosure> url/length/type/edSignature)."""
     ns = {'s': SPARKLE}
     if node.attrib:
         raise ValueError(f'Target appcast <item> for {target_version} contains unexpected attributes: {sorted(node.attrib.keys())!r}')
@@ -315,31 +328,87 @@ def validate_managed_item_element(node: ET.Element, target_version: str) -> None
         ('enclosure', False),
     ):
         found = node.findall(tag, namespaces=ns) if use_ns else node.findall(tag)
+        if len(found) == 0:
+            raise ValueError(f'Target appcast item for {target_version} is missing required <{tag}> element')
         if len(found) > 1:
             raise ValueError(f'Target appcast item for {target_version} contains duplicate <{tag}> elements ({len(found)})')
     sv = node.findall('s:shortVersionString', namespaces=ns)
-    if len(sv) != 1 or (sv[0].text or '').strip() != target_version:
+    if (sv[0].text or '').strip() != target_version:
         raise ValueError(f'Target appcast item shortVersionString mismatch for {target_version}')
+    ver_text = (node.findall('s:version', namespaces=ns)[0].text or '').strip()
+    if not re.fullmatch(r'[0-9]+', ver_text):
+        raise ValueError(f'Target appcast item <sparkle:version> must be a decimal build number (got {ver_text!r})')
+    if expected_build is not None and ver_text != str(expected_build).strip():
+        raise ValueError(f'Target appcast item <sparkle:version> mismatch: expected {expected_build!r}, got {ver_text!r}')
     titles = node.findall('title')
-    if titles and (titles[0].text or '').strip() != f'Version {target_version}':
+    if (titles[0].text or '').strip() != f'Version {target_version}':
         raise ValueError(f'Target appcast item title must be "Version {target_version}" (got {(titles[0].text or "")!r})')
+    link_text = (node.findall('link')[0].text or '').strip()
+    if not link_text:
+        raise ValueError(f'Target appcast item <link> for {target_version} must be non-empty')
+    if expected_link is not None and link_text != expected_link:
+        raise ValueError(f'Target appcast item <link> mismatch: expected {expected_link!r}, got {link_text!r}')
+    pub_date_text = (node.findall('pubDate')[0].text or '').strip()
+    if not _RFC2822_ENGLISH_RE.match(pub_date_text):
+        raise ValueError(f'Target appcast item <pubDate> for {target_version} is invalid RFC 2822 date ({pub_date_text!r})')
+    try:
+        email.utils.parsedate_to_datetime(pub_date_text)
+    except Exception as exc:
+        raise ValueError(f'Target appcast item <pubDate> for {target_version} failed date parsing ({pub_date_text!r}): {exc}')
+    desc_text = (node.findall('description')[0].text or '').strip()
+    if not desc_text:
+        raise ValueError(f'Target appcast item <description> for {target_version} must be non-empty')
     min_sys = node.findall('s:minimumSystemVersion', namespaces=ns)
-    if min_sys and (min_sys[0].text or '').strip() != '11.0':
+    if (min_sys[0].text or '').strip() != '11.0':
         raise ValueError(f'Target appcast item minimumSystemVersion must be 11.0 (got {(min_sys[0].text or "")!r})')
-    enclosures = node.findall('enclosure')
-    if enclosures:
-        allowed_enc_attrs = {'url', 'length', 'type', f'{{{SPARKLE}}}edSignature'}
-        extra_enc_attrs = sorted(set(enclosures[0].attrib.keys()) - allowed_enc_attrs)
-        if extra_enc_attrs:
-            raise ValueError(f'Target appcast item <enclosure> for {target_version} contains unexpected attributes: {extra_enc_attrs!r}')
-        enc_type = enclosures[0].get('type')
-        if enc_type is not None and enc_type != 'application/octet-stream':
-            raise ValueError(f'Target appcast item enclosure MIME type must be application/octet-stream (got {enc_type!r})')
+    enc = node.findall('enclosure')[0]
+    sig_attr = f'{{{SPARKLE}}}edSignature'
+    required_enc_attrs = {'url', 'length', 'type', sig_attr}
+    actual_enc_attrs = set(enc.attrib.keys())
+    extra_enc_attrs = sorted(actual_enc_attrs - required_enc_attrs)
+    if extra_enc_attrs:
+        raise ValueError(f'Target appcast item <enclosure> for {target_version} contains unexpected attributes: {extra_enc_attrs!r}')
+    missing_enc_attrs = sorted(required_enc_attrs - actual_enc_attrs)
+    if missing_enc_attrs:
+        raise ValueError(f'Target appcast item <enclosure> for {target_version} is missing required attributes: {missing_enc_attrs!r}')
+    enc_url = (enc.get('url') or '').strip()
+    if not enc_url:
+        raise ValueError(f'Target appcast item <enclosure> url for {target_version} must be non-empty')
+    if expected_enclosure_url is not None and enc_url != expected_enclosure_url:
+        raise ValueError(f'Target appcast item <enclosure> url mismatch: expected {expected_enclosure_url!r}, got {enc_url!r}')
+    enc_len = (enc.get('length') or '').strip()
+    if not re.fullmatch(r'[1-9][0-9]*', enc_len):
+        raise ValueError(f'Target appcast item <enclosure> length for {target_version} must be a positive integer (got {enc_len!r})')
+    if expected_enclosure_length is not None and int(enc_len) != int(expected_enclosure_length):
+        raise ValueError(
+            f'Target appcast item <enclosure> length mismatch: expected {expected_enclosure_length}, got {enc_len}'
+        )
+    enc_type = enc.get('type')
+    if enc_type != 'application/octet-stream':
+        raise ValueError(f'Target appcast item enclosure MIME type must be application/octet-stream (got {enc_type!r})')
+    enc_sig = (enc.get(sig_attr) or '').strip()
+    if not enc_sig:
+        raise ValueError(f'Target appcast item <enclosure> sparkle:edSignature for {target_version} must be non-empty')
 
 
-def _validate_managed_target_item(raw_item: str, target_version: str) -> None:
+def _validate_managed_target_item(
+    raw_item: str,
+    target_version: str,
+    *,
+    expected_enclosure_url: str | None = None,
+    expected_enclosure_length: int | None = None,
+    expected_build: str | None = None,
+    expected_link: str | None = None,
+) -> None:
     node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_item}</rss>')[0]
-    validate_managed_item_element(node, target_version)
+    validate_managed_item_element(
+        node,
+        target_version,
+        expected_enclosure_url=expected_enclosure_url,
+        expected_enclosure_length=expected_enclosure_length,
+        expected_build=expected_build,
+        expected_link=expected_link,
+    )
 
 
 def verify_baseline_diff(
@@ -348,38 +417,68 @@ def verify_baseline_diff(
     target_version: str,
     max_items: int = DEFAULT_MAX_ITEMS,
     require_target: bool = False,
+    *,
+    expected_sha256: str | None = None,
+    expected_enclosure_url: str | None = None,
+    expected_enclosure_length: int | None = None,
+    expected_build: str | None = None,
+    expected_link: str | None = None,
 ) -> None:
-    """Verify current_path differs from baseline_path ONLY by target_version and optional retention pruning."""
-    base_text = _read_exact_text(baseline_path)
-    curr_text = _read_exact_text(current_path)
-    base_skel, base_items = _extract_item_blocks(base_text)
-    curr_skel, curr_items = _extract_item_blocks(curr_text)
-    curr_targets = [raw for ver, raw in curr_items if ver == target_version]
-    if require_target and len(curr_targets) != 1:
-        raise ValueError(f'Expected exactly 1 appcast item for target version {target_version} (found {len(curr_targets)})')
-    if len(curr_targets) == 1:
-        _validate_managed_target_item(curr_targets[0], target_version)
-    if base_text == curr_text:
-        return
-    if base_skel != curr_skel:
-        raise ValueError('Unexpected edits outside <item> entries in appcast.xml')
+    """Verify current_path differs from baseline_path ONLY by target_version and optional retention pruning,
+    under the shared appcast lock and bound to exact expected digest/artifact fields when supplied (B20-02)."""
+    with _appcast_lock(current_path):
+        curr_bytes = current_path.read_bytes()
+        if expected_sha256 is not None:
+            actual_sha = hashlib.sha256(curr_bytes).hexdigest()
+            if actual_sha != expected_sha256:
+                raise ValueError(
+                    f'appcast.xml bytes diverged from locked generation digest '
+                    f'(expected {expected_sha256[:12]}, got {actual_sha[:12]})'
+                )
+        base_text = _read_exact_text(baseline_path)
+        curr_text = curr_bytes.decode('utf-8')
+        base_skel, base_items = _extract_item_blocks(base_text)
+        curr_skel, curr_items = _extract_item_blocks(curr_text)
+        curr_targets = [raw for ver, raw in curr_items if ver == target_version]
+        if require_target and len(curr_targets) != 1:
+            raise ValueError(f'Expected exactly 1 appcast item for target version {target_version} (found {len(curr_targets)})')
+        if len(curr_targets) == 1:
+            _validate_managed_target_item(
+                curr_targets[0],
+                target_version,
+                expected_enclosure_url=expected_enclosure_url,
+                expected_enclosure_length=expected_enclosure_length,
+                expected_build=expected_build,
+                expected_link=expected_link,
+            )
+        if base_text == curr_text:
+            return
+        if base_skel != curr_skel:
+            raise ValueError('Unexpected edits outside <item> entries in appcast.xml')
 
-    base_others = [raw for ver, raw in base_items if ver != target_version]
-    curr_others = [raw for ver, raw in curr_items if ver != target_version]
+        base_others = [raw for ver, raw in base_items if ver != target_version]
+        curr_others = [raw for ver, raw in curr_items if ver != target_version]
 
-    if len(curr_targets) > 1:
-        raise ValueError(f'Multiple appcast items found for target version {target_version}')
+        if len(curr_targets) > 1:
+            raise ValueError(f'Multiple appcast items found for target version {target_version}')
 
-    expected_other_count = len(base_others)
-    if max_items and max_items > 0:
-        limit_for_others = max(0, max_items - len(curr_targets))
-        expected_other_count = min(expected_other_count, limit_for_others)
+        expected_other_count = len(base_others)
+        if max_items and max_items > 0:
+            limit_for_others = max(0, max_items - len(curr_targets))
+            expected_other_count = min(expected_other_count, limit_for_others)
 
-    if curr_others != base_others[:len(curr_others)] or len(curr_others) not in (len(base_others), expected_other_count):
-        raise ValueError('Unexpected edits to unrelated historical items in appcast.xml')
+        if curr_others != base_others[:len(curr_others)] or len(curr_others) not in (len(base_others), expected_other_count):
+            raise ValueError('Unexpected edits to unrelated historical items in appcast.xml')
 
 
-def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS, expected_input_sha256=None):
+def write_item(
+    path,
+    version,
+    item,
+    max_items=DEFAULT_MAX_ITEMS,
+    expected_input_sha256=None,
+    output_sha256_file: Path | None = None,
+):
     with _appcast_lock(path):
         raw_bytes = path.read_bytes()
         if expected_input_sha256 is not None:
@@ -469,6 +568,14 @@ def write_item(path, version, item, max_items=DEFAULT_MAX_ITEMS, expected_input_
                     raise ValueError(f'Appcast write verification failed: duplicate build number {build_val}')
                 seen_builds.add(build_val)
         _atomic_write_text(path, updated)
+        out_sha_target = output_sha256_file
+        if out_sha_target is None:
+            env_out = os.environ.get('APPCAST_DIGEST_OUT', '').strip()
+            if env_out:
+                out_sha_target = Path(env_out)
+        if out_sha_target is not None:
+            written_sha = hashlib.sha256(updated.encode('utf-8')).hexdigest()
+            _atomic_write_text(out_sha_target, written_sha + '\n')
 
 
 def prune_file(path, max_items=DEFAULT_MAX_ITEMS, expected_input_sha256=None):
@@ -499,10 +606,22 @@ def main(argv=None):
                         help='Only prune existing items to --max-items without inserting a new item')
     parser.add_argument('--expected-input-sha256', default=None,
                         help='Require locked input bytes to match this SHA-256 hex digest before mutating')
+    parser.add_argument('--output-sha256-file', type=Path, default=None,
+                        help='Atomically record the SHA-256 hex digest of the written appcast bytes under lock')
     parser.add_argument('--verify-baseline', type=Path, default=None,
                         help='Verify path differs from baseline XML only by version insert/replace and retention pruning')
     parser.add_argument('--require-target', action='store_true',
                         help='Require target version to appear uniquely in path during --verify-baseline')
+    parser.add_argument('--expected-sha256', default=None,
+                        help='Require locked appcast bytes to match this exact SHA-256 during --verify-baseline')
+    parser.add_argument('--expected-enclosure-url', default=None,
+                        help='Require target item <enclosure url> to match this exact URL during --verify-baseline')
+    parser.add_argument('--expected-enclosure-length', type=int, default=None,
+                        help='Require target item <enclosure length> to match this exact byte length during --verify-baseline')
+    parser.add_argument('--expected-build', default=None,
+                        help='Require target item <sparkle:version> to match this exact build number during --verify-baseline')
+    parser.add_argument('--expected-link', default=None,
+                        help='Require target item <link> to match this exact release URL during --verify-baseline')
     args = parser.parse_args(argv)
     if args.verify_baseline is not None:
         if not args.version:
@@ -513,6 +632,11 @@ def main(argv=None):
             args.version,
             max_items=args.max_items,
             require_target=args.require_target,
+            expected_sha256=args.expected_sha256,
+            expected_enclosure_url=args.expected_enclosure_url,
+            expected_enclosure_length=args.expected_enclosure_length,
+            expected_build=args.expected_build,
+            expected_link=args.expected_link,
         )
     elif args.prune_only:
         prune_file(args.path, max_items=args.max_items, expected_input_sha256=args.expected_input_sha256)
@@ -525,6 +649,7 @@ def main(argv=None):
             sys.stdin.read(),
             max_items=args.max_items,
             expected_input_sha256=args.expected_input_sha256,
+            output_sha256_file=args.output_sha256_file,
         )
 
 

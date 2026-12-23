@@ -183,14 +183,26 @@ try:
             return proc.poll() is not None and not _group_alive(pgid)
 
         try:
+            lifetime_fd_raw = os.environ.get('FLUX_DRIVER_LIFETIME_FD', '').strip()
+            lifetime_fd = int(lifetime_fd_raw) if lifetime_fd_raw.isdigit() else None
+            probe_exec = str(Path(sys.argv[1]).resolve())
             in_launch_critical_section = True
             try:
-                # B16-15: Launch probe in its own session/process group so teardown, timeout,
-                # interruption, and leader exit always verify and reap ALL probe descendants!
+                # B16-15 & B20-18: Launch probe in its own session/process group AND publish
+                # probe-launch.json IMMEDIATELY (before process_lstart) so a monitor suspended
+                # during the initial lookup or killed abruptly still leaves a verified launch record!
                 p = subprocess.Popen([sys.argv[1], 'flux-renderer://bundle/index.html', str(bundle), str(workload),
                                       str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), str(max_probe_seconds)],
                                      stdout=stdout, stderr=stderr, env=env, start_new_session=True)
                 probe_pgid = p.pid
+                write_json_atomic(out / 'probe-launch.json', {
+                    'runId': run_id,
+                    'monitorPid': os.getpid(),
+                    'probePid': p.pid,
+                    'probePgid': probe_pgid,
+                    'probeExecutable': probe_exec,
+                    'probeStartedAt': '',
+                })
             finally:
                 in_launch_critical_section = False
             if deferred_signal is not None:
@@ -199,14 +211,12 @@ try:
             if remaining <= 0:
                 raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
             probe_started_at = process_lstart(p.pid, timeout=min(5.0, remaining))
-            # B19-22: Immediately publish verified probe PGID + lstart + monitorPid BEFORE WebContent
-            # discovery so profile-footprint.py's fallback can terminate and verify the ENTIRE probe
-            # process group even if the monitor stalls before or after process-identity.json!
             write_json_atomic(out / 'probe-launch.json', {
                 'runId': run_id,
                 'monitorPid': os.getpid(),
                 'probePid': p.pid,
                 'probePgid': probe_pgid,
+                'probeExecutable': probe_exec,
                 'probeStartedAt': probe_started_at,
             })
             if monitor_deadline - time.monotonic() <= 0:
@@ -268,6 +278,15 @@ try:
                         identity_failure_reason = 'missing lstart in ps snapshot'
 
             while p.poll() is None:
+                if lifetime_fd is not None:
+                    import select as _select
+                    try:
+                        readable, _, _ = _select.select([lifetime_fd], [], [], 0)
+                        if readable:
+                            if os.read(lifetime_fd, 1) == b'':
+                                raise RuntimeError('Driver lifetime pipe closed; terminating probe group')
+                    except OSError:
+                        raise RuntimeError('Driver lifetime pipe unavailable; terminating probe group')
                 remaining = monitor_deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
@@ -324,7 +343,10 @@ try:
                 if not identity_verified and not (out / 'process-identity.json').exists():
                     write_json_atomic(out / 'process-identity.json', {
                         'runId': run_id,
+                        'monitorPid': os.getpid(),
                         'probePid': p.pid,
+                        'probePgid': probe_pgid,
+                        'probeExecutable': probe_exec,
                         'probeStartedAt': probe_started_at,
                         'webContentPid': final_reported,
                         'identityVerified': False,

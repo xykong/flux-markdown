@@ -54,8 +54,18 @@ log_bin="${FLUX_LOG_BIN:-/usr/bin/log}"
 COLLECTOR_HAD_ERROR=0
 
 ACTIVE_CAPTURE_PID=""
+ACTIVE_CAPTURE_LAUNCHING=0
+DEFERRED_SIGNAL=""
 on_collector_signal() {
   local sig="$1"
+  # B20-17: If a signal hits between spawning the background Perl supervisor and assigning its PID,
+  # defer exit until ACTIVE_CAPTURE_PID is captured so we always forward the signal and wait!
+  if [ "${ACTIVE_CAPTURE_LAUNCHING:-0}" = "1" ] && [ -z "${ACTIVE_CAPTURE_PID:-}" ]; then
+    if [ -z "${DEFERRED_SIGNAL:-}" ]; then
+      DEFERRED_SIGNAL="$sig"
+    fi
+    return 0
+  fi
   trap '' HUP INT TERM
   if [ -n "${ACTIVE_CAPTURE_PID:-}" ]; then
     kill "-$sig" "$ACTIVE_CAPTURE_PID" 2>/dev/null || true
@@ -73,9 +83,11 @@ capture() {
   local out_file="$output_dir/$label.txt"
   local meta_file="$output_dir/.$label.meta"
   local perl_rc=0 status=1 timed_out=false truncated=false io_err=false collector_error=false
-  # B18-22 & B19-19: Check every sysread/print/close($ofh) and metadata write return value;
-  # defer HUP/INT/TERM through fork and route signals through bounded owned-PGID teardown
-  # so interrupting evidence collection NEVER leaves the diagnostic command or descendants alive!
+  # B18-22, B19-19 & B20-17: Check every sysread/print/close($ofh) and metadata write return value;
+  # defer HUP/INT/TERM across BOTH the shell launch-to-PID window AND Perl fork so interrupting
+  # evidence collection NEVER orphans the supervisor or diagnostic probe!
+  DEFERRED_SIGNAL=""
+  ACTIVE_CAPTURE_LAUNCHING=1
   FLUX_EVIDENCE_LABEL="$label" /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
     my ($timeout_raw, $max_bytes_raw, $out_file, $meta_file, @cmd) = @ARGV;
     my $timeout = (defined $timeout_raw && $timeout_raw =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout_raw > 0) ? ($timeout_raw + 0) : 30.0;
@@ -220,7 +232,27 @@ capture() {
     }
     exit($io_err ? 97 : 0);
   ' -- "$cmd_timeout_sec" "$max_output_bytes" "$out_file" "$meta_file" "$@" &
-  ACTIVE_CAPTURE_PID=$!
+  local launched_pid=$!
+  if [ -n "${FLUX_TEST_COLLECT_BEFORE_PID_READY_FILE:-}" ] && [ "${FLUX_TEST_COLLECT_BEFORE_PID_LABEL:-$label}" = "$label" ]; then
+    printf '%s\n' "$$" > "$FLUX_TEST_COLLECT_BEFORE_PID_READY_FILE"
+    local _bw_i=0
+    while [ "$_bw_i" -lt 250 ] && [ -z "${DEFERRED_SIGNAL:-}" ]; do
+      if [ -n "${FLUX_TEST_COLLECT_BEFORE_PID_RELEASE_FILE:-}" ] && [ -e "$FLUX_TEST_COLLECT_BEFORE_PID_RELEASE_FILE" ]; then
+        break
+      fi
+      /bin/sleep 0.02 &
+      local _sw_pid=$!
+      wait "$_sw_pid" 2>/dev/null || true
+      _bw_i=$((_bw_i + 1))
+    done
+  fi
+  ACTIVE_CAPTURE_PID="$launched_pid"
+  ACTIVE_CAPTURE_LAUNCHING=0
+  if [ -n "${DEFERRED_SIGNAL:-}" ]; then
+    local _dsig="$DEFERRED_SIGNAL"
+    DEFERRED_SIGNAL=""
+    on_collector_signal "$_dsig"
+  fi
   wait "$ACTIVE_CAPTURE_PID" || perl_rc=$?
   ACTIVE_CAPTURE_PID=""
   if [ "$perl_rc" -ge 128 ] && [ "$perl_rc" -le 159 ]; then

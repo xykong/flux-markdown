@@ -1008,20 +1008,21 @@ write_rollback_txn_verified() {
     local init_state="${13:-present}"
     local stage_dir="${14:-${STAGE_DIR:-}}"
     local stage_dir_id="${15:-${STAGE_DIR_ID:-}}"
+    local staged_path="${16:-${STAGE_DIR:+$STAGE_DIR/FluxMarkdown.app}}"
     if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
         return 1
     fi
     python3 - "$TXN_FILE" "$TARGET_APP" "$bak_path" "$bak_id" "$rb_slot" "$stg_id" \
         "$bundle_pending" "$rereg_pending" "$ql_prefs_pending" "$ql_elec_pending" \
-        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" <<'PY_RB_TXN'
+        "$prefs_snap" "$prefs_marker" "$elec_marker" "$owner_uid" "$init_state" "$stage_dir" "$stage_dir_id" "$staged_path" <<'PY_RB_TXN'
 import json, os, sys, tempfile
 from pathlib import Path
 
 (
     txn, target, bak, bak_id, rb_slot, stg_id,
     bundle_p, rereg_p, prefs_p, elec_p,
-    prefs_snap, prefs_marker, elec_marker, owner_uid, init_state, stage_dir, stage_dir_id,
-) = sys.argv[1:18]
+    prefs_snap, prefs_marker, elec_marker, owner_uid, init_state, stage_dir, stage_dir_id, staged_path,
+) = sys.argv[1:19]
 payload = {
     "schema_version": 2,
     "writer": "dev",
@@ -1031,6 +1032,7 @@ payload = {
     "backup": bak,
     "backup_id": bak_id,
     "rollback_slot": rb_slot,
+    "staged": staged_path,
     "staged_id": stg_id,
     "stage_dir": stage_dir,
     "stage_dir_id": stage_dir_id,
@@ -1302,15 +1304,55 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
                     f"❌ Refusing to remove rollback slot {rb_slot_done}: identity does not match recorded staged_id "
                     f"({staged_id}); preserving {rb_slot_done} and {txn_path} untouched."
                 )
+        # B20-01: Persist and read back a terminal rollback record with all pending flags cleared
+        # BEFORE deleting any replay inputs / staging directory!
+        already_terminal = (
+            record.get("phase") == "rollback"
+            and record.get("bundle_pending") is False
+            and record.get("reregister_pending") is False
+            and record.get("ql_prefs_pending") is False
+            and record.get("ql_election_pending") is False
+        )
+        if not already_terminal:
+            if os.environ.get("FLUX_TEST_FAIL_ROLLBACK_TXN") == "1":
+                sys.exit(f"❌ Failed to persist terminal rollback completion record {txn_path}; retaining staging inputs.")
+            term_rec = dict(record)
+            term_rec["phase"] = "rollback"
+            term_rec["bundle_pending"] = False
+            term_rec["reregister_pending"] = False
+            term_rec["ql_prefs_pending"] = False
+            term_rec["ql_election_pending"] = False
+            persist_updated_txn(term_rec)
+            rb_check = json.loads(txn_path.read_text(encoding="utf-8"))
+            if (
+                rb_check.get("phase") != "rollback"
+                or rb_check.get("bundle_pending") is not False
+                or rb_check.get("reregister_pending") is not False
+                or rb_check.get("ql_prefs_pending") is not False
+                or rb_check.get("ql_election_pending") is not False
+            ):
+                sys.exit(f"❌ Terminal rollback record readback mismatch at {txn_path}; retaining staging inputs.")
+        if rb_slot_done and os.path.lexists(rb_slot_done):
             shutil.rmtree(rb_slot_done, ignore_errors=False)
         if cleanup_stage_if_done:
             cleanup_verified_stage_dir(allow_previous_backup=False)
-        txn_path.unlink(missing_ok=True)
+        if os.environ.get("FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP") == "1":
+            os._exit(137)
+        if os.environ.get("FLUX_TEST_FAIL_TXN_UNLINK") == "1":
+            sys.exit(f"❌ Failed to unlink terminal rollback journal {txn_path}; next run will retire it cleanly.")
+        try:
+            txn_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            sys.exit(f"❌ Failed to unlink terminal rollback journal {txn_path} ({exc}); next run will retire it cleanly.")
         print("TXN_HAS_POST_STEPS=false")
         return
     record = dict(record)
     record["phase"] = "rollback"
     record["bundle_pending"] = False
+    if staged_path and not record.get("staged"):
+        record["staged"] = staged_path
     persist_updated_txn(record)
     print("TXN_HAS_POST_STEPS=true")
     print(f"TXN_INIT_STATE={shlex.quote(init_state)}")
@@ -1322,8 +1364,9 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
     print(f"TXN_QL_ELEC_MARKER={shlex.quote(str(record.get('ql_election_write_marker') or ''))}")
     print(f"TXN_OWNER_UID={shlex.quote(str(record.get('user_uid') or ''))}")
     print(f"TXN_ROLLBACK_SLOT={shlex.quote(str(record.get('rollback_slot') or ''))}")
-    print(f"TXN_BACKUP_PATH={shlex.quote(bak)}")
+    print(f"TXN_BACKUP_PATH={shlex.quote(str(record.get('backup') or bak))}")
     print(f"TXN_BACKUP_ID={shlex.quote(bak_id)}")
+    print(f"TXN_STAGED_PATH={shlex.quote(str(record.get('staged') or staged_path))}")
     print(f"TXN_STAGED_ID={shlex.quote(staged_id)}")
     print(f"TXN_STAGE_DIR={shlex.quote(stage_dir)}")
     print(f"TXN_STAGE_DIR_ID={shlex.quote(stage_dir_id)}")
@@ -1359,9 +1402,10 @@ def isolate_and_remove_unconfirmed_absent_target() -> str:
 
 def restore_previous_over_staged(record: dict) -> dict:
     bak_src = resolve_verified_backup_source()
-    # B19-07: Persist `phase=rollback`, `bundle_pending=True`, and required `reregister_pending`
-    # / QL rollback flags BEFORE replacing target_app so a crash right after bundle restoration
-    # can NEVER skip LaunchServices/Quick Look re-registration on the next recovery run!
+    # B19-07 & B20-04: Persist `phase=rollback`, `bundle_pending=True`, resolved `backup=bak_src`,
+    # preserved `staged`, and required `reregister_pending` / QL rollback flags BEFORE replacing
+    # target_app so a mid-swap crash or restart can NEVER lose the actual backup path or skip
+    # LaunchServices/Quick Look re-registration!
     record = dict(record)
     if phase == "install":
         record = detect_pending_ql_on_disk(record)
@@ -1369,6 +1413,9 @@ def restore_previous_over_staged(record: dict) -> dict:
             record["reregister_pending"] = True
     record["phase"] = "rollback"
     record["bundle_pending"] = True
+    record["backup"] = bak_src
+    if staged_path:
+        record["staged"] = staged_path
     persist_updated_txn(record)
 
     # Optional deterministic test hook right between verifying backup/staged and performing the
@@ -1477,6 +1524,9 @@ if not os.path.lexists(target_app):
     rec = dict(rec)
     rec["phase"] = "rollback"
     rec["bundle_pending"] = True
+    rec["backup"] = bak_src
+    if staged_path:
+        rec["staged"] = staged_path
     persist_updated_txn(rec)
     rc = libc.renameatx_np(-2, os.fsencode(bak_src), -2, os.fsencode(target_app), RENAME_EXCL)
     if rc != 0:
@@ -1543,6 +1593,7 @@ PY_TXN_REC
     local TXN_ROLLBACK_SLOT=""
     local TXN_BACKUP_PATH=""
     local TXN_BACKUP_ID=""
+    local TXN_STAGED_PATH=""
     local TXN_STAGED_ID=""
     local TXN_STAGE_DIR=""
     local TXN_STAGE_DIR_ID=""
@@ -1630,6 +1681,15 @@ PY_TXN_REC
     fi
 
     if [ "$all_post_ok" = true ] && [ "$TXN_REREG_PENDING" = "false" ] && [ "$TXN_QL_PREFS_PENDING" = "false" ] && [ "$TXN_QL_ELEC_PENDING" = "false" ]; then
+        # B20-01: Persist and read back a terminal rollback record with all pending flags cleared
+        # BEFORE deleting any staging directory or replay inputs! Retain inputs on persistence failure.
+        if ! write_rollback_txn_verified "false" "false" "false" "false" \
+            "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
+            "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
+            "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH"; then
+            echo "❌ Failed to persist terminal rollback completion record $TXN_FILE; retaining $TXN_STAGE_DIR and replay inputs." >&2
+            return 1
+        fi
         if [ -n "$TXN_STAGE_DIR" ] && [ -d "$TXN_STAGE_DIR" ] && [ ! -L "$TXN_STAGE_DIR" ]; then
             python3 - "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TARGET_APP" "$TXN_OWNER_UID" "$TXN_STAGED_ID" <<'PY_POST_STAGE_CLEAN' || true
 import os, shutil, sys
@@ -1656,14 +1716,20 @@ for name in os.listdir(stage_dir):
 shutil.rmtree(stage_dir, ignore_errors=True)
 PY_POST_STAGE_CLEAN
         fi
-        rm -f "$TXN_FILE" || true
+        if [ "${FLUX_TEST_KILL_AFTER_POST_STAGE_CLEANUP:-0}" = "1" ]; then
+            kill -KILL $$
+        fi
+        if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! rm -f "$TXN_FILE"; then
+            echo "⚠️  Completed rollback recovery and persisted terminal journal $TXN_FILE, but failed to unlink $TXN_FILE; next run will retire it cleanly." >&2
+            return 1
+        fi
         echo "ℹ️  Completed interrupted rollback re-registration and Quick Look preference recovery." >&2
         return 0
     fi
     write_rollback_txn_verified "false" "$TXN_REREG_PENDING" "$TXN_QL_PREFS_PENDING" "$TXN_QL_ELEC_PENDING" \
         "$TXN_BACKUP_PATH" "$TXN_BACKUP_ID" "$TXN_ROLLBACK_SLOT" "$TXN_STAGED_ID" \
         "$TXN_QL_PREFS_SNAP" "$TXN_QL_PREFS_MARKER" "$TXN_QL_ELEC_MARKER" "$TXN_OWNER_UID" "$TXN_INIT_STATE" \
-        "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" || true
+        "$TXN_STAGE_DIR" "$TXN_STAGE_DIR_ID" "$TXN_STAGED_PATH" || true
     return 1
 }
 
@@ -2066,6 +2132,8 @@ cleanup() {
                     python3 - "$STAGE_DIR/FluxMarkdown.app" "$TARGET_APP" "$INITIAL_TARGET_ID" "$STAGED_OBJECT_ID" <<'PY_CLEANUP_MIDSWAP_REV' || ms_rev_rc=$?
 import ctypes, os, sys
 staged_p, target_p, exp_old, exp_new = sys.argv[1:5]
+if os.environ.get("FLUX_TEST_FAIL_CLEANUP_MIDSWAP_REV") == "1":
+    raise SystemExit(1)
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
 libc.renameatx_np.restype = ctypes.c_int
@@ -2421,15 +2489,25 @@ PY_RESTORE_EXCL
                     rm -f "$TXN_FILE" || true
                 else
                     keep_stage=true
+                    # B20-04: Preserve both backup and staged paths (and resolve actual backup location
+                    # when mid-swap reversal failed while the old bundle still resides at staged)!
                     local final_bak_path="" final_bak_id=""
                     if [ "$INITIAL_TARGET_STATE" = "present" ]; then
                         final_bak_path="$STAGE_DIR/previous.app"
                         final_bak_id="$INITIAL_TARGET_ID"
+                        if [ ! -e "$STAGE_DIR/previous.app" ] && [ ! -L "$STAGE_DIR/previous.app" ] && [ -d "$STAGE_DIR/FluxMarkdown.app" ] && [ ! -L "$STAGE_DIR/FluxMarkdown.app" ]; then
+                            local cur_stg_bak_id=""
+                            cur_stg_bak_id=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/FluxMarkdown.app" 2>/dev/null || true)
+                            if [ -n "$INITIAL_TARGET_ID" ] && [ "$cur_stg_bak_id" = "$INITIAL_TARGET_ID" ]; then
+                                final_bak_path="$STAGE_DIR/FluxMarkdown.app"
+                            fi
+                        fi
                     fi
                     write_rollback_txn_verified "$( [ "$bundle_restored_on_disk" = true ] && echo false || echo true )" \
                         "${rb_rereg_pending:-false}" "${rb_prefs_pending:-false}" "${rb_elec_pending:-false}" \
                         "$final_bak_path" "$final_bak_id" "${rollback_slot:-}" "$STAGED_OBJECT_ID" \
-                        "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$(id -u)" "$INITIAL_TARGET_STATE" || true
+                        "${QL_PREFS_SNAPSHOT:-}" "${QL_PREFS_WRITE_MARKER:-}" "${QL_ELECTION_WRITE_MARKER:-}" "$(id -u)" "$INITIAL_TARGET_STATE" \
+                        "$STAGE_DIR" "$STAGE_DIR_ID" "$STAGE_DIR/FluxMarkdown.app" || true
                 fi
             fi
         fi

@@ -45,6 +45,7 @@ REQUIRE_TAG_CHANGELOG="${APPCAST_REQUIRE_TAG_CHANGELOG:-0}"
 ALLOW_BACKFILL="${APPCAST_ALLOW_BACKFILL:-0}"
 CHANGELOG_FILE_OVERRIDE=""
 PACKAGED_INFO_PLIST_OVERRIDE=""
+OUTPUT_SHA256_FILE="${APPCAST_DIGEST_OUT:-}"
 DMG_FILE=""
 
 while [ "$#" -gt 0 ]; do
@@ -71,8 +72,13 @@ while [ "$#" -gt 0 ]; do
             ALLOW_BACKFILL=1
             shift
             ;;
+        --output-sha256-file)
+            [ "$#" -ge 2 ] || { echo "❌ Missing value for --output-sha256-file" >&2; exit 2; }
+            OUTPUT_SHA256_FILE="$2"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: $0 [--from-tag] [--changelog-file PATH] [--require-packaged-key] [--packaged-info-plist PATH] [--allow-backfill] <path-to-dmg>"
+            echo "Usage: $0 [--from-tag] [--changelog-file PATH] [--require-packaged-key] [--packaged-info-plist PATH] [--allow-backfill] [--output-sha256-file PATH] <path-to-dmg>"
             exit 0
             ;;
         *)
@@ -335,16 +341,29 @@ fi
 # Render the complete version section with the existing Markdown parser BEFORE checking existing appcast equality.
 CHANGELOG_HTML=$(node "$SCRIPT_DIR/render-release-notes.cjs" "$CHANGELOG_INPUT" "$FULL_VERSION")
 
-# Pin exact input digest BEFORE reading existing appcast state so write-appcast-item.py rejects
-# stale overwrites under its shared flock if a concurrent standalone edit raced in between (B19-12).
-INITIAL_APPCAST_SHA256=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' "$APPCAST_FILE")
-
-# Check whether this version or build already exists in appcast.xml, validating minimumSystemVersion,
-# single enclosure, uniqueness across builds, monotonicity, and description parity.
-EXISTING_STATE=$(python3 - "$APPCAST_FILE" "$FULL_VERSION" "$BUILD_NUMBER" "$DOWNLOAD_URL" "$RELEASE_URL" "$FILE_SIZE" "$ED_SIGNATURE" "$CHANGELOG_HTML" "$ALLOW_BACKFILL" <<'PY'
-import email.utils, re, sys, xml.etree.ElementTree as ET
+# Pin exact input digest AND check existing appcast state under the SAME shared appcast lock
+# so both `identical` preservation and fresh writes record the exact locked SHA-256 (B19-12, B20-02).
+EXISTING_STATE=$(python3 - "$APPCAST_FILE" "$FULL_VERSION" "$BUILD_NUMBER" "$DOWNLOAD_URL" "$RELEASE_URL" "$FILE_SIZE" "$ED_SIGNATURE" "$CHANGELOG_HTML" "$ALLOW_BACKFILL" "$OUTPUT_SHA256_FILE" "${APPCAST_FORCE_REPLACE:-0}" <<'PY'
+import atexit, email.utils, fcntl, hashlib, os, re, sys, tempfile, xml.etree.ElementTree as ET
+from pathlib import Path
 
 path, version, build, url, release_url, length, sig, expected_html, allow_backfill = sys.argv[1:10]
+out_sha_file = sys.argv[10] if len(sys.argv) > 10 else ""
+force_replace = sys.argv[11] if len(sys.argv) > 11 else "0"
+
+_appcast_p = Path(path)
+_lock_path = _appcast_p.parent / f'.{_appcast_p.name}.lock'
+_lock_path.parent.mkdir(parents=True, exist_ok=True)
+_lock_fd = os.open(str(_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+fcntl.flock(_lock_fd, fcntl.LOCK_EX)
+def _release_appcast_lock():
+    try:
+        fcntl.flock(_lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(_lock_fd)
+atexit.register(_release_appcast_lock)
+initial_sha = hashlib.sha256(_appcast_p.read_bytes()).hexdigest()
+
 NS = {'s': 'http://www.andymatuschak.org/xml-namespaces/sparkle'}
 RFC2822_ENGLISH_RE = re.compile(
     r'^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} [+-]\d{4}$'
@@ -398,17 +417,14 @@ for idx, item in enumerate(items, start=1):
 if not matches:
     if allow_backfill != "1" and max_other_build > 0 and build_int <= max_other_build:
         sys.exit(f"❌ Non-monotonic Sparkle build ({build_int}) does not exceed highest existing appcast build ({max_other_build})")
-    print("absent")
+    print(f"absent {initial_sha}")
     raise SystemExit(0)
 
 if len(matches) > 1:
-    print("conflict")
+    print(f"conflict {initial_sha}")
     raise SystemExit(0)
 
 item = matches[0]
-# Enforce exact full generated schema: cardinality == 1 for EVERY managed field, NO unexpected
-# delivery-restricting elements (sparkle:channel, maximumSystemVersion, phasedRolloutInterval, etc.),
-# and NO unexpected attributes on <item>, scalar children, or <enclosure> (B7-10, B12-18).
 required_single_tags = [
     ('title', None),
     ('link', None),
@@ -430,9 +446,6 @@ allowed_child_tags = {
     'enclosure',
 }
 allowed_enc_attrs = {'url', 'length', 'type', f'{{{NS["s"]}}}edSignature'}
-# B13-21: Require leaf-only scalar elements, strictly empty <enclosure>, and whitespace-only
-# structural text/tails so extra XML nodes inside <description>, <sparkle:version>, or <enclosure>
-# NEVER pass as identical.
 schema_ok = (
     not item.attrib
     and not (item.text or '').strip()
@@ -453,8 +466,6 @@ enc_attrs_ok = (
     and len(list(enc)) == 0
     and not (enc.text or '').strip()
 )
-# Compare CDATA HTML verbatim after trimming ONLY outer CDATA wrapper whitespace/line endings so
-# whitespace, double spaces, newlines, and indentation inside `<pre><code>` are never collapsed (B9-15).
 def normalize_cdata_wrapper(raw: str) -> str:
     return raw.replace("\r\n", "\n").strip()
 
@@ -484,11 +495,30 @@ if (
     and enc.get(f'{{{NS["s"]}}}edSignature') == sig
     and norm_desc == norm_expected
 ):
-    print("identical")
+    if force_replace != "1" and out_sha_file:
+        dest = Path(out_sha_file)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f'.{dest.name}.', suffix='.tmp', dir=str(dest.parent))
+        try:
+            with os.fdopen(fd, 'wb') as fh:
+                fh.write((initial_sha + "\n").encode('utf-8'))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_name, dest)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+    print(f"identical {initial_sha}")
 else:
-    print("conflict")
+    print(f"conflict {initial_sha}")
 PY
 )
+read -r EXISTING_STATE INITIAL_APPCAST_SHA256 <<EOF
+$EXISTING_STATE
+EOF
 
 if [ "$EXISTING_STATE" = "identical" ] && [ "${APPCAST_FORCE_REPLACE:-0}" != "1" ]; then
     echo "✅ Appcast already contains an identical entry for v$FULL_VERSION; preserving existing item."
@@ -532,8 +562,17 @@ EOF
 )
 
 # Pass content through stdin, never interpolate release text into executable code; enforce
-# shared-lock input digest verification so concurrent standalone edits are never erased (B19-12).
-printf '%s\n' "$TEMP_ITEM" | python3 "$SCRIPT_DIR/write-appcast-item.py" --expected-input-sha256 "$INITIAL_APPCAST_SHA256" "$APPCAST_FILE" "$FULL_VERSION"
+# shared-lock input digest verification and record the exact written SHA-256 under lock (B19-12, B20-02).
+if [ -n "$OUTPUT_SHA256_FILE" ]; then
+    printf '%s\n' "$TEMP_ITEM" | python3 "$SCRIPT_DIR/write-appcast-item.py" \
+        --expected-input-sha256 "$INITIAL_APPCAST_SHA256" \
+        --output-sha256-file "$OUTPUT_SHA256_FILE" \
+        "$APPCAST_FILE" "$FULL_VERSION"
+else
+    printf '%s\n' "$TEMP_ITEM" | python3 "$SCRIPT_DIR/write-appcast-item.py" \
+        --expected-input-sha256 "$INITIAL_APPCAST_SHA256" \
+        "$APPCAST_FILE" "$FULL_VERSION"
+fi
 
 echo "✅ Appcast updated successfully!"
 echo ""

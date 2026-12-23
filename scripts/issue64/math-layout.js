@@ -18,8 +18,16 @@ if (requestedTheme !== 'system') {
 }
 for (const context of ['app','quicklook','finder']) for (const uiLanguage of ['en','ar']) {
     await window.renderMarkdown(input.valid + '\n\n' + wide, {context,uiLanguage,theme:'system',showCopyButtons:true});
-    root.setAttribute('dir',uiLanguage==='ar'?'rtl':'ltr');
+    const expectedDirection = uiLanguage === 'ar' ? 'rtl' : 'ltr';
+    root.setAttribute('dir', expectedDirection);
     await window.waitForExportReady();
+    // B20-20: Assert and record the actual COMPUTED containing-block direction after rendering
+    // and settling, not merely the reflected `root.dir` attribute!
+    const computedDirection = getComputedStyle(root).direction;
+    assert(
+        computedDirection === expectedDirection,
+        `Containing block computed direction (${computedDirection}) disagrees with expected ${expectedDirection} for uiLanguage=${uiLanguage}`
+    );
     const background=getComputedStyle(root).backgroundColor;
     const rgb=background.match(/\d+/g).slice(0,3).map(Number);
     assert(theme==='dark' ? Math.max(...rgb)<100 : Math.min(...rgb)>200,'Native appearance and mathematical document colors disagree');
@@ -62,7 +70,8 @@ for (const context of ['app','quicklook','finder']) for (const uiLanguage of ['e
         referenceValid: true,
         copyControls: buttons.length,
         firstFormulaWidth: firstWidth,
-        documentDirection: root.dir,
+        documentDirection: computedDirection,
+        computedDirection,
     });
 }
 return {cases:results};

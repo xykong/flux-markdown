@@ -54,17 +54,37 @@ extension UsageTelemetryTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let first = UsageTelemetry(directory: root)
         let second = UsageTelemetry(directory: root)
+        // B20-26: Capture ONE timestamp before concurrent writes so crossing UTC midnight cannot
+        // flake by splitting the 40 views across two day buckets!
+        let fixedNow = Date()
         DispatchQueue.concurrentPerform(iterations: 40) { i in
             let store = i % 2 == 0 ? first : second
-            store.transaction { $0.record(source: "app", version: "1.0.1", os: "12.0", at: Date(), seconds: 0, views: 1) }
+            store.transaction { $0.record(source: "app", version: "1.0.1", os: "12.0", at: fixedNow, seconds: 0, views: 1) }
         }
         XCTAssertEqual(first.transaction { $0.buckets.first?.documents_viewed }, 40)
-        let now = Date()
-        XCTAssertNotNil(first.transaction { $0.prepare(at: now) }!)
-        XCTAssertNil(second.transaction { $0.prepare(at: now) }!)
+        XCTAssertNotNil(first.transaction { $0.prepare(at: fixedNow) }!)
+        XCTAssertNil(second.transaction { $0.prepare(at: fixedNow) }!)
         first.setEnabled(false)
         XCTAssertFalse(second.enabled)
         XCTAssertEqual(second.transaction { $0.buckets.count }, 0)
+    }
+    func testConcurrentWritesStraddlingUTCMidnightSplitAcrossTwoBuckets() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = UsageTelemetry(directory: root)
+        let second = UsageTelemetry(directory: root)
+        let formatter = ISO8601DateFormatter()
+        let beforeMidnight = formatter.date(from: "2026-10-19T23:59:59Z")!
+        let afterMidnight = beforeMidnight.addingTimeInterval(1)
+        DispatchQueue.concurrentPerform(iterations: 40) { i in
+            let store = i % 2 == 0 ? first : second
+            let ts = i < 25 ? beforeMidnight : afterMidnight
+            store.transaction { $0.record(source: "app", version: "1.0.1", os: "12.0", at: ts, seconds: 0, views: 1) }
+        }
+        let buckets = first.transaction { $0.buckets.sorted { $0.day < $1.day } } ?? []
+        XCTAssertEqual(buckets.map(\.day), ["2026-10-19", "2026-10-20"])
+        XCTAssertEqual(buckets.map(\.documents_viewed), [25, 15])
+        XCTAssertEqual(buckets.reduce(0) { $0 + $1.documents_viewed }, 40)
     }
     func testUTCMidnightSplitsUsage() {
         var state = UsageTelemetryState()

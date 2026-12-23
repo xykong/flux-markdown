@@ -70,6 +70,47 @@ let expectedM09Rect = topDownToPDFKit(244, 432, 540, 465)
 let expectedM10Rect = topDownToPDFKit(170.5, 476, 193.2, 503)
 let expectedM11Rect = topDownToPDFKit(247, 558, 348, 605)
 
+// B20-19: Render a clipped PDF region onto a white bitmap and count visible drawn foreground pixels
+// so neither vector-only M10 nor vector-only M09 can ever verify on a blank page!
+func countVisibleForegroundPixels(on page: PDFPage, in pdfRect: CGRect, scale: CGFloat = 2.0) -> Int {
+    let clamped = pdfRect.intersection(mediaBox)
+    guard !clamped.isNull && clamped.width >= 1.0 && clamped.height >= 1.0 else { return 0 }
+    let pxW = max(1, Int(ceil(clamped.width * scale)))
+    let pxH = max(1, Int(ceil(clamped.height * scale)))
+    let bytesPerRow = pxW * 4
+    var pixels = [UInt8](repeating: 255, count: pxH * bytesPerRow)
+    guard let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return 0 }
+    let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+    let rendered = pixels.withUnsafeMutableBytes { buf -> Bool in
+        guard let base = buf.baseAddress,
+              let ctx = CGContext(
+                  data: base,
+                  width: pxW,
+                  height: pxH,
+                  bitsPerComponent: 8,
+                  bytesPerRow: bytesPerRow,
+                  space: cs,
+                  bitmapInfo: bitmapInfo
+              ) else {
+            return false
+        }
+        ctx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
+        ctx.fill(CGRect(x: 0, y: 0, width: pxW, height: pxH))
+        ctx.scaleBy(x: scale, y: scale)
+        ctx.translateBy(x: -clamped.minX, y: -clamped.minY)
+        page.draw(with: .mediaBox, to: ctx)
+        return true
+    }
+    guard rendered else { return 0 }
+    var ink = 0
+    for i in stride(from: 0, to: pixels.count, by: 4) {
+        if pixels[i] < 245 || pixels[i + 1] < 245 || pixels[i + 2] < 245 {
+            ink += 1
+        }
+    }
+    return ink
+}
+
 // 1. B17-23: Verify clickable annotation covers the M10 `(1)` reference specifically!
 // Constrain matched text selections to the reviewed M10 region, and for vector-only PDFs require
 // meaningful overlap directly with the reviewed M10 bounds (never a wide 55x70pt margin).
@@ -80,12 +121,19 @@ let m10RefMatches = document.findString("(1)", withOptions: []).filter { sel in
     return sel.bounds(for: page2).intersects(m10TextSearchRegion)
 }
 let annotationCoversM10: Bool
+let m10VisibleCheckRect: CGRect
 if !m10RefMatches.isEmpty {
-    annotationCoversM10 = m10RefMatches.contains { sel in
+    var matchedRect: CGRect?
+    for sel in m10RefMatches {
         let selRect = sel.bounds(for: page2)
         let overlap = annBounds.intersection(selRect.insetBy(dx: -4, dy: -4))
-        return !overlap.isNull && overlap.width >= 4.0 && overlap.height >= 4.0
+        if !overlap.isNull && overlap.width >= 4.0 && overlap.height >= 4.0 {
+            matchedRect = selRect.union(annBounds)
+            break
+        }
     }
+    annotationCoversM10 = (matchedRect != nil)
+    m10VisibleCheckRect = matchedRect ?? annBounds.intersection(expectedM10Rect)
 } else {
     // Vector-only fallback: require direct meaningful overlap with the reviewed M10 `(1)` crop box.
     let directOverlap = annBounds.intersection(expectedM10Rect)
@@ -94,11 +142,17 @@ if !m10RefMatches.isEmpty {
     annotationCoversM10 = !directOverlap.isNull
         && directOverlap.width >= max(4.0, minRequiredWidth)
         && directOverlap.height >= max(4.0, minRequiredHeight)
+    m10VisibleCheckRect = directOverlap
 }
 guard annotationCoversM10 else {
     let annText = (page2.selection(for: annBounds.insetBy(dx: -4, dy: -4))?.string ?? "")
         .trimmingCharacters(in: .whitespacesAndNewlines)
     fputs("Equation-reference annotation bounds \(annBounds) do not cover M10 '(1)' reference at \(expectedM10Rect) (extracted=\(annText), m10RefMatches=\(m10RefMatches.count))\n", stderr)
+    exit(1)
+}
+let m10InkPixels = countVisibleForegroundPixels(on: page2, in: m10VisibleCheckRect.insetBy(dx: -2, dy: -2))
+guard m10InkPixels >= 8 else {
+    fputs("Equation-reference source M10 region \(m10VisibleCheckRect) has no visible drawn content (inkPixels=\(m10InkPixels)); refusing blank-source verification\n", stderr)
     exit(1)
 }
 
@@ -161,6 +215,20 @@ if expectedM08Rect.insetBy(dx: -8, dy: -8).contains(destPoint) {
 }
 if expectedM11Rect.insetBy(dx: -20, dy: -20).contains(destPoint) {
     fputs("Equation-reference destination \(destPoint) erroneously targets M11 equation\n", stderr)
+    exit(1)
+}
+
+// B20-19: Independently require visible drawn foreground content in the M09 target equation band
+// (strictly below M08 and above M10) so a blank target page never passes on coordinates alone!
+let m09VisibleRect = CGRect(
+    x: m09TargetRect.minX - 8.0,
+    y: max(annBounds.maxY + 2.0, m09TargetRect.minY - 8.0),
+    width: m09TargetRect.width + 16.0,
+    height: min(expectedM08Rect.minY - 4.0, m09TargetRect.maxY + 8.0) - max(annBounds.maxY + 2.0, m09TargetRect.minY - 8.0)
+)
+let m09InkPixels = countVisibleForegroundPixels(on: page2, in: m09VisibleRect)
+guard m09InkPixels >= 16 else {
+    fputs("Equation-reference target M09 region \(m09VisibleRect) has no visible drawn equation content (inkPixels=\(m09InkPixels), anchors=\(anchorRects.count)); refusing blank-target verification\n", stderr)
     exit(1)
 }
 

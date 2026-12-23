@@ -575,6 +575,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         preserve_tar_backup = False
         tar_replaced = False
         portfile_swapped = False
+        retain_export_intent = False
         deferred_sig = []
         prev_handlers = {}
 
@@ -723,11 +724,24 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                         pass
                     raise
 
-            # Verified Portfile, tarball, and optional digest committed cleanly; retire export intent and backups.
+            # B20-08: Make export intent retirement a checked transition! Retain the displaced
+            # original Portfile (`ptmp`) and backup tarball if retiring `export_intent_path` fails
+            # (including across the `finally` cleanup!) so `--resume` can still verify the surviving intent.
             try:
+                if os.environ.get("FLUX_TEST_FAIL_MACPORTS_INTENT_UNLINK") == "1":
+                    raise OSError("injected export intent unlink failure")
                 export_intent_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as unlink_err:
+                portfile_swapped = False
+                tar_replaced = False
+                retain_export_intent = True
+                ptmp = None
+                preserve_tar_backup = True
+                sys.stderr.write(
+                    f"❌ Failed to retire MacPorts export intent {export_intent_path} ({unlink_err}); "
+                    f"retaining displaced original Portfile and verified receipt for --resume.\n"
+                )
+                raise SystemExit(1)
             try:
                 os.unlink(ptmp)
             except OSError:
@@ -779,7 +793,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                             f"⚠️  Failed to remove newly created tarball {final_tarball} after Portfile failure: {rm_err}\n"
                         )
             # Retire export intent ONLY if Portfile was rolled back cleanly (otherwise preserve for recovery).
-            if not portfile_swapped:
+            if not portfile_swapped and not retain_export_intent:
                 try:
                     if "export_intent_path" in locals() and export_intent_path is not None:
                         export_intent_path.unlink(missing_ok=True)

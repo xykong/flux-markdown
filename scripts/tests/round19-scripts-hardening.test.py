@@ -1372,6 +1372,7 @@ exit 0
                                     'width': w / z, 'requestedTheme': t,
                                     'effectiveAppearance': t, 'prefersDarkMedia': (t == 'dark'),
                                     'theme': t, 'context': c, 'uiLanguage': l,
+                                    'documentDirection': ('rtl' if l == 'ar' else 'ltr'),
                                     'formulas': 13, 'localScroll': True, 'referenceValid': True,
                                 })
             return rows
@@ -1413,6 +1414,9 @@ exit 0
                 probe_bin.chmod(0o755)
                 # Build a disposable monitor driver that launches probe in a new session, writes probe-launch.json,
                 # optionally writes process-identity.json, then ignores SIGTERM (simulating a suspended/stalled monitor)!
+                # B20-24: Give the fake monitor a self-imposed 25s lifetime bound AND record its PID + lstart
+                # so the test's outermost `finally` independently reaps both fake monitor and probe group!
+                mon_meta_f = tmp / 'fake-monitor.json'
                 mon_script = tmp / 'fake-monitor.py'
                 mon_script.write_text(
                     f'''#!/usr/bin/env python3
@@ -1420,6 +1424,8 @@ import json, os, signal, subprocess, time
 from pathlib import Path
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 out = Path({str(out)!r})
+mon_lstart = ' '.join(subprocess.check_output(['/bin/ps', '-o', 'lstart=', '-p', str(os.getpid())], text=True).split())
+Path({str(mon_meta_f)!r}).write_text(json.dumps({{'pid': os.getpid(), 'lstart': mon_lstart}}))
 p = subprocess.Popen([{str(probe_bin)!r}], start_new_session=True)
 lstart = ' '.join(subprocess.check_output(['/bin/ps', '-o', 'lstart=', '-p', str(p.pid)], text=True).split())
 (out / 'probe-launch.json').write_text(json.dumps({{
@@ -1430,8 +1436,15 @@ if {write_identity!r}:
         'runId': 'r19', 'monitorPid': os.getpid(), 'probePid': p.pid, 'probePgid': p.pid,
         'probeStartedAt': lstart, 'webContentPid': 1, 'identityVerified': True, 'startedAt': lstart,
     }}))
-while True:
-    time.sleep(1)
+dl = time.monotonic() + 25.0
+try:
+    while time.monotonic() < dl:
+        time.sleep(0.2)
+finally:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
 ''',
                     encoding='utf-8',
                 )
@@ -1462,16 +1475,50 @@ while True:
                     "finally:\n"
                     + pf_src[pf_src.index("        # Ignore secondary signals"):pf_src.index("if terminated_signum is not None:")]
                 )
-                r = subprocess.run(
-                    [sys.executable, '-c', driver_code],
-                    env=clean_git_env(FLUX_PROFILE_MONITOR_TERM_GRACE_SEC='0.4'),
-                    capture_output=True, text=True, timeout=15,
-                )
-                self.assertNotEqual(r.returncode, 0)
-                ppid = int(probe_pid_f.read_text(encoding='utf-8').strip())
-                cpid = int(child_pid_f.read_text(encoding='utf-8').strip())
-                self.assertTrue(wait_for_dead(ppid, timeout=3.0), 'Probe leader must be killed by fallback')
-                self.assertTrue(wait_for_dead(cpid, timeout=3.0), 'Probe descendant child in session must be killed by fallback')
+                def _ps_lstart(pid_v: int) -> str:
+                    rp = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pid_v)], capture_output=True, text=True)
+                    return ' '.join(rp.stdout.split()) if rp.returncode == 0 else ''
+
+                try:
+                    r = subprocess.run(
+                        [sys.executable, '-c', driver_code],
+                        env=clean_git_env(FLUX_PROFILE_MONITOR_TERM_GRACE_SEC='0.4'),
+                        capture_output=True, text=True, timeout=15,
+                    )
+                    self.assertNotEqual(r.returncode, 0)
+                    ppid = int(probe_pid_f.read_text(encoding='utf-8').strip())
+                    cpid = int(child_pid_f.read_text(encoding='utf-8').strip())
+                    self.assertTrue(wait_for_dead(ppid, timeout=3.0), 'Probe leader must be killed by fallback')
+                    self.assertTrue(wait_for_dead(cpid, timeout=3.0), 'Probe descendant child in session must be killed by fallback')
+                finally:
+                    # B20-24: Independent verified cleanup of fake monitor and probe group regardless of driver outcome!
+                    if (out / 'probe-launch.json').is_file():
+                        try:
+                            pl = json.loads((out / 'probe-launch.json').read_text(encoding='utf-8'))
+                            p_pid = int(pl['probePid'])
+                            p_pgid = int(pl.get('probePgid') or p_pid)
+                            p_ls = str(pl.get('probeStartedAt') or '')
+                            if p_ls and _ps_lstart(p_pid) == p_ls:
+                                try:
+                                    os.killpg(p_pgid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                                wait_for_dead(p_pid, timeout=2.0)
+                        except Exception:
+                            pass
+                    if mon_meta_f.is_file():
+                        try:
+                            mm = json.loads(mon_meta_f.read_text(encoding='utf-8'))
+                            m_pid = int(mm['pid'])
+                            m_ls = str(mm.get('lstart') or '')
+                            if m_ls and _ps_lstart(m_pid) == m_ls:
+                                try:
+                                    os.kill(m_pid, signal.SIGKILL)
+                                except OSError:
+                                    pass
+                                wait_for_dead(m_pid, timeout=2.0)
+                        except Exception:
+                            pass
 
     # MARK: - B19-23 (P3): Vendor Quick Look recovery cleans up ql-ledger-live.plist & ql-ledger-verify.plist stage dir
 
@@ -1632,6 +1679,9 @@ while True:
                 'let ctx = CGContext(consumer: consumer, mediaBox: &media, nil)!\n'
                 'ctx.beginPDFPage(nil); ctx.endPDFPage()\n'
                 'ctx.beginPDFPage(nil)\n'
+                'ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)\n'
+                'ctx.fill(CGRect(x: 255, y: h - 460, width: 220, height: 18))\n'
+                'ctx.fill(CGRect(x: 174, y: h - 498, width: 14, height: 14))\n'
                 'let annRect = CGRect(x: x0, y: h - y1Top, width: x1 - x0, height: y1Top - y0Top)\n'
                 'ctx.addDestination("eq-target" as CFString, at: CGPoint(x: destX, y: h - destYTop))\n'
                 'ctx.setDestination("eq-target" as CFString, for: annRect)\n'

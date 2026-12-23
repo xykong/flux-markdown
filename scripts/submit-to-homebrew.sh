@@ -425,7 +425,15 @@ fi
 KEEP_WORK_ON_EXIT=1
 REUSE_REMOTE_BRANCH=0
 VERIFIED_PR_OID=""
-if [ -n "$(git ls-remote --heads origin "$BRANCH")" ]; then
+# B20-13: Check git ls-remote exit status explicitly so a transport error NEVER falls through
+# into the fresh-branch path and overwrites/fast-forwards an unverified existing fork branch!
+LS_REMOTE_BRANCH_RC=0
+LS_REMOTE_BRANCH_OUT=$(git ls-remote --heads origin "refs/heads/${BRANCH}") || LS_REMOTE_BRANCH_RC=$?
+if [ "$LS_REMOTE_BRANCH_RC" -ne 0 ]; then
+    echo "❌ Error: Failed to query remote fork branch origin/$BRANCH (git ls-remote exit=$LS_REMOTE_BRANCH_RC); aborting without modifying fork." >&2
+    exit 1
+fi
+if [ -n "$LS_REMOTE_BRANCH_OUT" ]; then
     echo "ℹ️  Found existing fork branch origin/$BRANCH; verifying whether it matches the checked cask..."
     git fetch origin "$BRANCH"
     REMOTE_BRANCH_OID=$(git rev-parse --verify FETCH_HEAD)
@@ -509,7 +517,9 @@ if [ "$REUSE_REMOTE_BRANCH" -eq 0 ]; then
         exit 1
     fi
 
-    git push origin "${COMMIT_OID}:refs/heads/${BRANCH}"
+    # B20-13: Make fresh fork branch creation conditional on an absent ref so a branch appearing
+    # after lookup is rejected atomically instead of fast-forwarding an unverified branch!
+    git push --force-with-lease="refs/heads/${BRANCH}:" origin "${COMMIT_OID}:refs/heads/${BRANCH}"
     VERIFIED_PR_OID="$COMMIT_OID"
 fi
 

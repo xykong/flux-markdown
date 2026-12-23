@@ -26,6 +26,10 @@ def clean_git_env(**extra: str) -> dict[str, str]:
         if not k.startswith('GIT_') and not k.startswith('FLUX_')
     }
     env['PYTHONDONTWRITEBYTECODE'] = '1'
+    # B20-23: Isolate Git fixtures from the developer's global/system config (e.g. commit.gpgSign, core.hooksPath)!
+    env['GIT_CONFIG_GLOBAL'] = '/dev/null'
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_TERMINAL_PROMPT'] = '0'
     env.update(extra)
     return env
 

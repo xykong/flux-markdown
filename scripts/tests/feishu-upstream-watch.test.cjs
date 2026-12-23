@@ -960,3 +960,68 @@ test('B17-21: cache miss + artifact inventory outage rejects initialize_baseline
   });
   assert.equal(nextRes.status, 'up-to-date');
 });
+
+test('B20-14: explicit initialize_baseline=true with resolve_pending=none on a current cursor absorbs new comment and metadata change without sending', async () => {
+  const { runPrepare } = require('../feishu-upstream-watch.cjs');
+  const newComment = {
+    id: 202,
+    body: 'New upstream comment',
+    updated_at: '2026-12-23T01:00:00Z',
+    user: { login: 'maintainer' },
+    html_url: issue.html_url + '#issuecomment-202',
+  };
+  const updatedIssue = { ...issue, title: 'Updated Hosting request', state: 'closed' };
+  let stored = {
+    version: 1,
+    generation: 7,
+    metadata: JSON.stringify([issue.title, issue.state, null, ['hosting-request']]),
+    comments: { [comment.id]: comment.updated_at },
+  };
+  const outputs = {};
+  const sent = [];
+  const res = await runPrepare({
+    github: {
+      rest: {
+        issues: {
+          get: async () => ({ data: updatedIssue }),
+          listComments: () => {},
+        },
+        actions: {
+          listArtifactsForRepo: () => {},
+        },
+      },
+      paginate: async (fn) => {
+        if (fn && fn.name === 'listComments') return [comment, newComment];
+        return [{
+          name: 'upstream-5412-gen-7-committed',
+          expired: false,
+          created_at: '2026-12-22T00:00:00Z',
+          expires_at: '2027-03-22T00:00:00Z',
+        }];
+      },
+    },
+    context: {
+      repo: { owner: 'xykong', repo: 'flux-markdown' },
+      payload: { inputs: { initialize_baseline: 'true', resolve_pending: 'none' } },
+    },
+    core: {
+      setOutput: (k, v) => { outputs[k] = v; },
+      info: () => {},
+    },
+    stateStore: {
+      read: () => structuredClone(stored),
+      write: (s) => { stored = structuredClone(s); },
+    },
+    sendImpl: async (payload) => { sent.push(payload); },
+  });
+
+  assert.equal(res.status, 'baseline-initialized');
+  assert.equal(res.hasPending, false);
+  assert.equal(res.generation, 8);
+  assert.equal(outputs.has_pending, 'false');
+  assert.equal(outputs.state_status, 'baseline-initialized');
+  assert.equal(sent.length, 0, 'No notification may be sent during explicit baseline reset');
+  assert.equal(stored.pending, undefined, 'No deliverable pending state may remain after reset');
+  assert.equal(stored.comments[newComment.id], newComment.updated_at, 'New comment must be absorbed into reset baseline');
+  assert.match(stored.metadata, /Updated Hosting request/, 'Metadata delta must be absorbed into reset baseline');
+});

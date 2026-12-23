@@ -53,10 +53,29 @@ verify_origin_matches_target_repo
 # Acquire checkout-wide lock BEFORE inspecting branch, git status, .version, or commit count
 # so concurrent major/minor/patch/publish runs cannot interleave working tree changes (B8-03).
 acquire_checkout_release_lock "$TARGET_REPO"
+RELEASE_VERSION_LOCK_HELD=""
 
 if [ "$(git branch --show-current)" != "master" ]; then
     echo "Release requires master" >&2
     exit 1
+fi
+
+# B20-07: On --resume, read and validate the target version and acquire the shared version lock
+# (strictly preserving checkout-lock -> version-lock order) BEFORE any early pre-commit recovery
+# writes (version bump, changelog, MacPorts Portfile/tarball) so deletion holding the version lock
+# cannot race with --resume commits!
+if $RESUME; then
+    if [ ! -f "$VERSION_FILE" ]; then
+        echo "❌ Missing $VERSION_FILE file during --resume." >&2
+        exit 1
+    fi
+    EARLY_RESUME_VERSION=$(tr -d '[:space:]' < "$VERSION_FILE")
+    if ! [[ "$EARLY_RESUME_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "❌ Invalid version in $VERSION_FILE ('$EARLY_RESUME_VERSION') during --resume." >&2
+        exit 1
+    fi
+    acquire_release_operation_lock "$TARGET_REPO" "$EARLY_RESUME_VERSION"
+    RELEASE_VERSION_LOCK_HELD="$EARLY_RESUME_VERSION"
 fi
 
 # B16-04: On --resume, recognize verified interrupted pre-commit version-bump (.version/CHANGELOG.md)
@@ -236,8 +255,10 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
             cl_mode = stat.S_IMODE(cl_path.stat().st_mode)
             new_cl_bytes = staged_cl_p.read_bytes()
             cfd, cl_tmp = tempfile.mkstemp(prefix='.CHANGELOG.resume.', dir=str(cl_path.parent))
-            # B18-13: Track whether cl_tmp holds verified discardable bytes (generated or unmodified
-            # base). Once swapped with CHANGELOG.md, NEVER unlink cl_tmp unless verified safe!
+            # B18-13 & B20-06: Record the recovery swap path in prep-intent BEFORE swapping and
+            # persist changelog_displaced_verified=True BEFORE unlinking cl_tmp so a later --resume
+            # after a failed commit never tries to re-read a stale or deleted swap file!
+            prev_cl_swap_raw = str(intent.get('changelog_swap_path') or '')
             cl_tmp_safe_to_unlink = True
             try:
                 os.fchmod(cfd, cl_mode)
@@ -245,6 +266,10 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                     cf.write(new_cl_bytes)
                     cf.flush()
                     os.fsync(cf.fileno())
+                intent = dict(intent)
+                intent['changelog_swap_path'] = cl_tmp
+                intent['changelog_displaced_verified'] = False
+                persist_intent_update(intent)
                 libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
                 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
                 libc.renameatx_np.restype = ctypes.c_int
@@ -274,7 +299,20 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                         f'❌ Concurrent edit detected on CHANGELOG.md and reverse swap could not be confirmed; '
                         f'preserving displaced edits untouched at {cl_tmp}.'
                     )
+                intent = dict(intent)
+                intent['changelog_displaced_verified'] = True
+                persist_intent_update(intent)
                 cl_tmp_safe_to_unlink = True
+                # Clean up any leftover unexchanged swap file from the earlier interrupted run ONLY
+                # if its bytes match the exact generated new changelog (never deleting user edits!).
+                if prev_cl_swap_raw and prev_cl_swap_raw != cl_tmp:
+                    prev_p = Path(prev_cl_swap_raw)
+                    if prev_p.is_file() and not prev_p.is_symlink():
+                        try:
+                            if hashlib.sha256(prev_p.read_bytes()).hexdigest() == expected_new_cl_sha:
+                                prev_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
             finally:
                 if cl_tmp_safe_to_unlink:
                     try:
@@ -638,8 +676,11 @@ check_remote_tag_absent() {
 if $RESUME; then
     NEW_FULL_VERSION="$CURRENT_FULL_VERSION"
     TAG="v$NEW_FULL_VERSION"
-    # Serialize prepare/resume/publish/delete for the same repo + version via shared OS flock (B7-01).
-    acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
+    # Serialize prepare/resume/publish/delete for the same repo + version via shared OS flock (B7-01, B20-07).
+    if [ "${RELEASE_VERSION_LOCK_HELD:-}" != "$NEW_FULL_VERSION" ]; then
+        acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
+        RELEASE_VERSION_LOCK_HELD="$NEW_FULL_VERSION"
+    fi
 
     # Prevent overwriting frozen evidence for EITHER this exact version OR an earlier unpublished version
     # (including latest-only release-manifest.json) BEFORE moving notes, DMG, or tarball inputs (B13-15).

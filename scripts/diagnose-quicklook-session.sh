@@ -783,21 +783,51 @@ run_packaging_step_bounded(){
   if (!$reaped) {
    kill("TERM", -$cpid); kill("TERM", $cpid);
    my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
-   while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $td) {
-    my $wp = waitpid($cpid, WNOHANG);
-    if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+   while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $td) {
+    if (!$reaped) {
+     my $wp = waitpid($cpid, WNOHANG);
+     if ($wp == $cpid || $wp < 0) { $reaped = 1; }
+    }
+    last if $reaped && !kill(0, -$cpid);
     sleep 0.02;
    }
    if (!$reaped || kill(0, -$cpid)) {
     kill("KILL", -$cpid); kill("KILL", $cpid);
     my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
-    while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-     my $wp = waitpid($cpid, WNOHANG);
-     if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+    while ((!$reaped || kill(0, -$cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+     if (!$reaped) {
+      my $wp = waitpid($cpid, WNOHANG);
+      if ($wp == $cpid || $wp < 0) { $reaped = 1; }
+     }
+     last if $reaped && !kill(0, -$cpid);
      sleep 0.02;
     }
    }
    exit 124;
+  }
+  # B20-15: Check owned process-group liveness on EVERY leader exit (0 or nonzero), waiting briefly
+  # within remaining budget and escalating TERM -> KILL ONLY against -$cpid before returning!
+  if (kill(0, -$cpid)) {
+   my $now = clock_gettime(CLOCK_MONOTONIC);
+   my $rem = $dl - $now;
+   my $nat_dl = $now + ($rem > 0 ? ($rem < 0.15 ? $rem : 0.15) : 0);
+   while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
+   if (kill(0, -$cpid)) {
+    kill("TERM", -$cpid);
+    $now = clock_gettime(CLOCK_MONOTONIC);
+    $rem = $dl - $now;
+    my $t_wait = $rem > 0 ? ($rem < 0.5 ? $rem : 0.5) : 0.1;
+    my $td = $now + $t_wait;
+    while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
+   }
+   if (kill(0, -$cpid)) {
+    kill("KILL", -$cpid);
+    my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.0;
+    while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
+   }
+   if (kill(0, -$cpid)) {
+    exit 125;
+   }
   }
   exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
  ' -- "$rem_ms" "$out_file" "$@"

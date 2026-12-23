@@ -128,9 +128,13 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
             stack.append(dep)
 
     stripped_verified = []
+    stripped_keys = set()
+    retained_keys = set()
     for key, entry in manifest.items():
         files = [entry['file']] + entry.get('css', []) + entry.get('assets', [])
         is_eager = key in eager_keys
+        entry_has_stripped = False
+        entry_has_retained = False
         for name in files:
             if extension_mode and is_host_only_typst_asset(name):
                 if is_eager:
@@ -142,13 +146,39 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
                 if candidate.exists():
                     raise ValueError(f'Host-only Typst asset leaked into QuickLook extension bundle: {name}')
                 stripped_verified.append(name)
+                entry_has_stripped = True
             else:
                 bundled_file(name)
+                entry_has_retained = True
+        if extension_mode and entry_has_stripped and entry_has_retained:
+            raise ValueError(
+                f'Mixed manifest entry {key!r} combines retained extension files with stripped host-only Typst assets'
+            )
+        if extension_mode and entry_has_stripped:
+            stripped_keys.add(key)
+        else:
+            retained_keys.add(key)
         for dependency in entry.get('imports', []) + entry.get('dynamicImports', []):
             if dependency not in manifest:
                 raise ValueError(f'Missing module dependency: {key} -> {dependency}')
 
     if extension_mode:
+        # B20-21: Check the static `imports` dependency closure of EVERY retained extension chunk
+        # (including lazy chunks!), allowing only optional `dynamicImports` into stripped host-only chunks!
+        for key in sorted(retained_keys):
+            visited = set()
+            q = list(manifest[key].get('imports', []))
+            while q:
+                dep = q.pop()
+                if dep in visited:
+                    continue
+                visited.add(dep)
+                if dep in stripped_keys:
+                    raise ValueError(
+                        f'Retained Quick Look extension chunk {key!r} statically imports stripped host-only '
+                        f'Typst chunk {dep!r}; only optional dynamicImports may target stripped host-only chunks'
+                    )
+                q.extend(manifest[dep].get('imports', []))
         # Also scan assets/ directly so unmanifested Typst WASM/fonts cannot sneak into the extension.
         assets_dir = bundle / 'assets'
         if assets_dir.is_dir():

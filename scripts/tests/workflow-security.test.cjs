@@ -992,6 +992,14 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('This does not fix #10, resolve #11, close #12 or track #13.'), []);
   assert.deepEqual(await runBody('This does not fix #10, resolve #11 or close #12. Fixes #14.'), [14]);
   assert.deepEqual(await runBody('This neither fixes #10, resolves #11 nor closes #12, but it fixes #15.'), [15]);
+
+  // B20-25: Contracted modal/auxiliary negatives with curly & straight apostrophes plus expanded
+  // forms (`couldn’t`, `couldn't`, `could not`, `wouldn’t`, `hasn't`) must suppress negated refs!
+  assert.deepEqual(await runBody('This patch couldn’t fix #42. It fixes #43.'), [43]);
+  assert.deepEqual(await runBody("This patch couldn't fix #42. It fixes #43."), [43]);
+  assert.deepEqual(await runBody('This patch could not fix #42. It resolves #43.'), [43]);
+  assert.deepEqual(await runBody('This change wouldn’t close #42; it fixes #43.'), [43]);
+  assert.deepEqual(await runBody("This PR hasn't resolved #42, but it closes #43."), [43]);
 });
 
 test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {
