@@ -82,6 +82,7 @@ import { prepareMathPrint } from './math-print';
 import { separateMathLinks } from './math-reference-links';
 import { installMathLayout } from './math-layout';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
+import { ensureMathStylesheet, clearMathStylesheet } from './math-styles';
 import './styles/math.css';
 import './styles/tsv.css';
 import 'github-markdown-css/github-markdown.css';
@@ -341,11 +342,21 @@ function captureMarkdownSourceSelectionAnchors(
         : { anchor: startAnchor, focus: endAnchor };
 }
 
-function capturePreSelectionOffset(pre: HTMLElement, node: Node, offset: number): number | null {
+function isTransientPrintControl(node: Node, boundary: Element): boolean {
+    let cur: Element | null = node instanceof Element ? node : node.parentElement;
+    while (cur && cur !== boundary) {
+        if (isRendererOwned(cur, 'ui-control') || isRendererOwned(cur, 'diff-marker')) return true;
+        cur = cur.parentElement;
+    }
+    return false;
+}
+
+function capturePreSelectionOffset(pre: HTMLElement, node: Node, offset: number, skipTransient = false): number | null {
     if (compareDomPoints(node, offset, pre, 0) <= 0) return 0;
     let totalLen = 0;
     const walkerAll = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
     for (let t = walkerAll.nextNode() as Text | null; t; t = walkerAll.nextNode() as Text | null) {
+        if (skipTransient && isTransientPrintControl(t, pre)) continue;
         totalLen += t.data.length;
     }
     if (compareDomPoints(node, offset, pre, pre.childNodes.length) >= 0) return totalLen;
@@ -356,6 +367,7 @@ function capturePreSelectionOffset(pre: HTMLElement, node: Node, offset: number)
         let charOffset = 0;
         const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
         for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+            if (skipTransient && isTransientPrintControl(text, pre)) continue;
             if (text === node) {
                 charOffset += Math.max(0, Math.min(offset, text.data.length));
                 break;
@@ -379,11 +391,12 @@ function capturePreSelectionOffset(pre: HTMLElement, node: Node, offset: number)
     }
 }
 
-function resolvePreSelectionOffset(pre: HTMLElement, targetOffset: number): { node: Node; offset: number } {
+function resolvePreSelectionOffset(pre: HTMLElement, targetOffset: number, skipTransient = false): { node: Node; offset: number } {
     let remaining = Math.max(0, targetOffset);
     const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
     let lastText: Text | null = null;
     for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
+        if (skipTransient && isTransientPrintControl(text, pre)) continue;
         lastText = text;
         if (remaining <= text.data.length) {
             return { node: text, offset: remaining };
@@ -558,20 +571,26 @@ window.addEventListener('beforeprint', () => {
 
     // Capture preview selection endpoints & direction BEFORE either Find highlight stripping OR
     // prepareMathPrint() heading grouping mutates the DOM, restoring them on afterprint unless the
-    // user actively changed selection during print (W16-10, W17-08).
+    // user actively changed selection during print (W16-10, W17-08, W18-09).
     if (!root.classList.contains('source-mode')) {
         const sel = window.getSelection();
         if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.anchorNode && sel.focusNode) {
             if (root.contains(sel.anchorNode) && root.contains(sel.focusNode)) {
-                const blocks = Array.from(root.children).filter((el): el is HTMLElement => el instanceof HTMLElement);
-                const capturePreviewPoint = (node: Node, offset: number): { blockIdx: number; charOffset: number } | null => {
+                const documentBlocks = () => Array.from(root.children).filter(
+                    (el): el is HTMLElement =>
+                        el instanceof HTMLElement &&
+                        !isRendererOwned(el, 'diff-marker') &&
+                        !isRendererOwned(el, 'ui-control')
+                );
+                const blocks = documentBlocks();
+                const capturePreviewPoint = (node: Node, offset: number): { blockRef: HTMLElement; blockIdx: number; charOffset: number } | null => {
                     let cur: Node | null = node;
                     while (cur && cur.parentNode !== root) cur = cur.parentNode;
-                    if (cur instanceof HTMLElement) {
+                    if (cur instanceof HTMLElement && !isRendererOwned(cur, 'diff-marker') && !isRendererOwned(cur, 'ui-control')) {
                         const blockIdx = blocks.indexOf(cur);
                         if (blockIdx >= 0) {
-                            const charOffset = capturePreSelectionOffset(cur, node, offset);
-                            if (charOffset !== null) return { blockIdx, charOffset };
+                            const charOffset = capturePreSelectionOffset(cur, node, offset, true);
+                            if (charOffset !== null) return { blockRef: cur, blockIdx, charOffset };
                         }
                     }
                     return null;
@@ -583,14 +602,18 @@ window.addEventListener('beforeprint', () => {
                         if (!isSamePrintDoc() || userChangedSelectionDuringPrint) return;
                         const liveSel = window.getSelection();
                         if (!liveSel) return;
-                        const liveBlocks = Array.from(root.children).filter((el): el is HTMLElement => el instanceof HTMLElement);
-                        const startBlock = liveBlocks[anchorPt.blockIdx];
-                        const endBlock = liveBlocks[focusPt.blockIdx];
+                        const liveBlocks = documentBlocks();
+                        const resolveBlock = (pt: { blockRef: HTMLElement; blockIdx: number }): HTMLElement | undefined => {
+                            if (pt.blockRef.isConnected && pt.blockRef.parentNode === root) return pt.blockRef;
+                            return liveBlocks[pt.blockIdx];
+                        };
+                        const startBlock = resolveBlock(anchorPt);
+                        const endBlock = resolveBlock(focusPt);
                         if (!startBlock || !endBlock) return;
                         applyRestoredSelection(
                             liveSel,
-                            resolvePreSelectionOffset(startBlock, anchorPt.charOffset),
-                            resolvePreSelectionOffset(endBlock, focusPt.charOffset)
+                            resolvePreSelectionOffset(startBlock, anchorPt.charOffset, true),
+                            resolvePreSelectionOffset(endBlock, focusPt.charOffset, true)
                         );
                     };
                 }
@@ -868,26 +891,31 @@ function buildMd(enableTypst = true, typstSources?: Map<string, string>): Markdo
             headingDomIdCounters?: Map<string, number>;
             explicitHtmlIds?: Set<string>;
             scannedExplicitIds?: Array<{ line: number; id: string }>;
+            suppressedHeadingSlugs?: Map<string, string>;
         };
         const usedDomIds = env.headingDomIds ?? (env.headingDomIds = new Set<string>());
         const domIdCounters = env.headingDomIdCounters ?? (env.headingDomIdCounters = new Map<string, number>());
         const explicitIds = env.explicitHtmlIds ?? (env.explicitHtmlIds = new Set<string>());
         const scannedExplicit: Array<{ line: number; id: string }> = env.scannedExplicitIds ?? (env.scannedExplicitIds = []);
+        const suppressedSlugs = env.suppressedHeadingSlugs ?? (env.suppressedHeadingSlugs = new Map<string, string>());
         const extractHtmlIds = (html: string, line: number) => {
-            if (!html || !/\bid\s*=/i.test(html)) return;
+            // Require a real `id=` attribute boundary so unrelated attributes like `data-id="foo"`
+            // never trigger ID reservation (W18-06).
+            if (!html || !/(?:^|[\s<])id\s*=/i.test(html)) return;
             const found: string[] = [];
             if (typeof document !== 'undefined') {
-                const tpl = document.createElement('template');
-                tpl.innerHTML = html;
-                tpl.content.querySelectorAll('[id]').forEach(el => {
+                // Sanitize via `sanitizeDocumentFragment` so IDs stripped by DOMPurify (e.g. DOM-clobbering
+                // `<a id="title">` or forbidden tags like `<form id="foo">`) are never reserved as surviving
+                // explicit anchors (W18-06). Never fall back to regex when DOM parsing succeeded with 0 IDs.
+                const sanitized = sanitizeDocumentFragment(html);
+                sanitized.querySelectorAll('[id]').forEach(el => {
                     if (el.closest('script, style, pre, code')) return;
                     const v = (el.getAttribute('id') || '').trim();
                     if (v) found.push(v);
                 });
-            }
-            if (found.length === 0) {
+            } else {
                 const stripped = html.replace(/<!--[\s\S]*?-->/g, '');
-                const re = /\bid\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi;
+                const re = /(?:^|[\s<])id\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s"'=<>`]+))/gi;
                 let m: RegExpExecArray | null;
                 while ((m = re.exec(stripped)) !== null) {
                     const v = (m[1] || m[2] || m[3] || '').trim();
@@ -941,6 +969,8 @@ function buildMd(enableTypst = true, typstSources?: Map<string, string>): Markdo
                 // so `<a href="#intro">` continues targeting the author's explicit anchor (W16-19).
                 if (!explicitIds.has(rawSlug)) {
                     token.attrSet('data-heading-slug', rawSlug);
+                } else {
+                    suppressedSlugs.set(domId, rawSlug);
                 }
                 token.attrSet('id', domId);
             }
@@ -1802,7 +1832,7 @@ function disposeBlockCopy(): void {
 }
 
 function clearMathStyles(): void {
-    document.getElementById('flux-math-styles')?.remove();
+    clearMathStylesheet();
 }
 
 function publishCommittedFeedbackGeneration(targetGen?: string): void {
@@ -2623,6 +2653,36 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         const documentFragment = batches.length ? renderBatch(0) :
             sanitizeDocumentFragment((previous ? '' : frontMatterHtml) + parser.renderer.render(tokens, parser.options, environment));
 
+        // Reconcile suppressed heading aliases against actually surviving IDs after full-document
+        // sanitization (e.g. if a split tag like `<form>` caused an inner explicit `id` to be stripped) (W18-06).
+        const suppressedSlugs = (environment as { suppressedHeadingSlugs?: Map<string, string> }).suppressedHeadingSlugs;
+        if (!batches.length && suppressedSlugs && suppressedSlugs.size > 0) {
+            const survivingIds = new Set<string>();
+            documentFragment.querySelectorAll<HTMLElement>('[id]').forEach(el => {
+                if (el.id) survivingIds.add(el.id);
+            });
+            for (const [domId, rawSlug] of suppressedSlugs.entries()) {
+                if (survivingIds.has(rawSlug)) continue;
+                const headingEl = Array.from(documentFragment.querySelectorAll<HTMLElement>('h1[id],h2[id],h3[id],h4[id],h5[id],h6[id]'))
+                    .find(h => h.id === domId);
+                if (!headingEl) continue;
+                const preferred = safeHeadingDomId(rawSlug);
+                if (!survivingIds.has(preferred)) {
+                    survivingIds.delete(domId);
+                    headingEl.id = preferred;
+                    survivingIds.add(preferred);
+                    for (const h of headings) {
+                        if (h.id === domId) h.id = preferred;
+                    }
+                    if (preferred !== rawSlug) {
+                        headingEl.setAttribute('data-heading-slug', rawSlug);
+                    }
+                } else {
+                    headingEl.setAttribute('data-heading-slug', rawSlug);
+                }
+            }
+        }
+
         // Allocate collision-free footnote item/ref IDs whenever a heading or authored element
         // already uses `fn1` / `fnref1`, updating both link directions atomically (W9-13).
         const footnoteSection = documentFragment.querySelector('section.footnotes');
@@ -2766,9 +2826,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
                     if (!isCurrent()) return;
                     const result = await renderMathSources(activeMathSources, mathNamespace, outputDiv, isCurrent);
                     if (!isCurrent()) return;
-                    let style = document.getElementById('flux-math-styles');
-                    if (!style) { style = document.createElement('style'); style.id = 'flux-math-styles'; document.head.appendChild(style); }
-                    style.textContent = result.css;
+                    ensureMathStylesheet(result.css, true);
                     const errorById = new Map(result.errors.map(error => [error.sourceId, error]));
                     for (const item of result.items) {
                         const target = placeholders.get(item.id);
@@ -3823,6 +3881,8 @@ const windowBridgeExports: Pick<
     | 'setFeedbackGeneration'
 > = {
     stepReadingZoom: (delta: number | null) => {
+        // Enforce modal ownership in the exported Swift-facing command as well as DOM keydown (W18-04).
+        if (helpOverlay?.isOpen()) return null;
         if (stepFocusedDiagram(delta)) return null;
         const level = delta === null ? 1 : Math.max(0.5, Math.min(3, getCurrentReadingZoom() + delta));
         window.requestZoomLevel(level);
@@ -3840,7 +3900,11 @@ const windowBridgeExports: Pick<
     captureReadingState,
     restoreReadingState,
     resyncScrollPosition,
-    navigateReadingHistory,
+    navigateReadingHistory: (direction: number) => {
+        // Suppress background document history navigation while Help or Diagram Focus owns focus (W18-04).
+        if (helpOverlay?.isOpen() || isDiagramFocusOpen()) return;
+        navigateReadingHistory(direction);
+    },
     updateReadingNavigation: updateNavigation,
     blockCopyResult,
     setFeedbackGeneration: (value: string, opts?: { sameDocument?: boolean }) => {

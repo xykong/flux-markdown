@@ -17,7 +17,7 @@ function escaped(source: string, position: number): boolean {
     return slashes % 2 === 1;
 }
 
-const PROTECTED_HTML_TAG_RE = /^<\s*(\/?)\s*(code|pre|script|style|textarea)\b[^>]*>/i;
+const PROTECTED_HTML_TAG_RE = /^<\s*(\/?)\s*(code|pre|script|style|textarea|svg|math)(?=[\s/>])[^>]*>/i;
 
 /** Recognize math before Markdown escapes, leaving TeX interpretation to the engine. */
 export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSource[] {
@@ -282,24 +282,45 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     }
                 }
             }
-            // Case 3: When the outer `$` opens a currency-like amount (e.g. `Price $5 ($x$).`) and
-            // `candidateClose` is immediately preceded by `(` whose matching `)` closes after the
-            // complete inner `$...$`, closing here would consume the parenthesized formula's opener (W17-06).
-            if (prev === '(' && candidateClose - 1 > start) {
+            // Case 3: When the outer `$` opens a currency-like amount (e.g. `Price $5 ($x$).` or
+            // `Price $5 and “$x$”`) and `candidateClose` is immediately preceded by `(` or an opening
+            // quote whose matching closer appears after the complete inner `$...$`, closing here
+            // would consume the inner formula's opener (W17-06, W18-15).
+            const quotePairs: Record<string, string> = {
+                '(': ')',
+                '“': '”',
+                '‘': '’',
+                '"': '"',
+                "'": "'",
+                '«': '»',
+                '「': '」',
+                '『': '』',
+            };
+            const expectedCloser = prev ? quotePairs[prev] : undefined;
+            if (expectedCloser && candidateClose - 1 > start) {
                 const between = state.src.slice(start + 1, candidateClose - 1);
-                const beforeParen = state.src[candidateClose - 2] || '';
-                const looksLikeCurrencyPrefix = /^\d[\d,.]*(?:\s|$)/.test(between)
-                    && /[\s([{"'“‘\-–—:;,.!?/]/.test(beforeParen);
+                const beforeDelim = state.src[candidateClose - 2] || '';
+                const looksLikeCurrencyPrefix = /^\d[\d,.]*(?:[\s,;:\-–—]|$)/.test(between)
+                    && /[\s([{"'“‘«「『\-–—:;,.!?/]/.test(beforeDelim);
                 if (looksLikeCurrencyPrefix) {
-                    let parenDepth = 1;
-                    for (let q = innerClose + 1; q < limit; q++) {
-                        const ch2 = state.src[q];
-                        if (ch2 === '\\') { q++; continue; }
-                        if (ch2 === '\n' && state.src[q + 1] === '\n') break;
-                        if (ch2 === '(') parenDepth++;
-                        else if (ch2 === ')') {
-                            parenDepth--;
-                            if (parenDepth === 0) return true;
+                    if (prev === '(') {
+                        let parenDepth = 1;
+                        for (let q = innerClose + 1; q < limit; q++) {
+                            const ch2 = state.src[q];
+                            if (ch2 === '\\') { q++; continue; }
+                            if (ch2 === '\n' && state.src[q + 1] === '\n') break;
+                            if (ch2 === '(') parenDepth++;
+                            else if (ch2 === ')') {
+                                parenDepth--;
+                                if (parenDepth === 0) return true;
+                            }
+                        }
+                    } else {
+                        for (let q = innerClose + 1; q < limit; q++) {
+                            const ch2 = state.src[q];
+                            if (ch2 === '\\') { q++; continue; }
+                            if (ch2 === '\n' && state.src[q + 1] === '\n') break;
+                            if (ch2 === expectedCloser) return true;
                         }
                     }
                 }

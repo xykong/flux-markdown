@@ -1,3 +1,5 @@
+import { isRendererOwned } from './renderer-owned';
+
 // Match strong RTL letters only (excluding Arabic-Indic digits, marks, and punctuation) (W9-30).
 const RTL_LETTER_REGEX = /(?=\p{L})[\u0590-\u05FF\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]/gu;
 const LETTER_REGEX = /\p{L}/gu;
@@ -97,26 +99,43 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
 
 /**
  * Extracts visible prose from a mounted preview root (used for incremental Follow updates where
- * the full DOM is already committed — W16-11).
+ * the full DOM is already committed — W16-11, W17-04, W18-10).
+ * Excludes renderer-owned chrome (WeakSet-tracked controls, placeholders, diff markers, error notices)
+ * and generated GitHub alert titles while preserving genuine image `alt` text so incremental Follow
+ * agrees with full-token RTL detection.
  */
 export function extractVisibleProseFromElement(root: Element): string {
     const parts: string[] = [];
-    // Exclude generated YAML frontmatter (`.yaml-frontmatter` as well as `.front-matter-card`) and
-    // include image `alt` descriptions so incremental Follow matches full-token RTL detection (W17-04).
-    const skipSelector = 'pre, code, script, style, noscript, svg, math, .flux-math, .flux-math-source, .mermaid, .vega-diagram, .graphviz-diagram, .typst-math-block, .typst-placeholder, .yaml-frontmatter, .front-matter-card, [data-flux-owned]';
+    const skipSelector = 'pre, code, script, style, noscript, svg, math, .flux-math, .flux-math-source, .mermaid, .vega-diagram, .graphviz-diagram, .typst-math-block, .typst-placeholder, .yaml-frontmatter, .front-matter-card, .markdown-alert-title, .diagram-tools, .mermaid-tools, .block-copy-tools, .selection-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, [data-flux-owned]';
+    const isExcludedAncestor = (el: Element | null): boolean => {
+        let cur: Element | null = el;
+        while (cur && cur !== root) {
+            if (
+                cur.matches(skipSelector) ||
+                isRendererOwned(cur, 'ui-control') ||
+                isRendererOwned(cur, 'blockquote-placeholder') ||
+                isRendererOwned(cur, 'diff-marker') ||
+                isRendererOwned(cur, 'error-node')
+            ) {
+                return true;
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    };
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
     let node: Node | null;
     while ((node = walker.nextNode())) {
         if (node.nodeType === Node.ELEMENT_NODE) {
             const el = node as Element;
-            if (el.tagName === 'IMG' && !el.closest(skipSelector)) {
+            if (el.tagName === 'IMG' && !isExcludedAncestor(el)) {
                 const alt = el.getAttribute('alt');
                 if (alt) parts.push(alt);
             }
             continue;
         }
         const parent = node.parentElement;
-        if (!parent || parent.closest(skipSelector)) continue;
+        if (!parent || isExcludedAncestor(parent)) continue;
         if (node.nodeValue) parts.push(node.nodeValue);
     }
     return parts.join(' ');

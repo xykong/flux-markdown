@@ -72,14 +72,19 @@ export function trackSVGImageLoad(svgImg: Element): { markLoaded: () => void; ma
     };
 }
 
+function isOwnedImageFailure(el: Element, requireOwned: boolean): boolean {
+    return el.classList.contains('image-load-failed') && (!requireOwned || isRendererOwned(el, 'error-node'));
+}
+
 /**
- * Shared source-eligibility check between image registration and export readiness (W14-06).
- * Returns false for intentional source-less `<img alt="...">` placeholders (which never load
- * in HTML5), while returning true for images with `src`, `srcset`, a `<picture>` `<source srcset>`,
- * an invalidated authored source, or an existing failure class.
+ * Shared source-eligibility check between image registration and export readiness (W14-06, W18-16).
+ * Returns false for intentional source-less `<img alt="...">` placeholders (including ones carrying
+ * an authored unowned `.image-load-failed` class in completed renders), while returning true for
+ * images with `src`, `srcset`, a `<picture>` `<source srcset>`, an invalidated authored source, or
+ * a renderer-owned failure state.
  */
-export function hasEligibleImageSource(img: HTMLImageElement): boolean {
-    if (img.classList.contains('image-load-failed')) return true;
+export function hasEligibleImageSource(img: HTMLImageElement, requireOwned = false): boolean {
+    if (isOwnedImageFailure(img, requireOwned)) return true;
     if (img.getAttribute('data-invalid-image-source') === 'true') return true;
     if (img.getAttribute('src')?.trim()) return true;
     if (img.getAttribute('srcset')?.trim()) return true;
@@ -99,13 +104,13 @@ export function hasEligibleImageSource(img: HTMLImageElement): boolean {
  * (for example, a 1x1 PNG selected as a 2x srcset candidate whose density-adjusted integer
  * naturalWidth rounds to 0 in WebKit) rather than failing to load.
  */
-export async function verifyCompletedZeroWidthImage(img: HTMLImageElement): Promise<boolean> {
+export async function verifyCompletedZeroWidthImage(img: HTMLImageElement, requireOwned = false): Promise<boolean> {
     if (img.naturalWidth > 0 || img.naturalHeight > 0) return true;
-    if (img.classList.contains('image-load-failed')) return false;
+    if (isOwnedImageFailure(img, requireOwned)) return false;
     if (typeof img.decode === 'function') {
         try {
             await img.decode();
-            return !img.classList.contains('image-load-failed');
+            return !isOwnedImageFailure(img, requireOwned);
         } catch {
             return false;
         }
@@ -161,10 +166,17 @@ function classifyImageElement(el: Element): { category?: 'local' | 'remote' | 'e
     return { category: undefined, canChooseImageFolder: false };
 }
 
-function buildImageExportError(message: string, root: HTMLElement, failingElement?: Element): ImageExportError {
+function buildImageExportError(
+    message: string,
+    root: HTMLElement,
+    failingElement?: Element,
+    requireOwned = false
+): ImageExportError {
     const failed = new Set<Element>();
     for (const el of Array.from(root.querySelectorAll('img.image-load-failed, svg image.image-load-failed'))) {
-        failed.add(el);
+        if (!requireOwned || isRendererOwned(el, 'error-node')) {
+            failed.add(el);
+        }
     }
     if (failingElement) failed.add(failingElement);
     const categories = new Set<'local' | 'remote' | 'embedded'>();
@@ -343,7 +355,7 @@ export async function waitForExportReady(
             const resolvedSvgHrefInPass = new Map<Element, string>();
 
             try {
-                const imgs = Array.from(root.querySelectorAll('img')).filter(hasEligibleImageSource);
+                const imgs = Array.from(root.querySelectorAll('img')).filter(img => hasEligibleImageSource(img, requireOwnedErrors));
                 forceEagerImages(imgs);
                 for (const img of imgs) {
                     initialSrcByImg.set(img, imageCandidateKey(img));
@@ -354,17 +366,17 @@ export async function waitForExportReady(
                 // creating any derived tracker/probe promises so an early throw can never leave an
                 // unhandled rejection on an earlier pending image!
                 for (const svgImg of svgImages) {
-                    if (svgImg.classList.contains('image-load-failed')) {
-                        throw buildImageExportError('Cannot export: an SVG image failed to load', root, svgImg);
+                    if (isOwnedImageFailure(svgImg, requireOwnedErrors)) {
+                        throw buildImageExportError('Cannot export: an SVG image failed to load', root, svgImg, requireOwnedErrors);
                     }
                     const href = readSVGImageHref(svgImg);
                     initialHrefBySvgImg.set(svgImg, href);
                     if (href && !isAllowedSVGExportHref(href)) {
-                        throw buildImageExportError('Cannot export: an SVG image reference could not be resolved', root, svgImg);
+                        throw buildImageExportError('Cannot export: an SVG image reference could not be resolved', root, svgImg, requireOwnedErrors);
                     }
                     const tracker = svgImageTrackers.get(svgImg);
                     if (tracker && tracker.state === 'failed') {
-                        throw buildImageExportError('Cannot export: an SVG image failed to load', root, svgImg);
+                        throw buildImageExportError('Cannot export: an SVG image failed to load', root, svgImg, requireOwnedErrors);
                     }
                 }
 
@@ -403,7 +415,7 @@ export async function waitForExportReady(
                                             markSVGImageExportFailure(svgImg);
                                         }
                                         throw err instanceof ImageExportError
-                                            ? buildImageExportError(err.message, root, svgImg)
+                                            ? buildImageExportError(err.message, root, svgImg, requireOwnedErrors)
                                             : err;
                                     });
                                     p2.catch(() => {});
@@ -433,7 +445,7 @@ export async function waitForExportReady(
                                 markSVGImageExportFailure(svgImg);
                             }
                             throw err instanceof ImageExportError
-                                ? buildImageExportError(err.message, root, svgImg)
+                                ? buildImageExportError(err.message, root, svgImg, requireOwnedErrors)
                                 : err;
                         }));
                     } else {
@@ -442,8 +454,8 @@ export async function waitForExportReady(
                 }
 
                 const images = imgs.map(img => {
-                    if (img.classList.contains('image-load-failed')) {
-                        return Promise.reject(buildImageExportError('Cannot export: an image failed to load', root, img));
+                    if (isOwnedImageFailure(img, requireOwnedErrors)) {
+                        return Promise.reject(buildImageExportError('Cannot export: an image failed to load', root, img, requireOwnedErrors));
                     }
                     const candidateAtStart = imageCandidateKey(img);
                     if (img.complete) {
@@ -455,9 +467,9 @@ export async function waitForExportReady(
                             resolvedImgSrcInPass.set(img, candidateAtStart);
                             return Promise.resolve();
                         }
-                        return verifyCompletedZeroWidthImage(img).then(ok => {
-                            if (!ok || img.classList.contains('image-load-failed')) {
-                                throw buildImageExportError('Cannot export: an image failed to load', root, img);
+                        return verifyCompletedZeroWidthImage(img, requireOwnedErrors).then(ok => {
+                            if (!ok || isOwnedImageFailure(img, requireOwnedErrors)) {
+                                throw buildImageExportError('Cannot export: an image failed to load', root, img, requireOwnedErrors);
                             }
                             const currentKey = imageCandidateKey(img);
                             if (currentKey === candidateAtStart) {
@@ -468,8 +480,8 @@ export async function waitForExportReady(
                     }
                     return new Promise<void>((resolve, reject) => {
                         const loaded = () => {
-                            if (img.classList.contains('image-load-failed')) {
-                                reject(buildImageExportError('Cannot export: an image failed to load', root, img));
+                            if (isOwnedImageFailure(img, requireOwnedErrors)) {
+                                reject(buildImageExportError('Cannot export: an image failed to load', root, img, requireOwnedErrors));
                                 return;
                             }
                             const candidateBeforeDecode = imageCandidateKey(img);
@@ -478,8 +490,8 @@ export async function waitForExportReady(
                                 resolve();
                                 return;
                             }
-                            verifyCompletedZeroWidthImage(img).then(ok => {
-                                if (ok && !img.classList.contains('image-load-failed')) {
+                            verifyCompletedZeroWidthImage(img, requireOwnedErrors).then(ok => {
+                                if (ok && !isOwnedImageFailure(img, requireOwnedErrors)) {
                                     const settledKey = imageCandidateKey(img);
                                     if (settledKey === candidateBeforeDecode) {
                                         verifiedZeroWidthCandidate.set(img, candidateBeforeDecode);
@@ -487,11 +499,11 @@ export async function waitForExportReady(
                                     resolvedImgSrcInPass.set(img, candidateBeforeDecode);
                                     resolve();
                                 } else {
-                                    reject(buildImageExportError('Cannot export: an image failed to load', root, img));
+                                    reject(buildImageExportError('Cannot export: an image failed to load', root, img, requireOwnedErrors));
                                 }
                             });
                         };
-                        const failed = () => reject(buildImageExportError('Cannot export: an image failed to load', root, img));
+                        const failed = () => reject(buildImageExportError('Cannot export: an image failed to load', root, img, requireOwnedErrors));
                         img.addEventListener('load', loaded, { once: true });
                         img.addEventListener('error', failed, { once: true });
                         passCleanup.push(() => { img.removeEventListener('load', loaded); img.removeEventListener('error', failed); });
@@ -546,18 +558,18 @@ export async function waitForExportReady(
             // No bare awaits occur here: if any image switched candidate, became incomplete, or
             // still needs a zero-width decode, another bounded pass runs inside the deadline/abort race.
             assertNoDocumentErrors();
-            const postImgs = Array.from(root.querySelectorAll('img')).filter(hasEligibleImageSource);
+            const postImgs = Array.from(root.querySelectorAll('img')).filter(img => hasEligibleImageSource(img, requireOwnedErrors));
             const postSvgImgs = Array.from(root.querySelectorAll('svg image'));
             let needsAnotherPass = false;
 
             for (const svgImg of postSvgImgs) {
-                if (svgImg.classList.contains('image-load-failed')) {
-                    throw buildImageExportError('Cannot export: an SVG image failed to load', root, svgImg);
+                if (isOwnedImageFailure(svgImg, requireOwnedErrors)) {
+                    throw buildImageExportError('Cannot export: an SVG image failed to load', root, svgImg, requireOwnedErrors);
                 }
                 const currentHref = readSVGImageHref(svgImg);
                 const tracker = svgImageTrackers.get(svgImg);
                 if (tracker?.state === 'failed') {
-                    throw buildImageExportError('Cannot export: an SVG image failed to load', root, svgImg);
+                    throw buildImageExportError('Cannot export: an SVG image failed to load', root, svgImg, requireOwnedErrors);
                 }
                 const initialHref = initialHrefBySvgImg.get(svgImg);
                 if (initialHref === undefined || initialHref !== currentHref) {
@@ -570,8 +582,8 @@ export async function waitForExportReady(
             }
 
             for (const img of postImgs) {
-                if (img.classList.contains('image-load-failed')) {
-                    throw buildImageExportError('Cannot export: an image failed to load', root, img);
+                if (isOwnedImageFailure(img, requireOwnedErrors)) {
+                    throw buildImageExportError('Cannot export: an image failed to load', root, img, requireOwnedErrors);
                 }
                 const currentKey = imageCandidateKey(img);
                 const initialKey = initialSrcByImg.get(img);

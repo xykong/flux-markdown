@@ -85,6 +85,7 @@ describe('W15-01: Pinned Mermaid 11.17.2 real-engine size-limit detection', () =
         const commentOverLimit = `%% Maximum text size in diagram exceeded\n${overLimitCode}`;
         const smallCommentControl = `flowchart TB\n%% ${'comment '.repeat(500)}\n  Alpha[First] --> Beta[Second]`;
         const authoredControl = 'graph TB\na[Maximum text size in diagram exceeded]\nstyle a fill:#faa';
+        const overLimitWithPhrase = `graph TB\n  A["Maximum text size in diagram exceeded"]-->B\n  B[${'d'.repeat(50030)}]`;
 
         const realCases: Array<{ id: string; code: string; theme: 'default' | 'dark' }> = [
             { id: 'mermaid-1-0-svg', code: overLimitCode, theme: 'default' },
@@ -93,6 +94,8 @@ describe('W15-01: Pinned Mermaid 11.17.2 real-engine size-limit detection', () =
             { id: 'mermaid-theme-1', code: smallCommentControl, theme: 'dark' },
             { id: 'mermaid-4-0-svg', code: authoredControl, theme: 'default' },
             { id: 'mermaid-theme-2', code: overLimitCode, theme: 'dark' },
+            { id: 'mermaid-5-0-svg', code: overLimitWithPhrase, theme: 'default' },
+            { id: 'mermaid-theme-3', code: overLimitWithPhrase, theme: 'dark' },
         ];
         const realSvgs = renderWithRealMermaid11(realCases);
         realCases.forEach((c, idx) => {
@@ -148,5 +151,19 @@ describe('W15-01: Pinned Mermaid 11.17.2 real-engine size-limit detection', () =
         const themeFail = await refreshThemeDependentDiagrams(h3.root, 'dark', () => true, () => {});
         expect(themeFail).toBe('failed');
         expect(h3.div.querySelector('.diagram-theme-error')).not.toBeNull();
+
+        // 6) W18-08: Over-limit chart whose real node label contains the sentinel phrase STILL
+        // fails as a size-limit error on BOTH initial render AND dark-theme refresh.
+        const h5 = makeHost('mermaid-5-0', overLimitWithPhrase);
+        await renderMermaidDiagrams([h5.root], h5.root, 'default', false, () => true, () => {});
+        expect(h5.div.querySelector('.mermaid-size-limit-error')).not.toBeNull();
+        expect(h5.div.querySelector('svg')).toBeNull();
+
+        const h6 = makeHost('mermaid-3-0', smallCommentControl);
+        await renderMermaidDiagrams([h6.root], h6.root, 'default', false, () => true, () => {});
+        rememberDiagramSource(h6.div, 'mermaid', overLimitWithPhrase);
+        const themeFailPhrase = await refreshThemeDependentDiagrams(h6.root, 'dark', () => true, () => {});
+        expect(themeFailPhrase).toBe('failed');
+        expect(h6.div.querySelector('.diagram-theme-error')).not.toBeNull();
     }, 30_000);
 });

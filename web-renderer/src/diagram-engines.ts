@@ -616,9 +616,10 @@ function applyVegaThemeConfig(
         if (!hasGuideTitleFill) headerDefaults.titleColor = fg;
         if (Object.keys(headerDefaults).length) mergeObj('header', headerDefaults);
 
-        if (!styleHasFill('text')) {
-            mergeObj('text', { fill: fg });
-        }
+        // Always supply a dark-surface default for base `config.text.fill` even when a named
+        // `config.style.text.fill` exists: in raw Vega, named styles only apply to marks opting into
+        // `style: "text"`, while unstyled text marks still read `config.text.fill` (W18-11).
+        mergeObj('text', { fill: fg });
 
         const mergeStyle = (k: string, d: Record<string, unknown>) => {
             const cur = existingStyle[k];
@@ -647,12 +648,16 @@ export function copySourceRange(from: Element, to: Element): void {
  */
 function isMermaidTextLimitFallbackSVG(root: ParentNode, processedCode: string): boolean {
     // Strip Mermaid comment lines (`%% ...`) so a large comment containing the warning phrase
-    // cannot defeat fallback detection, while preserving intentional diagram text (W15-01).
-    const uncommentedCode = processedCode
-        .split(/\r\n|\r|\n/)
-        .filter(line => !/^\s*%%/.test(line))
-        .join('\n');
-    if (uncommentedCode.includes(MERMAID_TEXT_LIMIT_SENTINEL)) return false;
+    // cannot defeat fallback detection, while preserving short intentional diagrams within
+    // Mermaid's effective `maxTextSize` limit (W15-01, W18-08).
+    const exceedsMaxTextSize = processedCode.length > MERMAID_MAX_TEXT_SIZE;
+    if (!exceedsMaxTextSize) {
+        const uncommentedCode = processedCode
+            .split(/\r\n|\r|\n/)
+            .filter(line => !/^\s*%%/.test(line))
+            .join('\n');
+        if (uncommentedCode.includes(MERMAID_TEXT_LIMIT_SENTINEL)) return false;
+    }
     const svg = root.querySelector('svg');
     if (!svg) return false;
     const nodes = svg.querySelectorAll('.node');

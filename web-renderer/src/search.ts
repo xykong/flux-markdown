@@ -674,6 +674,78 @@ export class SearchEngine {
             runText = '';
         };
 
+        let svgRunOwner: Element | null = null;
+        let svgRunSegments: TextSegment[] = [];
+        let svgRunText = '';
+
+        const hasSVGPositioningBreak = (prevNode: Text, nextNode: Text, owner: Element): boolean => {
+            // Two text nodes inside the same SVG <text> belong to different visual words/lines when
+            // `nextNode` enters a <tspan> carrying explicit `x`, `y`, or non-zero `dx`/`dy` positioning.
+            let cur: Element | null = nextNode.parentElement;
+            while (cur && cur !== owner) {
+                if (cur.localName.toLowerCase() === 'tspan' && !cur.contains(prevNode)) {
+                    const x = cur.getAttribute('x');
+                    const y = cur.getAttribute('y');
+                    const dx = cur.getAttribute('dx');
+                    const dy = cur.getAttribute('dy');
+                    if ((x !== null && x.trim() !== '') || (y !== null && y.trim() !== '')) return true;
+                    if (dx !== null && dx.trim() !== '' && !/^0+(?:\.0+)?[a-z%]*$/i.test(dx.trim())) return true;
+                    if (dy !== null && dy.trim() !== '' && !/^0+(?:\.0+)?[a-z%]*$/i.test(dy.trim())) return true;
+                }
+                cur = cur.parentElement;
+            }
+            return false;
+        };
+
+        const flushSVGRun = () => {
+            if (!svgRunOwner || svgRunSegments.length === 0) {
+                svgRunOwner = null;
+                svgRunSegments = [];
+                svgRunText = '';
+                return;
+            }
+            if (svgRunText.trim() !== '') {
+                const owner = svgRunOwner;
+                const searchText = svgRunText;
+                let svgCjkCache: CJKBoundaryCache | null | undefined;
+                const getSvgCache = () => {
+                    if (svgCjkCache === undefined) svgCjkCache = buildCJKBoundaryCache(searchText);
+                    return svgCjkCache;
+                };
+                const matchedRanges: Array<{ startOffset: number; endOffset: number }> = [];
+                regex.lastIndex = 0;
+                let match: RegExpExecArray | null = regex.exec(searchText);
+                while (match) {
+                    const startOffset = match.index;
+                    const endOffset = match.index + match[0].length;
+                    if (endOffset > startOffset) {
+                        if (!enforceWholeWord || matchesWholeWordBoundary(searchText, startOffset, endOffset, getSvgCache)) {
+                            matchedRanges.push({ startOffset, endOffset });
+                        } else {
+                            advanceAfterRejectedWholeWord(regex, searchText, startOffset);
+                        }
+                    } else if (match.index === regex.lastIndex) {
+                        advanceZeroLengthRegexIndex(regex, searchText);
+                    }
+                    match = regex.exec(searchText);
+                }
+                for (const spans of mapMatchesToSegments(svgRunSegments, matchedRanges)) {
+                    matches.push({
+                        svgText: true,
+                        element: owner,
+                        textNode: spans[0].textNode,
+                        startOffset: spans[0].startOffset,
+                        endOffset: spans[0].endOffset,
+                        spans,
+                        index: matchIndex++,
+                    });
+                }
+            }
+            svgRunOwner = null;
+            svgRunSegments = [];
+            svgRunText = '';
+        };
+
         let node: Node | null = walker.nextNode();
         while (node) {
             const textNode = node as Text;
@@ -683,38 +755,22 @@ export class SearchEngine {
 
             if (isSVG) {
                 flushHTMLRun();
-                if (text.trim() !== '') {
-                    const svgTextOwner = parent.closest('text') || parent;
-                    let svgCjkCache: CJKBoundaryCache | null | undefined;
-                    const getSvgCache = () => {
-                        if (svgCjkCache === undefined) svgCjkCache = buildCJKBoundaryCache(text);
-                        return svgCjkCache;
-                    };
-                    regex.lastIndex = 0;
-                    let match: RegExpExecArray | null = regex.exec(text);
-                    while (match) {
-                        const startOffset = match.index;
-                        const endOffset = match.index + match[0].length;
-                        if (endOffset > startOffset) {
-                            if (!enforceWholeWord || matchesWholeWordBoundary(text, startOffset, endOffset, getSvgCache)) {
-                                matches.push({
-                                    svgText: true,
-                                    element: svgTextOwner,
-                                    textNode,
-                                    startOffset,
-                                    endOffset,
-                                    index: matchIndex++,
-                                });
-                            } else {
-                                advanceAfterRejectedWholeWord(regex, text, startOffset);
-                            }
-                        } else if (match.index === regex.lastIndex) {
-                            advanceZeroLengthRegexIndex(regex, text);
-                        }
-                        match = regex.exec(text);
+                const svgTextOwner = parent.closest('text') || parent;
+                if (svgRunOwner !== svgTextOwner) {
+                    flushSVGRun();
+                    svgRunOwner = svgTextOwner;
+                } else if (svgRunSegments.length > 0) {
+                    const prevNode = svgRunSegments[svgRunSegments.length - 1].textNode;
+                    if (hasSVGPositioningBreak(prevNode, textNode, svgTextOwner)) {
+                        flushSVGRun();
+                        svgRunOwner = svgTextOwner;
                     }
                 }
+                const start = svgRunText.length;
+                svgRunText += text;
+                svgRunSegments.push({ textNode, start, end: svgRunText.length });
             } else {
+                flushSVGRun();
                 const blockHost = findInlineBlockHost(parent, root);
                 // Break inline runs across <br>, <hr>, or different block containers.
                 if (runHost !== blockHost) {
@@ -735,6 +791,7 @@ export class SearchEngine {
             node = walker.nextNode();
         }
         flushHTMLRun();
+        flushSVGRun();
 
         root.querySelectorAll<HTMLElement>('.flux-math-source').forEach(element => {
             if (isHiddenNode(element, root)) return;

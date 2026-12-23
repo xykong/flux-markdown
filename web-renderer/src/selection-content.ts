@@ -172,6 +172,19 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         });
     }
 
+    const rendererOwnedOpaqueSelectors = '.block-copy-tools,.selection-copy-tools,.diagram-tools,.mermaid-tools,.error-feedback-controls,.diagram-action-error,.blockquote-placeholder,.source-diff-gutter,.flux-math,.flux-math-source,.mermaid,.vega-diagram,.graphviz-diagram,.typst-math-block,.markdown-alert > .markdown-alert-title';
+    const hasAuthoredHiddenDescendant = (node: Element): boolean => {
+        for (const el of Array.from(node.querySelectorAll('*'))) {
+            if (isRendererOwned(el, 'ui-control') || isRendererOwned(el, 'diff-marker') || isRendererOwned(el, 'ui-wrapper')) continue;
+            if (el.closest(rendererOwnedOpaqueSelectors)) continue;
+            if (originalMathSource(el) !== undefined || originalDiagramSource(el) !== undefined) continue;
+            if (el.matches('[hidden],[aria-hidden="true"],script,style') || getComputedStyle(el).display === 'none') {
+                return true;
+            }
+        }
+        return false;
+    };
+
     /** The source lines of a whole top-level block, which keep its exact Markdown. */
     function blockSource(node: Element): string | undefined {
         if (!lines || !rendered || node.matches('tr,thead,tbody,tfoot,th,td')) return undefined;
@@ -192,6 +205,9 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 return undefined;
             }
         }
+        // Bypass raw source restoration when the block contains authored hidden/ignored descendants
+        // so selecting only visible text never leaks unselected hidden markup (W18-03).
+        if (hasAuthoredHiddenDescendant(node)) return undefined;
         const text = lines.slice(start - 1 - rendered.firstLine, end - rendered.firstLine).join('\n').replace(/\s+$/, '');
         // Reference links and images can depend on definitions outside this block.
         // Convert the rendered selection so its destinations survive a standalone paste,
@@ -524,6 +540,27 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 const span = document.createElement('span'); span.textContent = mathForClone;
                 // Raw math must survive Markdown escaping.
                 span.dataset.selectionMath = mathForClone; return span;
+            }
+        }
+        const SVG_NS = 'http://www.w3.org/2000/svg';
+        const SVG_NON_VISIBLE_TAGS = new Set([
+            'defs', 'metadata', 'title', 'desc', 'style', 'script',
+            'symbol', 'clippath', 'mask', 'pattern', 'marker',
+            'lineargradient', 'radialgradient', 'filter',
+        ]);
+        if (node.namespaceURI === SVG_NS) {
+            const localTag = node.localName.toLowerCase();
+            if (SVG_NON_VISIBLE_TAGS.has(localTag)) return null;
+            if (!source && format === 'plain') {
+                // Convert selected visible SVG labels to HTML wrappers in partial plain-text
+                // selections so `blockPlainText` keeps SVG/diagram labels instead of dropping `<svg>` (W18-05).
+                const htmlTag = (localTag === 'svg' || localTag === 'text' || localTag === 'foreignobject') ? 'div' : 'span';
+                const copy = document.createElement(htmlTag);
+                for (const child of Array.from(node.childNodes)) {
+                    const selected = clone(child, nested || sourceBlock);
+                    if (selected) copy.append(selected);
+                }
+                return copy.childNodes.length ? copy : null;
             }
         }
         const copy = node.cloneNode(false) as Element;

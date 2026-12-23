@@ -2,7 +2,7 @@ import { diagramForHost } from './diagram-zoom-controls';
 import { createStandaloneIncidentFeedbackControls, feedbackGeneration, validateFeedbackSourceRange, type ErrorKind } from './error-feedback';
 import { markRendererOwned } from './renderer-owned';
 import { rendererLabels } from './renderer-strings';
-import { sanitizeDiagramHTML } from './safe-html';
+import { sanitizeDiagramFragment } from './safe-html';
 import { resolveSVGExportDimensions } from './svg-image-layout';
 import { workflowLabels, showWorkflowStatus } from './reading-workflow-ui';
 
@@ -156,9 +156,16 @@ function decodeSVGDataURI(base: string): SVGSVGElement | null {
         const xml = /;base64$/i.test(base.slice(0, comma))
             ? new TextDecoder().decode(Uint8Array.from(atob(base.slice(comma + 1)), c => c.charCodeAt(0)))
             : decodeURIComponent(base.slice(comma + 1));
-        const parsed = new DOMParser().parseFromString(sanitizeDiagramHTML(xml), 'image/svg+xml');
-        if (parsed.querySelector('parsererror') || parsed.documentElement.localName !== 'svg') return null;
-        return parsed.documentElement as unknown as SVGSVGElement;
+        // Validate XML well-formedness first, then sanitize directly into a live DOM SVG element
+        // without an HTML innerHTML round-trip that turns XHTML `<br/>` into unclosed `<br>` (W18-12).
+        const xmlCheck = new DOMParser().parseFromString(xml, 'image/svg+xml');
+        if (xmlCheck.querySelector('parsererror') || xmlCheck.documentElement.localName !== 'svg') return null;
+        const fragment = sanitizeDiagramFragment(xml);
+        const rootSvg = fragment.firstElementChild?.localName === 'svg'
+            ? fragment.firstElementChild
+            : fragment.querySelector('svg');
+        if (!rootSvg || rootSvg.localName !== 'svg') return null;
+        return rootSvg as unknown as SVGSVGElement;
     } catch {
         return null;
     }

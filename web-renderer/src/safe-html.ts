@@ -222,13 +222,17 @@ function enforceSanitizedSrcsets(fragment: DocumentFragment): void {
             if (raw.length > 0) invalidSrcsetNodes.add(el);
         }
     });
-    // Tag any `<img>` whose authored non-empty `srcset` was stripped to empty with no surviving
-    // `src` or `<picture>` `<source srcset>` so image preparation registers an owned error (W14-06).
+    // Tag any `<img>` whose authored non-empty `srcset` (or enclosing `<picture>` `<source srcset>`)
+    // was stripped to empty with no surviving `src`, `srcset`, or `<picture>` `<source srcset>` so
+    // image preparation registers an owned error instead of silently passing export (W14-06, W18-13).
     fragment.querySelectorAll('img').forEach(img => {
-        if (!invalidSrcsetNodes.has(img)) return;
+        const pic = img.closest('picture');
+        const hasInvalidPicSource = Boolean(pic && Array.from(pic.children).some(c =>
+            c.tagName === 'SOURCE' && invalidSrcsetNodes.has(c)
+        ));
+        if (!invalidSrcsetNodes.has(img) && !hasInvalidPicSource) return;
         const hasSrc = Boolean(img.getAttribute('src')?.trim());
         const hasSrcset = Boolean(img.getAttribute('srcset')?.trim());
-        const pic = img.closest('picture');
         const hasPicSource = Boolean(pic && Array.from(pic.children).some(c =>
             c.tagName === 'SOURCE' && Boolean(c.getAttribute('srcset')?.trim())
         ));
@@ -265,8 +269,8 @@ export function sanitizeDocumentFragment(html: string): DocumentFragment {
     return fragment;
 }
 
-/** Diagram engines also embed user-provided links; sanitize their SVG output. */
-export function sanitizeDiagramHTML(html: string): string {
+/** Diagram engines also embed user-provided links; sanitize their SVG output into a live DOM fragment (W18-12). */
+export function sanitizeDiagramFragment(html: string): DocumentFragment {
     const fragment = DOMPurify.sanitize(html, {
         USE_PROFILES: { html: true, svg: true, svgFilters: true, mathMl: true },
         ADD_TAGS: ['foreignobject', 'use'],
@@ -282,6 +286,12 @@ export function sanitizeDiagramHTML(html: string): string {
         if (references.length === 0 || references.some(href => !/^#[^\s]+$/.test(href))) node.remove();
     });
     normalizeSVGAnchors(fragment);
+    return fragment;
+}
+
+/** Diagram engines also embed user-provided links; sanitize their SVG output. */
+export function sanitizeDiagramHTML(html: string): string {
+    const fragment = sanitizeDiagramFragment(html);
     const container = document.createElement('div');
     container.appendChild(fragment);
     return container.innerHTML;

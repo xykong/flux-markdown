@@ -818,7 +818,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         externalControls.delete(element);
         attached.delete(element);
         claimedErrorElements.delete(element);
-        if (region.isConnected && region.classList.contains('error-feedback-region')) {
+        if (region.isConnected && region.classList.contains('error-feedback-region') && isRendererOwned(region, 'ui-wrapper')) {
             if (!region.querySelector('.error-feedback-controls')) {
                 region.replaceWith(...Array.from(region.childNodes));
             } else {
@@ -856,10 +856,21 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                         : mathReason || 'operationFailed';
     }
 
+    function hasActiveErrorAncestor(element: Element): boolean {
+        let cur: Element | null = element.parentElement;
+        while (cur && cur !== root) {
+            if (cur.matches(combinedSelector) && !isElementHidden(cur) && (!requireOwned || isRendererOwned(cur, 'error-node'))) {
+                return true;
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    }
+
     function processElement(element: Element, kind: ErrorKind): void {
         if (!generation || renderCommitPending || isElementHidden(element)) return;
         if (requireOwned && !isRendererOwned(element, 'error-node')) return;
-        if (element.parentElement?.closest(combinedSelector)) return;
+        if (hasActiveErrorAncestor(element)) return;
         const reason = classifyElementReason(element, kind);
         const existing = externalControls.get(element);
         // Re-evaluate failure classification before reusing controls so a <picture> candidate switch
@@ -978,7 +989,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         const tagUpper = anchorTarget.tagName.toUpperCase();
         const inline = tagUpper === 'IMG' || tagUpper === 'SPAN' || tagUpper === 'A' || tagUpper === 'PICTURE' || tagUpper === 'SVG';
         let region: HTMLElement;
-        if (anchorTarget.parentElement?.classList.contains('error-feedback-region')) {
+        if (anchorTarget.parentElement?.classList.contains('error-feedback-region') && isRendererOwned(anchorTarget.parentElement, 'ui-wrapper')) {
             region = anchorTarget.parentElement;
             region.append(controls);
         } else {

@@ -1,5 +1,6 @@
 import { rendererLabels } from './renderer-strings';
 import { typst2tex } from 'tex2typst';
+import { ensureMathStylesheet } from './math-styles';
 
 /**
  * Typst math rendering module.
@@ -220,9 +221,148 @@ function prepareTypstMathForTranspile(typstCode: string): { cleaned: string; lit
     return { cleaned, literals };
 }
 
+const TYPST_DELIMITER_CALLS: Record<string, [string, string]> = {
+    norm: ['\\left\\lVert', '\\right\\rVert'],
+    abs: ['\\left\\lvert', '\\right\\rvert'],
+    round: ['\\left\\lfloor', '\\right\\rceil'],
+    floor: ['\\left\\lfloor', '\\right\\rfloor'],
+    ceil: ['\\left\\lceil', '\\right\\rceil'],
+};
+
+function makeUniqueTokenPrefix(source: string, base: string): string {
+    let prefix = base;
+    while (source.includes(prefix)) {
+        prefix += 'X';
+    }
+    return prefix;
+}
+
+/**
+ * Rewrites balanced Typst delimiter function calls (`norm(x)`, `abs(x)`, `round(x)`, `floor(x)`,
+ * `ceil(x)`, and `math.*` qualified forms) into collision-free quoted placeholders whose inner
+ * expressions are recursively transpiled so `tex2typst` neither drops norm bars nor emits
+ * unsupported `\abs`/`\round` TeX macros (W18-01).
+ */
+function transpilePreparedTypst(cleaned: string): string {
+    const callPrefix = makeUniqueTokenPrefix(cleaned, 'FLUXTYPSTCALL');
+    const replacements = new Map<string, string>();
+    const out: string[] = [];
+    const len = cleaned.length;
+    let i = 0;
+
+    while (i < len) {
+        const ch = cleaned[i];
+        if (ch === '"') {
+            let j = i + 1;
+            while (j < len) {
+                if (cleaned[j] === '\\') { j += 2; continue; }
+                if (cleaned[j] === '"') { j++; break; }
+                j++;
+            }
+            out.push(cleaned.slice(i, j));
+            i = j;
+            continue;
+        }
+        if (ch === '\\') {
+            out.push(cleaned.slice(i, Math.min(len, i + 2)));
+            i += 2;
+            continue;
+        }
+        if (/[A-Za-z]/.test(ch)) {
+            const prevCh = i > 0 ? cleaned[i - 1] : '';
+            const identBoundaryOk = !prevCh || !/[A-Za-z0-9_.\\]/.test(prevCh);
+            if (identBoundaryOk) {
+                let nameStart = i;
+                let qualified = false;
+                if (cleaned.startsWith('math.', i)) {
+                    nameStart = i + 5;
+                    qualified = true;
+                }
+                let nameEnd = nameStart;
+                while (nameEnd < len && /[A-Za-z0-9_]/.test(cleaned[nameEnd])) nameEnd++;
+                const fnName = cleaned.slice(nameStart, nameEnd);
+                const delims = Object.prototype.hasOwnProperty.call(TYPST_DELIMITER_CALLS, fnName)
+                    ? TYPST_DELIMITER_CALLS[fnName]
+                    : undefined;
+                if (delims && nameEnd < len && cleaned[nameEnd] === '(') {
+                    // Parse balanced argument list starting at `nameEnd`.
+                    let depthParen = 0;
+                    let depthBracket = 0;
+                    let depthBrace = 0;
+                    let inStr = false;
+                    let hasTopLevelComma = false;
+                    let closeIdx = -1;
+                    for (let p = nameEnd; p < len; p++) {
+                        const c = cleaned[p];
+                        if (inStr) {
+                            if (c === '\\') { p++; continue; }
+                            if (c === '"') inStr = false;
+                            continue;
+                        }
+                        if (c === '"') { inStr = true; continue; }
+                        if (c === '\\') { p++; continue; }
+                        if (c === '(') depthParen++;
+                        else if (c === ')') {
+                            depthParen--;
+                            if (depthParen === 0 && depthBracket === 0 && depthBrace === 0) {
+                                closeIdx = p;
+                                break;
+                            }
+                        } else if (c === '[') depthBracket++;
+                        else if (c === ']' && depthBracket > 0) depthBracket--;
+                        else if (c === '{') depthBrace++;
+                        else if (c === '}' && depthBrace > 0) depthBrace--;
+                        else if (c === ',' && depthParen === 1 && depthBracket === 0 && depthBrace === 0) {
+                            hasTopLevelComma = true;
+                        }
+                    }
+                    if (closeIdx < 0) {
+                        throw new Error(`Typst syntax error: unclosed ${qualified ? 'math.' : ''}${fnName}(...) call`);
+                    }
+                    const innerRaw = cleaned.slice(nameEnd + 1, closeIdx);
+                    if (!innerRaw.trim()) {
+                        throw new Error(`Typst syntax error: empty ${qualified ? 'math.' : ''}${fnName}() argument`);
+                    }
+                    if (hasTopLevelComma) {
+                        throw new Error(`Typst transpilation does not support multi-argument ${qualified ? 'math.' : ''}${fnName}(...) calls`);
+                    }
+                    const innerTex = transpilePreparedTypst(innerRaw).trim();
+                    const token = `${callPrefix}${replacements.size}Z`;
+                    const [leftDelim, rightDelim] = delims;
+                    replacements.set(token, `{${leftDelim} ${innerTex} ${rightDelim}}`);
+                    out.push(`"${token}"`);
+                    i = closeIdx + 1;
+                    continue;
+                }
+            }
+            // Advance past the rest of this identifier so substrings inside identifiers (e.g. `xnorm(x)`) never match.
+            let idEnd = i + 1;
+            while (idEnd < len && /[A-Za-z0-9_]/.test(cleaned[idEnd])) idEnd++;
+            out.push(cleaned.slice(i, idEnd));
+            i = idEnd;
+            continue;
+        }
+        out.push(ch);
+        i++;
+    }
+
+    let tex = typst2tex(out.join(''), { blockMathMode: true });
+    for (const [token, replacement] of replacements) {
+        const textWrapped = `\\text{${token}}`;
+        if (tex.includes(textWrapped)) {
+            tex = tex.split(textWrapped).join(replacement);
+        } else if (tex.includes(token)) {
+            tex = tex.split(token).join(replacement);
+        } else {
+            throw new Error('Typst transpilation lost delimiter placeholder');
+        }
+    }
+    return tex;
+}
+
 export function transpileTypstToLatex(typstCode: string): string {
     const { cleaned, literals } = prepareTypstMathForTranspile(typstCode);
-    let tex = typst2tex(cleaned, { blockMathMode: true });
+    let tex = transpilePreparedTypst(cleaned);
     if (literals.size > 0) {
         for (const [token, decoded] of literals) {
             const escaped = escapeLatexTextLiteral(decoded);
@@ -242,19 +382,6 @@ function formatTypstError(typstCode: string, err: unknown): string {
             <pre class="typst-error-source">${escapeHtml(typstCode)}</pre>
             </details>
         </div>`;
-}
-
-function ensureMathStylesheet(css: string): void {
-    if (!css) return;
-    let style = document.getElementById('flux-math-styles');
-    if (!style) {
-        style = document.createElement('style');
-        style.id = 'flux-math-styles';
-        document.head.appendChild(style);
-    }
-    if (!style.textContent) {
-        style.textContent = css;
-    }
 }
 
 /**
@@ -277,7 +404,7 @@ export async function renderTypstViaTranspilation(
         isCurrent
     );
     if (!isCurrent()) return '';
-    ensureMathStylesheet(result.css);
+    ensureMathStylesheet(result.css, false);
     if (result.errors.length > 0) {
         throw new Error(`MathJax failed to render transpiled Typst (${result.errors[0].code})`);
     }
