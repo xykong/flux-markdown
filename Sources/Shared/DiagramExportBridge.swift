@@ -5,7 +5,22 @@ final class DiagramExportBridge {
     let service: DiagramExportService
     var pasteboard: NSPasteboard
     /// Optional test override for XPC open-in-app requests (defaults to `SearchLaunchClient.openForReading`).
-    var openForReading: (URL, @escaping (Bool) -> Void) -> Void = SearchLaunchClient.openForReading
+    private var hasCustomBoolOpenForReading = false
+    var openForReading: (URL, @escaping (Bool) -> Void) -> Void = SearchLaunchClient.openForReading {
+        didSet { hasCustomBoolOpenForReading = true }
+    }
+    /// Outcome-aware override preserving `.confirmed`, `.failed`, and `.unconfirmedTimeout` (Q16-15).
+    var openForReadingWithOutcome: ((URL, @escaping (SearchLaunchOutcome) -> Void) -> Void)?
+
+    private func performOpenForReading(_ fileURL: URL, completion: @escaping (SearchLaunchOutcome) -> Void) {
+        if let outcomeOpener = openForReadingWithOutcome {
+            outcomeOpener(fileURL, completion)
+        } else if hasCustomBoolOpenForReading {
+            openForReading(fileURL) { completion($0 ? .confirmed : .failed) }
+        } else {
+            SearchLaunchClient.openForReadingWithOutcome(fileURL, completion: completion)
+        }
+    }
     /// Optional test observer capturing `(id, generation, status)` replies delivered to the renderer.
     var replyObserver: ((String, String, String) -> Void)?
     /// Injectable file writer (defaults to validated atomic `DiagramExportService.write`) executed via `publicationQueue` (H8-06, Q12-01).
@@ -190,60 +205,62 @@ final class DiagramExportBridge {
         weak var notice: IncidentNotice?
         if quickLook && request.action != "copy" {
             guard let fileURL else { reply("failed"); return }
-            if !canOpenInHostApp {
-                // Do not launch the host app for files above its 32 MiB limit; offer local Copy PNG instead (Q10-03).
-                reply("failed")
-                let localCopyRequest = DiagramExportRequest(
-                    id: request.id,
-                    generation: request.generation,
-                    action: "copy",
-                    svg: request.svg
-                )
-                let incident = ErrorFeedback.capture(.previewLimitBeyondApp, scope: UUID(uuidString: generation), stage: "export-diagram")
-                weak var weakWebView = webView
-                func copyLocalPNG() {
-                    guard isCurrent(), self.scope == generation, let currentWebView = weakWebView else { return }
-                    self.nextCopyAttemptToken &+= 1
-                    let attempt = self.nextCopyAttemptToken
-                    self.latestCopyAttemptToken = attempt
-                    let initialChangeCount = self.pasteboard.changeCount
-                    self.service.prepareData(localCopyRequest) { [weak self, weak currentWebView] copyResult in
-                        guard let self, isCurrent(), self.scope == generation else { return }
-                        switch copyResult {
-                        case .success(let data):
-                            guard self.latestCopyAttemptToken == attempt else { return }
-                            do {
-                                if try DiagramExportService.writeToPasteboard(data, pasteboard: self.pasteboard, expectedChangeCount: initialChangeCount) {
-                                    notice?.removeFromSuperview()
-                                    reply("copied")
-                                } else {
-                                    reply("cancelled")
-                                }
-                            } catch {
-                                if let view = weakNoticeContainer ?? currentWebView {
-                                    let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
-                                    let attached = IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: "Try Again", recovery: copyLocalPNG, noticeGroupKey: "diagram-export")
-                                    self.trackNotice(attached)
-                                }
+            let localCopyRequest = DiagramExportRequest(
+                id: request.id,
+                generation: request.generation,
+                action: "copy",
+                svg: request.svg
+            )
+            weak var weakWebView = webView
+            func copyLocalPNG() {
+                guard isCurrent(), self.scope == generation, let currentWebView = weakWebView else { return }
+                self.nextCopyAttemptToken &+= 1
+                let attempt = self.nextCopyAttemptToken
+                self.latestCopyAttemptToken = attempt
+                let initialChangeCount = self.pasteboard.changeCount
+                self.service.prepareData(localCopyRequest) { [weak self, weak currentWebView] copyResult in
+                    guard let self, isCurrent(), self.scope == generation else { return }
+                    switch copyResult {
+                    case .success(let data):
+                        guard self.latestCopyAttemptToken == attempt else { return }
+                        do {
+                            if try DiagramExportService.writeToPasteboard(data, pasteboard: self.pasteboard, expectedChangeCount: initialChangeCount) {
+                                notice?.removeFromSuperview()
+                                reply("copied")
+                            } else {
+                                reply("cancelled")
                             }
-                        case .failure(let error):
-                            guard self.latestCopyAttemptToken == attempt else { return }
+                        } catch {
                             if let view = weakNoticeContainer ?? currentWebView {
-                                let nsError = error as NSError
-                                let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
                                 let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
-                                let attached = IncidentNotice.attach(
-                                    to: view,
-                                    incident: errInc,
-                                    recoveryTitle: Self.failureRecoveryTitle(for: error, action: "copy"),
-                                    recovery: invalid ? reload : copyLocalPNG,
-                                    noticeGroupKey: "diagram-export"
-                                )
+                                let attached = IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: "Try Again", recovery: copyLocalPNG, noticeGroupKey: "diagram-export")
+                                notice = attached
                                 self.trackNotice(attached)
                             }
                         }
+                    case .failure(let error):
+                        guard self.latestCopyAttemptToken == attempt else { return }
+                        if let view = weakNoticeContainer ?? currentWebView {
+                            let nsError = error as NSError
+                            let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
+                            let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
+                            let attached = IncidentNotice.attach(
+                                to: view,
+                                incident: errInc,
+                                recoveryTitle: Self.failureRecoveryTitle(for: error, action: "copy"),
+                                recovery: invalid ? reload : copyLocalPNG,
+                                noticeGroupKey: "diagram-export"
+                            )
+                            notice = attached
+                            self.trackNotice(attached)
+                        }
                     }
                 }
+            }
+            if !canOpenInHostApp {
+                // Do not launch the host app for files above its 32 MiB limit; offer local Copy PNG instead (Q10-03).
+                reply("failed")
+                let incident = ErrorFeedback.capture(.previewLimitBeyondApp, scope: UUID(uuidString: generation), stage: "export-diagram")
                 let attached = IncidentNotice.attach(
                     to: noticeContainer,
                     incident: incident,
@@ -259,17 +276,40 @@ final class DiagramExportBridge {
             }
             func openApp() {
                 guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
-                self.openForReading(fileURL) { [weak self, weak webView] success in
+                self.performOpenForReading(fileURL) { [weak self, weak webView] outcome in
                     guard let self, isCurrent(), self.scope == generation else { reply("cancelled"); return }
-                    if success {
+                    switch outcome {
+                    case .confirmed:
                         reply("openApp")
-                    } else if let view = weakNoticeContainer ?? webView {
-                        reply("failed")
-                        let attached = IncidentNotice.attach(to: view, incident: ErrorFeedback.capture(.link, scope: UUID(uuidString: generation)), recoveryTitle: "Open in FluxMarkdown", recovery: openApp, noticeGroupKey: "diagram-export")
-                        notice = attached
-                        self.trackNotice(attached)
-                    } else {
-                        reply("cancelled")
+                    case .failed, .unconfirmedTimeout:
+                        if let view = weakNoticeContainer ?? webView {
+                            reply("failed")
+                            let timeoutErr: Error? = outcome == .unconfirmedTimeout
+                                ? NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                                : nil
+                            let guidance = outcome == .unconfirmedTimeout
+                                ? "FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead."
+                                : "Could not open this document in FluxMarkdown to save the diagram. You can copy this diagram as PNG instead."
+                            let errInc = ErrorFeedback.capture(
+                                .diagramExport,
+                                error: timeoutErr,
+                                scope: UUID(uuidString: generation),
+                                stage: "export-diagram"
+                            )
+                            let attached = IncidentNotice.attach(
+                                to: view,
+                                incident: errInc,
+                                guidance: guidance,
+                                recoveryTitle: "Copy PNG",
+                                recovery: copyLocalPNG,
+                                dismissesOnRecovery: false,
+                                noticeGroupKey: "diagram-export"
+                            )
+                            notice = attached
+                            self.trackNotice(attached)
+                        } else {
+                            reply("cancelled")
+                        }
                     }
                 }
             }

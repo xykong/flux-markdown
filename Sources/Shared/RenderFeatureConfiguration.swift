@@ -239,9 +239,12 @@ final class HostFileMonitor {
     private let openDescriptor: (URL) -> Int32
     private let closeDescriptor: (Int32) -> Void
     private var monitorGeneration = 0
-    private var activeGenerationQueue: DispatchQueue?
+    private var activeStartupQueue: DispatchQueue?
+    private var activePollQueue: DispatchQueue?
     private var activeCancelToken: GenerationCancelToken?
     private var startupFallbackWorkItem: DispatchWorkItem?
+    private var startupFallbackActive = false
+    private var didObserveFallbackPollRevision = false
     private var fileMonitor: DispatchSourceFileSystemObject?
     private var pollingTimer: Timer?
     private var pendingRenameWorkItem: DispatchWorkItem?
@@ -297,29 +300,44 @@ final class HostFileMonitor {
         stop()
         monitorGeneration += 1
         let capturedGen = monitorGeneration
-        // Give each generation its own isolated serial worker queue so a stalled retired probe
-        // on file A never blocks startup, reconciliation, or polling for file B (Q15-08).
-        let genQueue = customIOQueue ?? DispatchQueue(
-            label: "com.xykong.Markdown.FileMonitorIO.gen-\(capturedGen)",
+        // Give each generation separate startup and poll serial queues so a stalled descriptor open
+        // never blocks fallback polling for the same document OR startup for a later document (Q15-08, Q16-04).
+        let startupQueue = customIOQueue ?? DispatchQueue(
+            label: "com.xykong.Markdown.FileMonitorIO.startup-\(capturedGen)",
+            qos: .utility
+        )
+        let pollQueue = DispatchQueue(
+            label: "com.xykong.Markdown.FileMonitorIO.poll-\(capturedGen)",
             qos: .utility
         )
         let cancelToken = GenerationCancelToken()
-        activeGenerationQueue = genQueue
+        activeStartupQueue = startupQueue
+        activePollQueue = pollQueue
         activeCancelToken = cancelToken
+        startupFallbackActive = false
+        didObserveFallbackPollRevision = false
         let revProvider = revisionProvider
         let openFD = openDescriptor
         let closeFD = closeDescriptor
 
-        // Fallback timer ensures polling starts independently even if initial stat/open stalls past deadline (Q15-08).
+        // Fallback timer ensures polling starts independently on the separate poll queue even if
+        // initial stat/open stalls past deadline (Q15-08, Q16-04).
         let fallbackWork = DispatchWorkItem { [weak self] in
             guard let self,
                   self.monitorGeneration == capturedGen,
                   !cancelToken.isCancelled,
                   isStillActive() else { return }
             self.startupFallbackWorkItem = nil
+            self.startupFallbackActive = true
             self.ensurePollingTimerInstalled(
                 url: url,
                 pollingInterval: pollingInterval,
+                expectedGeneration: capturedGen,
+                isStillActive: isStillActive,
+                onPollRevision: onPollRevision
+            )
+            self.pollOnce(
+                url: url,
                 expectedGeneration: capturedGen,
                 isStillActive: isStillActive,
                 onPollRevision: onPollRevision
@@ -328,7 +346,7 @@ final class HostFileMonitor {
         startupFallbackWorkItem = fallbackWork
         DispatchQueue.main.asyncAfter(deadline: .now() + startupTimeout, execute: fallbackWork)
 
-        genQueue.async { [weak self] in
+        startupQueue.async { [weak self] in
             guard !cancelToken.isCancelled else { return }
             let initialRev = revProvider(url)
             guard !cancelToken.isCancelled else { return }
@@ -347,6 +365,13 @@ final class HostFileMonitor {
                 }
                 self.startupFallbackWorkItem?.cancel()
                 self.startupFallbackWorkItem = nil
+                // Once fallback polling has taken over after startup timeout, close the obsolete
+                // late descriptor and never let the stale pre-stall initial revision overwrite or
+                // regress a newer poll baseline (Q16-04).
+                if self.startupFallbackActive {
+                    if fd >= 0 { closeFD(fd) }
+                    return
+                }
                 // Keep observed disk revision separate from displayed `lastKnownRevision` on monitor startup
                 // so a file modified between wrapper read and initial stat is never marked already displayed (H13).
                 self.lastObservedDiskRevision = initialRev
@@ -410,7 +435,7 @@ final class HostFileMonitor {
         let targetGen = expectedGeneration ?? monitorGeneration
         guard !isPollProbeInFlight, monitorGeneration == targetGen else { return }
         let cancelToken = activeCancelToken ?? GenerationCancelToken()
-        let queue = activeGenerationQueue ?? customIOQueue ?? DispatchQueue(
+        let queue = activePollQueue ?? DispatchQueue(
             label: "com.xykong.Markdown.FileMonitorIO.poll-\(targetGen)",
             qos: .utility
         )
@@ -426,6 +451,9 @@ final class HostFileMonitor {
                     self.isPollProbeInFlight = false
                 }
                 guard self.monitorGeneration == targetGen, !cancelToken.isCancelled, isStillActive(), let rev else { return }
+                if self.startupFallbackActive {
+                    self.didObserveFallbackPollRevision = true
+                }
                 self.lastObservedDiskRevision = rev
                 onPollRevision(rev)
             }
@@ -443,9 +471,12 @@ final class HostFileMonitor {
         monitorGeneration += 1
         activeCancelToken?.cancel()
         activeCancelToken = nil
-        activeGenerationQueue = nil
+        activeStartupQueue = nil
+        activePollQueue = nil
         startupFallbackWorkItem?.cancel()
         startupFallbackWorkItem = nil
+        startupFallbackActive = false
+        didObserveFallbackPollRevision = false
         isPollProbeInFlight = false
         stopDispatchMonitor()
         pollingTimer?.invalidate()

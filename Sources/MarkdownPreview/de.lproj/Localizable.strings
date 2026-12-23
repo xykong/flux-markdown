@@ -338,3 +338,10 @@
 /* Round 14 host app & shared error guidance */
 "Could not copy the document path. Select it below to copy manually." = "Der Dokumentpfad konnte nicht kopiert werden. Wählen Sie ihn unten aus, um ihn manuell zu kopieren.";
 "Previous report snapshot saved. Current edits are not in that file." = "Früherer Berichtsstand gespeichert. Aktuelle Änderungen sind in dieser Datei nicht enthalten.";
+
+/* Round 16 Quick Look & Shared Core */
+"Opens FluxMarkdown to review this error, system information, and the captured preview locally before you confirm on GitHub." = "Öffnet FluxMarkdown, um diesen Fehler, Systeminformationen und die erfasste Vorschau lokal zu prüfen, bevor Sie auf GitHub bestätigen.";
+"Could not open this document in FluxMarkdown to save the diagram. You can copy this diagram as PNG instead." = "Dieses Dokument konnte zum Speichern des Diagramms nicht in FluxMarkdown geöffnet werden. Sie können das Diagramm stattdessen als PNG kopieren.";
+"FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "FluxMarkdown hat das Öffnen dieses Dokuments zum Speichern des Diagramms nicht rechtzeitig bestätigt. Falls es nicht geöffnet wurde, können Sie das Diagramm stattdessen als PNG kopieren.";
+"Include captured preview excerpt (beginning)" = "Erfassten Vorschauauszug einschließen (Anfang)";
+"Include captured preview excerpt (end)" = "Erfassten Vorschauauszug einschließen (Ende)";

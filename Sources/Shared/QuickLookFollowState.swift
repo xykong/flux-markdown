@@ -6,6 +6,8 @@ struct QuickLookFollowState {
     var paused = false
     private(set) var suspended = false
     private var failures = 0
+    private var consecutiveStatusFailures = 0
+    static let maxConsecutiveStatusFailures = 3
     var interval: TimeInterval { enabled ? 0.5 : 2 }
 
     /// Paused and the file has changed since the preview last showed it.
@@ -33,11 +35,23 @@ struct QuickLookFollowState {
     mutating func start() {
         session = UUID()
         enabled = true; paused = false; linesWaiting = false
+        consecutiveStatusFailures = 0
         succeeded()
     }
-    mutating func stop() { enabled = false; paused = false; linesWaiting = false }
+    mutating func stop() { enabled = false; paused = false; linesWaiting = false; consecutiveStatusFailures = 0 }
     mutating func reset() { self = Self() }
-    mutating func succeeded() { failures = 0; suspended = false }
+    mutating func succeeded() { failures = 0; consecutiveStatusFailures = 0; suspended = false }
+    mutating func statusProbeSucceeded() { consecutiveStatusFailures = 0 }
+    /// Tracks consecutive Follow status JS evaluation timeouts/errors per session (Q16-10).
+    /// Keeps transient misses harmless and suspends Follow once the finite threshold is reached.
+    mutating func recordStatusProbeFailure(in session: UUID) -> Bool {
+        guard enabled, self.session == session else { return false }
+        consecutiveStatusFailures += 1
+        guard consecutiveStatusFailures >= Self.maxConsecutiveStatusFailures else { return false }
+        stop()
+        suspended = true
+        return true
+    }
     /// Report once after bounded retries; normal refresh reports its first failure.
     /// Explicit manual retries (`manual: true`) always report their failure so the user
     /// keeps an actionable recovery and feedback entry even after prior auto-poll suppression (S5-15).

@@ -700,3 +700,10 @@
 "Renderer navigation failed." = "فشل تحميل صفحة محرك العرض.";
 "Renderer provisional navigation failed." = "فشل التحميل المبدئي لصفحة محرك العرض.";
 "WebContent process terminated unexpectedly." = "توقفت عملية WebContent بشكل غير متوقع.";
+
+/* Round 16 Quick Look & Shared Core */
+"Opens FluxMarkdown to review this error, system information, and the captured preview locally before you confirm on GitHub." = "يفتح FluxMarkdown لمراجعة هذا الخطأ ومعلومات النظام والمعاينة الملتقطة محليًا قبل التأكيد على GitHub.";
+"Could not open this document in FluxMarkdown to save the diagram. You can copy this diagram as PNG instead." = "تعذّر فتح هذا المستند في FluxMarkdown لحفظ المخطط. يمكنك نسخ هذا المخطط بصيغة PNG بدلاً من ذلك.";
+"FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "لم يؤكد FluxMarkdown فتح هذا المستند في الوقت المناسب لحفظ المخطط. إذا لم يفتح، يمكنك نسخ هذا المخطط بصيغة PNG بدلاً من ذلك.";
+"Include captured preview excerpt (beginning)" = "تضمين مقتطف المعاينة الملتقط (البداية)";
+"Include captured preview excerpt (end)" = "تضمين مقتطف المعاينة الملتقط (النهاية)";

@@ -47,7 +47,7 @@ struct FeedbackAttachmentReceipt: Codable {
 }
 
 enum FeedbackAttachmentError: Error, Equatable {
-    case invalid, http(Int), tooLarge, busy, capacityReached, tampered, unreadableJournal, transientReadError, persistenceFailed
+    case invalid, http(Int), tooLarge, busy, capacityReached, tampered, unreadableJournal, transientReadError, persistenceFailed, timedOut
 }
 
 enum FeedbackAttachmentMetadataInspection {
@@ -327,12 +327,66 @@ final class FeedbackAttachmentClient {
 
 /// Process-local + cross-process advisory lock coordinating all journal directory reads/mutations
 /// so concurrent writers or windows can never revive a deleted job or clobber a newer revision.
+/// Supports bounded deadlines and cooperative cancellation across both process-local reentrant
+/// acquisition and cross-process `flock` contention (Q16-07).
 private enum FeedbackAttachmentJournalLock {
-    private static let processLock = NSRecursiveLock()
+    private static let condition = NSCondition()
+    private static var ownerThread: Thread?
+    private static var lockDepth = 0
 
-    static func withLock<T>(root: URL, createRoot: Bool = false, _ body: () throws -> T) throws -> T {
-        processLock.lock()
-        defer { processLock.unlock() }
+    private static func acquireProcessLock(deadline: Date?, shouldCancel: (() -> Bool)?) throws {
+        let current = Thread.current
+        condition.lock()
+        defer { condition.unlock() }
+        while true {
+            if ownerThread == nil {
+                ownerThread = current
+                lockDepth = 1
+                return
+            }
+            if ownerThread === current {
+                lockDepth += 1
+                return
+            }
+            if shouldCancel?() == true {
+                throw CancellationError()
+            }
+            if let deadline {
+                let now = Date()
+                if now >= deadline {
+                    throw FeedbackAttachmentError.timedOut
+                }
+                let waitUntil = min(deadline, now.addingTimeInterval(0.02))
+                condition.wait(until: waitUntil)
+            } else if shouldCancel != nil {
+                condition.wait(until: Date().addingTimeInterval(0.02))
+            } else {
+                condition.wait()
+            }
+        }
+    }
+
+    private static func releaseProcessLock() {
+        condition.lock()
+        lockDepth = max(0, lockDepth - 1)
+        if lockDepth == 0 {
+            ownerThread = nil
+            condition.broadcast()
+        }
+        condition.unlock()
+    }
+
+    static func withLock<T>(
+        root: URL,
+        createRoot: Bool = false,
+        deadline: Date? = nil,
+        shouldCancel: (() -> Bool)? = nil,
+        _ body: () throws -> T
+    ) throws -> T {
+        try acquireProcessLock(deadline: deadline, shouldCancel: shouldCancel)
+        defer { releaseProcessLock() }
+        if shouldCancel?() == true { throw CancellationError() }
+        if let deadline, Date() >= deadline { throw FeedbackAttachmentError.timedOut }
         if createRoot {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
@@ -353,11 +407,34 @@ private enum FeedbackAttachmentJournalLock {
             if locked { _ = flock(fd, LOCK_UN) }
             Darwin.close(fd)
         }
-        while flock(fd, LOCK_EX) != 0 {
-            if errno == EINTR { continue }
-            throw FeedbackAttachmentError.persistenceFailed
+        if deadline != nil || shouldCancel != nil {
+            while true {
+                if flock(fd, LOCK_EX | LOCK_NB) == 0 {
+                    locked = true
+                    break
+                }
+                let err = errno
+                if err == EINTR { continue }
+                if err != EWOULDBLOCK {
+                    throw FeedbackAttachmentError.persistenceFailed
+                }
+                if shouldCancel?() == true {
+                    throw CancellationError()
+                }
+                if let deadline, Date() >= deadline {
+                    throw FeedbackAttachmentError.timedOut
+                }
+                usleep(15_000)
+            }
+        } else {
+            while flock(fd, LOCK_EX) != 0 {
+                if errno == EINTR { continue }
+                throw FeedbackAttachmentError.persistenceFailed
+            }
+            locked = true
         }
-        locked = true
+        if shouldCancel?() == true { throw CancellationError() }
+        if let deadline, Date() >= deadline { throw FeedbackAttachmentError.timedOut }
         return try body()
     }
 }
@@ -980,16 +1057,28 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         _ draft: IncidentDraft,
         zip: URL,
         expectedZipSHA256: String? = nil,
+        deadline: Date? = nil,
+        shouldCancel: (() -> Bool)? = nil,
         shouldAbortBeforeCommit: (() -> Bool)? = nil
     ) throws -> Self {
-        pruneExpired()
+        if shouldCancel?() == true { throw CancellationError() }
+        if let deadline, Date() >= deadline { throw FeedbackAttachmentError.timedOut }
+        try pruneExpiredThrowing(deadline: deadline, shouldCancel: shouldCancel)
+        if shouldCancel?() == true { throw CancellationError() }
+        if let deadline, Date() >= deadline { throw FeedbackAttachmentError.timedOut }
         if shouldAbortBeforeCommit?() == true { throw FeedbackAttachmentError.busy }
         let candidateBytes: Data
         do {
-            candidateBytes = try BoundedFileReader.read(zip, maxBytes: maxArchiveBytes, rejectSymlink: true)
+            candidateBytes = try BoundedFileReader.read(zip, maxBytes: maxArchiveBytes, rejectSymlink: true, shouldCancel: shouldCancel)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as CocoaError where error.code == .userCancelled {
+            throw CancellationError()
         } catch let error as CocoaError where error.code == .fileReadTooLarge {
             throw FeedbackAttachmentError.tooLarge
         }
+        if shouldCancel?() == true { throw CancellationError() }
+        if let deadline, Date() >= deadline { throw FeedbackAttachmentError.timedOut }
         guard !candidateBytes.isEmpty else { throw FeedbackAttachmentError.invalid }
         let candidateSHA = FeedbackAttachmentClient.digest(candidateBytes)
         if let expectedZipSHA256, candidateSHA != expectedZipSHA256 {
@@ -998,7 +1087,12 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         let candidateSize = candidateBytes.count
         let fingerprint = draft.attachmentFingerprint ?? FeedbackAttachmentClient.digest(Data((draft.materialContext?.document ?? "").utf8) + Data(draft.report.utf8))
 
-        let prepared: FeedbackAttachmentJob = try FeedbackAttachmentJournalLock.withLock(root: Self.root, createRoot: true) {
+        let prepared: FeedbackAttachmentJob = try FeedbackAttachmentJournalLock.withLock(
+            root: Self.root,
+            createRoot: true,
+            deadline: deadline,
+            shouldCancel: shouldCancel
+        ) {
             if var previous = try loadIfPresent(draft.incident.id) {
                 // Only reuse an existing persisted ZIP when diagnostics/notes inputs ALSO match what
                 // was archived inside `diagnostics.txt` and no deletion is pending (Q9-02, Q9-04).
@@ -1118,7 +1212,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             guard verifiedZip.count == candidateSize, FeedbackAttachmentClient.digest(verifiedZip) == candidateSHA,
                   verifiedMeta.key == key else { throw FeedbackAttachmentError.invalid }
 
-            // Re-check revocation generation inside the journal lock right before publishing the folder (H6-07).
+            // Re-check cancellation, deadline, and revocation generation inside the journal lock right before publishing (H6-07, Q16-07).
+            if shouldCancel?() == true { throw CancellationError() }
+            if let deadline, Date() >= deadline { throw FeedbackAttachmentError.timedOut }
             if shouldAbortBeforeCommit?() == true { throw FeedbackAttachmentError.busy }
 
             try FileManager.default.moveItem(at: staging, to: job.folder)
@@ -1132,8 +1228,16 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     /// Removes confirmed-expired unlinked jobs, revoked jobs, or stale explicitly `.staged` folders
     /// without destroying linked capabilities or uncertain reconciliation keys.
     static func pruneExpired(now: Date = Date()) {
+        try? pruneExpiredThrowing(now: now, deadline: nil, shouldCancel: nil)
+    }
+
+    private static func pruneExpiredThrowing(
+        now: Date = Date(),
+        deadline: Date?,
+        shouldCancel: (() -> Bool)?
+    ) throws {
         var removedAny = false
-        try? FeedbackAttachmentJournalLock.withLock(root: Self.root) {
+        try FeedbackAttachmentJournalLock.withLock(root: Self.root, deadline: deadline, shouldCancel: shouldCancel) {
             guard FileManager.default.fileExists(atPath: root.path),
                   let children = try? FileManager.default.contentsOfDirectory(
                     at: root,
@@ -1362,7 +1466,30 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
 actor FeedbackAttachmentCoordinator {
     static let shared = FeedbackAttachmentCoordinator()
 
-    private var activeQueues: [UUID: [CheckedContinuation<Void, Never>]] = [:]
+    private struct AcquireWaiter {
+        let id: UUID
+        let resumeSuccess: () -> Void
+        let resumeFailure: (Error) -> Void
+    }
+
+    private final class PrepareCancelFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+    }
+
+    private var activeQueues: [UUID: [AcquireWaiter]] = [:]
     private var busyIncidents: Set<UUID> = []
     private static let revocationGenLock = NSLock()
     private static var revocationGenerationsMap: [UUID: UInt64] = [:]
@@ -1423,9 +1550,67 @@ actor FeedbackAttachmentCoordinator {
             busyIncidents.insert(incident)
             return
         }
+        let waiterID = UUID()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            activeQueues[incident, default: []].append(cont)
+            activeQueues[incident, default: []].append(AcquireWaiter(
+                id: waiterID,
+                resumeSuccess: { cont.resume() },
+                resumeFailure: { _ in cont.resume() }
+            ))
             onAcquireWaiterQueuedForTesting?(incident)
+        }
+    }
+
+    private func cancelQueuedWaiter(incident: UUID, waiterID: UUID, error: Error) {
+        guard var waiters = activeQueues[incident],
+              let idx = waiters.firstIndex(where: { $0.id == waiterID }) else { return }
+        let removed = waiters.remove(at: idx)
+        activeQueues[incident] = waiters.isEmpty ? nil : waiters
+        removed.resumeFailure(error)
+    }
+
+    private func acquire(_ incident: UUID, deadline: Date) async throws {
+        try Task.checkCancellation()
+        if Date() >= deadline {
+            throw FeedbackAttachmentError.timedOut
+        }
+        if !busyIncidents.contains(incident) {
+            busyIncidents.insert(incident)
+            return
+        }
+        let waiterID = UUID()
+        let remaining = max(0.01, deadline.timeIntervalSinceNow)
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            await self.cancelQueuedWaiter(incident: incident, waiterID: waiterID, error: FeedbackAttachmentError.timedOut)
+        }
+        defer { timeoutTask.cancel() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                if Task.isCancelled {
+                    cont.resume(throwing: CancellationError())
+                    return
+                }
+                if Date() >= deadline {
+                    cont.resume(throwing: FeedbackAttachmentError.timedOut)
+                    return
+                }
+                if !self.busyIncidents.contains(incident) {
+                    self.busyIncidents.insert(incident)
+                    cont.resume(returning: ())
+                    return
+                }
+                self.activeQueues[incident, default: []].append(AcquireWaiter(
+                    id: waiterID,
+                    resumeSuccess: { cont.resume(returning: ()) },
+                    resumeFailure: { cont.resume(throwing: $0) }
+                ))
+                self.onAcquireWaiterQueuedForTesting?(incident)
+            }
+        } onCancel: {
+            Task {
+                await self.cancelQueuedWaiter(incident: incident, waiterID: waiterID, error: CancellationError())
+            }
         }
     }
 
@@ -1433,49 +1618,92 @@ actor FeedbackAttachmentCoordinator {
         if var waiters = activeQueues[incident], !waiters.isEmpty {
             let next = waiters.removeFirst()
             activeQueues[incident] = waiters.isEmpty ? nil : waiters
-            next.resume()
+            next.resumeSuccess()
         } else {
             busyIncidents.remove(incident)
         }
     }
 
-    private static let prepareIOQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackAttachmentCoordinatorIO", qos: .userInitiated)
+    /// Concurrent worker queue so a journal lock wait on one incident does not starve unrelated
+    /// incidents; same-incident serialization is enforced by the per-incident actor queue (Q16-07).
+    private static let prepareIOQueue = DispatchQueue(
+        label: "com.xykong.Markdown.FeedbackAttachmentCoordinatorIO",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     /// Serializes local `.staged` publication on the exact same per-incident actor queue as `revoke`
-    /// and verifies `expectedRevocationGeneration` before staging AND inside the journal lock before
-    /// publishing so an already-revoked draft can never be resurrected (H6-07).
+    /// under ONE shared deadline across queue admission and journal lock acquisition, checking
+    /// cancellation and `expectedRevocationGeneration` before publishing (H6-07, Q16-07).
     func prepare(
         _ draft: IncidentDraft,
         zip: URL,
         expectedZipSHA256: String,
         expectedRevocationGeneration: UInt64,
+        timeout: TimeInterval = 20.0,
         onWorkerThread: ((Bool) -> Void)? = nil
     ) async throws -> FeedbackAttachmentJob {
-        await acquire(draft.incident.id)
+        let deadline = Date().addingTimeInterval(max(0.05, timeout))
+        try await acquire(draft.incident.id, deadline: deadline)
         defer { release(draft.incident.id) }
 
         try Task.checkCancellation()
+        if Date() >= deadline {
+            throw FeedbackAttachmentError.timedOut
+        }
         guard Self.currentRevocationGeneration(for: draft.incident.id) == expectedRevocationGeneration else {
             throw FeedbackAttachmentError.busy
         }
         let incidentID = draft.incident.id
-        return try await withCheckedThrowingContinuation { continuation in
-            Self.prepareIOQueue.async {
-                onWorkerThread?(Thread.isMainThread)
-                do {
-                    let job = try FeedbackAttachmentJob.prepare(
-                        draft,
-                        zip: zip,
-                        expectedZipSHA256: expectedZipSHA256,
-                        shouldAbortBeforeCommit: {
-                            Self.currentRevocationGeneration(for: incidentID) != expectedRevocationGeneration
-                        }
-                    )
-                    continuation.resume(returning: job)
-                } catch {
-                    continuation.resume(throwing: error)
+        let cancelFlag = PrepareCancelFlag()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let settleLock = NSLock()
+                var settled = false
+                func resumeOnce(_ result: Result<FeedbackAttachmentJob, Error>) {
+                    settleLock.lock()
+                    guard !settled else { settleLock.unlock(); return }
+                    settled = true
+                    settleLock.unlock()
+                    continuation.resume(with: result)
+                }
+                let remaining = max(0.01, deadline.timeIntervalSinceNow)
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+                timer.schedule(deadline: .now() + remaining)
+                timer.setEventHandler {
+                    cancelFlag.cancel()
+                    resumeOnce(.failure(FeedbackAttachmentError.timedOut))
+                }
+                timer.resume()
+
+                Self.prepareIOQueue.async {
+                    defer { timer.cancel() }
+                    onWorkerThread?(Thread.isMainThread)
+                    if cancelFlag.isCancelled {
+                        resumeOnce(.failure(Date() >= deadline ? FeedbackAttachmentError.timedOut : CancellationError()))
+                        return
+                    }
+                    do {
+                        let job = try FeedbackAttachmentJob.prepare(
+                            draft,
+                            zip: zip,
+                            expectedZipSHA256: expectedZipSHA256,
+                            deadline: deadline,
+                            shouldCancel: { cancelFlag.isCancelled },
+                            shouldAbortBeforeCommit: {
+                                cancelFlag.isCancelled
+                                    || Date() >= deadline
+                                    || Self.currentRevocationGeneration(for: incidentID) != expectedRevocationGeneration
+                            }
+                        )
+                        resumeOnce(.success(job))
+                    } catch {
+                        resumeOnce(.failure(error))
+                    }
                 }
             }
+        } onCancel: {
+            cancelFlag.cancel()
         }
     }
 

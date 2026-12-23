@@ -421,6 +421,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var waitingLinesProbeTimeoutForTesting: TimeInterval?
     internal var prepareFileReaderForTesting: ((URL, Int, @escaping () -> Bool) throws -> PreviewFileReader.Snapshot)?
     internal var reloadFileReaderForTesting: ((URL, Int, Bool, PreviewFileRevision?, PreviewFileReader.Snapshot?, Bool, Bool, @escaping () -> Bool) throws -> PreviewFileReader.Snapshot?)?
+    /// Test hook invoked only when the production reload path proceeds past metadata filtering to a content read (Q16-01).
+    internal var onProductionContentReadAttemptForTesting: (() -> Void)?
     internal var metadataLookupForTesting: ((URL) -> (isSymlink: Bool, canonicalPath: String))?
     internal var waitingLinesRevisionProviderForTesting: ((URL) throws -> PreviewFileRevision)?
     /// Test-injectable runner for `evaluateJavaScript` in `renderSourceView` and selection probe (Q7-03).
@@ -433,7 +435,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var physicalReloadTracker: PhysicalReloadSlotTracker = .shared
     private var activeRenderOwner: RenderSubmissionOwner?
     private var activeReloadReadOwner: ReloadReadOwner?
-    private var stagedCommittedSnapshot: (generation: String, content: String, windowStartByte: UInt64)?
+    private var stagedCommittedSnapshot: (generation: String, content: String, windowStartByte: UInt64, showCopyButtons: Bool)?
+    private var committedShowCopyButtons = true
     private var activePrepareReadCancellation: ReadCancellationToken?
     private var prepareReadTimeoutWorkItem: DispatchWorkItem?
     private var imageAnalysisTimeoutWorkItem: DispatchWorkItem?
@@ -443,6 +446,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var hasCommittedUsableRenderForCurrentDocument = false
     private var lastReloadFailureOriginatedFromTail = false
     private var hasUnresolvedReloadContentFailure = false
+    private var failedContentRevision: PreviewFileRevision?
+    private var failedContentOriginatedFromTail = false
     private var reloadContentRecoveryRetryRemaining = 0
     private var consecutiveReloadTimeouts = 0
     private var reloadStallBackoffUntil: Date?
@@ -471,6 +476,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 if let staged = stagedCommittedSnapshot, staged.generation == generation {
                     lastCommittedPreviewContent = staged.content
                     lastCommittedWindowStartByte = staged.windowStartByte
+                    committedShowCopyButtons = staged.showCopyButtons
                     stagedCommittedSnapshot = nil
                 }
                 diagramExportBridge.retireNotices(forScopeChangedTo: generation)
@@ -630,6 +636,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             onDismiss = { [weak self] in
                 self?.lastReloadFailureOriginatedFromTail = false
                 self?.hasUnresolvedReloadContentFailure = false
+                self?.failedContentRevision = nil
+                self?.failedContentOriginatedFromTail = false
                 self?.reloadContentRecoveryRetryRemaining = 0
             }
         } else {
@@ -648,7 +656,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }, dismissesOnRecovery: false, onDismiss: onDismiss)
         case .revealInFinder:
             weak var mountedNotice: IncidentNotice?
-            let revealGuidance = (kind == .previewLimit || kind == .previewLimitBeyondApp || kind == .search)
+            let revealGuidance = (kind == .previewLimit || kind == .previewLimitBeyondApp || kind == .search || kind == .link)
                 ? PreviewLimitNotice.revealGuidance
                 : nil
             mountedNotice = IncidentNotice.attach(to: view, incident: incident, guidance: revealGuidance, recoveryTitle: PreviewLimitNotice.revealTitle, recovery: { [weak self] in
@@ -658,7 +666,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }, dismissesOnRecovery: false, onDismiss: onDismiss)
         case .openInApp:
             let guidance = kind == .images ? unreadableImageCause?.guidance
-                : kind == .previewLimit && !followEligible ? PreviewLimitNotice.openInAppGuidance : nil
+                : kind == .previewLimit && !followEligible ? PreviewLimitNotice.openInAppGuidance
+                : kind == .link ? "QuickLook preview does not support link navigation" : nil
             let capturedDocGen = documentGeneration
             let capturedURL = currentURL
             let isLimitNotice = (kind == .previewLimit || kind == .previewLimitBeyondApp)
@@ -1555,6 +1564,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         lastCommittedWindowStartByte = 0
         hasCommittedUsableRenderForCurrentDocument = false
         lastReloadFailureOriginatedFromTail = false
+        failedContentRevision = nil
+        failedContentOriginatedFromTail = false
         stagedCommittedSnapshot = nil
         activeSearchLaunchToken = nil
         searchLaunchToken &+= 1
@@ -2255,6 +2266,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     // Commit the source owner's window offset and usable-render marker so failed polls
                     // never rebuild an already-visible Source view (Q9-08, Q12-07).
                     self.lastCommittedWindowStartByte = sourceOwner.submittedWindowStartByte
+                    self.committedShowCopyButtons = capturedPreferences.showCopyButtons
                     self.hasCommittedUsableRenderForCurrentDocument = true
                     self.commitDOMGeneration(feedbackGeneration)
                     activeWebView.isHidden = false
@@ -2355,6 +2367,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func requestSearch() {
         os_log("QuickLook find requested (renderer=%d, search=%d)", log: logger, type: .default,
                isWebViewLoaded, isSearchReady)
+        // Allocate a fresh intent token before any early local rejection so an older in-flight
+        // search launch completion can never dismiss this attempt's notice or toast (Q16-14).
+        searchLaunchToken &+= 1
+        activeSearchLaunchToken = nil
         pendingSearchRequest = true
         pendingSearchRequestBoundToDocument = (currentURL != nil)
         completePendingSearchRequest()
@@ -2560,9 +2576,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         unstableSearchRecheckAttempts = 0
         lastCommittedPreviewContent = nil
         lastCommittedWindowStartByte = 0
+        committedShowCopyButtons = appearancePreferences.showCopyButtons
         hasCommittedUsableRenderForCurrentDocument = false
         lastReloadFailureOriginatedFromTail = false
         hasUnresolvedReloadContentFailure = false
+        failedContentRevision = nil
+        failedContentOriginatedFromTail = false
         reloadContentRecoveryRetryRemaining = 0
         consecutiveReloadTimeouts = 0
         reloadStallBackoffUntil = nil
@@ -3175,12 +3194,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     "uiLanguage": capturedPreferences.uiLanguage,
                     "defaultCopyFormat": capturedPreferences.defaultCopyFormat,
                 ]
-                self.stagedCommittedSnapshot = (feedbackGeneration, rawContent, capturedWindowStart)
+                self.stagedCommittedSnapshot = (feedbackGeneration, rawContent, capturedWindowStart, capturedPreferences.showCopyButtons)
+                let capturedFormat = FeedbackDocumentFormat.infer(from: capturedURL)
+                let capturedWindowScope: FeedbackPreviewWindowScope = capturedWindowStart > 0
+                    ? .tail
+                    : (capturedTruncated ? .head : .full)
                 self.errorRegistry.setStagedContext(
                     forGeneration: feedbackGeneration,
                     sourceContext: { (rawContent, capturedURL) },
                     sourceLineOffset: { capturedWindowLine },
                     sourceVirtualWrapperLines: isStandaloneMermaid ? { (leading: 1, trailing: 1) } : nil,
+                    sourceWindowMetadata: { (format: capturedFormat, scope: capturedWindowScope, startLineUnknown: capturedWindowLineUnknown) },
                     captureSettingsOverrides: { frozenOverrides }
                 )
                 ErrorFeedback.capture(.renderer, phase: .started, scope: self.errorRegistry.scopeUUID(forGeneration: feedbackGeneration), settingsOverrides: frozenOverrides)
@@ -3282,6 +3306,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         if self.errorRegistry.scope.uuidString == feedbackGeneration {
                             self.lastCommittedPreviewContent = rawContent
                             self.lastCommittedWindowStartByte = capturedWindowStart
+                            self.committedShowCopyButtons = capturedPreferences.showCopyButtons
                         }
                         if self.stagedCommittedSnapshot?.generation == feedbackGeneration {
                             self.stagedCommittedSnapshot = nil
@@ -3648,7 +3673,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if message.name == "blockCopy" {
             let gen = activeCopyGeneration.isEmpty ? errorRegistry.scope.uuidString : activeCopyGeneration
-            blockCopyBridge.handle(message, generation: gen, enabled: appearancePreferences.showCopyButtons && currentPreviewMode != .compact)
+            // Bind block-copy handling to the render-committed preference snapshot so buttons
+            // rendered in this view stay consistent until the next render/Reload (Q16-13).
+            blockCopyBridge.handle(message, generation: gen, enabled: committedShowCopyButtons && currentPreviewMode != .compact)
             return
         }
         if message.name == "errorFeedback" { errorRegistry.handle(message.body); return }
@@ -3756,9 +3783,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     
     private func showLinkUnsupportedToast() {
         showFailure(.link)
+        let hint: String
+        if isObservedBeyondAppLimit {
+            hint = ErrorFeedback.text(PreviewLimitNotice.revealGuidance)
+        } else {
+            hint = NSLocalizedString("Double-click .md file to open in main app for full functionality", comment: "Toast hint message")
+        }
         showToast(
             message: NSLocalizedString("QuickLook preview does not support link navigation", comment: "Toast message when link clicked in QuickLook"),
-            hint: NSLocalizedString("Double-click .md file to open in main app for full functionality", comment: "Toast hint message"),
+            hint: hint,
             iconName: "info.circle.fill"
         )
     }
@@ -4096,6 +4129,29 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pollingTimer = nil
     }
 
+    private func handleFollowStatusProbeFailure(in session: UUID, capturedDocGen: Int, url: URL?, error: Error?) {
+        guard self.documentGeneration == capturedDocGen,
+              self.currentURL == url,
+              self.followState.enabled,
+              self.followState.session == session else { return }
+        guard self.followState.recordStatusProbeFailure(in: session) else { return }
+        // Suspend live Follow after repeated consecutive status probe failures while preserving
+        // the current selection and rendered preview, and surface a persistent Reload/Report notice (Q16-10).
+        self.stopFollowing()
+        let incident = self.errorRegistry.nativeFailure(.renderer, error: error, stage: "follow-status")
+        weak var mountedNotice: IncidentNotice?
+        mountedNotice = IncidentNotice.attach(
+            to: self.view,
+            incident: incident,
+            recoveryTitle: "Reload",
+            recovery: { [weak self] in
+                mountedNotice?.removeFromSuperview()
+                self?.reloadFileManually()
+            },
+            dismissesOnRecovery: false
+        )
+    }
+
     private func pollFileForChanges() {
         guard !isRenderBusy, activeFollowStatusPollToken == nil else { return }
         if followState.enabled {
@@ -4113,6 +4169,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 self.followStatusPollTimeoutWorkItem = nil
                 self.activeFollowStatusPollToken = nil
                 self.followStatusPollToken &+= 1
+                let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                self.handleFollowStatusProbeFailure(in: session, capturedDocGen: capturedDocGen, url: url, error: timeoutErr)
             }
             followStatusPollTimeoutWorkItem = timeoutItem
             DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
@@ -4128,11 +4186,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.documentGeneration == capturedDocGen,
                       self.currentURL == url, self.followState.enabled,
                       self.followState.session == session else { return }
-                // Preserve last known pause state on JS error or unusable status payload; wait for a
-                // valid response or explicit resume before altering UI or reading from disk (Q13-09).
+                // Preserve last known pause state and selection on transient JS error or unusable status payload,
+                // suspending live Follow after repeated consecutive failures (Q13-09, Q16-10).
                 guard error == nil,
                       let state = result as? [String: Any],
-                      let paused = state["paused"] as? Bool else { return }
+                      let paused = state["paused"] as? Bool else {
+                    self.handleFollowStatusProbeFailure(in: session, capturedDocGen: capturedDocGen, url: url, error: error)
+                    return
+                }
+                self.followState.statusProbeSucceeded()
                 self.followState.paused = paused
                 self.updateFollowButton()
                 if !paused && state["selected"] as? Bool != true && state["copying"] as? Bool != true {
@@ -4145,7 +4207,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             } else {
                 activeWebView.evaluateJavaScript(statusScript, completionHandler: handleStatusReply)
             }
-        } else if hasUnresolvedReloadContentFailure && reloadContentRecoveryRetryRemaining > 0 {
+        } else if hasUnresolvedReloadContentFailure && !lastReloadFailureOriginatedFromTail && reloadContentRecoveryRetryRemaining > 0 {
             reloadContentRecoveryRetryRemaining -= 1
             reloadFromDisk(onlyIfChanged: false, isAutomaticRecoveryRetry: true)
         } else { reloadFromDisk(onlyIfChanged: true) }
@@ -4236,8 +4298,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let rejectSymlink = !currentURLOriginallySymlink
         let limit = MarkdownPreviewPolicy.readLimit(for: url)
         let previousRevision = !following && showsTailWindow ? nil : previewRevision
+        // After exhausting the single automatic retry for an unchanged failed revision in this
+        // window, poll only metadata until the revision changes or the user requests Reload (Q16-01).
+        let skipUnchangedFailedRev: PreviewFileRevision? = (!force && onlyIfChanged && hasUnresolvedReloadContentFailure && reloadContentRecoveryRetryRemaining == 0 && failedContentOriginatedFromTail == following)
+            ? failedContentRevision
+            : nil
         let previousTailSnapshot = following ? lastTailSnapshot : nil
         let reloadReader = reloadFileReaderForTesting
+        let onProductionReadAttempt = onProductionContentReadAttemptForTesting
         let metadataLookup = metadataLookupForTesting
         // Arm a cancellable deadline on the one-shot read owner so a stalled mount cannot wedge
         // polling AND a late background read can never invoke completion a second time (Q12-04, Q13-14, Q14-04).
@@ -4282,21 +4350,32 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             var refreshedCanonicalPath: String?
+            var openedRevision: PreviewFileRevision?
             let result = Result<PreviewFileReader.Snapshot?, Error> {
                 if readCancel.isCancelled { throw CocoaError(.userCancelled) }
                 let snap: PreviewFileReader.Snapshot?
                 if let reloadReader {
-                    snap = try reloadReader(url, limit, onlyIfChanged, previousRevision, previousTailSnapshot, following, rejectSymlink, { readCancel.isCancelled })
+                    let effectivePrevRev = skipUnchangedFailedRev ?? previousRevision
+                    snap = try reloadReader(url, limit, onlyIfChanged, effectivePrevRev, previousTailSnapshot, following, rejectSymlink, { readCancel.isCancelled })
                 } else {
-                    if onlyIfChanged, try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink) == previousRevision { return nil }
+                    if onlyIfChanged {
+                        let currentRev = try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink)
+                        if currentRev == previousRevision || (skipUnchangedFailedRev != nil && currentRev == skipUnchangedFailedRev) {
+                            return nil
+                        }
+                    }
+                    onProductionReadAttempt?()
                     snap = following
-                        ? try PreviewFileReader.readTail(url, window: limit, previous: previousTailSnapshot, rejectSymlink: rejectSymlink, shouldCancel: { readCancel.isCancelled })
-                        : try PreviewFileReader.read(url, limit: limit, rejectSymlink: rejectSymlink, shouldCancel: { readCancel.isCancelled })
+                        ? try PreviewFileReader.readTail(url, window: limit, previous: previousTailSnapshot, rejectSymlink: rejectSymlink, shouldCancel: { readCancel.isCancelled }, onRevisionOpened: { openedRevision = $0 })
+                        : try PreviewFileReader.read(url, limit: limit, rejectSymlink: rejectSymlink, shouldCancel: { readCancel.isCancelled }, onRevisionOpened: { openedRevision = $0 })
                 }
                 if snap != nil {
                     refreshedCanonicalPath = metadataLookup?(url).canonicalPath ?? ReadingJourneyStore.path(url)
                 }
                 return snap
+            }
+            if case .failure = result, openedRevision == nil, !readCancel.isCancelled {
+                openedRevision = try? PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink)
             }
             // Release physical concurrency slot strictly AFTER the blocking filesystem call has
             // actually returned (independent of any earlier UI timeout) (Q14-04).
@@ -4397,21 +4476,48 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             return
                         }
                         self.unstableTailResampleAttempts = 0
+                        // Exhausted bounded tail resamples: preserve the last usable preview, stop Follow
+                        // with bounded backoff, resolve any search waiting for a stable size, and surface a
+                        // single persistent reload incident with recovery and reporting (Q16-03).
+                        self.consecutiveReloadTimeouts = min(self.consecutiveReloadTimeouts + 1, 6)
+                        let backoffDelay = min(30.0, 2.0 * pow(2.0, Double(self.consecutiveReloadTimeouts - 1)))
+                        self.reloadStallBackoffUntil = Date().addingTimeInterval(backoffDelay)
+                        if self.pendingSearchRequest {
+                            self.pendingSearchRequest = false
+                            self.pendingSearchRequestBoundToDocument = false
+                            self.showFailure(.search)
+                        }
+                        let unstableErr = NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))
+                        self.handleRefreshFailure(
+                            unstableErr,
+                            manual: true,
+                            fromTail: following,
+                            isAutomaticRecoveryRetry: true,
+                            failedRevision: snapshot.revision
+                        )
                         readOwner.settle(.failed)
                         return
                     }
                     self.unstableTailResampleAttempts = 0
                     self.consecutiveReloadTimeouts = 0
                     self.reloadStallBackoffUntil = nil
-                    self.lastReloadFailureOriginatedFromTail = false
-                    self.hasUnresolvedReloadContentFailure = false
-                    self.reloadContentRecoveryRetryRemaining = 0
-                    self.followState.succeeded()
+                    // Retain an unresolved Follow tail error across automatic head reads until a valid
+                    // tail is read, the user explicitly chooses Reload/head, or dismisses the notice (Q16-02).
+                    let clearsPendingTailFailure = following || force
+                    let preserveTailFailureNotice = self.lastReloadFailureOriginatedFromTail && !clearsPendingTailFailure
+                    if !preserveTailFailureNotice {
+                        self.lastReloadFailureOriginatedFromTail = false
+                        self.hasUnresolvedReloadContentFailure = false
+                        self.failedContentRevision = nil
+                        self.failedContentOriginatedFromTail = false
+                        self.reloadContentRecoveryRetryRemaining = 0
+                        self.followState.succeeded()
+                    }
                     if self.pollingTimer == nil { self.startFileMonitoring() }
                     for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice })
                         // Following shows the end, so the incomplete-preview panel goes until Follow is off.
                         // Preserve any active feedback fallback overlay until explicitly dismissed or document changes (Q10-04).
-                        where !notice.isFallbackOverlay && (notice.failureKind == .reload || notice.failureKind == .fileRead || ([.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) && !snapshot.isTruncated)) {
+                        where !notice.isFallbackOverlay && (((!preserveTailFailureNotice && notice.failureKind == .reload) || notice.failureKind == .fileRead) || ([.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) && !snapshot.isTruncated)) {
                         notice.removeFromSuperview()
                     }
                     let moved = snapshot.startByte != self.windowStartByte
@@ -4466,7 +4572,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.pendingSearchRequestBoundToDocument = false
                         self.showFailure(.search)
                     }
-                    self.handleRefreshFailure(error, manual: force, fromTail: following, isAutomaticRecoveryRetry: isAutomaticRecoveryRetry)
+                    self.handleRefreshFailure(error, manual: force, fromTail: following, isAutomaticRecoveryRetry: isAutomaticRecoveryRetry, failedRevision: openedRevision)
                     // If an early Follow refresh failed before ANY usable render (Preview OR Source)
                     // committed for this document, submit the already-read head once so the preview
                     // is never left blank/hidden without repeatedly rebuilding visible Source views (Q11-02, Q12-07).
@@ -4481,11 +4587,23 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
 
-    private func handleRefreshFailure(_ error: Error, manual: Bool = false, fromTail: Bool = false, isAutomaticRecoveryRetry: Bool = false) {
+    private func handleRefreshFailure(
+        _ error: Error,
+        manual: Bool = false,
+        fromTail: Bool = false,
+        isAutomaticRecoveryRetry: Bool = false,
+        failedRevision: PreviewFileRevision? = nil
+    ) {
+        let isSameFailedRevision = (failedRevision != nil && failedRevision == failedContentRevision && failedContentOriginatedFromTail == fromTail)
         hasUnresolvedReloadContentFailure = true
-        // Grant the automatic recovery retry once per failing revision or explicit manual attempt;
-        // never let a failing automatic recovery read replenish its own retry allowance (Q15-04).
-        if !isAutomaticRecoveryRetry {
+        if let failedRevision {
+            failedContentRevision = failedRevision
+            failedContentOriginatedFromTail = fromTail
+        }
+        // Grant the single automatic recovery retry only for head reads (never switching a failed
+        // Follow tail read into an automatic head retry) and never replenish on an automatic retry
+        // or an already-recorded unchanged failing revision (Q15-04, Q16-01, Q16-02).
+        if !isAutomaticRecoveryRetry && !fromTail && (manual || !isSameFailedRevision) {
             reloadContentRecoveryRetryRemaining = 1
         }
         guard followState.failedAttempt(manual: manual) else { return }
@@ -4494,6 +4612,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         stopFollowing()
         showFailure(.reload, error: error)
+    }
+
+    internal var effectiveBlockCopyEnabledForTesting: Bool {
+        committedShowCopyButtons && currentPreviewMode != .compact
+    }
+
+    internal func handleBlockCopyBodyForTesting(_ body: Any, pasteboard: NSPasteboard) -> Bool {
+        let gen = activeCopyGeneration.isEmpty ? errorRegistry.scope.uuidString : activeCopyGeneration
+        guard let request = BlockCopyBridge.request(body, generation: gen, enabled: committedShowCopyButtons && currentPreviewMode != .compact) else {
+            return false
+        }
+        guard blockCopyBridge.acceptSequence(request) else { return false }
+        return BlockCopyBridge.write(request.text, to: pasteboard)
     }
 
     internal func triggerDiagramActionForTesting(_ request: DiagramExportRequest) {

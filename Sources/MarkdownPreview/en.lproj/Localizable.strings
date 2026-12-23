@@ -338,3 +338,10 @@
 /* Round 14 host app & shared error guidance */
 "Could not copy the document path. Select it below to copy manually." = "Could not copy the document path. Select it below to copy manually.";
 "Previous report snapshot saved. Current edits are not in that file." = "Previous report snapshot saved. Current edits are not in that file.";
+
+/* Round 16 Quick Look & Shared Core */
+"Opens FluxMarkdown to review this error, system information, and the captured preview locally before you confirm on GitHub." = "Opens FluxMarkdown to review this error, system information, and the captured preview locally before you confirm on GitHub.";
+"Could not open this document in FluxMarkdown to save the diagram. You can copy this diagram as PNG instead." = "Could not open this document in FluxMarkdown to save the diagram. You can copy this diagram as PNG instead.";
+"FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead.";
+"Include captured preview excerpt (beginning)" = "Include captured preview excerpt (beginning)";
+"Include captured preview excerpt (end)" = "Include captured preview excerpt (end)";

@@ -11,11 +11,14 @@ enum SearchLaunchClient {
         perform({ $0.flushUsage(reply: $1) }, timeout: 20, completion: completion)
     }
     static func openForReading(_ fileURL: URL, completion: @escaping (Bool) -> Void) {
+        openForReadingWithOutcome(fileURL) { completion($0 == .confirmed) }
+    }
+    static func openForReadingWithOutcome(_ fileURL: URL, completion: @escaping (SearchLaunchOutcome) -> Void) {
         guard let searchURL = DocumentOpenRequest.searchURL(for: fileURL), SearchLaunchPolicy.request(searchURL.absoluteString) != nil,
-              var components = URLComponents(url: searchURL, resolvingAgainstBaseURL: false) else { completion(false); return }
+              var components = URLComponents(url: searchURL, resolvingAgainstBaseURL: false) else { completion(.failed); return }
         components.queryItems?.removeAll { $0.name == "find" }
-        guard let url = components.url else { completion(false); return }
-        perform { $0.openDocument(url.absoluteString, reply: $1) } completion: { completion($0) }
+        guard let url = components.url else { completion(.failed); return }
+        performWithOutcome({ $0.openDocument(url.absoluteString, reply: $1) }, completion: completion)
     }
     static func reportDocumentError(_ data: Data, completion: @escaping (Bool) -> Void) {
         reportDocumentErrorWithOutcome(data) { completion($0 == .confirmed) }

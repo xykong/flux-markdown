@@ -240,6 +240,10 @@ final class IncidentDraft {
             originalURL: materialContext?.originalURL,
             resources: attachmentResources,
             provenance: materialContext?.provenance ?? "unknown",
+            sourceFormat: materialContext?.sourceFormat ?? FeedbackDocumentFormat.infer(from: materialContext?.originalURL, displayName: materialContext?.displayName),
+            windowScope: materialContext?.windowScope ?? .full,
+            startLineOffset: materialContext?.startLineOffset ?? 0,
+            startLineUnknown: materialContext?.startLineUnknown ?? false,
             shouldCancel: shouldCancel
         )
         if shouldCancel?() == true { throw CancellationError() }
@@ -678,11 +682,17 @@ enum ErrorFeedback {
     static var reportActionHelp: String {
         text("Opens GitHub with this error and system information. You confirm publication there.")
     }
-    static var reviewActionHelp: String {
+    static func reviewActionHelp(hasCapturedDocument: Bool) -> String {
         if isQuickLookProcess {
+            if hasCapturedDocument {
+                return text("Opens FluxMarkdown to review this error, system information, and the captured preview locally before you confirm on GitHub.")
+            }
             return text("Opens FluxMarkdown to review this error and system information before you confirm on GitHub.")
         }
         return text("Opens GitHub with this error and system information. You confirm publication there.")
+    }
+    static var reviewActionHelp: String {
+        reviewActionHelp(hasCapturedDocument: false)
     }
     static var disclosure: String {
         if isQuickLookProcess {
@@ -944,6 +954,11 @@ enum ErrorFeedback {
             request.review = review
             request.includeDocument = review ? draft.includeDocument : nil
             request.operationID = operationID
+            if transport == .directGitHub {
+                // Respect the user's host reply-tracking preference on direct Quick Look forms (Q16-11).
+                let track = followRepliesEnabled?() ?? preferenceProvider().feedbackFollowRepliesEnabled
+                request.trackReplies = track
+            }
 
             let finishOutcome: (SearchLaunchOutcome) -> Void = { outcome in
                 pending.remove(draft.incident.id)
@@ -961,7 +976,16 @@ enum ErrorFeedback {
             }
 
             if hasDocumentForReview, let document = draft.materialContext?.document {
-                let transfer = IncidentDocumentTransfer(request: request, document: document, sample: draft.materialContext?.sample, displayName: draft.documentName.replacingOccurrences(of: "\\", with: "_"))
+                let transfer = IncidentDocumentTransfer(
+                    request: request,
+                    document: document,
+                    sample: draft.materialContext?.sample,
+                    displayName: draft.documentName.replacingOccurrences(of: "\\", with: "_"),
+                    sourceFormat: draft.materialContext?.sourceFormat,
+                    windowScope: draft.materialContext?.windowScope,
+                    startLineOffset: draft.materialContext?.startLineOffset,
+                    startLineUnknown: draft.materialContext?.startLineUnknown
+                )
                 guard let data = try? JSONEncoder().encode(transfer), IncidentDocumentTransfer.decode(data) != nil else {
                     pending.remove(draft.incident.id)
                     draft.clearQuickLookOperationID(forSignature: opSignature)
@@ -1129,7 +1153,11 @@ enum ErrorFeedback {
                             sample: transfer.sample,
                             originalURL: nil,
                             provenance: "captured-quicklook-render-input",
-                            displayName: transfer.displayName
+                            displayName: transfer.displayName,
+                            startLineOffset: transfer.startLineOffset ?? 0,
+                            sourceFormat: transfer.sourceFormat ?? FeedbackDocumentFormat.infer(from: nil, displayName: transfer.displayName),
+                            windowScope: transfer.windowScope ?? .full,
+                            startLineUnknown: transfer.startLineUnknown ?? false
                         )
                     } else if transferFailed {
                         draft.handoffMaterialUnavailableNotice = text("The attached Quick Look document expired or could not be transferred. Choose the file again or continue without it.")
@@ -1308,6 +1336,7 @@ final class RendererErrorRegistry {
     var sourceContext: (() -> (String, URL?)?)?
     var sourceLineOffset: (() -> Int)?
     var sourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?
+    var sourceWindowMetadata: (() -> (format: FeedbackDocumentFormat, scope: FeedbackPreviewWindowScope, startLineUnknown: Bool))?
     var captureSettingsOverrides: (() -> [String: Any])?
     private var contexts: [String: FeedbackMaterialContext] = [:]
 
@@ -1316,6 +1345,7 @@ final class RendererErrorRegistry {
     private var stagedSourceContext: (() -> (String, URL?)?)?
     private var stagedSourceLineOffset: (() -> Int)?
     private var stagedSourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?
+    private var stagedSourceWindowMetadata: (() -> (format: FeedbackDocumentFormat, scope: FeedbackPreviewWindowScope, startLineUnknown: Bool))?
     private var stagedCaptureSettingsOverrides: (() -> [String: Any])?
 
     func beginDocument() -> String {
@@ -1325,6 +1355,7 @@ final class RendererErrorRegistry {
         stagedSourceContext = nil
         stagedSourceLineOffset = nil
         stagedSourceVirtualWrapperLines = nil
+        stagedSourceWindowMetadata = nil
         stagedCaptureSettingsOverrides = nil
         incidents.removeAll()
         rendererOrder.removeAll()
@@ -1334,6 +1365,7 @@ final class RendererErrorRegistry {
         sourceContext = nil
         sourceLineOffset = nil
         sourceVirtualWrapperLines = nil
+        sourceWindowMetadata = nil
         captureSettingsOverrides = nil
         return scope.uuidString
     }
@@ -1346,6 +1378,7 @@ final class RendererErrorRegistry {
         stagedSourceContext = nil
         stagedSourceLineOffset = nil
         stagedSourceVirtualWrapperLines = nil
+        stagedSourceWindowMetadata = nil
         stagedCaptureSettingsOverrides = nil
         return next.uuidString
     }
@@ -1355,17 +1388,20 @@ final class RendererErrorRegistry {
         sourceContext: (() -> (String, URL?)?)?,
         sourceLineOffset: (() -> Int)?,
         sourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?,
+        sourceWindowMetadata: (() -> (format: FeedbackDocumentFormat, scope: FeedbackPreviewWindowScope, startLineUnknown: Bool))? = nil,
         captureSettingsOverrides: (() -> [String: Any])?
     ) {
         if stagedScope?.uuidString == generation {
             stagedSourceContext = sourceContext
             stagedSourceLineOffset = sourceLineOffset
             stagedSourceVirtualWrapperLines = sourceVirtualWrapperLines
+            stagedSourceWindowMetadata = sourceWindowMetadata
             stagedCaptureSettingsOverrides = captureSettingsOverrides
         } else if scope.uuidString == generation {
             self.sourceContext = sourceContext
             self.sourceLineOffset = sourceLineOffset
             self.sourceVirtualWrapperLines = sourceVirtualWrapperLines
+            self.sourceWindowMetadata = sourceWindowMetadata
             self.captureSettingsOverrides = captureSettingsOverrides
         }
     }
@@ -1390,6 +1426,7 @@ final class RendererErrorRegistry {
         stagedSourceContext = nil
         stagedSourceLineOffset = nil
         stagedSourceVirtualWrapperLines = nil
+        stagedSourceWindowMetadata = nil
         stagedCaptureSettingsOverrides = nil
     }
 
@@ -1406,11 +1443,13 @@ final class RendererErrorRegistry {
         sourceContext = stagedSourceContext
         sourceLineOffset = stagedSourceLineOffset
         sourceVirtualWrapperLines = stagedSourceVirtualWrapperLines
+        sourceWindowMetadata = stagedSourceWindowMetadata
         captureSettingsOverrides = stagedCaptureSettingsOverrides
         stagedScope = nil
         stagedSourceContext = nil
         stagedSourceLineOffset = nil
         stagedSourceVirtualWrapperLines = nil
+        stagedSourceWindowMetadata = nil
         stagedCaptureSettingsOverrides = nil
         return true
     }
@@ -1494,6 +1533,7 @@ final class RendererErrorRegistry {
         if let (document, url) = sourceContext?() {
             let offset = sourceLineOffset?() ?? 0
             let wrapper = sourceVirtualWrapperLines?() ?? (leading: 0, trailing: 0)
+            let meta = sourceWindowMetadata?()
             contexts[id] = FeedbackMaterialContext.captured(
                 document: document,
                 url: url,
@@ -1501,7 +1541,10 @@ final class RendererErrorRegistry {
                 last: lineEnd,
                 startLineOffset: offset,
                 virtualWrapperLeadingLines: wrapper.leading,
-                virtualWrapperTrailingLines: wrapper.trailing
+                virtualWrapperTrailingLines: wrapper.trailing,
+                sourceFormat: meta?.format,
+                windowScope: meta?.scope ?? .full,
+                startLineUnknown: meta?.startLineUnknown ?? false
             )
         }
         return incident

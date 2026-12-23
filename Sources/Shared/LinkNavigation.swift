@@ -22,19 +22,48 @@ enum LocalLinkAction: Equatable {
 enum LinkDestinationRoute: Equatable {
     case externalURL(URL)
     case localLink(LocalLinkTarget)
+    case localProbeTimedOut(String)
     case unsupportedScheme(String)
     case ignore
 }
 
 enum LinkNavigation {
-    private static let ioQueue = DispatchQueue(label: "com.xykong.Markdown.LinkNavigation", qos: .userInitiated)
+    /// Bounded concurrent queue for local filesystem probes so a slow mounted volume never
+    /// blocks unrelated external URLs or clicks in other windows (Q16-09).
+    private static let localProbeQueue = DispatchQueue(
+        label: "com.xykong.Markdown.LinkNavigation.LocalProbe",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let localProbeCapLock = NSLock()
+    private static var activeLocalProbes = 0
+    private static let maxConcurrentLocalProbes = 4
+    static let defaultLocalProbeTimeout: TimeInterval = 5.0
+    /// Test hooks for verifying non-blocking external clicks and bounded local probe timeouts (Q16-09).
+    static var localProbeTimeoutForTesting: TimeInterval?
+    static var localFileExistsForTesting: ((String) -> Bool)?
+
+    private static func tryAcquireLocalProbeSlot() -> Bool {
+        localProbeCapLock.lock()
+        defer { localProbeCapLock.unlock() }
+        guard activeLocalProbes < maxConcurrentLocalProbes else { return false }
+        activeLocalProbes += 1
+        return true
+    }
+
+    private static func releaseLocalProbeSlot() {
+        localProbeCapLock.lock()
+        activeLocalProbes = max(0, activeLocalProbes - 1)
+        localProbeCapLock.unlock()
+    }
 
     /// Document types that FluxMarkdown both hosts and can position inside.
     static let documentExtensions: Set<String> = ["md", "mdx", "markdown", "mdown", "mkd", "mkdn", "mkdown", "mdwn", "rmd", "qmd", "mdoc", "mdc", "mmd", "livemd", "tsv"]
 
-    /// Routes an href with case-insensitive scheme matching (`http:`, `https:`, `mailto:`, `file:`,
-    /// protocol-relative `//...`) and rejects unknown schemes without turning them into local paths.
-    static func routeHref(_ href: String, relativeTo fileURL: URL?) -> LinkDestinationRoute {
+    /// Pure non-blocking classification for destinations that require zero filesystem access
+    /// (`#anchor`, `//...`, `http://`, `https://`, `mailto:`, and unsupported URI schemes) (Q16-09).
+    /// Returns `nil` only for local link candidates that require filesystem resolution.
+    static func classifyNonLocalHref(_ href: String) -> LinkDestinationRoute? {
         let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .ignore }
         if trimmed.hasPrefix("#") { return .ignore }
@@ -65,22 +94,86 @@ enum LinkNavigation {
             }
         }
 
+        return nil
+    }
+
+    /// Routes an href with case-insensitive scheme matching (`http:`, `https:`, `mailto:`, `file:`,
+    /// protocol-relative `//...`) and rejects unknown schemes without turning them into local paths.
+    static func routeHref(_ href: String, relativeTo fileURL: URL?) -> LinkDestinationRoute {
+        if let nonLocal = classifyNonLocalHref(href) {
+            return nonLocal
+        }
+        let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let fileURL else { return .ignore }
         guard let target = resolveLocalLink(href: trimmed, relativeTo: fileURL) else { return .ignore }
         return .localLink(target)
     }
 
-    /// Resolves a clicked href off the main thread so slow/network filesystems do not block UI clicks.
+    /// Resolves a clicked href without stalling unrelated clicks: pure external/ignored/unsupported
+    /// destinations classify immediately without entering any filesystem queue, while local probes
+    /// run on a bounded concurrent queue under a per-click deadline and settle at most once (Q16-09).
     static func routeHrefAsync(
         _ href: String,
         relativeTo fileURL: URL?,
+        timeout: TimeInterval? = nil,
         completion: @escaping (LinkDestinationRoute) -> Void
     ) {
-        ioQueue.async {
-            let route = routeHref(href, relativeTo: fileURL)
+        if let nonLocal = classifyNonLocalHref(href) {
+            DispatchQueue.main.async {
+                completion(nonLocal)
+            }
+            return
+        }
+        let trimmed = href.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let fileURL else {
+            DispatchQueue.main.async {
+                completion(.ignore)
+            }
+            return
+        }
+        guard tryAcquireLocalProbeSlot() else {
+            DispatchQueue.main.async {
+                completion(.localProbeTimedOut(trimmed))
+            }
+            return
+        }
+        let settleLock = NSLock()
+        var settled = false
+        var timeoutTimer: DispatchSourceTimer?
+
+        func settleOnce(_ route: LinkDestinationRoute) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            let timer = timeoutTimer
+            timeoutTimer = nil
+            settleLock.unlock()
+            timer?.cancel()
             DispatchQueue.main.async {
                 completion(route)
             }
+        }
+
+        let effectiveTimeout = max(0.05, timeout ?? localProbeTimeoutForTesting ?? defaultLocalProbeTimeout)
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        timer.schedule(deadline: .now() + effectiveTimeout)
+        timer.setEventHandler {
+            settleOnce(.localProbeTimedOut(trimmed))
+        }
+        settleLock.lock()
+        timeoutTimer = timer
+        settleLock.unlock()
+        timer.resume()
+
+        localProbeQueue.async {
+            defer { releaseLocalProbeSlot() }
+            let route: LinkDestinationRoute
+            if let target = resolveLocalLink(href: trimmed, relativeTo: fileURL) {
+                route = .localLink(target)
+            } else {
+                route = .ignore
+            }
+            settleOnce(route)
         }
     }
 
@@ -92,7 +185,8 @@ enum LinkNavigation {
         let parts = splitRawHref(href)
         guard !parts.path.isEmpty else { return nil }
         guard let target = resolveLocalURL(href: parts.path, relativeTo: fileURL) else { return nil }
-        if FileManager.default.fileExists(atPath: target.path) {
+        let existsCheck = localFileExistsForTesting ?? { FileManager.default.fileExists(atPath: $0) }
+        if existsCheck(target.path) {
             return LocalLinkTarget(url: target, fragment: parts.fragment, line: nil)
         }
         guard let reference = lineReference(in: target), isRegularFile(reference.url) else {

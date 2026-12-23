@@ -705,3 +705,10 @@
 "Renderer navigation failed." = "渲染器页面加载失败。";
 "Renderer provisional navigation failed." = "渲染器初始页面加载失败。";
 "WebContent process terminated unexpectedly." = "WebContent 渲染进程意外终止。";
+
+/* Round 16 Quick Look & Shared Core */
+"Opens FluxMarkdown to review this error, system information, and the captured preview locally before you confirm on GitHub." = "将打开 FluxMarkdown 本地检查此错误、系统信息及已捕获的预览内容，随后在 GitHub 上由您确认提交。";
+"Could not open this document in FluxMarkdown to save the diagram. You can copy this diagram as PNG instead." = "无法在 FluxMarkdown 中打开此文档以保存图表。您可以改为将此图表复制为 PNG。";
+"FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "FluxMarkdown 未能及时确认已打开此文档以保存图表。如果尚未打开，您可以改为将此图表复制为 PNG。";
+"Include captured preview excerpt (beginning)" = "附带已捕获的预览片段（开头）";
+"Include captured preview excerpt (end)" = "附带已捕获的预览片段（结尾）";

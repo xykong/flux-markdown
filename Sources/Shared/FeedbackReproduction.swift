@@ -6,7 +6,10 @@ import Foundation
 enum FeedbackReproduction {
     static let inputLimit = 20 * 1024 * 1024
     private static let reservedRootNamesLowercased: Set<String> = [
-        "document.md", "sample.md", "diagnostics.txt", "manifest.json"
+        "document.md", "sample.md",
+        "document.mmd", "sample.mmd",
+        "document.tsv", "sample.tsv",
+        "diagnostics.txt", "manifest.json"
     ]
 
     struct Entry { let name: String; let data: Data }
@@ -151,12 +154,18 @@ enum FeedbackReproduction {
         originalURL: URL? = nil,
         resources: [URL] = [],
         provenance: String = "selected-at-report-time",
+        sourceFormat: FeedbackDocumentFormat? = nil,
+        windowScope: FeedbackPreviewWindowScope = .full,
+        startLineOffset: Int = 0,
+        startLineUnknown: Bool = false,
         shouldCancel: (() -> Bool)? = nil
     ) throws -> Package {
         if shouldCancel?() == true { throw CancellationError() }
         guard ["sample", "document"].contains(mode), resources.count <= 96 else { throw CocoaError(.fileReadTooLarge) }
+        let resolvedFormat = sourceFormat ?? FeedbackDocumentFormat.infer(from: originalURL)
+        let primaryName = (mode == "document" ? "document." : "sample.") + resolvedFormat.fileExtension
         var entries = [
-            Entry(name: mode == "document" ? "document.md" : "sample.md", data: Data(source.utf8)),
+            Entry(name: primaryName, data: Data(source.utf8)),
             Entry(name: "diagnostics.txt", data: Data(diagnostics.utf8))
         ]
         var total = entries.reduce(0) { $0 + $1.data.count }
@@ -202,15 +211,23 @@ enum FeedbackReproduction {
             includedNormalized.insert(normalizedName)
         }
         let missing = refs.filter { ref in relativeName(ref).map { !included.contains($0) } ?? true }
-        let manifest: [String: Any] = [
+        var manifest: [String: Any] = [
             "schema": 1,
             "incident": incident.uuidString,
             "mode": mode,
+            "sourceFormat": resolvedFormat.rawValue,
+            "windowScope": windowScope.rawValue,
             "provenance": provenance,
             "resourcesProvenance": "selected-at-report-time",
             "files": entries.map { ["name": $0.name, "bytes": $0.data.count] },
             "notIncludedReferences": missing
         ]
+        if windowScope != .full {
+            manifest["startLineUnknown"] = startLineUnknown
+            if !startLineUnknown && startLineOffset > 0 {
+                manifest["startLineOffset"] = startLineOffset
+            }
+        }
         let metadata = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
         guard total + metadata.count <= inputLimit else { throw CocoaError(.fileReadTooLarge) }
         entries.append(Entry(name: "manifest.json", data: metadata))
@@ -228,10 +245,15 @@ enum FeedbackReproduction {
         originalURL: URL? = nil,
         resources: [URL] = [],
         provenance: String = "selected-at-report-time",
+        sourceFormat: FeedbackDocumentFormat? = nil,
+        windowScope: FeedbackPreviewWindowScope = .full,
+        startLineOffset: Int = 0,
+        startLineUnknown: Bool = false,
         limit: Int = FeedbackReproduction.inputLimit
     ) -> Bool {
         guard ["sample", "document"].contains(mode), resources.count <= 96 else { return false }
-        let primaryName = mode == "document" ? "document.md" : "sample.md"
+        let resolvedFormat = sourceFormat ?? FeedbackDocumentFormat.infer(from: originalURL)
+        let primaryName = (mode == "document" ? "document." : "sample.") + resolvedFormat.fileExtension
         let sourceBytes = source.utf8.count
         let diagBytes = diagnostics.utf8.count
         var total = sourceBytes + diagBytes
@@ -278,15 +300,23 @@ enum FeedbackReproduction {
         }
 
         let missing = refs.filter { ref in relativeName(ref).map { !included.contains($0) } ?? true }
-        let manifest: [String: Any] = [
+        var manifest: [String: Any] = [
             "schema": 1,
             "incident": incident.uuidString,
             "mode": mode,
+            "sourceFormat": resolvedFormat.rawValue,
+            "windowScope": windowScope.rawValue,
             "provenance": provenance,
             "resourcesProvenance": "selected-at-report-time",
             "files": fileEntries,
             "notIncludedReferences": missing
         ]
+        if windowScope != .full {
+            manifest["startLineUnknown"] = startLineUnknown
+            if !startLineUnknown && startLineOffset > 0 {
+                manifest["startLineOffset"] = startLineOffset
+            }
+        }
         guard let metadata = try? JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys]) else {
             return false
         }
@@ -303,6 +333,9 @@ struct FeedbackMaterialContext {
     var displayName: String? = nil
     var startLineOffset: Int = 0
     var mode: String = "document"
+    var sourceFormat: FeedbackDocumentFormat = .markdown
+    var windowScope: FeedbackPreviewWindowScope = .full
+    var startLineUnknown: Bool = false
 
     private static func withReferenceContext(_ fragment: String, document: String) -> String {
         guard fragment.contains("\\ref{") || fragment.contains("\\eqref{"),
@@ -393,7 +426,10 @@ struct FeedbackMaterialContext {
             sample: nil,
             originalURL: url,
             provenance: "selected-at-report-time",
-            startLineOffset: 0
+            startLineOffset: 0,
+            sourceFormat: FeedbackDocumentFormat.infer(from: url),
+            windowScope: .full,
+            startLineUnknown: false
         )
     }
 
@@ -404,10 +440,13 @@ struct FeedbackMaterialContext {
         last: Int?,
         startLineOffset: Int = 0,
         virtualWrapperLeadingLines: Int = 0,
-        virtualWrapperTrailingLines: Int = 0
+        virtualWrapperTrailingLines: Int = 0,
+        sourceFormat: FeedbackDocumentFormat? = nil,
+        windowScope: FeedbackPreviewWindowScope = .full,
+        startLineUnknown: Bool = false
     ) -> Self {
         var sample: String?
-        let safeOffset = max(0, startLineOffset)
+        let safeOffset = startLineUnknown ? 0 : max(0, startLineOffset)
         if let first, let last, last >= first, last - first < 100 {
             var localFirst = first - safeOffset - max(0, virtualWrapperLeadingLines)
             var localLast = last - safeOffset - max(0, virtualWrapperLeadingLines)
@@ -431,7 +470,10 @@ struct FeedbackMaterialContext {
             sample: sample,
             originalURL: url,
             provenance: "captured-render-input",
-            startLineOffset: safeOffset
+            startLineOffset: safeOffset,
+            sourceFormat: sourceFormat ?? FeedbackDocumentFormat.infer(from: url),
+            windowScope: windowScope,
+            startLineUnknown: startLineUnknown
         )
     }
 }

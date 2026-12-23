@@ -2345,6 +2345,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         prepareZIPArbiter = arbiter
         updateActionAvailability()
         setStatus(.key("Preparing ZIP…"))
+        let capturedFormat = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.sourceFormat ?? FeedbackDocumentFormat.infer(from: slot.originalURL, displayName: slot.displayName))
+            : FeedbackDocumentFormat.infer(from: slot.originalURL, displayName: slot.displayName)
+        let capturedWindowScope: FeedbackPreviewWindowScope = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.windowScope ?? .full)
+            : .full
+        let capturedStartLineOffset: Int = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.startLineOffset ?? 0)
+            : 0
+        let capturedStartLineUnknown: Bool = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.startLineUnknown ?? false)
+            : false
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let prepared = Result {
                 try FeedbackReproduction.prepare(
@@ -2355,6 +2367,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     originalURL: slot.originalURL,
                     resources: slot.resources,
                     provenance: slot.provenance + "-reviewable-editable-copy",
+                    sourceFormat: capturedFormat,
+                    windowScope: capturedWindowScope,
+                    startLineOffset: capturedStartLineOffset,
+                    startLineUnknown: capturedStartLineUnknown,
                     shouldCancel: { arbiter.isCancelled }
                 )
             }
@@ -2490,13 +2506,29 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         handoff.shareAttachment = false
         handoff.materialRevision = handoffRevision
         handoff.explicitMaterialSelection = true
+        let handoffFormat = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.sourceFormat ?? FeedbackDocumentFormat.infer(from: slot.originalURL, displayName: slot.displayName))
+            : FeedbackDocumentFormat.infer(from: slot.originalURL, displayName: slot.displayName)
+        let handoffWindowScope: FeedbackPreviewWindowScope = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.windowScope ?? .full)
+            : .full
+        let handoffStartLineOffset: Int = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.startLineOffset ?? 0)
+            : 0
+        let handoffStartLineUnknown: Bool = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.startLineUnknown ?? false)
+            : false
         handoff.materialContext = FeedbackMaterialContext(
             document: slot.text,
             sample: modeName == "sample" ? slot.text : sampleSlot.text,
             originalURL: slot.originalURL,
             provenance: slot.provenance,
-            displayName: slot.displayName ?? (modeName == "sample" ? "sample.md" : "document.md"),
-            mode: modeName
+            displayName: slot.displayName ?? ((modeName == "sample" ? "sample." : "document.") + handoffFormat.fileExtension),
+            startLineOffset: handoffStartLineOffset,
+            mode: modeName,
+            sourceFormat: handoffFormat,
+            windowScope: handoffWindowScope,
+            startLineUnknown: handoffStartLineUnknown
         )
         reportHandler(handoff)
     }
@@ -2702,6 +2734,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             if first { completion(false) }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + max(0.02, timeout), execute: timer)
+        let budgetFormat = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.sourceFormat ?? FeedbackDocumentFormat.infer(from: slot.originalURL, displayName: slot.displayName))
+            : FeedbackDocumentFormat.infer(from: slot.originalURL, displayName: slot.displayName)
+        let budgetWindowScope: FeedbackPreviewWindowScope = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.windowScope ?? .full)
+            : .full
+        let budgetStartLineOffset: Int = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.startLineOffset ?? 0)
+            : 0
+        let budgetStartLineUnknown: Bool = (activeModeIndex == 1 && slot.originalURL == draft.materialContext?.originalURL)
+            ? (draft.materialContext?.startLineUnknown ?? false)
+            : false
         DispatchQueue.global(qos: .userInitiated).async {
             let fits = FeedbackReproduction.fitsWithinPackageBudget(
                 source: slot.text,
@@ -2711,6 +2755,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 originalURL: slot.originalURL,
                 resources: slot.resources,
                 provenance: slot.provenance + "-reviewable-editable-copy",
+                sourceFormat: budgetFormat,
+                windowScope: budgetWindowScope,
+                startLineOffset: budgetStartLineOffset,
+                startLineUnknown: budgetStartLineUnknown,
                 limit: limit
             )
             DispatchQueue.main.async {

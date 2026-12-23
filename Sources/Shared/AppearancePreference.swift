@@ -69,6 +69,7 @@ public class AppearancePreference: ObservableObject {
     private let hostWindowFrameKey = "hostWindowFrame"
     private let zoomLevelKey = "markdownZoomLevel"
     private let scrollPositionsKey = "markdownScrollPositions"
+    private let feedbackFollowRepliesKey = "feedbackFollowRepliesEnabled"
     
     // File-based store for settings shared between main app and QuickLook extension.
     // Replaces App Group UserDefaults which fails on macOS 26 (Tahoe) for ad-hoc signed apps.
@@ -93,6 +94,19 @@ public class AppearancePreference: ObservableObject {
             recordSetting(key: key, newValue: newValue.rawValue, source: .settings)
             _currentMode = newValue
             sharedStore.set(newValue.rawValue, forKey: key)
+            scheduleSyncToSharedStore()
+        }
+    }
+
+    /// Mirrored reply-tracking preference readable by Quick Look so direct Quick Look reports
+    /// respect host opt-out without granting Quick Look access to host UserDefaults (Q16-11).
+    public var feedbackFollowRepliesEnabled: Bool {
+        get {
+            guard sharedStore.object(forKey: feedbackFollowRepliesKey) != nil else { return true }
+            return sharedStore.bool(forKey: feedbackFollowRepliesKey)
+        }
+        set {
+            sharedStore.set(newValue, forKey: feedbackFollowRepliesKey)
             scheduleSyncToSharedStore()
         }
     }
@@ -501,6 +515,7 @@ public class AppearancePreference: ObservableObject {
         let deadlineUptime = timeout.map { ProcessInfo.processInfo.systemUptime + max(0.05, $0) }
         let settleLock = NSLock()
         var settled = false
+        var confirmedPreferencesSaved: Bool? = nil
         var outerTimer: DispatchSourceTimer?
         let historyUnreadableAtStart = history?.isUnreadableExistingFile ?? false
 
@@ -523,8 +538,11 @@ public class AppearancePreference: ObservableObject {
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
             timer.schedule(deadline: .now() + max(0.05, timeout))
             timer.setEventHandler { [weak self] in
+                settleLock.lock()
+                let prefsSaved = confirmedPreferencesSaved ?? false
+                settleLock.unlock()
                 let unreadable = self?.history?.isUnreadableExistingFile ?? historyUnreadableAtStart
-                finishOnce(SharedPreferenceFlushResult(preferencesSaved: false, historySaved: false, historyUnreadableOnDisk: unreadable))
+                finishOnce(SharedPreferenceFlushResult(preferencesSaved: prefsSaved, historySaved: false, historyUnreadableOnDisk: unreadable))
             }
             settleLock.lock()
             outerTimer = timer
@@ -533,6 +551,9 @@ public class AppearancePreference: ObservableObject {
         }
 
         sharedStore.synchronizeAsync(timeout: timeout) { [weak self] saved in
+            settleLock.lock()
+            confirmedPreferencesSaved = saved
+            settleLock.unlock()
             self?.recordSyncOutcome(saved)
             guard let history = self?.history else {
                 finishOnce(SharedPreferenceFlushResult(preferencesSaved: saved, historySaved: true, historyUnreadableOnDisk: false))

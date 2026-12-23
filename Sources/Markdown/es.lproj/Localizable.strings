@@ -705,3 +705,10 @@
 "Renderer navigation failed." = "Falló la carga del motor de renderizado.";
 "Renderer provisional navigation failed." = "Falló la carga provisional del motor de renderizado.";
 "WebContent process terminated unexpectedly." = "El proceso WebContent finalizó inesperadamente.";
+
+/* Round 16 Quick Look & Shared Core */
+"Opens FluxMarkdown to review this error, system information, and the captured preview locally before you confirm on GitHub." = "Abre FluxMarkdown para revisar localmente este error, la información del sistema y la vista previa capturada antes de confirmar en GitHub.";
+"Could not open this document in FluxMarkdown to save the diagram. You can copy this diagram as PNG instead." = "No se pudo abrir este documento en FluxMarkdown para guardar el diagrama. Puede copiar este diagrama como PNG en su lugar.";
+"FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "FluxMarkdown no confirmó a tiempo la apertura de este documento para guardar el diagrama. Si no se abrió, puede copiarlo como PNG en su lugar.";
+"Include captured preview excerpt (beginning)" = "Incluir extracto de vista previa capturado (inicio)";
+"Include captured preview excerpt (end)" = "Incluir extracto de vista previa capturado (final)";

@@ -83,6 +83,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var verifyingReviewedResources: Bool { activeVerifyToken != nil }
     /// Test-injectable logical deadline for final attachment verification before upload (Q15-11).
     var attachmentVerifyTimeoutForTesting: TimeInterval?
+    /// Test-injectable logical deadline for journal lock + staging inside `FeedbackAttachmentCoordinator.prepare` (Q16-07).
+    var attachmentJournalPrepareTimeoutForTesting: TimeInterval?
+    private var pendingPrepareRebuildAfterSlotRelease = false
     private var uploadTask: Task<Void, Never>?
     /// Retains browser-launch failure state across note edits / diagnostics toggles until retry succeeds (H7-16).
     private var browserLaunchFailed = false
@@ -430,6 +433,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         attachmentStack.translatesAutoresizingMaskIntoConstraints = false
 
         includeFile.font = .systemFont(ofSize: 13, weight: .medium)
+        syncIncludeDocumentTitle()
         includeFile.target = self; includeFile.action = #selector(toggleDocument(_:)); includeFile.state = draft.includeDocument ? .on : .off
         shareFile.font = .systemFont(ofSize: 12.5, weight: .regular)
         shareFile.target = self; shareFile.action = #selector(toggleSharing(_:)); shareFile.state = draft.shareAttachment ? .on : .off; shareFile.isEnabled = draft.includeDocument
@@ -773,6 +777,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         notes.string = draft.notes
         details.string = draft.diagnosticsText
         restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
+        syncIncludeDocumentTitle()
         includeFile.state = draft.includeDocument ? .on : .off
         includeDiagnosticsCheckbox.state = draft.includeDiagnostics ? .on : .off
         syncDiagnosticsIndicator()
@@ -1104,11 +1109,25 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         notes.isEditable = enabled
     }
 
+    private func syncIncludeDocumentTitle() {
+        switch draft.materialContext?.windowScope ?? .full {
+        case .full:
+            includeFile.title = ErrorFeedback.text("Include current document")
+        case .head:
+            includeFile.title = ErrorFeedback.text("Include captured preview excerpt (beginning)")
+        case .tail:
+            includeFile.title = ErrorFeedback.text("Include captured preview excerpt (end)")
+        }
+    }
+
+    internal var includeDocumentTitleForTesting: String { includeFile.title }
+
     func textDidChange(_ notification: Notification) {
         guard uploadTask == nil else { return }
         pendingConsent = nil
         draft.notes = notes.string
         draft.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
+        let hadActiveVerify = verifyingReviewedResources
         if draft.includeDiagnostics {
             // Editing notes changes `diagnostics.txt` inside the ZIP: invalidate any in-flight restored-ZIP
             // verification or preparation token so old archive bytes can never bind to new text (Q9-02).
@@ -1123,6 +1142,19 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
         // Preserve browser-launch failure fallback actions across note edits until browser retry succeeds (H7-16).
         updateStatus(failed: nil)
+        // Recompute submission availability and rebuild local ZIP after invalidating review during
+        // verification/preparation without carrying forward prior consent (Q16-06).
+        if draft.includeDiagnostics {
+            if draft.includeDocument {
+                updateSubmitAvailability()
+                prepareAttachment(consent: nil, deferIfSlotBusy: true)
+            } else {
+                if hadActiveVerify {
+                    attachmentInfo.stringValue = ErrorFeedback.text("Document excluded.")
+                }
+                updateSubmitAvailability()
+            }
+        }
     }
 
     private func isPrefilledFeedbackURLTruncated() -> Bool {
@@ -1309,13 +1341,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
     }
 
-    private func prepareAttachment(consent: ConsentSnapshot? = nil) {
+    private func prepareAttachment(consent: ConsentSnapshot? = nil, deferIfSlotBusy: Bool = false) {
         guard uploadTask == nil, !isReplacingDocument else { return }
         cancelActiveVerify()
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         submit.isEnabled = !awaitingInitialPersistedJobMetadata
         shareFile.isEnabled = draft.includeDocument
         guard draft.includeDocument else {
+            pendingPrepareRebuildAfterSlotRelease = false
             activePrepareCancel?.cancel()
             activePrepareCancel = nil
             activePrepareToken = nil
@@ -1394,6 +1427,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
         let incidentID = draft.incident.id
         guard Self.tryAcquireAttachmentPrepareSlot(for: incidentID) else {
+            if deferIfSlotBusy {
+                // Previous cancelled preparation is still draining its worker slot: coalesce one
+                // rebuild once that slot frees instead of flashing a false timeout on rapid typing (Q16-06).
+                pendingPrepareRebuildAfterSlotRelease = true
+                attachmentInfo.stringValue = ErrorFeedback.text("Preparing current document…")
+                updateSubmitAvailability()
+                return
+            }
             pendingConsent = nil
             revealFile.isEnabled = false
             let busyMsg = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
@@ -1403,6 +1444,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             updateSubmitAvailability()
             return
         }
+        pendingPrepareRebuildAfterSlotRelease = false
         let token = UUID()
         activePrepareCancel?.cancel()
         activePrepareTimeoutWorkItem?.cancel()
@@ -1455,7 +1497,16 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let metadataInspector = currentMetadataInspector()
         let metadataThreadHook = Self.onMetadataInspectThreadForTesting
         Self.attachmentPrepareQueue.async { [weak self] in
-            defer { Self.releaseAttachmentPrepareSlot(for: incidentID) }
+            defer {
+                Self.releaseAttachmentPrepareSlot(for: incidentID)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.isClosed, self.pendingPrepareRebuildAfterSlotRelease else { return }
+                    self.pendingPrepareRebuildAfterSlotRelease = false
+                    if self.draft.includeDocument && self.uploadTask == nil && !self.isReplacingDocument && !self.isPreparingAttachment {
+                        self.prepareAttachment(consent: nil, deferIfSlotBusy: true)
+                    }
+                }
+            }
             if prepareCancel.isCancelled { return }
             // Inspect persisted metadata off-main FIRST so restored/blocked jobs never touch job.json
             // on the main actor or build redundant temporary ZIPs (Q7-22, Q9-17, Q11-15).
@@ -1796,6 +1847,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         originalURL: snapshot.materialContext?.originalURL,
                         resources: snapshot.attachmentResources,
                         provenance: snapshot.materialContext?.provenance ?? "unknown",
+                        sourceFormat: snapshot.materialContext?.sourceFormat ?? FeedbackDocumentFormat.infer(from: snapshot.materialContext?.originalURL, displayName: snapshot.materialContext?.displayName),
+                        windowScope: snapshot.materialContext?.windowScope ?? .full,
+                        startLineOffset: snapshot.materialContext?.startLineOffset ?? 0,
+                        startLineUnknown: snapshot.materialContext?.startLineUnknown ?? false,
                         shouldCancel: isCancelled
                     )
                     let currentFingerprint = IncidentDraft.packageFingerprint(pkg)
@@ -1939,10 +1994,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
         pendingConsent = nil
         setEditingEnabled(false)
-        attachmentInfo.stringValue = ErrorFeedback.text("Uploading and verifying attachment…")
+        // Display local preparation status while acquiring journal lock & staging; switch to
+        // network upload status only once local staging succeeds and upload begins (Q16-07).
+        attachmentInfo.stringValue = ErrorFeedback.text("Preparing current document…")
         let client = self.attachmentClient()
         let sharePublic = consent.shareAttachment
         let threadProbe = onPrepareThreadForTesting
+        let journalTimeout = attachmentJournalPrepareTimeoutForTesting ?? defaultAttachmentPrepareTimeout
 
         uploadTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1954,7 +2012,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             }
 
             // Serialize FeedbackAttachmentJob.prepare with revoke/upload per incident inside
-            // FeedbackAttachmentCoordinator and check revocation generation before publishing (H6-07, S5-28).
+            // FeedbackAttachmentCoordinator under a bounded deadline and check revocation
+            // generation before publishing (H6-07, S5-28, Q16-07).
             let preparedJob: FeedbackAttachmentJob
             do {
                 preparedJob = try await FeedbackAttachmentCoordinator.shared.prepare(
@@ -1962,8 +2021,20 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     zip: url,
                     expectedZipSHA256: expectedZipSHA256,
                     expectedRevocationGeneration: capturedRevGen,
+                    timeout: journalTimeout,
                     onWorkerThread: threadProbe
                 )
+            } catch is CancellationError {
+                return
+            } catch FeedbackAttachmentError.timedOut {
+                guard !self.isClosed else { return }
+                self.manageAttachmentsButton.isHidden = true
+                self.deleteAttachment.isHidden = !self.hasPersistedJob()
+                let timeoutMsg = ErrorFeedback.text("Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment.")
+                self.refreshAttachmentInfoFromPersistedState(fallback: timeoutMsg)
+                self.status.stringValue = timeoutMsg
+                self.syncStatusBannerAppearance(for: timeoutMsg)
+                return
             } catch FeedbackAttachmentError.capacityReached {
                 guard !self.isClosed else { return }
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
@@ -2412,6 +2483,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             // Keep displayedMaterialRevision synchronized with local document replacement so the
             // user's first Continue click proceeds immediately without rebuilding the ZIP (S5-27, H5-08).
             displayedMaterialRevision = draft.materialRevision
+            syncIncludeDocumentTitle()
             includeFile.state = .on
             shareFile.state = .off
             shareFile.isEnabled = true
@@ -2432,6 +2504,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.uploadedAttachmentReference = nil
             draft.materialRevision &+= 1
             displayedMaterialRevision = draft.materialRevision
+            syncIncludeDocumentTitle()
             includeFile.state = .off
             shareFile.state = .off
             shareFile.isEnabled = false

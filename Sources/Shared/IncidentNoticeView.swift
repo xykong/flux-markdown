@@ -233,19 +233,22 @@ final class IncidentNotice: NSView {
         reportButton.setAccessibilityHelp(reportHelp)
         buttons.addArrangedSubview(reportButton)
 
+        let hasCapturedDocument = draft.materialContext?.document != nil
+        let reviewHelp = ErrorFeedback.reviewActionHelp(hasCapturedDocument: hasCapturedDocument)
         let options = NSPopUpButton(frame: .zero, pullsDown: true)
         let optionsTitle = ErrorFeedback.text("Feedback Options")
         options.addItem(withTitle: optionsTitle)
         options.setAccessibilityLabel(optionsTitle)
-        options.toolTip = ErrorFeedback.disclosure
-        options.setAccessibilityHelp(ErrorFeedback.disclosure)
+        let optionsHelp = ErrorFeedback.isQuickLookProcess ? reviewHelp : ErrorFeedback.disclosure
+        options.toolTip = optionsHelp
+        options.setAccessibilityHelp(optionsHelp)
         for (title, action) in [("Review Feedback…", #selector(review)),
                                 ("Attach Reproduction Materials…", #selector(prepareMaterials)),
                                 ("My Feedback", #selector(openFollowUp))] {
             let item = NSMenuItem(title: ErrorFeedback.text(title), action: action, keyEquivalent: "")
             item.target = self
             if title == "Review Feedback…" {
-                item.toolTip = ErrorFeedback.reviewActionHelp
+                item.toolTip = reviewHelp
             }
             options.menu?.addItem(item)
         }
@@ -344,6 +347,19 @@ final class IncidentNotice: NSView {
             return res
         }
         return collect(self)
+    }
+    internal var feedbackControlHelpForTesting: (reportToolTip: String?, reportA11yHelp: String?, optionsToolTip: String?, optionsA11yHelp: String?, reviewMenuToolTip: String?) {
+        let buttons = buttonStack?.arrangedSubviews ?? []
+        let reportBtn = buttons.compactMap { $0 as? NSButton }.first { $0.action == #selector(report) }
+        let optionsPopup = buttons.compactMap { $0 as? NSPopUpButton }.first
+        let reviewItem = optionsPopup?.menu?.items.first { $0.action == #selector(review) }
+        return (
+            reportBtn?.toolTip,
+            reportBtn?.accessibilityHelp(),
+            optionsPopup?.toolTip,
+            optionsPopup?.accessibilityHelp(),
+            reviewItem?.toolTip
+        )
     }
     private func makeHostBoundFailurePresenter() -> (IncidentDraft, Bool) -> Bool {
         weak let hostView = superview

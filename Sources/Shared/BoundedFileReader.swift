@@ -1593,11 +1593,13 @@ enum PreviewFileReader {
         rejectSymlink: Bool = false,
         maxPrefixScanBytes: UInt64 = defaultMaxPrefixScanBytes,
         shouldCancel: (() -> Bool)? = nil,
+        onRevisionOpened: ((PreviewFileRevision) -> Void)? = nil,
         beforeFinalTailSeekForTesting: (() -> Void)? = nil
     ) throws -> Snapshot {
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let (file, revision, openFileRevision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
         defer { try? file.close() }
+        onRevisionOpened?(revision)
         let size = revision.size
         let cut = size > UInt64(window) ? size - UInt64(window) : 0
         var headerSample = Data()

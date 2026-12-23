@@ -1036,6 +1036,8 @@ struct IncidentFeedbackRequest: Codable {
     /// Retry-stable logical operation identity so a delayed XPC handoff plus retry coalesces
     /// cleanly in the broker and host without creating duplicate editors (Q14-06).
     var operationID: UUID?
+    /// Whether the user has reply tracking enabled when launching a direct GitHub issue form (Q16-11).
+    var trackReplies: Bool?
     static func decode(_ data: Data) -> IncidentFeedbackRequest? {
         guard data.count <= 16384, let request = try? JSONDecoder().decode(Self.self, from: data),
               request.incident.isValid, request.notes.utf8.count <= 8000,
@@ -1192,6 +1194,44 @@ extension PreviewLimitNotice {
     }
 }
 
+/// Source document format preserved in reproduction archives and transfers (Q16-16).
+enum FeedbackDocumentFormat: String, Codable, Equatable {
+    case markdown
+    case mermaid
+    case tsv
+
+    static func infer(from url: URL?, displayName: String? = nil) -> Self {
+        let rawExt: String
+        if let ext = url?.pathExtension, !ext.isEmpty {
+            rawExt = ext
+        } else if let displayName, !displayName.isEmpty {
+            rawExt = (displayName as NSString).pathExtension
+        } else {
+            rawExt = ""
+        }
+        switch rawExt.lowercased() {
+        case "mmd": return .mermaid
+        case "tsv": return .tsv
+        default: return .markdown
+        }
+    }
+
+    var fileExtension: String {
+        switch self {
+        case .markdown: return "md"
+        case .mermaid: return "mmd"
+        case .tsv: return "tsv"
+        }
+    }
+}
+
+/// Captures whether attached reproduction text represents the full document or a bounded preview excerpt (Q16-16).
+enum FeedbackPreviewWindowScope: String, Codable, Equatable {
+    case full
+    case head
+    case tail
+}
+
 /// Bulk document snapshots use authenticated XPC and a private one-time file.
 /// Only the opaque token and ordinary diagnostic request travel in the app URL.
 struct IncidentDocumentTransfer: Codable {
@@ -1199,6 +1239,11 @@ struct IncidentDocumentTransfer: Codable {
     let document: String
     let sample: String?
     let displayName: String
+    /// Optional source format & preview window metadata preserved across Quick Look -> host transfer (Q16-16).
+    var sourceFormat: FeedbackDocumentFormat? = nil
+    var windowScope: FeedbackPreviewWindowScope? = nil
+    var startLineOffset: Int? = nil
+    var startLineUnknown: Bool? = nil
     static let maxBytes = 32 * 1024 * 1024
     static let ttl: TimeInterval = 3600
     static var directory: URL { SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("FeedbackTransfers", isDirectory: true) }
@@ -1206,6 +1251,7 @@ struct IncidentDocumentTransfer: Codable {
         guard data.count <= maxBytes, let value = try? JSONDecoder().decode(Self.self, from: data),
               value.document.utf8.count <= 20 * 1024 * 1024, (value.sample?.utf8.count ?? 0) <= 6000,
               value.displayName.utf8.count <= 255, !value.displayName.contains("/"), !value.displayName.contains("\\"),
+              (value.startLineOffset.map { $0 >= 0 && $0 <= 100_000_000 } ?? true),
               value.request.review || value.request.materialReview == true,
               let metadata = try? JSONEncoder().encode(value.request), IncidentFeedbackRequest.decode(metadata) != nil else { return nil }
         return value
@@ -1272,6 +1318,9 @@ struct IncidentDocumentTransfer: Codable {
             } else if name.hasPrefix(IncidentFeedbackHandoff.prefix),
                       UUID(uuidString: String(name.dropFirst(IncidentFeedbackHandoff.prefix.count))) != nil {
                 cutoff = now.addingTimeInterval(-IncidentFeedbackHandoff.ttl)
+            } else if name.hasPrefix(PendingDirectFeedbackRegistration.prefix),
+                      UUID(uuidString: String(name.dropFirst(PendingDirectFeedbackRegistration.prefix.count))) != nil {
+                cutoff = now.addingTimeInterval(-PendingDirectFeedbackRegistration.ttl)
             } else if name.hasPrefix("claimed-") {
                 cutoff = now.addingTimeInterval(-60)
             } else {
@@ -1433,5 +1482,79 @@ struct IncidentFeedbackHandoff: Codable {
             throw CocoaError(.fileReadCorruptFile)
         }
         return validated
+    }
+}
+
+/// ID-only pending My Feedback discovery marker persisted by the authenticated broker ONLY after a
+/// direct Quick Look GitHub issue form actually opened, carrying zero notes or document bytes (Q16-11).
+struct PendingDirectFeedbackRegistration: Codable, Equatable {
+    let incidentID: UUID
+    let date: Date
+    let createdAt: Date
+    static let prefix = "direct-reg-"
+    static let ttl: TimeInterval = 7 * 86400
+    static let maxBytes = 2048
+    static let maxRetained = 50
+
+    @discardableResult
+    func persist(in directory: URL = IncidentDocumentTransfer.directory, now: Date = Date()) throws -> UUID {
+        let data = try JSONEncoder().encode(self)
+        guard data.count <= Self.maxBytes else { throw CocoaError(.fileWriteOutOfSpace) }
+        return try IncidentDocumentTransfer.withDirectoryLock(in: directory) {
+            IncidentDocumentTransfer.sweepExpiredUnlocked(in: directory, now: now)
+            let files = try FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+            )
+            var retained = 0
+            for file in files where file.pathExtension == "json" {
+                let name = file.deletingPathExtension().lastPathComponent
+                guard name.hasPrefix(Self.prefix),
+                      UUID(uuidString: String(name.dropFirst(Self.prefix.count))) != nil else { continue }
+                let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+                guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                retained += 1
+            }
+            guard retained < Self.maxRetained else { throw CocoaError(.fileWriteOutOfSpace) }
+            let file = directory.appendingPathComponent(Self.prefix + incidentID.uuidString + ".json")
+            try PrivateFileWriter.writeAtomic(data, to: file)
+            return incidentID
+        }
+    }
+
+    /// Atomically claims and removes all pending direct-registration markers in `directory`,
+    /// returning only valid unexpired records (idempotent even across concurrent or repeated drains).
+    static func consumeAll(in directory: URL = IncidentDocumentTransfer.directory, now: Date = Date()) -> [Self] {
+        guard FileManager.default.fileExists(atPath: directory.path) else { return [] }
+        let claimed: [(fd: Int32, stat: stat)] = (try? IncidentDocumentTransfer.withDirectoryLock(in: directory) {
+            IncidentDocumentTransfer.sweepExpiredUnlocked(in: directory, now: now)
+            guard let files = try? FileManager.default.contentsOfDirectory(
+                at: directory,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
+            ) else { return [] }
+            var opened: [(Int32, stat)] = []
+            for file in files where file.pathExtension == "json" {
+                let name = file.deletingPathExtension().lastPathComponent
+                guard name.hasPrefix(Self.prefix),
+                      UUID(uuidString: String(name.dropFirst(Self.prefix.count))) != nil else { continue }
+                if let pair = try? IncidentDocumentTransfer.openAndUnlinkPrivateFileLocked(file, maxAge: Self.ttl, now: now) {
+                    opened.append(pair)
+                }
+            }
+            return opened
+        }) ?? []
+
+        var records: [Self] = []
+        var seen = Set<UUID>()
+        for (fd, st) in claimed {
+            defer { Darwin.close(fd) }
+            guard let raw = try? BoundedFileReader.read(fromFileDescriptor: fd, stat: st, maxBytes: Self.maxBytes),
+                  let record = try? JSONDecoder().decode(Self.self, from: raw),
+                  record.createdAt > now.addingTimeInterval(-Self.ttl),
+                  record.createdAt <= now.addingTimeInterval(60),
+                  seen.insert(record.incidentID).inserted else { continue }
+            records.append(record)
+        }
+        return records
     }
 }

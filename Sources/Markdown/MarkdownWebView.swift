@@ -3897,15 +3897,18 @@ struct MarkdownWebView: NSViewRepresentable {
             reloadFromDisk(url: url, isUnverifiedWrite: true)
         }
 
-        private func showDestinationFailure(_ text: String) {
+        private func showDestinationFailure(_ text: String, error: Error? = nil) {
             guard let view = currentWebView else { return }
-            let incident = errorRegistry.nativeFailure(.link)
+            let incident = errorRegistry.nativeFailure(.link, error: error)
             IncidentNotice.attachCopyLinkFailure(to: view, incident: incident, text: text)
         }
 
-        private func showDestinationFailure(_ url: URL) {
-            showDestinationFailure(LinkNavigation.clipboardText(for: url))
+        private func showDestinationFailure(_ url: URL, error: Error? = nil) {
+            showDestinationFailure(LinkNavigation.clipboardText(for: url), error: error)
         }
+
+        /// Test-injectable external URL opener so link-routing tests never launch a real browser (Q16-09).
+        internal var externalURLOpenerForTesting: ((URL) -> Bool)?
 
         internal func handleLinkClickForTesting(href: String) {
             handleLinkClick(href: href)
@@ -3935,10 +3938,15 @@ struct MarkdownWebView: NSViewRepresentable {
                     return
                 case .externalURL(let url):
                     os_log("🔵 Opening external URL: %{private}@", log: self.logger, type: .default, url.absoluteString)
-                    if !NSWorkspace.shared.open(url) { self.showDestinationFailure(url) }
+                    let opened = (self.externalURLOpenerForTesting ?? { NSWorkspace.shared.open($0) })(url)
+                    if !opened { self.showDestinationFailure(url) }
                 case .unsupportedScheme(let raw):
                     os_log("🔵 Unsupported link scheme blocked", log: self.logger, type: .default)
                     self.showDestinationFailure(raw)
+                case .localProbeTimedOut(let raw):
+                    os_log("🔴 Local link probe timed out", log: self.logger, type: .error)
+                    let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                    self.showDestinationFailure(raw, error: timeoutErr)
                 case .localLink(let link):
                     guard let fileURL = expectedOrigin else { return }
                     let targetURL = link.url

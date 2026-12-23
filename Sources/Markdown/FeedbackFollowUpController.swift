@@ -456,6 +456,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private let now: () -> Date
     private let file: URL
     private let defaults: UserDefaults
+    private let directRegistrationDirectory: URL
+    private let sharedPreference: AppearancePreference?
     private let attachmentScanProvider: () -> FeedbackAttachmentMetadataScanResult
     private let github: FeedbackGitHubClient
     private let openURL: (URL) -> Bool
@@ -726,10 +728,26 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         attachmentJobsProvider: (() -> [FeedbackAttachmentJob])? = nil,
         attachmentScanProvider: (() -> FeedbackAttachmentMetadataScanResult)? = nil,
         deferInitialLoad: Bool = false,
-        beforeInitialLoadHook: (() -> Void)? = nil
+        beforeInitialLoadHook: (() -> Void)? = nil,
+        directRegistrationDirectory: URL? = nil,
+        sharedPreference: AppearancePreference? = nil
     ) {
         self.file = file
         self.defaults = defaults
+        if let directRegistrationDirectory {
+            self.directRegistrationDirectory = directRegistrationDirectory
+        } else if FeedbackPanelStyle.isRunningUnderXCTest {
+            self.directRegistrationDirectory = file.deletingLastPathComponent().appendingPathComponent("DirectRegistrations", isDirectory: true)
+        } else {
+            self.directRegistrationDirectory = IncidentDocumentTransfer.directory
+        }
+        if let sharedPreference {
+            self.sharedPreference = sharedPreference
+        } else if !FeedbackPanelStyle.isRunningUnderXCTest && defaults === UserDefaults.standard {
+            self.sharedPreference = AppearancePreference.shared
+        } else {
+            self.sharedPreference = nil
+        }
         if let attachmentScanProvider {
             self.attachmentScanProvider = attachmentScanProvider
         } else if let attachmentJobsProvider {
@@ -1064,8 +1082,35 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         timer = Timer.scheduledTimer(withTimeInterval: 300 + Double.random(in: 0...30), repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in self?.refresh() }
         }
+        consumePendingDirectRegistrations()
         reloadAttachmentJobs()
         refresh()
+    }
+
+    /// Consumes ID-only pending Quick Look direct-form registration markers idempotently,
+    /// discarding them when reply tracking is disabled and never marking them submitted until
+    /// GitHub discovery matches the exact incident UUID (Q16-11).
+    func consumePendingDirectRegistrations(now: Date? = nil) {
+        let records = PendingDirectFeedbackRegistration.consumeAll(
+            in: directRegistrationDirectory,
+            now: now ?? self.now()
+        )
+        guard !records.isEmpty else { return }
+        guard effectiveEnabled else { return }
+        var addedAny = false
+        for record in records {
+            guard !pendingUntrackedIncidents.contains(record.incidentID),
+                  !state.reports.contains(where: { $0.incident == record.incidentID }) else { continue }
+            loadedFromDiskIncidents.remove(record.incidentID)
+            persistedLinkedIssueByIncident.removeValue(forKey: record.incidentID)
+            state.register(incident: record.incidentID, date: record.date)
+            persistRevision &+= 1
+            locallyRegisteredRevision[record.incidentID] = persistRevision
+            addedAny = true
+        }
+        if addedAny {
+            persistAsync()
+        }
     }
 
     func register(_ incident: ErrorIncident) {
@@ -1131,6 +1176,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             return
         }
         defaults.set(value, forKey: "feedback.followReplies")
+        sharedPreference?.feedbackFollowRepliesEnabled = value
         followRepliesEnabled = value
         activeRefreshTask?.cancel()
         activeRefreshTask = nil
@@ -1138,8 +1184,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         pendingForcedRefresh = false
         syncGeneration += 1
         if value {
+            consumePendingDirectRegistrations()
             refresh(force: true)
         } else {
+            // Drain and discard any queued Quick Look direct markers while opted out (Q16-11).
+            consumePendingDirectRegistrations()
             failedNotificationAttemptByIssue.removeAll()
             clearFailure(for: .notificationDelivery)
             clearStatus(for: .notificationDelivery)
@@ -1985,12 +2034,17 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     func refresh(force: Bool = false) {
-        guard effectiveEnabled, !freezingMergesForTermination else { return }
+        guard !freezingMergesForTermination else { return }
+        if !effectiveEnabled {
+            consumePendingDirectRegistrations()
+            return
+        }
         if isLoadingInitialHistory {
             pendingRefreshAfterInitialLoad = true
             if force { pendingForcedRefreshAfterInitialLoad = true }
             return
         }
+        consumePendingDirectRegistrations()
         guard !state.reports.isEmpty else { return }
         if syncing {
             // Coalesce forced refreshes (e.g. after switching conflicting Issue or manual linking)
@@ -3488,6 +3542,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     func show() {
+        consumePendingDirectRegistrations()
         if let hook = showMyFeedbackHookForTesting {
             hook()
             return

@@ -34,7 +34,9 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         WebRendererHost.beforePDFExportPreflightHook = nil
-        LocalizationManager.apply(languageCode: "en")
+        LocalizationManager.resetForTesting(defaults: isolation.defaults)
+        LocalizationManager.resourceBundleProvider = { Bundle(for: PreviewViewController.self) }
+        LocalizationManager.bootstrapInProcess(initialPreference: "en")
     }
 
     override func tearDown() {
@@ -52,6 +54,7 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         IncidentReportWindow.onMetadataInspectThreadForTesting = nil
         WebRendererHost.beforePDFExportPreflightHook = nil
+        LocalizationManager.resetForTesting(defaults: isolation.defaults)
         LocalizationManager.apply(languageCode: "en")
         for suite in isolatedDefaultSuites {
             UserDefaults().removePersistentDomain(forName: suite)
@@ -782,16 +785,48 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
         controller.window?.close()
     }
 
-    // MARK: - Q15-13
+    // MARK: - Q15-13 & B16-21
 
-    func testQ15_13_QuickLookPreferenceErrorAlertShowsDirectGitHubDisclosureAcrossAllSixLocales() {
+    func testQ15_13_QuickLookPreferenceErrorAlertShowsDirectGitHubDisclosureAcrossAllSixLocales() throws {
+        // Bootstrap LocalizationManager in-process against the real MarkdownPreview bundle with
+        // isolated defaults so this test proves all six localized disclosures even when run
+        // standalone in a fresh XCTest process (B16-21).
+        LocalizationManager.resetForTesting(defaults: isolation.defaults)
+        LocalizationManager.resourceBundleProvider = { Bundle(for: PreviewViewController.self) }
+        LocalizationManager.bootstrapInProcess(initialPreference: "en")
+        defer { LocalizationManager.resetForTesting(defaults: isolation.defaults) }
+
         ErrorFeedback.isQuickLookProcessOverrideForTesting = true
+        let expectedDirectByLocale: [String: String] = [
+            "en": "Opens GitHub with this error and system information. You confirm publication there.",
+            "zh-Hans": "将打开 GitHub，附带本次错误和系统信息，由你确认发布。",
+            "de": "Öffnet GitHub mit diesem Fehler und Systeminformationen. Du bestätigst die Veröffentlichung dort.",
+            "fr": "Ouvre GitHub avec cette erreur et les informations système. Vous y confirmez la publication.",
+            "es": "Abre GitHub con este error y la información del sistema. Allí confirmas la publicación.",
+            "ar": "يفتح GitHub مع هذا الخطأ ومعلومات النظام. أنت تؤكد النشر هناك.",
+        ]
+        let expectedReviewByLocale: [String: String] = [
+            "en": "Opens FluxMarkdown to review this error and system information before you confirm on GitHub.",
+            "zh-Hans": "将打开 FluxMarkdown 以检查此错误和系统信息，随后在 GitHub 上由您确认提交。",
+            "de": "Öffnet FluxMarkdown, damit Sie diesen Fehler und Systeminformationen prüfen können, bevor Sie auf GitHub bestätigen.",
+            "fr": "Ouvre FluxMarkdown pour vérifier cette erreur et les informations système avant confirmation sur GitHub.",
+            "es": "Abre FluxMarkdown para revisar este error y la información del sistema antes de confirmar en GitHub.",
+            "ar": "يفتح FluxMarkdown لمراجعة هذا الخطأ ومعلومات النظام قبل التأكيد على GitHub.",
+        ]
         let locales = ["en", "zh-Hans", "de", "fr", "es", "ar"]
+        var observedDistinctDirectLabels = Set<String>()
         for locale in locales {
             LocalizationManager.apply(languageCode: locale)
-            let expectedReportHelp = ErrorFeedback.reportActionHelp
-            let reviewHelp = ErrorFeedback.reviewActionHelp
-            XCTAssertNotEqual(expectedReportHelp, reviewHelp, "Locale \(locale) must distinguish direct GitHub help from FluxMarkdown review help")
+            XCTAssertEqual(LocalizationManager.activeLanguage, locale, "LocalizationManager must resolve \(locale) bundle")
+            let expectedReportHelp = try XCTUnwrap(expectedDirectByLocale[locale])
+            let expectedReviewHelp = try XCTUnwrap(expectedReviewByLocale[locale])
+            XCTAssertEqual(ErrorFeedback.reportActionHelp, expectedReportHelp, "Locale \(locale) reportActionHelp must match catalog")
+            XCTAssertEqual(ErrorFeedback.reviewActionHelp, expectedReviewHelp, "Locale \(locale) reviewActionHelp must match catalog")
+            XCTAssertNotEqual(expectedReportHelp, expectedReviewHelp, "Locale \(locale) must distinguish direct GitHub help from FluxMarkdown review help")
+            if locale != "en" {
+                XCTAssertNotEqual(expectedReportHelp, expectedDirectByLocale["en"], "Non-English locale \(locale) must not fall back to English")
+            }
+            observedDistinctDirectLabels.insert(expectedReportHelp)
 
             for includeDiag in [true, false] {
                 let draft = IncidentDraft(ErrorFeedback.capture(.usageSettings, stage: "usage-disable"))
@@ -803,7 +838,7 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
                     "Locale \(locale) (includeDiagnostics=\(includeDiag)) must show direct-GitHub disclosure, got: \(labels)"
                 )
                 XCTAssertFalse(
-                    labels.contains(reviewHelp),
+                    labels.contains(expectedReviewHelp),
                     "Locale \(locale) must not show FluxMarkdown-review disclosure for direct Report alert"
                 )
 
@@ -824,5 +859,6 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
                 XCTAssertEqual(observedReviewTransport, .hostReview, "Locale \(locale) Review must use hostReview transport")
             }
         }
+        XCTAssertEqual(observedDistinctDirectLabels.count, 6, "All 6 locales must render 6 distinct localized direct-GitHub disclosures")
     }
 }

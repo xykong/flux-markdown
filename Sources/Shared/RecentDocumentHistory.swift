@@ -8,6 +8,9 @@ final class RecentDocumentHistory: ObservableObject {
     private let defaults: UserDefaults
     private let limit: Int
     private let key = "FluxRecentDocumentPaths.v1"
+    private var clearGeneration: UInt64 = 0
+    private var pathRecordSequence: UInt64 = 0
+    private var lastRecordedSequenceByPath: [String: UInt64] = [:]
 
     init(defaults: UserDefaults = .standard, limit: Int = 20) {
         self.defaults = defaults
@@ -25,14 +28,29 @@ final class RecentDocumentHistory: ObservableObject {
 
     func record(_ url: URL, replacing previousURL: URL? = nil) {
         guard url.isFileURL else { return }
+        let newPath = url.standardizedFileURL.path
         let existing: [URL]
         if let previousURL, previousURL.isFileURL {
             let previousPath = previousURL.standardizedFileURL.path
             existing = urls.filter { $0.standardizedFileURL.path != previousPath }
+            if previousPath != newPath {
+                lastRecordedSequenceByPath.removeValue(forKey: previousPath)
+            }
         } else {
             existing = urls
         }
+        pathRecordSequence &+= 1
+        lastRecordedSequenceByPath[newPath] = pathRecordSequence
         save([url] + existing)
+    }
+
+    /// Removes `path` in place without re-inserting or reordering other entries (Q16-05 / H16-12).
+    private func removePathInPlace(_ path: String) {
+        let current = urls
+        let filtered = current.filter { $0.standardizedFileURL.path != path }
+        guard filtered.count != current.count else { return }
+        lastRecordedSequenceByPath.removeValue(forKey: path)
+        save(filtered)
     }
 
     /// Test-injectable off-main classifier distinguishing a confirmed same-document rename/move
@@ -42,9 +60,10 @@ final class RecentDocumentHistory: ObservableObject {
     private static let moveProbeQueue = DispatchQueue(label: "com.xykong.Markdown.RecentMoveProbe", qos: .utility)
 
     /// Records a mounted document URL transition without performing synchronous disk I/O on the
-    /// view callback. Immediately records `newURL`, then off-main checks whether `previousURL`
-    /// moved/renamed to `newURL` (old path absent OR identical physical `(dev, ino)`), replacing
-    /// `previousURL` on a confirmed move while retaining both entries for a Save As copy (H15-20).
+    /// view callback. Immediately records `newURL` once, then off-main checks whether `previousURL`
+    /// moved/renamed to `newURL` (old path absent OR identical physical `(dev, ino)`). A late
+    /// positive classification only removes `previousURL` in place if history has not been cleared
+    /// and `previousURL` has not been independently re-recorded since (H15-20, Q16-05, H16-12).
     func recordMountedDocumentURLChange(
         from previousURL: URL?,
         to newURL: URL?,
@@ -54,9 +73,12 @@ final class RecentDocumentHistory: ObservableObject {
             completion?()
             return
         }
+        let previousPath = previousURL?.isFileURL == true ? previousURL!.standardizedFileURL.path : nil
+        let expectedPreviousSeq = previousPath.flatMap { lastRecordedSequenceByPath[$0] }
         record(newURL)
-        guard let previousURL, previousURL.isFileURL,
-              previousURL.standardizedFileURL.path != newURL.standardizedFileURL.path else {
+        let expectedClearGen = clearGeneration
+        guard let previousURL, let previousPath,
+              previousPath != newURL.standardizedFileURL.path else {
             completion?()
             return
         }
@@ -64,8 +86,10 @@ final class RecentDocumentHistory: ObservableObject {
         Self.moveProbeQueue.async { [weak self] in
             let moved = classifier(previousURL, newURL)
             DispatchQueue.main.async {
-                if moved, let self {
-                    self.record(newURL, replacing: previousURL)
+                if moved, let self,
+                   self.clearGeneration == expectedClearGen,
+                   self.lastRecordedSequenceByPath[previousPath] == expectedPreviousSeq {
+                    self.removePathInPlace(previousPath)
                 }
                 completion?()
             }
@@ -94,7 +118,12 @@ final class RecentDocumentHistory: ObservableObject {
         return false
     }
 
-    func clear() { objectWillChange.send(); defaults.set([String](), forKey: key) }
+    func clear() {
+        clearGeneration &+= 1
+        lastRecordedSequenceByPath.removeAll()
+        objectWillChange.send()
+        defaults.set([String](), forKey: key)
+    }
 
     private func save(_ urls: [URL]) {
         var seen = Set<String>()
