@@ -10,6 +10,7 @@ export class TableOfContents {
     private buttonSlot: HTMLElement;
     private dockedPreference: boolean | null = null;
     private overlayVisible = false;
+    private overlayOpenOrder = 0;
     private wide = window.innerWidth >= 900;
     private hasHeadings = false;
     private headings: HTMLElement[] = [];
@@ -39,8 +40,46 @@ export class TableOfContents {
     };
     private readonly keyHandler = (event: KeyboardEvent) => {
         if (event.key === 'Escape' && !event.defaultPrevented && this.overlayVisible && document.documentElement.dataset.context === 'app') {
-            // Let higher-priority modal dialogs (Help overlay / Diagram Focus) handle Escape first (W5-22).
+            // Yield to IME composition, active editable inputs, Find panel, and higher-priority modals (W5-22, W23-21).
+            if (event.isComposing || event.keyCode === 229) {
+                return;
+            }
             if (document.querySelector('#help-overlay.help-overlay-visible, body > section#diagram-focus[role="dialog"]')) {
+                return;
+            }
+            const targetEl = event.target instanceof Element ? event.target : null;
+            const activeEl = document.activeElement instanceof Element ? document.activeElement : null;
+            const searchContainer = shellElementById('search-container');
+            const isElementVisible = (el: Element | null): boolean => {
+                if (!el || !el.isConnected) return false;
+                if (el.closest('[hidden]')) return false;
+                let cur: Element | null = el;
+                while (cur) {
+                    if ((cur as HTMLElement).style?.display === 'none') return false;
+                    cur = cur.parentElement;
+                }
+                return typeof getComputedStyle !== 'function' || getComputedStyle(el).display !== 'none';
+            };
+            const searchVisible = !!searchContainer && searchContainer.style.display === 'flex' && isElementVisible(searchContainer);
+            // Always yield during active Find IME composition (W23-21).
+            if (searchVisible && searchContainer?.dataset.composing === 'true') {
+                return;
+            }
+            // Yield when Find opened AFTER Contents (topmost overlay order), while allowing Contents
+            // opened on top of Find to dismiss first on non-composing Escape (W23-21).
+            if (searchVisible) {
+                const searchOrder = Number(searchContainer?.dataset.overlayOrder) || 0;
+                if (searchOrder > this.overlayOpenOrder) {
+                    return;
+                }
+            }
+            // Also yield to any other visible editable input outside Find (e.g. authored form controls).
+            const editableSelector = 'input, textarea, select, [contenteditable="true"]';
+            const editableTarget = targetEl?.closest(editableSelector) ?? null;
+            const editableActive = activeEl?.closest(editableSelector) ?? null;
+            const isNonSearchEditable = (el: Element | null) =>
+                !!el && isElementVisible(el) && (!searchContainer || !searchContainer.contains(el));
+            if (isNonSearchEditable(editableTarget) || isNonSearchEditable(editableActive)) {
                 return;
             }
             event.preventDefault(); event.stopPropagation(); this.closeOverlay(true);
@@ -282,7 +321,16 @@ export class TableOfContents {
     public show(): void { this.setVisible(true); }
     public hide(): void { this.setVisible(false); }
     private setVisible(visible: boolean): void {
-        if (this.wide) this.dockedPreference = visible; else this.overlayVisible = visible;
+        if (this.wide) {
+            this.dockedPreference = visible;
+        } else {
+            if (visible && !this.overlayVisible) {
+                const nextOrder = (Number(document.documentElement.dataset.overlayOpenSeq) || 0) + 1;
+                document.documentElement.dataset.overlayOpenSeq = String(nextOrder);
+                this.overlayOpenOrder = nextOrder;
+            }
+            this.overlayVisible = visible;
+        }
         this.updateLayout();
     }
     public dispose(): void {

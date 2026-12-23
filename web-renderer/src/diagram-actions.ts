@@ -1,21 +1,35 @@
 import { diagramForHost } from './diagram-zoom-controls';
 import { createStandaloneIncidentFeedbackControls, feedbackGeneration, validateFeedbackSourceRange, type ErrorKind } from './error-feedback';
-import { collectStandaloneForeignObjectStyles } from './html-export';
+import { collectStandaloneForeignObjectStylesDetailed, preloadBundledWebFonts } from './html-export';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramFragment } from './safe-html';
 import { resolveSVGExportDimensions } from './svg-image-layout';
 import { workflowLabels, showWorkflowStatus } from './reading-workflow-ui';
 
+class BundledWebFontUnavailableError extends Error {
+    constructor() {
+        super('bundled web fonts unavailable for standalone diagram SVG');
+        this.name = 'BundledWebFontUnavailableError';
+    }
+}
+
 let nextID = 0;
 let latestRequestId = 0;
 let latestRequestGeneration = '';
 const completed = new Map<string, { generation: string; status: string }>();
-const expiredCopyIds = new Set<string>();
-const pending = new Map<string, { host: Element; action: string; generation: string; timer?: ReturnType<typeof setTimeout> }>();
+const expiredRequestIds = new Set<string>();
+const pending = new Map<string, {
+    host: Element;
+    action: string;
+    generation: string;
+    acknowledged: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+}>();
 const activeFailureNotices = new Map<Element, { element: HTMLElement; generation: string; dispose: () => void }>();
 const hostSourceRanges = new WeakMap<Element, { lineStart: number; lineEnd: number }>();
 let copyConfirmationTimeoutMs = 5000;
+let saveAckTimeoutMs = 5000;
 
 /**
  * Records a diagram host's originating source line range (e.g. from an SVG image's containing
@@ -139,6 +153,11 @@ function normalizeDescendantXMLNamespaces(svg: SVGSVGElement): void {
 /** Test seam for deterministic clipboard confirmation expiry without long waits (W13-13). */
 export function setDiagramCopyTimeoutForTesting(ms: number): void {
     copyConfirmationTimeoutMs = ms;
+}
+
+/** Test seam for deterministic unacknowledged Save request recovery without long waits (W23-16). */
+export function setDiagramSaveAckTimeoutForTesting(ms: number): void {
+    saveAckTimeoutMs = ms;
 }
 
 function splitSVGDataSource(source: string): { base: string; fragment: string } {
@@ -302,9 +321,13 @@ export function diagramSVG(host: Element): string {
                 }
             });
             // Embed scoped KaTeX / foreignObject stylesheet layout rules and cached @font-face
-            // resources so standalone Mermaid exports preserve stacked math labels (W22-19).
+            // resources so standalone Mermaid exports preserve stacked math labels (W22-19),
+            // failing explicitly when any bundled font required by this SVG is not embedded (W23-03).
             if (svg.querySelector('foreignObject')) {
-                const embeddedCss = collectStandaloneForeignObjectStyles(svg);
+                const { css: embeddedCss, unresolvedBundledFonts } = collectStandaloneForeignObjectStylesDetailed(svg);
+                if (unresolvedBundledFonts.length > 0) {
+                    throw new BundledWebFontUnavailableError();
+                }
                 if (embeddedCss) {
                     const styleEl = document.createElementNS('http://www.w3.org/2000/svg', 'style');
                     styleEl.setAttribute('type', 'text/css');
@@ -392,10 +415,20 @@ export function disposeAllDiagramActions(): void {
     }
     activeFailureNotices.clear();
     completed.clear();
-    expiredCopyIds.clear();
+    expiredRequestIds.clear();
     latestRequestId = 0;
     latestRequestGeneration = '';
 }
+
+function recordExpiredRequestId(id: string): void {
+    expiredRequestIds.add(id);
+    while (expiredRequestIds.size > 100) {
+        const oldest = expiredRequestIds.values().next().value;
+        if (oldest === undefined) break;
+        expiredRequestIds.delete(oldest);
+    }
+}
+
 export function requestDiagramAction(host: Element, action: string): void {
     if (!['copy', 'png', 'svg'].includes(action)) return;
     if (!canExportDiagramHost(host)) return;
@@ -412,10 +445,72 @@ export function requestDiagramAction(host: Element, action: string): void {
         showHostDiagramActionFailure(host, action);
         return;
     }
+    const postPreparedSVG = (svg: string): void => {
+        // Bound unacknowledged requests (both clipboard copies AND save handoffs) so a lost
+        // native reply never permanently locks the diagram host, while clearing the timer as soon
+        // as an interactive save panel is acknowledged so open panels never expire (W13-13, W23-16).
+        const timeoutMs = action === 'copy' ? copyConfirmationTimeoutMs : saveAckTimeoutMs;
+        const timer = setTimeout(() => {
+            const active = pending.get(id);
+            if (!active || active.generation !== generation || active.acknowledged) return;
+            pending.delete(id);
+            recordExpiredRequestId(id);
+            if (generation === feedbackGeneration()) {
+                // Keep failure actionable beside originating host A without overwriting newer HUD status on B (W14-10, W14-18).
+                showHostDiagramActionFailure(active.host, active.action);
+                if (generation === latestRequestGeneration && numericId === latestRequestId) {
+                    showWorkflowStatus(workflowLabels().actionUnavailable);
+                }
+            }
+        }, timeoutMs);
+        pending.set(id, { host, action, generation, acknowledged: false, timer });
+        latestRequestId = numericId;
+        latestRequestGeneration = generation;
+        showWorkflowStatus(workflowLabels().preparing);
+        try {
+            bridge.postMessage({ id, generation, action, svg });
+        } catch {
+            // Transport failure: clean up pending state and mount persistent contextual failure controls
+            // without re-posting to the same failing bridge (W10-22, W14-10).
+            clearTimeout(timer);
+            pending.delete(id);
+            showWorkflowStatus(workflowLabels().actionUnavailable);
+            showHostDiagramActionFailure(host, action);
+        }
+    };
+
     let svg: string;
     try {
         svg = diagramSVG(host);
-    } catch {
+    } catch (err) {
+        if (err instanceof BundledWebFontUnavailableError) {
+            // Attempt one on-demand bundled font preload; if unavailable, surface a retryable
+            // preparation failure instead of posting an external-font-dependent SVG (W23-03).
+            pending.set(id, { host, action, generation, acknowledged: false });
+            latestRequestId = numericId;
+            latestRequestGeneration = generation;
+            showWorkflowStatus(workflowLabels().preparing);
+            void preloadBundledWebFonts().catch(() => false).then(loaded => {
+                const active = pending.get(id);
+                if (!active || active.generation !== generation) return;
+                pending.delete(id);
+                if (generation !== feedbackGeneration() || !host.isConnected) return;
+                if (loaded) {
+                    try {
+                        const readySvg = diagramSVG(host);
+                        postPreparedSVG(readySvg);
+                        return;
+                    } catch {
+                        // Fall through to retryable preparation failure.
+                    }
+                }
+                showHostDiagramActionFailure(host, action);
+                if (generation === latestRequestGeneration && numericId === latestRequestId) {
+                    showWorkflowStatus(workflowLabels().actionUnavailable);
+                }
+            });
+            return;
+        }
         // Serialization failure: notify native once (guarded) so native error UX can handle it,
         // mounting persistent local error/report controls if the bridge itself rejects (W10-22, W14-10).
         latestRequestId = numericId;
@@ -428,46 +523,23 @@ export function requestDiagramAction(host: Element, action: string): void {
         }
         return;
     }
-    // Give clipboard copy requests a bounded confirmation deadline so a missing native receipt
-    // unblocks retry and Save actions without interfering with interactive Save dialogs (W13-13).
-    const timer = action === 'copy'
-        ? setTimeout(() => {
-            const active = pending.get(id);
-            if (!active || active.generation !== generation) return;
-            pending.delete(id);
-            expiredCopyIds.add(id);
-            while (expiredCopyIds.size > 100) {
-                const oldest = expiredCopyIds.values().next().value;
-                if (oldest === undefined) break;
-                expiredCopyIds.delete(oldest);
-            }
-            if (generation === feedbackGeneration()) {
-                // Keep failure actionable beside originating host A without overwriting newer HUD status on B (W14-10, W14-18).
-                showHostDiagramActionFailure(active.host, active.action);
-                if (generation === latestRequestGeneration && numericId === latestRequestId) {
-                    showWorkflowStatus(workflowLabels().actionUnavailable);
-                }
-            }
-        }, copyConfirmationTimeoutMs)
-        : undefined;
-    pending.set(id, { host, action, generation, timer });
-    latestRequestId = numericId;
-    latestRequestGeneration = generation;
-    showWorkflowStatus(workflowLabels().preparing);
-    try {
-        bridge.postMessage({ id, generation, action, svg });
-    } catch {
-        // Transport failure: clean up pending state and mount persistent contextual failure controls
-        // without re-posting to the same failing bridge (W10-22, W14-10).
-        if (timer !== undefined) clearTimeout(timer);
-        pending.delete(id);
-        showWorkflowStatus(workflowLabels().actionUnavailable);
-        showHostDiagramActionFailure(host, action);
-    }
+    postPreparedSVG(svg);
 }
 export function diagramActionResult(id: string, generation: string, status: string): void {
-    if (expiredCopyIds.has(id)) return;
-    if (status !== 'copied' && status !== 'saved' && status !== 'cancelled' && status !== 'openApp') return;
+    if (expiredRequestIds.has(id)) return;
+    // Interactive save panel acknowledgement clears the unacknowledged timeout while preserving
+    // duplicate-submission protection until a terminal receipt arrives (W23-16).
+    if (status === 'acknowledged' || status === 'panelOpen') {
+        const request = pending.get(id);
+        if (!request || request.generation !== generation) return;
+        if (request.timer !== undefined) {
+            clearTimeout(request.timer);
+            request.timer = undefined;
+        }
+        request.acknowledged = true;
+        return;
+    }
+    if (status !== 'copied' && status !== 'saved' && status !== 'cancelled' && status !== 'openApp' && status !== 'failed') return;
     const request = pending.get(id);
     const prevCompleted = completed.get(id);
     if (request) {
@@ -479,7 +551,7 @@ export function diagramActionResult(id: string, generation: string, status: stri
         pending.delete(id);
         completed.set(id, { generation, status });
     } else {
-        // Once a terminal receipt (`copied`, `saved`, `cancelled`) is confirmed, reject any
+        // Once a terminal receipt (`copied`, `saved`, `cancelled`, `failed`) is confirmed, reject any
         // duplicate or contradictory follow-up receipt for the same ID; only `openApp` handoffs
         // may transition to a terminal outcome (W22-31).
         if (!prevCompleted || prevCompleted.generation !== generation) return;
@@ -498,5 +570,6 @@ export function diagramActionResult(id: string, generation: string, status: stri
     else if (status === 'saved') showWorkflowStatus(s.saved);
     else if (status === 'cancelled') showWorkflowStatus(s.cancelled);
     else if (status === 'openApp') showWorkflowStatus(s.openApp);
+    else if (status === 'failed') showWorkflowStatus(s.actionUnavailable);
 }
 window.addEventListener('diagramAction', event => { const { host, action } = (event as CustomEvent<{ host: Element; action: string }>).detail; requestDiagramAction(host, action); });

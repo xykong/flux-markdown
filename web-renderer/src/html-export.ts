@@ -118,14 +118,51 @@ function substituteCachedWebFonts(cssText: string): { css: string; unresolvedBun
     return { css: updated, unresolvedBundledFonts };
 }
 
+function extractFontFaceFamily(cssText: string): string {
+    const match = /font-family\s*:\s*(?:"([^"]+)"|'([^']+)'|([^;}]+))/i.exec(cssText);
+    return (match?.[1] ?? match?.[2] ?? match?.[3] ?? '').trim().toLowerCase();
+}
+
+function collectSvgReferencedFontFamilies(svg: SVGSVGElement, matchedCssChunks: readonly string[]): Set<string> {
+    const families = new Set<string>();
+    const addList = (raw: string | null | undefined) => {
+        if (!raw) return;
+        for (const part of raw.split(',')) {
+            const clean = part.trim().replace(/^["']|["']$/g, '').trim().toLowerCase();
+            if (clean) families.add(clean);
+        }
+    };
+    const nodes = [svg, ...Array.from(svg.querySelectorAll('*'))];
+    for (const node of nodes) {
+        addList((node as HTMLElement | SVGElement).style?.fontFamily);
+        addList(node.getAttribute('font-family'));
+        if (typeof getComputedStyle === 'function') {
+            addList(getComputedStyle(node).fontFamily);
+        }
+    }
+    for (const chunk of matchedCssChunks) {
+        const re = /font-family\s*:\s*([^;}]+)/gi;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(chunk)) !== null) {
+            addList(m[1]);
+        }
+    }
+    return families;
+}
+
 /**
  * Collects scoped CSS rules required for standalone SVG `<foreignObject>` exports (KaTeX layout
- * rules and `@font-face` declarations with cached inlined WOFF2 data URIs, W22-19).
+ * rules and needed `@font-face` declarations with cached inlined WOFF2 data URIs, W22-19, W23-03),
+ * reporting any bundled font URLs required by this SVG that were not yet embedded as data URIs.
  */
-export function collectStandaloneForeignObjectStyles(svg: SVGSVGElement): string {
+export function collectStandaloneForeignObjectStylesDetailed(
+    svg: SVGSVGElement
+): { css: string; unresolvedBundledFonts: string[] } {
     const hasKatex = !!svg.querySelector('.katex');
     const seen = new Set<string>();
-    const chunks: string[] = [];
+    const styleChunks: string[] = [];
+    const fontFaceCandidates: Array<{ resolved: string; family: string }> = [];
+
     for (const sheet of Array.from(document.styleSheets)) {
         try {
             if (!sheet.cssRules) continue;
@@ -133,18 +170,17 @@ export function collectStandaloneForeignObjectStyles(svg: SVGSVGElement): string
             for (const rule of Array.from(sheet.cssRules)) {
                 if (rule.type === CSSRule.FONT_FACE_RULE) {
                     const resolved = resolveStylesheetFontUrls(rule.cssText, sheetBaseHref);
-                    const { css } = substituteCachedWebFonts(resolved);
-                    if (!seen.has(css)) {
-                        seen.add(css);
-                        chunks.push(css);
-                    }
+                    fontFaceCandidates.push({
+                        resolved,
+                        family: extractFontFaceFamily(resolved),
+                    });
                     continue;
                 }
                 const text = rule.cssText;
                 if (hasKatex && text.includes('.katex')) {
                     if (!seen.has(text)) {
                         seen.add(text);
-                        chunks.push(text);
+                        styleChunks.push(text);
                     }
                     continue;
                 }
@@ -155,7 +191,7 @@ export function collectStandaloneForeignObjectStyles(svg: SVGSVGElement): string
                         if (svg.querySelector(selector)) {
                             if (!seen.has(text)) {
                                 seen.add(text);
-                                chunks.push(text);
+                                styleChunks.push(text);
                             }
                         }
                     } catch {
@@ -167,7 +203,41 @@ export function collectStandaloneForeignObjectStyles(svg: SVGSVGElement): string
             // Skip cross-origin stylesheets safely.
         }
     }
-    return escapeStyleContent(chunks.join('\n'));
+
+    const fontChunks: string[] = [];
+    const unresolvedSet = new Set<string>();
+    let referencedFamilies: Set<string> | null = null;
+
+    for (const candidate of fontFaceCandidates) {
+        const isKatexFont = candidate.family.startsWith('katex');
+        let needed = false;
+        if (isKatexFont) {
+            needed = hasKatex;
+        } else if (candidate.family) {
+            referencedFamilies ??= collectSvgReferencedFontFamilies(svg, styleChunks);
+            needed = referencedFamilies.has(candidate.family);
+        }
+        if (!needed) continue;
+        const { css, unresolvedBundledFonts } = substituteCachedWebFonts(candidate.resolved);
+        for (const u of unresolvedBundledFonts) unresolvedSet.add(u);
+        if (!seen.has(css)) {
+            seen.add(css);
+            fontChunks.push(css);
+        }
+    }
+
+    return {
+        css: escapeStyleContent([...fontChunks, ...styleChunks].join('\n')),
+        unresolvedBundledFonts: Array.from(unresolvedSet),
+    };
+}
+
+/**
+ * Collects scoped CSS rules required for standalone SVG `<foreignObject>` exports (KaTeX layout
+ * rules and `@font-face` declarations with cached inlined WOFF2 data URIs, W22-19).
+ */
+export function collectStandaloneForeignObjectStyles(svg: SVGSVGElement): string {
+    return collectStandaloneForeignObjectStylesDetailed(svg).css;
 }
 
 /** Preloads and caches bundled WOFF2 fonts as data URIs when KaTeX CSS loads (W22-19, W22-20). */
@@ -323,51 +393,69 @@ interface BlobImageRef {
     apply: (dataUri: string) => void;
 }
 
-function collectBlobImageRefs(clone: Element): BlobImageRef[] {
+function collectBlobImageRefs(
+    clone: Element | null,
+    slots: readonly ExportImageSlot[] = []
+): BlobImageRef[] {
     const refs: BlobImageRef[] = [];
-    clone.querySelectorAll<HTMLSourceElement | HTMLImageElement>('source[srcset], img[srcset]').forEach(el => {
-        const rawSrcset = el.getAttribute('srcset');
-        if (!rawSrcset) return;
-        const entries = parseSrcset(rawSrcset);
-        if (!entries.some(e => /^blob:/i.test(e.url))) return;
-        const resolvedEntries = entries.map(e => ({ ...e }));
-        for (const entry of resolvedEntries) {
-            if (/^blob:/i.test(entry.url)) {
-                refs.push({
-                    url: entry.url,
-                    apply: (dataUri: string) => {
-                        entry.url = dataUri;
-                        el.setAttribute(
-                            'srcset',
-                            resolvedEntries.map(e => (e.descriptor ? `${e.url} ${e.descriptor}` : e.url)).join(', ')
-                        );
-                    },
-                });
+    if (clone) {
+        clone.querySelectorAll<HTMLSourceElement | HTMLImageElement>('source[srcset], img[srcset]').forEach(el => {
+            const rawSrcset = el.getAttribute('srcset');
+            if (!rawSrcset) return;
+            const entries = parseSrcset(rawSrcset);
+            if (!entries.some(e => /^blob:/i.test(e.url))) return;
+            const resolvedEntries = entries.map(e => ({ ...e }));
+            for (const entry of resolvedEntries) {
+                if (/^blob:/i.test(entry.url)) {
+                    refs.push({
+                        url: entry.url,
+                        apply: (dataUri: string) => {
+                            entry.url = dataUri;
+                            el.setAttribute(
+                                'srcset',
+                                resolvedEntries.map(e => (e.descriptor ? `${e.url} ${e.descriptor}` : e.url)).join(', ')
+                            );
+                        },
+                    });
+                }
             }
+        });
+        clone.querySelectorAll<HTMLImageElement>('img[src]').forEach(img => {
+            const src = (img.getAttribute('src') || '').trim();
+            if (!/^blob:/i.test(src)) return;
+            refs.push({
+                url: src,
+                apply: (dataUri: string) => img.setAttribute('src', dataUri),
+            });
+        });
+        clone.querySelectorAll('svg image').forEach(svgImg => {
+            const hasStandardHref = svgImg.hasAttribute('href');
+            const rawHref = hasStandardHref
+                ? (svgImg.getAttribute('href') ?? '').trim()
+                : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href') ?? '').trim();
+            if (!/^blob:/i.test(rawHref)) return;
+            refs.push({
+                url: rawHref,
+                apply: (dataUri: string) => {
+                    if (hasStandardHref) svgImg.setAttribute('href', dataUri);
+                    else svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', dataUri);
+                },
+            });
+        });
+    }
+    // Also collect transient `blob:` URLs moved into tokenized `srcset` slots (mixed local + blob, W23-02).
+    for (const slot of slots) {
+        for (const candidate of slot.candidates) {
+            const trimmed = candidate.url.trim();
+            if (!/^blob:/i.test(trimmed)) continue;
+            refs.push({
+                url: trimmed,
+                apply: (dataUri: string) => {
+                    candidate.url = dataUri;
+                },
+            });
         }
-    });
-    clone.querySelectorAll<HTMLImageElement>('img[src]').forEach(img => {
-        const src = (img.getAttribute('src') || '').trim();
-        if (!/^blob:/i.test(src)) return;
-        refs.push({
-            url: src,
-            apply: (dataUri: string) => img.setAttribute('src', dataUri),
-        });
-    });
-    clone.querySelectorAll('svg image').forEach(svgImg => {
-        const hasStandardHref = svgImg.hasAttribute('href');
-        const rawHref = hasStandardHref
-            ? (svgImg.getAttribute('href') ?? '').trim()
-            : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href') ?? '').trim();
-        if (!/^blob:/i.test(rawHref)) return;
-        refs.push({
-            url: rawHref,
-            apply: (dataUri: string) => {
-                if (hasStandardHref) svgImg.setAttribute('href', dataUri);
-                else svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', dataUri);
-            },
-        });
-    });
+    }
     return refs;
 }
 
@@ -898,7 +986,7 @@ function buildCleanPreviewCloneDom(
         }
     });
 
-    const hasBlobImages = collectBlobImageRefs(clone).length > 0;
+    const hasBlobImages = collectBlobImageRefs(clone, slots).length > 0;
     return { clone, slots, hasBlobImages };
 }
 
@@ -1054,6 +1142,20 @@ ${innerHTML}
 }
 
 export function exportDocumentHTML(): string {
+    const rev = revisionProvider ? revisionProvider() : null;
+    if (rev) {
+        // Permit standalone idle-fixture DOM (generation 0, never rendered) while strictly rejecting
+        // pending, failed, invalidated, or theme-unreconciled generations (W23-01).
+        const isStandaloneIdle = rev.status === 'idle' && rev.generation === 0 && !rev.themePending;
+        if (!isStandaloneIdle) {
+            if (rev.status !== 'completed') {
+                throw new Error('Cannot export HTML synchronously: render is not completed; await render readiness before exporting');
+            }
+            if (rev.themePending) {
+                throw new Error('Cannot export HTML synchronously: theme refresh is pending; await render readiness before exporting');
+            }
+        }
+    }
     closeDiagramFocus();
     const previewDiv = shellElementById('markdown-preview');
     const hasKaTeX = !!previewDiv?.querySelector('.katex');
@@ -1084,7 +1186,6 @@ export function exportDocumentHTML(): string {
  * over prose, code, or links (W22-21).
  */
 export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
-    closeDiagramFocus();
     const previewDiv = shellElementById('markdown-preview');
     if (!previewDiv || !previewDiv.isConnected) {
         return { html: '', slots: [], status: 'failed', error: 'preview-root-missing' };
@@ -1096,6 +1197,7 @@ export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
     if (startRev && startRev.themePending) {
         return { html: '', slots: [], status: 'failed', error: 'theme-refresh-pending' };
     }
+    closeDiagramFocus();
 
     // Capture immutable markup, slots, metadata, and stylesheet rules BEFORE any await.
     const hasKaTeX = !!previewDiv.querySelector('.katex');
@@ -1103,7 +1205,7 @@ export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
     const meta = captureDocumentExportMetadata(previewDiv);
     const built = buildCleanPreviewCloneDom(previewDiv, true);
     const { slots } = built;
-    const blobRefs = built.clone ? collectBlobImageRefs(built.clone) : [];
+    const blobRefs = collectBlobImageRefs(built.clone, slots);
 
     if (blobRefs.length > 0) {
         const blobResult = await materializeBlobImageRefs(blobRefs);
@@ -1121,7 +1223,7 @@ export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
         }
     }
 
-    if (built.clone && collectBlobImageRefs(built.clone).length > 0) {
+    if (collectBlobImageRefs(built.clone, slots).length > 0) {
         return { html: '', slots: [], status: 'failed', error: 'blob-image-unavailable' };
     }
     const innerHTML = built.clone ? built.clone.innerHTML : (built.staticHTML ?? '');

@@ -33,6 +33,7 @@ import {
     abortReadingRender,
     cancelPendingReadingFrames,
     captureReadingState,
+    markCommittedViewportNavigation,
     markExplicitReadingNavigation,
     restoreReadingState,
     resyncScrollPosition,
@@ -44,7 +45,17 @@ import {
     resetReadingHistory,
 } from './reading-state';
 import { captureContainerSelectionRestore, captureRootSelectionRestore } from './selection-preserve';
-import { closeDiagramFocus, diagramFocusRevision, focusedDiagramHostForRoot, isDiagramFocusOpen, stepFocusedDiagram, scrollReadingSurface, suspendDiagramFocusForPrint } from './diagram-focus';
+import {
+    activeDiagramFocusReadingState,
+    closeDiagramFocus,
+    diagramFocusRevision,
+    focusedDiagramHostForRoot,
+    isDiagramFocusOpen,
+    READING_ZOOM_STEP_DELTA,
+    stepFocusedDiagram,
+    scrollReadingSurface,
+    suspendDiagramFocusForPrint,
+} from './diagram-focus';
 import {
     cancelPendingReadingZoom,
     clearPinchSession,
@@ -349,6 +360,7 @@ window.addEventListener('beforeprint', () => {
             searchUI?.refresh({
                 scroll: false,
                 preserveIndex: savedZeroBasedIndex >= 0 ? savedZeroBasedIndex : undefined,
+                revealCollapsed: false,
             });
         };
     }
@@ -926,6 +938,9 @@ let diagramThemeRefreshOptions: DiagramThemeRefreshOptions = {};
 let activeRenderAbort = new AbortController();
 let activeThemeAbort = new AbortController();
 let renderStatus: RenderLifecycleStatus = 'idle';
+let committedDomGeneration = 0;
+let pendingProgressiveDirection: 'none' | 'append' | 'prepend' = 'none';
+let defaultCopyFormatRevision = 0;
 let renderMode: 'preview' | 'source' = 'preview';
 let renderedViewMode: 'preview' | 'source' | undefined;
 let followFile: FollowFile | undefined;
@@ -1571,6 +1586,8 @@ window.invalidateRender = () => {
     setActiveSourceSnapshot(null);
     beginPendingFeedbackGeneration('');
     renderStatus = 'invalidated';
+    committedDomGeneration = 0;
+    pendingProgressiveDirection = 'none';
     ++renderGeneration;
     abortActiveWork(true);
     currentThemeRefresh = Promise.resolve();
@@ -1622,6 +1639,8 @@ window.resetDocumentSurface = () => {
     disposeAllDiagramActions();
     blockquoteCollapse?.reset();
     renderStatus = 'invalidated';
+    committedDomGeneration = 0;
+    pendingProgressiveDirection = 'none';
     ++renderGeneration;
     abortActiveWork(true);
     currentThemeRefresh = Promise.resolve();
@@ -2309,9 +2328,9 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
     abortActiveWork(true);
     const renderSignal = activeRenderAbort.signal;
     abortStaleExportWaits();
+    const startCopyFormatRev = defaultCopyFormatRevision;
     renderStatus = 'pending';
     clearDiagramThemeRefreshCache();
-    setActiveSourceSnapshot(null);
     const isCurrent = () => callId === renderGeneration && startFeedbackEpoch === feedbackEpoch;
 
     // Hold new feedback generation pending until the new DOM commits so old errors cannot
@@ -2354,16 +2373,15 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
 
     if (!outputDiv) {
         renderStatus = 'failed';
+        committedDomGeneration = 0;
+        pendingProgressiveDirection = 'none';
         abortReadingRender();
         logToSwift('JS Error: markdown-preview element not found');
         return;
     }
 
-    outputDiv.classList.remove('source-mode');
-    setViewModeAttribute('preview');
-    window.setDefaultCopyFormat(options.defaultCopyFormat ?? 'rich-text');
-    document.documentElement.setAttribute('data-document-format', 'markdown');
-
+    // Keep the currently mounted surface's view mode, source snapshot, and copy rules intact
+    // until the replacement preview DOM actually commits (W23-10).
     applyCodeTheme(options.codeHighlightTheme || 'default');
     syncDocumentBaseUrl(options.baseUrl);
 
@@ -2406,6 +2424,14 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             renderedDocumentIdentity = documentIdentity;
             renderedViewMode = 'preview';
             lastSearchedDocumentIdentity = documentIdentity;
+            // Commit preview mode, copy format, and TSV format together with DOM replacement (W23-10).
+            setActiveSourceSnapshot(null);
+            outputDiv.classList.remove('source-mode');
+            setViewModeAttribute('preview');
+            if (defaultCopyFormatRevision === startCopyFormatRev) {
+                currentDefaultCopyFormat = options.defaultCopyFormat === 'markdown' || options.defaultCopyFormat === 'plain-text'
+                    ? options.defaultCopyFormat : 'rich-text';
+            }
             document.documentElement.setAttribute('data-document-format', 'tsv');
             searchEngine?.clear();
             const rendered = renderTSVTable(text, options.isTruncated === true);
@@ -2414,6 +2440,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             outputDiv.innerHTML = '';
             outputDiv.appendChild(rendered.element);
             outputDiv.setAttribute('dir', 'ltr');
+            committedDomGeneration = callId;
+            pendingProgressiveDirection = 'none';
             pruneDisconnectedDiffMarks(outputDiv);
             hideLinkStatusBar();
             publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
@@ -2433,7 +2461,6 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         }
         const windowLine = options.sourceLineStart ?? 0;
         const unknownLineOffset = options.sourceLineStartUnknown === true;
-        document.documentElement.setAttribute('data-line-numbers-relative', unknownLineOffset ? 'true' : 'false');
         const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true || unknownLineOffset;
         const fm = suppressFrontMatter ? { yaml: null, body: text, closingLine: undefined } : extractFrontMatter(text);
         const { yaml, body } = fm;
@@ -2454,8 +2481,6 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         const renderBody = body;
 
         const showLineNumbers = options.showLineNumbers !== false;
-        document.documentElement.setAttribute('data-line-numbers', showLineNumbers ? 'true' : 'false');
-        lastShowLineNumbers = showLineNumbers;
 
         installSourceRuleWrappers(parser);
         const prefix = text.slice(0, text.length - body.length);
@@ -2878,6 +2903,21 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             }
         };
 
+        // Commit preview surface identity, source snapshot clearing, copy rules, and line-number
+        // attributes atomically alongside DOM replacement so a pending preview never strips rules
+        // from an old Source View still on screen (W23-10).
+        setActiveSourceSnapshot(null);
+        outputDiv.classList.remove('source-mode');
+        setViewModeAttribute('preview');
+        if (defaultCopyFormatRevision === startCopyFormatRev) {
+            currentDefaultCopyFormat = options.defaultCopyFormat === 'markdown' || options.defaultCopyFormat === 'plain-text'
+                ? options.defaultCopyFormat : 'rich-text';
+        }
+        document.documentElement.setAttribute('data-document-format', 'markdown');
+        document.documentElement.setAttribute('data-line-numbers', showLineNumbers ? 'true' : 'false');
+        document.documentElement.setAttribute('data-line-numbers-relative', unknownLineOffset ? 'true' : 'false');
+        lastShowLineNumbers = showLineNumbers;
+
         rememberRenderedSource(outputDiv, text, windowLine, Object.keys(environment.references).length > 0);
         if (keepExistingFeedbackUntilCommit && !protectSelection) {
             pruneDiagramActions(targetFeedbackGen);
@@ -3036,6 +3076,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         disposeMathLayout = mathSources.length ? installMathLayout(outputDiv) : undefined;
 
         const batchCount = Math.max(batches.length, slices.length);
+        committedDomGeneration = callId;
+        pendingProgressiveDirection = batchCount > 1 ? (following ? 'prepend' : 'append') : 'none';
         if (toc && batchCount > 1) {
             const committed = new Set((slices[0] ?? []).flatMap(node => node instanceof Element
                 ? [...(node.matches('h1, h2, h3, h4, h5, h6') ? [node] : []), ...Array.from(node.querySelectorAll('h1, h2, h3, h4, h5, h6'))].map(heading => heading.id) : []));
@@ -3063,7 +3105,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         } else {
             disposeSVGZoom = installSVGZoom(outputDiv);
         }
-        disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
+        disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), { ...options, context: effectiveContext });
         logToSwift(`[renderMarkdown:${callId}] DOM UPDATED successfully`);
 
         if (options.showCopyButtons === true && currentContext !== 'finder') {
@@ -3082,6 +3124,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             disposeSVGZoom?.extend(sliceRoots);
             blockCopy?.extend(sliceRoots);
         }
+        pendingProgressiveDirection = 'none';
         if (batchCount > 1) {
             await (document.visibilityState === 'hidden' ? nextTask() : new Promise<void>(resolve => setTimeout(resolve, 16)));
             if (!isCurrent()) return;
@@ -3236,9 +3279,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         releaseFollowCommit?.();
         if (!isCurrent()) return;
         renderStatus = 'failed';
+        committedDomGeneration = 0;
+        pendingProgressiveDirection = 'none';
         abortReadingRender();
         logToSwift(`[renderMarkdown:${callId}] ERROR`);
         clearAuxiliaryUIOnFailure(outputDiv);
+        outputDiv.classList.remove('source-mode');
+        setViewModeAttribute('preview');
         const labels = rendererLabels();
         outputDiv.innerHTML = `<div class="render-error"><h3>${escapeHtml(labels.renderingError)}</h3><p class="render-error-guidance">${escapeHtml(labels.renderingErrorGuidance)}</p><details class="render-error-details"><summary>${escapeHtml(labels.technicalDetails)}</summary><pre>${escapeHtml(String(e))}</pre></details></div>`;
         pruneDisconnectedDiffMarks(outputDiv);
@@ -3327,6 +3374,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
 
         if (!outputDiv) {
             renderStatus = 'failed';
+            committedDomGeneration = 0;
+            pendingProgressiveDirection = 'none';
             abortReadingRender();
             logToSwift('JS Error: markdown-preview element not found');
             return;
@@ -3368,6 +3417,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             const pre = document.createElement('pre');
             pre.textContent = text;
             outputDiv.appendChild(pre);
+            committedDomGeneration = callId;
+            pendingProgressiveDirection = 'none';
             pruneDisconnectedDiffMarks(outputDiv);
             publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev);
             pruneDiagramActions(feedbackGeneration());
@@ -3395,6 +3446,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
                 newLineNumber: diff.newLineNumber === null ? null : diff.newLineNumber + windowLine,
             });
             outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, effectiveTheme, unknownLineOffset);
+            committedDomGeneration = callId;
+            pendingProgressiveDirection = 'none';
             diffAnimator.attachSourceMarkListeners(outputDiv);
             publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev);
             pruneDiagramActions(feedbackGeneration());
@@ -3434,7 +3487,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             }
             pendingPreservedSearch = null;
             searchUI?.refresh({ scroll: false, preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined });
-            disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), options);
+            disposeSelectionCopy = installSelectionCopy(outputDiv, feedbackGeneration(), { ...options, context: effectiveContext });
             finishReadingRender(options.readingState, preservedReading, sameSourceDocument ? undefined : options.initialZoom);
             committedThemeRevision = themeRevision;
             completedRenderGeneration = callId;
@@ -3442,6 +3495,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             logToSwift(`[Source View] Rendered ${text.length} characters`);
         } catch (e) {
             renderStatus = 'failed';
+            committedDomGeneration = 0;
+            pendingProgressiveDirection = 'none';
             abortReadingRender();
             logToSwift('JS Error during source rendering');
             clearAuxiliaryUIOnFailure(outputDiv);
@@ -3643,10 +3698,29 @@ function handleAnchorClick(e: Event): void {
         e.stopPropagation();
         let targetId = href.substring(1);
         try { targetId = decodeURIComponent(targetId); } catch { /* keep literal */ }
-        // Empty fragment `#` (e.g. `[Back to top](#)`) scrolls to top of the reading surface (W5-24).
+        const focusDialog = document.querySelector('body > section#diagram-focus[role="dialog"]');
+        const fromFocusDialog = !!focusDialog && focusDialog.contains(anchorEl);
+        // Empty fragment `#` (e.g. `[Back to top](#)`) closes Focus if open and scrolls to top (W5-24, W23-15).
         if (!targetId) {
-            jumpToReadingTop();
+            const focusReturnState = fromFocusDialog ? activeDiagramFocusReadingState() : undefined;
+            if (fromFocusDialog) closeDiagramFocus({ restoreState: false });
+            jumpToReadingTop(focusReturnState);
             return;
+        }
+        // Preserve diagram-local fragment navigation inside Diagram Focus without closing the dialog (W23-15).
+        if (fromFocusDialog && focusDialog) {
+            const escapedId = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(targetId) : targetId;
+            let localTarget: Element | null = null;
+            try {
+                localTarget = focusDialog.querySelector(`#${escapedId}`);
+            } catch {
+                localTarget = Array.from(focusDialog.querySelectorAll('[id]')).find(el => el.id === targetId) ?? null;
+            }
+            if (localTarget) {
+                const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+                localTarget.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center', inline: 'center' });
+                return;
+            }
         }
         const targetElement = findElementByAnchor(targetId);
         if (targetElement) {
@@ -3655,7 +3729,9 @@ function handleAnchorClick(e: Event): void {
             const scrollTarget = isMathReferenceAnchor(anchorEl)
                 ? targetElement.closest<HTMLElement>('.flux-math-source') || targetElement
                 : targetElement;
-            jumpToReadingTarget(scrollTarget);
+            const focusReturnState = fromFocusDialog ? activeDiagramFocusReadingState() : undefined;
+            if (fromFocusDialog) closeDiagramFocus({ restoreState: false });
+            jumpToReadingTarget(scrollTarget, focusReturnState);
         }
         return;
     }
@@ -3744,19 +3820,20 @@ document.addEventListener('keydown', (e: KeyboardEvent) => {
     else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '+' || e.key === '=')) {
         e.preventDefault();
         if (helpOverlay?.isOpen()) return;
-        if (isDiagramFocusOpen()) { stepFocusedDiagram(0.25); return; }
-        applyZoomLevel(getCurrentReadingZoom() + 0.1);
+        if (isDiagramFocusOpen()) { stepFocusedDiagram(READING_ZOOM_STEP_DELTA); return; }
+        applyZoomLevel(getCurrentReadingZoom() + READING_ZOOM_STEP_DELTA);
     }
     else if (isCommandOrControlOnly(e, { allowShift: true }) && (e.key === '-' || e.key === '_')) {
         e.preventDefault();
         if (helpOverlay?.isOpen()) return;
-        if (isDiagramFocusOpen()) { stepFocusedDiagram(-0.25); return; }
-        applyZoomLevel(getCurrentReadingZoom() - 0.1);
+        if (isDiagramFocusOpen()) { stepFocusedDiagram(-READING_ZOOM_STEP_DELTA); return; }
+        applyZoomLevel(getCurrentReadingZoom() - READING_ZOOM_STEP_DELTA);
     }
 });
 
 let currentDefaultCopyFormat: DefaultCopyFormat = 'rich-text';
 window.setDefaultCopyFormat = function (format: string) {
+    ++defaultCopyFormatRevision;
     currentDefaultCopyFormat = format === 'markdown' || format === 'plain-text' ? format : 'rich-text';
 };
 
@@ -3880,7 +3957,12 @@ logToSwift('rendererReady');
 window.navigateDocumentPosition = function (position: DocumentPosition): boolean {
     const root = shellElementById('markdown-preview');
     if (!root) return false;
-    const target = position.line !== undefined ? findSourceLineTarget(root, position.line)
+    // Refuse navigation on invalidated, failed, or not-yet-committed generations so an old file's
+    // DOM is never scrolled or acknowledged for a pending next document (W23-08).
+    if (renderStatus === 'invalidated' || renderStatus === 'failed') return false;
+    if (renderGeneration > 0 && committedDomGeneration !== renderGeneration) return false;
+    const target = position.line !== undefined
+        ? findSourceLineTarget(root, position.line, { progressiveDirection: pendingProgressiveDirection })
         : position.anchor ? findElementByAnchor(position.anchor) : null;
     if (!target || !root.contains(target)) return false;
     revealCollapsedAncestors(target, { focus: false });
@@ -3932,9 +4014,13 @@ const windowBridgeExports: Pick<
             helpOverlay.scrollContent(x, y);
             return;
         }
-        // Explicit native Ctrl+wheel document scrolling must pause active Follow mode (S5-12).
+        // Explicit native Ctrl+wheel document scrolling must pause active Follow mode (S5-12)
+        // and count as committed viewport navigation so late diagrams do not snap back (W23-09).
         if (!isDiagramFocusOpen()) {
             followFile?.notifyUserScroll();
+            if (x !== 0 || y !== 0) {
+                markCommittedViewportNavigation();
+            }
         }
         scrollReadingSurface(x, y);
     },
@@ -3977,6 +4063,8 @@ const windowBridgeExports: Pick<
                 abortActiveWork(true);
                 clearDiagramThemeRefreshCache();
                 renderStatus = 'invalidated';
+                committedDomGeneration = 0;
+                pendingProgressiveDirection = 'none';
                 currentThemeRefresh = Promise.resolve();
                 currentThemeRefreshGen = renderGeneration;
                 abortStaleExportWaits();

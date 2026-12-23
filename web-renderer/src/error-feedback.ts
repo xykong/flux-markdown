@@ -1,4 +1,5 @@
 import './styles/error-feedback.css';
+import { shellElementById } from './reading-controls';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage, rendererLabels } from './renderer-strings';
 
@@ -581,7 +582,40 @@ const selectors: Array<[string, ErrorKind]> = [
     ['svg.svg-image-load-failed', 'images'],
 ];
 const combinedSelector = selectors.map(([selector]) => selector).join(',');
-const IGNORED_MUTATION_CONTAINERS = '#reading-status, #reading-controls, #toc-container, #zoom-feedback, .error-feedback-controls';
+const IGNORED_SHELL_IDS = ['reading-status', 'reading-controls', 'toc-container', 'zoom-feedback'] as const;
+
+function resolveIgnoredShellNodes(): HTMLElement[] {
+    const nodes: HTMLElement[] = [];
+    for (const id of IGNORED_SHELL_IDS) {
+        const shellEl = shellElementById(id);
+        if (shellEl) nodes.push(shellEl);
+    }
+    return nodes;
+}
+
+/**
+ * Ignores mutations inside the REAL shell chrome nodes (resolved once per batch outside
+ * `#markdown-preview` via `shellElementById`) and renderer-owned `.error-feedback-controls`,
+ * so document-authored elements colliding with shell IDs like `#toc-container` still receive
+ * error feedback without O(N^2) DOM queries on large progressive renders (W23-23).
+ */
+function isIgnoredMutationTarget(
+    el: Element,
+    boundary: Element,
+    ignoredShellNodes: readonly HTMLElement[]
+): boolean {
+    for (let i = 0; i < ignoredShellNodes.length; i++) {
+        if (ignoredShellNodes[i].contains(el)) return true;
+    }
+    let cur: Element | null = el;
+    while (cur && cur !== boundary) {
+        // Ignore only owned `.error-feedback-controls` (NOT `.block-copy-tools` / `.selection-copy-tools`,
+        // which intentionally mount `.block-copy-error` inside themselves for error-feedback pickup).
+        if (cur.classList.contains('error-feedback-controls') && isRendererOwned(cur, 'ui-control')) return true;
+        cur = cur.parentElement;
+    }
+    return false;
+}
 
 function isElementHidden(element: Element): boolean {
     if (element instanceof HTMLElement) {
@@ -1086,13 +1120,14 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
     function handleMutations(records: MutationRecord[]): void {
         const dirtyScopes = new Set<Element>();
+        const ignoredShellNodes = resolveIgnoredShellNodes();
         let needsPrune = false;
 
         for (const record of records) {
             const targetEl = record.target instanceof Element ? record.target : record.target.parentElement;
             if (!targetEl) continue;
-            // Ignore scroll-driven chrome mutations (reading status, TOC, zoom toast) to avoid full-document scans.
-            if (targetEl.closest(IGNORED_MUTATION_CONTAINERS)) continue;
+            // Ignore scroll-driven real shell chrome and renderer-owned control mutations without skipping authored ID lookalikes (W23-23).
+            if (isIgnoredMutationTarget(targetEl, root, ignoredShellNodes)) continue;
 
             if (record.type === 'attributes') {
                 // Skip class toggles on renderer-owned text-only search highlight leaves (W14-14).
@@ -1113,7 +1148,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                     // Skip renderer-owned text-only search highlight leaves so dense Find results
                     // never trigger O(matches * selectors) DOM rescans (W14-14).
                     if (isOwnedSearchHighlightLeaf(node)) continue;
-                    if (!node.closest(IGNORED_MUTATION_CONTAINERS)) {
+                    if (!isIgnoredMutationTarget(node, root, ignoredShellNodes)) {
                         dirtyScopes.add(node);
                     }
                 }

@@ -177,9 +177,11 @@ export class SearchUI {
 	private attachEventListeners(): void {
 		this.searchInput.addEventListener("compositionstart", () => {
 			this.isComposing = true;
+			this.container.dataset.composing = "true";
 		});
 		this.searchInput.addEventListener("compositionend", () => {
 			this.isComposing = false;
+			delete this.container.dataset.composing;
 		});
 		this.searchInput.addEventListener("input", () => {
 			this.stateRevision++;
@@ -244,7 +246,7 @@ export class SearchUI {
 		}
 	}
 
-	private performSearch(searchOpts?: { preserveIndex?: number; scroll?: boolean }): void {
+	private performSearch(searchOpts?: { preserveIndex?: number; scroll?: boolean; revealCollapsed?: boolean }): void {
 		const query = this.searchInput.value;
 
 		this.hideError();
@@ -344,7 +346,7 @@ export class SearchUI {
 		}
 	}
 
-	public refresh(opts?: { scroll?: boolean; preserveIndex?: number }): void {
+	public refresh(opts?: { scroll?: boolean; preserveIndex?: number; revealCollapsed?: boolean }): void {
 		this.refreshLabels();
 		if (this.isVisible) {
 			const fallbackPrev = this.searchEngine.getCurrentIndex() - 1;
@@ -354,6 +356,7 @@ export class SearchUI {
 			this.performSearch({
 				preserveIndex: preserve,
 				scroll: opts?.scroll ?? false,
+				revealCollapsed: opts?.revealCollapsed,
 			});
 		}
 	}
@@ -373,6 +376,10 @@ export class SearchUI {
 		}
 		this.isVisible = true;
 		this.container.style.display = "flex";
+		// Record monotonic overlay open order so Escape dismisses the topmost non-modal overlay first (W23-21).
+		const nextOrder = (Number(document.documentElement.dataset.overlayOpenSeq) || 0) + 1;
+		document.documentElement.dataset.overlayOpenSeq = String(nextOrder);
+		this.container.dataset.overlayOrder = String(nextOrder);
 		updateReadingControlsLayout();
 
 		this.searchInput.focus({ preventScroll: true });
@@ -399,6 +406,8 @@ export class SearchUI {
 		this.stateRevision++;
 		this.isVisible = false;
 		this.isComposing = false;
+		delete this.container.dataset.composing;
+		delete this.container.dataset.overlayOrder;
 		this.hasValidQuery = false;
 		this.container.style.display = "none";
 		this.searchEngine.clear();
@@ -423,6 +432,9 @@ export class SearchUI {
 			&& this.isRestorableFocusTarget(returnTarget)
 		) {
 			returnTarget.focus({ preventScroll: true });
+		} else if (focusInsideSearch && !hasLivePreviewSelection && document.activeElement instanceof HTMLElement) {
+			// Never leave stale focus trapped inside the now-hidden Find input without disturbing live selection (W22-23, W23-21).
+			document.activeElement.blur();
 		}
 	}
 
@@ -447,6 +459,8 @@ export class SearchUI {
 		document.removeEventListener("keydown", this.globalKeydownHandler);
 		this.isVisible = false;
 		this.isComposing = false;
+		delete this.container.dataset.composing;
+		delete this.container.dataset.overlayOrder;
 		this.hasValidQuery = false;
 		this.searchEngine.clear();
 		this.toolbarEl?.remove();

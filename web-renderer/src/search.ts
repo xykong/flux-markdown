@@ -2,6 +2,7 @@ import { originalMathSource } from './math-source-store';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { expandCollapsedQuote, isRendererCollapsedQuote, revealCollapsedAncestors } from './blockquote-collapse';
 import { shellElementById } from './reading-controls';
+import { markCommittedViewportNavigation } from './reading-state';
 import { captureRootSelectionRestore } from './selection-preserve';
 
 /**
@@ -60,21 +61,33 @@ function hasSkippedDiffMarkerAncestor(element: Element, root: HTMLElement): bool
     return false;
 }
 
-function isPreformattedElement(el: Element | null, root: HTMLElement): boolean {
+type WhitespaceMode = 'collapse' | 'pre-line' | 'preserve';
+
+/**
+ * Classifies CSS `white-space` handling for literal Find searches so `pre-line` collapses
+ * horizontal spaces (` `, `\t`, `\f`) while preserving line breaks (`\n`, `\r`), and `pre` /
+ * `pre-wrap` / `break-spaces` preserve all whitespace verbatim (W23-22).
+ */
+function elementWhitespaceMode(el: Element | null, root: HTMLElement): WhitespaceMode {
     let cur: Element | null = el;
     while (cur && cur !== root) {
-        if (cur.tagName === 'PRE') return true;
         const inlineWS = (cur as HTMLElement).style?.whiteSpace?.trim().toLowerCase() || '';
         const computedWS = inlineWS || (typeof getComputedStyle === 'function'
             ? (getComputedStyle(cur).whiteSpace?.trim().toLowerCase() || '')
             : '');
-        if (computedWS === 'pre' || computedWS === 'pre-wrap' || computedWS === 'pre-line' || computedWS === 'break-spaces') {
-            return true;
+        if (computedWS === 'pre' || computedWS === 'pre-wrap' || computedWS === 'break-spaces') {
+            return 'preserve';
         }
-        if (computedWS === 'normal' || computedWS === 'nowrap') return false;
+        if (computedWS === 'pre-line') {
+            return 'pre-line';
+        }
+        if (computedWS === 'normal' || computedWS === 'nowrap') {
+            return 'collapse';
+        }
+        if (cur.tagName === 'PRE') return 'preserve';
         cur = cur.parentElement;
     }
-    return false;
+    return 'collapse';
 }
 
 const INLINE_ELEMENTS = new Set([
@@ -420,7 +433,11 @@ export class SearchEngine {
 
     constructor() {}
 
-    public search(query: string, options: SearchOptions, searchOpts?: { preserveIndex?: number; scroll?: boolean }): number {
+    public search(
+        query: string,
+        options: SearchOptions,
+        searchOpts?: { preserveIndex?: number; scroll?: boolean; revealCollapsed?: boolean }
+    ): number {
         this.clear();
 
         if (!query) {
@@ -444,7 +461,7 @@ export class SearchEngine {
                     : 0;
                 this.currentIndex = desired;
                 this.materializeWindowAround(desired);
-                this.setActiveMatch(desired, searchOpts?.scroll !== false);
+                this.setActiveMatch(desired, searchOpts?.scroll !== false, searchOpts?.revealCollapsed !== false);
             }
 
             return this.matches.length;
@@ -610,7 +627,7 @@ export class SearchEngine {
 
         const flushHTMLRun = () => {
             const isSourceLineRun = isSourceMode && !!runHost?.classList.contains('source-diff-line');
-            const isPreRun = runSegments.some(seg => isPreformattedElement(seg.textNode.parentElement, root));
+            const isPreRun = runSegments.some(seg => elementWhitespaceMode(seg.textNode.parentElement, root) !== 'collapse');
             // Preserve nonempty whitespace runs inside source rows and preformatted content (W17-13)
             // while still ignoring synthetic empty-line `\n` height spacers and inter-block HTML whitespace.
             const isSyntheticEmptySourceRow = isSourceLineRun && (runText === '\n' || runText === '\r\n');
@@ -627,19 +644,23 @@ export class SearchEngine {
             let normRawStart: number[] | null = null;
             let normRawEnd: number[] | null = null;
             if (normalizeProseWhitespace) {
-                // For literal prose searches, collapse ASCII whitespace runs outside preformatted
-                // containers into single spaces while keeping an exact map back to raw text offsets (W15-20).
+                // For literal prose searches, collapse ASCII whitespace runs in normal containers
+                // and horizontal spaces in `pre-line` containers while preserving `pre-line` line
+                // breaks and `pre`/`pre-wrap` spaces verbatim with exact raw offsets (W15-20, W23-22).
                 const normChars: string[] = [];
                 const rawStarts: number[] = [];
                 const rawEnds: number[] = [];
                 let prevCollapsedWS = false;
                 for (const seg of runSegments) {
-                    const segPre = isPreformattedElement(seg.textNode.parentElement, root);
+                    const wsMode = elementWhitespaceMode(seg.textNode.parentElement, root);
                     const segText = runText.slice(seg.start, seg.end);
                     for (let i = 0; i < segText.length; i++) {
                         const rawIdx = seg.start + i;
                         const ch = segText[i];
-                        if (!segPre && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f')) {
+                        const collapsesHere =
+                            (wsMode === 'collapse' && (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f'))
+                            || (wsMode === 'pre-line' && (ch === ' ' || ch === '\t' || ch === '\f'));
+                        if (collapsesHere) {
                             if (prevCollapsedWS) {
                                 rawEnds[rawEnds.length - 1] = rawIdx + 1;
                             } else {
@@ -973,7 +994,7 @@ export class SearchEngine {
         revealCollapsedAncestors(target, { focus: false });
     }
 
-    private setActiveMatch(index: number, shouldScroll = true): void {
+    private setActiveMatch(index: number, shouldScroll = true, revealCollapsed = true): void {
         if (index < 0 || index >= this.matches.length) return;
 
         for (const el of this.activeTargets) {
@@ -984,21 +1005,27 @@ export class SearchEngine {
 
         const match = this.matches[index];
         const targets = match.elements && match.elements.length > 0 ? match.elements : [match.element];
-        this.revealIfCollapsed(targets[0]);
+        if (revealCollapsed) {
+            this.revealIfCollapsed(targets[0]);
+        }
         for (const target of targets) {
             target.classList.add(this.activeHighlightClassName);
             markRendererOwned(target, 'search-active');
             this.activeTargets.push(target);
         }
 
-        if (shouldScroll && typeof targets[0].scrollIntoView === 'function') {
-            const reducedMotion = typeof window.matchMedia === 'function'
-                && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-            targets[0].scrollIntoView({
-                behavior: reducedMotion ? 'auto' : 'smooth',
-                block: 'center',
-                inline: 'nearest'
-            });
+        if (shouldScroll) {
+            if (typeof targets[0].scrollIntoView === 'function') {
+                const reducedMotion = typeof window.matchMedia === 'function'
+                    && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+                targets[0].scrollIntoView({
+                    behavior: reducedMotion ? 'auto' : 'smooth',
+                    block: 'center',
+                    inline: 'nearest'
+                });
+            }
+            // Record explicit Find navigation so a late diagram completion does not snap back (W23-09).
+            markCommittedViewportNavigation();
         }
     }
 }

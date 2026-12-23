@@ -679,9 +679,44 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             let idx = 0;
             while ((idx = active.indexOf(close, idx)) >= 0) {
                 if (!escaped(active, idx)) return idx;
-                idx += close.length;
+                // Advance by one code unit so a literal `\$` immediately preceding `$$` (`\$$$`)
+                // still finds the unescaped closing `$$` starting at `idx + 1` (W23-18).
+                idx += 1;
             }
             return -1;
+        };
+        const splitUnescapedTableCells = (row: string): string[] => {
+            const trimmed = row.trim();
+            if (!trimmed) return [];
+            const cells: string[] = [];
+            let current = '';
+            for (let i = 0; i < trimmed.length; i++) {
+                const ch = trimmed[i];
+                if (ch === '\\' && i + 1 < trimmed.length && trimmed[i + 1] === '|') {
+                    current += '|';
+                    i++;
+                    continue;
+                }
+                if (ch === '|') {
+                    cells.push(current);
+                    current = '';
+                    continue;
+                }
+                current += ch;
+            }
+            cells.push(current);
+            if (trimmed.startsWith('|')) cells.shift();
+            if (trimmed.endsWith('|') && !escaped(trimmed, trimmed.length - 1)) cells.pop();
+            return cells;
+        };
+        const isMarkdownTableStart = (headerLine: string, delimLine: string): boolean => {
+            if (!delimLine || !delimLine.includes('|')) return false;
+            if (!/^[ \t|:-]+$/.test(delimLine) || !delimLine.includes('-')) return false;
+            const delimCells = splitUnescapedTableCells(delimLine);
+            if (delimCells.length === 0) return false;
+            if (!delimCells.every(cell => /^[ \t]*:?-+:?[ \t]*$/.test(cell))) return false;
+            const headerCells = splitUnescapedTableCells(headerLine);
+            return headerCells.length === delimCells.length && headerCells.some(cell => cell.trim().length > 0);
         };
         const startsNewIndependentOpener = (candidate: string): boolean => {
             const active = stripTexComment(candidate).trim();
@@ -797,6 +832,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 if (sawBlankLine && atBlockIndent) {
                     inBlankSeparatedParagraph = true;
                     sawBlankLine = false;
+                }
+                if ((sawBlankLine || inBlankSeparatedParagraph) && atBlockIndent && last + 1 < end && state.sCount[last + 1] >= state.blkIndent && state.sCount[last + 1] - state.blkIndent < 4) {
+                    const nextLine = state.src.slice(state.bMarks[last + 1] + state.tShift[last + 1], state.eMarks[last + 1]).trim();
+                    if (isMarkdownTableStart(candidate, nextLine)) {
+                        // Recognize an independent GFM table header + delimiter row after a blank line (W23-05).
+                        crossedMarkdownQuoteOrList = true;
+                    }
                 }
                 if (inBlankSeparatedParagraph && last + 1 < end && state.sCount[last + 1] >= state.blkIndent && state.sCount[last + 1] - state.blkIndent < 4) {
                     const nextLine = state.src.slice(state.bMarks[last + 1] + state.tShift[last + 1], state.eMarks[last + 1]).trim();

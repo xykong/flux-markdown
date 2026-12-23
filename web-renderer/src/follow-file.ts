@@ -244,17 +244,17 @@ export function detectUnresolvedPrefixContext(text: string, restartLine: number 
     return openDisplayMath !== null || hasLetterSequence;
 }
 
-const passiveWheelListeners = new Set<() => void>();
+const passiveWheelListeners = new Set<(event: WheelEvent) => void>();
 let passiveWheelInstalled = false;
-const dispatchPassiveWheel = () => {
-    for (const listener of passiveWheelListeners) listener();
+const dispatchPassiveWheel = (event: WheelEvent) => {
+    for (const listener of passiveWheelListeners) listener(event);
 };
 
 /**
  * Shares the single passive global `wheel` observer across Follow pause detection and Help
- * modifier-hold cancellation so native pinch/scroll stays completely unblocked (W14-20, W22-35).
+ * modifier-hold cancellation so native pinch/scroll stays completely unblocked (W14-20, W22-35, W23-12).
  */
-export function subscribePassiveWheel(listener: () => void): () => void {
+export function subscribePassiveWheel(listener: (event: WheelEvent) => void): () => void {
     passiveWheelListeners.add(listener);
     if (!passiveWheelInstalled) {
         passiveWheelInstalled = true;
@@ -267,6 +267,14 @@ export function subscribePassiveWheel(listener: () => void): () => void {
             window.removeEventListener('wheel', dispatchPassiveWheel);
         }
     };
+}
+
+function isHelpModalOwningInput(target?: EventTarget | null): boolean {
+    if (document.querySelector('body > div#help-overlay[role="dialog"].help-overlay-visible')) {
+        return true;
+    }
+    const el = target instanceof Element ? target : (target instanceof Node ? target.parentElement : null);
+    return !!el?.closest('body > div#help-overlay[role="dialog"]');
 }
 
 export class FollowFile {
@@ -293,11 +301,21 @@ export class FollowFile {
         }
         this.captureAnchor();
     };
+    private wheel = (event: WheelEvent) => {
+        if (isHelpModalOwningInput(event.target)) return;
+        this.pause();
+    };
+    private touchMove = (event: Event) => {
+        if (isHelpModalOwningInput(event.target)) return;
+        this.pause();
+    };
     private key = (event: KeyboardEvent) => {
+        if (isHelpModalOwningInput(event.target)) return;
         if (isUnmodifiedKey(event, ['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ', 'Tab']) ||
             (isCommandOrControlOnly(event) && event.key.toLowerCase() === 'f')) this.pause();
     };
     private pointer = (event: Event) => {
+        if (isHelpModalOwningInput(event.target)) return;
         const target = event.target;
         if (target === document.documentElement || target === document.body ||
             (target instanceof Element && target.closest('a, button, input, #toc-container, #search-container'))) this.pause();
@@ -316,8 +334,8 @@ export class FollowFile {
         if (this.paused) this.captureAnchor();
     };
     constructor(private root: HTMLElement) {
-        this.unsubscribeWheel = subscribePassiveWheel(this.pause);
-        window.addEventListener('touchmove', this.pause, { passive: true });
+        this.unsubscribeWheel = subscribePassiveWheel(this.wheel);
+        window.addEventListener('touchmove', this.touchMove, { passive: true });
         window.addEventListener('keydown', this.key);
         window.addEventListener('scroll', this.scroll);
         document.addEventListener('pointerdown', this.pointer, true);
@@ -452,7 +470,7 @@ export class FollowFile {
     dispose(): void {
         this.active = false; this.activeCommitToken = null; this.observer?.disconnect();
         this.unsubscribeWheel?.(); this.unsubscribeWheel = undefined;
-        window.removeEventListener('touchmove', this.pause);
+        window.removeEventListener('touchmove', this.touchMove);
         window.removeEventListener('keydown', this.key); window.removeEventListener('scroll', this.scroll);
         document.removeEventListener('pointerdown', this.pointer, true);
     }

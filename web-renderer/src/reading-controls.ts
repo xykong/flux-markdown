@@ -31,6 +31,7 @@ export function setNativeToolbarWidth(width: number | null): void {
 }
 
 export function shellElementById(id: string): HTMLElement | null {
+    if (typeof document === 'undefined') return null;
     const direct = document.getElementById(id);
     if (!direct) return null;
     if (id === 'markdown-preview') {

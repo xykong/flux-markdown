@@ -40,32 +40,62 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         return false;
     };
     /**
-     * Checks CSS/SVG `visibility` walking upward to `root`, respecting descendant `visibility: visible`
-     * overrides inside a `visibility: hidden` ancestor (matching SearchEngine, W10-10).
+     * Memoized per-call style/visibility lookup so large multi-block selections stay strictly O(N)
+     * instead of re-evaluating `getComputedStyle` per ancestor across every text node (W23-14).
      */
-    const isVisibilityHidden = (el: Element | null): boolean => {
-        let cur: Element | null = el;
-        while (cur && cur !== root) {
-            const inlineVis = (cur as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
-            const computedVis = typeof getComputedStyle === 'function'
-                ? (getComputedStyle(cur).visibility?.trim().toLowerCase() || '')
-                : '';
-            const isSvg = cur.namespaceURI === 'http://www.w3.org/2000/svg' || !!cur.closest('svg');
-            const attrVis = isSvg ? (cur.getAttribute('visibility')?.trim().toLowerCase() || '') : '';
-            if (inlineVis === 'visible') return false;
-            if (inlineVis === 'hidden' || inlineVis === 'collapse') return true;
-            if (computedVis === 'hidden' || computedVis === 'collapse') return true;
-            if (isSvg && (attrVis === 'hidden' || attrVis === 'collapse') && (!computedVis || computedVis === 'visible')) return true;
-            if (isSvg && attrVis === 'visible') return false;
-            cur = cur.parentElement;
+    const computedStyleCache = new Map<Element, { display: string; visibility: string }>();
+    const getCachedStyle = (el: Element): { display: string; visibility: string } => {
+        let cached = computedStyleCache.get(el);
+        if (!cached) {
+            let st: CSSStyleDeclaration | null = null;
+            if (typeof getComputedStyle === 'function') {
+                try {
+                    st = getComputedStyle(el);
+                } catch {
+                    st = null;
+                }
+            }
+            cached = {
+                display: st?.display?.trim().toLowerCase() || '',
+                visibility: st?.visibility?.trim().toLowerCase() || '',
+            };
+            computedStyleCache.set(el, cached);
         }
-        return false;
+        return cached;
+    };
+    const visibilityHiddenCache = new Map<Element, boolean>();
+    const isVisibilityHidden = (el: Element | null): boolean => {
+        if (!el || el === root) return false;
+        const cached = visibilityHiddenCache.get(el);
+        if (cached !== undefined) return cached;
+        const inlineVis = (el as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
+        let hidden: boolean;
+        if (inlineVis === 'visible') {
+            hidden = false;
+        } else if (inlineVis === 'hidden' || inlineVis === 'collapse') {
+            hidden = true;
+        } else {
+            const computedVis = getCachedStyle(el).visibility;
+            const isSvg = el.namespaceURI === 'http://www.w3.org/2000/svg' || !!el.closest('svg');
+            const attrVis = isSvg ? (el.getAttribute('visibility')?.trim().toLowerCase() || '') : '';
+            if (computedVis === 'hidden' || computedVis === 'collapse') {
+                hidden = true;
+            } else if (isSvg && (attrVis === 'hidden' || attrVis === 'collapse') && (!computedVis || computedVis === 'visible')) {
+                hidden = true;
+            } else if (isSvg && attrVis === 'visible') {
+                hidden = false;
+            } else {
+                hidden = isVisibilityHidden(el.parentElement);
+            }
+        }
+        visibilityHiddenCache.set(el, hidden);
+        return hidden;
     };
     /** All of the node's visible text is selected; a drag need not start before the node. */
     function wholly(node: Element): boolean {
         for (const leaf of node.querySelectorAll('img, br, hr')) {
-            if (hasIgnoredAncestor(leaf) || getComputedStyle(leaf).display === 'none') continue;
-            if (!source && format === 'plain' && isVisibilityHidden(leaf)) continue;
+            if (hasIgnoredAncestor(leaf) || getCachedStyle(leaf).display === 'none') continue;
+            if (!source && isVisibilityHidden(leaf)) continue;
             const parent = leaf.parentNode!;
             const index = Array.prototype.indexOf.call(parent.childNodes, leaf);
             if (range.comparePoint(parent, index) !== 0 || range.comparePoint(parent, index + 1) !== 0) return false;
@@ -74,14 +104,14 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         // covered by the selection range before using the raw block-source shortcut (W21-08).
         for (const svg of node.querySelectorAll('svg')) {
             if (svg.parentElement?.closest('svg')) continue;
-            if (hasIgnoredAncestor(svg) || getComputedStyle(svg).display === 'none') continue;
-            if (!source && format === 'plain' && isVisibilityHidden(svg)) continue;
+            if (hasIgnoredAncestor(svg) || getCachedStyle(svg).display === 'none') continue;
+            if (!source && isVisibilityHidden(svg)) continue;
             let hasVisibleSvgText = false;
             const svgWalker = document.createTreeWalker(svg, NodeFilter.SHOW_TEXT);
             for (let t = svgWalker.nextNode() as Text | null; t; t = svgWalker.nextNode() as Text | null) {
                 if (!/\S/.test(t.data) || hasIgnoredAncestor(t.parentElement)) continue;
-                if (t.parentElement && getComputedStyle(t.parentElement).display === 'none') continue;
-                if (!source && format === 'plain' && isVisibilityHidden(t.parentElement)) continue;
+                if (t.parentElement && getCachedStyle(t.parentElement).display === 'none') continue;
+                if (!source && isVisibilityHidden(t.parentElement)) continue;
                 hasVisibleSvgText = true;
                 break;
             }
@@ -94,7 +124,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
         for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
             if (!/\S/.test(text.data) || hasIgnoredAncestor(text.parentElement)) continue;
-            if (!source && format === 'plain' && isVisibilityHidden(text.parentElement)) continue;
+            if (!source && isVisibilityHidden(text.parentElement)) continue;
             texts.push(text);
         }
         if (!texts.length) {
@@ -116,7 +146,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     function hasDisplayNoneBetween(el: Element | null, boundary: Element): boolean {
         let cur: Element | null = el;
         while (cur && cur !== boundary) {
-            if (getComputedStyle(cur).display === 'none') return true;
+            if (getCachedStyle(cur).display === 'none') return true;
             cur = cur.parentElement;
         }
         return false;
@@ -194,11 +224,16 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
 
     const rendererOwnedOpaqueSelectors = '.block-copy-tools,.selection-copy-tools,.diagram-tools,.mermaid-tools,.error-feedback-controls,.diagram-action-error,.blockquote-placeholder,.source-diff-gutter,.flux-math,.flux-math-source,.mermaid,.vega-diagram,.graphviz-diagram,.typst-math-block,.markdown-alert > .markdown-alert-title';
     const hasAuthoredHiddenDescendant = (node: Element): boolean => {
+        if (isVisibilityHidden(node)) return true;
         for (const el of Array.from(node.querySelectorAll('*'))) {
             if (isRendererOwned(el, 'ui-control') || isRendererOwned(el, 'diff-marker') || isRendererOwned(el, 'ui-wrapper')) continue;
             if (el.closest(rendererOwnedOpaqueSelectors)) continue;
             if (originalMathSource(el) !== undefined || originalDiagramSource(el) !== undefined) continue;
-            if (el.matches('[hidden],[aria-hidden="true"],script,style') || getComputedStyle(el).display === 'none') {
+            if (
+                el.matches('[hidden],[aria-hidden="true"],script,style') ||
+                getCachedStyle(el).display === 'none' ||
+                isVisibilityHidden(el)
+            ) {
                 return true;
             }
         }
@@ -256,12 +291,13 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     const convertFootnoteItemBody = (item: Element): string => {
         const cloneItemNode = (node: Node): Node | null => {
             if (node.nodeType === Node.TEXT_NODE) {
+                if (isVisibilityHidden(node.parentElement)) return null;
                 return document.createTextNode(node.textContent || '');
             }
             if (!(node instanceof Element) || isIgnoredElement(node) || node.matches('a.footnote-backref')) {
                 return null;
             }
-            if (getComputedStyle(node).display === 'none') return null;
+            if (getCachedStyle(node).display === 'none') return null;
             if (isRendererOwned(node, 'ui-wrapper')) {
                 const frag = document.createDocumentFragment();
                 for (const child of Array.from(node.childNodes)) {
@@ -272,6 +308,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             }
             const diagram = originalDiagramSource(node);
             if (diagram) {
+                if (isVisibilityHidden(node)) return null;
                 const pre = document.createElement('pre'), code = document.createElement('code');
                 code.className = `language-${diagram.language}`;
                 code.textContent = diagram.source;
@@ -280,12 +317,17 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             }
             const math = originalMathSource(node);
             if (math !== undefined) {
+                if (isVisibilityHidden(node)) return null;
                 const span = document.createElement('span');
                 span.textContent = math;
                 span.dataset.selectionMath = math;
                 return span;
             }
+            if (node.tagName === 'BR' || node.tagName === 'HR') {
+                if (isVisibilityHidden(node)) return null;
+            }
             if (node.tagName === 'IMG') {
+                if (isVisibilityHidden(node)) return null;
                 const src = node.getAttribute('src') || '';
                 const relative = relativeImageSource(node.getAttribute('data-original-image-source'));
                 const dataHeader = /^data:image\/[^,]*,/i.exec(src);
@@ -298,6 +340,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 }
             }
             if (node.matches('sup.footnote-ref')) {
+                if (isVisibilityHidden(node)) return null;
                 const href = node.querySelector('a[href^="#"]')?.getAttribute('href') || '';
                 const targetItem = findFootnoteItemById(href.slice(1));
                 if (targetItem && targetItem !== item) {
@@ -315,6 +358,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                 const converted = cloneItemNode(child);
                 if (converted) copy.append(converted);
             }
+            if (isVisibilityHidden(node) && copy.childNodes.length === 0) return null;
             return copy;
         };
         const wrapper = document.createElement('div');
@@ -340,14 +384,17 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     function clone(node: Node, nested = false): Node | null {
         if (!range.intersectsNode(node)) return null;
         if (node.nodeType === Node.TEXT_NODE) {
-            if (!source && format === 'plain' && isVisibilityHidden(node.parentElement)) return null;
+            if (!source && isVisibilityHidden(node.parentElement)) return null;
             const start = node === range.startContainer ? range.startOffset : 0;
             const end = node === range.endContainer ? range.endOffset : node.textContent?.length;
             return document.createTextNode((node.textContent || '').slice(start, end));
         }
         if (!(node instanceof Element) || isIgnoredElement(node)) return null;
         if (source && node.matches('.source-diff-line:not([data-source-line])')) return null;
-        if (getComputedStyle(node).display === 'none') return null;
+        if (getCachedStyle(node).display === 'none') return null;
+        if (!source && (node.tagName === 'IMG' || node.tagName === 'BR' || node.tagName === 'HR') && isVisibilityHidden(node)) {
+            return null;
+        }
         // Flatten renderer-owned UI wrappers (e.g. .block-copy-host around <pre> or math) so enabling
         // copy buttons never alters top-level source-line block mapping or paragraph spacing (W29).
         if (isRendererOwned(node, 'ui-wrapper')) {
@@ -491,6 +538,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         // source block in plain text so complete diagrams are never dropped from plain-text copy (W16-03).
         const diagram = !source ? originalDiagramSource(node) : undefined;
         if (diagram && wholly(node)) {
+            if (isVisibilityHidden(node)) return null;
             const pre = document.createElement('pre');
             if (format === 'markdown') {
                 const code = document.createElement('code');
@@ -520,6 +568,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         // When converting a block containing footnote references (e.g. mixed with a reference link),
         // preserve inline footnotes as `^[...]` and named references as `[^label]` instead of `[\[1\]](#fn1)` (W8-03).
         if (!source && format === 'markdown' && node.matches('sup.footnote-ref')) {
+            if (isVisibilityHidden(node)) return null;
             const href = node.querySelector('a[href^="#"]')?.getAttribute('href') || '';
             const targetId = href.slice(1);
             const item = findFootnoteItemById(targetId);
@@ -547,6 +596,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         }
         const math = originalMathSource(node);
         if (math !== undefined) {
+            if (!source && isVisibilityHidden(node)) return null;
             if (wholly(node)) {
                 // When copying display math inside a partially selected blockquote, strip the
                 // enclosing blockquote's leading `> ` prefixes so Turndown does not double-quote it (W13-10).
@@ -599,6 +649,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         }
         const copy = node.cloneNode(false) as Element;
         for (const child of Array.from(node.childNodes)) { const selected = clone(child, nested || sourceBlock); if (selected) copy.append(selected); }
+        if (!source && isVisibilityHidden(node) && copy.childNodes.length === 0) return null;
         if (node.tagName === 'A' && node.querySelector('img') && !copy.textContent?.trim() && !copy.querySelector('img')) return null;
         if (node.tagName === 'TR' && copy.children.length !== node.children.length) copy.setAttribute('data-selection-partial', 'true');
         return copy;

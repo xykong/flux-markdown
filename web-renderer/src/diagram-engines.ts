@@ -1,4 +1,4 @@
-import { queryRoots, waitForSafeCommit, waitForSafeTargetsCommit } from './follow-file';
+import { queryRoots, waitForSafeTargetsCommit } from './follow-file';
 import { escapeHtml } from './frontmatter';
 import { preloadBundledWebFonts } from './html-export';
 import { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './mermaid-preprocess';
@@ -7,6 +7,7 @@ import { sanitizeDiagramHTML } from './safe-html';
 import { markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { originalDiagramSource, rememberDiagramSource } from './diagram-source-store';
 import { ensureMermaidLayoutHost, rebindMermaidSVG, relayoutMermaidRoot } from './mermaid-layout';
+import { captureContainerSelectionRestore, captureRootSelectionRestore } from './selection-preserve';
 
 let mermaidInstance: typeof import('mermaid')['default'] | null = null;
 let mermaidCurrentTheme: string | null = null;
@@ -889,8 +890,9 @@ export async function renderMermaidDiagrams(
             const stored = originalDiagramSource(div);
             const code = stored?.source ?? (div.textContent || '');
             rememberDiagramSource(div, 'mermaid', code);
+            const targetHost = div as HTMLElement;
             if (katexCssFailed && code.includes('$$')) {
-                if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isCurrent)) return;
                 if (!isCurrent() || !div.isConnected) continue;
                 div.classList.add('mermaid-error', 'module-load-error');
                 markRendererOwned(div, 'error-node');
@@ -911,8 +913,8 @@ export async function renderMermaidDiagrams(
                     throw new Error('Mermaid returned no SVG');
                 }
                 if (isMermaidTextLimitFallbackSVG(verifyTemplate.content, processedCode)) {
-                    if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
-                    if (!isCurrent() || !div.isConnected) return;
+                    if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isCurrent)) return;
+                    if (!isCurrent() || !div.isConnected) continue;
                     logToSwift('JS Mermaid text size limit exceeded');
                     const lbl = rendererLabels();
                     div.innerHTML = `<div class="mermaid-error mermaid-size-limit-error">
@@ -928,17 +930,17 @@ export async function renderMermaidDiagrams(
                     }
                     continue;
                 }
-                if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
-                if (!isCurrent()) return;
+                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isCurrent)) return;
+                if (!isCurrent() || !div.isConnected) continue;
                 ensureUniqueSvgIds(verifyTemplate.content, usedIds, svgRenderId);
                 div.innerHTML = verifyTemplate.innerHTML;
                 div.querySelectorAll('.katex-error').forEach(el => markRendererOwned(el, 'error-node'));
                 onDiagramMounted?.(div);
             } catch (renderErr: unknown) {
                 if (!isCurrent()) return;
-                // Preserve live Quick Look selection/copy even on Mermaid error replacement (W8-12).
-                if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
-                if (!isCurrent() || !div.isConnected) return;
+                // Preserve live Quick Look selection/copy on this diagram host even on Mermaid error replacement (W8-12, W23-06).
+                if (protectSelection && !await waitForSafeTargetsCommit(() => [targetHost], isCurrent)) return;
+                if (!isCurrent() || !div.isConnected) continue;
                 const errorMessage = renderErr instanceof Error ? renderErr.message : String(renderErr);
                 logToSwift('JS Mermaid render error');
                 const lbl = rendererLabels();
@@ -959,7 +961,10 @@ export async function renderMermaidDiagrams(
     } catch {
         logToSwift('JS Error loading/running mermaid');
         if (!isCurrent()) return;
-        if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+        if (protectSelection && !await waitForSafeTargetsCommit(
+            () => mermaidDivs.filter((block): block is HTMLElement => block instanceof HTMLElement && block.isConnected && !block.querySelector('svg')),
+            isCurrent
+        )) return;
         if (isCurrent()) {
             // Only mark pending Mermaid blocks from THIS batch (never already-rendered diagrams in Follow, W10-04).
             mermaidDivs.forEach(block => {
@@ -1161,7 +1166,7 @@ export async function renderVegaDiagrams(
             const runtime = vegaModule!.parse(vegaSpec);
             const svgStr = await renderMonitoredVegaSVG(vegaModule!, runtime, signal, timeoutMs);
             if (!isCurrent() || signal?.aborted) return;
-            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, () => isCurrent() && !signal?.aborted)) return;
+            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], () => isCurrent() && !signal?.aborted)) return;
             if (!isCurrent() || signal?.aborted) return;
             if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
@@ -1180,7 +1185,7 @@ export async function renderVegaDiagrams(
             onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
             if (err instanceof VegaAbortedError || !isCurrent() || signal?.aborted) return;
-            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, () => isCurrent() && !signal?.aborted)) return;
+            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], () => isCurrent() && !signal?.aborted)) return;
             if (!isCurrent() || signal?.aborted || !pre.isConnected) continue;
             const msg = err instanceof Error ? err.message : String(err);
             logToSwift('[Vega] Render error');
@@ -1393,13 +1398,36 @@ export async function refreshThemeDependentDiagrams(
     // subtrees being replaced (both in preview and in #diagram-focus), checking all live targets
     // atomically per poll so unrelated text selections never stall theme refresh/export and a
     // selection moving from Focus to preview cannot be lost mid-wait (W11-08, W22-11, W22-12).
-    if (protectSelection && (stagedMermaid.length > 0 || stagedVega.length > 0)) {
-        const stagedTargets = () => [
-            ...stagedMermaid.map(entry => entry.div),
-            ...stagedVega.map(entry => entry.div),
-        ];
-        if (!await waitForSafeTargetsCommit(stagedTargets, stillActive)) return 'stale';
+    const allStagedHosts: HTMLElement[] = [
+        ...stagedMermaid.map(entry => entry.div),
+        ...stagedVega.map(entry => entry.div),
+    ];
+    if (protectSelection && allStagedHosts.length > 0) {
+        if (!await waitForSafeTargetsCommit(() => allStagedHosts, stillActive)) return 'stale';
         if (!stillActive()) return 'stale';
+    }
+
+    // In non-deferred contexts (App preview and Diagram Focus), preserve any intersecting text
+    // selection (including backward direction) across the atomic SVG swap without delaying on
+    // unrelated prose selections (W23-07).
+    let restoreIntersectingSelection: (() => boolean) | null = null;
+    if (allStagedHosts.length > 0) {
+        const liveSel = window.getSelection();
+        if (liveSel && liveSel.rangeCount > 0 && !liveSel.isCollapsed && liveSel.anchorNode && liveSel.focusNode) {
+            const range = liveSel.getRangeAt(0);
+            const containingHost = allStagedHosts.find(
+                host => host.isConnected && host.contains(liveSel.anchorNode) && host.contains(liveSel.focusNode)
+            );
+            if (containingHost) {
+                restoreIntersectingSelection = captureContainerSelectionRestore(containingHost, liveSel);
+            } else if (
+                outputDiv.contains(liveSel.anchorNode) &&
+                outputDiv.contains(liveSel.focusNode) &&
+                allStagedHosts.some(host => host.isConnected && range.intersectsNode(host))
+            ) {
+                restoreIntersectingSelection = captureRootSelectionRestore(outputDiv);
+            }
+        }
     }
 
     // Publish all staged Mermaid and Vega SVGs synchronously in one atomic commit.
@@ -1433,6 +1461,7 @@ export async function refreshThemeDependentDiagrams(
         div.innerHTML = sanitized;
         onDiagramMounted?.(div);
     }
+    restoreIntersectingSelection?.();
     return 'committed';
 }
 
@@ -1476,7 +1505,7 @@ export async function renderGraphvizDiagrams(
         const src = rawSrc.trim();
         const lang = block.classList.contains('language-graphviz') ? 'graphviz' : 'dot';
         if (!src) {
-            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isCurrent)) return;
             if (!isCurrent() || !pre.isConnected) continue;
             const lbl = rendererLabels();
             const errDiv = document.createElement('div');
@@ -1493,7 +1522,7 @@ export async function renderGraphvizDiagrams(
         try {
             const svgStr = graphvizInstance.dot(src);
             if (!isCurrent()) return;
-            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isCurrent)) return;
             if (!isCurrent()) return;
             if (!pre.isConnected) continue;
             const wrapper = document.createElement('div');
@@ -1520,7 +1549,7 @@ export async function renderGraphvizDiagrams(
             onDiagramMounted?.(wrapper);
         } catch (err: unknown) {
             if (!isCurrent()) return;
-            if (protectSelection && outputDiv && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+            if (protectSelection && outputDiv && !await waitForSafeTargetsCommit(() => [pre as HTMLElement], isCurrent)) return;
             if (!isCurrent() || !pre.isConnected) continue;
             const msg = err instanceof Error ? err.message : String(err);
             logToSwift('[Graphviz] Render error');
@@ -1572,9 +1601,13 @@ export async function renderTypstDiagrams(
             if (!isCurrent()) return;
             const resolved = resolvePlaceholderSource(placeholder);
             const lang = placeholder.getAttribute('data-typst-lang') || 'typst';
+            const getTypstTarget = (): HTMLElement[] => {
+                const host = (placeholder.closest('pre') ?? placeholder) as HTMLElement;
+                return host.isConnected ? [host] : [];
+            };
             if (!resolved.found) {
-                if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
-                if (!isCurrent() || !placeholder.isConnected) return;
+                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isCurrent)) return;
+                if (!isCurrent() || !placeholder.isConnected) continue;
                 logToSwift('JS Typst source entry missing');
                 const errWrap = document.createElement('div');
                 errWrap.className = 'typst-math-block typst-error';
@@ -1591,11 +1624,13 @@ export async function renderTypstDiagrams(
                 const rendered = await renderTypstBlock(source, context, outputDiv, isCurrent, options?.signal);
                 if (!isCurrent()) return;
                 const block = document.createElement('div');
-                if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
-                if (!isCurrent()) return;
+                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isCurrent)) return;
+                if (!isCurrent() || !placeholder.isConnected) continue;
                 block.innerHTML = rendered;
                 block.querySelectorAll('.typst-error').forEach(el => markRendererOwned(el, 'error-node'));
                 rememberDiagramSource(block, lang, source);
+                // Also register source on the inner `.typst-math-block` printed node (W23-04).
+                block.querySelectorAll('.typst-math-block').forEach(inner => rememberDiagramSource(inner, lang, source));
                 const fence = placeholder.closest('pre');
                 if (fence) {
                     copySourceRange(fence, block);
@@ -1607,8 +1642,8 @@ export async function renderTypstDiagrams(
                 onDiagramMounted?.(block);
             } catch {
                 if (!isCurrent()) return;
-                if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
-                if (!isCurrent() || !placeholder.isConnected) return;
+                if (protectSelection && !await waitForSafeTargetsCommit(getTypstTarget, isCurrent)) return;
+                if (!isCurrent() || !placeholder.isConnected) continue;
                 logToSwift('JS Typst render error');
                 const lbl = rendererLabels();
                 placeholder.innerHTML = `<div class="typst-math-block typst-error">
@@ -1624,7 +1659,15 @@ export async function renderTypstDiagrams(
     } catch {
         logToSwift('JS Error loading typst-renderer');
         if (!isCurrent()) return;
-        if (protectSelection && !await waitForSafeCommit(outputDiv, isCurrent)) return;
+        const getRemainingTargets = (): HTMLElement[] => {
+            const set = new Set<HTMLElement>();
+            for (const block of [...typstPlaceholders, ...Array.from(outputDiv.querySelectorAll('.typst-placeholder'))]) {
+                if (!block.isConnected) continue;
+                set.add((block.closest('pre') ?? block) as HTMLElement);
+            }
+            return Array.from(set);
+        };
+        if (protectSelection && !await waitForSafeTargetsCommit(getRemainingTargets, isCurrent)) return;
         if (isCurrent()) {
             const labels = rendererLabels();
             const remaining = new Set<Element>([

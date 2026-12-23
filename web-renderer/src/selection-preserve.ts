@@ -198,10 +198,15 @@ export function resolveSourceSelectionPoint(
     return { node: row, offset: 0 };
 }
 
+const NON_SELECTABLE_TEXT_TAGS = new Set([
+    'style', 'script', 'defs', 'metadata', 'title', 'desc', 'noscript', 'template',
+]);
+
 export function isTransientSelectionControl(node: Node, boundary: Element): boolean {
     let cur: Element | null = node instanceof Element ? node : node.parentElement;
     while (cur && cur !== boundary) {
         if (
+            NON_SELECTABLE_TEXT_TAGS.has(cur.localName.toLowerCase()) ||
             isRendererOwned(cur, 'ui-control') ||
             isRendererOwned(cur, 'diff-marker') ||
             isRendererOwned(cur, 'blockquote-placeholder')

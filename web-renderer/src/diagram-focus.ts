@@ -1,14 +1,18 @@
 import { diagramForHost } from './diagram-zoom-controls';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
-import { captureReadingState, restoreReadingState, saveReadingState } from './reading-state';
+import { captureReadingState, restoreReadingState, saveReadingState, type ReadingState } from './reading-state';
 import { clearPendingDiagramZoom } from './reading-zoom';
 import { isPlainTab } from './keyboard-shortcuts';
 import { isRendererOwned } from './renderer-owned';
 let closeCurrent: ((restoreState?: boolean) => void) | undefined;
 let suspendCurrentForPrint: (() => (() => void) | undefined) | undefined;
-let activeFocusEntry: { host: HTMLElement; placeholder: Comment } | undefined;
+let activeFocusEntry: { host: HTMLElement; placeholder: Comment; savedState: ReadingState } | undefined;
 let focusRevision = 0;
 const FOCUS_DIALOG_SELECTOR = 'body > section#diagram-focus[role="dialog"]';
+
+/** Shared single zoom step across bridge, keyboard shortcuts, and diagram toolbar (W23-24). */
+export const READING_ZOOM_STEP_DELTA = 0.1;
+export const DIAGRAM_ZOOM_STEP_FACTOR = 1.25;
 
 /**
  * Returns the outermost diagram container that must move together with `host` into and out of
@@ -29,7 +33,8 @@ export function stepFocusedDiagram(delta: number | null): boolean {
     const entry=diagramForHost(host);
     if(!entry)return false;
     clearPendingDiagramZoom();
-    entry.controls.setFactor(delta===null?1:entry.controls.factor*Math.pow(1.25,delta*10));return true;
+    const steps = delta === null ? 0 : delta / READING_ZOOM_STEP_DELTA;
+    entry.controls.setFactor(delta===null?1:entry.controls.factor*Math.pow(DIAGRAM_ZOOM_STEP_FACTOR,steps));return true;
 }
 export function scrollReadingSurface(x:number,y:number): void {
     const help = document.querySelector<HTMLElement>('body > div#help-overlay[role="dialog"].help-overlay-visible');
@@ -43,6 +48,10 @@ export function scrollReadingSurface(x:number,y:number): void {
 }
 export function diagramFocusRevision(): number { return focusRevision; }
 export function isDiagramFocusOpen(): boolean { return closeCurrent !== undefined; }
+/** Returns the pre-Focus reading position so foreground link jumps can record an exact Back anchor (W23-15). */
+export function activeDiagramFocusReadingState(): ReadingState | undefined {
+    return activeFocusEntry?.savedState;
+}
 /** Returns the currently focused diagram host when its placeholder lives inside `root` (W19-06). */
 export function focusedDiagramHostForRoot(root: HTMLElement): HTMLElement | null {
     if (!activeFocusEntry) return null;
@@ -74,7 +83,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     const previousFocus=document.activeElement as HTMLElement | null;
     const initialMovable = movableDiagramContainer(host);
     const placeholder=document.createComment('diagram-focus');initialMovable.before(placeholder);
-    activeFocusEntry = { host, placeholder };
+    activeFocusEntry = { host, placeholder, savedState: state };
     const dialog=document.createElement('section');dialog.id='diagram-focus';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');
     const s=workflowLabels();dialog.setAttribute('aria-label',s.focus);
     const toolbar=document.createElement('div');toolbar.className='focus-toolbar';
@@ -125,6 +134,23 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     };
     const key=(event:KeyboardEvent)=>{
         if(event.key==='Escape' && document.documentElement.dataset.context==='app'){event.preventDefault();event.stopImmediatePropagation();closeCurrent?.();}
+        if (
+            event.key === 'Enter'
+            && !event.defaultPrevented
+            && !event.isComposing
+            && !event.metaKey
+            && !event.ctrlKey
+            && !event.altKey
+            && !event.shiftKey
+        ) {
+            const targetEl = event.target instanceof Element ? event.target : (document.activeElement instanceof Element ? document.activeElement : null);
+            const anchor = targetEl?.closest('a[href], a[xlink\\:href]');
+            if (anchor && dialog.contains(anchor)) {
+                event.preventDefault();
+                anchor.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+                return;
+            }
+        }
         if(isPlainTab(event)){
             // Include naturally tabbable HTML/SVG links alongside buttons and explicit tabbable elements (W7-16),
             // filtering every candidate for true sequential tabbability (W12-10).

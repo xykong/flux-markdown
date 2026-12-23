@@ -769,6 +769,7 @@ describe('Round 22 Codex audit regressions (W22-01..W22-40)', () => {
 
     test('W22-20: sync exportHTML fails explicitly on uncached bundled KaTeX font and succeeds once preloaded', async () => {
         const preview = document.getElementById('markdown-preview')!;
+        await window.renderMarkdown('# KaTeX font test', { context: 'app' });
         preview.innerHTML = '<div class="mermaid"><span class="katex">x</span></div>';
         const style = document.createElement('style');
         style.textContent = '@font-face { font-family: "KaTeX_Main"; src: url("flux-renderer://bundle/KaTeX_Main.woff2"); }';
@@ -825,6 +826,7 @@ describe('Round 22 Codex audit regressions (W22-01..W22-40)', () => {
 
     test('W22-22: fuzzy anchor repair indexes clone once in O(H + L) and leaves ambiguous variants unchanged', async () => {
         const preview = document.getElementById('markdown-preview')!;
+        await window.renderMarkdown('# Anchor repair test', { context: 'app' });
         const buildDoc = (count: number) => {
             const headings = Array.from({ length: count }, (_, i) => `<h2 id="sec-${i}">Sec ${i}</h2>`).join('');
             const ambig = '<h2 id="foo-bar">Foo Bar</h2><h2 id="Foo-Bar">Foo Bar 2</h2>';

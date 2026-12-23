@@ -95,7 +95,10 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
 
         if (idealScale < MIN_PRINT_READABLE_SCALE) {
             node.setAttribute('data-math-print-overflow', 'true');
-            const sourceText = originalMathSource(node) ?? originalDiagramSource(node)?.source;
+            // Resolve source directly on `node` or its enclosing registered Typst wrapper (W23-04).
+            const sourceText = originalMathSource(node)
+                ?? originalDiagramSource(node)?.source
+                ?? (node.parentElement ? originalDiagramSource(node.parentElement)?.source : undefined);
             if (sourceText && !isInline) {
                 const fallback = document.createElement('pre');
                 fallback.className = 'math-print-overflow-source';
@@ -127,8 +130,12 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
             if (text.length > 200 || !/[:：]$/.test(text) || heading.querySelector('mjx-container')) return;
         }
         const next = heading.nextElementSibling;
-        if (!next?.matches('div.flux-math-source, .block-copy-host, div.typst-math-block')) return;
-        if (next.classList.contains('block-copy-host') && !next.querySelector('div.flux-math-source')) return;
+        if (!next) return;
+        const isTypstWrapper = next.tagName === 'DIV' && !!next.querySelector(':scope > div.typst-math-block');
+        const isMathSibling = next.matches('div.flux-math-source, div.typst-math-block')
+            || (next.classList.contains('block-copy-host') && !!next.querySelector('div.flux-math-source'))
+            || isTypstWrapper;
+        if (!isMathSibling) return;
         const group = document.createElement('div');
         group.className = 'math-print-group';
         heading.before(group); group.append(heading, next); groups.push(group);

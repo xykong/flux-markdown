@@ -18,6 +18,9 @@ let cursor=-1;
 let restoring=false;
 let resyncing=false;
 let rendering=false;
+let renderDomCommitted=false;
+let committedScrollY=0;
+let committedScrollX=0;
 let renderAnchor: ReadingState | undefined;
 let renderStartZoomRev = 0;
 let renderStartHadQueuedZoom = false;
@@ -317,14 +320,27 @@ function isHistorySurfaceCommitted(): boolean {
     return true;
 }
 
-/** Marks the newly published DOM as the active committed reading surface (W22-08, W22-09). */
+/** Marks the newly published DOM as the active committed reading surface (W22-08, W22-09, W23-09). */
 export function commitReadingSurface(): void {
     committedDocumentId = documentId;
     committedLocalDocumentIdentity = localDocumentIdentity;
+    renderDomCommitted = true;
+    committedScrollY = window.scrollY;
+    committedScrollX = window.scrollX;
 }
 
 /** Records an explicit user-driven navigation so a late diagram completion does not undo it (W22-09). */
 export function markExplicitReadingNavigation(): void {
+    ++readingNavigationRevision;
+}
+
+/**
+ * Records deliberate viewport movement (native scroll, `scrollReadingSurface`, or Find jump)
+ * on the committed generation so late diagram completion does not snap back (W23-09).
+ */
+export function markCommittedViewportNavigation(): void {
+    if (restoring || resyncing) return;
+    if (rendering && !renderDomCommitted) return;
     ++readingNavigationRevision;
 }
 
@@ -368,6 +384,13 @@ window.addEventListener('scroll',()=>{
         expectedProgrammaticScroll = null;
         if (!matchesProgrammatic) {
             clearScheduledScrollFrames();
+            const helpOpen = !!document.querySelector('body > div#help-overlay[role="dialog"].help-overlay-visible');
+            const focusOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');
+            if (rendering && renderDomCommitted && !helpOpen && !focusOpen) {
+                if (Math.abs(window.scrollY - committedScrollY) > 1 || Math.abs(window.scrollX - committedScrollX) > 1) {
+                    ++readingNavigationRevision;
+                }
+            }
         }
     }
     clearTimeout(saveTimer);
@@ -409,6 +432,7 @@ export function beginReadingRender(
     documentId = nextId || '';
     localDocumentIdentity = nextLocalId;
     rendering = true;
+    renderDomCommitted = false;
     return options?.preserveScroll ? undefined : renderAnchor;
 }
 /** Clears local Back/Forward history, pending anchor, and navigation availability on surface reset (W13-12, W22-36). */
@@ -427,10 +451,12 @@ export function resetReadingHistory(): void {
     renderStartNavigationRev = readingNavigationRevision;
     cachedNativeNavigation = null;
     rendering = false;
+    renderDomCommitted = false;
     updateNavigation();
 }
 export function abortReadingRender(): void {
     rendering = false;
+    renderDomCommitted = false;
     committedDocumentId = '';
     committedLocalDocumentIdentity = '';
 }
@@ -441,6 +467,7 @@ export function finishReadingRender(saved?: ReadingState, preserved?: ReadingSta
     committedDocumentId = documentId;
     committedLocalDocumentIdentity = localDocumentIdentity;
     rendering = false;
+    renderDomCommitted = false;
     renderAnchor = undefined;
     renderStartHadQueuedZoom = false;
     // Detect ANY direct or queued zoom gesture issued after render entry — on BOTH first open
@@ -492,12 +519,13 @@ export function recordReadingJump(before: ReadingState, after: ReadingState): vo
     if(cursor<0){history=[before];cursor=0;}else history[cursor]=before;
     history.splice(cursor+1);history.push(after);if(history.length>100)history.shift();cursor=history.length-1;updateNavigation();
 }
-export function jumpToReadingTarget(target: Element): boolean {
+export function jumpToReadingTarget(target: Element, beforeOverride?: ReadingState): boolean {
     if(!isHistorySurfaceCommitted())return false;
-    revealCollapsedAncestors(target,{focus:false});
     const root=shellElementById('markdown-preview');
+    // Capture the origin on the committed layout BEFORE expanding collapsed ancestors above the viewport (W23-25).
+    const before=beforeOverride ?? captureReadingState();
+    revealCollapsedAncestors(target,{focus:false});
     if(!isElementVisibleInLayout(target, root))return false;
-    const before=captureReadingState();
     const list=blocks();
     let block:Element=target;
     if(!root?.classList.contains('source-mode')){
@@ -510,16 +538,18 @@ export function jumpToReadingTarget(target: Element): boolean {
     const after:ReadingState={id:block.id,hash:fingerprint(block as HTMLElement),index:Math.max(0,list.indexOf(block as HTMLElement)),top:readingRect(block).top-delta,scrollY:Math.max(0,window.scrollY+delta),zoom,mode:root?.classList.contains('source-mode')?'source':'preview'};
     if(Number.isInteger(parsedLine) && parsedLine>0)after.sourceLine=parsedLine;
     const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    target.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});
+    if(typeof target.scrollIntoView==='function'){
+        target.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});
+    }
     ++readingNavigationRevision;
     recordReadingJump(before,after);
     return true;
 }
-export function jumpToReadingTop(): boolean {
+export function jumpToReadingTop(beforeOverride?: ReadingState): boolean {
     if(!isHistorySurfaceCommitted())return false;
     const root=shellElementById('markdown-preview');
     const list=blocks();
-    const before=captureReadingState();
+    const before=beforeOverride ?? captureReadingState();
     const first=list[0];
     const parsedLine=Number(first?.getAttribute('data-source-line') || '');
     const after:ReadingState={

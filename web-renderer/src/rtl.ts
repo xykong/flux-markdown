@@ -46,56 +46,97 @@ function isAuthorVisibilityHidden(el: Element | null, boundary?: Element | null)
     return false;
 }
 
-function isAuthorHiddenElement(el: Element): boolean {
-    if (isAuthorDisplayOrAttrHidden(el)) return true;
-    const style = (el as HTMLElement).style;
-    const visibility = style?.visibility?.trim().toLowerCase();
-    if (visibility === 'hidden' || visibility === 'collapse') return true;
-    return false;
+interface HtmlScopeEntry {
+    tag: string;
+    hardHidden: boolean;
+    visibility: 'inherit' | 'hidden' | 'visible';
 }
 
-function isAuthorHiddenInlineOpenTag(rawTag: string): boolean {
+function inspectHtmlOpenTag(rawTag: string, tagName: string): { hardHidden: boolean; visibility: 'inherit' | 'hidden' | 'visible' } {
+    if (NON_PROSE_HTML_TAGS.has(tagName)) {
+        return { hardHidden: true, visibility: 'inherit' };
+    }
     if (typeof document !== 'undefined') {
         const tpl = document.createElement('template');
         tpl.innerHTML = rawTag;
         const el = tpl.content.firstElementChild;
-        if (el) return isAuthorHiddenElement(el);
+        if (el) {
+            const hardHidden = isAuthorDisplayOrAttrHidden(el);
+            const vis = (el as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
+            const visibility: 'inherit' | 'hidden' | 'visible' =
+                vis === 'visible' ? 'visible' : (vis === 'hidden' || vis === 'collapse') ? 'hidden' : 'inherit';
+            return { hardHidden, visibility };
+        }
     }
-    if (/\bhidden(?=\s|=|\/|>)/i.test(rawTag)) return true;
+    const hasHiddenAttr = /\bhidden(?=\s|=|\/|>)/i.test(rawTag);
     const styleMatch = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(rawTag);
     const styleText = styleMatch ? (styleMatch[1] ?? styleMatch[2] ?? '') : '';
-    return /(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse))\s*(?:!important)?\s*(?:;|$)/i.test(styleText);
+    const hasDisplayNone = /(?:^|;)\s*display\s*:\s*none\s*(?:!important)?\s*(?:;|$)/i.test(styleText);
+    const visMatches = Array.from(styleText.matchAll(/(?:^|;)\s*visibility\s*:\s*(visible|hidden|collapse)\s*(?:!important)?\s*(?=;|$)/gi));
+    const lastVis = visMatches.length ? visMatches[visMatches.length - 1][1].toLowerCase() : '';
+    const visibility: 'inherit' | 'hidden' | 'visible' =
+        lastVis === 'visible' ? 'visible' : (lastVis === 'hidden' || lastVis === 'collapse') ? 'hidden' : 'inherit';
+    return { hardHidden: hasHiddenAttr || hasDisplayNone, visibility };
 }
 
-function extractVisibleTextFromHtmlSnippet(html: string): string {
+function isScopeStackVisible(
+    blockStack: readonly HtmlScopeEntry[],
+    inlineStack: readonly HtmlScopeEntry[] = []
+): boolean {
+    for (let i = 0; i < blockStack.length; i++) {
+        if (blockStack[i].hardHidden) return false;
+    }
+    for (let i = 0; i < inlineStack.length; i++) {
+        if (inlineStack[i].hardHidden) return false;
+    }
+    // Mirror DOM `isAuthorVisibilityHidden`: nearer explicit `visibility: visible` overrides
+    // ancestor `visibility: hidden`/`collapse`, while `display: none`/`hidden` cannot be overridden (W23-17).
+    for (let i = inlineStack.length - 1; i >= 0; i--) {
+        if (inlineStack[i].visibility === 'visible') return true;
+        if (inlineStack[i].visibility === 'hidden') return false;
+    }
+    for (let i = blockStack.length - 1; i >= 0; i--) {
+        if (blockStack[i].visibility === 'visible') return true;
+        if (blockStack[i].visibility === 'hidden') return false;
+    }
+    return true;
+}
+
+function extractVisibleTextFromHtmlSnippet(html: string, inheritedVisibilityHidden = false): string {
     if (!html || !html.trim()) return '';
     if (typeof document !== 'undefined') {
         const tpl = document.createElement('template');
         tpl.innerHTML = html;
         const parts: string[] = [];
-        const walk = (node: Node) => {
+        const walk = (node: Node, visHidden: boolean) => {
             if (node.nodeType === Node.TEXT_NODE) {
-                if (node.nodeValue) parts.push(node.nodeValue);
+                if (!visHidden && node.nodeValue) parts.push(node.nodeValue);
                 return;
             }
             if (node.nodeType === Node.ELEMENT_NODE) {
                 const el = node as Element;
                 const tag = el.tagName.toLowerCase();
                 if (NON_PROSE_HTML_TAGS.has(tag)) return;
-                if (isAuthorHiddenElement(el)) return;
+                if (isAuthorDisplayOrAttrHidden(el)) return;
+                const inlineVis = (el as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
+                const nextVisHidden = inlineVis === 'visible'
+                    ? false
+                    : (inlineVis === 'hidden' || inlineVis === 'collapse') ? true : visHidden;
                 // Count raw HTML <img alt="..."> identically to Markdown ![alt] and mounted DOM (W19-08).
                 if (tag === 'img') {
-                    const alt = el.getAttribute('alt');
-                    if (alt) parts.push(alt);
+                    if (!nextVisHidden) {
+                        const alt = el.getAttribute('alt');
+                        if (alt) parts.push(alt);
+                    }
                     return;
                 }
-                for (const child of Array.from(el.childNodes)) walk(child);
+                for (const child of Array.from(el.childNodes)) walk(child, nextVisHidden);
             }
         };
-        for (const child of Array.from(tpl.content.childNodes)) walk(child);
+        for (const child of Array.from(tpl.content.childNodes)) walk(child, inheritedVisibilityHidden);
         return parts.join(' ');
     }
-    return html.replace(/<[^>]+>/g, ' ');
+    return inheritedVisibilityHidden ? '' : html.replace(/<[^>]+>/g, ' ');
 }
 
 function decodeHtmlFragmentText(rawText: string): string {
@@ -109,16 +150,16 @@ function decodeHtmlFragmentText(rawText: string): string {
 }
 
 /**
- * Processes an `html_block` token while maintaining cross-block suppressed-tag scope so a
- * hidden or non-prose HTML container split across blank lines (`<div hidden>\n\n...\n\n</div>`)
- * hides intervening Markdown blocks identically to the mounted DOM walker (W22-07).
+ * Processes an `html_block` token while maintaining cross-block scope for both hard exclusions
+ * (`display:none`, `[hidden]`, non-prose tags) and overridable `visibility` so split containers
+ * match the mounted DOM walker identically (W22-07, W23-17).
  */
-function processHtmlBlockWithScope(html: string, suppressedBlockTags: string[], parts: string[]): void {
+function processHtmlBlockWithScope(html: string, blockStack: HtmlScopeEntry[], parts: string[]): void {
     const tokenRe = /<!--[\s\S]*?-->|<\/?\s*[a-z][a-z0-9-]*(?:\s[^<>]*)?\/?>/gi;
     let lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = tokenRe.exec(html)) !== null) {
-        if (match.index > lastIndex && suppressedBlockTags.length === 0) {
+        if (match.index > lastIndex && isScopeStackVisible(blockStack)) {
             const textChunk = decodeHtmlFragmentText(html.slice(lastIndex, match.index));
             if (textChunk.trim()) parts.push(textChunk);
         }
@@ -128,9 +169,9 @@ function processHtmlBlockWithScope(html: string, suppressedBlockTags: string[], 
         const closeMatch = /^<\s*\/\s*([a-z][a-z0-9-]*)\s*>$/i.exec(rawTag);
         if (closeMatch) {
             const tag = closeMatch[1].toLowerCase();
-            for (let i = suppressedBlockTags.length - 1; i >= 0; i--) {
-                if (suppressedBlockTags[i] === tag) {
-                    suppressedBlockTags.splice(i);
+            for (let i = blockStack.length - 1; i >= 0; i--) {
+                if (blockStack[i].tag === tag) {
+                    blockStack.splice(i);
                     break;
                 }
             }
@@ -140,22 +181,22 @@ function processHtmlBlockWithScope(html: string, suppressedBlockTags: string[], 
         if (!openMatch) continue;
         const tag = openMatch[1].toLowerCase();
         const selfClosing = /\/\s*>$/.test(rawTag);
+        const info = inspectHtmlOpenTag(rawTag, tag);
         if (VOID_HTML_TAGS.has(tag) || selfClosing) {
-            if (suppressedBlockTags.length === 0 && tag === 'img' && !isAuthorHiddenInlineOpenTag(rawTag)) {
-                const altText = extractVisibleTextFromHtmlSnippet(rawTag);
-                if (altText.trim()) parts.push(altText);
+            if (tag === 'img' && !info.hardHidden) {
+                const imgStack = info.visibility === 'inherit'
+                    ? blockStack
+                    : [...blockStack, { tag, hardHidden: false, visibility: info.visibility }];
+                if (isScopeStackVisible(imgStack)) {
+                    const altText = extractVisibleTextFromHtmlSnippet(rawTag, false);
+                    if (altText.trim()) parts.push(altText);
+                }
             }
             continue;
         }
-        if (
-            NON_PROSE_HTML_TAGS.has(tag) ||
-            isAuthorHiddenInlineOpenTag(rawTag) ||
-            (suppressedBlockTags.length > 0 && suppressedBlockTags[suppressedBlockTags.length - 1] === tag)
-        ) {
-            suppressedBlockTags.push(tag);
-        }
+        blockStack.push({ tag, hardHidden: info.hardHidden, visibility: info.visibility });
     }
-    if (lastIndex < html.length && suppressedBlockTags.length === 0) {
+    if (lastIndex < html.length && isScopeStackVisible(blockStack)) {
         const tailText = decodeHtmlFragmentText(html.slice(lastIndex));
         if (tailText.trim()) parts.push(tailText);
     }
@@ -164,23 +205,24 @@ function processHtmlBlockWithScope(html: string, suppressedBlockTags: string[], 
 /**
  * Extracts visible prose from parsed markdown-it tokens (keeping link labels and image alt text,
  * excluding hidden link/image destinations, Markdown syntax, code blocks/spans, math, and
- * author-hidden HTML subtrees — including split multi-block HTML containers — W16-11, W21-12, W22-07).
+ * author-hidden HTML subtrees — including split multi-block HTML containers and overridable
+ * `visibility:hidden` -> `visibility:visible` overrides — W16-11, W21-12, W22-07, W23-17).
  */
 export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: string; content?: string; children?: ReadonlyArray<any> | null }>): string {
     const parts: string[] = [];
-    const suppressedBlockTags: string[] = [];
+    const blockStack: HtmlScopeEntry[] = [];
     const visitInline = (children: ReadonlyArray<any> | null | undefined) => {
         if (!Array.isArray(children)) return;
-        const suppressedTags: string[] = [];
-        const isSuppressed = () => suppressedBlockTags.length > 0 || suppressedTags.length > 0;
+        const inlineStack: HtmlScopeEntry[] = [];
+        const isVisible = () => isScopeStackVisible(blockStack, inlineStack);
         for (const child of children) {
             if (!child) continue;
             switch (child.type) {
                 case 'text':
-                    if (!isSuppressed() && child.content) parts.push(child.content);
+                    if (isVisible() && child.content) parts.push(child.content);
                     break;
                 case 'image':
-                    if (!isSuppressed()) {
+                    if (isVisible()) {
                         if (Array.isArray(child.children) && child.children.length > 0) {
                             visitInline(child.children);
                         } else if (child.content) {
@@ -194,39 +236,49 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
                     const closeMatch = /^<\s*\/\s*([a-z][a-z0-9-]*)\s*>$/i.exec(raw);
                     if (openMatch && !/\/\s*>$/.test(raw)) {
                         const tag = openMatch[1].toLowerCase();
+                        const info = inspectHtmlOpenTag(raw, tag);
                         if (VOID_HTML_TAGS.has(tag)) {
-                            if (!isSuppressed() && tag === 'img') {
-                                const visible = extractVisibleTextFromHtmlSnippet(raw);
-                                if (visible.trim()) parts.push(visible);
+                            if (tag === 'img' && !info.hardHidden) {
+                                const imgInline = info.visibility === 'inherit'
+                                    ? inlineStack
+                                    : [...inlineStack, { tag, hardHidden: false, visibility: info.visibility }];
+                                if (isScopeStackVisible(blockStack, imgInline)) {
+                                    const visible = extractVisibleTextFromHtmlSnippet(raw, false);
+                                    if (visible.trim()) parts.push(visible);
+                                }
                             }
-                        } else if (
-                            NON_PROSE_HTML_TAGS.has(tag) ||
-                            isAuthorHiddenInlineOpenTag(raw) ||
-                            (suppressedTags.length > 0 && suppressedTags[suppressedTags.length - 1] === tag)
-                        ) {
-                            suppressedTags.push(tag);
+                        } else {
+                            inlineStack.push({ tag, hardHidden: info.hardHidden, visibility: info.visibility });
                         }
                     } else if (closeMatch) {
                         const tag = closeMatch[1].toLowerCase();
                         let matchedInline = false;
-                        for (let i = suppressedTags.length - 1; i >= 0; i--) {
-                            if (suppressedTags[i] === tag) {
-                                suppressedTags.splice(i);
+                        for (let i = inlineStack.length - 1; i >= 0; i--) {
+                            if (inlineStack[i].tag === tag) {
+                                inlineStack.splice(i);
                                 matchedInline = true;
                                 break;
                             }
                         }
                         if (!matchedInline) {
-                            for (let i = suppressedBlockTags.length - 1; i >= 0; i--) {
-                                if (suppressedBlockTags[i] === tag) {
-                                    suppressedBlockTags.splice(i);
+                            for (let i = blockStack.length - 1; i >= 0; i--) {
+                                if (blockStack[i].tag === tag) {
+                                    blockStack.splice(i);
                                     break;
                                 }
                             }
                         }
-                    } else if (!isSuppressed() && /^<\s*img\b/i.test(raw)) {
-                        const visible = extractVisibleTextFromHtmlSnippet(raw);
-                        if (visible.trim()) parts.push(visible);
+                    } else if (/^<\s*img\b/i.test(raw)) {
+                        const info = inspectHtmlOpenTag(raw, 'img');
+                        if (!info.hardHidden) {
+                            const imgInline = info.visibility === 'inherit'
+                                ? inlineStack
+                                : [...inlineStack, { tag: 'img', hardHidden: false, visibility: info.visibility }];
+                            if (isScopeStackVisible(blockStack, imgInline)) {
+                                const visible = extractVisibleTextFromHtmlSnippet(raw, false);
+                                if (visible.trim()) parts.push(visible);
+                            }
+                        }
                     }
                     break;
                 }
@@ -235,7 +287,7 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
                 case 'flux_math_block':
                     break;
                 default:
-                    if (!isSuppressed() && Array.isArray(child.children) && child.children.length > 0) {
+                    if (isVisible() && Array.isArray(child.children) && child.children.length > 0) {
                         visitInline(child.children);
                     }
                     break;
@@ -246,7 +298,7 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
         if (token.type === 'inline') {
             visitInline(token.children);
         } else if (token.type === 'html_block' && token.content) {
-            processHtmlBlockWithScope(token.content, suppressedBlockTags, parts);
+            processHtmlBlockWithScope(token.content, blockStack, parts);
         }
     }
     return parts.join(' ');

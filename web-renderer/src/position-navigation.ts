@@ -1,9 +1,19 @@
 export interface DocumentPosition { line?: number; anchor?: string }
 
-export function findSourceLineTarget(root: HTMLElement, line: number): HTMLElement | null {
+export interface SourceLineLookupOptions {
+    /** When progressive slices are still pending, suppress out-of-window nearest-line fallback (W23-08). */
+    progressiveDirection?: 'none' | 'append' | 'prepend';
+}
+
+export function findSourceLineTarget(
+    root: HTMLElement,
+    line: number,
+    options?: SourceLineLookupOptions
+): HTMLElement | null {
     if (!Number.isSafeInteger(line) || line < 1) return null;
     const nodes = Array.from(root.querySelectorAll<HTMLElement>('[data-source-line]'))
         .filter(node => Number.isFinite(Number(node.dataset.sourceLine)));
+    if (nodes.length === 0) return null;
     const covering = nodes.filter(node => {
         const start = Number(node.dataset.sourceLine);
         return start <= line && Number(node.dataset.sourceLineEnd || start) >= line;
@@ -14,7 +24,19 @@ export function findSourceLineTarget(root: HTMLElement, line: number): HTMLEleme
         return range(a) - range(b) || (a.contains(b) ? 1 : b.contains(a) ? -1 : 0);
     });
     if (covering.length) return covering[0];
+    const progressive = options?.progressiveDirection ?? 'none';
     const following = nodes.filter(node => Number(node.dataset.sourceLine) > line)
         .sort((a,b) => Number(a.dataset.sourceLine) - Number(b.dataset.sourceLine));
+    if (progressive === 'append') {
+        // Later slices have not mounted yet: accept only a following block proving `line` lies
+        // inside a blank gap within the already-mounted prefix; never clamp to the last early block.
+        return following[0] || null;
+    }
+    if (progressive === 'prepend') {
+        // Earlier slices have not mounted yet: accept only if a mounted block already precedes `line`.
+        const hasPreceding = nodes.some(node => Number(node.dataset.sourceLine) <= line);
+        if (!hasPreceding) return null;
+        return following[0] || nodes.sort((a,b) => Number(b.dataset.sourceLine) - Number(a.dataset.sourceLine))[0] || null;
+    }
     return following[0] || nodes.sort((a,b) => Number(b.dataset.sourceLine) - Number(a.dataset.sourceLine))[0] || null;
 }

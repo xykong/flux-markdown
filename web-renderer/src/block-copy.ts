@@ -68,31 +68,59 @@ export function soleCodeChild(pre: Element): HTMLElement | null {
     return codeEl;
 }
 
-function readPreNode(node: Node, boundary: Element): string {
+function readPreNode(node: Node, boundary: Element, inheritedVisHidden: boolean): string {
     if (node.nodeType === Node.TEXT_NODE) {
-        if (isCopyVisibilityHidden(node.parentElement, boundary)) return '';
-        return node.textContent || '';
+        return inheritedVisHidden ? '' : (node.textContent || '');
     }
-    if (!(node instanceof Element) || isCopySubtreeExcluded(node, boundary)) return '';
+    if (!(node instanceof Element)) return '';
+    let visHidden = inheritedVisHidden;
+    if (node !== boundary) {
+        if (node.matches(ignored) || isRendererOwned(node, 'ui-control') || isRendererOwned(node, 'diff-marker')) return '';
+        const inlineDisplay = (node as HTMLElement).style?.display?.trim().toLowerCase() || '';
+        if (inlineDisplay === 'none') return '';
+        const inlineVis = (node as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
+        const computed = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null;
+        if (computed && computed.display === 'none') return '';
+        if (inlineVis === 'visible') {
+            visHidden = false;
+        } else if (inlineVis === 'hidden' || inlineVis === 'collapse') {
+            visHidden = true;
+        } else {
+            const computedVis = computed?.visibility?.trim().toLowerCase() || '';
+            if (computedVis === 'hidden' || computedVis === 'collapse') visHidden = true;
+            else if (computedVis === 'visible') visHidden = false;
+        }
+    }
     if (node.tagName === 'BR') {
-        return isCopyVisibilityHidden(node, boundary) ? '' : '\n';
+        return visHidden ? '' : '\n';
     }
     let text = '';
     for (const child of Array.from(node.childNodes)) {
-        text += readPreNode(child, boundary);
+        text += readPreNode(child, boundary, visHidden);
     }
     return text;
 }
 
-function readPreText(pre: Element): string {
+function readPreText(pre: Element, boundary: Element = pre): string {
+    const initialHidden = pre !== boundary && isCopyVisibilityHidden(pre, boundary);
     const sole = soleCodeChild(pre);
-    if (sole) return readPreNode(sole, sole);
+    // Keep `boundary` (`pre` or outer copy root) so hidden CSS/visibility on `sole` or
+    // enclosing containers is always enforced with at most one style read per element (W23-13).
+    if (sole) return readPreNode(sole, boundary, initialHidden);
     let text = '';
     for (const child of Array.from(pre.childNodes)) {
-        if (child instanceof Element && isCopySubtreeExcluded(child, pre)) continue;
-        text += readPreNode(child, pre);
+        text += readPreNode(child, boundary, initialHidden);
     }
     return text;
+}
+
+function isAncestorExcludedWithin(node: Element, stopExclusive: Element, boundary: Element): boolean {
+    let cur: Element | null = node;
+    while (cur && cur !== stopExclusive) {
+        if (isCopySubtreeExcluded(cur, boundary)) return true;
+        cur = cur.parentElement;
+    }
+    return false;
 }
 
 /** Direct rows owned by `table`, excluding rows belonging to nested descendant tables (W9-08). */
@@ -132,7 +160,7 @@ export function blockPlainText(element: Element): string {
         // so copying a diagram-containing blockquote never drops it or sends an empty string (W14-08).
         const diagram = originalDiagramSource(node);
         if (diagram !== undefined) return isCopyVisibilityHidden(node, element) ? '' : diagram.source;
-        if (node.tagName === 'PRE') return isCopyVisibilityHidden(node, element) ? readPreText(node) : (snapshots.get(node) ?? readPreText(node));
+        if (node.tagName === 'PRE') return isCopyVisibilityHidden(node, element) ? readPreText(node, element) : (snapshots.get(node) ?? readPreText(node, element));
         if (node.tagName === 'IMG') return isCopyVisibilityHidden(node, element) ? '' : (node.getAttribute('alt') || '');
         if (node.tagName === 'INPUT' && (node as HTMLInputElement).type === 'checkbox') {
             if (isCopyVisibilityHidden(node, element)) return '';
@@ -144,14 +172,33 @@ export function blockPlainText(element: Element): string {
         if (node.tagName === 'BR') return isCopyVisibilityHidden(node, element) ? '' : '\n';
         if (node.tagName === 'UL' || node.tagName === 'OL') return Array.from(node.children).map(read).filter(Boolean).join('\n');
         if (node.tagName === 'TABLE') {
-            return directTableRows(node).map(row =>
-                Array.from(row.children).map(cell => read(cell)).join('\t')
-            ).join('\n');
+            const visibleRows: string[] = [];
+            for (const row of directTableRows(node)) {
+                // Exclude rows whose `<tr>` or `<thead>`/`<tbody>`/`<tfoot>` ancestor is hidden/display:none (W23-13).
+                if (isAncestorExcludedWithin(row, node, element)) continue;
+                const cells = Array.from(row.children).filter(cell => !isCopySubtreeExcluded(cell, element));
+                const cellTexts = cells.map(cell => read(cell));
+                if (isCopyVisibilityHidden(row, element) && cellTexts.every(t => t.length === 0)) continue;
+                visibleRows.push(cellTexts.join('\t'));
+            }
+            return visibleRows.join('\n');
         }
         if (node.tagName === 'THEAD' || node.tagName === 'TBODY' || node.tagName === 'TFOOT') {
-            return Array.from(node.children).map(read).filter(Boolean).join('\n');
+            const visibleRows: string[] = [];
+            for (const row of Array.from(node.children)) {
+                if (isCopySubtreeExcluded(row, element)) continue;
+                const text = read(row);
+                if (isCopyVisibilityHidden(row, element) && text.length === 0) continue;
+                if (text) visibleRows.push(text);
+            }
+            return visibleRows.join('\n');
         }
-        if (node.tagName === 'TR') return Array.from(node.children).map(read).join('\t');
+        if (node.tagName === 'TR') {
+            const cells = Array.from(node.children).filter(cell => !isCopySubtreeExcluded(cell, element));
+            const cellTexts = cells.map(cell => read(cell));
+            if (isCopyVisibilityHidden(node, element) && cellTexts.every(t => t.length === 0)) return '';
+            return cellTexts.join('\t');
+        }
         let result = '', previousBlock = false, previousWasBR = false, pendingInlineSeparator = false;
         for (const child of Array.from(node.childNodes)) {
             const isBlock = child instanceof Element && blocks.has(child.tagName);
