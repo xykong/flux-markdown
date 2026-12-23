@@ -195,6 +195,11 @@ export function applyPinchZoom(base: number, delta: number, point: ZoomPoint): n
 
 export function requestPinchZoom(base: number, delta: number, point: ZoomPoint): number | null {
     const next = preparePinch(base, delta, point);
+    // Advance manual zoom revision at enqueue time for document-targeting pinches so a completing
+    // same-document render preserves the pending pinch frame instead of snapping back (W17-09).
+    if (next.level !== null) {
+        ++readingZoomRevision;
+    }
     queueZoom(next.level !== null
         ? { kind: 'document', level: next.level, run: next.apply }
         : { kind: 'diagram', run: next.apply });

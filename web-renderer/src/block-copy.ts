@@ -94,6 +94,12 @@ export function blockPlainText(element: Element): string {
         if (diagram !== undefined) return diagram.source;
         if (node.tagName === 'PRE') return snapshots.get(node) ?? readPreText(node);
         if (node.tagName === 'IMG') return node.getAttribute('alt') || '';
+        if (node.tagName === 'INPUT' && (node as HTMLInputElement).type === 'checkbox') {
+            if (node.classList.contains('task-list-item-checkbox') || node.closest('li.task-list-item')) {
+                return (node as HTMLInputElement).checked ? '[x]' : '[ ]';
+            }
+            return '';
+        }
         if (node.tagName === 'BR') return '\n';
         if (node.tagName === 'UL' || node.tagName === 'OL') return Array.from(node.children).map(read).join('\n');
         if (node.tagName === 'TABLE') {
@@ -136,6 +142,10 @@ export function blockPlainText(element: Element): string {
                 previousWasBR = false;
                 continue;
             }
+            const isCheckbox = child instanceof Element
+                && child.tagName === 'INPUT'
+                && (child as HTMLInputElement).type === 'checkbox'
+                && (child.classList.contains('task-list-item-checkbox') || !!child.closest('li.task-list-item'));
             const text = read(child);
             if (!text) continue;
             if (isBlock || previousBlock) {
@@ -146,6 +156,7 @@ export function blockPlainText(element: Element): string {
                 pendingInlineSeparator = false;
             }
             result += text;
+            if (isCheckbox) pendingInlineSeparator = true;
             previousBlock = isBlock;
             previousWasBR = isBR;
         }

@@ -615,6 +615,18 @@ function buildCleanPreviewClone(
         });
     }
 
+    // Protect a direct leading LF/CR text node immediately inside raw `<pre>` elements so HTML5
+    // re-parsing of exported standalone HTML never strips the first blank line (W17-10).
+    // Leaves `<pre><code>` untouched because its `firstChild` is a `CODE` element, not a text node.
+    clone.querySelectorAll('pre').forEach(pre => {
+        const first = pre.firstChild;
+        if (first && first.nodeType === Node.TEXT_NODE && /^(?:\r?\n|\r)/.test(first.nodeValue || '')) {
+            const wrapper = document.createElement('span');
+            pre.insertBefore(wrapper, first);
+            wrapper.appendChild(first);
+        }
+    });
+
     return { innerHTML: clone.innerHTML, slots };
 }
 

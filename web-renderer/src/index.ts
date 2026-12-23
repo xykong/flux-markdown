@@ -416,6 +416,52 @@ function resolveSourceSelectionPoint(root: HTMLElement, rows: HTMLElement[], anc
     return { node: row, offset: 0 };
 }
 
+let isMutatingForPrint = false;
+let userChangedSelectionDuringPrint = false;
+interface PrintSelectionFingerprint {
+    anchorNode: Node | null;
+    anchorOffset: number;
+    focusNode: Node | null;
+    focusOffset: number;
+    isCollapsed: boolean;
+    rangeCount: number;
+}
+let postBeforePrintSelection: PrintSelectionFingerprint | null = null;
+
+function captureSelectionFingerprint(): PrintSelectionFingerprint | null {
+    const sel = window.getSelection();
+    if (!sel) return null;
+    return {
+        anchorNode: sel.anchorNode,
+        anchorOffset: sel.anchorOffset,
+        focusNode: sel.focusNode,
+        focusOffset: sel.focusOffset,
+        isCollapsed: sel.isCollapsed,
+        rangeCount: sel.rangeCount,
+    };
+}
+
+function sameSelectionFingerprint(a: PrintSelectionFingerprint | null, b: PrintSelectionFingerprint | null): boolean {
+    if (!a || !b) return a === b;
+    return a.anchorNode === b.anchorNode
+        && a.anchorOffset === b.anchorOffset
+        && a.focusNode === b.focusNode
+        && a.focusOffset === b.focusOffset
+        && a.isCollapsed === b.isCollapsed
+        && a.rangeCount === b.rangeCount;
+}
+
+document.addEventListener('selectionchange', () => {
+    if (isPrintingActive && !isMutatingForPrint) {
+        const current = captureSelectionFingerprint();
+        // Ignore asynchronous `selectionchange` events emitted by `beforeprint`'s own DOM mutations
+        // (matching `postBeforePrintSelection`) while honoring genuine new user selections (W14-11, W17-08).
+        if (!sameSelectionFingerprint(current, postBeforePrintSelection)) {
+            userChangedSelectionDuringPrint = true;
+        }
+    }
+});
+
 function discardStalePrintRestores(): void {
     restoreMathPrint = undefined;
     restoreSourcePrint = undefined;
@@ -424,10 +470,15 @@ function discardStalePrintRestores(): void {
     restoreSelectionPrint = undefined;
     restoreFocusPrint = undefined;
     isPrintingActive = false;
+    isMutatingForPrint = false;
+    userChangedSelectionDuringPrint = false;
+    postBeforePrintSelection = null;
     pendingClearDiffDuringPrint = false;
 }
 
 window.addEventListener('beforeprint', () => {
+    isMutatingForPrint = true;
+    try {
     restoreMathPrint?.();
     restoreSourcePrint?.();
     restoreDiffPrint?.();
@@ -441,6 +492,7 @@ window.addEventListener('beforeprint', () => {
     const printGen = renderGeneration;
     const printEpoch = feedbackEpoch;
     isPrintingActive = true;
+    userChangedSelectionDuringPrint = false;
     pendingClearDiffDuringPrint = false;
     activePrintGen = printGen;
     activePrintEpoch = printEpoch;
@@ -473,9 +525,9 @@ window.addEventListener('beforeprint', () => {
                     const focusOff = capturePreSelectionOffset(pre, sel.focusNode, sel.focusOffset);
                     if (anchorOff !== null && focusOff !== null && anchorOff !== focusOff) {
                         restoreSelectionPrint = () => {
-                            if (!isSamePrintDoc()) return;
+                            if (!isSamePrintDoc() || userChangedSelectionDuringPrint) return;
                             const liveSel = window.getSelection();
-                            if (!liveSel || (!liveSel.isCollapsed && liveSel.rangeCount > 0)) return;
+                            if (!liveSel) return;
                             const livePre = root.querySelector<HTMLElement>('pre');
                             if (!livePre) return;
                             applyRestoredSelection(
@@ -490,9 +542,9 @@ window.addEventListener('beforeprint', () => {
                 const captured = captureMarkdownSourceSelectionAnchors(root, sel);
                 if (captured) {
                     restoreSelectionPrint = () => {
-                        if (!isSamePrintDoc()) return;
+                        if (!isSamePrintDoc() || userChangedSelectionDuringPrint) return;
                         const liveSel = window.getSelection();
-                        if (!liveSel || (!liveSel.isCollapsed && liveSel.rangeCount > 0)) return;
+                        if (!liveSel) return;
                         const liveRows = survivingSourceRows(root);
                         const startPt = resolveSourceSelectionPoint(root, liveRows, captured.anchor);
                         const endPt = resolveSourceSelectionPoint(root, liveRows, captured.focus);
@@ -504,9 +556,10 @@ window.addEventListener('beforeprint', () => {
         }
     }
 
-    // Capture preview selection endpoints & direction BEFORE search highlights are temporarily
-    // cleared for print so returning from print restores selections inside Find highlights (W16-10).
-    if (!root.classList.contains('source-mode') && searchUI?.isSearchVisible()) {
+    // Capture preview selection endpoints & direction BEFORE either Find highlight stripping OR
+    // prepareMathPrint() heading grouping mutates the DOM, restoring them on afterprint unless the
+    // user actively changed selection during print (W16-10, W17-08).
+    if (!root.classList.contains('source-mode')) {
         const sel = window.getSelection();
         if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.anchorNode && sel.focusNode) {
             if (root.contains(sel.anchorNode) && root.contains(sel.focusNode)) {
@@ -527,9 +580,9 @@ window.addEventListener('beforeprint', () => {
                 const focusPt = capturePreviewPoint(sel.focusNode, sel.focusOffset);
                 if (anchorPt && focusPt && (anchorPt.blockIdx !== focusPt.blockIdx || anchorPt.charOffset !== focusPt.charOffset)) {
                     restoreSelectionPrint = () => {
-                        if (!isSamePrintDoc()) return;
+                        if (!isSamePrintDoc() || userChangedSelectionDuringPrint) return;
                         const liveSel = window.getSelection();
-                        if (!liveSel || (!liveSel.isCollapsed && liveSel.rangeCount > 0)) return;
+                        if (!liveSel) return;
                         const liveBlocks = Array.from(root.children).filter((el): el is HTMLElement => el instanceof HTMLElement);
                         const startBlock = liveBlocks[anchorPt.blockIdx];
                         const endBlock = liveBlocks[focusPt.blockIdx];
@@ -612,24 +665,35 @@ window.addEventListener('beforeprint', () => {
         if (!isSamePrintDoc()) return;
         undoMath();
     };
+    } finally {
+        postBeforePrintSelection = isPrintingActive ? captureSelectionFingerprint() : null;
+        isMutatingForPrint = false;
+    }
 });
 window.addEventListener('afterprint', () => {
-    const applyPendingClear = pendingClearDiffDuringPrint
-        && isPrintingActive
-        && renderGeneration === activePrintGen
-        && feedbackEpoch === activePrintEpoch;
-    restoreMathPrint?.(); restoreMathPrint = undefined;
-    restoreSourcePrint?.(); restoreSourcePrint = undefined;
-    restoreDiffPrint?.(); restoreDiffPrint = undefined;
-    isPrintingActive = false;
-    pendingClearDiffDuringPrint = false;
-    if (applyPendingClear) {
-        const root = shellElementById('markdown-preview');
-        if (root) clearOwnedDiffMarks(root);
+    isMutatingForPrint = true;
+    try {
+        const applyPendingClear = pendingClearDiffDuringPrint
+            && isPrintingActive
+            && renderGeneration === activePrintGen
+            && feedbackEpoch === activePrintEpoch;
+        restoreMathPrint?.(); restoreMathPrint = undefined;
+        restoreSourcePrint?.(); restoreSourcePrint = undefined;
+        restoreDiffPrint?.(); restoreDiffPrint = undefined;
+        isPrintingActive = false;
+        pendingClearDiffDuringPrint = false;
+        if (applyPendingClear) {
+            const root = shellElementById('markdown-preview');
+            if (root) clearOwnedDiffMarks(root);
+        }
+        restoreSearchPrint?.(); restoreSearchPrint = undefined;
+        restoreFocusPrint?.(); restoreFocusPrint = undefined;
+        restoreSelectionPrint?.(); restoreSelectionPrint = undefined;
+        userChangedSelectionDuringPrint = false;
+        postBeforePrintSelection = null;
+    } finally {
+        isMutatingForPrint = false;
     }
-    restoreSearchPrint?.(); restoreSearchPrint = undefined;
-    restoreFocusPrint?.(); restoreFocusPrint = undefined;
-    restoreSelectionPrint?.(); restoreSelectionPrint = undefined;
 });
 
 function logToSwift(message: string): void {
@@ -855,6 +919,9 @@ function buildMd(enableTypst = true, typstSources?: Map<string, string>): Markdo
             if (token.type !== 'heading_open') continue;
             const rawSlug = token.attrGet('id');
             if (!rawSlug) continue;
+            // Always record the original heading slug in token metadata even when `data-heading-slug`
+            // is suppressed for explicit-ID collisions so incremental Follow seeds identical slugs (W17-03).
+            token.meta = Object.assign(token.meta || {}, { rawHeadingSlug: rawSlug });
             const preferred = safeHeadingDomId(rawSlug);
             let domId = preferred;
             if (!usedDomIds.has(preferred)) {
@@ -975,10 +1042,11 @@ function buildMd(enableTypst = true, typstSources?: Map<string, string>): Markdo
             if (relativeImageSource(originalSrc)) token.attrSet('data-original-image-source', originalSrc);
             token.attrs[srcIndex][1] = resolveImageSource(originalSrc, renderEnv);
         }
-        // Convert inline math tokens inside image alt descriptions to plain text so markdown-it's
-        // `renderInlineAsText` preserves expressions like `![area $\pi r^2$ in cm](x.png)` (W8-07).
+        // Convert inline math AND inline code tokens inside image alt descriptions to plain text so
+        // markdown-it's `renderInlineAsText` preserves expressions like `![Press `Enter` now](k.png)`
+        // and `![area $\pi r^2$ in cm](x.png)` without dropping code spans (W8-07, W17-11).
         if (token.children && token.children.length > 0) {
-            const convertMathTokensToText = (children: typeof token.children): void => {
+            const convertAltTokensToText = (children: typeof token.children): void => {
                 if (!children) return;
                 for (const child of children) {
                     if (child.type === 'flux_math_inline' || child.type === 'flux_math_block') {
@@ -986,12 +1054,16 @@ function buildMd(enableTypst = true, typstSources?: Map<string, string>): Markdo
                         child.type = 'text';
                         child.tag = '';
                         child.content = raw;
+                    } else if (child.type === 'code_inline') {
+                        child.type = 'text';
+                        child.tag = '';
+                        child.content = child.content ?? '';
                     } else if (child.children && child.children.length > 0) {
-                        convertMathTokensToText(child.children);
+                        convertAltTokensToText(child.children);
                     }
                 }
             };
-            convertMathTokensToText(token.children);
+            convertAltTokensToText(token.children);
         }
         return defaultImageRender(tokens, idx, options, env, self);
     };
@@ -2494,7 +2566,19 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             tailSource = text.slice(previous.restart.offset);
             environment = parseEnvironment(previous.restart.line, previous);
             tokens = parser.parse(tailSource, environment);
-            if (hasDefinitions(environment)) previous = undefined;
+            // Fall back to a fresh full parse if an authored HTML `id` in the appended tail
+            // collides with any retained heading's DOM ID or original slug (W17-03).
+            const retainedIds = new Set<string>();
+            for (const heading of previous.headings) {
+                if (heading.line < previous.restart.line) {
+                    retainedIds.add(heading.id);
+                    if (heading.slug) retainedIds.add(heading.slug);
+                }
+            }
+            const tailAuthoredIdConflicts = (environment.scannedExplicitIds || []).some(
+                entry => retainedIds.has(entry.id)
+            );
+            if (hasDefinitions(environment) || tailAuthoredIdConflicts) previous = undefined;
         }
         if (!previous) {
             environment = parseEnvironment(sourceLineOffset);
@@ -2505,7 +2589,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         for (const token of tokens) {
             if (token.type === 'heading_open') {
                 headingLines.push(token.map?.[0] ?? 0);
-                headingSlugsList.push(token.attrGet('data-heading-slug') ?? token.attrGet('id') ?? undefined);
+                const rawHeadingSlug = (token.meta as { rawHeadingSlug?: string } | null)?.rawHeadingSlug;
+                headingSlugsList.push(rawHeadingSlug ?? token.attrGet('data-heading-slug') ?? token.attrGet('id') ?? undefined);
             }
         }
         const parsedHeadings = extractHeadings(tokens).map((heading, index) => ({
@@ -3003,7 +3088,11 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             : null;
 
         if (blockquoteCollapse) {
-            blockquoteCollapse.setInitialState(options.collapseBlockquotes === true);
+            if (previous) {
+                blockquoteCollapse.syncIncremental(options.collapseBlockquotes === true);
+            } else {
+                blockquoteCollapse.setInitialState(options.collapseBlockquotes === true);
+            }
         }
 
         // Detect RTL direction strictly from visible prose (link labels, headings, paragraphs) so

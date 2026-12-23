@@ -80,6 +80,7 @@ export class BlockquoteCollapse {
     private collapsed: boolean = false;
     private button: HTMLButtonElement;
     private ownedRecords = new Map<HTMLElement, CollapsedRecord>();
+    private trackedTargets = new Set<HTMLElement>();
 
     constructor(containerId: string, previewId: string) {
         const containerEl = shellElementById(containerId);
@@ -108,7 +109,32 @@ export class BlockquoteCollapse {
 
     setInitialState(collapsed: boolean): void {
         this.collapsed = collapsed;
+        this.trackedTargets.clear();
+        for (const el of this.targets()) {
+            this.trackedTargets.add(el);
+        }
         this.applyState();
+    }
+
+    /**
+     * Synchronizes newly appended blockquotes during incremental Follow updates without overriding
+     * explicit per-quote expand/collapse choices on surviving nodes (W17-05).
+     */
+    syncIncremental(defaultCollapsed: boolean): void {
+        this.pruneOrphans();
+        const allTargets = this.targets();
+        for (const el of allTargets) {
+            if (this.trackedTargets.has(el)) continue;
+            this.trackedTargets.add(el);
+            if (defaultCollapsed && !this.ownedRecords.has(el) && !el.hidden && el.style.display !== 'none') {
+                this.collapseTarget(el);
+            }
+        }
+        const visibleTargets = allTargets.filter(el => this.ownedRecords.has(el) || (!el.hidden && el.style.display !== 'none'));
+        this.container.hidden = visibleTargets.length === 0 || document.documentElement.dataset.context === 'finder';
+        this.syncAggregateButtonState();
+        updateReadingControlsLayout();
+        document.dispatchEvent(new CustomEvent('reading-visibility-changed'));
     }
 
     toggle(): void {
@@ -129,6 +155,7 @@ export class BlockquoteCollapse {
             this.ownedRecords.delete(target);
         }
         this.collapsed = false;
+        this.trackedTargets.clear();
         const labels = readingLabels();
         this.button.setAttribute('aria-label', labels.collapse);
         this.button.textContent = labels.collapse;
@@ -173,6 +200,11 @@ export class BlockquoteCollapse {
                 collapsedByTarget.delete(target);
             }
         }
+        for (const tracked of Array.from(this.trackedTargets)) {
+            if (!this.preview.contains(tracked)) {
+                this.trackedTargets.delete(tracked);
+            }
+        }
     }
 
     private targets(): HTMLElement[] {
@@ -198,20 +230,25 @@ export class BlockquoteCollapse {
         }
     }
 
+    private collapseTarget(el: HTMLElement): void {
+        if (this.ownedRecords.has(el)) return;
+        // Never override author-hidden blockquotes (`style="display:none"` or `hidden`).
+        if (el.hidden || el.style.display === 'none') return;
+        const prevDisplay = el.style.display;
+        const placeholder = this.createPlaceholder(el);
+        const record: CollapsedRecord = { placeholder, prevDisplay, owner: this };
+        this.ownedRecords.set(el, record);
+        collapsedByTarget.set(el, record);
+        el.before(placeholder);
+        el.setAttribute('data-flux-collapsed', 'true');
+        el.style.display = 'none';
+    }
+
     private collapseAll(): void {
         this.pruneOrphans();
         this.targets().forEach(el => {
-            if (this.ownedRecords.has(el)) return;
-            // Never override author-hidden blockquotes (`style="display:none"` or `hidden`).
-            if (el.hidden || el.style.display === 'none') return;
-            const prevDisplay = el.style.display;
-            const placeholder = this.createPlaceholder(el);
-            const record: CollapsedRecord = { placeholder, prevDisplay, owner: this };
-            this.ownedRecords.set(el, record);
-            collapsedByTarget.set(el, record);
-            el.before(placeholder);
-            el.setAttribute('data-flux-collapsed', 'true');
-            el.style.display = 'none';
+            this.trackedTargets.add(el);
+            this.collapseTarget(el);
         });
         const labels = readingLabels();
         this.button.setAttribute('aria-label', labels.expand);

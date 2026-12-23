@@ -297,7 +297,15 @@ export function diagramSVG(host: Element): string {
     }
     svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg'); svg.setAttribute('width', String(width)); svg.setAttribute('height', String(height));
     svg.style.width = width + 'px'; svg.style.height = height + 'px'; svg.style.maxWidth = 'none'; svg.style.margin = '0'; svg.style.display = 'block';
-    svg.style.backgroundColor = getComputedStyle(document.body).backgroundColor;
+    // Preserve authored backgrounds on referenced SVG images (and any inline SVG carrying an explicit
+    // non-transparent background) so light-text-on-dark drawings never vanish against a light page (W17-02).
+    if (entry.drawing instanceof SVGSVGElement) {
+        const existingBg = (svg.style.backgroundColor || '').trim().toLowerCase();
+        const hasExplicitBg = existingBg !== '' && existingBg !== 'transparent' && existingBg !== 'rgba(0, 0, 0, 0)';
+        if (!hasExplicitBg) {
+            svg.style.backgroundColor = getComputedStyle(document.body).backgroundColor;
+        }
+    }
     normalizeDescendantXMLNamespaces(svg);
     const result = new XMLSerializer().serializeToString(svg);
     if (new TextEncoder().encode(result).length > 8 * 1024 * 1024) throw new Error('diagram export budget exceeded');

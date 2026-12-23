@@ -121,14 +121,49 @@ function boundedYamlFallback(yamlStr: string): string {
     return `<pre class="hljs"><code class="language-yaml">${escapeHtml(truncated)}</code></pre>`;
 }
 
+interface RuntimeYamlType {
+    tag?: string;
+    resolve: (data: string) => boolean;
+    construct: (data: string) => unknown;
+}
+
+const DISPLAY_JSON_SCHEMA = (() => {
+    const schemaAny = jsyaml.JSON_SCHEMA as unknown as {
+        compiledImplicit?: RuntimeYamlType[];
+        compiledExplicit?: jsyaml.Type[];
+    };
+    const implicit = schemaAny.compiledImplicit;
+    const baseInt = implicit?.find(t => t.tag === 'tag:yaml.org,2002:int');
+    if (!implicit || !baseInt) {
+        return jsyaml.JSON_SCHEMA;
+    }
+    // Preserve exact decimal digits for integers outside JS IEEE-754 safe integer precision
+    // so long order/tracking IDs are never silently rounded in preview or HTML export (W17-01).
+    const preserveUnsafeInt = new jsyaml.Type('tag:yaml.org,2002:int', {
+        kind: 'scalar',
+        resolve: (data: string) => baseInt.resolve(data),
+        construct: (data: string) => {
+            const num = baseInt.construct(data);
+            return typeof num === 'number' && Number.isSafeInteger(num) ? num : data;
+        },
+    });
+    const replacedImplicit = implicit.map(t =>
+        (t.tag === 'tag:yaml.org,2002:int' ? preserveUnsafeInt : (t as unknown as jsyaml.Type))
+    );
+    return new jsyaml.Schema({
+        implicit: replacedImplicit,
+        explicit: schemaAny.compiledExplicit ?? [],
+    });
+})();
+
 export function renderFrontMatterHtml(yamlStr: string): string {
     try {
         // Normalize CR-only and CRLF line breaks to LF for js-yaml parsing while keeping original
         // body slices untouched for source offsets (W15-24).
         const normalizedYaml = yamlStr.replace(/\r\n|\r/g, '\n');
-        // Use JSON_SCHEMA so ISO timestamps keep their exact calendar day and timezone offset
-        // instead of being coerced to UTC Date objects and losing local date offsets.
-        const parsed = jsyaml.load(normalizedYaml, { schema: jsyaml.JSON_SCHEMA });
+        // Use DISPLAY_JSON_SCHEMA (JSON_SCHEMA with unsafe-integer lexeme preservation) so ISO
+        // timestamps keep their exact calendar day/offset AND long numeric IDs never round (W17-01).
+        const parsed = jsyaml.load(normalizedYaml, { schema: DISPLAY_JSON_SCHEMA });
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
             return boundedYamlFallback(yamlStr);
         }

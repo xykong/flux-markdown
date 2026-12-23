@@ -101,10 +101,20 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
  */
 export function extractVisibleProseFromElement(root: Element): string {
     const parts: string[] = [];
-    const skipSelector = 'pre, code, script, style, noscript, svg, math, .flux-math, .flux-math-source, .mermaid, .vega-diagram, .graphviz-diagram, .typst-math-block, .typst-placeholder, .front-matter-card, [data-flux-owned]';
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    // Exclude generated YAML frontmatter (`.yaml-frontmatter` as well as `.front-matter-card`) and
+    // include image `alt` descriptions so incremental Follow matches full-token RTL detection (W17-04).
+    const skipSelector = 'pre, code, script, style, noscript, svg, math, .flux-math, .flux-math-source, .mermaid, .vega-diagram, .graphviz-diagram, .typst-math-block, .typst-placeholder, .yaml-frontmatter, .front-matter-card, [data-flux-owned]';
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
     let node: Node | null;
     while ((node = walker.nextNode())) {
+        if (node.nodeType === Node.ELEMENT_NODE) {
+            const el = node as Element;
+            if (el.tagName === 'IMG' && !el.closest(skipSelector)) {
+                const alt = el.getAttribute('alt');
+                if (alt) parts.push(alt);
+            }
+            continue;
+        }
         const parent = node.parentElement;
         if (!parent || parent.closest(skipSelector)) continue;
         if (node.nodeValue) parts.push(node.nodeValue);

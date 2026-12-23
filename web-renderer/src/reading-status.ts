@@ -20,6 +20,14 @@ function cleanHeadingText(heading: HTMLElement): string {
             return;
         }
         if (node.getAttribute('aria-hidden') === 'true' && !node.closest('mjx-container')) return;
+        if (node.tagName === 'IMG') {
+            const alt = (node.getAttribute('alt') || '').trim();
+            if (alt) {
+                if (parts.length > 0 && !/\s$/.test(parts[parts.length - 1])) parts.push(' ');
+                parts.push(alt);
+            }
+            return;
+        }
         for (const child of Array.from(node.childNodes)) {
             visit(child);
         }

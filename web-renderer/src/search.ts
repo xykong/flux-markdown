@@ -580,7 +580,15 @@ export class SearchEngine {
         let runText = '';
 
         const flushHTMLRun = () => {
-            if (!runSegments.length || !runText.trim()) {
+            const isSourceLineRun = isSourceMode && !!runHost?.classList.contains('source-diff-line');
+            const isPreRun = runSegments.some(seg => isPreformattedElement(seg.textNode.parentElement, root));
+            // Preserve nonempty whitespace runs inside source rows and preformatted content (W17-13)
+            // while still ignoring synthetic empty-line `\n` height spacers and inter-block HTML whitespace.
+            const isSyntheticEmptySourceRow = isSourceLineRun && (runText === '\n' || runText === '\r\n');
+            const hasSearchableContent = runText.length > 0
+                && !isSyntheticEmptySourceRow
+                && (runText.trim().length > 0 || isSourceLineRun || isPreRun);
+            if (!runSegments.length || !hasSearchableContent) {
                 runHost = null;
                 runSegments = [];
                 runText = '';
@@ -779,7 +787,9 @@ export class SearchEngine {
             }
         }
         const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        return new RegExp(escaped, options.caseSensitive ? 'g' : 'gi');
+        // Reuse Unicode flag (`gu`/`giu`) for escaped literals so supplementary-plane case folding
+        // (e.g. Deseret U+10428 / U+10400) matches consistently across literal and regex Find (W17-16).
+        return new RegExp(escaped, flags);
     }
 
     /**

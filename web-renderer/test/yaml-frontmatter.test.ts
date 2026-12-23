@@ -32,6 +32,7 @@ date: 2024-01-01
 
     test('does not render front matter headings in TOC', async () => {
         const markdown = `---
+# Metadata heading
 title: Doc Title
 ---
 
@@ -43,6 +44,11 @@ title: Doc Title
         expect(table).toBeTruthy();
         const h1 = preview.querySelector('h1');
         expect(h1?.textContent).toContain('Real Heading');
+        expect(h1?.id).toBeTruthy();
+
+        const tocLinks = Array.from(document.querySelectorAll<HTMLAnchorElement>('#toc-container a.toc-link'));
+        expect(tocLinks.map(link => link.textContent?.trim())).toEqual(['Real Heading']);
+        expect(tocLinks.map(link => link.getAttribute('href'))).toEqual([`#${h1!.id}`]);
     });
 
     test('file without front matter renders normally', async () => {

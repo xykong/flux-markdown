@@ -282,6 +282,28 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     }
                 }
             }
+            // Case 3: When the outer `$` opens a currency-like amount (e.g. `Price $5 ($x$).`) and
+            // `candidateClose` is immediately preceded by `(` whose matching `)` closes after the
+            // complete inner `$...$`, closing here would consume the parenthesized formula's opener (W17-06).
+            if (prev === '(' && candidateClose - 1 > start) {
+                const between = state.src.slice(start + 1, candidateClose - 1);
+                const beforeParen = state.src[candidateClose - 2] || '';
+                const looksLikeCurrencyPrefix = /^\d[\d,.]*(?:\s|$)/.test(between)
+                    && /[\s([{"'“‘\-–—:;,.!?/]/.test(beforeParen);
+                if (looksLikeCurrencyPrefix) {
+                    let parenDepth = 1;
+                    for (let q = innerClose + 1; q < limit; q++) {
+                        const ch2 = state.src[q];
+                        if (ch2 === '\\') { q++; continue; }
+                        if (ch2 === '\n' && state.src[q + 1] === '\n') break;
+                        if (ch2 === '(') parenDepth++;
+                        else if (ch2 === ')') {
+                            parenDepth--;
+                            if (parenDepth === 0) return true;
+                        }
+                    }
+                }
+            }
             return false;
         };
 
@@ -449,6 +471,20 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             }
             return active.startsWith(open);
         };
+        const hasPairedDisplayBlockFrom = (openLine: number): boolean => {
+            for (let probe = openLine + 1; probe < end; probe++) {
+                if (state.sCount[probe] < state.blkIndent && state.src.slice(state.bMarks[probe], state.eMarks[probe]).trim()) {
+                    return false;
+                }
+                const probeLine = state.src.slice(state.bMarks[probe] + state.tShift[probe], state.eMarks[probe]).trim();
+                if (startsNewIndependentOpener(probeLine)) return false;
+                const probeClose = firstUnescapedCloserIndex(probeLine);
+                if (probeClose >= 0) {
+                    return probeClose === probeLine.length - close.length;
+                }
+            }
+            return false;
+        };
         let last = start;
         let payload: string;
         const afterOpenOnFirstLine = line.slice(open.length);
@@ -458,16 +494,31 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             if (firstLineCloseIdx !== afterOpenOnFirstLine.length - close.length) return false;
             payload = afterOpenOnFirstLine.slice(0, firstLineCloseIdx);
         } else {
+            let sawBlankLine = false;
+            let crossedMarkdownHeading = false;
             for (last = start + 1; last < end; last++) {
-                if (state.sCount[last] < state.blkIndent && state.src.slice(state.bMarks[last], state.eMarks[last]).trim()) return false;
+                const rawLineText = state.src.slice(state.bMarks[last], state.eMarks[last]);
                 const candidate = state.src.slice(state.bMarks[last] + state.tShift[last], state.eMarks[last]).trim();
+                if (!candidate) {
+                    sawBlankLine = true;
+                    continue;
+                }
+                if (state.sCount[last] < state.blkIndent) return false;
                 // Check for a new independent display opener BEFORE accepting a trailing closer so
                 // an unclosed `\[unclosed` / `$$unclosed` cannot swallow headings and a later `\[x\]` / `$$x$$` (W9-03).
                 if (startsNewIndependentOpener(candidate)) return false;
+                if (sawBlankLine && state.sCount[last] - state.blkIndent < 4 && /^#{1,6}(?:[ \t]|$)/.test(candidate)) {
+                    crossedMarkdownHeading = true;
+                }
                 const closerIdx = firstUnescapedCloserIndex(candidate);
                 if (closerIdx >= 0) {
                     // Reject lines with an earlier internal closer before the end of the line.
                     if (closerIdx !== candidate.length - close.length) return false;
+                    // Reject an unclosed display opener swallowing a blank-line-separated Markdown
+                    // heading into a later independently paired multiline `$$` block (W17-07).
+                    if (open === '$$' && candidate === '$$' && crossedMarkdownHeading && hasPairedDisplayBlockFrom(last)) {
+                        return false;
+                    }
                     break;
                 }
             }

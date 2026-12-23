@@ -1,5 +1,77 @@
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+
+function sha256(buf: Buffer): string {
+    return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+export function verifyPackagedTypstArtifacts(
+    assetsDir: string,
+    expectedSources: {
+        compilerWasm: Buffer;
+        rendererWasm: Buffer;
+        mathFont: Buffer;
+        textFont: Buffer;
+    }
+): void {
+    const assets = fs.readdirSync(assetsDir);
+
+    const compilerWasm = assets.find(name => /typst_ts_web_compiler.*\.wasm$/i.test(name));
+    const rendererWasm = assets.find(name => /typst_ts_renderer.*\.wasm$/i.test(name));
+    const mathFont = assets.find(name => /NewCMMath-Regular.*\.otf$/i.test(name));
+    const textFont = assets.find(name => /NewCM10-Regular.*\.otf$/i.test(name));
+
+    if (!compilerWasm || !rendererWasm || compilerWasm === rendererWasm) {
+        throw new Error('Missing or non-distinct Typst WASM assets');
+    }
+    if (!mathFont || !textFont || mathFont === textFont) {
+        throw new Error('Missing or non-distinct NewCM OTF font assets');
+    }
+
+    const compilerBytes = fs.readFileSync(path.join(assetsDir, compilerWasm));
+    const rendererBytes = fs.readFileSync(path.join(assetsDir, rendererWasm));
+    const mathFontBytes = fs.readFileSync(path.join(assetsDir, mathFont));
+    const textFontBytes = fs.readFileSync(path.join(assetsDir, textFont));
+
+    // Validate complete WebAssembly binary structure (not just 4-byte magic) AND exact byte-for-byte
+    // equality against locked source inputs so truncated/swapped/duplicated assets always fail (W17-14).
+    if (!WebAssembly.validate(compilerBytes)) {
+        throw new Error(`Invalid WebAssembly binary: ${compilerWasm}`);
+    }
+    if (!WebAssembly.validate(rendererBytes)) {
+        throw new Error(`Invalid WebAssembly binary: ${rendererWasm}`);
+    }
+    if (sha256(compilerBytes) !== sha256(expectedSources.compilerWasm) || !compilerBytes.equals(expectedSources.compilerWasm)) {
+        throw new Error(`Emitted ${compilerWasm} differs from locked compiler WASM source`);
+    }
+    if (sha256(rendererBytes) !== sha256(expectedSources.rendererWasm) || !rendererBytes.equals(expectedSources.rendererWasm)) {
+        throw new Error(`Emitted ${rendererWasm} differs from locked renderer WASM source`);
+    }
+    if (sha256(compilerBytes) === sha256(rendererBytes)) {
+        throw new Error('Compiler and renderer WASM bytes must be distinct');
+    }
+    if (sha256(mathFontBytes) !== sha256(expectedSources.mathFont) || !mathFontBytes.equals(expectedSources.mathFont)) {
+        throw new Error(`Emitted ${mathFont} differs from locked NewCMMath-Regular.otf source`);
+    }
+    if (sha256(textFontBytes) !== sha256(expectedSources.textFont) || !textFontBytes.equals(expectedSources.textFont)) {
+        throw new Error(`Emitted ${textFont} differs from locked NewCM10-Regular.otf source`);
+    }
+    if (sha256(mathFontBytes) === sha256(textFontBytes)) {
+        throw new Error('Math and text OTF font bytes must be distinct');
+    }
+
+    const typstChunk = assets.find(name => /typst-native.*\.js$/i.test(name));
+    if (!typstChunk) {
+        throw new Error('Missing typst-native JS chunk');
+    }
+    const chunkText = fs.readFileSync(path.join(assetsDir, typstChunk), 'utf8');
+    for (const ref of [compilerWasm, rendererWasm, mathFont, textFont]) {
+        if (!chunkText.includes(ref)) {
+            throw new Error(`typst-native chunk does not reference ${ref}`);
+        }
+    }
+}
 
 describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
     test('built dist/ does not eagerly modulepreload mermaid or ship legacy KaTeX .ttf/.woff fonts', () => {
@@ -14,37 +86,50 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
         expect(assets.filter(name => /\.(?:ttf|woff)$/i.test(name))).toEqual([]);
     });
 
-    test('W15-26: built dist/ emits distinct, valid Typst compiler/renderer WASMs and NewCM OTF fonts referenced by typst-native chunk', () => {
+    test('W15-26 & W17-14: built dist/ emits valid, byte-exact Typst WASMs and NewCM OTF fonts referenced by typst-native chunk', () => {
         const distDir = path.resolve(__dirname, '../dist');
         const assetsDir = path.join(distDir, 'assets');
-        const assets = fs.readdirSync(assetsDir);
+        const expectedSources = {
+            compilerWasm: fs.readFileSync(require.resolve('@myriaddreamin/typst-ts-web-compiler/wasm')),
+            rendererWasm: fs.readFileSync(require.resolve('@myriaddreamin/typst-ts-renderer/wasm')),
+            mathFont: fs.readFileSync(path.resolve(__dirname, '../src/assets/typst/NewCMMath-Regular.otf')),
+            textFont: fs.readFileSync(path.resolve(__dirname, '../src/assets/typst/NewCM10-Regular.otf')),
+        };
+        expect(() => verifyPackagedTypstArtifacts(assetsDir, expectedSources)).not.toThrow();
 
-        const compilerWasm = assets.find(name => /typst_ts_web_compiler.*\.wasm$/i.test(name));
-        const rendererWasm = assets.find(name => /typst_ts_renderer.*\.wasm$/i.test(name));
-        const mathFont = assets.find(name => /NewCMMath-Regular.*\.otf$/i.test(name));
-        const textFont = assets.find(name => /NewCM10-Regular.*\.otf$/i.test(name));
+        // Negative controls (W17-14): truncated 4-byte stubs and swapped binaries MUST fail verification!
+        const os = require('os');
+        const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flux-w17-14-'));
+        try {
+            const writeCase = (dir: string, files: Record<string, Buffer | string>) => {
+                fs.mkdirSync(dir, { recursive: true });
+                for (const [k, v] of Object.entries(files)) {
+                    fs.writeFileSync(path.join(dir, k), v);
+                }
+            };
+            const chunkRef = 'typst_ts_web_compiler-a.wasm typst_ts_renderer-b.wasm NewCMMath-Regular-c.otf NewCM10-Regular-d.otf';
 
-        expect(compilerWasm).toBeDefined();
-        expect(rendererWasm).toBeDefined();
-        expect(compilerWasm).not.toBe(rendererWasm);
-        expect(mathFont).toBeDefined();
-        expect(textFont).toBeDefined();
-        expect(mathFont).not.toBe(textFont);
+            const truncatedDir = path.join(tmpDir, 'truncated');
+            writeCase(truncatedDir, {
+                'typst_ts_web_compiler-a.wasm': Buffer.from([0x00, 0x61, 0x73, 0x6d]),
+                'typst_ts_renderer-b.wasm': Buffer.from([0x00, 0x61, 0x73, 0x6d]),
+                'NewCMMath-Regular-c.otf': Buffer.from('OTTO', 'ascii'),
+                'NewCM10-Regular-d.otf': Buffer.from('OTTO', 'ascii'),
+                'typst-native-x.js': chunkRef,
+            });
+            expect(() => verifyPackagedTypstArtifacts(truncatedDir, expectedSources)).toThrow(/Invalid WebAssembly/i);
 
-        const wasmMagic = Buffer.from([0x00, 0x61, 0x73, 0x6d]);
-        expect(fs.readFileSync(path.join(assetsDir, compilerWasm!)).subarray(0, 4).equals(wasmMagic)).toBe(true);
-        expect(fs.readFileSync(path.join(assetsDir, rendererWasm!)).subarray(0, 4).equals(wasmMagic)).toBe(true);
-
-        const otfMagic = Buffer.from('OTTO', 'ascii');
-        expect(fs.readFileSync(path.join(assetsDir, mathFont!)).subarray(0, 4).equals(otfMagic)).toBe(true);
-        expect(fs.readFileSync(path.join(assetsDir, textFont!)).subarray(0, 4).equals(otfMagic)).toBe(true);
-
-        const typstChunk = assets.find(name => /typst-native.*\.js$/i.test(name));
-        expect(typstChunk).toBeDefined();
-        const chunkText = fs.readFileSync(path.join(assetsDir, typstChunk!), 'utf8');
-        expect(chunkText).toContain(compilerWasm!);
-        expect(chunkText).toContain(rendererWasm!);
-        expect(chunkText).toContain(mathFont!);
-        expect(chunkText).toContain(textFont!);
+            const swappedDir = path.join(tmpDir, 'swapped');
+            writeCase(swappedDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.rendererWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.compilerWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': chunkRef,
+            });
+            expect(() => verifyPackagedTypstArtifacts(swappedDir, expectedSources)).toThrow(/differs from locked/i);
+        } finally {
+            fs.rmSync(tmpDir, { recursive: true, force: true });
+        }
     });
 });
