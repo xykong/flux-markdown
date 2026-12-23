@@ -1,5 +1,6 @@
-import { queryRoots, waitForSafeCommit } from './follow-file';
+import { queryRoots, waitForSafeCommit, waitForSafeTargetsCommit } from './follow-file';
 import { escapeHtml } from './frontmatter';
+import { preloadBundledWebFonts } from './html-export';
 import { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './mermaid-preprocess';
 import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramHTML } from './safe-html';
@@ -48,6 +49,8 @@ interface VegaBackgroundPolicy {
     specified: boolean;
     /** Whether unspecified foreground colors should use light-on-dark defaults for this backdrop (W14-15). */
     needsDarkForegroundDefaults: boolean;
+    /** Whether a dark transparent/translucent chart relies on the dark reading surface and needs a dark print backdrop (W22-17). */
+    needsDarkPrintBackdrop: boolean;
 }
 
 interface ParsedRGBA {
@@ -466,7 +469,7 @@ function relativeLuminance(r: number, g: number, b: number): number {
  */
 function analyzeVegaAuthorBackground(rawSpec: unknown, isDark: boolean): VegaBackgroundPolicy {
     if (typeof rawSpec !== 'object' || rawSpec === null) {
-        return { specified: false, needsDarkForegroundDefaults: isDark };
+        return { specified: false, needsDarkForegroundDefaults: isDark, needsDarkPrintBackdrop: false };
     }
     const obj = rawSpec as Record<string, unknown>;
     let declared: unknown = undefined;
@@ -479,12 +482,12 @@ function analyzeVegaAuthorBackground(rawSpec: unknown, isDark: boolean): VegaBac
         hasDeclared = true;
     }
     if (!hasDeclared) {
-        return { specified: false, needsDarkForegroundDefaults: isDark };
+        return { specified: false, needsDarkForegroundDefaults: isDark, needsDarkPrintBackdrop: false };
     }
     const parsed = parseCSSColor(declared);
     if (!parsed) {
         // Unrecognized color format (e.g. CSS variable or custom color space): keep author colors conservatively.
-        return { specified: true, needsDarkForegroundDefaults: false };
+        return { specified: true, needsDarkForegroundDefaults: false, needsDarkPrintBackdrop: false };
     }
     const baseR = isDark ? 13 : 255;
     const baseG = isDark ? 17 : 255;
@@ -498,7 +501,12 @@ function analyzeVegaAuthorBackground(rawSpec: unknown, isDark: boolean): VegaBac
     const lightFgLum = relativeLuminance(0xe6, 0xed, 0xf3);
     const contrastWithLight = (Math.max(lightFgLum, lum) + 0.05) / (Math.min(lightFgLum, lum) + 0.05);
     const contrastWithBlack = (lum + 0.05) / 0.05;
-    return { specified: true, needsDarkForegroundDefaults: contrastWithLight > contrastWithBlack };
+    const needsDarkForegroundDefaults = contrastWithLight > contrastWithBlack;
+    return {
+        specified: true,
+        needsDarkForegroundDefaults,
+        needsDarkPrintBackdrop: isDark && needsDarkForegroundDefaults && parsed.a < 0.99,
+    };
 }
 
 /**
@@ -823,9 +831,16 @@ export async function renderMermaidDiagrams(
     protectSelection: boolean,
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
-    onDiagramMounted?: (el: Element) => void
+    onDiagramMounted?: (el: Element) => void,
+    options?: { onlyRegisteredHosts?: boolean }
 ): Promise<void> {
-    const mermaidDivs = queryRoots(roots, '.mermaid');
+    // When invoked from the Markdown render pipeline (`onlyRegisteredHosts: true`), process ONLY
+    // fenced Mermaid hosts registered during conversion so raw HTML `<div class="mermaid">`
+    // elements behave identically across fresh and Follow renders (W22-06).
+    const allMermaidDivs = queryRoots(roots, '.mermaid');
+    const mermaidDivs = options?.onlyRegisteredHosts
+        ? allMermaidDivs.filter(div => originalDiagramSource(div)?.language === 'mermaid')
+        : allMermaidDivs;
     if (mermaidDivs.length === 0) return;
 
     try {
@@ -841,10 +856,13 @@ export async function renderMermaidDiagrams(
         }
 
         let katexCssFailed = false;
-        const needsKatex = mermaidDivs.some(div => (div.textContent || '').includes('$$'));
+        const needsKatex = mermaidDivs.some(div => (originalDiagramSource(div)?.source ?? div.textContent ?? '').includes('$$'));
         if (needsKatex) {
             try {
                 await import('katex/dist/katex.min.css');
+                if (!isCurrent()) return;
+                // Best-effort cache of bundled KaTeX WOFF2 fonts for standalone SVG/sync HTML exports (W22-19, W22-20).
+                await preloadBundledWebFonts().catch(() => false);
                 if (!isCurrent()) return;
             } catch {
                 logToSwift('JS Error loading katex stylesheet for mermaid');
@@ -1149,6 +1167,9 @@ export async function renderVegaDiagrams(
             const wrapper = document.createElement('div');
             wrapper.className = 'vega-diagram';
             wrapper.setAttribute('data-vega-kind', isVegaLite ? 'vega-lite' : 'vega');
+            if (authorBg.needsDarkPrintBackdrop) {
+                wrapper.setAttribute('data-vega-dark-backdrop', 'true');
+            }
             rememberDiagramSource(wrapper, isVegaLite ? 'vega-lite' : 'vega', src);
             wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
             if (!wrapper.querySelector('svg')) {
@@ -1238,7 +1259,7 @@ export async function refreshThemeDependentDiagrams(
     if (focusDialog) scopeRoots.push(focusDialog);
 
     const stagedMermaid: Array<{ div: HTMLElement; sanitized: string }> = [];
-    const stagedVega: Array<{ div: HTMLElement; sanitized: string }> = [];
+    const stagedVega: Array<{ div: HTMLElement; sanitized: string; needsDarkPrintBackdrop: boolean }> = [];
     const failedTargets: Array<{ div: HTMLElement; kind: 'mermaid' | 'vega' }> = [];
 
     const mermaidDivs = queryRoots(scopeRoots, '.mermaid')
@@ -1260,6 +1281,8 @@ export async function refreshThemeDependentDiagrams(
             if (needsKatex) {
                 try {
                     await import('katex/dist/katex.min.css');
+                    if (!stillActive()) return 'stale';
+                    await preloadBundledWebFonts().catch(() => false);
                     if (!stillActive()) return 'stale';
                 } catch {
                     logToSwift('JS Error loading katex stylesheet for mermaid');
@@ -1342,7 +1365,7 @@ export async function refreshThemeDependentDiagrams(
                     if (!verifyTemplate.content.querySelector('svg')) {
                         throw new Error('Vega returned no SVG');
                     }
-                    stagedVega.push({ div, sanitized });
+                    stagedVega.push({ div, sanitized, needsDarkPrintBackdrop: authorBg.needsDarkPrintBackdrop });
                 } catch (err) {
                     if (err instanceof VegaAbortedError || !stillActive()) return 'stale';
                     logToSwift('[Vega] Theme refresh failed; preserving previous batch');
@@ -1366,11 +1389,16 @@ export async function refreshThemeDependentDiagrams(
         return 'failed';
     }
 
-    // Protect live Quick Look selections and pending copy receipts before replacing diagram subtrees (W11-08).
+    // Protect live Quick Look selections and pending copy receipts ONLY on the staged diagram
+    // subtrees being replaced (both in preview and in #diagram-focus), checking all live targets
+    // atomically per poll so unrelated text selections never stall theme refresh/export and a
+    // selection moving from Focus to preview cannot be lost mid-wait (W11-08, W22-11, W22-12).
     if (protectSelection && (stagedMermaid.length > 0 || stagedVega.length > 0)) {
-        if (!await waitForSafeCommit(outputDiv, stillActive)) return 'stale';
-        const activeFocusDialog = document.querySelector<HTMLElement>('body > section#diagram-focus[role="dialog"]');
-        if (activeFocusDialog && !await waitForSafeCommit(activeFocusDialog, stillActive)) return 'stale';
+        const stagedTargets = () => [
+            ...stagedMermaid.map(entry => entry.div),
+            ...stagedVega.map(entry => entry.div),
+        ];
+        if (!await waitForSafeTargetsCommit(stagedTargets, stillActive)) return 'stale';
         if (!stillActive()) return 'stale';
     }
 
@@ -1397,9 +1425,11 @@ export async function refreshThemeDependentDiagrams(
     if (stagedMermaid.length > 0) {
         relayoutMermaidRoot(outputDiv);
     }
-    for (const { div, sanitized } of stagedVega) {
+    for (const { div, sanitized, needsDarkPrintBackdrop } of stagedVega) {
         if (!div.isConnected) continue;
         clearThemeRefreshFailureNotice(div);
+        if (needsDarkPrintBackdrop) div.setAttribute('data-vega-dark-backdrop', 'true');
+        else div.removeAttribute('data-vega-dark-backdrop');
         div.innerHTML = sanitized;
         onDiagramMounted?.(div);
     }

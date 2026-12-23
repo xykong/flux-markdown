@@ -32,6 +32,12 @@ export function stepFocusedDiagram(delta: number | null): boolean {
     entry.controls.setFactor(delta===null?1:entry.controls.factor*Math.pow(1.25,delta*10));return true;
 }
 export function scrollReadingSurface(x:number,y:number): void {
+    const help = document.querySelector<HTMLElement>('body > div#help-overlay[role="dialog"].help-overlay-visible');
+    if (help) {
+        const helpBody = help.querySelector<HTMLElement>('.help-body');
+        helpBody?.scrollBy?.(x, y);
+        return;
+    }
     const stage=document.querySelector<HTMLElement>(`${FOCUS_DIALOG_SELECTOR} .focus-stage`);
     if(stage)stage.scrollBy(x,y);else window.scrollBy(x,y);
 }

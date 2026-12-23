@@ -25,6 +25,7 @@ export class SearchUI {
 	private isComposing: boolean = false;
 	private hasValidQuery: boolean = false;
 	private stateRevision: number = 0;
+	private previousFocus: HTMLElement | null = null;
 
 	public getStateRevision(): number {
 		return this.stateRevision;
@@ -359,6 +360,17 @@ export class SearchUI {
 
 	public show(): void {
 		this.stateRevision++;
+		// Save the invoking keyboard target ONLY on the hidden-to-visible transition so
+		// repeating Cmd+F while Find is already open preserves the original return point (W22-40).
+		if (!this.isVisible) {
+			const active = document.activeElement;
+			this.previousFocus = (
+				active instanceof HTMLElement
+				&& active !== document.body
+				&& active !== document.documentElement
+				&& !this.container.contains(active)
+			) ? active : null;
+		}
 		this.isVisible = true;
 		this.container.style.display = "flex";
 		updateReadingControlsLayout();
@@ -367,7 +379,23 @@ export class SearchUI {
 		this.searchInput.select();
 	}
 
-	public hide(): void {
+	private isRestorableFocusTarget(el: HTMLElement): boolean {
+		if (!el.isConnected) return false;
+		if (el.hasAttribute('hidden') || el.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+		if (el.hasAttribute('disabled') || (el as HTMLButtonElement).disabled === true) return false;
+		if (isDiagramFocusOpen()) return false;
+		const help = document.querySelector<HTMLElement>('body > div#help-overlay[role="dialog"]');
+		if (help?.classList.contains('help-overlay-visible')) return false;
+		const style = typeof getComputedStyle === 'function' ? getComputedStyle(el) : null;
+		if (style && (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')) return false;
+		return true;
+	}
+
+	public hide(options?: { restoreFocus?: boolean }): void {
+		const wasVisible = this.isVisible;
+		const focusInsideSearch = this.container.contains(document.activeElement);
+		const returnTarget = this.previousFocus;
+		this.previousFocus = null;
 		this.stateRevision++;
 		this.isVisible = false;
 		this.isComposing = false;
@@ -378,6 +406,24 @@ export class SearchUI {
 		this.updateMatchCounter(0, 0);
 		this.hideError();
 		updateReadingControlsLayout();
+
+		const preview = shellElementById('markdown-preview');
+		const sel = window.getSelection();
+		const hasLivePreviewSelection = !!(
+			preview && sel && sel.rangeCount > 0 && !sel.isCollapsed
+			&& sel.anchorNode && sel.focusNode
+			&& preview.contains(sel.anchorNode) && preview.contains(sel.focusNode)
+		);
+		if (
+			options?.restoreFocus !== false
+			&& wasVisible
+			&& (focusInsideSearch || document.activeElement === document.body)
+			&& !hasLivePreviewSelection
+			&& returnTarget
+			&& this.isRestorableFocusTarget(returnTarget)
+		) {
+			returnTarget.focus({ preventScroll: true });
+		}
 	}
 
 	public toggle(): void {

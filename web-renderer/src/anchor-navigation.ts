@@ -111,6 +111,86 @@ export function findElementByAnchorInRoot(
     return null;
 }
 
+const AMBIGUOUS_ANCHOR = Symbol('ambiguous-anchor');
+
+/**
+ * Pre-indexed O(H + L) root-scoped unambiguous anchor resolver for batch HTML export link repair,
+ * avoiding repeated full-tree DOM scans and key normalizations on misses (W22-22).
+ */
+export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: string) => string | null {
+    const exactSlug = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
+    const exactId = new Map<string, string>();
+    const level2 = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
+    const level3 = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
+    const level4 = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
+    const level5 = new Map<string, string | typeof AMBIGUOUS_ANCHOR>();
+
+    const record = (map: Map<string, string | typeof AMBIGUOUS_ANCHOR>, key: string, id: string | null) => {
+        if (!key) return;
+        const effective: string | typeof AMBIGUOUS_ANCHOR = id || AMBIGUOUS_ANCHOR;
+        const existing = map.get(key);
+        if (existing === undefined) {
+            map.set(key, effective);
+        } else if (existing !== effective) {
+            map.set(key, AMBIGUOUS_ANCHOR);
+        }
+    };
+
+    const allElementsWithAnchor = Array.from(scope.querySelectorAll<HTMLElement>('[id], [data-heading-slug]'));
+    for (const el of allElementsWithAnchor) {
+        const id = el.getAttribute('id') || null;
+        const slug = el.getAttribute('data-heading-slug');
+        if (slug) record(exactSlug, slug, id);
+        if (id && !exactId.has(id)) exactId.set(id, id);
+        const keys = elementAnchorKeys(el);
+        for (const key of keys) {
+            const c = compressMultipleHyphens(key);
+            record(level2, c, id);
+            record(level3, unifyUnderscoreAndHyphen(c), id);
+            record(level4, stripHyphens(key), id);
+            record(level5, stripHyphensAndUnderscores(key), id);
+        }
+    }
+
+    const cache = new Map<string, string | null>();
+    return (anchorId: string): string | null => {
+        if (!anchorId) return null;
+        const cached = cache.get(anchorId);
+        if (cached !== undefined) return cached;
+
+        let result: string | null = null;
+        const slugHit = exactSlug.get(anchorId);
+        if (slugHit !== undefined) {
+            result = slugHit === AMBIGUOUS_ANCHOR ? null : slugHit;
+        } else if (exactId.has(anchorId)) {
+            result = exactId.get(anchorId)!;
+        } else {
+            const c = compressMultipleHyphens(anchorId);
+            const h2 = level2.get(c);
+            if (h2 !== undefined) {
+                result = h2 === AMBIGUOUS_ANCHOR ? null : h2;
+            } else {
+                const h3 = level3.get(unifyUnderscoreAndHyphen(c));
+                if (h3 !== undefined) {
+                    result = h3 === AMBIGUOUS_ANCHOR ? null : h3;
+                } else {
+                    const h4 = level4.get(stripHyphens(anchorId));
+                    if (h4 !== undefined) {
+                        result = h4 === AMBIGUOUS_ANCHOR ? null : h4;
+                    } else {
+                        const h5 = level5.get(stripHyphensAndUnderscores(anchorId));
+                        if (h5 !== undefined) {
+                            result = h5 === AMBIGUOUS_ANCHOR ? null : h5;
+                        }
+                    }
+                }
+            }
+        }
+        cache.set(anchorId, result);
+        return result;
+    };
+}
+
 /**
  * Preview-scoped multi-level anchor matching.
  * Restricts lookups to `#markdown-preview` when present so ordinary document headings

@@ -1,3 +1,7 @@
+import { originalMathSource } from './math-source-store';
+import { originalDiagramSource } from './diagram-source-store';
+import { markRendererOwned } from './renderer-owned';
+
 const PRINT_DEFAULT_CONTENT_WIDTH_PX = 680;
 const MIN_PRINT_READABLE_SCALE = 0.5;
 
@@ -39,12 +43,14 @@ function printableContainerWidthPx(node: HTMLElement, root: HTMLElement, fallbac
 }
 
 /**
- * Temporary semantic grouping AND local print-fit policy for overwide display AND inline equations (W7-15, W8-10).
+ * Temporary semantic grouping AND local print-fit policy for overwide display, inline, and
+ * transpiled Typst MathJax equations (W7-15, W8-10, W22-16, W22-37).
  * Original DOM nodes and inline dimensions are completely restored when the returned undo runs.
  */
 export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): () => void {
     const groups: HTMLElement[] = [];
     const styleRestores: Array<() => void> = [];
+    const temporaryFallbacks: HTMLElement[] = [];
 
     const rootStyle = typeof getComputedStyle === 'function' ? getComputedStyle(root) : null;
     const rootFontSizePx = parseFloat(rootStyle?.fontSize || '') || 16;
@@ -54,7 +60,9 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
         ? printableWidthPx
         : Math.min(measuredRootWidth, PRINT_DEFAULT_CONTENT_WIDTH_PX);
 
-    root.querySelectorAll<HTMLElement>('div.flux-math-source, span.flux-math-source').forEach(node => {
+    root.querySelectorAll<HTMLElement>(
+        'div.flux-math-source, span.flux-math-source, div.typst-math-block.typst-transpiled'
+    ).forEach(node => {
         const svg = node.querySelector<SVGSVGElement>('mjx-container > svg');
         if (!svg) return;
         const isInline = node.tagName === 'SPAN';
@@ -71,19 +79,31 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
         const prevOverflowAttr = node.getAttribute('data-math-print-overflow');
 
         const idealScale = availableWidthPx / measuredPx;
-        const appliedScale = Math.max(MIN_PRINT_READABLE_SCALE, idealScale);
-        const fittedPx = Math.round(measuredPx * appliedScale * 100) / 100;
+        // Fit strictly within `availableWidthPx` (`max-width: 100%`) so the recorded print scale
+        // always matches the final used width rather than claiming 0.500 when clamped lower (W22-37).
+        const usedWidthPx = Math.round(availableWidthPx * 100) / 100;
+        const actualScale = usedWidthPx / measuredPx;
 
         if (isInline) {
             node.style.display = 'inline-block';
             node.style.maxWidth = '100%';
         }
-        svg.style.width = `${fittedPx}px`;
+        svg.style.width = `${usedWidthPx}px`;
         svg.style.maxWidth = '100%';
         svg.style.height = 'auto';
-        node.setAttribute('data-math-print-scale', appliedScale.toFixed(3));
+        node.setAttribute('data-math-print-scale', actualScale.toFixed(3));
+
         if (idealScale < MIN_PRINT_READABLE_SCALE) {
             node.setAttribute('data-math-print-overflow', 'true');
+            const sourceText = originalMathSource(node) ?? originalDiagramSource(node)?.source;
+            if (sourceText && !isInline) {
+                const fallback = document.createElement('pre');
+                fallback.className = 'math-print-overflow-source';
+                fallback.textContent = sourceText;
+                markRendererOwned(fallback, 'ui-control');
+                node.appendChild(fallback);
+                temporaryFallbacks.push(fallback);
+            }
         }
 
         styleRestores.push(() => {
@@ -107,14 +127,20 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
             if (text.length > 200 || !/[:：]$/.test(text) || heading.querySelector('mjx-container')) return;
         }
         const next = heading.nextElementSibling;
-        if (!next?.matches('div.flux-math-source, .block-copy-host')) return;
+        if (!next?.matches('div.flux-math-source, .block-copy-host, div.typst-math-block')) return;
         if (next.classList.contains('block-copy-host') && !next.querySelector('div.flux-math-source')) return;
         const group = document.createElement('div');
         group.className = 'math-print-group';
         heading.before(group); group.append(heading, next); groups.push(group);
     });
     return () => {
+        for (const fallback of temporaryFallbacks) fallback.remove();
         for (const restore of styleRestores) restore();
-        groups.forEach(group => { if (group.parentNode) group.replaceWith(...Array.from(group.childNodes)); });
+        groups.forEach(group => {
+            if (!group.parentNode) return;
+            const frag = document.createDocumentFragment();
+            while (group.firstChild) frag.appendChild(group.firstChild);
+            group.replaceWith(frag);
+        });
     };
 }

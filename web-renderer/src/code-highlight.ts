@@ -165,6 +165,7 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
     });
     const lines: LineEntry[] = [newLine()];
     const openStack: Element[] = [];
+    const emittedIds = new WeakSet<Element>();
 
     function appendToCurrentLine(node: Node): void {
         const current = lines[lines.length - 1];
@@ -175,6 +176,15 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
                 target = existing;
             } else {
                 const clone = ancestor.cloneNode(false) as Element;
+                // Transfer an authored `id` to the first surviving line clone only so multi-line
+                // highlighted HTML never emits duplicate IDs (W22-32).
+                if (clone.hasAttribute('id')) {
+                    if (emittedIds.has(ancestor)) {
+                        clone.removeAttribute('id');
+                    } else {
+                        emittedIds.add(ancestor);
+                    }
+                }
                 target.appendChild(clone);
                 current.clones.set(ancestor, clone);
                 target = clone;

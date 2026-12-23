@@ -199,6 +199,12 @@
     max-width: 100% !important;
   }
 
+  /* Preserve readability when dark transparent Vega charts rely on the dark reading surface (W22-17). */
+  .vega-diagram[data-vega-dark-backdrop="true"] {
+    background-color: #0d1117 !important;
+    border-radius: 6px;
+  }
+
   .pagebreak, .newpage {
     page-break-before: always;
   }

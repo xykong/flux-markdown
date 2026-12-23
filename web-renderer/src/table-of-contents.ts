@@ -140,9 +140,18 @@ export class TableOfContents {
             return { link, direction };
         });
         for (const { link, direction } of directions) link.dataset.textDirection = direction === 'rtl' ? 'rtl' : 'ltr';
+        // Track only headings present in the TOC navigation inventory so unlisted raw HTML
+        // headings never clear the TOC's active item or desync the breadcrumb (W22-33).
+        const listedHeadingIds = new Set<string>();
+        const collectIds = (nodes: HeadingNode[]) => nodes.forEach(node => {
+            if (node.id) listedHeadingIds.add(node.id);
+            collectIds(node.children);
+        });
+        collectIds(headings);
         const preview = shellElementById('markdown-preview');
         this.headings = preview
             ? Array.from(preview.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'))
+                .filter(h => listedHeadingIds.has(h.id))
             : [];
         this.lastActiveHeadingId = null;
         this.lastVisibleHeadingSignature = '';

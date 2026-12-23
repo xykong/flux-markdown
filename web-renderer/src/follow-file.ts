@@ -153,6 +153,31 @@ export async function waitForSafeCommit(root: HTMLElement, isCurrent: () => bool
 }
 
 /**
+ * Waits until none of the live target subtrees currently hold a user text selection or pending
+ * copy receipt, re-evaluating all live scopes in one atomic check on every poll so selections
+ * cannot jump between Focus and preview mid-wait and unrelated text selections never stall
+ * diagram-only updates (W22-11, W22-12).
+ */
+export async function waitForSafeTargetsCommit(
+    getTargets: () => readonly HTMLElement[],
+    isCurrent: () => boolean
+): Promise<boolean> {
+    const anyTargetBlocked = (): boolean => {
+        const targets = getTargets();
+        for (const target of targets) {
+            if (!target.isConnected) continue;
+            if (documentSelection(target) || copyPending(target)) return true;
+        }
+        return false;
+    };
+    while (anyTargetBlocked()) {
+        await new Promise<void>(resolve => setTimeout(resolve, 50));
+        if (!isCurrent()) return false;
+    }
+    return isCurrent() && !anyTargetBlocked();
+}
+
+/**
  * Detects prefix constructs whose interpretation can change retroactively when later text is appended:
  * - Unmatched display math openers (`$$`, `\[`, `\begin{equation|align|gather}`)
  * - Lettered typography sequences like `(a)` / `(b)` that protect subsequent `(c)` / `(r)` / `(tm)`
@@ -219,7 +244,33 @@ export function detectUnresolvedPrefixContext(text: string, restartLine: number 
     return openDisplayMath !== null || hasLetterSequence;
 }
 
+const passiveWheelListeners = new Set<() => void>();
+let passiveWheelInstalled = false;
+const dispatchPassiveWheel = () => {
+    for (const listener of passiveWheelListeners) listener();
+};
+
+/**
+ * Shares the single passive global `wheel` observer across Follow pause detection and Help
+ * modifier-hold cancellation so native pinch/scroll stays completely unblocked (W14-20, W22-35).
+ */
+export function subscribePassiveWheel(listener: () => void): () => void {
+    passiveWheelListeners.add(listener);
+    if (!passiveWheelInstalled) {
+        passiveWheelInstalled = true;
+        window.addEventListener('wheel', dispatchPassiveWheel, { passive: true });
+    }
+    return () => {
+        passiveWheelListeners.delete(listener);
+        if (passiveWheelListeners.size === 0 && passiveWheelInstalled) {
+            passiveWheelInstalled = false;
+            window.removeEventListener('wheel', dispatchPassiveWheel);
+        }
+    };
+}
+
 export class FollowFile {
+    private unsubscribeWheel?: () => void;
     private active = false;
     private paused = false;
     private observer?: ResizeObserver;
@@ -265,7 +316,7 @@ export class FollowFile {
         if (this.paused) this.captureAnchor();
     };
     constructor(private root: HTMLElement) {
-        window.addEventListener('wheel', this.pause, { passive: true });
+        this.unsubscribeWheel = subscribePassiveWheel(this.pause);
         window.addEventListener('touchmove', this.pause, { passive: true });
         window.addEventListener('keydown', this.key);
         window.addEventListener('scroll', this.scroll);
@@ -400,7 +451,8 @@ export class FollowFile {
     }
     dispose(): void {
         this.active = false; this.activeCommitToken = null; this.observer?.disconnect();
-        window.removeEventListener('wheel', this.pause); window.removeEventListener('touchmove', this.pause);
+        this.unsubscribeWheel?.(); this.unsubscribeWheel = undefined;
+        window.removeEventListener('touchmove', this.pause);
         window.removeEventListener('keydown', this.key); window.removeEventListener('scroll', this.scroll);
         document.removeEventListener('pointerdown', this.pointer, true);
     }

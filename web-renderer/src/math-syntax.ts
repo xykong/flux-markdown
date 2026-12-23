@@ -27,17 +27,32 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
     // parse state so dense emphasis/inline-token/formula paragraphs never rescale quadratically (W9-20).
     const protectedStateByInline = new WeakMap<object, { scannedCount: number; stack: string[] }>();
     const newlineCursorByInline = new WeakMap<object, { pos: number; lines: number }>();
-    const linkDepthTrackerByInline = new WeakMap<object, {
+    interface LinkDepthTracker {
         src: string;
         limit: number;
         pos: number;
         depth: number;
         depths: number[];
         unmatchedBacktickLengths: Set<number>;
-    }>();
-    function getLinkBracketDepth(state: { src: string; posMax: number }, target: number): number {
-        let tracker = linkDepthTrackerByInline.get(state);
-        if (!tracker || tracker.src !== state.src || tracker.limit !== state.posMax) {
+        mathSpans: Map<number, number>;
+    }
+    interface SilentLinkDepthTracker {
+        src: string;
+        limit: number;
+        basePos: number;
+        baseDepth: number;
+        pos: number;
+        depth: number;
+        depths: Map<number, number>;
+        unmatchedBacktickLengths: Set<number>;
+        mathSpans: Map<number, number>;
+    }
+    const committedLinkDepthByInline = new WeakMap<object, LinkDepthTracker>();
+    const silentLinkDepthByInline = new WeakMap<object, SilentLinkDepthTracker>();
+
+    function getCommittedTracker(state: { src: string; posMax: number }): LinkDepthTracker {
+        let tracker = committedLinkDepthByInline.get(state);
+        if (!tracker || tracker.src !== state.src) {
             tracker = {
                 src: state.src,
                 limit: state.posMax,
@@ -45,22 +60,50 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 depth: 0,
                 depths: [0],
                 unmatchedBacktickLengths: new Set<number>(),
+                mathSpans: new Map<number, number>(),
             };
-            linkDepthTrackerByInline.set(state, tracker);
+            committedLinkDepthByInline.set(state, tracker);
+        } else if (tracker.limit !== state.posMax) {
+            if (state.posMax < tracker.pos) {
+                tracker.pos = 0;
+                tracker.depth = 0;
+                tracker.depths = [0];
+            }
+            tracker.unmatchedBacktickLengths.clear();
+            tracker.limit = state.posMax;
         }
-        const boundedTarget = Math.max(0, Math.min(target, tracker.limit));
-        if (boundedTarget < tracker.depths.length) {
-            return tracker.depths[boundedTarget];
-        }
-        const src = tracker.src;
-        const limit = tracker.limit;
-        let p = tracker.pos;
-        let depth = tracker.depth;
+        return tracker;
+    }
+
+    function advanceDepthScan(
+        src: string,
+        limit: number,
+        startPos: number,
+        startDepth: number,
+        boundedTarget: number,
+        unmatchedBacktickLengths: Set<number>,
+        mathSpans: Map<number, number>,
+        extraMathSpans: Map<number, number> | null,
+        writeDepth: (index: number, depth: number) => void
+    ): { pos: number; depth: number } {
+        let p = startPos;
+        let depth = startDepth;
         while (p < boundedTarget) {
+            const skippedMathEnd = mathSpans.get(p) ?? extraMathSpans?.get(p);
+            if (skippedMathEnd !== undefined && skippedMathEnd > p && skippedMathEnd <= limit) {
+                const stop = Math.min(skippedMathEnd, boundedTarget);
+                for (let k = p; k < stop; k++) writeDepth(k, depth);
+                if (skippedMathEnd <= boundedTarget) {
+                    p = skippedMathEnd;
+                    continue;
+                }
+                p = stop;
+                break;
+            }
             const c = src[p];
             if (c === '\\') {
-                tracker.depths[p] = depth;
-                if (p + 1 <= limit) tracker.depths[p + 1] = depth;
+                writeDepth(p, depth);
+                if (p + 1 <= limit) writeDepth(p + 1, depth);
                 p += 2;
                 continue;
             }
@@ -69,7 +112,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 while (runEnd < limit && src[runEnd] === '`') runEnd++;
                 const runLen = runEnd - p;
                 let matchedCodeEnd = -1;
-                if (!tracker.unmatchedBacktickLengths.has(runLen)) {
+                if (!unmatchedBacktickLengths.has(runLen)) {
                     let q = runEnd;
                     while (q < limit) {
                         if (src[q] === '`') {
@@ -81,22 +124,121 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                             q++;
                         }
                     }
-                    if (matchedCodeEnd < 0) tracker.unmatchedBacktickLengths.add(runLen);
+                    if (matchedCodeEnd < 0) unmatchedBacktickLengths.add(runLen);
                 }
                 const spanEnd = matchedCodeEnd >= 0 ? matchedCodeEnd : runEnd;
-                for (let k = p; k < spanEnd; k++) tracker.depths[k] = depth;
+                for (let k = p; k < spanEnd; k++) writeDepth(k, depth);
                 p = spanEnd;
                 continue;
             }
-            tracker.depths[p] = depth;
+            writeDepth(p, depth);
             if (c === '[') depth++;
             else if (c === ']' && depth > 0) depth--;
             p++;
         }
-        tracker.depths[p] = depth;
-        tracker.pos = p;
-        tracker.depth = depth;
-        return tracker.depths[boundedTarget];
+        writeDepth(p, depth);
+        return { pos: p, depth };
+    }
+
+    function getLinkBracketDepth(state: { src: string; posMax: number }, target: number, silent: boolean): number {
+        const committed = getCommittedTracker(state);
+        const boundedTarget = Math.max(0, Math.min(target, state.posMax));
+        if (!silent) {
+            if (boundedTarget < committed.depths.length) {
+                return committed.depths[boundedTarget];
+            }
+            const res = advanceDepthScan(
+                committed.src,
+                committed.limit,
+                committed.pos,
+                committed.depth,
+                boundedTarget,
+                committed.unmatchedBacktickLengths,
+                committed.mathSpans,
+                null,
+                (idx, d) => { committed.depths[idx] = d; }
+            );
+            committed.pos = res.pos;
+            committed.depth = res.depth;
+            return committed.depths[boundedTarget];
+        }
+        // Keep speculative (silent) Markdown link scans isolated from committed state while
+        // preserving O(n) amortized scanning across monotonic silent loops (W9-20, W22-02).
+        if (boundedTarget < committed.depths.length) {
+            return committed.depths[boundedTarget];
+        }
+        let spec = silentLinkDepthByInline.get(state);
+        if (
+            !spec
+            || spec.src !== state.src
+            || spec.limit !== state.posMax
+            || spec.basePos !== committed.pos
+            || spec.baseDepth !== committed.depth
+            || boundedTarget < spec.pos
+        ) {
+            spec = {
+                src: state.src,
+                limit: state.posMax,
+                basePos: committed.pos,
+                baseDepth: committed.depth,
+                pos: committed.pos,
+                depth: committed.depth,
+                depths: new Map<number, number>([[committed.pos, committed.depth]]),
+                unmatchedBacktickLengths: new Set<number>(committed.unmatchedBacktickLengths),
+                mathSpans: new Map<number, number>(),
+            };
+            silentLinkDepthByInline.set(state, spec);
+        }
+        const cached = spec.depths.get(boundedTarget);
+        if (cached !== undefined) return cached;
+        const res = advanceDepthScan(
+            spec.src,
+            spec.limit,
+            spec.pos,
+            spec.depth,
+            boundedTarget,
+            spec.unmatchedBacktickLengths,
+            committed.mathSpans,
+            spec.mathSpans,
+            (idx, d) => { spec!.depths.set(idx, d); }
+        );
+        spec.pos = res.pos;
+        spec.depth = res.depth;
+        return spec.depths.get(boundedTarget) ?? spec.depth;
+    }
+
+    /** Advances link-bracket depth past a matched math span without altering outer depth (W22-02). */
+    function recordConsumedMathSpan(
+        state: { src: string; posMax: number },
+        spanStart: number,
+        spanEnd: number,
+        outerDepth: number,
+        silent: boolean
+    ): void {
+        if (spanEnd <= spanStart) return;
+        const boundedEnd = Math.min(spanEnd, state.posMax);
+        if (!silent) {
+            const committed = getCommittedTracker(state);
+            committed.mathSpans.set(spanStart, boundedEnd);
+            if (committed.depths.length > spanStart + 1) {
+                committed.depths.length = spanStart + 1;
+            }
+            for (let k = spanStart; k <= boundedEnd; k++) {
+                committed.depths[k] = outerDepth;
+            }
+            committed.pos = boundedEnd;
+            committed.depth = outerDepth;
+            return;
+        }
+        const spec = silentLinkDepthByInline.get(state);
+        if (spec && spec.src === state.src && spec.limit === state.posMax) {
+            spec.mathSpans.set(spanStart, boundedEnd);
+            for (let k = spanStart; k <= boundedEnd; k++) {
+                spec.depths.set(k, outerDepth);
+            }
+            spec.pos = Math.max(spec.pos, boundedEnd);
+            spec.depth = outerDepth;
+        }
     }
     function countNewlinesIncremental(state: { src: string }, endExclusive: number): number {
         let cursor = newlineCursorByInline.get(state);
@@ -177,7 +319,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         const close = open === '$' ? '$' : '\\)';
         const limit = state.posMax;
         let end = -1;
-        const openLinkBracketDepth = getLinkBracketDepth(state, start);
+        const openLinkBracketDepth = getLinkBracketDepth(state, start, silent);
         const skipMatchedCodeSpan = (from: number): number => {
             let runEnd = from + 1;
             while (runEnd < limit && state.src[runEnd] === '`') runEnd++;
@@ -511,7 +653,9 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 localLine: countNewlinesIncremental(state, start)
             } satisfies MathMeta;
         }
-        state.pos = end + close.length;
+        const tokenEnd = end + close.length;
+        recordConsumedMathSpan(state, start, tokenEnd, openLinkBracketDepth, silent);
+        state.pos = tokenEnd;
         return true;
     });
 
@@ -548,17 +692,25 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             }
             return active.startsWith(open);
         };
-        const hasPairedDisplayBlockFrom = (openLine: number): boolean => {
+        const hasPairedDisplayBlockFrom = (openLine: number, requireImmediateBody = false): boolean => {
+            let sawBody = false;
             for (let probe = openLine + 1; probe < end; probe++) {
                 if (state.sCount[probe] < state.blkIndent && state.src.slice(state.bMarks[probe], state.eMarks[probe]).trim()) {
                     return false;
                 }
                 const probeLine = state.src.slice(state.bMarks[probe] + state.tShift[probe], state.eMarks[probe]).trim();
+                if (!probeLine) {
+                    if (requireImmediateBody && !sawBody) return false;
+                    if (requireImmediateBody && sawBody) return false;
+                    continue;
+                }
                 if (startsNewIndependentOpener(probeLine)) return false;
                 const probeClose = firstUnescapedCloserIndex(probeLine);
                 if (probeClose >= 0) {
+                    if (!sawBody && probeLine === close) return false;
                     return probeClose === probeLine.length - close.length;
                 }
+                sawBody = true;
             }
             return false;
         };
@@ -598,6 +750,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             let sawBlankLine = false;
             let inBlankSeparatedParagraph = false;
             let crossedMarkdownHeading = false;
+            let crossedMarkdownQuoteOrList = false;
             for (last = start + 1; last < end; last++) {
                 const candidate = state.src.slice(state.bMarks[last] + state.tShift[last], state.eMarks[last]).trim();
                 if (!candidate) {
@@ -612,16 +765,29 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 // an unclosed `\[unclosed` / `$$unclosed` cannot swallow headings and a later `\[x\]` / `$$x$$` (W9-03).
                 if (startsNewIndependentOpener(candidate)) return false;
                 const atBlockIndent = state.sCount[last] - state.blkIndent < 4;
-                if (sawBlankLine && atBlockIndent && /^#{1,6}(?:[ \t]|$)/.test(candidate)) {
-                    crossedMarkdownHeading = true;
+                if (sawBlankLine && atBlockIndent) {
+                    if (/^#{1,6}(?:[ \t]|$)/.test(candidate)) {
+                        crossedMarkdownHeading = true;
+                    } else if (/^>(?:[ \t]|$)/.test(candidate) || /^(?:[-+*]|\d{1,9}[.)])[ \t]+\S/.test(candidate)) {
+                        // Track independent blank-separated blockquotes and lists (W22-15).
+                        crossedMarkdownQuoteOrList = true;
+                    }
                 }
                 const closerIdx = firstUnescapedCloserIndex(candidate);
                 if (closerIdx >= 0) {
                     // Reject lines with an earlier internal closer before the end of the line.
                     if (closerIdx !== candidate.length - close.length) return false;
                     // Reject an unclosed display opener swallowing a blank-line-separated Markdown
-                    // heading (ATX or Setext) into a later independently paired multiline `$$` block (W17-07, W20-09).
-                    if (open === '$$' && candidate === '$$' && crossedMarkdownHeading && hasPairedDisplayBlockFrom(last)) {
+                    // heading (ATX or Setext) or blockquote/list into a later independently paired
+                    // multiline `$$` block, while keeping valid multiline TeX inequalities intact (W17-07, W20-09, W22-15).
+                    if (
+                        open === '$$'
+                        && candidate === '$$'
+                        && (
+                            (crossedMarkdownHeading && hasPairedDisplayBlockFrom(last, false))
+                            || (crossedMarkdownQuoteOrList && hasPairedDisplayBlockFrom(last, true))
+                        )
+                    ) {
                         return false;
                     }
                     break;

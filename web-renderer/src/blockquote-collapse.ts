@@ -60,6 +60,36 @@ export function originalDisplayForCollapsedQuote(target: Element): string | unde
 }
 
 /**
+ * Checks whether an element (or an enclosing ancestor up to `boundary`) is hidden by author
+ * markup (`hidden`, `display:none`, or CSS `visibility:hidden`/`collapse` unless overridden by
+ * `visibility:visible` on a nearer node), keeping renderer-applied collapse display separate
+ * from author visibility (W22-38).
+ */
+export function isAuthorHiddenQuoteElement(el: Element, boundary?: Element | null): boolean {
+    let cur: Element | null = el;
+    let resolvedVisibility: string | null = null;
+    while (cur && cur !== boundary) {
+        if (cur.hasAttribute('hidden')) return true;
+        const collapsedRecord = cur instanceof HTMLElement ? collapsedByTarget.get(cur) : undefined;
+        const inlineDisplay = (cur as HTMLElement).style?.display?.trim().toLowerCase() || '';
+        const effectiveDisplay = collapsedRecord
+            ? collapsedRecord.prevDisplay.trim().toLowerCase()
+            : inlineDisplay;
+        if (effectiveDisplay === 'none') return true;
+        if (resolvedVisibility === null) {
+            const inlineVis = (cur as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
+            if (inlineVis === 'visible') {
+                resolvedVisibility = 'visible';
+            } else if (inlineVis === 'hidden' || inlineVis === 'collapse') {
+                resolvedVisibility = inlineVis;
+            }
+        }
+        cur = cur.parentElement;
+    }
+    return resolvedVisibility === 'hidden' || resolvedVisibility === 'collapse';
+}
+
+/**
  * Reveals any collapsed `<details>` or renderer-collapsed blockquote ancestors of `target`
  * without overriding author-hidden elements (`hidden` or author `display:none`).
  */
@@ -143,11 +173,14 @@ export class BlockquoteCollapse {
         for (const el of allTargets) {
             if (this.trackedTargets.has(el)) continue;
             this.trackedTargets.add(el);
-            if (defaultCollapsed && !this.ownedRecords.has(el) && !el.hidden && el.style.display !== 'none') {
+            if (defaultCollapsed && !this.ownedRecords.has(el) && !isAuthorHiddenQuoteElement(el, this.preview)) {
                 this.collapseTarget(el);
             }
         }
-        const visibleTargets = allTargets.filter(el => this.ownedRecords.has(el) || (!el.hidden && el.style.display !== 'none'));
+        const visibleTargets = allTargets.filter(el =>
+            (this.ownedRecords.has(el) && !isAuthorHiddenQuoteElement(el, this.preview))
+            || !isAuthorHiddenQuoteElement(el, this.preview)
+        );
         this.container.hidden = visibleTargets.length === 0 || document.documentElement.dataset.context === 'finder';
         this.syncAggregateButtonState();
         updateReadingControlsLayout();
@@ -249,8 +282,8 @@ export class BlockquoteCollapse {
 
     private collapseTarget(el: HTMLElement): void {
         if (this.ownedRecords.has(el)) return;
-        // Never override author-hidden blockquotes (`style="display:none"` or `hidden`).
-        if (el.hidden || el.style.display === 'none') return;
+        // Never override author-hidden blockquotes (`hidden`, `display:none`, `visibility:hidden`/`collapse`) (W22-38).
+        if (isAuthorHiddenQuoteElement(el, this.preview)) return;
         const prevDisplay = el.style.display;
         const placeholder = this.createPlaceholder(el);
         const record: CollapsedRecord = { placeholder, prevDisplay, owner: this };
@@ -312,7 +345,7 @@ export class BlockquoteCollapse {
 
     private applyState(): void {
         this.pruneOrphans();
-        const visibleTargets = this.targets().filter(el => this.ownedRecords.has(el) || (!el.hidden && el.style.display !== 'none'));
+        const visibleTargets = this.targets().filter(el => !isAuthorHiddenQuoteElement(el, this.preview));
         this.container.hidden = visibleTargets.length === 0 || document.documentElement.dataset.context === 'finder';
         this.button.setAttribute('aria-expanded', String(!this.collapsed));
         if (this.collapsed) {

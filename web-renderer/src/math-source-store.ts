@@ -1,10 +1,27 @@
 /** Source is kept out of rendered HTML and diagnostic payloads. */
 const sourceByElement = new WeakMap<Element, string>();
-export function rememberMathSource(element: Element, source: string): void {
+const sourceRangeByElement = new WeakMap<Element, { firstLine: number; lastLine: number }>();
+export function rememberMathSource(
+    element: Element,
+    source: string,
+    lineRange?: { firstLine: number; lastLine: number }
+): void {
     sourceByElement.set(element, source);
+    if (
+        lineRange &&
+        Number.isInteger(lineRange.firstLine) &&
+        lineRange.firstLine > 0 &&
+        Number.isInteger(lineRange.lastLine) &&
+        lineRange.lastLine >= lineRange.firstLine
+    ) {
+        sourceRangeByElement.set(element, { firstLine: lineRange.firstLine, lastLine: lineRange.lastLine });
+    }
 }
 export function originalMathSource(element: Element): string | undefined {
     return sourceByElement.get(element);
+}
+export function originalMathSourceRange(element: Element): { firstLine: number; lastLine: number } | undefined {
+    return sourceRangeByElement.get(element);
 }
 
 /** Index a whole document once; ambiguous IDs must never acquire trusted source. */

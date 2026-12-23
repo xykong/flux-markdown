@@ -1,5 +1,5 @@
 /** Plain-text copying. Document contents stay in memory, never in diagnostic messages. */
-import { originalMathSource } from './math-source-store';
+import { originalMathSource, originalMathSourceRange } from './math-source-store';
 import { originalDiagramSource } from './diagram-source-store';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage } from './renderer-strings';
@@ -12,7 +12,39 @@ export interface CopyController {
 }
 const snapshots = new WeakMap<Element, string>();
 
-const ignored = '.diagram-tools, .mermaid-tools, .block-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, svg, script, style';
+const ignored = '.diagram-tools, .mermaid-tools, .block-copy-tools, .selection-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, svg, script, style, [hidden], [aria-hidden="true"]';
+
+/**
+ * Checks CSS `display: none` or `[hidden]` / `[aria-hidden="true"]` on a descendant element
+ * strictly inside `boundary` (leaving the copy root itself eligible even if collapsed).
+ */
+function isCopySubtreeExcluded(el: Element, boundary: Element): boolean {
+    if (el === boundary) return false;
+    if (el.matches(ignored) || isRendererOwned(el, 'ui-control') || isRendererOwned(el, 'diff-marker')) return true;
+    const inlineDisplay = (el as HTMLElement).style?.display?.trim().toLowerCase() || '';
+    if (inlineDisplay === 'none') return true;
+    if (typeof getComputedStyle === 'function' && getComputedStyle(el).display === 'none') return true;
+    return false;
+}
+
+/**
+ * Checks CSS `visibility: hidden`/`collapse` walking upward to `boundary`, honoring explicit
+ * `visibility: visible` overrides on nearer descendants (matching `selectedContent`, W22-27).
+ */
+function isCopyVisibilityHidden(el: Element | null, boundary: Element): boolean {
+    let cur: Element | null = el;
+    while (cur && cur !== boundary) {
+        const inlineVis = (cur as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
+        const computedVis = typeof getComputedStyle === 'function'
+            ? (getComputedStyle(cur).visibility?.trim().toLowerCase() || '')
+            : '';
+        if (inlineVis === 'visible') return false;
+        if (inlineVis === 'hidden' || inlineVis === 'collapse') return true;
+        if (computedVis === 'hidden' || computedVis === 'collapse') return true;
+        cur = cur.parentElement;
+    }
+    return false;
+}
 
 /** Returns the sole meaningful `<code>` child of a `<pre>` (e.g. generated fenced blocks), or null for mixed HTML `<pre>` (including preformatted whitespace siblings, W16-05). */
 export function soleCodeChild(pre: Element): HTMLElement | null {
@@ -36,24 +68,29 @@ export function soleCodeChild(pre: Element): HTMLElement | null {
     return codeEl;
 }
 
-function readPreNode(node: Node): string {
-    if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-    if (!(node instanceof Element) || node.matches(ignored) || isRendererOwned(node, 'ui-control')) return '';
-    if (node.tagName === 'BR') return '\n';
+function readPreNode(node: Node, boundary: Element): string {
+    if (node.nodeType === Node.TEXT_NODE) {
+        if (isCopyVisibilityHidden(node.parentElement, boundary)) return '';
+        return node.textContent || '';
+    }
+    if (!(node instanceof Element) || isCopySubtreeExcluded(node, boundary)) return '';
+    if (node.tagName === 'BR') {
+        return isCopyVisibilityHidden(node, boundary) ? '' : '\n';
+    }
     let text = '';
     for (const child of Array.from(node.childNodes)) {
-        text += readPreNode(child);
+        text += readPreNode(child, boundary);
     }
     return text;
 }
 
 function readPreText(pre: Element): string {
     const sole = soleCodeChild(pre);
-    if (sole) return readPreNode(sole);
+    if (sole) return readPreNode(sole, sole);
     let text = '';
     for (const child of Array.from(pre.childNodes)) {
-        if (child instanceof Element && child.matches(ignored)) continue;
-        text += readPreNode(child);
+        if (child instanceof Element && isCopySubtreeExcluded(child, pre)) continue;
+        text += readPreNode(child, pre);
     }
     return text;
 }
@@ -84,24 +121,28 @@ const labels: Record<string, [string, string, string, string, string]> = {
 
 export function blockPlainText(element: Element): string {
     function read(node: Node): string {
-        if (node.nodeType === Node.TEXT_NODE) return node.textContent || '';
-        if (!(node instanceof Element) || node.matches(ignored) || isRendererOwned(node, 'ui-control')) return '';
+        if (node.nodeType === Node.TEXT_NODE) {
+            if (isCopyVisibilityHidden(node.parentElement, element)) return '';
+            return node.textContent || '';
+        }
+        if (!(node instanceof Element) || isCopySubtreeExcluded(node, element)) return '';
         const math = originalMathSource(node);
-        if (math !== undefined) return math;
+        if (math !== undefined) return isCopyVisibilityHidden(node, element) ? '' : math;
         // Serialize renderer-owned diagrams (Mermaid, Graphviz, Vega, Typst) from stored source
         // so copying a diagram-containing blockquote never drops it or sends an empty string (W14-08).
         const diagram = originalDiagramSource(node);
-        if (diagram !== undefined) return diagram.source;
-        if (node.tagName === 'PRE') return snapshots.get(node) ?? readPreText(node);
-        if (node.tagName === 'IMG') return node.getAttribute('alt') || '';
+        if (diagram !== undefined) return isCopyVisibilityHidden(node, element) ? '' : diagram.source;
+        if (node.tagName === 'PRE') return isCopyVisibilityHidden(node, element) ? readPreText(node) : (snapshots.get(node) ?? readPreText(node));
+        if (node.tagName === 'IMG') return isCopyVisibilityHidden(node, element) ? '' : (node.getAttribute('alt') || '');
         if (node.tagName === 'INPUT' && (node as HTMLInputElement).type === 'checkbox') {
+            if (isCopyVisibilityHidden(node, element)) return '';
             if (node.classList.contains('task-list-item-checkbox') || node.closest('li.task-list-item')) {
                 return (node as HTMLInputElement).checked ? '[x]' : '[ ]';
             }
             return '';
         }
-        if (node.tagName === 'BR') return '\n';
-        if (node.tagName === 'UL' || node.tagName === 'OL') return Array.from(node.children).map(read).join('\n');
+        if (node.tagName === 'BR') return isCopyVisibilityHidden(node, element) ? '' : '\n';
+        if (node.tagName === 'UL' || node.tagName === 'OL') return Array.from(node.children).map(read).filter(Boolean).join('\n');
         if (node.tagName === 'TABLE') {
             return directTableRows(node).map(row =>
                 Array.from(row.children).map(cell => read(cell)).join('\t')
@@ -116,6 +157,7 @@ export function blockPlainText(element: Element): string {
             const isBlock = child instanceof Element && blocks.has(child.tagName);
             const isBR = child instanceof Element && child.tagName === 'BR';
             if (child.nodeType === Node.TEXT_NODE) {
+                if (isCopyVisibilityHidden(child.parentElement, element)) continue;
                 let text = child.textContent || '';
                 if (previousWasBR && /^\r?\n/.test(text)) {
                     // Markdown hard breaks render as `<br>\n`; strip the single formatting newline
@@ -226,9 +268,11 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
             } else {
                 const failure = document.createElement(originalMathSource(block) !== undefined && block.tagName === 'SPAN' ? 'span' : 'div'); failure.className = 'block-copy-error';
                 // Carry the failing block's own validated source range without adding a duplicate
-                // `[data-source-line]` gutter target (W21-14).
-                const rawStart = Number(block.getAttribute('data-source-line') ?? block.getAttribute('data-math-first'));
-                const rawEnd = Number(block.getAttribute('data-source-line-end') ?? block.getAttribute('data-math-last') ?? rawStart);
+                // `[data-source-line]` gutter target, including WeakMap-stored inline formula line
+                // ranges (W21-14, W22-28).
+                const mathRange = originalMathSourceRange(block);
+                const rawStart = Number(block.getAttribute('data-source-line') ?? block.getAttribute('data-math-first') ?? mathRange?.firstLine);
+                const rawEnd = Number(block.getAttribute('data-source-line-end') ?? block.getAttribute('data-math-last') ?? mathRange?.lastLine ?? rawStart);
                 if (Number.isInteger(rawStart) && rawStart > 0 && Number.isInteger(rawEnd) && rawEnd >= rawStart) {
                     failure.setAttribute('data-feedback-line-start', String(rawStart));
                     failure.setAttribute('data-feedback-line-end', String(rawEnd));

@@ -2,6 +2,7 @@ import { workflowLabels } from './reading-workflow-ui';
 import { currentRendererLanguage, type SupportedLanguage } from './renderer-strings';
 import { isPlainTab } from './keyboard-shortcuts';
 import { closeDiagramFocus, isDiagramFocusOpen } from './diagram-focus';
+import { subscribePassiveWheel } from './follow-file';
 import { escapeHtml } from './frontmatter';
 const FIRST_RUN_KEY = 'fluxmd-help-shown-v1';
 const CMD_HOLD_DELAY_MS = 2000;
@@ -333,6 +334,8 @@ export class HelpOverlay {
     private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
     private keyupHandler: ((e: KeyboardEvent) => void) | null = null;
     private blurHandler: (() => void) | null = null;
+    private wheelOrGestureHandler: (() => void) | null = null;
+    private unsubscribeWheel: (() => void) | null = null;
     private overlayChangeHandler: (() => void) | null = null;
     private previousFocus: HTMLElement | null = null;
     private shieldedSiblings: Array<{ el: Element; prevAriaHidden: string | null }> = [];
@@ -465,7 +468,26 @@ export class HelpOverlay {
             clearTimeout(this.cmdHoldTimer);
             this.cmdHoldTimer = null;
         }
+        this.unsubscribeWheel?.();
+        this.unsubscribeWheel = null;
         this.cmdHoldActive = false;
+    }
+
+    /** Cancels a pending Cmd/Ctrl hold timer when modifier scrolling or gesturing begins (W22-35). */
+    public cancelPendingHold(): void {
+        if (this.cmdHoldTimer) {
+            this.cancelCmdHold();
+        }
+    }
+
+    /** Scrolls the Help modal body when visible instead of moving the background document (W22-30). */
+    public scrollContent(x: number, y: number): boolean {
+        if (!this.isVisible || !this.overlayEl) return false;
+        const body = this.overlayEl.querySelector<HTMLElement>('.help-body');
+        if (body && typeof body.scrollBy === 'function') {
+            body.scrollBy(x, y);
+        }
+        return true;
     }
 
     private registerKeyListeners(): void {
@@ -521,7 +543,11 @@ export class HelpOverlay {
             }
 
             if ((e.key === 'Meta' || e.key === 'Control') && !e.repeat && !this.cmdHoldActive && !this.cmdHoldTimer && this.isCmdHoldEnabled()) {
+                this.unsubscribeWheel?.();
+                this.unsubscribeWheel = subscribePassiveWheel(() => this.cancelPendingHold());
                 this.cmdHoldTimer = setTimeout(() => {
+                    this.unsubscribeWheel?.();
+                    this.unsubscribeWheel = null;
                     this.cmdHoldActive = true;
                     this.show();
                 }, CMD_HOLD_DELAY_MS);
@@ -535,6 +561,7 @@ export class HelpOverlay {
         };
 
         this.blurHandler = () => this.cancelCmdHold();
+        this.wheelOrGestureHandler = () => this.cancelPendingHold();
         this.overlayChangeHandler = () => {
             if (isDiagramFocusOpen()) this.dismissToast();
         };
@@ -542,6 +569,8 @@ export class HelpOverlay {
         document.addEventListener('keydown', this.keydownHandler, true);
         document.addEventListener('keyup', this.keyupHandler);
         window.addEventListener('blur', this.blurHandler);
+        window.addEventListener('gesturestart', this.wheelOrGestureHandler, { passive: true, capture: true });
+        window.addEventListener('gesturechange', this.wheelOrGestureHandler, { passive: true, capture: true });
         document.addEventListener('flux-overlay-changed', this.overlayChangeHandler);
     }
 
@@ -689,10 +718,17 @@ export class HelpOverlay {
         if (this.keydownHandler) document.removeEventListener('keydown', this.keydownHandler, true);
         if (this.keyupHandler) document.removeEventListener('keyup', this.keyupHandler);
         if (this.blurHandler) window.removeEventListener('blur', this.blurHandler);
+        this.unsubscribeWheel?.();
+        this.unsubscribeWheel = null;
+        if (this.wheelOrGestureHandler) {
+            window.removeEventListener('gesturestart', this.wheelOrGestureHandler, true);
+            window.removeEventListener('gesturechange', this.wheelOrGestureHandler, true);
+        }
         if (this.overlayChangeHandler) document.removeEventListener('flux-overlay-changed', this.overlayChangeHandler);
         this.keydownHandler = null;
         this.keyupHandler = null;
         this.blurHandler = null;
+        this.wheelOrGestureHandler = null;
         this.overlayChangeHandler = null;
         this.overlayEl?.remove();
         this.overlayEl = null;

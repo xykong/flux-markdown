@@ -43,10 +43,17 @@ function parseInlineStyleProp(svg: SVGSVGElement, prop: string): string | null {
  * or fallback dimensions when explicit pixel lengths are absent.
  */
 export function resolveSVGExportDimensions(svg: SVGSVGElement): { width: number; height: number } | null {
-    const inlineWidth = parseSVGLengthPx(parseInlineStyleProp(svg, 'width'));
-    const inlineHeight = parseSVGLengthPx(parseInlineStyleProp(svg, 'height'));
-    const explicitWidth = inlineWidth ?? parseSVGLengthPx(svg.getAttribute('width'));
-    const explicitHeight = inlineHeight ?? parseSVGLengthPx(svg.getAttribute('height'));
+    const rawInlineWidth = parseInlineStyleProp(svg, 'width');
+    const rawInlineHeight = parseInlineStyleProp(svg, 'height');
+    // Distinguish explicit inline CSS `auto` from an absent declaration so higher-priority
+    // `height: auto` / `width: auto` overrides presentation attributes and derives the
+    // remaining dimension from `viewBox` (W22-18).
+    const inlineWidthIsAuto = rawInlineWidth?.trim().toLowerCase() === 'auto';
+    const inlineHeightIsAuto = rawInlineHeight?.trim().toLowerCase() === 'auto';
+    const inlineWidth = inlineWidthIsAuto ? undefined : parseSVGLengthPx(rawInlineWidth);
+    const inlineHeight = inlineHeightIsAuto ? undefined : parseSVGLengthPx(rawInlineHeight);
+    const explicitWidth = inlineWidth ?? (inlineWidthIsAuto ? undefined : parseSVGLengthPx(svg.getAttribute('width')));
+    const explicitHeight = inlineHeight ?? (inlineHeightIsAuto ? undefined : parseSVGLengthPx(svg.getAttribute('height')));
     const box = parseViewBox(svg);
     if (explicitWidth !== undefined && explicitHeight !== undefined) {
         return { width: explicitWidth, height: explicitHeight };
@@ -102,10 +109,14 @@ function metricsForSVG(svg: SVGSVGElement): SVGMetrics | undefined {
     const box = parseViewBox(svg);
     const viewWidth = box ? box[2] : undefined;
     const viewHeight = box ? box[3] : undefined;
-    const inlineWidth = pixels(parseInlineStyleProp(svg, 'width'));
-    const inlineHeight = pixels(parseInlineStyleProp(svg, 'height'));
-    const explicitWidth = inlineWidth ?? pixels(svg.getAttribute('width'));
-    const explicitHeight = inlineHeight ?? pixels(svg.getAttribute('height'));
+    const rawInlineWidth = parseInlineStyleProp(svg, 'width');
+    const rawInlineHeight = parseInlineStyleProp(svg, 'height');
+    const inlineWidthIsAuto = rawInlineWidth?.trim().toLowerCase() === 'auto';
+    const inlineHeightIsAuto = rawInlineHeight?.trim().toLowerCase() === 'auto';
+    const inlineWidth = inlineWidthIsAuto ? undefined : pixels(rawInlineWidth);
+    const inlineHeight = inlineHeightIsAuto ? undefined : pixels(rawInlineHeight);
+    const explicitWidth = inlineWidth ?? (inlineWidthIsAuto ? undefined : pixels(svg.getAttribute('width')));
+    const explicitHeight = inlineHeight ?? (inlineHeightIsAuto ? undefined : pixels(svg.getAttribute('height')));
     const declaredMax = pixels(parseInlineStyleProp(svg, 'max-width'));
 
     // Prefer authored CSS dimensions over logical viewBox user units (W7-08).

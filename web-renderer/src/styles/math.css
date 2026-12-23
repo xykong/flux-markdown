@@ -128,4 +128,18 @@ span.math-inline-overflow {
         max-width: 100%;
         height: auto;
     }
+    .math-print-overflow-source {
+        display: block;
+        margin: 6px 0 0;
+        padding: 6px 8px;
+        border: 1px solid #d1d9e0;
+        border-radius: 4px;
+        background: #f6f8fa !important;
+        color: #1f2328 !important;
+        font: 10pt/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+        text-align: left;
+        white-space: pre-wrap !important;
+        overflow-wrap: anywhere !important;
+        word-break: break-word !important;
+    }
 }

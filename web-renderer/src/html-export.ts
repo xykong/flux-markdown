@@ -3,7 +3,7 @@ import { shellElementById } from './reading-controls';
 import { buildCleanStaticSourceHTML, restoreDiffStyledElement } from './diff-animator';
 import { originalDisplayForCollapsedQuote } from './blockquote-collapse';
 import { escapeHtml } from './frontmatter';
-import { findElementByAnchorInRoot } from './anchor-navigation';
+import { createUnambiguousAnchorResolver } from './anchor-navigation';
 import { parseSrcset, preservedSVGFragment, relativeImageSource, splitLocalImageSuffix } from './image-source';
 import { cloneWithOriginMap, isRendererOwned } from './renderer-owned';
 import { renderTSVTable } from './tsv';
@@ -74,6 +74,20 @@ function escapeStyleContent(css: string): string {
 }
 
 const WOFF2_URL_RE = /url\((["']?)([^)"']+\.woff2(?:\?[^)"']*)?)\1\)/gi;
+const cachedBundledFontDataURIs = new Map<string, string>();
+
+function isBundledWebFontURL(rawUrl: string): URL | null {
+    if (!rawUrl || rawUrl.startsWith('data:')) return null;
+    try {
+        const resolved = new URL(rawUrl, window.location.href);
+        if (resolved.origin === window.location.origin || resolved.protocol === 'flux-renderer:') {
+            return resolved;
+        }
+    } catch {
+        // Invalid URL handled by caller.
+    }
+    return null;
+}
 
 function resolveStylesheetFontUrls(cssRuleText: string, sheetBaseHref: string): string {
     return cssRuleText.replace(WOFF2_URL_RE, (full, _quote, rawUrl: string) => {
@@ -85,6 +99,86 @@ function resolveStylesheetFontUrls(cssRuleText: string, sheetBaseHref: string): 
             return full;
         }
     });
+}
+
+function substituteCachedWebFonts(cssText: string): { css: string; unresolvedBundledFonts: string[] } {
+    const unresolvedBundledFonts: string[] = [];
+    const updated = cssText.replace(WOFF2_URL_RE, (full, _quote, rawUrl: string) => {
+        if (!rawUrl || rawUrl.startsWith('data:')) return full;
+        const direct = cachedBundledFontDataURIs.get(rawUrl);
+        if (direct) return `url("${direct}")`;
+        const resolved = isBundledWebFontURL(rawUrl);
+        if (resolved) {
+            const cached = cachedBundledFontDataURIs.get(resolved.href);
+            if (cached) return `url("${cached}")`;
+            unresolvedBundledFonts.push(resolved.href);
+        }
+        return full;
+    });
+    return { css: updated, unresolvedBundledFonts };
+}
+
+/**
+ * Collects scoped CSS rules required for standalone SVG `<foreignObject>` exports (KaTeX layout
+ * rules and `@font-face` declarations with cached inlined WOFF2 data URIs, W22-19).
+ */
+export function collectStandaloneForeignObjectStyles(svg: SVGSVGElement): string {
+    const hasKatex = !!svg.querySelector('.katex');
+    const seen = new Set<string>();
+    const chunks: string[] = [];
+    for (const sheet of Array.from(document.styleSheets)) {
+        try {
+            if (!sheet.cssRules) continue;
+            const sheetBaseHref = sheet.href || window.location.href;
+            for (const rule of Array.from(sheet.cssRules)) {
+                if (rule.type === CSSRule.FONT_FACE_RULE) {
+                    const resolved = resolveStylesheetFontUrls(rule.cssText, sheetBaseHref);
+                    const { css } = substituteCachedWebFonts(resolved);
+                    if (!seen.has(css)) {
+                        seen.add(css);
+                        chunks.push(css);
+                    }
+                    continue;
+                }
+                const text = rule.cssText;
+                if (hasKatex && text.includes('.katex')) {
+                    if (!seen.has(text)) {
+                        seen.add(text);
+                        chunks.push(text);
+                    }
+                    continue;
+                }
+                if (rule.type === CSSRule.STYLE_RULE) {
+                    const selector = (rule as CSSStyleRule).selectorText;
+                    if (!selector) continue;
+                    try {
+                        if (svg.querySelector(selector)) {
+                            if (!seen.has(text)) {
+                                seen.add(text);
+                                chunks.push(text);
+                            }
+                        }
+                    } catch {
+                        // Ignore non-queryable pseudo-element selectors unless KaTeX-scoped.
+                    }
+                }
+            }
+        } catch {
+            // Skip cross-origin stylesheets safely.
+        }
+    }
+    return escapeStyleContent(chunks.join('\n'));
+}
+
+/** Preloads and caches bundled WOFF2 fonts as data URIs when KaTeX CSS loads (W22-19, W22-20). */
+export async function preloadBundledWebFonts(timeoutMs = 8000): Promise<boolean> {
+    const cssText = collectStylesheetRules(true);
+    const res = await inlineBundledWebFonts(cssText, timeoutMs);
+    return res.ok;
+}
+
+export function clearBundledWebFontCacheForTesting(): void {
+    cachedBundledFontDataURIs.clear();
 }
 
 export function collectStylesheetRules(includeWebFonts = true): string {
@@ -152,6 +246,12 @@ async function inlineBundledWebFonts(
         // Only inline same-origin bundled renderer fonts (never arbitrary remote URLs).
         if (resolved.origin !== window.location.origin && resolved.protocol !== 'flux-renderer:') continue;
 
+        const cached = cachedBundledFontDataURIs.get(resolved.href) ?? cachedBundledFontDataURIs.get(rawUrl);
+        if (cached) {
+            replacements.set(rawUrl, cached);
+            continue;
+        }
+
         const remaining = deadline - Date.now();
         if (remaining <= 0) {
             return { css: cssText, ok: false, error: 'font-load-timeout' };
@@ -179,7 +279,9 @@ async function inlineBundledWebFonts(
                 return { css: cssText, ok: false, error: 'font-budget-exceeded' };
             }
             totalFontBytes += buffer.byteLength;
-            replacements.set(rawUrl, `data:font/woff2;base64,${uint8ToBase64(new Uint8Array(buffer))}`);
+            const dataUri = `data:font/woff2;base64,${uint8ToBase64(new Uint8Array(buffer))}`;
+            cachedBundledFontDataURIs.set(resolved.href, dataUri);
+            replacements.set(rawUrl, dataUri);
         } catch (err) {
             const msg = err instanceof Error && err.message === 'font-load-timeout' ? 'font-load-timeout' : 'font-load-failed';
             return { css: cssText, ok: false, error: msg };
@@ -216,12 +318,135 @@ function generateUniqueExportNonce(existingContent: string): string {
     return `__FLUX_IMG_${Date.now().toString(36)}_`;
 }
 
-function buildCleanPreviewClone(
+interface BlobImageRef {
+    url: string;
+    apply: (dataUri: string) => void;
+}
+
+function collectBlobImageRefs(clone: Element): BlobImageRef[] {
+    const refs: BlobImageRef[] = [];
+    clone.querySelectorAll<HTMLSourceElement | HTMLImageElement>('source[srcset], img[srcset]').forEach(el => {
+        const rawSrcset = el.getAttribute('srcset');
+        if (!rawSrcset) return;
+        const entries = parseSrcset(rawSrcset);
+        if (!entries.some(e => /^blob:/i.test(e.url))) return;
+        const resolvedEntries = entries.map(e => ({ ...e }));
+        for (const entry of resolvedEntries) {
+            if (/^blob:/i.test(entry.url)) {
+                refs.push({
+                    url: entry.url,
+                    apply: (dataUri: string) => {
+                        entry.url = dataUri;
+                        el.setAttribute(
+                            'srcset',
+                            resolvedEntries.map(e => (e.descriptor ? `${e.url} ${e.descriptor}` : e.url)).join(', ')
+                        );
+                    },
+                });
+            }
+        }
+    });
+    clone.querySelectorAll<HTMLImageElement>('img[src]').forEach(img => {
+        const src = (img.getAttribute('src') || '').trim();
+        if (!/^blob:/i.test(src)) return;
+        refs.push({
+            url: src,
+            apply: (dataUri: string) => img.setAttribute('src', dataUri),
+        });
+    });
+    clone.querySelectorAll('svg image').forEach(svgImg => {
+        const hasStandardHref = svgImg.hasAttribute('href');
+        const rawHref = hasStandardHref
+            ? (svgImg.getAttribute('href') ?? '').trim()
+            : (svgImg.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? svgImg.getAttribute('xlink:href') ?? '').trim();
+        if (!/^blob:/i.test(rawHref)) return;
+        refs.push({
+            url: rawHref,
+            apply: (dataUri: string) => {
+                if (hasStandardHref) svgImg.setAttribute('href', dataUri);
+                else svgImg.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', dataUri);
+            },
+        });
+    });
+    return refs;
+}
+
+async function materializeBlobImageRefs(
+    refs: BlobImageRef[],
+    timeoutMs = 8000
+): Promise<{ ok: boolean; error?: string }> {
+    if (refs.length === 0) return { ok: true };
+    if (typeof fetch !== 'function') {
+        return { ok: false, error: 'blob-image-unavailable' };
+    }
+    const cache = new Map<string, string>();
+    const maxSingleBytes = 10 * 1024 * 1024;
+    const maxTotalBytes = 24 * 1024 * 1024;
+    let totalBytes = 0;
+    const deadline = Date.now() + timeoutMs;
+
+    for (const ref of refs) {
+        const baseUrl = ref.url.split('#')[0];
+        const hashIdx = ref.url.indexOf('#');
+        const fragment = hashIdx >= 0 ? ref.url.slice(hashIdx) : '';
+        const cached = cache.get(baseUrl);
+        if (cached) {
+            ref.apply(cached + fragment);
+            continue;
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+            return { ok: false, error: 'blob-image-timeout' };
+        }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+            const response = await Promise.race([
+                fetch(baseUrl, controller ? { signal: controller.signal } : undefined),
+                new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => {
+                        controller?.abort();
+                        reject(new Error('blob-image-timeout'));
+                    }, remaining);
+                }),
+            ]);
+            if (!response.ok) {
+                return { ok: false, error: 'blob-image-unavailable' };
+            }
+            const buffer = await response.arrayBuffer();
+            if (buffer.byteLength === 0 || buffer.byteLength > maxSingleBytes) {
+                return { ok: false, error: 'blob-image-invalid' };
+            }
+            if (totalBytes + buffer.byteLength > maxTotalBytes) {
+                return { ok: false, error: 'blob-image-budget-exceeded' };
+            }
+            totalBytes += buffer.byteLength;
+            const rawMime = (response.headers?.get('content-type') || '').split(';')[0].trim().toLowerCase();
+            const mime = rawMime.startsWith('image/') ? rawMime : 'application/octet-stream';
+            if (!mime.startsWith('image/')) {
+                return { ok: false, error: 'blob-image-unsupported' };
+            }
+            const dataUri = `data:${mime};base64,${uint8ToBase64(new Uint8Array(buffer))}`;
+            cache.set(baseUrl, dataUri);
+            ref.apply(dataUri + fragment);
+        } catch (err) {
+            const msg = err instanceof Error && err.message === 'blob-image-timeout'
+                ? 'blob-image-timeout'
+                : 'blob-image-unavailable';
+            return { ok: false, error: msg };
+        } finally {
+            if (timer !== undefined) clearTimeout(timer);
+        }
+    }
+    return { ok: true };
+}
+
+function buildCleanPreviewCloneDom(
     previewDiv: HTMLElement | null,
     tokenizeLocalImages: boolean
-): { innerHTML: string; slots: ExportImageSlot[] } {
+): { clone: HTMLElement | null; staticHTML?: string; slots: ExportImageSlot[]; hasBlobImages: boolean } {
     const slots: ExportImageSlot[] = [];
-    if (!previewDiv) return { innerHTML: '', slots };
+    if (!previewDiv) return { clone: null, staticHTML: '', slots, hasBlobImages: false };
 
     const isSourceMode = previewDiv.classList.contains('source-mode');
 
@@ -230,16 +455,18 @@ function buildCleanPreviewClone(
         if (activeSourceSnapshot.format === 'tsv') {
             const container = document.createElement('div');
             container.appendChild(buildTSVSourceFragment(previewDiv, activeSourceSnapshot));
-            return { innerHTML: container.innerHTML, slots };
+            return { clone: null, staticHTML: container.innerHTML, slots, hasBlobImages: false };
         }
         return {
-            innerHTML: buildCleanStaticSourceHTML(
+            clone: null,
+            staticHTML: buildCleanStaticSourceHTML(
                 activeSourceSnapshot.text,
                 activeSourceSnapshot.theme,
                 activeSourceSnapshot.sourceLineStart ?? 0,
                 activeSourceSnapshot.sourceLineStartUnknown === true
             ),
             slots,
+            hasBlobImages: false,
         };
     }
 
@@ -321,9 +548,9 @@ function buildCleanPreviewClone(
         }
     });
 
-    // Rewrite internal `#fragment` links using the same root-scoped anchor resolver as live navigation:
-    // preserve exact surviving IDs, remap DOMPurify/shell-prefixed `data-heading-slug` targets (W03),
-    // and rewrite unambiguous fuzzy spelling variants (e.g. `#Quick-Start` / `#quick_start` -> `#quick-start`) (W8-16).
+    // Rewrite internal `#fragment` links using a single pre-indexed O(H + L) unambiguous resolver
+    // so large manuals with many missing/fuzzy links never rescan the clone per miss (W03, W8-16, W22-22).
+    const resolveAnchorId = createUnambiguousAnchorResolver(clone);
     const survivingIds = new Set<string>();
     const slugToId = new Map<string, string>();
     clone.querySelectorAll<HTMLElement>('[id]').forEach(el => {
@@ -357,8 +584,7 @@ function buildCleanPreviewClone(
             if (standardHref === null) setAnchorHref(rawHref);
             return;
         }
-        const resolved = findElementByAnchorInRoot(decoded, clone, { unambiguousOnly: true });
-        const canonicalId = resolved?.getAttribute('id');
+        const canonicalId = resolveAnchorId(decoded);
         if (canonicalId) {
             setAnchorHref(`#${canonicalId}`);
         } else if (standardHref === null) {
@@ -672,7 +898,20 @@ function buildCleanPreviewClone(
         }
     });
 
-    return { innerHTML: clone.innerHTML, slots };
+    const hasBlobImages = collectBlobImageRefs(clone).length > 0;
+    return { clone, slots, hasBlobImages };
+}
+
+function buildCleanPreviewClone(
+    previewDiv: HTMLElement | null,
+    tokenizeLocalImages: boolean
+): { innerHTML: string; slots: ExportImageSlot[]; hasBlobImages: boolean } {
+    const res = buildCleanPreviewCloneDom(previewDiv, tokenizeLocalImages);
+    return {
+        innerHTML: res.clone ? res.clone.innerHTML : (res.staticHTML ?? ''),
+        slots: res.slots,
+        hasBlobImages: res.hasBlobImages,
+    };
 }
 
 interface DocumentExportMetadata {
@@ -818,17 +1057,31 @@ export function exportDocumentHTML(): string {
     closeDiagramFocus();
     const previewDiv = shellElementById('markdown-preview');
     const hasKaTeX = !!previewDiv?.querySelector('.katex');
-    const cssText = collectStylesheetRules(hasKaTeX);
+    let cssText = collectStylesheetRules(hasKaTeX);
+    if (hasKaTeX) {
+        // Embed preloaded KaTeX font bytes synchronously, or fail explicitly rather than
+        // writing CSP-blocked external font URLs into standalone HTML (W22-20).
+        const sub = substituteCachedWebFonts(cssText);
+        if (sub.unresolvedBundledFonts.length > 0) {
+            throw new Error('Cannot export HTML synchronously: bundled web fonts are not embedded; use exportHTMLPackage()');
+        }
+        cssText = sub.css;
+    }
     const meta = captureDocumentExportMetadata(previewDiv);
-    const { innerHTML } = buildCleanPreviewClone(previewDiv, false);
+    const { innerHTML, hasBlobImages } = buildCleanPreviewClone(previewDiv, false);
+    if (hasBlobImages) {
+        // Transient blob: URLs cannot load in a standalone HTML file (W22-21).
+        throw new Error('Cannot export HTML synchronously: transient blob images require exportHTMLPackage()');
+    }
     return assembleStandaloneHTML(cssText, meta, innerHTML);
 }
 
 /**
  * Structured async HTML export for the Host App: captures an immutable DOM/style/theme
- * snapshot before awaiting bundled KaTeX WOFF2 fonts, rejects concurrent render/theme
- * changes across awaits, and replaces ONLY local image `src`/`srcset`/`href` attributes
- * with per-export nonce tokens so Swift never runs regexes over prose, code, or links.
+ * snapshot before awaiting bundled KaTeX WOFF2 fonts and blob image materialization,
+ * rejects concurrent render/theme changes across awaits, and replaces ONLY local image
+ * `src`/`srcset`/`href` attributes with per-export nonce tokens so Swift never runs regexes
+ * over prose, code, or links (W22-21).
  */
 export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
     closeDiagramFocus();
@@ -848,7 +1101,30 @@ export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
     const hasKaTeX = !!previewDiv.querySelector('.katex');
     let cssText = collectStylesheetRules(hasKaTeX);
     const meta = captureDocumentExportMetadata(previewDiv);
-    const { innerHTML, slots } = buildCleanPreviewClone(previewDiv, true);
+    const built = buildCleanPreviewCloneDom(previewDiv, true);
+    const { slots } = built;
+    const blobRefs = built.clone ? collectBlobImageRefs(built.clone) : [];
+
+    if (blobRefs.length > 0) {
+        const blobResult = await materializeBlobImageRefs(blobRefs);
+        if (!blobResult.ok) {
+            return { html: '', slots: [], status: 'failed', error: blobResult.error || 'blob-image-unavailable' };
+        }
+        const midRev = revisionProvider ? revisionProvider() : null;
+        if (startRev && midRev && (
+            midRev.generation !== startRev.generation ||
+            midRev.themeRevision !== startRev.themeRevision ||
+            midRev.themePending === true ||
+            midRev.status !== 'completed'
+        )) {
+            return { html: '', slots: [], status: 'failed', error: 'render-changed' };
+        }
+    }
+
+    if (built.clone && collectBlobImageRefs(built.clone).length > 0) {
+        return { html: '', slots: [], status: 'failed', error: 'blob-image-unavailable' };
+    }
+    const innerHTML = built.clone ? built.clone.innerHTML : (built.staticHTML ?? '');
 
     if (hasKaTeX) {
         const fontResult = await inlineBundledWebFonts(cssText);

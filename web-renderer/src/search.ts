@@ -2,6 +2,7 @@ import { originalMathSource } from './math-source-store';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { expandCollapsedQuote, isRendererCollapsedQuote, revealCollapsedAncestors } from './blockquote-collapse';
 import { shellElementById } from './reading-controls';
+import { captureRootSelectionRestore } from './selection-preserve';
 
 /**
  * Search engine for finding and highlighting text in the rendered markdown content.
@@ -472,6 +473,10 @@ export class SearchEngine {
     }
 
     private clearHighlightNodes(): void {
+        const preview = this.ownedSpans.size > 0 ? shellElementById('markdown-preview') : null;
+        // Preserve any live directional selection inside `#markdown-preview` when unwrapping
+        // Find spans and normalizing text nodes (W22-23).
+        const restoreSelection = preview ? captureRootSelectionRestore(preview) : null;
         for (const el of this.activeTargets) {
             el.classList.remove(this.activeHighlightClassName);
             unmarkRendererOwned(el, 'search-active');
@@ -499,6 +504,9 @@ export class SearchEngine {
         }
         this.ownedSpans.clear();
         dirtyParents.forEach(parent => parent.normalize());
+        if (restoreSelection && dirtyParents.size > 0) {
+            restoreSelection();
+        }
         this.materializedStart = -1;
         this.materializedEnd = -1;
     }
@@ -917,6 +925,8 @@ export class SearchEngine {
             });
         }
 
+        const preview = byTextNode.size > 0 ? shellElementById('markdown-preview') : null;
+        const restoreSelection = preview ? captureRootSelectionRestore(preview) : null;
         for (const [textNode, nodeSlices] of byTextNode) {
             const parent = textNode.parentNode;
             if (!parent) continue;
@@ -953,6 +963,9 @@ export class SearchEngine {
             }
 
             parent.replaceChild(fragment, textNode);
+        }
+        if (restoreSelection) {
+            restoreSelection();
         }
     }
 

@@ -1,5 +1,6 @@
 import { diagramForHost } from './diagram-zoom-controls';
 import { createStandaloneIncidentFeedbackControls, feedbackGeneration, validateFeedbackSourceRange, type ErrorKind } from './error-feedback';
+import { collectStandaloneForeignObjectStyles } from './html-export';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramFragment } from './safe-html';
@@ -9,7 +10,7 @@ import { workflowLabels, showWorkflowStatus } from './reading-workflow-ui';
 let nextID = 0;
 let latestRequestId = 0;
 let latestRequestGeneration = '';
-const completed = new Map<string, string>();
+const completed = new Map<string, { generation: string; status: string }>();
 const expiredCopyIds = new Set<string>();
 const pending = new Map<string, { host: Element; action: string; generation: string; timer?: ReturnType<typeof setTimeout> }>();
 const activeFailureNotices = new Map<Element, { element: HTMLElement; generation: string; dispose: () => void }>();
@@ -284,10 +285,33 @@ export function diagramSVG(host: Element): string {
             svg = entry.drawing.cloneNode(true) as SVGSVGElement;
             const clones = [svg, ...Array.from(svg.querySelectorAll('*'))];
             const properties = ['font-family', 'font-size', 'font-weight', 'font-style', 'color', 'fill', 'stroke', 'stroke-width', 'stroke-dasharray', 'opacity', 'text-anchor', 'dominant-baseline', 'display', 'white-space', 'line-height', 'padding', 'margin', 'background-color', 'border-radius', 'box-sizing', 'filter', 'marker-start', 'marker-mid', 'marker-end', 'stop-color', 'stop-opacity', 'stroke-linecap', 'stroke-linejoin'];
+            const foreignObjectLayoutProperties = [
+                'position', 'top', 'right', 'bottom', 'left', 'vertical-align',
+                'text-align', 'border-top-width', 'border-top-style', 'border-top-color',
+                'border-bottom-width', 'border-bottom-style', 'border-bottom-color',
+                'transform', 'transform-origin', 'width', 'height', 'min-width', 'min-height',
+            ];
             allOriginals.forEach((node, index) => {
                 const style = getComputedStyle(node), clone = clones[index] as SVGElement;
                 for (const property of properties) { const value = style.getPropertyValue(property); if (value) clone.style.setProperty(property, value.replace(/url\(["']?[^)"']*#([^)"']+)["']?\)/g, 'url(#$1)')); }
+                if (node !== entry.drawing && node.closest('foreignObject')) {
+                    for (const property of foreignObjectLayoutProperties) {
+                        const value = style.getPropertyValue(property);
+                        if (value) clone.style.setProperty(property, value);
+                    }
+                }
             });
+            // Embed scoped KaTeX / foreignObject stylesheet layout rules and cached @font-face
+            // resources so standalone Mermaid exports preserve stacked math labels (W22-19).
+            if (svg.querySelector('foreignObject')) {
+                const embeddedCss = collectStandaloneForeignObjectStyles(svg);
+                if (embeddedCss) {
+                    const styleEl = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+                    styleEl.setAttribute('type', 'text/css');
+                    styleEl.textContent = embeddedCss;
+                    svg.insertBefore(styleEl, svg.firstChild);
+                }
+            }
         } finally {
             for (const { el, removed } of temporarilyCleared) {
                 el.classList.add(...removed);
@@ -367,6 +391,8 @@ export function disposeAllDiagramActions(): void {
         noticeEntry.element.remove();
     }
     activeFailureNotices.clear();
+    completed.clear();
+    expiredCopyIds.clear();
     latestRequestId = 0;
     latestRequestGeneration = '';
 }
@@ -441,13 +467,25 @@ export function requestDiagramAction(host: Element, action: string): void {
 }
 export function diagramActionResult(id: string, generation: string, status: string): void {
     if (expiredCopyIds.has(id)) return;
+    if (status !== 'copied' && status !== 'saved' && status !== 'cancelled' && status !== 'openApp') return;
     const request = pending.get(id);
-    if ((!request && completed.get(id) !== generation) || (request && request.generation !== generation)) return;
-    if (request?.timer !== undefined) clearTimeout(request.timer);
-    if (request && (status === 'copied' || status === 'saved' || status === 'cancelled')) {
-        clearHostDiagramActionFailure(request.host);
+    const prevCompleted = completed.get(id);
+    if (request) {
+        if (request.generation !== generation) return;
+        if (request.timer !== undefined) clearTimeout(request.timer);
+        if (status === 'copied' || status === 'saved' || status === 'cancelled' || status === 'openApp') {
+            clearHostDiagramActionFailure(request.host);
+        }
+        pending.delete(id);
+        completed.set(id, { generation, status });
+    } else {
+        // Once a terminal receipt (`copied`, `saved`, `cancelled`) is confirmed, reject any
+        // duplicate or contradictory follow-up receipt for the same ID; only `openApp` handoffs
+        // may transition to a terminal outcome (W22-31).
+        if (!prevCompleted || prevCompleted.generation !== generation) return;
+        if (prevCompleted.status !== 'openApp' || status === 'openApp') return;
+        completed.set(id, { generation, status });
     }
-    pending.delete(id); completed.set(id, generation);
     while (completed.size > 100) { const oldest = completed.keys().next().value; if (oldest === undefined) break; completed.delete(oldest); }
     if (generation !== feedbackGeneration()) return;
     const numericId = Number(id);

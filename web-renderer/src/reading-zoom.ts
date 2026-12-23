@@ -1,6 +1,6 @@
 import { readingRect } from './reading-geometry';
 import { showZoomFeedback } from './reading-workflow-ui';
-import { diagramZoomAt, setExplicitDiagramZoomListener } from './diagram-zoom-controls';
+import { diagramForHost, diagramZoomAt, setExplicitDiagramZoomListener } from './diagram-zoom-controls';
 /** Zoom the reading column without scaling application chrome. */
 export interface ZoomPoint { x: number; y: number; gesture?: number; finished?: boolean }
 interface ReadingAnchor {
@@ -187,7 +187,12 @@ function preparePinch(
     const effectiveBase = Number.isFinite(base) && base > 0 ? base : appliedZoomLevel;
     const diagramOnly = options?.diagramOnly === true;
     const staleDocumentPinch = diagramOnly && pinch && !pinch.blocked && !pinch.diagram;
-    const staleDetachedDiagram = !!(pinch?.diagram && (!pinch.diagram.host.isConnected || (diagramOnly && !pinch.diagram.host.closest('body > section#diagram-focus[role="dialog"]'))));
+    const staleDetachedDiagram = !!(pinch?.diagram && (
+        !pinch.diagram.host.isConnected
+        || !pinch.diagram.drawing.isConnected
+        || !pinch.diagram.viewport.isConnected
+        || (diagramOnly && !pinch.diagram.host.closest('body > section#diagram-focus[role="dialog"]'))
+    ));
     if (!pinch || pinch.id !== gestureId || staleDocumentPinch || staleDetachedDiagram) {
         const diagram = diagramOnly ? focusedDiagramZoomAt(point) : diagramZoomAt(point);
         if (diagramOnly && !diagram) {
@@ -200,8 +205,8 @@ function preparePinch(
             pinch = {
                 id: gestureId, diagram, base: effectiveBase, factor: diagram?.controls.factor ?? 1,
                 x: point.x, y: point.y,
-                fractionX: rect ? (point.x - rect.left) / rect.width : 0,
-                fractionY: rect ? (point.y - rect.top) / rect.height : 0
+                fractionX: rect && rect.width > 0 ? (point.x - rect.left) / rect.width : 0,
+                fractionY: rect && rect.height > 0 ? (point.y - rect.top) / rect.height : 0
             };
         }
     }
@@ -217,9 +222,24 @@ function preparePinch(
             if (level !== null) { setReadingZoom(level, point); return; }
             const { diagram } = session;
             if (!diagram?.host.isConnected) return;
-            diagram.controls.setFactor(session.factor * ratio);
-            const rect = readingRect(diagram.drawing);
-            const viewport = diagram.viewport;
+            // Re-resolve the live drawing and viewport by host at frame execution so a theme
+            // refresh replacing the Mermaid SVG never pans against a detached zero rectangle (W22-13).
+            const live = diagramForHost(diagram.host);
+            if (!live || !live.drawing.isConnected || !live.viewport.isConnected) return;
+            live.controls.setFactor(session.factor * ratio);
+            if (live.drawing !== diagram.drawing || live.viewport !== diagram.viewport) {
+                // Rebase session cleanly to the newly mounted SVG/viewport without applying stale pan deltas.
+                session.diagram = live;
+                const liveRect = readingRect(live.drawing);
+                if (liveRect.width > 0 && liveRect.height > 0) {
+                    session.fractionX = (session.x - liveRect.left) / liveRect.width;
+                    session.fractionY = (session.y - liveRect.top) / liveRect.height;
+                }
+                return;
+            }
+            const rect = readingRect(live.drawing);
+            if (rect.width <= 0 || rect.height <= 0) return;
+            const viewport = live.viewport;
             const scale = readingRect(viewport).width / Math.max(1, viewport.offsetWidth);
             viewport.scrollLeft += (rect.left + rect.width * session.fractionX - session.x) / scale;
             const deltaY = rect.top + rect.height * session.fractionY - session.y;

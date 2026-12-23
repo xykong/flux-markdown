@@ -28,10 +28,12 @@ import './styles/selection-copy.css';
 import { diagramActionResult, disposeAllDiagramActions, pruneDiagramActions } from './diagram-actions';
 import {
     beginReadingRender,
+    commitReadingSurface,
     finishReadingRender,
     abortReadingRender,
     cancelPendingReadingFrames,
     captureReadingState,
+    markExplicitReadingNavigation,
     restoreReadingState,
     resyncScrollPosition,
     navigateReadingHistory,
@@ -41,6 +43,7 @@ import {
     saveReadingState,
     resetReadingHistory,
 } from './reading-state';
+import { captureContainerSelectionRestore, captureRootSelectionRestore } from './selection-preserve';
 import { closeDiagramFocus, diagramFocusRevision, focusedDiagramHostForRoot, isDiagramFocusOpen, stepFocusedDiagram, scrollReadingSurface, suspendDiagramFocusForPrint } from './diagram-focus';
 import {
     cancelPendingReadingZoom,
@@ -178,364 +181,6 @@ let disposeMathLayout: (() => void) | undefined;
 let disposeSVGZoom: SVGZoomHandle | undefined;
 let disposeMermaidLayout: MermaidLayoutHandle | undefined;
 
-interface SourceSelectionAnchor {
-    sourceLine: string | null;
-    survivingRowIndex: number;
-    charOffset: number;
-}
-
-function isOwnedRemovedDiffNode(node: Node, row: HTMLElement): boolean {
-    let cur: Element | null = node instanceof Element ? node : node.parentElement;
-    while (cur && cur !== row) {
-        if (cur.classList.contains('diff-char-removed')) return true;
-        cur = cur.parentElement;
-    }
-    return false;
-}
-
-function survivingSourceRows(root: HTMLElement): HTMLElement[] {
-    return Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line:not(.diff-exiting)'));
-}
-
-function survivingRowTextLength(row: HTMLElement): number {
-    let total = 0;
-    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-    for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
-        if (!isOwnedRemovedDiffNode(text, row)) total += text.data.length;
-    }
-    return total;
-}
-
-function compareDomPoints(aNode: Node, aOffset: number, bNode: Node, bOffset: number): number {
-    try {
-        const ra = document.createRange();
-        ra.setStart(aNode, aOffset);
-        ra.collapse(true);
-        const rb = document.createRange();
-        rb.setStart(bNode, bOffset);
-        rb.collapse(true);
-        return ra.compareBoundaryPoints(Range.START_TO_START, rb);
-    } catch {
-        return 0;
-    }
-}
-
-function applyRestoredSelection(
-    liveSel: Selection,
-    startPt: { node: Node; offset: number },
-    endPt: { node: Node; offset: number }
-): void {
-    try {
-        if (typeof liveSel.setBaseAndExtent === 'function') {
-            liveSel.setBaseAndExtent(startPt.node, startPt.offset, endPt.node, endPt.offset);
-        } else if (typeof liveSel.collapse === 'function' && typeof liveSel.extend === 'function') {
-            liveSel.collapse(startPt.node, startPt.offset);
-            liveSel.extend(endPt.node, endPt.offset);
-        } else {
-            const backward = compareDomPoints(startPt.node, startPt.offset, endPt.node, endPt.offset) > 0;
-            const r = document.createRange();
-            r.setStart(backward ? endPt.node : startPt.node, backward ? endPt.offset : startPt.offset);
-            r.setEnd(backward ? startPt.node : endPt.node, backward ? startPt.offset : endPt.offset);
-            liveSel.removeAllRanges();
-            liveSel.addRange(r);
-        }
-    } catch { /* ignore invalid restored range */ }
-}
-
-/**
- * Anchors a Source View selection endpoint by `data-source-line` + character offset in surviving
- * source text (excluding `.diff-exiting` rows and `.diff-char-removed` spans) so exiting diff
- * timers or print-time diff cleanup never shift restored selections onto the wrong line (W14-11).
- */
-function captureSourceSelectionPoint(root: HTMLElement, rows: HTMLElement[], node: Node, offset: number): SourceSelectionAnchor | null {
-    const el = node instanceof Element ? node : node.parentElement;
-    const row = el?.closest<HTMLElement>('.source-diff-line');
-    if (!row || !root.contains(row) || row.classList.contains('diff-exiting')) return null;
-    const survivingRowIndex = rows.indexOf(row);
-    if (survivingRowIndex < 0) return null;
-    const sourceLine = row.getAttribute('data-source-line');
-    try {
-        const prefixRange = document.createRange();
-        prefixRange.selectNodeContents(row);
-        prefixRange.setEnd(node, offset);
-        let charOffset = 0;
-        const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-        for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
-            if (isOwnedRemovedDiffNode(text, row)) continue;
-            if (text === node) {
-                charOffset += Math.max(0, Math.min(offset, text.data.length));
-                break;
-            }
-            const nodeRange = document.createRange();
-            nodeRange.selectNodeContents(text);
-            // Range.START_TO_END compares `prefixRange.end` against `nodeRange.start`:
-            // <= 0 means `prefixRange` ends at or before `text` starts.
-            if (prefixRange.compareBoundaryPoints(Range.START_TO_END, nodeRange) <= 0) break;
-            if (prefixRange.compareBoundaryPoints(Range.END_TO_END, nodeRange) >= 0) {
-                charOffset += text.data.length;
-            } else {
-                const partial = document.createRange();
-                partial.setStart(text, 0);
-                partial.setEnd(node, offset);
-                charOffset += partial.toString().length;
-                break;
-            }
-        }
-        return { sourceLine, survivingRowIndex, charOffset };
-    } catch {
-        return null;
-    }
-}
-
-/**
- * Resolves container-boundary Source View selections (e.g. `.source-diff-content` or `#markdown-preview`
- * endpoints) onto the first and last selected surviving rows while preserving selection direction (W15-12).
- */
-function captureMarkdownSourceSelectionAnchors(
-    root: HTMLElement,
-    sel: Selection
-): { anchor: SourceSelectionAnchor; focus: SourceSelectionAnchor } | null {
-    if (!sel.anchorNode || !sel.focusNode) return null;
-    const rows = survivingSourceRows(root);
-    if (rows.length === 0) return null;
-    const isBackward = compareDomPoints(sel.anchorNode, sel.anchorOffset, sel.focusNode, sel.focusOffset) > 0;
-    const startNode = isBackward ? sel.focusNode : sel.anchorNode;
-    const startOffset = isBackward ? sel.focusOffset : sel.anchorOffset;
-    const endNode = isBackward ? sel.anchorNode : sel.focusNode;
-    const endOffset = isBackward ? sel.anchorOffset : sel.focusOffset;
-
-    let startAnchor = captureSourceSelectionPoint(root, rows, startNode, startOffset);
-    if (!startAnchor) {
-        for (let i = 0; i < rows.length; i++) {
-            const row = rows[i];
-            if (compareDomPoints(row, row.childNodes.length, startNode, startOffset) > 0) {
-                startAnchor = {
-                    sourceLine: row.getAttribute('data-source-line'),
-                    survivingRowIndex: i,
-                    charOffset: 0,
-                };
-                break;
-            }
-        }
-    }
-    let endAnchor = captureSourceSelectionPoint(root, rows, endNode, endOffset);
-    if (!endAnchor) {
-        for (let i = rows.length - 1; i >= 0; i--) {
-            const row = rows[i];
-            if (compareDomPoints(row, 0, endNode, endOffset) < 0) {
-                endAnchor = {
-                    sourceLine: row.getAttribute('data-source-line'),
-                    survivingRowIndex: i,
-                    charOffset: survivingRowTextLength(row),
-                };
-                break;
-            }
-        }
-    }
-    if (!startAnchor || !endAnchor) return null;
-    if (
-        startAnchor.survivingRowIndex > endAnchor.survivingRowIndex ||
-        (startAnchor.survivingRowIndex === endAnchor.survivingRowIndex && startAnchor.charOffset >= endAnchor.charOffset)
-    ) {
-        return null;
-    }
-    return isBackward
-        ? { anchor: endAnchor, focus: startAnchor }
-        : { anchor: startAnchor, focus: endAnchor };
-}
-
-function isTransientPrintControl(node: Node, boundary: Element): boolean {
-    let cur: Element | null = node instanceof Element ? node : node.parentElement;
-    while (cur && cur !== boundary) {
-        if (isRendererOwned(cur, 'ui-control') || isRendererOwned(cur, 'diff-marker')) return true;
-        cur = cur.parentElement;
-    }
-    return false;
-}
-
-function capturePreSelectionOffset(pre: HTMLElement, node: Node, offset: number, skipTransient = false): number | null {
-    if (compareDomPoints(node, offset, pre, 0) <= 0) return 0;
-    let totalLen = 0;
-    const walkerAll = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-    for (let t = walkerAll.nextNode() as Text | null; t; t = walkerAll.nextNode() as Text | null) {
-        if (skipTransient && isTransientPrintControl(t, pre)) continue;
-        totalLen += t.data.length;
-    }
-    if (compareDomPoints(node, offset, pre, pre.childNodes.length) >= 0) return totalLen;
-    try {
-        const prefixRange = document.createRange();
-        prefixRange.selectNodeContents(pre);
-        prefixRange.setEnd(node, offset);
-        let charOffset = 0;
-        const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-        for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
-            if (skipTransient && isTransientPrintControl(text, pre)) continue;
-            if (text === node) {
-                charOffset += Math.max(0, Math.min(offset, text.data.length));
-                break;
-            }
-            const nodeRange = document.createRange();
-            nodeRange.selectNodeContents(text);
-            if (prefixRange.compareBoundaryPoints(Range.START_TO_END, nodeRange) <= 0) break;
-            if (prefixRange.compareBoundaryPoints(Range.END_TO_END, nodeRange) >= 0) {
-                charOffset += text.data.length;
-            } else {
-                const partial = document.createRange();
-                partial.setStart(text, 0);
-                partial.setEnd(node, offset);
-                charOffset += partial.toString().length;
-                break;
-            }
-        }
-        return charOffset;
-    } catch {
-        return null;
-    }
-}
-
-function resolvePreSelectionOffset(pre: HTMLElement, targetOffset: number, skipTransient = false): { node: Node; offset: number } {
-    let remaining = Math.max(0, targetOffset);
-    const walker = document.createTreeWalker(pre, NodeFilter.SHOW_TEXT);
-    let lastText: Text | null = null;
-    for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
-        if (skipTransient && isTransientPrintControl(text, pre)) continue;
-        lastText = text;
-        if (remaining <= text.data.length) {
-            return { node: text, offset: remaining };
-        }
-        remaining -= text.data.length;
-    }
-    if (lastText) return { node: lastText, offset: lastText.data.length };
-    return { node: pre, offset: 0 };
-}
-
-// Unit-indexed preview selection capture/restore counting both visible text characters AND atomic
-// void/replaced elements (`img`, `br`, `hr`, and textless inline `<svg>`) as 1 unit each, so print
-// round-trips preserve selection boundaries around images, breaks, and shape-only SVGs (W20-08, W21-09).
-const PREVIEW_SELECTION_ATOMIC_TAGS = new Set(['IMG', 'BR', 'HR']);
-
-function isTextlessAtomicSvg(el: Element, block: HTMLElement): boolean {
-    if (el.tagName.toUpperCase() !== 'SVG') return false;
-    if (el.parentElement?.closest('svg')) return false;
-    if (isTransientPrintControl(el, block)) return false;
-    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    for (let t = walker.nextNode() as Text | null; t; t = walker.nextNode() as Text | null) {
-        if (!/\S/.test(t.data) || isTransientPrintControl(t, block)) continue;
-        return false;
-    }
-    return true;
-}
-
-function isInsideAtomicSvg(node: Node, block: HTMLElement): boolean {
-    let cur: Element | null = node instanceof Element ? node.parentElement : node.parentElement;
-    while (cur && cur !== block) {
-        if (cur.tagName.toUpperCase() === 'SVG' && isTextlessAtomicSvg(cur, block)) return true;
-        cur = cur.parentElement;
-    }
-    return false;
-}
-
-function isAtomicPreviewSelectionElement(el: Element, block: HTMLElement): boolean {
-    if (isTransientPrintControl(el, block)) return false;
-    if (PREVIEW_SELECTION_ATOMIC_TAGS.has(el.tagName)) return true;
-    return isTextlessAtomicSvg(el, block);
-}
-
-function capturePreviewSelectionOffset(block: HTMLElement, node: Node, offset: number): number | null {
-    if (compareDomPoints(node, offset, block, 0) <= 0) return 0;
-    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-    let units = 0;
-    for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
-        if (cur.nodeType === Node.TEXT_NODE) {
-            const text = cur as Text;
-            if (isTransientPrintControl(text, block) || isInsideAtomicSvg(text, block)) continue;
-            if (text === node) {
-                return units + Math.max(0, Math.min(offset, text.data.length));
-            }
-            const cmpStart = compareDomPoints(node, offset, text, 0);
-            if (cmpStart <= 0) return units;
-            const cmpEnd = compareDomPoints(node, offset, text, text.data.length);
-            if (cmpEnd >= 0) {
-                units += text.data.length;
-            } else {
-                // Target boundary is inside this text node (impossible unless node === text).
-                return units;
-            }
-        } else if (cur instanceof Element && isAtomicPreviewSelectionElement(cur, block)) {
-            if (isInsideAtomicSvg(cur, block)) continue;
-            const parent = cur.parentNode;
-            if (!parent) continue;
-            const childIdx = Array.prototype.indexOf.call(parent.childNodes, cur);
-            if (childIdx < 0) continue;
-            const cmpBefore = compareDomPoints(node, offset, parent, childIdx);
-            if (cmpBefore <= 0) return units;
-            const cmpAfter = compareDomPoints(node, offset, parent, childIdx + 1);
-            if (cmpAfter >= 0) {
-                units += 1;
-            } else {
-                // Boundary inside the atomic element itself maps to before it.
-                return units;
-            }
-        }
-    }
-    return units;
-}
-
-function resolvePreviewSelectionOffset(block: HTMLElement, targetOffset: number): { node: Node; offset: number } {
-    let remaining = Math.max(0, targetOffset);
-    const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
-    let lastPoint: { node: Node; offset: number } | null = null;
-    for (let cur = walker.nextNode(); cur; cur = walker.nextNode()) {
-        if (cur.nodeType === Node.TEXT_NODE) {
-            const text = cur as Text;
-            if (isTransientPrintControl(text, block) || isInsideAtomicSvg(text, block)) continue;
-            if (remaining <= text.data.length) {
-                return { node: text, offset: remaining };
-            }
-            remaining -= text.data.length;
-            lastPoint = { node: text, offset: text.data.length };
-        } else if (cur instanceof Element && isAtomicPreviewSelectionElement(cur, block)) {
-            if (isInsideAtomicSvg(cur, block)) continue;
-            const parent = cur.parentNode;
-            if (!parent) continue;
-            const childIdx = Array.prototype.indexOf.call(parent.childNodes, cur);
-            if (childIdx < 0) continue;
-            if (remaining === 0) {
-                return { node: parent, offset: childIdx };
-            }
-            if (remaining === 1) {
-                return { node: parent, offset: childIdx + 1 };
-            }
-            remaining -= 1;
-            lastPoint = { node: parent, offset: childIdx + 1 };
-        }
-    }
-    if (lastPoint) return lastPoint;
-    return { node: block, offset: 0 };
-}
-
-function resolveSourceSelectionPoint(root: HTMLElement, rows: HTMLElement[], anchor: SourceSelectionAnchor): { node: Node; offset: number } | null {
-    let row: HTMLElement | undefined;
-    if (anchor.sourceLine) {
-        row = rows.find(r => r.getAttribute('data-source-line') === anchor.sourceLine);
-    }
-    if (!row) row = rows[anchor.survivingRowIndex];
-    if (!row || !row.isConnected || !root.contains(row)) return null;
-    let remaining = anchor.charOffset;
-    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-    let lastText: Text | null = null;
-    for (let text = walker.nextNode() as Text | null; text; text = walker.nextNode() as Text | null) {
-        if (isOwnedRemovedDiffNode(text, row)) continue;
-        lastText = text;
-        if (remaining <= text.data.length) {
-            return { node: text, offset: remaining };
-        }
-        remaining -= text.data.length;
-    }
-    if (lastText) return { node: lastText, offset: lastText.data.length };
-    return { node: row, offset: 0 };
-}
-
 let isMutatingForPrint = false;
 let userChangedSelectionDuringPrint = false;
 interface PrintSelectionFingerprint {
@@ -622,6 +267,18 @@ window.addEventListener('beforeprint', () => {
         root.isConnected &&
         shellElementById('markdown-preview') === root;
 
+    // Capture any active selection inside Diagram Focus BEFORE suspending Focus moves the host
+    // out of `#diagram-focus` and detaches live SVG selection endpoints (W22-25).
+    const focusDialogBeforePrint = document.querySelector<HTMLElement>('body > section#diagram-focus[role="dialog"]');
+    const focusedHostBeforePrint = focusedDiagramHostForRoot(root);
+    let capturedFocusSelectionRestore: (() => boolean) | null = null;
+    if (focusDialogBeforePrint) {
+        const focusScope = focusedHostBeforePrint && focusDialogBeforePrint.contains(focusedHostBeforePrint)
+            ? focusedHostBeforePrint
+            : focusDialogBeforePrint;
+        capturedFocusSelectionRestore = captureContainerSelectionRestore(focusScope);
+    }
+
     // Temporarily return any diagram currently parked in #diagram-focus back into #markdown-preview
     // so direct print events include the chart exactly once, restoring focus on afterprint (W15-11).
     const undoFocus = suspendDiagramFocusForPrint();
@@ -632,117 +289,29 @@ window.addEventListener('beforeprint', () => {
         };
     }
 
-    // Capture Source View selection endpoints & direction BEFORE search cleanup / DOM swap so
-    // returning from print restores Markdown row, container-boundary, and TSV <pre> selections (W13-17, W15-12).
+    // Capture Source View or Preview selection endpoints & direction BEFORE search cleanup /
+    // prepareMathPrint() heading grouping mutates the DOM, supporting root-boundary, direct text,
+    // top-level SVG, block, Markdown row, TSV `<pre>`, and Diagram Focus selections (W13-17,
+    // W15-12, W16-10, W17-08, W18-09, W22-24, W22-25).
     const sourceSnap = getActiveSourceSnapshot();
-    if (root.classList.contains('source-mode') && sourceSnap) {
-        const sel = window.getSelection();
-        if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.anchorNode && sel.focusNode) {
-            if (sourceSnap.format === 'tsv') {
-                const pre = root.querySelector<HTMLElement>('pre');
-                if (pre) {
-                    const anchorOff = capturePreSelectionOffset(pre, sel.anchorNode, sel.anchorOffset);
-                    const focusOff = capturePreSelectionOffset(pre, sel.focusNode, sel.focusOffset);
-                    if (anchorOff !== null && focusOff !== null && anchorOff !== focusOff) {
-                        restoreSelectionPrint = () => {
-                            if (!isSamePrintDoc() || userChangedSelectionDuringPrint) return;
-                            const liveSel = window.getSelection();
-                            if (!liveSel) return;
-                            const livePre = root.querySelector<HTMLElement>('pre');
-                            if (!livePre) return;
-                            applyRestoredSelection(
-                                liveSel,
-                                resolvePreSelectionOffset(livePre, anchorOff),
-                                resolvePreSelectionOffset(livePre, focusOff)
-                            );
-                        };
-                    }
-                }
-            } else {
-                const captured = captureMarkdownSourceSelectionAnchors(root, sel);
-                if (captured) {
-                    restoreSelectionPrint = () => {
-                        if (!isSamePrintDoc() || userChangedSelectionDuringPrint) return;
-                        const liveSel = window.getSelection();
-                        if (!liveSel) return;
-                        const liveRows = survivingSourceRows(root);
-                        const startPt = resolveSourceSelectionPoint(root, liveRows, captured.anchor);
-                        const endPt = resolveSourceSelectionPoint(root, liveRows, captured.focus);
-                        if (!startPt || !endPt) return;
-                        applyRestoredSelection(liveSel, startPt, endPt);
-                    };
-                }
-            }
-        }
-    }
-
-    // Capture preview selection endpoints & direction BEFORE either Find highlight stripping OR
-    // prepareMathPrint() heading grouping mutates the DOM, restoring them on afterprint unless the
-    // user actively changed selection during print (W16-10, W17-08, W18-09).
-    if (!root.classList.contains('source-mode')) {
-        const sel = window.getSelection();
-        if (sel && sel.rangeCount > 0 && !sel.isCollapsed && sel.anchorNode && sel.focusNode) {
-            if (root.contains(sel.anchorNode) && root.contains(sel.focusNode)) {
-                const documentBlocks = () => Array.from(root.children).filter(
-                    (el): el is HTMLElement =>
-                        el instanceof HTMLElement &&
-                        !isRendererOwned(el, 'diff-marker') &&
-                        !isRendererOwned(el, 'ui-control')
-                );
-                const blocks = documentBlocks();
-                const capturePreviewPoint = (node: Node, offset: number): { blockRef: HTMLElement; blockIdx: number; charOffset: number } | null => {
-                    let cur: Node | null = node;
-                    while (cur && cur.parentNode !== root) cur = cur.parentNode;
-                    if (cur instanceof HTMLElement && !isRendererOwned(cur, 'diff-marker') && !isRendererOwned(cur, 'ui-control')) {
-                        const blockIdx = blocks.indexOf(cur);
-                        if (blockIdx >= 0) {
-                            const charOffset = capturePreviewSelectionOffset(cur, node, offset);
-                            if (charOffset !== null) return { blockRef: cur, blockIdx, charOffset };
-                        }
-                    }
-                    return null;
-                };
-                const origAnchorNode = sel.anchorNode;
-                const origAnchorOffset = sel.anchorOffset;
-                const origFocusNode = sel.focusNode;
-                const origFocusOffset = sel.focusOffset;
-                const willStripSearchMarks = !!searchUI?.isSearchVisible();
-                const anchorPt = capturePreviewPoint(origAnchorNode, origAnchorOffset);
-                const focusPt = capturePreviewPoint(origFocusNode, origFocusOffset);
-                if (anchorPt && focusPt && (anchorPt.blockIdx !== focusPt.blockIdx || anchorPt.charOffset !== focusPt.charOffset)) {
-                    restoreSelectionPrint = () => {
-                        if (!isSamePrintDoc() || userChangedSelectionDuringPrint) return;
-                        const liveSel = window.getSelection();
-                        if (!liveSel) return;
-                        const liveBlocks = documentBlocks();
-                        const resolveBlock = (pt: { blockRef: HTMLElement; blockIdx: number }): HTMLElement | undefined => {
-                            if (pt.blockRef.isConnected && pt.blockRef.parentNode === root) return pt.blockRef;
-                            return liveBlocks[pt.blockIdx];
-                        };
-                        const startBlock = resolveBlock(anchorPt);
-                        const endBlock = resolveBlock(focusPt);
-                        if (!startBlock || !endBlock) return;
-                        const maxOffset = (n: Node) => n.nodeType === Node.TEXT_NODE ? (n as Text).data.length : n.childNodes.length;
-                        if (
-                            !willStripSearchMarks
-                            && origAnchorNode.isConnected && startBlock.contains(origAnchorNode) && origAnchorOffset <= maxOffset(origAnchorNode)
-                            && origFocusNode.isConnected && endBlock.contains(origFocusNode) && origFocusOffset <= maxOffset(origFocusNode)
-                        ) {
-                            applyRestoredSelection(
-                                liveSel,
-                                { node: origAnchorNode, offset: origAnchorOffset },
-                                { node: origFocusNode, offset: origFocusOffset }
-                            );
-                            return;
-                        }
-                        applyRestoredSelection(
-                            liveSel,
-                            resolvePreviewSelectionOffset(startBlock, anchorPt.charOffset),
-                            resolvePreviewSelectionOffset(endBlock, focusPt.charOffset)
-                        );
-                    };
-                }
-            }
+    if (capturedFocusSelectionRestore) {
+        const restoreFocusSel = capturedFocusSelectionRestore;
+        restoreSelectionPrint = () => {
+            if (!isSamePrintDoc() || userChangedSelectionDuringPrint) return;
+            if (!focusDialogBeforePrint?.isConnected) return;
+            restoreFocusSel();
+        };
+    } else {
+        const willStripSearchMarks = !!searchUI?.isSearchVisible();
+        const restoreRootSel = captureRootSelectionRestore(root, {
+            preferDirectNodes: !willStripSearchMarks,
+            tsvSource: sourceSnap?.format === 'tsv',
+        });
+        if (restoreRootSel) {
+            restoreSelectionPrint = () => {
+                if (!isSamePrintDoc() || userChangedSelectionDuringPrint) return;
+                restoreRootSel();
+            };
         }
     }
 
@@ -1467,8 +1036,9 @@ function rootHasSchemeImages(root: HTMLElement): boolean {
     return false;
 }
 
-function followKey(options: RenderOptions): string {
+function followKey(options: RenderOptions, resolvedContext?: 'quicklook' | 'app' | 'finder'): string {
     const config: RenderOptions = { ...options };
+    config.context = resolvedContext ?? options.context ?? currentContext ?? 'app';
     delete config.renderVersion;
     delete config.prevContent;
     delete config.imageData;
@@ -1506,7 +1076,29 @@ function hasDefinitions(environment: { references: Record<string, unknown>; abbr
         Object.keys(environment.abbreviations ?? {}).length > 0;
 }
 
-function progressiveSlices(nodes: ChildNode[], fromEnd: boolean, firstChars = 24_000, sliceChars = 96_000): ChildNode[][] {
+/** Inserts a potentially large node list via a single DocumentFragment to avoid JS argument limits (W22-03). */
+function insertNodesViaFragment(parent: ParentNode, nodes: readonly Node[], mode: 'append' | 'prepend' | 'replace'): void {
+    const fragment = document.createDocumentFragment();
+    for (let i = 0; i < nodes.length; i++) {
+        fragment.appendChild(nodes[i]);
+    }
+    if (mode === 'replace') {
+        parent.replaceChildren(fragment);
+    } else if (mode === 'prepend') {
+        parent.prepend(fragment);
+    } else {
+        parent.append(fragment);
+    }
+}
+
+function progressiveSlices(
+    nodes: ChildNode[],
+    fromEnd: boolean,
+    firstChars = 24_000,
+    sliceChars = 96_000,
+    firstMaxNodes = 1_500,
+    sliceMaxNodes = 4_000
+): ChildNode[][] {
     if (nodes.length === 0) return [[]];
     const slices: ChildNode[][] = [];
     let current: ChildNode[] = [];
@@ -1514,7 +1106,9 @@ function progressiveSlices(nodes: ChildNode[], fromEnd: boolean, firstChars = 24
     for (const node of fromEnd ? [...nodes].reverse() : nodes) {
         current.push(node);
         size += node.textContent?.length ?? 0;
-        if (node instanceof Element && size >= (slices.length ? sliceChars : firstChars)) {
+        const charLimit = slices.length ? sliceChars : firstChars;
+        const nodeLimit = slices.length ? sliceMaxNodes : firstMaxNodes;
+        if (node instanceof Element && (size >= charLimit || current.length >= nodeLimit)) {
             slices.push(fromEnd ? current.reverse() : current);
             current = [];
             size = 0;
@@ -2063,6 +1657,9 @@ function clearMathStyles(): void {
 }
 
 function publishCommittedFeedbackGeneration(targetGen?: string, capturedPendingRev?: number): void {
+    // Commit reading surface ownership at the exact DOM publication boundary so pre-swap old
+    // document jumps are blocked while post-swap jumps on the live DOM remain valid (W22-08, W22-09).
+    commitReadingSurface();
     const effective = targetGen || pendingFeedbackGeneration() || feedbackGeneration();
     if (effective) {
         try {
@@ -2407,7 +2004,7 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
         if (relativeImageSource(rawHref)) svgImg.setAttribute('data-original-image-source', rawHref);
         const resolved = resolveImageSource(rawHref, options);
 
-        const isLocalSvgHref = !!relativeImageSource(rawHref) || isAbsoluteLocalImageSource(rawHref);
+        const isLocalSvgHref = isLocalImageOrigin(rawHref);
         if (isLocalSvgHref) {
             svgImg.setAttribute('data-image-provenance', 'local');
         } else if (isRemoteImageSource(rawHref)) {
@@ -2561,7 +2158,7 @@ function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolea
     document.documentElement.setAttribute('data-can-open-in-host-app', options.canOpenInHostApp === false ? 'false' : 'true');
     // Compact Finder panes force #search-container hidden in CSS; clear any prior Find session on entry (W21-18).
     if (currentContext === 'finder') {
-        searchUI?.hide();
+        searchUI?.hide({ restoreFocus: false });
         searchEngine?.clear();
     }
 
@@ -2651,15 +2248,16 @@ function preflightFollowAppend(
     if (options.followAppendBase === undefined) {
         return { accepted: true, text, options };
     }
-    const followCapable = options.context === 'quicklook' && options.followFile === true && options.format !== 'tsv';
-    const documentIdentity = options.documentId || options.documentGeneration || `${options.context || ''}:${options.baseUrl || ''}/${options.filename || ''}`;
+    const effectiveContext: 'quicklook' | 'app' | 'finder' = options.context ?? currentContext ?? 'app';
+    const followCapable = effectiveContext === 'quicklook' && options.followFile === true && options.format !== 'tsv';
+    const documentIdentity = options.documentId || options.documentGeneration || `${effectiveContext}:${options.baseUrl || ''}/${options.filename || ''}`;
     const sameDocument = renderedDocumentIdentity !== undefined && renderedDocumentIdentity === documentIdentity && renderedViewMode === 'preview';
     const outputRoot = shellElementById('markdown-preview');
     const base = followSnapshot;
     if (!followCapable || !sameDocument || renderStatus !== 'completed' || isFeedbackCommitPending() ||
         (outputRoot && followFile && !followFile.owns(outputRoot)) ||
         followFile?.status().active !== true || !base ||
-        base.text.length !== options.followAppendBase || base.key !== followKey(options) ||
+        base.text.length !== options.followAppendBase || base.key !== followKey(options, effectiveContext) ||
         (base.hasSchemeImages && (base.renderVersion ?? undefined) !== (options.renderVersion ?? undefined)) ||
         base.hasUnresolvedPrefixContext) {
         return { accepted: false };
@@ -2671,17 +2269,19 @@ function preflightFollowAppend(
     return {
         accepted: true,
         text: base.text + text,
-        options: { ...options, prevContent: base.text, followAppendBase: undefined },
+        options: { ...options, context: effectiveContext, prevContent: base.text, followAppendBase: undefined },
         preflightImageSig,
     };
 }
 
 async function renderMarkdownImpl(text: string, options: RenderOptions = {}, preflightImageSig?: string): Promise<RenderResult> {
-    const followCapable = options.context === 'quicklook' && options.followFile === true && options.format !== 'tsv';
+    // Resolve effective context once before preflight/mode/selection/engine decisions (W22-04).
+    const effectiveContext: 'quicklook' | 'app' | 'finder' = options.context ?? currentContext ?? 'app';
+    const followCapable = effectiveContext === 'quicklook' && options.followFile === true && options.format !== 'tsv';
     document.documentElement.dataset.followControl = String(followCapable);
-    const documentIdentity = options.documentId || options.documentGeneration || `${options.context || ''}:${options.baseUrl || ''}/${options.filename || ''}`;
+    const documentIdentity = options.documentId || options.documentGeneration || `${effectiveContext}:${options.baseUrl || ''}/${options.filename || ''}`;
     const sameDocument = renderedDocumentIdentity !== undefined && renderedDocumentIdentity === documentIdentity && renderedViewMode === 'preview';
-    const protectSelection = options.context === 'quicklook' && currentContext === 'quicklook' &&
+    const protectSelection = effectiveContext === 'quicklook' && currentContext === 'quicklook' &&
         sameDocument && options.format !== 'tsv';
     const outputRoot = shellElementById('markdown-preview');
     if (!followCapable || !sameDocument || (outputRoot && followFile && !followFile.owns(outputRoot))) {
@@ -2845,7 +2445,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
 
         const typstSources = new Map<string, string>();
         const parser = buildMd(options.enableTypst !== false, typstSources);
-        const largePreview = options.context === 'quicklook' && body.length > LARGE_DOCUMENT_CHARS;
+        const largePreview = effectiveContext === 'quicklook' && body.length > LARGE_DOCUMENT_CHARS;
         if (options.enableEmoji !== false) parser.use(largePreview ? largePreviewEmoji : emoji);
         const enableTypst = options.enableTypst !== false;
         const mathNamespace = `fxeq-${callId}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}`;
@@ -2859,7 +2459,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
 
         installSourceRuleWrappers(parser);
         const prefix = text.slice(0, text.length - body.length);
-        const key = followKey(options);
+        const key = followKey(options, effectiveContext);
         const following = followCapable && followFile?.status().active === true;
         // Skip scanning image payloads when Follow cannot compare or save a snapshot, and reuse
         // any signature already computed during followAppendBase preflight (W12-13).
@@ -2891,8 +2491,9 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             tailSource = text.slice(previous.restart.offset);
             environment = parseEnvironment(previous.restart.line, previous);
             tokens = parser.parse(tailSource, environment);
-            // Fall back to a fresh full parse if an authored HTML `id` in the appended tail
-            // collides with any retained heading's DOM ID or original slug (W17-03).
+            // Fall back to a fresh full parse if any incoming heading ID/slug or authored HTML ID
+            // in the appended tail collides with a retained heading OR a retained diagram/DOM ID
+            // (such as Graphviz `flux-gv-1-node1` or Mermaid SVG IDs) (W17-03, W22-05).
             const retainedIds = new Set<string>();
             for (const heading of previous.headings) {
                 if (heading.line < previous.restart.line) {
@@ -2900,10 +2501,35 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
                     if (heading.slug) retainedIds.add(heading.slug);
                 }
             }
-            const tailAuthoredIdConflicts = (environment.scannedExplicitIds || []).some(
-                entry => retainedIds.has(entry.id)
-            );
-            if (hasDefinitions(environment) || tailAuthoredIdConflicts) previous = undefined;
+            const cutEl = blockElement(outputDiv, previous.restart.line + 1, true);
+            const collectSubtreeIds = (el: Element) => {
+                if (el.id) retainedIds.add(el.id);
+                el.querySelectorAll('[id]').forEach(n => {
+                    const id = n.getAttribute('id');
+                    if (id) retainedIds.add(id);
+                });
+            };
+            if (cutEl) {
+                for (let child = outputDiv.firstElementChild; child; child = child.nextElementSibling) {
+                    collectSubtreeIds(child);
+                    if (child === cutEl) break;
+                }
+                const focused = focusedDiagramHostForRoot(outputDiv);
+                if (focused && !outputDiv.contains(focused)) {
+                    collectSubtreeIds(focused);
+                }
+            }
+            const incomingTailIds: string[] = (environment.scannedExplicitIds || []).map(entry => entry.id);
+            for (const tok of tokens) {
+                if (tok.type === 'heading_open') {
+                    const hid = tok.attrGet('id');
+                    const hslug = (tok.meta as { rawHeadingSlug?: string } | null)?.rawHeadingSlug ?? tok.attrGet('data-heading-slug');
+                    if (hid) incomingTailIds.push(hid);
+                    if (hslug) incomingTailIds.push(hslug);
+                }
+            }
+            const tailIdConflicts = incomingTailIds.some(id => retainedIds.has(id));
+            if (hasDefinitions(environment) || tailIdConflicts) previous = undefined;
         }
         if (!previous) {
             environment = parseEnvironment(sourceLineOffset);
@@ -3355,12 +2981,12 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             // Clear prior diff highlights and deletion markers on retained nodes before applying the
             // new update so unchanged blocks never keep stale diff marks across Follow appends (W15-08).
             clearOwnedDiffMarks(outputDiv);
-            outputDiv.append(...added);
+            insertNodesViaFragment(outputDiv, added, 'append');
             roots = added.filter((node): node is Element => node instanceof Element);
         } else {
             slices = !batches.length && options.progressive !== false && mathSources.length === 0 && !(following && wasFollowing)
                 ? progressiveSlices(Array.from(tempDiv.childNodes), following) : [Array.from(tempDiv.childNodes)];
-            outputDiv.replaceChildren(...(slices[0] ?? []));
+            insertNodesViaFragment(outputDiv, slices[0] ?? [], 'replace');
         }
         pruneDisconnectedDiffMarks(outputDiv);
         // Invalidate previous followSnapshot as soon as the DOM changes; only publish the new
@@ -3398,7 +3024,14 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         const sourceTargets = uniqueMathTargets(outputDiv, mathSources.map(source => source.id));
         for (const source of mathSources) {
             const target = sourceTargets.get(source.id);
-            if (target) rememberMathSource(target, source.raw);
+            if (target) {
+                // Retain validated line ranges in WeakMap (without adding DOM navigation targets)
+                // so inline formula copy failures stay accurately located (W22-28).
+                const range = (!unknownLineOffset && source.firstLine > 0 && source.lastLine >= source.firstLine)
+                    ? { firstLine: source.firstLine, lastLine: source.lastLine }
+                    : undefined;
+                rememberMathSource(target, source.raw, range);
+            }
         }
         disposeMathLayout = mathSources.length ? installMathLayout(outputDiv) : undefined;
 
@@ -3442,7 +3075,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             await nextTask();
             if (!isCurrent()) return;
             const slice = batches.length ? Array.from(renderBatch(index).childNodes) : slices[index];
-            if (following) outputDiv.prepend(...slice); else outputDiv.append(...slice);
+            insertNodesViaFragment(outputDiv, slice, following ? 'prepend' : 'append');
             const sliceRoots = slice.filter((node): node is Element => node instanceof Element);
             if (showLineNumbers) addLineNumbersToCodeBlocks(sliceRoots);
             prepareRenderedImages(sliceRoots, options);
@@ -3500,11 +3133,11 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         };
 
         // Once this Quick Look preview DOM is live and interactive, protect active selections
-        // against async diagram replacement even after switching from Source -> Preview (W10-02).
-        const protectPostPublishSelection = options.context === 'quicklook';
+        // against async diagram replacement even after switching from Source -> Preview (W10-02, W22-04).
+        const protectPostPublishSelection = effectiveContext === 'quicklook';
 
         if (mermaidBlocks.length > 0) {
-            await renderMermaidDiagrams(roots, outputDiv, mermaidTheme, protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted);
+            await renderMermaidDiagrams(roots, outputDiv, mermaidTheme, protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted, { onlyRegisteredHosts: true });
             if (!isCurrent()) return;
         }
         if (previous && disposeMermaidLayout) {
@@ -3520,7 +3153,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         if (!isCurrent()) return;
 
         if (enableTypst) {
-            await renderTypstDiagrams(roots, outputDiv, options.context || 'quicklook', protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted, { signal: renderSignal, typstSources });
+            await renderTypstDiagrams(roots, outputDiv, effectiveContext, protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted, { signal: renderSignal, typstSources });
             if (!isCurrent()) return;
         }
 
@@ -3568,7 +3201,8 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined,
             searchRevision: savedSearchRevision,
         });
-        readingStatus?.render(text, options.filename, options.prevContent);
+        const listedHeadingIds = new Set(headings.map(heading => heading.id));
+        readingStatus?.render(text, options.filename, options.prevContent, listedHeadingIds);
         followFile?.restoreAnchor();
         releaseFollowCommit?.();
         window.dispatchEvent(new Event('scroll'));
@@ -3629,19 +3263,33 @@ window.renderMarkdown = (text, options = {}) => {
 };
 
 window.renderSource = function (text: string, theme: string, prevContent?: string, options: RenderOptions = {}): void | Promise<void> {
-    const sourceDocIdentity = options.documentId || options.documentGeneration || `${options.context || ''}:${options.baseUrl || ''}/${options.filename || ''}`;
+    const effectiveContext: 'quicklook' | 'app' | 'finder' = options.context ?? currentContext ?? 'app';
+    const sourceDocIdentity = options.documentId || options.documentGeneration || `${effectiveContext}:${options.baseUrl || ''}/${options.filename || ''}`;
     const docFormat = options.format === 'tsv' ? 'tsv' : 'markdown';
     const sameSourceDocument = renderedDocumentIdentity !== undefined
         && renderedDocumentIdentity === sourceDocIdentity
         && renderedViewMode === 'source';
-    const protectSourceSelection = options.context === 'quicklook'
+    const protectSourceSelection = effectiveContext === 'quicklook'
         && currentContext === 'quicklook'
         && sameSourceDocument
         && docFormat !== 'tsv'
         && options.deferForSelection !== false;
     const outputDivAtStart = shellElementById('markdown-preview');
+    const willDeferSource = protectSourceSelection
+        && !!outputDivAtStart
+        && (documentSelection(outputDivAtStart) || copyPending(outputDivAtStart));
     const targetFeedbackGen = options.documentGeneration || pendingFeedbackGeneration() || feedbackGeneration();
-    let capturedSourcePendingFeedbackRev = pendingFeedbackGenerationRevision();
+    // Stage or begin the upcoming feedback generation ONCE at request entry and capture its
+    // pending revision immediately afterward so a deferred commit retires A and commits B without
+    // overwriting a newer C announcement or leaving B stuck pending (W22-01).
+    if (willDeferSource) {
+        if (targetFeedbackGen && targetFeedbackGen !== feedbackGeneration() && targetFeedbackGen !== pendingFeedbackGeneration()) {
+            stagePendingFeedbackGeneration(targetFeedbackGen);
+        }
+    } else if (options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
+        beginPendingFeedbackGeneration(options.documentGeneration);
+    }
+    const capturedSourcePendingFeedbackRev = pendingFeedbackGenerationRevision();
     const normalizedTheme = (theme === 'light') ? 'default' : theme;
 
     const commitSourceRender = (callId: number, effectiveTheme: string): void => {
@@ -3654,10 +3302,6 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         const preservedReading = beginReadingRender(options.documentId, { localIdentity: sourceDocIdentity });
         disposeMathLayout?.(); disposeMathLayout = undefined;
         clearMathStyles();
-        if (options.documentGeneration && options.documentGeneration !== feedbackGeneration()) {
-            beginPendingFeedbackGeneration(options.documentGeneration);
-            capturedSourcePendingFeedbackRev = pendingFeedbackGenerationRevision();
-        }
         pruneDiagramActions(targetFeedbackGen);
         disposeBlockCopy();
         disposeMermaidLayout?.(); disposeMermaidLayout = undefined;
@@ -3806,7 +3450,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             pruneDisconnectedDiffMarks(outputDiv);
             const errNode = outputDiv.querySelector('.source-render-error');
             if (errNode) markRendererOwned(errNode, 'error-node');
-            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev);
         }
     };
 
@@ -3819,14 +3463,11 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     const startThemeRev = ++themeRevision;
     abortStaleExportWaits();
     renderStatus = 'pending';
-    if (protectSourceSelection && outputDivAtStart && (documentSelection(outputDivAtStart) || copyPending(outputDivAtStart))) {
+    if (willDeferSource && outputDivAtStart) {
         // Defer same-file automatic Quick Look Source View refreshes before rotating copy or
-        // feedback generations while the current root has an active selection or pending copy (W12-01).
+        // feedback generations while the current root has an active selection or pending copy (W12-01, W22-01).
         const startFeedbackEpoch = feedbackEpoch;
         const isCurrent = () => callId === renderGeneration && startFeedbackEpoch === feedbackEpoch;
-        if (targetFeedbackGen && targetFeedbackGen !== feedbackGeneration()) {
-            stagePendingFeedbackGeneration(targetFeedbackGen);
-        }
         const deferred = (async () => {
             const safe = await waitForSafeCommit(outputDivAtStart, isCurrent);
             if (!safe || !isCurrent()) return;
@@ -4046,15 +3687,18 @@ document.addEventListener('toggle', event => {
 installLinkStatusBar();
 
 window.setZoomLevel = function (level: number, point?: ZoomPoint) {
+    helpOverlay?.cancelPendingHold();
     if (!Number.isFinite(level)) return;
     setReadingZoom(level, point);
 };
 window.requestZoomLevel = function (level: number, point?: ZoomPoint) {
+    helpOverlay?.cancelPendingHold();
     if (!Number.isFinite(level)) return;
     requestReadingZoom(level, point);
 };
 
 window.resetZoomAt = point => {
+    helpOverlay?.cancelPendingHold();
     if (helpOverlay?.isOpen()) {
         clearPinchSession();
         return null;
@@ -4063,6 +3707,7 @@ window.resetZoomAt = point => {
 };
 
 window.applyPinchZoom = (base, delta, point) => {
+    helpOverlay?.cancelPendingHold();
     if (helpOverlay?.isOpen()) {
         clearPinchSession();
         return null;
@@ -4070,6 +3715,7 @@ window.applyPinchZoom = (base, delta, point) => {
     return applyPinchZoom(base, delta, point, isDiagramFocusOpen() ? { diagramOnly: true } : undefined);
 };
 window.requestPinchZoom = (base, delta, point) => {
+    helpOverlay?.cancelPendingHold();
     if (helpOverlay?.isOpen()) {
         clearPinchSession();
         return null;
@@ -4176,7 +3822,7 @@ window.showSearch = function (): boolean {
     // Finder preview panes hide #search-container in CSS; report unavailable instead of leaving
     // a stale invisible Find session open (W21-18).
     if (currentContext === 'finder' || document.documentElement.getAttribute('data-context') === 'finder') {
-        searchUI?.hide();
+        searchUI?.hide({ restoreFocus: false });
         return false;
     }
     // Do not move focus behind an open modal dialog (Help or Diagram Focus); return false
@@ -4249,6 +3895,7 @@ window.navigateDocumentPosition = function (position: DocumentPosition): boolean
         return false;
     }
     target.scrollIntoView({ behavior: 'auto', block: 'start' });
+    markExplicitReadingNavigation();
     return true;
 };
 
@@ -4267,6 +3914,7 @@ const windowBridgeExports: Pick<
     | 'setFeedbackGeneration'
 > = {
     stepReadingZoom: (delta: number | null) => {
+        helpOverlay?.cancelPendingHold();
         // Enforce modal ownership in the exported Swift-facing command as well as DOM keydown (W18-04).
         if (helpOverlay?.isOpen()) return null;
         if (stepFocusedDiagram(delta)) return null;
@@ -4276,6 +3924,14 @@ const windowBridgeExports: Pick<
     },
     closeDiagramFocus,
     scrollReadingSurface: (x: number, y: number) => {
+        // Cancel pending Cmd/Ctrl Help hold on modifier-scroll gestures (W22-35).
+        helpOverlay?.cancelPendingHold();
+        // While Help owns modal focus, route scroll inside the Help modal without pausing
+        // background Follow or scrolling the background document (W22-30).
+        if (helpOverlay?.isOpen()) {
+            helpOverlay.scrollContent(x, y);
+            return;
+        }
         // Explicit native Ctrl+wheel document scrolling must pause active Follow mode (S5-12).
         if (!isDiagramFocusOpen()) {
             followFile?.notifyUserScroll();

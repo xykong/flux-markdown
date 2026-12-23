@@ -139,14 +139,17 @@ export class ReadingStatus {
         }
     }
     isMounted(): boolean { return this.element === shellElementById('reading-status'); }
-    render(text: string, filename?: string, previous?: string): void {
+    render(text: string, filename?: string, previous?: string, listedHeadingIds?: ReadonlySet<string>): void {
         if (this.timer) clearTimeout(this.timer);
         this.updated.hidden = true; delete this.updated.dataset.waiting;
         const preview = shellElementById('markdown-preview');
         const isSourceMode = !!preview?.classList.contains('source-mode');
-        this.headings = (!isSourceMode && preview)
+        const domHeadings = (!isSourceMode && preview)
             ? Array.from(preview.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'))
             : [];
+        this.headings = listedHeadingIds
+            ? domHeadings.filter(h => listedHeadingIds.has(h.id))
+            : domHeadings;
         this.currentHeadingId = '';
         this.clearPath();
         this.file.textContent = document.documentElement.dataset.context === 'quicklook' ? filename || '' : '';

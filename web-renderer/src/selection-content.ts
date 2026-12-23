@@ -417,12 +417,20 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                                 seenRanges.add(key);
                                 const rawFn = lines.slice(span.start - 1 - rendered.firstLine, span.end - rendered.firstLine).join('\n').replace(/\s+$/, '');
                                 if (rawFn) {
-                                    // If a named footnote contains reference links/images whose definitions live outside
-                                    // the footnote slice, inline those destinations while keeping label & indentation (W9-05).
-                                    const resolvedFn = hasExternalReferenceDependency(item, rawFn)
-                                        ? (namedFootnoteMarkdown(item) ?? rawFn)
-                                        : rawFn;
-                                    restoredBlocks.push({ start: span.start, end: span.end, text: resolvedFn });
+                                    // Apply the same hidden-descendant, pre-coverage, and external-reference
+                                    // eligibility checks as `blockSource` before restoring raw footnote lines (W9-05, W22-26).
+                                    const preFullySelected = Array.from(item.querySelectorAll('pre')).every(pre => whollyPre(pre));
+                                    const mustConvertFromDom = hasAuthoredHiddenDescendant(item)
+                                        || !preFullySelected
+                                        || hasExternalReferenceDependency(item, rawFn);
+                                    if (mustConvertFromDom) {
+                                        const converted = namedFootnoteMarkdown(item);
+                                        if (converted) {
+                                            restoredBlocks.push({ start: span.start, end: span.end, text: converted });
+                                        }
+                                    } else {
+                                        restoredBlocks.push({ start: span.start, end: span.end, text: rawFn });
+                                    }
                                 }
                             }
                         } else {

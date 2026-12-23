@@ -426,12 +426,20 @@ describe('Round 7 Codex Web Renderer Regressions (W7-01..W7-22)', () => {
         const undo = prepareMathPrint(preview, 680);
         expect(svg.style.maxWidth).toBe('100%');
         expect(block.getAttribute('data-math-print-scale')).not.toBeNull();
-        expect(Number(block.getAttribute('data-math-print-scale'))).toBeGreaterThanOrEqual(0.5);
+        // Ultra-wide equation (> 2x printable width) records honest actual scale matching fitted width
+        // and mounts a readable wrapping source fallback alongside overflow metadata (W7-15, W22-37).
+        const scale = Number(block.getAttribute('data-math-print-scale'));
+        expect(scale).toBeGreaterThan(0);
+        expect(scale).toBeLessThan(0.5);
+        expect(block.getAttribute('data-math-print-overflow')).toBe('true');
+        expect(block.querySelector('.math-print-overflow-source')?.textContent).toContain('a+b');
 
         undo();
         expect(svg.style.width).toBe(origStyleWidth);
         expect(svg.style.maxWidth).toBe(origMaxWidth);
         expect(block.getAttribute('data-math-print-scale')).toBeNull();
+        expect(block.getAttribute('data-math-print-overflow')).toBeNull();
+        expect(block.querySelector('.math-print-overflow-source')).toBeNull();
     });
 
     test('W7-16: keyboard Tab inside diagram focus reaches a linked SVG anchor', () => {

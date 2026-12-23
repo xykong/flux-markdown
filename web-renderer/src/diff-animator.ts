@@ -2,6 +2,7 @@ import { LineDiff, computeCharDiffBounded } from './diff-engine';
 import { rendererLabels } from './renderer-strings';
 import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { outermostCollapsedPlaceholderForElement } from './blockquote-collapse';
+import { captureRootSelectionRestore } from './selection-preserve';
 
 interface SavedDiffStyle {
   classes: string[];
@@ -24,6 +25,15 @@ export type DiffStyledElement = HTMLElement | SVGElement;
 
 const diffStyledOriginals = new WeakMap<DiffStyledElement, SavedDiffStyle>();
 const diffStyledElements = new Set<DiffStyledElement>();
+const diffAnimationCleanups = new WeakMap<DiffStyledElement, () => void>();
+
+function cancelDiffAnimationListener(el: DiffStyledElement): void {
+  const cleanup = diffAnimationCleanups.get(el);
+  if (cleanup) {
+    diffAnimationCleanups.delete(el);
+    cleanup();
+  }
+}
 
 function recordDiffStyledElement(el: DiffStyledElement, classes: string[]): void {
   let saved = diffStyledOriginals.get(el);
@@ -45,6 +55,7 @@ function recordDiffStyledElement(el: DiffStyledElement, classes: string[]): void
 }
 
 export function restoreDiffStyledElement(target: DiffStyledElement, original: DiffStyledElement = target): void {
+  if (target === original) cancelDiffAnimationListener(target);
   const saved = diffStyledOriginals.get(original);
   if (!saved) return;
   for (const cls of saved.classes) {
@@ -63,6 +74,7 @@ export function getDiffStyledElementCountForTesting(): number {
 export function pruneDisconnectedDiffMarks(container?: HTMLElement): void {
   for (const el of Array.from(diffStyledElements)) {
     if (!el.isConnected || (container && !container.contains(el))) {
+      cancelDiffAnimationListener(el);
       diffStyledOriginals.delete(el);
       diffStyledElements.delete(el);
       unmarkRendererOwned(el, 'diff-styled');
@@ -71,6 +83,10 @@ export function pruneDisconnectedDiffMarks(container?: HTMLElement): void {
 }
 
 export function clearOwnedDiffMarks(container: HTMLElement): boolean {
+  // Capture any live directional selection inside `container` before removing/unwrapping diff
+  // spans so clearing diff marks preserves selected text and anchor/focus direction (W22-23).
+  const hasOwnedDiffSubtree = !!container.querySelector('.diff-char-added, .diff-char-removed, .source-diff-line.diff-exiting');
+  const restoreSelection = hasOwnedDiffSubtree ? captureRootSelectionRestore(container) : null;
   let removedStructuralMarks = false;
   // Remove ONLY renderer-owned diff markers (deleted markers, exiting rows, removed chars, gutter badges).
   container.querySelectorAll<HTMLElement>(
@@ -78,29 +94,39 @@ export function clearOwnedDiffMarks(container: HTMLElement): boolean {
   ).forEach(el => {
     if (isRendererOwned(el, 'diff-marker')) {
       removedStructuralMarks = true;
+      cancelDiffAnimationListener(el);
       el.remove();
     }
   });
   // Unwrap ONLY renderer-owned source added-character spans (never authored elements styled by preview block diffs, W10-14)
   // while preserving child nodes (including active search marks) (W5-16).
+  const dirtyParents = new Set<Node>();
   container.querySelectorAll<HTMLElement>('.diff-char-added').forEach(el => {
     if (isRendererOwned(el, 'diff-char-added')) {
       removedStructuralMarks = true;
+      cancelDiffAnimationListener(el);
       unmarkRendererOwned(el, 'diff-char-added');
       diffStyledOriginals.delete(el);
       diffStyledElements.delete(el);
       unmarkRendererOwned(el, 'diff-styled');
+      const parent = el.parentNode;
       el.replaceWith(...Array.from(el.childNodes));
+      if (parent) dirtyParents.add(parent);
     }
   });
+  dirtyParents.forEach(parent => parent.normalize());
   // Restore ONLY elements styled by DiffAnimator without touching author inline styles.
   for (const el of Array.from(diffStyledElements)) {
     if (!el.isConnected || container.contains(el)) {
+      cancelDiffAnimationListener(el);
       if (el.isConnected) restoreDiffStyledElement(el, el);
       diffStyledOriginals.delete(el);
       diffStyledElements.delete(el);
       unmarkRendererOwned(el, 'diff-styled');
     }
+  }
+  if (removedStructuralMarks && restoreSelection) {
+    restoreSelection();
   }
   return removedStructuralMarks;
 }
@@ -130,16 +156,42 @@ function renderCharDiffHtml(oldText: string, newText: string, budget: { remainin
   }).join('');
 }
 
-function freezeBackgroundOnAnimationEnd(el: DiffStyledElement, color: string, animationCount: number): void {
-  let fired = 0;
-  const handler = () => {
-    fired++;
-    if (fired < animationCount) return;
+function freezeBackgroundOnAnimationEnd(
+  el: DiffStyledElement,
+  color: string,
+  expectedAnimationNames: readonly string[]
+): void {
+  cancelDiffAnimationListener(el);
+  const remaining = new Set<string>(expectedAnimationNames);
+  let unnamedRemaining = expectedAnimationNames.length;
+  let active = true;
+  const cleanup = () => {
+    if (!active) return;
+    active = false;
     el.removeEventListener('animationend', handler);
+    if (diffAnimationCleanups.get(el) === cleanup) {
+      diffAnimationCleanups.delete(el);
+    }
+  };
+  const handler = (event: Event) => {
+    // Ignore bubbled animationend events from descendant elements (e.g. `.diff-char-added` /
+    // `.diff-char-removed`) and unrelated animation names (W22-39).
+    if (!active || event.target !== el) return;
+    const animName = (event as AnimationEvent).animationName || '';
+    if (animName) {
+      if (!remaining.has(animName)) return;
+      remaining.delete(animName);
+      if (remaining.size > 0) return;
+    } else {
+      unnamedRemaining--;
+      if (unnamedRemaining > 0) return;
+    }
+    cleanup();
     if (!diffStyledOriginals.has(el)) return;
     el.style.backgroundColor = color;
     el.style.animation = 'none';
   };
+  diffAnimationCleanups.set(el, cleanup);
   el.addEventListener('animationend', handler);
 }
 
@@ -255,14 +307,23 @@ export class DiffAnimator {
         el.remove();
       } else {
         let removed = false;
-        const removeNow = () => {
+        const removeNow = (event?: Event) => {
+          if (event && event.target !== el) return;
           if (removed) return;
           removed = true;
+          clearTimeout(fallbackTimer);
           el.removeEventListener('animationend', removeNow);
+          if (diffAnimationCleanups.get(el) === cleanupExit) diffAnimationCleanups.delete(el);
           el.remove();
         };
+        const cleanupExit = () => {
+          removed = true;
+          clearTimeout(fallbackTimer);
+          el.removeEventListener('animationend', removeNow);
+        };
+        const fallbackTimer = setTimeout(() => removeNow(), 450);
+        diffAnimationCleanups.set(el, cleanupExit);
         el.addEventListener('animationend', removeNow);
-        setTimeout(removeNow, 450);
       }
     }
 
@@ -281,12 +342,13 @@ export class DiffAnimator {
     const modBg  = getComputedStyle(document.documentElement).getPropertyValue('--diff-mod-bg').trim();
     for (const el of container.querySelectorAll<HTMLElement>('.source-diff-line.diff-entering')) {
       recordDiffStyledElement(el, DIFF_TRACKED_CLASSES.filter(c => el.classList.contains(c)));
-      const color = el.classList.contains('diff-modified') ? modBg : addBg;
+      const isModified = el.classList.contains('diff-modified');
+      const color = isModified ? modBg : addBg;
       if (reducedMotion) {
         el.style.backgroundColor = color;
       } else {
-        // diff-entering fires 2 animations: diff-line-enter + diff-add-pulse
-        freezeBackgroundOnAnimationEnd(el, color, 2);
+        // diff-entering fires 2 animations: diff-line-enter + diff-add-pulse / diff-mod-pulse
+        freezeBackgroundOnAnimationEnd(el, color, ['diff-line-enter', isModified ? 'diff-mod-pulse' : 'diff-add-pulse']);
       }
     }
   }
@@ -554,11 +616,11 @@ export class DiffAnimator {
         el.style.animationDelay = `${staggerIdx * 30}ms`;
         staggerIdx++;
         // render-diff-block-enter fires 2 animations: diff-line-enter + diff-add-pulse
-        freezeBackgroundOnAnimationEnd(el, addBg, 2);
+        freezeBackgroundOnAnimationEnd(el, addBg, ['diff-line-enter', 'diff-add-pulse']);
       } else {
         recordDiffStyledElement(el, ['render-diff-block-modified']);
         el.classList.add('render-diff-block-modified');
-        freezeBackgroundOnAnimationEnd(el, modBg, 1);
+        freezeBackgroundOnAnimationEnd(el, modBg, ['diff-mod-pulse']);
       }
     }
   }
