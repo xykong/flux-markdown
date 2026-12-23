@@ -5,12 +5,12 @@ import { markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage } from './renderer-strings';
 
 const labels: Record<string, string[]> = {
-    en: ['Copy as Plain Text', 'Copy as Markdown', 'Copied', 'Copy was not confirmed. Press Command-C to copy the selected text.', 'Retry'],
-    zh: ['复制为纯文本', '复制为 Markdown', '已复制', '复制未确认。按 Command-C 复制选中的文本。', '重试'],
-    de: ['Als Klartext kopieren', 'Als Markdown kopieren', 'Kopiert', 'Kopieren nicht bestätigt. Drücke Befehlstaste-C, um den ausgewählten Text zu kopieren.', 'Erneut versuchen'],
-    fr: ['Copier en texte brut', 'Copier en Markdown', 'Copié', 'Copie non confirmée. Appuyez sur Commande-C pour copier le texte sélectionné.', 'Réessayer'],
-    es: ['Copiar como texto sin formato', 'Copiar como Markdown', 'Copiado', 'Copia no confirmada. Pulsa Comando-C para copiar el texto seleccionado.', 'Reintentar'],
-    ar: ['نسخ كنص عادي', 'نسخ بصيغة Markdown', 'تم النسخ', 'لم يتم تأكيد النسخ. اضغط على Command-C لنسخ النص المحدد.', 'إعادة المحاولة'],
+    en: ['Copy as Plain Text', 'Copy as Markdown', 'Copied', 'Copy was not confirmed. Press Command-C to copy the selected text.', 'Retry', 'No plain text in selection', 'No Markdown in selection'],
+    zh: ['复制为纯文本', '复制为 Markdown', '已复制', '复制未确认。按 Command-C 复制选中的文本。', '重试', '所选内容不含纯文本', '所选内容不含 Markdown'],
+    de: ['Als Klartext kopieren', 'Als Markdown kopieren', 'Kopiert', 'Kopieren nicht bestätigt. Drücke Befehlstaste-C, um den ausgewählten Text zu kopieren.', 'Erneut versuchen', 'Kein Klartext in der Auswahl', 'Kein Markdown in der Auswahl'],
+    fr: ['Copier en texte brut', 'Copier en Markdown', 'Copié', 'Copie non confirmée. Appuyez sur Commande-C pour copier le texte sélectionné.', 'Réessayer', 'Aucun texte brut dans la sélection', 'Aucun Markdown dans la sélection'],
+    es: ['Copiar como texto sin formato', 'Copiar como Markdown', 'Copiado', 'Copia no confirmada. Pulsa Comando-C para copiar el texto seleccionado.', 'Reintentar', 'No hay texto sin formato en la selección', 'No hay Markdown en la selección'],
+    ar: ['نسخ كنص عادي', 'نسخ بصيغة Markdown', 'تم النسخ', 'لم يتم تأكيد النسخ. اضغط على Command-C لنسخ النص المحدد.', 'إعادة المحاولة', 'لا يوجد نص عادي في التحديد', 'لا يوجد Markdown في التحديد'],
 };
 /** What a successful copy reports: line count and format, e.g. "Copied 3 lines as plain text". */
 const copiedLabels: Record<string, (lines: number, markdown: boolean) => string> = {
@@ -83,6 +83,30 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
         tools.style.left = `${Math.max(8, Math.min(rect.left, innerWidth - width - 8))}px`;
         tools.style.top = `${Math.max(8, rect.bottom + height + 8 < innerHeight ? rect.bottom + 6 : rect.top - height - 6)}px`;
     }
+    function syncFormatAvailability(): void {
+        if (busy) {
+            plainButton.disabled = true;
+            markdownButton.disabled = true;
+            return;
+        }
+        if (!snapshot) {
+            plainButton.disabled = false;
+            markdownButton.disabled = false;
+            plainButton.title = strings[0];
+            plainButton.setAttribute('aria-label', strings[0]);
+            markdownButton.title = strings[1];
+            markdownButton.setAttribute('aria-label', strings[1]);
+            return;
+        }
+        const hasPlain = Boolean(selectedContent(root, snapshot, 'plain'));
+        const hasMarkdown = Boolean(selectedContent(root, snapshot, 'markdown'));
+        plainButton.disabled = !hasPlain;
+        plainButton.title = hasPlain ? strings[0] : strings[5];
+        plainButton.setAttribute('aria-label', hasPlain ? strings[0] : `${strings[0]} — ${strings[5]}`);
+        markdownButton.disabled = !hasMarkdown;
+        markdownButton.title = hasMarkdown ? strings[1] : strings[6];
+        markdownButton.setAttribute('aria-label', hasMarkdown ? strings[1] : `${strings[1]} — ${strings[6]}`);
+    }
     function update(): void {
         frame = 0;
         if (disposed || dragging || tools.contains(document.activeElement)) return;
@@ -90,6 +114,7 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
         const previous = snapshot;
         snapshot = capture();
         if (previous && (!snapshot || !sameRange(snapshot, previous))) ++revision;
+        syncFormatAvailability();
         // Keep active success OR failure feedback controls visible through same-range updates
         // until retry, dismissal, or an actual selection change (W14-09).
         if (activeFeedback && snapshot && activeFeedback.revision === revision && sameRange(snapshot, activeFeedback.range)) {
@@ -115,7 +140,22 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     async function copy(format: CopyFormat): Promise<void> {
         if (disposed || busy || !snapshot) return;
         const text = selectedContent(root, snapshot, format);
-        if (!text) return;
+        if (!text) {
+            // Announce empty format explicitly (e.g. empty-alt image or `<hr>` copied as plain text)
+            // without sending a native clipboard write that could mislead the user (W24-19).
+            clearFeedback();
+            syncFormatAvailability();
+            tools.hidden = false;
+            status.textContent = format === 'plain' ? strings[5] : strings[6];
+            activeFeedback = { kind: 'error', revision, range: snapshot };
+            feedbackTimer = setTimeout(() => {
+                clearFeedback();
+                if (options.showCopyButtons !== true) tools.hidden = true;
+                position();
+            }, 2000);
+            position();
+            return;
+        }
         const copied = snapshot;
         const startedAt = revision;
         clearFeedback();
@@ -125,7 +165,7 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
         pendingID = oversized ? undefined : nextCopyID();
         const success = pendingID !== undefined && await nativeCopy({ id: pendingID, generation, text }, 'selectionCopy');
         pendingID = undefined;
-        busy = false; plainButton.disabled = markdownButton.disabled = false;
+        busy = false; syncFormatAvailability();
         if (disposed) return;
         delete tools.dataset.copyState;
         const current = capture();
@@ -256,13 +296,19 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
             return;
         }
         if (tools.contains(key.target as Node) && ['ArrowLeft','ArrowRight','Home','End'].includes(key.key)) {
-            const buttons = Array.from(tools.querySelectorAll('button'));
-            const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
-            const next = key.key === 'Home' ? 0 : key.key === 'End' ? buttons.length - 1 : (current + (key.key === 'ArrowLeft' ? buttons.length - 1 : 1)) % buttons.length;
-            buttons[next]?.focus(); key.preventDefault();
+            const buttons = Array.from(tools.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
+            if (buttons.length > 0) {
+                const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+                const next = key.key === 'Home' ? 0 : key.key === 'End' ? buttons.length - 1 : (current + (key.key === 'ArrowLeft' ? buttons.length - 1 : 1)) % buttons.length;
+                buttons[next]?.focus();
+            }
+            key.preventDefault();
         }
         if (isAltOnly(key) && key.key.toLowerCase() === 'c' && snapshot && !editable(document.activeElement)) {
-            tools.hidden = false; position(); tools.querySelector('button')?.focus(); key.preventDefault();
+            syncFormatAvailability();
+            tools.hidden = false; position();
+            (tools.querySelector<HTMLButtonElement>('button:not([disabled])') ?? tools.querySelector('button'))?.focus();
+            key.preventDefault();
         }
     });
     const resizeObserver = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(position);

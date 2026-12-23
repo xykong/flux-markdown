@@ -1,10 +1,26 @@
 const mockTypst = { use: jest.fn(), setCompilerInitOptions: jest.fn(), setRendererInitOptions: jest.fn(), svg: jest.fn().mockResolvedValue('<svg/>') };
-jest.mock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({ TypstSnippet: Object.assign(jest.fn().mockImplementation(() => mockTypst), { disableDefaultFontAssets: jest.fn(), preloadFonts: jest.fn() }) }));
+const mockPreloadFonts = jest.fn();
+jest.mock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({ TypstSnippet: Object.assign(jest.fn().mockImplementation(() => mockTypst), { disableDefaultFontAssets: jest.fn(), preloadFonts: mockPreloadFonts }) }));
 import { renderTypstViaNative } from '../src/typst-renderer';
-test('native Typst initializes bundled WASM and produces SVG', async () => {
+test('native Typst initializes bundled WASM and produces SVG with distinct compiler and renderer bindings (W24-23)', async () => {
  await expect(renderTypstViaNative('a/b')).resolves.toContain('typst-native');
- expect(mockTypst.setCompilerInitOptions).toHaveBeenCalled();
- expect(mockTypst.setRendererInitOptions).toHaveBeenCalled();
+ expect(mockTypst.setCompilerInitOptions).toHaveBeenCalledTimes(1);
+ expect(mockTypst.setRendererInitOptions).toHaveBeenCalledTimes(1);
+
+ const compilerOpts = mockTypst.setCompilerInitOptions.mock.calls[0][0] as { getModule: () => string };
+ const rendererOpts = mockTypst.setRendererInitOptions.mock.calls[0][0] as { getModule: () => string };
+ expect(typeof compilerOpts.getModule).toBe('function');
+ expect(typeof rendererOpts.getModule).toBe('function');
+ const compilerUrl = compilerOpts.getModule();
+ const rendererUrl = rendererOpts.getModule();
+ expect(compilerUrl).toBe('mock://typst-ts-web-compiler.wasm');
+ expect(rendererUrl).toBe('mock://typst-ts-renderer.wasm');
+ expect(compilerUrl).not.toBe(rendererUrl);
+
+ expect(mockPreloadFonts).toHaveBeenCalledWith([
+  'mock://NewCMMath-Regular.otf',
+  'mock://NewCM10-Regular.otf',
+ ]);
 });
 
 test('a failed native compile can be retried', async () => {

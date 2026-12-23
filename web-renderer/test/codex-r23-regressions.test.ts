@@ -965,11 +965,21 @@ describe('Round 23 Codex audit regressions (W23-01..W23-25)', () => {
         expect(posted).toHaveLength(4);
     });
 
-    test('W23-17: RTL detection agrees across initial parse, Follow append, fresh render, and HTML exports for visibility:visible inside visibility:hidden', async () => {
+    test('W23-17 & W24-22: RTL detection agrees across initial parse, genuine incremental Follow append, fresh render, and HTML exports for visibility:visible inside visibility:hidden', async () => {
         const preview = document.getElementById('markdown-preview')!;
         const baseDoc = 'A<span style="visibility:hidden">draft<b style="visibility:visible">مرحبا بالعالم</b></span>\n\nend';
-        const appendedDoc = `${baseDoc}!`;
+        const suffix = '!';
+        const appendedDoc = `${baseDoc}${suffix}`;
 
+        // Mount FollowFile, enable Follow, then prime the baseline snapshot so the subsequent
+        // suffix append genuinely reuses the retained DOM prefix via `followAppendBase` (W24-22).
+        await window.renderMarkdown(baseDoc, {
+            context: 'quicklook',
+            followFile: true,
+            uiLanguage: 'en',
+            documentId: 'w23-17',
+        });
+        window.setQuickLookFollow(true);
         await window.renderMarkdown(baseDoc, {
             context: 'quicklook',
             followFile: true,
@@ -977,15 +987,19 @@ describe('Round 23 Codex audit regressions (W23-01..W23-25)', () => {
             documentId: 'w23-17',
         });
         expect(preview.getAttribute('dir')).toBe('rtl');
-        window.setQuickLookFollow(true);
+        const retainedPrefixNode = preview.firstElementChild;
+        expect(retainedPrefixNode).not.toBeNull();
 
-        // Incremental Follow punctuation-only append keeps dir="rtl".
-        await window.renderMarkdown(appendedDoc, {
+        // Incremental Follow suffix append with `followAppendBase` reuses the prefix node and keeps dir="rtl".
+        const appendResult = await window.renderMarkdown(suffix, {
             context: 'quicklook',
             followFile: true,
+            followAppendBase: baseDoc.length,
             uiLanguage: 'en',
             documentId: 'w23-17',
         });
+        expect(appendResult).toBeUndefined();
+        expect(preview.firstElementChild).toBe(retainedPrefixNode);
         expect(preview.getAttribute('dir')).toBe('rtl');
         expect(window.exportHTML()).toContain('dir="rtl"');
         const pkg = await exportDocumentHTMLPackage();

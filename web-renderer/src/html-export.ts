@@ -2,7 +2,8 @@ import { closeDiagramFocus } from './diagram-focus';
 import { shellElementById } from './reading-controls';
 import { buildCleanStaticSourceHTML, restoreDiffStyledElement } from './diff-animator';
 import { originalDisplayForCollapsedQuote } from './blockquote-collapse';
-import { escapeHtml } from './frontmatter';
+import { escapeHtml, MAX_EXPORT_FRONTMATTER_YAML_CHARS } from './frontmatter';
+import { FrontMatterTruncatedExportError } from './export-readiness';
 import { createUnambiguousAnchorResolver } from './anchor-navigation';
 import { parseSrcset, preservedSVGFragment, relativeImageSource, splitLocalImageSuffix } from './image-source';
 import { cloneWithOriginMap, isRendererOwned } from './renderer-owned';
@@ -25,11 +26,26 @@ export interface ExportRevisionState {
     status: RenderLifecycleStatus;
 }
 
+export interface ActiveFrontMatterSnapshot {
+    generation: number;
+    rawYaml: string;
+    truncated: boolean;
+}
+
 let activeSourceSnapshot: ActiveSourceSnapshot | null = null;
+let activeFrontMatterSnapshot: ActiveFrontMatterSnapshot | null = null;
 let revisionProvider: (() => ExportRevisionState) | null = null;
 
 export function setActiveSourceSnapshot(snapshot: ActiveSourceSnapshot | null): void {
     activeSourceSnapshot = snapshot;
+}
+
+export function setActiveFrontMatterSnapshot(snapshot: ActiveFrontMatterSnapshot | null): void {
+    activeFrontMatterSnapshot = snapshot;
+}
+
+export function getActiveFrontMatterSnapshot(): ActiveFrontMatterSnapshot | null {
+    return activeFrontMatterSnapshot;
 }
 
 export function setExportRevisionProvider(provider: (() => ExportRevisionState) | null): void {
@@ -532,7 +548,7 @@ async function materializeBlobImageRefs(
 function buildCleanPreviewCloneDom(
     previewDiv: HTMLElement | null,
     tokenizeLocalImages: boolean
-): { clone: HTMLElement | null; staticHTML?: string; slots: ExportImageSlot[]; hasBlobImages: boolean } {
+): { clone: HTMLElement | null; staticHTML?: string; slots: ExportImageSlot[]; hasBlobImages: boolean; frontMatterTruncatedError?: boolean } {
     const slots: ExportImageSlot[] = [];
     if (!previewDiv) return { clone: null, staticHTML: '', slots, hasBlobImages: false };
 
@@ -564,6 +580,32 @@ function buildCleanPreviewCloneDom(
         const orig = origins.get(el);
         return !!orig && isRendererOwned(orig, category);
     };
+
+    // Expand truncated preview YAML frontmatter to the complete escaped YAML within bounded
+    // export limits, or fail export explicitly when YAML exceeds the export limit (W24-03).
+    let frontMatterTruncatedError = false;
+    const revForFm = revisionProvider ? revisionProvider() : null;
+    for (const pre of Array.from(clone.querySelectorAll('pre[data-frontmatter-truncated="true"]'))) {
+        if (!hasOwned(pre, 'frontmatter-truncated')) continue;
+        const snapshotValid = activeFrontMatterSnapshot !== null
+            && activeFrontMatterSnapshot.truncated
+            && (revForFm === null || activeFrontMatterSnapshot.generation === revForFm.generation);
+        if (!snapshotValid || activeFrontMatterSnapshot!.rawYaml.length > MAX_EXPORT_FRONTMATTER_YAML_CHARS) {
+            frontMatterTruncatedError = true;
+            break;
+        }
+        const codeEl = pre.querySelector('code.language-yaml') ?? pre.querySelector('code');
+        if (!codeEl) {
+            frontMatterTruncatedError = true;
+            break;
+        }
+        codeEl.textContent = activeFrontMatterSnapshot!.rawYaml;
+        pre.removeAttribute('data-frontmatter-truncated');
+        pre.classList.remove('line-numbers');
+    }
+    if (frontMatterTruncatedError) {
+        return { clone: null, staticHTML: '', slots: [], hasBlobImages: false, frontMatterTruncatedError: true };
+    }
 
     // Strip ONLY renderer-owned controls, wrappers, highlights, placeholders and diff markers
     // so user-authored elements with colliding class names stay completely intact.
@@ -993,12 +1035,13 @@ function buildCleanPreviewCloneDom(
 function buildCleanPreviewClone(
     previewDiv: HTMLElement | null,
     tokenizeLocalImages: boolean
-): { innerHTML: string; slots: ExportImageSlot[]; hasBlobImages: boolean } {
+): { innerHTML: string; slots: ExportImageSlot[]; hasBlobImages: boolean; frontMatterTruncatedError?: boolean } {
     const res = buildCleanPreviewCloneDom(previewDiv, tokenizeLocalImages);
     return {
         innerHTML: res.clone ? res.clone.innerHTML : (res.staticHTML ?? ''),
         slots: res.slots,
         hasBlobImages: res.hasBlobImages,
+        frontMatterTruncatedError: res.frontMatterTruncatedError,
     };
 }
 
@@ -1170,7 +1213,10 @@ export function exportDocumentHTML(): string {
         cssText = sub.css;
     }
     const meta = captureDocumentExportMetadata(previewDiv);
-    const { innerHTML, hasBlobImages } = buildCleanPreviewClone(previewDiv, false);
+    const { innerHTML, hasBlobImages, frontMatterTruncatedError } = buildCleanPreviewClone(previewDiv, false);
+    if (frontMatterTruncatedError) {
+        throw new FrontMatterTruncatedExportError('Cannot export HTML: YAML front matter exceeds export size limit');
+    }
     if (hasBlobImages) {
         // Transient blob: URLs cannot load in a standalone HTML file (W22-21).
         throw new Error('Cannot export HTML synchronously: transient blob images require exportHTMLPackage()');
@@ -1204,6 +1250,9 @@ export async function exportDocumentHTMLPackage(): Promise<ExportHTMLPackage> {
     let cssText = collectStylesheetRules(hasKaTeX);
     const meta = captureDocumentExportMetadata(previewDiv);
     const built = buildCleanPreviewCloneDom(previewDiv, true);
+    if (built.frontMatterTruncatedError) {
+        return { html: '', slots: [], status: 'failed', error: 'frontmatter-truncated' };
+    }
     const { slots } = built;
     const blobRefs = collectBlobImageRefs(built.clone, slots);
 

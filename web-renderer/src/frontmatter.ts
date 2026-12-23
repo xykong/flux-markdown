@@ -4,6 +4,12 @@ const MAX_YAML_DEPTH = 16;
 const MAX_YAML_NODES = 2000;
 const MAX_YAML_HTML_CHARS = 256 * 1024;
 const MAX_FALLBACK_YAML_CHARS = 64 * 1024;
+export const MAX_EXPORT_FRONTMATTER_YAML_CHARS = 4 * 1024 * 1024;
+
+export interface FrontMatterRenderResult {
+    html: string;
+    truncated: boolean;
+}
 
 export function escapeHtml(text: string): string {
     const map: Record<string, string> = {
@@ -114,11 +120,16 @@ function yamlObjectToTable(obj: Record<string, unknown>, depth: number, budget: 
     return `<table class="yaml-frontmatter"><tbody>${parts.join('')}</tbody></table>`;
 }
 
-function boundedYamlFallback(yamlStr: string): string {
-    const truncated = yamlStr.length > MAX_FALLBACK_YAML_CHARS
+function boundedYamlFallback(yamlStr: string): FrontMatterRenderResult {
+    const truncated = yamlStr.length > MAX_FALLBACK_YAML_CHARS;
+    const previewYaml = truncated
         ? yamlStr.slice(0, MAX_FALLBACK_YAML_CHARS) + '\n…'
         : yamlStr;
-    return `<pre class="hljs"><code class="language-yaml">${escapeHtml(truncated)}</code></pre>`;
+    const preAttrs = truncated ? 'class="hljs" data-frontmatter-truncated="true"' : 'class="hljs"';
+    return {
+        html: `<pre ${preAttrs}><code class="language-yaml">${escapeHtml(previewYaml)}</code></pre>`,
+        truncated,
+    };
 }
 
 interface RuntimeYamlType {
@@ -156,7 +167,7 @@ const DISPLAY_JSON_SCHEMA = (() => {
     });
 })();
 
-export function renderFrontMatterHtml(yamlStr: string): string {
+export function renderFrontMatterHtmlDetailed(yamlStr: string): FrontMatterRenderResult {
     try {
         // Normalize CR-only and CRLF line breaks to LF for js-yaml parsing while keeping original
         // body slices untouched for source offsets (W15-24).
@@ -168,8 +179,15 @@ export function renderFrontMatterHtml(yamlStr: string): string {
             return boundedYamlFallback(yamlStr);
         }
         const budget: RenderBudget = { nodes: 0, chars: 0, ancestors: new Set<object>([parsed as object]) };
-        return yamlObjectToTable(parsed as Record<string, unknown>, 0, budget);
+        return {
+            html: yamlObjectToTable(parsed as Record<string, unknown>, 0, budget),
+            truncated: false,
+        };
     } catch {
         return boundedYamlFallback(yamlStr);
     }
+}
+
+export function renderFrontMatterHtml(yamlStr: string): string {
+    return renderFrontMatterHtmlDetailed(yamlStr).html;
 }

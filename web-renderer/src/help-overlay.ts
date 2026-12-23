@@ -712,6 +712,10 @@ export class HelpOverlay {
     }
 
     public dispose(): void {
+        const hostedLinkNotice = this.overlayEl?.querySelector<HTMLElement>('#flux-link-open-failure-notice');
+        if (hostedLinkNotice) {
+            document.body.appendChild(hostedLinkNotice);
+        }
         this.unshieldBackground();
         this.cancelCmdHold();
         this.clearToastTimers();
@@ -754,7 +758,14 @@ export class HelpOverlay {
         this.renderedContext = window.__fluxContext || 'app';
         const strings = STRINGS[lang];
         this.overlayEl.setAttribute('aria-label', strings.title);
+        // Move any live link-open failure notice into Help BEFORE rebuilding HTML and shielding
+        // background siblings so it stays visible to assistive tech and inside Help's Tab loop (W24-16).
+        const existingLinkNotice = document.querySelector<HTMLElement>('#flux-link-open-failure-notice');
+        existingLinkNotice?.remove();
         this.overlayEl.innerHTML = this.buildOverlayHTML();
+        if (existingLinkNotice) {
+            this.overlayEl.appendChild(existingLinkNotice);
+        }
         this.overlayEl.querySelector('#help-overlay-close')?.addEventListener('click', () => this.hide());
 
         const checkbox = this.overlayEl.querySelector<HTMLInputElement>('#help-cmd-hold-checkbox');

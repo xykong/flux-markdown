@@ -240,6 +240,16 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         return false;
     };
 
+    /** Removes trailing blank separator lines without stripping significant trailing spaces/tabs from the last content line (W24-18). */
+    function stripTrailingBlankLines(blockLines: readonly string[]): string {
+        let lastNonBlank = blockLines.length;
+        while (lastNonBlank > 0 && !blockLines[lastNonBlank - 1].trim()) {
+            lastNonBlank--;
+        }
+        if (lastNonBlank === 0) return '';
+        return blockLines.slice(0, lastNonBlank).join('\n');
+    }
+
     /** The source lines of a whole top-level block, which keep its exact Markdown. */
     function blockSource(node: Element): string | undefined {
         if (!lines || !rendered || node.matches('tr,thead,tbody,tfoot,th,td')) return undefined;
@@ -263,7 +273,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         // Bypass raw source restoration when the block contains authored hidden/ignored descendants
         // so selecting only visible text never leaks unselected hidden markup (W18-03).
         if (hasAuthoredHiddenDescendant(node)) return undefined;
-        const text = lines.slice(start - 1 - rendered.firstLine, end - rendered.firstLine).join('\n').replace(/\s+$/, '');
+        const text = stripTrailingBlankLines(lines.slice(start - 1 - rendered.firstLine, end - rendered.firstLine));
         // Reference links and images can depend on definitions outside this block.
         // Convert the rendered selection so its destinations survive a standalone paste,
         // ignoring generated footnote reference/backref anchors which do not use link definitions (W8-03).
@@ -462,7 +472,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
                             const key = `${span.start}:${span.end}`;
                             if (!seenRanges.has(key)) {
                                 seenRanges.add(key);
-                                const rawFn = lines.slice(span.start - 1 - rendered.firstLine, span.end - rendered.firstLine).join('\n').replace(/\s+$/, '');
+                                const rawFn = stripTrailingBlankLines(lines.slice(span.start - 1 - rendered.firstLine, span.end - rendered.firstLine));
                                 if (rawFn) {
                                     // Apply the same hidden-descendant, pre-coverage, and external-reference
                                     // eligibility checks as `blockSource` before restoring raw footnote lines (W9-05, W22-26).

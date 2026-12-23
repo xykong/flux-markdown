@@ -144,12 +144,32 @@ export function documentSelection(root: HTMLElement): boolean {
 export function copyPending(root: HTMLElement): boolean {
     return !!root.querySelector('[data-copy-state="pending"]');
 }
-export async function waitForSafeCommit(root: HTMLElement, isCurrent: () => boolean): Promise<boolean> {
+export async function waitForSafeCommit(
+    root: HTMLElement,
+    isCurrent: () => boolean,
+    signal?: AbortSignal
+): Promise<boolean> {
     while (documentSelection(root) || copyPending(root)) {
-        await new Promise<void>(resolve => setTimeout(resolve, 50));
-        if (!isCurrent()) return false;
+        if (!isCurrent() || signal?.aborted) return false;
+        await new Promise<void>(resolve => {
+            if (signal?.aborted) {
+                resolve();
+                return;
+            }
+            let settled = false;
+            const finish = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                signal?.removeEventListener('abort', finish);
+                resolve();
+            };
+            const timer = setTimeout(finish, 50);
+            signal?.addEventListener('abort', finish, { once: true });
+        });
+        if (!isCurrent() || signal?.aborted) return false;
     }
-    return isCurrent();
+    return isCurrent() && !signal?.aborted;
 }
 
 /**

@@ -1,5 +1,5 @@
 import { createDiagramZoomControls, registerDiagramZoom } from './diagram-zoom-controls';
-import { hostHasOwnedFormulaFailure } from './diagram-actions';
+import { diagramExportUnavailableReason } from './diagram-actions';
 /** Diagram sizing uses SVG user units, never the engine's width="100%" default. */
 export function diagramScale(width: number, available: number, bodyFont: number, labelFont: number): number {
     return Math.min(1, bodyFont / labelFont, available > 0 ? available / width : 1);
@@ -34,6 +34,14 @@ function measureMermaidSVG(svg: SVGSVGElement): { width: number; font: number } 
     return { width: viewBox[2], font: font || 16 };
 }
 
+/** Re-evaluates export button availability for a registered Mermaid host (W24-13). */
+export function syncMermaidExportAvailability(host: HTMLElement): void {
+    const entry = activeEntriesByHost.get(host);
+    if (!entry) return;
+    const unavailableReason = diagramExportUnavailableReason(host);
+    entry.controls.setExportAvailable(unavailableReason === null, unavailableReason ?? 'external-svg');
+}
+
 /** Rebinds an active Mermaid layout/zoom entry after theme refresh swaps the rendered SVG node. */
 export function rebindMermaidSVG(
     host: HTMLElement,
@@ -51,7 +59,7 @@ export function rebindMermaidSVG(
         entry.width = measured.width;
         entry.font = measured.font;
     }
-    entry.controls.setExportAvailable(!hostHasOwnedFormulaFailure(host), 'formula-error');
+    syncMermaidExportAvailability(host);
     if (!options?.deferLayout) {
         entry.relayout();
     }
@@ -120,7 +128,8 @@ export function installMermaidLayout(root: HTMLElement): MermaidLayoutHandle {
         const controls = createDiagramZoomControls('mermaid-tools', layout);
         host.prepend(controls.element);
         registerDiagramZoom(host, controls);
-        controls.setExportAvailable(!hostHasOwnedFormulaFailure(host), 'formula-error');
+        const unavailableReason = diagramExportUnavailableReason(host);
+        controls.setExportAvailable(unavailableReason === null, unavailableReason ?? 'external-svg');
         const entry: MermaidEntry = { host, svg, viewport, controls, width: measured.width, font: measured.font, relayout: layout };
         entries.push(entry);
         activeEntriesByHost.set(host, entry);

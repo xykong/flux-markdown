@@ -4,6 +4,7 @@ import type { ReadingState } from './reading-state';
 export interface RenderOptions {
     filename?: string;
     baseUrl?: string;
+    isFileBacked?: boolean;
     canChooseImageFolder?: boolean;
     canOpenInHostApp?: boolean;
     theme?: string;
@@ -52,6 +53,7 @@ export interface RenderStatusSnapshot {
     mode: 'preview' | 'source';
     tsvLimited?: boolean;
     tsvTruncated?: boolean;
+    frontMatterTruncated?: boolean;
 }
 
 export interface ExportImageCandidate {

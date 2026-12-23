@@ -111,6 +111,10 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         toolbar.append(btn);
     }
     toolbar.append(close);dialog.append(toolbar,stage);document.body.append(dialog);stage.append(initialMovable);
+    const existingLinkNotice = document.querySelector<HTMLElement>('#flux-link-open-failure-notice');
+    if (existingLinkNotice && !dialog.contains(existingLinkNotice)) {
+        dialog.appendChild(existingLinkNotice);
+    }
     const hidden=Array.from(document.body.children).filter(el=>el!==dialog && el.id!=='zoom-feedback').map(el=>({el,value:el.getAttribute('aria-hidden')}));
     hidden.forEach(({el})=>el.setAttribute('aria-hidden','true'));
     const overflow=document.body.style.overflow;document.body.style.overflow='hidden';

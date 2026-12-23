@@ -106,6 +106,7 @@ interface Window {
     waitForRenderComplete: () => Promise<void>;
     waitForExportReady: (timeoutMs?: number) => Promise<void>;
     prepareExport: () => Promise<import('./export-readiness').ExportPreparation>;
+    cancelPendingRender: (generation?: string) => { cancelled: boolean; committed: boolean };
     invalidateRender: () => void;
     resetDocumentSurface: () => void;
     verifyQuickLookProbe: (heading: string, boldText: string) => boolean;
@@ -146,7 +147,7 @@ interface Window {
     hideHelp: () => void;
     toggleHelp: () => boolean;
     setQuickLookFollow: (enabled: boolean) => void;
-    quickLookFollowStatus: () => { active: boolean; paused: boolean; selected: boolean; copying?: boolean };
+    quickLookFollowStatus: () => { active: boolean; paused: boolean; selected: boolean; copying: boolean };
     copyQuickLookSelection?: (format?: 'plain' | 'markdown') => void;
     quickLookFollowWaiting?: (on: boolean) => void;
 }

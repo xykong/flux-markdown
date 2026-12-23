@@ -828,7 +828,7 @@ export class SearchEngine {
                     runHost = blockHost;
                 } else if (runSegments.length > 0) {
                     const prevNode = runSegments[runSegments.length - 1].textNode;
-                    if (hasLineBreakBetween(prevNode, textNode, blockHost)) {
+                    if (hasLineBreakBetween(prevNode, textNode, blockHost, root)) {
                         flushHTMLRun();
                         runHost = blockHost;
                     }
@@ -1030,7 +1030,55 @@ export class SearchEngine {
     }
 }
 
-function hasLineBreakBetween(a: Node, b: Node, stopAt: Element): boolean {
+const RENDERER_OR_OPAQUE_BREAK_SELECTOR = [
+    '.diagram-tools',
+    '.mermaid-tools',
+    '.block-copy-tools',
+    '.selection-copy-tools',
+    '.diagram-action-error',
+    '.flux-math-source',
+    'mjx-assistive-mml',
+    '.error-feedback-controls',
+    '.source-diff-gutter',
+    '.blockquote-placeholder',
+].join(', ');
+
+function isNonRenderedSubtree(el: Element): boolean {
+    if (
+        isRendererOwned(el, 'ui-control')
+        || isRendererOwned(el, 'blockquote-placeholder')
+        || el.matches(RENDERER_OR_OPAQUE_BREAK_SELECTOR)
+    ) {
+        return false;
+    }
+    const isCollapsedQuote = isRendererCollapsedQuote(el)
+        || (el.matches('blockquote, .markdown-alert')
+            && !!el.previousElementSibling?.classList.contains('blockquote-placeholder')
+            && isRendererOwned(el.previousElementSibling, 'blockquote-placeholder'));
+    if (isCollapsedQuote) return false;
+    if ((el as HTMLElement).hidden || el.hasAttribute('hidden')) return true;
+    const inlineDisplay = (el as HTMLElement).style?.display?.trim().toLowerCase() || '';
+    if (inlineDisplay === 'none') return true;
+    if (typeof getComputedStyle === 'function') {
+        const computedDisplay = getComputedStyle(el).display?.trim().toLowerCase() || '';
+        if (computedDisplay === 'none') return true;
+    }
+    return false;
+}
+
+function nextNodeAfterSubtree(walker: TreeWalker, el: Element, stopAt: Element): Node | null {
+    let cursor: Node | null = el;
+    while (cursor && cursor !== stopAt) {
+        if (cursor.nextSibling) {
+            walker.currentNode = cursor.nextSibling;
+            return walker.currentNode;
+        }
+        cursor = cursor.parentNode;
+    }
+    return null;
+}
+
+function hasLineBreakBetween(a: Node, b: Node, stopAt: Element, _root?: HTMLElement): boolean {
     const walker = document.createTreeWalker(stopAt, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     walker.currentNode = a;
     let cur = walker.nextNode();
@@ -1039,7 +1087,14 @@ function hasLineBreakBetween(a: Node, b: Node, stopAt: Element): boolean {
             // Treat renderer-owned removed-char spans inside a source line as zero-length gaps
             // so current-source text split by a deletion (e.g. `cat<del>X</del>alog`) still matches `catalog` (W8-11).
             if (cur.classList.contains('diff-char-removed') && isRendererOwned(cur, 'diff-marker')) {
-                cur = walker.nextNode();
+                cur = nextNodeAfterSubtree(walker, cur, stopAt);
+                continue;
+            }
+            // Skip entire non-rendered `[hidden]` / `display:none` subtrees (including nested `<br>`)
+            // as zero-width gaps so `co<span hidden>note</span>de` matches `code` consistently with
+            // `display:none` while preserving breaks on visible structural elements and renderer chrome (W24-17).
+            if (!cur.contains(b) && isNonRenderedSubtree(cur)) {
+                cur = nextNodeAfterSubtree(walker, cur, stopAt);
                 continue;
             }
             if (cur.tagName === 'BR' || cur.tagName === 'HR' || cur.matches(SKIP_ANCESTOR_SELECTOR) || isRendererOwned(cur, 'ui-control') || !isInlineSearchElement(cur)) {

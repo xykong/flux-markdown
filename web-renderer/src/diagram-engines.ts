@@ -6,7 +6,8 @@ import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramHTML } from './safe-html';
 import { markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { originalDiagramSource, rememberDiagramSource } from './diagram-source-store';
-import { ensureMermaidLayoutHost, rebindMermaidSVG, relayoutMermaidRoot } from './mermaid-layout';
+import { soleCodeChild } from './block-copy';
+import { ensureMermaidLayoutHost, rebindMermaidSVG, relayoutMermaidRoot, syncMermaidExportAvailability } from './mermaid-layout';
 import { captureContainerSelectionRestore, captureRootSelectionRestore } from './selection-preserve';
 
 let mermaidInstance: typeof import('mermaid')['default'] | null = null;
@@ -1106,7 +1107,10 @@ export async function renderVegaDiagrams(
     onDiagramMounted?: (el: Element) => void,
     options?: { signal?: AbortSignal; timeoutMs?: number }
 ): Promise<void> {
-    const vegaBlocks = queryRoots(roots, 'pre.hljs code.language-vega, pre.hljs code.language-vega-lite');
+    const vegaBlocks = queryRoots(roots, 'pre.hljs > code.language-vega, pre.hljs > code.language-vega-lite').filter(block => {
+        const pre = block.parentElement;
+        return !!pre && soleCodeChild(pre) === block;
+    });
     if (vegaBlocks.length === 0) return;
     const signal = options?.signal;
     const timeoutMs = options?.timeoutMs ?? defaultVegaTimeoutMs;
@@ -1449,6 +1453,8 @@ export async function refreshThemeDependentDiagrams(
             ensureMermaidLayoutHost(outputDiv, div, { deferLayout: true });
         }
         onDiagramMounted?.(div);
+        // Re-sync exportability AFTER `onDiagramMounted` rewrites/inlines any `<image>` hrefs (W24-13).
+        syncMermaidExportAvailability(div);
     }
     if (stagedMermaid.length > 0) {
         relayoutMermaidRoot(outputDiv);
@@ -1473,7 +1479,10 @@ export async function renderGraphvizDiagrams(
     protectSelection = false,
     onDiagramMounted?: (el: Element) => void
 ): Promise<void> {
-    const dotBlocks = queryRoots(roots, 'pre.hljs code.language-dot, pre.hljs code.language-graphviz');
+    const dotBlocks = queryRoots(roots, 'pre.hljs > code.language-dot, pre.hljs > code.language-graphviz').filter(block => {
+        const pre = block.parentElement;
+        return !!pre && soleCodeChild(pre) === block;
+    });
     if (dotBlocks.length === 0) return;
 
     if (!graphvizInstance) {

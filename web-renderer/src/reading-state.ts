@@ -460,6 +460,11 @@ export function abortReadingRender(): void {
     committedDocumentId = '';
     committedLocalDocumentIdentity = '';
 }
+/** Ends a cancelled same-document deferred render while preserving the currently committed surface (W24-01). */
+export function cancelDeferredReadingRender(): void {
+    rendering = false;
+    renderDomCommitted = true;
+}
 export function finishReadingRender(saved?: ReadingState, preserved?: ReadingState, initialZoom?: number): void {
     const startZoomRev = renderStartZoomRev;
     const hadQueuedZoom = renderStartHadQueuedZoom;

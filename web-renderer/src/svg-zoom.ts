@@ -1,6 +1,6 @@
 import { readingRect } from './reading-geometry';
 import { createDiagramZoomControls, registerDiagramZoom } from './diagram-zoom-controls';
-import { canExportDiagramHost, recordDiagramHostSourceRange } from './diagram-actions';
+import { diagramExportUnavailableReason, recordDiagramHostSourceRange } from './diagram-actions';
 import { closeDiagramFocus } from './diagram-focus';
 import { markRendererOwned } from './renderer-owned';
 
@@ -72,8 +72,9 @@ export function installSVGZoom(root: HTMLElement): SVGZoomHandle {
             const width = readingRect(entry.img).width / (focused ? 1 : (parseFloat(root.style.getPropertyValue('zoom')) || 1));
             const ready = entry.img.naturalWidth > 0 && width > 0;
             entry.controls.setReady(ready);
-            // Determine SVG export availability independently of zoom readiness.
-            entry.controls.setExportAvailable(ready && canExportDiagramHost(entry.host));
+            // Determine SVG export availability independently of zoom readiness via shared check (W24-13).
+            const unavailableReason = diagramExportUnavailableReason(entry.host);
+            entry.controls.setExportAvailable(ready && unavailableReason === null, unavailableReason ?? 'external-svg');
             if (!ready || entry.controls.factor === 1) continue;
             entry.img.style.maxWidth = 'none';
             entry.img.style.width = `${width * entry.controls.factor}px`;

@@ -22,12 +22,14 @@ export class ImageExportError extends Error {
     }
 }
 export class ExportTimeoutError extends Error {}
+export class FrontMatterTruncatedExportError extends Error {}
 
 export type ExportPreparation =
     | { status: 'ready' }
     | { status: 'mathematics' }
     | { status: 'diagram'; engine?: DiagramEngineKind }
     | { status: 'image'; imageCategory?: ImageBlockerCategory; canChooseImageFolder?: boolean }
+    | { status: 'frontmatterTruncated' }
     | { status: 'timeout' };
 
 interface SVGImageTrackRecord {
@@ -137,6 +139,7 @@ export async function prepareExport(wait: () => Promise<void>): Promise<ExportPr
             }
             return { status: 'image' };
         }
+        if (error instanceof FrontMatterTruncatedExportError) return { status: 'frontmatterTruncated' };
         if (error instanceof ExportTimeoutError) return { status: 'timeout' };
         throw error;
     }

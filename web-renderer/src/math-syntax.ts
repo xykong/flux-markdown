@@ -523,6 +523,29 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     }
                 }
             }
+            // Case 5: Outer `$` starts a currency amount followed by prose, CJK text, or a Markdown
+            // link/punctuation boundary and `candidateClose` opens an independently complete inner
+            // `$...$` formula (e.g. `售价 $5，面积为$x^2$。` or `Show $5 and [this](a.md),$x$ now`) (W24-08).
+            const between = state.src.slice(start + 1, candidateClose);
+            const innerBody = state.src.slice(candidateClose + 1, innerClose);
+            const currencyAmount = /^\d[\d,]*(?:\.\d+)?/.exec(between);
+            if (currencyAmount && /[A-Za-z0-9\\]/.test(innerBody)) {
+                const rest = between.slice(currencyAmount[0].length);
+                const startsWithBoundary = rest.length > 0 && /^[\s,，;；:：.。!！?？\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(rest);
+                if (startsWithBoundary) {
+                    const hasMarkdownLink = /\]\([^)]*\)/.test(rest);
+                    const restWithoutLinks = rest.replace(/\[[^\]]*\]\([^)]*\)/g, ' ');
+                    const hasMathSyntax = /[\\^_=+*]/.test(restWithoutLinks);
+                    if (!hasMathSyntax) {
+                        const hasCjkOrProsePunct = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}，。；：！？、]/u.test(restWithoutLinks);
+                        const hasProseWord = /(?:^|[\s,;:(\[{'"“‘\-–—])([A-Za-z]{2,})(?=$|[\s,.;:!?)\]}'"”’\-–—])/.test(restWithoutLinks);
+                        const endsWithClausePunct = /[，,;:；：.!?。！？]$/.test(rest);
+                        if (hasMarkdownLink || hasCjkOrProsePunct || hasProseWord || endsWithClausePunct) {
+                            return true;
+                        }
+                    }
+                }
+            }
             return false;
         };
 
@@ -785,6 +808,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             let sawBlankLine = false;
             let inBlankSeparatedParagraph = false;
             let crossedMarkdownHeading = false;
+            let crossedMarkdownTable = false;
             let crossedMarkdownQuoteOrList = false;
             for (last = start + 1; last < end; last++) {
                 const candidate = state.src.slice(state.bMarks[last] + state.tShift[last], state.eMarks[last]).trim();
@@ -813,13 +837,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     // Reject lines with an earlier internal closer before the end of the line.
                     if (closerIdx !== candidate.length - close.length) return false;
                     // Reject an unclosed display opener swallowing a blank-line-separated Markdown
-                    // heading (ATX or Setext) or blockquote/list into a later independently paired
-                    // multiline `$$` block, while keeping valid multiline TeX inequalities intact (W17-07, W20-09, W22-15).
+                    // heading (ATX or Setext), GFM table, or blockquote/list into a later independently
+                    // paired multiline `$$` block, while keeping valid multiline TeX inequalities intact (W17-07, W20-09, W22-15, W24-07).
                     if (
                         open === '$$'
                         && candidate === '$$'
                         && (
-                            (crossedMarkdownHeading && hasPairedDisplayBlockFrom(last, false))
+                            ((crossedMarkdownHeading || crossedMarkdownTable) && hasPairedDisplayBlockFrom(last, false))
                             || (crossedMarkdownQuoteOrList && hasPairedDisplayBlockFrom(last, true))
                         )
                     ) {
@@ -836,8 +860,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 if ((sawBlankLine || inBlankSeparatedParagraph) && atBlockIndent && last + 1 < end && state.sCount[last + 1] >= state.blkIndent && state.sCount[last + 1] - state.blkIndent < 4) {
                     const nextLine = state.src.slice(state.bMarks[last + 1] + state.tShift[last + 1], state.eMarks[last + 1]).trim();
                     if (isMarkdownTableStart(candidate, nextLine)) {
-                        // Recognize an independent GFM table header + delimiter row after a blank line (W23-05).
-                        crossedMarkdownQuoteOrList = true;
+                        // Recognize an independent GFM table header + delimiter row after a blank line (W23-05, W24-07).
+                        crossedMarkdownTable = true;
                     }
                 }
                 if (inBlankSeparatedParagraph && last + 1 < end && state.sCount[last + 1] >= state.blkIndent && state.sCount[last + 1] - state.blkIndent < 4) {

@@ -18,6 +18,7 @@ export type RendererLabels = {
     mermaidSizeLimitError: string;
     mermaidSizeLimitGuidance: string;
     diagramActionFailed: string;
+    diagramExportTooLarge: string;
     retry: string;
     showSourceCode: string;
     graphvizError: string;
@@ -60,6 +61,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSizeLimitError: '⚠️ Mermaid Diagram Exceeds Size Limit',
         mermaidSizeLimitGuidance: 'This diagram exceeds Mermaid’s 50,000-character limit. Split it into smaller diagrams to preview or export it.',
         diagramActionFailed: 'Could not complete the diagram action.',
+        diagramExportTooLarge: 'This diagram exceeds the 8 MB standalone export limit. Use Export HTML or Export PDF instead.',
         retry: 'Try Again',
         showSourceCode: 'Show source code',
         graphvizError: 'GraphViz error',
@@ -98,6 +100,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSizeLimitError: '⚠️ Mermaid 图表超过大小限制',
         mermaidSizeLimitGuidance: '此图表超过了 Mermaid 的 50,000 字符上限。请将其拆分为更小的图表后再预览或导出。',
         diagramActionFailed: '无法完成图表操作。',
+        diagramExportTooLarge: '此图表超过 8 MB 单独导出上限，请改用导出 HTML 或导出 PDF。',
         retry: '重试',
         showSourceCode: '显示源代码',
         graphvizError: 'GraphViz 错误',
@@ -136,6 +139,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSizeLimitError: '⚠️ Mermaid-Diagramm überschreitet das Größenlimit',
         mermaidSizeLimitGuidance: 'Dieses Diagramm überschreitet das Limit von 50.000 Zeichen in Mermaid. Teile es in kleinere Diagramme auf.',
         diagramActionFailed: 'Die Diagrammaktion konnte nicht abgeschlossen werden.',
+        diagramExportTooLarge: 'Dieses Diagramm überschreitet das 8-MB-Limit für den Einzelexport. Verwende stattdessen HTML- oder PDF-Export.',
         retry: 'Erneut versuchen',
         showSourceCode: 'Quellcode anzeigen',
         graphvizError: 'GraphViz-Fehler',
@@ -174,6 +178,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSizeLimitError: '⚠️ Le diagramme Mermaid dépasse la limite de taille',
         mermaidSizeLimitGuidance: 'Ce diagramme dépasse la limite de 50 000 caractères de Mermaid. Divisez-le en diagrammes plus petits.',
         diagramActionFailed: 'Impossible de terminer l’action sur le diagramme.',
+        diagramExportTooLarge: 'Ce diagramme dépasse la limite d’exportation autonome de 8 Mo. Utilisez plutôt l’exportation HTML ou PDF.',
         retry: 'Réessayer',
         showSourceCode: 'Afficher le code source',
         graphvizError: 'Erreur GraphViz',
@@ -212,6 +217,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSizeLimitError: '⚠️ El diagrama de Mermaid supera el límite de tamaño',
         mermaidSizeLimitGuidance: 'Este diagrama supera el límite de 50 000 caracteres de Mermaid. Divídelo en diagramas más pequeños.',
         diagramActionFailed: 'No se pudo completar la acción del diagrama.',
+        diagramExportTooLarge: 'Este diagrama supera el límite de 8 MB para exportación individual. Usa Exportar HTML o Exportar PDF.',
         retry: 'Reintentar',
         showSourceCode: 'Mostrar código fuente',
         graphvizError: 'Error de GraphViz',
@@ -250,6 +256,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mermaidSizeLimitError: '⚠️ مخطط Mermaid يتجاوز حد الحجم',
         mermaidSizeLimitGuidance: 'يتجاوز هذا المخطط حد Mermaid البالغ 50,000 حرف. قسّمه إلى مخططات أصغر للمعاينة أو التصدير.',
         diagramActionFailed: 'تعذر إكمال إجراء المخطط.',
+        diagramExportTooLarge: 'يتجاوز هذا المخطط حد التصدير المستقل البالغ 8 ميغابايت. استخدم تصدير HTML أو PDF بدلًا من ذلك.',
         retry: 'إعادة المحاولة',
         showSourceCode: 'عرض الشيفرة المصدرية',
         graphvizError: 'خطأ GraphViz',

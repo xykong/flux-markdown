@@ -347,14 +347,29 @@ function transpilePreparedTypst(cleaned: string): string {
     }
 
     let tex = typst2tex(out.join(''), { blockMathMode: true });
-    for (const [token, replacement] of replacements) {
-        const textWrapped = `\\text{${token}}`;
-        if (tex.includes(textWrapped)) {
-            tex = tex.split(textWrapped).join(replacement);
-        } else if (tex.includes(token)) {
-            tex = tex.split(token).join(replacement);
-        } else {
-            throw new Error('Typst transpilation lost delimiter placeholder');
+    if (replacements.size > 0) {
+        const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const replacementMap = new Map<string, string>();
+        const patterns: string[] = [];
+        for (const [token, replacement] of replacements) {
+            replacementMap.set(`\\text{${token}}`, replacement);
+            replacementMap.set(token, replacement);
+            patterns.push(escapeRe(`\\text{${token}}`), escapeRe(token));
+        }
+        patterns.sort((a, b) => b.length - a.length);
+        const seenTokens = new Set<string>();
+        const tokenRe = new RegExp(patterns.join('|'), 'g');
+        tex = tex.replace(tokenRe, match => {
+            const rawToken = match.startsWith('\\text{') && match.endsWith('}')
+                ? match.slice(6, -1)
+                : match;
+            seenTokens.add(rawToken);
+            return replacementMap.get(match) ?? match;
+        });
+        for (const [token] of replacements) {
+            if (!seenTokens.has(token)) {
+                throw new Error('Typst transpilation lost delimiter placeholder');
+            }
         }
     }
     return tex;
@@ -364,9 +379,26 @@ export function transpileTypstToLatex(typstCode: string): string {
     const { cleaned, literals } = prepareTypstMathForTranspile(typstCode);
     let tex = transpilePreparedTypst(cleaned);
     if (literals.size > 0) {
+        // Restore all string-literal placeholders in ONE callback pass over the original transpiled
+        // output so a decoded Unicode escape that spells a later placeholder is never re-replaced (W24-21).
+        const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const escapedMap = new Map<string, string>();
+        const patterns: string[] = [];
         for (const [token, decoded] of literals) {
-            const escaped = escapeLatexTextLiteral(decoded);
-            tex = tex.split(token).join(escaped);
+            escapedMap.set(token, escapeLatexTextLiteral(decoded));
+            patterns.push(escapeRe(token));
+        }
+        patterns.sort((a, b) => b.length - a.length);
+        const seenTokens = new Set<string>();
+        const tokenRe = new RegExp(patterns.join('|'), 'g');
+        tex = tex.replace(tokenRe, match => {
+            seenTokens.add(match);
+            return escapedMap.get(match) ?? match;
+        });
+        for (const token of literals.keys()) {
+            if (!seenTokens.has(token)) {
+                throw new Error('Typst transpilation lost string literal placeholder');
+            }
         }
     }
     return tex;

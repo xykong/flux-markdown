@@ -31,6 +31,7 @@ import {
     commitReadingSurface,
     finishReadingRender,
     abortReadingRender,
+    cancelDeferredReadingRender,
     cancelPendingReadingFrames,
     captureReadingState,
     markCommittedViewportNavigation,
@@ -73,11 +74,12 @@ import { constrainSVGImage } from './svg-image-layout';
 import { installMermaidLayout, type MermaidLayoutHandle } from './mermaid-layout';
 import './styles/mermaid-layout.css';
 import { preserveLetterSequences } from './typography';
-import { installBlockCopy, blockCopyResult, type CopyController } from './block-copy';
+import { installBlockCopy, blockCopyResult, soleCodeChild, type CopyController } from './block-copy';
 import './styles/block-copy.css';
 import {
     installErrorFeedback,
     beginPendingFeedbackGeneration,
+    clearStagedFeedbackGeneration,
     commitFeedbackGeneration,
     createLinkFailureFeedbackControls,
     isFeedbackCommitPending,
@@ -88,7 +90,7 @@ import {
     pendingFeedbackGeneration,
     pendingFeedbackGenerationRevision,
 } from './error-feedback';
-import { ExportTimeoutError, waitForExportReady, prepareExport, trackSVGImageLoad, verifyCompletedZeroWidthImage } from './export-readiness';
+import { ExportTimeoutError, FrontMatterTruncatedExportError, waitForExportReady, prepareExport, trackSVGImageLoad, verifyCompletedZeroWidthImage } from './export-readiness';
 import { readAnchorHref, sanitizeDocumentFragment } from './safe-html';
 import { renderTSVTable } from './tsv';
 import { installMathSyntax } from './math-syntax';
@@ -155,14 +157,16 @@ import { DiffAnimator, buildPrintableSourceHTML, clearOwnedDiffMarks, pruneDisco
 import { computeLineDiff } from './diff-engine';
 import { currentRendererLanguage, rendererLabels } from './renderer-strings';
 import { hljs, resolveLanguage, applyCodeTheme, addLineNumbersToCodeBlocks } from './code-highlight';
-import { escapeHtml, extractFrontMatter, renderFrontMatterHtml } from './frontmatter';
+import { escapeHtml, extractFrontMatter, MAX_EXPORT_FRONTMATTER_YAML_CHARS, renderFrontMatterHtmlDetailed } from './frontmatter';
 import { findElementByAnchor } from './anchor-navigation';
 import { hideLinkStatusBar, installLinkStatusBar } from './link-status-bar';
 import {
     buildTSVSourceFragment,
     exportDocumentHTML,
     exportDocumentHTMLPackage,
+    getActiveFrontMatterSnapshot,
     getActiveSourceSnapshot,
+    setActiveFrontMatterSnapshot,
     setActiveSourceSnapshot,
     setExportRevisionProvider,
 } from './html-export';
@@ -179,6 +183,7 @@ import type { RenderLifecycleStatus, RenderOptions, RenderResult, RenderStatusSn
 export { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './mermaid-preprocess';
 
 let restoreMathPrint: (() => void) | undefined;
+let restoreFrontMatterPrint: (() => void) | undefined;
 let restoreSourcePrint: (() => void) | undefined;
 let restoreSearchPrint: (() => void) | undefined;
 let restoreDiffPrint: (() => void) | undefined;
@@ -240,6 +245,7 @@ document.addEventListener('selectionchange', () => {
 
 function discardStalePrintRestores(): void {
     restoreMathPrint = undefined;
+    restoreFrontMatterPrint = undefined;
     restoreSourcePrint = undefined;
     restoreSearchPrint = undefined;
     restoreDiffPrint = undefined;
@@ -256,6 +262,7 @@ window.addEventListener('beforeprint', () => {
     isMutatingForPrint = true;
     try {
     restoreMathPrint?.();
+    restoreFrontMatterPrint?.();
     restoreSourcePrint?.();
     restoreDiffPrint?.();
     restoreSearchPrint?.();
@@ -389,6 +396,44 @@ window.addEventListener('beforeprint', () => {
         return;
     }
 
+    // Expand bounded truncated preview YAML frontmatter to complete escaped YAML for PDF/print
+    // and restore the preview slice on afterprint (W24-03).
+    const fmSnapshotForPrint = getActiveFrontMatterSnapshot();
+    if (
+        fmSnapshotForPrint
+        && fmSnapshotForPrint.truncated
+        && fmSnapshotForPrint.generation === printGen
+        && fmSnapshotForPrint.rawYaml.length <= MAX_EXPORT_FRONTMATTER_YAML_CHARS
+    ) {
+        const truncatedPres = Array.from(root.querySelectorAll<HTMLElement>('pre[data-frontmatter-truncated="true"]'))
+            .filter(pre => isRendererOwned(pre, 'frontmatter-truncated'));
+        if (truncatedPres.length > 0) {
+            const savedEntries: Array<{ pre: HTMLElement; code: HTMLElement; savedNodes: DocumentFragment; hadLineNumbers: boolean }> = [];
+            for (const pre of truncatedPres) {
+                const code = pre.querySelector<HTMLElement>('code.language-yaml') ?? pre.querySelector<HTMLElement>('code');
+                if (!code) continue;
+                const savedNodes = document.createDocumentFragment();
+                while (code.firstChild) savedNodes.appendChild(code.firstChild);
+                const hadLineNumbers = pre.classList.contains('line-numbers');
+                code.textContent = fmSnapshotForPrint.rawYaml;
+                pre.removeAttribute('data-frontmatter-truncated');
+                pre.classList.remove('line-numbers');
+                savedEntries.push({ pre, code, savedNodes, hadLineNumbers });
+            }
+            if (savedEntries.length > 0) {
+                restoreFrontMatterPrint = () => {
+                    if (!isSamePrintDoc()) return;
+                    for (const entry of savedEntries) {
+                        if (!entry.pre.isConnected || !entry.code.isConnected) continue;
+                        entry.code.replaceChildren(entry.savedNodes);
+                        entry.pre.setAttribute('data-frontmatter-truncated', 'true');
+                        if (entry.hadLineNumbers) entry.pre.classList.add('line-numbers');
+                    }
+                };
+            }
+        }
+    }
+
     const undoMath = prepareMathPrint(root);
     restoreMathPrint = () => {
         if (!isSamePrintDoc()) return;
@@ -407,6 +452,7 @@ window.addEventListener('afterprint', () => {
             && renderGeneration === activePrintGen
             && feedbackEpoch === activePrintEpoch;
         restoreMathPrint?.(); restoreMathPrint = undefined;
+        restoreFrontMatterPrint?.(); restoreFrontMatterPrint = undefined;
         restoreSourcePrint?.(); restoreSourcePrint = undefined;
         restoreDiffPrint?.(); restoreDiffPrint = undefined;
         isPrintingActive = false;
@@ -1152,11 +1198,27 @@ Object.assign(window, {
     quickLookFollowStatus: () => {
         if (followFile) return followFile.status();
         const root = shellElementById('markdown-preview');
-        const selected = !!root && (documentSelection(root) || copyPending(root));
-        return { active: desiredQuickLookFollow === true, paused: false, selected };
+        const selected = !!root && documentSelection(root);
+        const copying = !!root && copyPending(root);
+        return { active: desiredQuickLookFollow === true, paused: false, selected, copying };
     },
 });
 
+interface PendingDeferredRender {
+    callId: number;
+    targetFeedbackGen: string;
+    previousRenderStatus: RenderLifecycleStatus;
+    previousRenderGeneration: number;
+    previousCompletedGeneration: number;
+    previousCommittedDomGeneration: number;
+    cancelled: boolean;
+    committed: boolean;
+    abortWait: AbortController;
+    restoreReading: boolean;
+}
+
+let activePendingDeferredRender: PendingDeferredRender | null = null;
+let lastCommittedFeedbackGeneration = '';
 let currentRender: Promise<RenderResult> = Promise.resolve();
 let activeExportAbort = new AbortController();
 let lastSearchedDocumentIdentity: string | undefined;
@@ -1168,6 +1230,7 @@ function abortStaleExportWaits(): void {
 
 let lastTsvLimited = false;
 let lastTsvTruncated = false;
+let lastFrontMatterTruncated = false;
 
 window.lastRenderStatus = (): RenderStatusSnapshot => ({
     status: renderStatus,
@@ -1175,7 +1238,53 @@ window.lastRenderStatus = (): RenderStatusSnapshot => ({
     mode: renderMode,
     tsvLimited: lastTsvLimited,
     tsvTruncated: lastTsvTruncated,
+    frontMatterTruncated: lastFrontMatterTruncated,
 });
+
+window.cancelPendingRender = (generation?: string): { cancelled: boolean; committed: boolean } => {
+    const pending = activePendingDeferredRender;
+    if (pending && (!generation || pending.targetFeedbackGen === generation)) {
+        if (pending.committed) {
+            return { cancelled: false, committed: true };
+        }
+        pending.cancelled = true;
+        activePendingDeferredRender = null;
+        pending.abortWait.abort();
+        clearStagedFeedbackGeneration(pending.targetFeedbackGen || undefined);
+        if (pending.restoreReading) {
+            cancelDeferredReadingRender();
+        }
+        if (renderGeneration === pending.callId) {
+            ++renderGeneration;
+            abortActiveWork(true);
+            currentThemeRefresh = Promise.resolve();
+            currentThemeRefreshGen = renderGeneration;
+            if (
+                pending.previousRenderStatus === 'completed'
+                && pending.previousCommittedDomGeneration === pending.previousRenderGeneration
+            ) {
+                renderStatus = 'completed';
+                committedDomGeneration = renderGeneration;
+                completedRenderGeneration = renderGeneration;
+                currentRender = Promise.resolve();
+                const fmSnap = getActiveFrontMatterSnapshot();
+                if (fmSnap && fmSnap.generation === pending.previousRenderGeneration) {
+                    setActiveFrontMatterSnapshot({ ...fmSnap, generation: renderGeneration });
+                }
+            } else {
+                renderStatus = pending.previousRenderStatus;
+                committedDomGeneration = pending.previousCommittedDomGeneration;
+                completedRenderGeneration = pending.previousCompletedGeneration;
+                currentRender = Promise.resolve();
+            }
+        }
+        return { cancelled: true, committed: false };
+    }
+    if (generation && (lastCommittedFeedbackGeneration === generation || feedbackGeneration() === generation)) {
+        return { cancelled: false, committed: true };
+    }
+    return { cancelled: false, committed: false };
+};
 
 async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRender = false): Promise<void> {
     const generation = renderGeneration;
@@ -1226,6 +1335,12 @@ async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRen
         }
         if (requireCompletedRender && (renderStatus !== 'completed' || completedRenderGeneration !== generation || completedRenderGeneration <= 0)) {
             throw new Error('Cannot export: document rendering did not complete');
+        }
+        if (renderMode === 'preview' && lastFrontMatterTruncated) {
+            const fmSnap = getActiveFrontMatterSnapshot();
+            if (!fmSnap || !fmSnap.truncated || fmSnap.generation !== generation || fmSnap.rawYaml.length > MAX_EXPORT_FRONTMATTER_YAML_CHARS) {
+                throw new FrontMatterTruncatedExportError('Cannot export: YAML front matter exceeds export size limit');
+            }
         }
         const requireOwned = renderStatus === 'completed';
         await waitForExportReady(Math.max(1, timeoutMs - (Date.now() - started)), checkCurrent, requireOwned, signal);
@@ -1554,6 +1669,8 @@ function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
     clearMathStyles();
     clearRenderedSource(outputDiv);
     setActiveSourceSnapshot(null);
+    setActiveFrontMatterSnapshot(null);
+    lastFrontMatterTruncated = false;
     followSnapshot = undefined;
     renderedDocumentIdentity = undefined;
     renderedViewMode = undefined;
@@ -1568,6 +1685,11 @@ function clearAuxiliaryUIOnFailure(outputDiv: HTMLElement): void {
 }
 
 window.invalidateRender = () => {
+    if (activePendingDeferredRender) {
+        activePendingDeferredRender.cancelled = true;
+        activePendingDeferredRender.abortWait.abort();
+        activePendingDeferredRender = null;
+    }
     deferredSearchRefresh = null;
     selectionPendingSearchRefresh = null;
     pendingPreservedSearch = null;
@@ -1584,6 +1706,8 @@ window.invalidateRender = () => {
     renderedViewMode = undefined;
     lastSearchedDocumentIdentity = undefined;
     setActiveSourceSnapshot(null);
+    setActiveFrontMatterSnapshot(null);
+    lastFrontMatterTruncated = false;
     beginPendingFeedbackGeneration('');
     renderStatus = 'invalidated';
     committedDomGeneration = 0;
@@ -1596,6 +1720,11 @@ window.invalidateRender = () => {
     abortStaleExportWaits();
 };
 window.resetDocumentSurface = () => {
+    if (activePendingDeferredRender) {
+        activePendingDeferredRender.cancelled = true;
+        activePendingDeferredRender.abortWait.abort();
+        activePendingDeferredRender = null;
+    }
     deferredSearchRefresh = null;
     selectionPendingSearchRefresh = null;
     pendingPreservedSearch = null;
@@ -1607,6 +1736,7 @@ window.resetDocumentSurface = () => {
     resetReadingHistory();
     hideLinkStatusBar();
     syncDocumentBaseUrl(undefined);
+    document.documentElement.removeAttribute('data-file-backed');
     helpOverlay?.hide();
     searchUI?.hide();
     searchEngine?.clear();
@@ -1622,6 +1752,9 @@ window.resetDocumentSurface = () => {
     renderedViewMode = undefined;
     lastSearchedDocumentIdentity = undefined;
     setActiveSourceSnapshot(null);
+    setActiveFrontMatterSnapshot(null);
+    lastFrontMatterTruncated = false;
+    lastCommittedFeedbackGeneration = '';
     beginPendingFeedbackGeneration('');
     readingStatus?.clear();
     toc?.render([]);
@@ -1681,6 +1814,7 @@ function publishCommittedFeedbackGeneration(targetGen?: string, capturedPendingR
     commitReadingSurface();
     const effective = targetGen || pendingFeedbackGeneration() || feedbackGeneration();
     if (effective) {
+        lastCommittedFeedbackGeneration = effective;
         try {
             window.webkit?.messageHandlers.domCommitted?.postMessage({ generation: effective });
         } catch {
@@ -2175,6 +2309,11 @@ function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolea
     window.__fluxContext = currentContext;
     document.documentElement.setAttribute('data-context', currentContext);
     document.documentElement.setAttribute('data-can-open-in-host-app', options.canOpenInHostApp === false ? 'false' : 'true');
+    if (options.isFileBacked !== undefined) {
+        document.documentElement.setAttribute('data-file-backed', options.isFileBacked ? 'true' : 'false');
+    } else if (!document.documentElement.hasAttribute('data-file-backed')) {
+        document.documentElement.setAttribute('data-file-backed', 'true');
+    }
     // Compact Finder panes force #search-container hidden in CSS; clear any prior Find session on entry (W21-18).
     if (currentContext === 'finder') {
         searchUI?.hide({ restoreFocus: false });
@@ -2313,6 +2452,15 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
     const wasFollowing = followSnapshot !== undefined;
     closeDiagramFocus({ restoreState: false });
     const followingAtStart = sameDocument && followCapable && followFile?.status().active === true;
+    const previousRenderStatus = renderStatus;
+    const previousRenderGeneration = renderGeneration;
+    const previousCompletedGeneration = completedRenderGeneration;
+    const previousCommittedDomGeneration = committedDomGeneration;
+    if (activePendingDeferredRender) {
+        activePendingDeferredRender.cancelled = true;
+        activePendingDeferredRender.abortWait.abort();
+        activePendingDeferredRender = null;
+    }
     const preservedReading = beginReadingRender(options.documentId, { preserveScroll: followingAtStart, localIdentity: documentIdentity });
     const callId = ++renderGeneration;
     currentThemeRefresh = Promise.resolve();
@@ -2331,13 +2479,31 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
     const startCopyFormatRev = defaultCopyFormatRevision;
     renderStatus = 'pending';
     clearDiagramThemeRefreshCache();
-    const isCurrent = () => callId === renderGeneration && startFeedbackEpoch === feedbackEpoch;
 
     // Hold new feedback generation pending until the new DOM commits so old errors cannot
     // be attributed to the next document during async MathJax/module imports.
     // For same-document reloads (in BOTH Host App and Quick Look), keep the previous generation's
     // live controls active until DOM commit instead of blanking them before replacement (W5-08, W11-03).
     const targetFeedbackGen = options.documentGeneration || pendingFeedbackGeneration() || feedbackGeneration();
+    const deferredEntry: PendingDeferredRender | null = protectSelection ? {
+        callId,
+        targetFeedbackGen,
+        previousRenderStatus,
+        previousRenderGeneration,
+        previousCompletedGeneration,
+        previousCommittedDomGeneration,
+        cancelled: false,
+        committed: false,
+        abortWait: new AbortController(),
+        restoreReading: true,
+    } : null;
+    if (deferredEntry) {
+        activePendingDeferredRender = deferredEntry;
+    }
+    const isCurrent = () =>
+        callId === renderGeneration
+        && startFeedbackEpoch === feedbackEpoch
+        && !(deferredEntry?.cancelled === true);
     const stagedSameDocument = !!options.documentGeneration
         && options.documentGeneration === pendingFeedbackGeneration()
         && !isFeedbackCommitPending()
@@ -2356,7 +2522,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         pruneDiagramActions(targetFeedbackGen);
     }
     if (protectSelection && outputRoot) {
-        const safe = await waitForSafeCommit(outputRoot, isCurrent);
+        const safe = await waitForSafeCommit(outputRoot, isCurrent, deferredEntry?.abortWait.signal);
         if (!safe || !isCurrent()) return;
         pruneDiagramActions(targetFeedbackGen);
     }
@@ -2425,7 +2591,13 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             renderedViewMode = 'preview';
             lastSearchedDocumentIdentity = documentIdentity;
             // Commit preview mode, copy format, and TSV format together with DOM replacement (W23-10).
+            if (deferredEntry) {
+                deferredEntry.committed = true;
+                if (activePendingDeferredRender === deferredEntry) activePendingDeferredRender = null;
+            }
             setActiveSourceSnapshot(null);
+            setActiveFrontMatterSnapshot(null);
+            lastFrontMatterTruncated = false;
             outputDiv.classList.remove('source-mode');
             setViewModeAttribute('preview');
             if (defaultCopyFormatRevision === startCopyFormatRev) {
@@ -2468,7 +2640,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             ? fm.closingLine
             : text.slice(0, text.length - body.length).split(/\r\n|\r|\n/).length - 1);
         const frontMatterEndLine = fm.closingLine ?? sourceLineOffset;
-        const frontMatterHtml = yaml ? `<div data-source-line="1" data-source-line-end="${frontMatterEndLine}">${renderFrontMatterHtml(yaml)}</div>` : '';
+        const frontMatterRendered = yaml ? renderFrontMatterHtmlDetailed(yaml) : null;
+        const frontMatterHtml = frontMatterRendered
+            ? `<div data-source-line="1" data-source-line-end="${frontMatterEndLine}">${frontMatterRendered.html}</div>`
+            : '';
 
         const typstSources = new Map<string, string>();
         const parser = buildMd(options.enableTypst !== false, typstSources);
@@ -2861,7 +3036,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
 
         const enableMermaid = options.enableMermaid !== false;
         const mermaidBlocks = enableMermaid
-            ? Array.from(tempDiv.querySelectorAll('pre code.language-mermaid'))
+            ? Array.from(tempDiv.querySelectorAll('pre > code.language-mermaid')).filter(block => {
+                const pre = block.parentElement;
+                return !!pre && soleCodeChild(pre) === block;
+            })
             : [];
 
         mermaidBlocks.forEach((block, index) => {
@@ -2879,11 +3057,22 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
             }
         });
 
+        // Mark renderer-owned truncated frontmatter preview fallback so export/print can expand
+        // complete escaped YAML without trusting document-authored attributes (W24-03).
+        if (frontMatterRendered?.truncated) {
+            const fmPre = tempDiv.querySelector('div[data-source-line="1"] > pre[data-frontmatter-truncated="true"]');
+            if (fmPre) markRendererOwned(fmPre, 'frontmatter-truncated');
+        }
+
         logToSwift(`[renderMarkdown:${callId}] UPDATING DOM innerHTML`);
         if (!isCurrent()) return;
         if (protectSelection) {
-            const safe = await waitForSafeCommit(outputDiv, isCurrent);
+            const safe = await waitForSafeCommit(outputDiv, isCurrent, deferredEntry?.abortWait.signal);
             if (!safe || !isCurrent()) return;
+        }
+        if (deferredEntry) {
+            deferredEntry.committed = true;
+            if (activePendingDeferredRender === deferredEntry) activePendingDeferredRender = null;
         }
         // Close any Diagram Focus modal opened while waiting for selection/async renders BEFORE
         // tearing down controls or committing DOM, without restoring stale reading state (W6-08).
@@ -2907,6 +3096,12 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         // attributes atomically alongside DOM replacement so a pending preview never strips rules
         // from an old Source View still on screen (W23-10).
         setActiveSourceSnapshot(null);
+        lastFrontMatterTruncated = frontMatterRendered?.truncated === true;
+        setActiveFrontMatterSnapshot(
+            frontMatterRendered?.truncated && yaml
+                ? { generation: callId, rawYaml: yaml, truncated: true }
+                : null
+        );
         outputDiv.classList.remove('source-mode');
         setViewModeAttribute('preview');
         if (defaultCopyFormatRevision === startCopyFormatRev) {
@@ -3045,7 +3240,10 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
                     : undefined,
                 hasDefinitions: hasDefinitions(environment),
                 firstMathLine,
-                hasUnresolvedPrefixContext: detectUnresolvedPrefixContext(text, newRestartLine !== undefined ? newRestartLine - windowLine : undefined),
+                hasUnresolvedPrefixContext: detectUnresolvedPrefixContext(
+                    body,
+                    newRestartLine !== undefined ? Math.max(0, newRestartLine - sourceLineOffset) : undefined
+                ),
                 imageSignature: imageSig,
                 renderVersion: options.renderVersion,
                 renderedTheme: activeTheme,
@@ -3392,6 +3590,8 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
         setViewModeAttribute('source');
         renderedDocumentIdentity = sourceDocIdentity;
         renderedViewMode = 'source';
+        setActiveFrontMatterSnapshot(null);
+        lastFrontMatterTruncated = false;
         setActiveSourceSnapshot({
             text,
             theme: effectiveTheme,
@@ -3511,6 +3711,15 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
 
     // Initialize cancellation signal and theme revision ONCE at request entry for both immediate
     // and deferred Source renders so a waiting `prepareExport` is never aborted at commit time (W13-03).
+    const prevSourceRenderStatus = renderStatus;
+    const prevSourceRenderGen = renderGeneration;
+    const prevSourceCompletedGen = completedRenderGeneration;
+    const prevSourceCommittedDomGen = committedDomGeneration;
+    if (activePendingDeferredRender) {
+        activePendingDeferredRender.cancelled = true;
+        activePendingDeferredRender.abortWait.abort();
+        activePendingDeferredRender = null;
+    }
     const callId = ++renderGeneration;
     abortActiveWork(true);
     currentThemeRefresh = Promise.resolve();
@@ -3520,13 +3729,33 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     renderStatus = 'pending';
     if (willDeferSource && outputDivAtStart) {
         // Defer same-file automatic Quick Look Source View refreshes before rotating copy or
-        // feedback generations while the current root has an active selection or pending copy (W12-01, W22-01).
+        // feedback generations while the current root has an active selection or pending copy (W12-01, W22-01, W24-01).
         const startFeedbackEpoch = feedbackEpoch;
-        const isCurrent = () => callId === renderGeneration && startFeedbackEpoch === feedbackEpoch;
+        const deferredSourceEntry: PendingDeferredRender = {
+            callId,
+            targetFeedbackGen,
+            previousRenderStatus: prevSourceRenderStatus,
+            previousRenderGeneration: prevSourceRenderGen,
+            previousCompletedGeneration: prevSourceCompletedGen,
+            previousCommittedDomGeneration: prevSourceCommittedDomGen,
+            cancelled: false,
+            committed: false,
+            abortWait: new AbortController(),
+            restoreReading: false,
+        };
+        activePendingDeferredRender = deferredSourceEntry;
+        const isCurrent = () =>
+            callId === renderGeneration
+            && startFeedbackEpoch === feedbackEpoch
+            && !deferredSourceEntry.cancelled;
         const deferred = (async () => {
-            const safe = await waitForSafeCommit(outputDivAtStart, isCurrent);
+            const safe = await waitForSafeCommit(outputDivAtStart, isCurrent, deferredSourceEntry.abortWait.signal);
             if (!safe || !isCurrent()) return;
             if (documentSelection(outputDivAtStart) || copyPending(outputDivAtStart)) return;
+            deferredSourceEntry.committed = true;
+            if (activePendingDeferredRender === deferredSourceEntry) {
+                activePendingDeferredRender = null;
+            }
             const effectiveTheme = themeRevision !== startThemeRev ? activeTheme : normalizedTheme;
             commitSourceRender(callId, effectiveTheme);
         })();
@@ -4047,6 +4276,11 @@ const windowBridgeExports: Pick<
                 // Synchronously retire Follow baseline and previous rendered document identity on
                 // different-document announcements so a late Follow append can never publish the
                 // previous file's text under the new generation (W21-01).
+                if (activePendingDeferredRender) {
+                    activePendingDeferredRender.cancelled = true;
+                    activePendingDeferredRender.abortWait.abort();
+                    activePendingDeferredRender = null;
+                }
                 deferredSearchRefresh = null;
                 selectionPendingSearchRefresh = null;
                 pendingPreservedSearch = null;
@@ -4058,6 +4292,8 @@ const windowBridgeExports: Pick<
                 renderedViewMode = undefined;
                 lastSearchedDocumentIdentity = undefined;
                 setActiveSourceSnapshot(null);
+                setActiveFrontMatterSnapshot(null);
+                lastFrontMatterTruncated = false;
                 ++feedbackEpoch;
                 ++renderGeneration;
                 abortActiveWork(true);

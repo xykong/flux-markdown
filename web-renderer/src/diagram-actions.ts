@@ -1,4 +1,4 @@
-import { diagramForHost } from './diagram-zoom-controls';
+import { diagramForHost, type DiagramExportUnavailableReason } from './diagram-zoom-controls';
 import { createStandaloneIncidentFeedbackControls, feedbackGeneration, validateFeedbackSourceRange, type ErrorKind } from './error-feedback';
 import { collectStandaloneForeignObjectStylesDetailed, preloadBundledWebFonts } from './html-export';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
@@ -7,6 +7,25 @@ import { sanitizeDiagramFragment } from './safe-html';
 import { resolveSVGExportDimensions } from './svg-image-layout';
 import { workflowLabels, showWorkflowStatus } from './reading-workflow-ui';
 
+function utf8ByteLength(value: string): number {
+    if (typeof TextEncoder !== 'undefined') {
+        return new TextEncoder().encode(value).length;
+    }
+    let bytes = 0;
+    for (let i = 0; i < value.length; i++) {
+        const code = value.charCodeAt(i);
+        if (code < 0x80) bytes += 1;
+        else if (code < 0x800) bytes += 2;
+        else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < value.length) {
+            bytes += 4;
+            i++;
+        } else {
+            bytes += 3;
+        }
+    }
+    return bytes;
+}
+
 class BundledWebFontUnavailableError extends Error {
     constructor() {
         super('bundled web fonts unavailable for standalone diagram SVG');
@@ -14,17 +33,38 @@ class BundledWebFontUnavailableError extends Error {
     }
 }
 
+class DiagramExportBudgetExceededError extends Error {
+    constructor() {
+        super('diagram export budget exceeded');
+        this.name = 'DiagramExportBudgetExceededError';
+    }
+}
+
 let nextID = 0;
-let latestRequestId = 0;
-let latestRequestGeneration = '';
-const completed = new Map<string, { generation: string; status: string }>();
+let nextClickSeq = 0;
+let latestClickSeq = 0;
+let latestCopyClickSeq = 0;
+let latestClickGeneration = '';
+const completed = new Map<string, {
+    host: Element;
+    action: string;
+    generation: string;
+    status: string;
+    clickSeq: number;
+}>();
 const expiredRequestIds = new Set<string>();
 const pending = new Map<string, {
     host: Element;
     action: string;
     generation: string;
     acknowledged: boolean;
+    clickSeq: number;
     timer?: ReturnType<typeof setTimeout>;
+}>();
+const preloadingHosts = new Map<Element, {
+    action: string;
+    generation: string;
+    clickSeq: number;
 }>();
 const activeFailureNotices = new Map<Element, { element: HTMLElement; generation: string; dispose: () => void }>();
 const hostSourceRanges = new WeakMap<Element, { lineStart: number; lineEnd: number }>();
@@ -84,7 +124,11 @@ function readBoundedSourceRange(host: Element): { lineStart?: number; lineEnd?: 
  * Mounts a persistent, dismissible, owned failure notice beside the originating diagram (and inside
  * `#diagram-focus` when focused) with explicit Retry + contextual Report/Review controls (W14-10).
  */
-function showHostDiagramActionFailure(host: Element, action: string): void {
+function showHostDiagramActionFailure(
+    host: Element,
+    action: string,
+    options?: { message?: string; allowRetry?: boolean; reason?: string }
+): void {
     if (!host.isConnected) return;
     clearHostDiagramActionFailure(host);
     const lbl = rendererLabels();
@@ -96,18 +140,7 @@ function showHostDiagramActionFailure(host: Element, action: string): void {
 
     const msg = document.createElement('span');
     msg.className = 'diagram-action-error-message';
-    msg.textContent = lbl.diagramActionFailed;
-
-    const retryBtn = document.createElement('button');
-    retryBtn.type = 'button';
-    retryBtn.className = 'diagram-action-error-retry';
-    retryBtn.textContent = lbl.retry;
-    retryBtn.addEventListener('click', ev => {
-        ev.preventDefault();
-        ev.stopPropagation();
-        clearHostDiagramActionFailure(host);
-        requestDiagramAction(host, action);
-    });
+    msg.textContent = options?.message ?? lbl.diagramActionFailed;
 
     const dismissBtn = document.createElement('button');
     dismissBtn.type = 'button';
@@ -122,13 +155,27 @@ function showHostDiagramActionFailure(host: Element, action: string): void {
     const { lineStart, lineEnd } = readBoundedSourceRange(host);
     const feedback = createStandaloneIncidentFeedbackControls({
         kind: diagramErrorKindForHost(host, action),
-        reason: 'operationFailed',
+        reason: options?.reason ?? 'operationFailed',
         lineStart,
         lineEnd,
         extraClassName: 'diagram-action-error-feedback',
     });
 
-    notice.append(msg, retryBtn, feedback.controls, dismissBtn);
+    if (options?.allowRetry !== false) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'diagram-action-error-retry';
+        retryBtn.textContent = lbl.retry;
+        retryBtn.addEventListener('click', ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            clearHostDiagramActionFailure(host);
+            requestDiagramAction(host, action);
+        });
+        notice.append(msg, retryBtn, feedback.controls, dismissBtn);
+    } else {
+        notice.append(msg, feedback.controls, dismissBtn);
+    }
     host.appendChild(notice);
     activeFailureNotices.set(host, { element: notice, generation: feedbackGeneration(), dispose: feedback.dispose });
 }
@@ -262,23 +309,48 @@ export function hostHasOwnedFormulaFailure(host: Element): boolean {
     return false;
 }
 
-export function canExportDiagramHost(host: Element): boolean {
+/** Returns true when an SVG contains any `<image>` referencing an unembedded external/linked resource (W24-13). */
+export function svgHasUnembeddedLinkedImages(svg: SVGSVGElement): boolean {
+    const images = Array.from(svg.querySelectorAll('image'));
+    for (const imgEl of images) {
+        const href = imgEl.hasAttribute('href')
+            ? (imgEl.getAttribute('href') ?? '').trim()
+            : (imgEl.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ?? imgEl.getAttribute('xlink:href') ?? '').trim();
+        if (!href) continue;
+        if (href.startsWith('#')) continue;
+        if (/^data:image\//i.test(href)) continue;
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Shared exportability check used by toolbar controls, Diagram Focus, and `requestDiagramAction` (W24-13).
+ * Returns `null` when standalone SVG/PNG export is supported, or a localized unavailability reason.
+ */
+export function diagramExportUnavailableReason(host: Element): DiagramExportUnavailableReason | null {
     const entry = diagramForHost(host);
-    if (!entry) return false;
-    if (hostHasOwnedFormulaFailure(host)) return false;
+    if (!entry) return 'external-svg';
+    if (hostHasOwnedFormulaFailure(host)) return 'formula-error';
     if (entry.drawing instanceof SVGSVGElement) {
-        return resolveSVGExportDimensions(entry.drawing) !== null;
+        if (svgHasUnembeddedLinkedImages(entry.drawing)) return 'linked-image';
+        return resolveSVGExportDimensions(entry.drawing) !== null ? null : 'external-svg';
     }
     const img = entry.drawing as HTMLImageElement;
     const rawSource = img.currentSrc || img.src || img.getAttribute('src') || '';
     const { base, fragment } = splitSVGDataSource(rawSource);
-    if (!/^data:image\/svg\+xml[;,]/i.test(base)) return false;
+    if (!/^data:image\/svg\+xml[;,]/i.test(base)) return 'external-svg';
     const parsed = decodeSVGDataURI(base);
-    if (!parsed) return false;
+    if (!parsed) return 'external-svg';
+    if (svgHasUnembeddedLinkedImages(parsed)) return 'linked-image';
     if (fragment && !/^gh-(?:dark|light)-mode-only$/i.test(fragment)) {
-        if (!applySVGViewFragment(parsed, fragment)) return false;
+        if (!applySVGViewFragment(parsed, fragment)) return 'external-svg';
     }
-    return resolveSVGExportDimensions(parsed) !== null;
+    return resolveSVGExportDimensions(parsed) !== null ? null : 'external-svg';
+}
+
+export function canExportDiagramHost(host: Element): boolean {
+    return diagramExportUnavailableReason(host) === null;
 }
 
 const SEARCH_HIGHLIGHT_CLASSES = ['svg-search-highlight', 'search-highlight', 'search-highlight-active'];
@@ -359,6 +431,7 @@ export function diagramSVG(host: Element): string {
     }
     const dims = resolveSVGExportDimensions(svg);
     if (!dims) throw new Error('diagram dimensions unavailable');
+    if (svgHasUnembeddedLinkedImages(svg)) throw new Error('diagram contains linked images');
     const { width, height } = dims;
     if (!svg.getAttribute('viewBox')?.trim()) {
         // Synthesize explicit root viewBox for SVGs lacking one so scaled PNG rasterization never clips (S5-23).
@@ -377,7 +450,7 @@ export function diagramSVG(host: Element): string {
     }
     normalizeDescendantXMLNamespaces(svg);
     const result = new XMLSerializer().serializeToString(svg);
-    if (new TextEncoder().encode(result).length > 8 * 1024 * 1024) throw new Error('diagram export budget exceeded');
+    if (utf8ByteLength(result) > 8 * 1024 * 1024) throw new DiagramExportBudgetExceededError();
     return result;
 }
 export function pruneDiagramActions(activeGeneration?: string): void {
@@ -386,6 +459,11 @@ export function pruneDiagramActions(activeGeneration?: string): void {
             if (entry.timer !== undefined) clearTimeout(entry.timer);
             pending.delete(id);
             clearHostDiagramActionFailure(entry.host);
+        }
+    }
+    for (const [host, entry] of Array.from(preloadingHosts.entries())) {
+        if (!host.isConnected || (activeGeneration !== undefined && entry.generation !== activeGeneration)) {
+            preloadingHosts.delete(host);
         }
     }
     // Dispose standalone failure notices whose host or notice is no longer connected or belongs
@@ -397,9 +475,10 @@ export function pruneDiagramActions(activeGeneration?: string): void {
             activeFailureNotices.delete(host);
         }
     }
-    if (activeGeneration !== undefined && activeGeneration !== latestRequestGeneration) {
-        latestRequestId = 0;
-        latestRequestGeneration = activeGeneration;
+    if (activeGeneration !== undefined && activeGeneration !== latestClickGeneration) {
+        latestClickSeq = 0;
+        latestCopyClickSeq = 0;
+        latestClickGeneration = activeGeneration;
     }
 }
 
@@ -409,6 +488,7 @@ export function disposeAllDiagramActions(): void {
         if (entry.timer !== undefined) clearTimeout(entry.timer);
     }
     pending.clear();
+    preloadingHosts.clear();
     for (const [, noticeEntry] of activeFailureNotices) {
         noticeEntry.dispose();
         noticeEntry.element.remove();
@@ -416,8 +496,9 @@ export function disposeAllDiagramActions(): void {
     activeFailureNotices.clear();
     completed.clear();
     expiredRequestIds.clear();
-    latestRequestId = 0;
-    latestRequestGeneration = '';
+    latestClickSeq = 0;
+    latestCopyClickSeq = 0;
+    latestClickGeneration = '';
 }
 
 function recordExpiredRequestId(id: string): void {
@@ -432,50 +513,81 @@ function recordExpiredRequestId(id: string): void {
 export function requestDiagramAction(host: Element, action: string): void {
     if (!['copy', 'png', 'svg'].includes(action)) return;
     if (!canExportDiagramHost(host)) return;
-    const numericId = ++nextID;
-    const id = String(numericId), generation = feedbackGeneration();
+    const generation = feedbackGeneration();
     pruneDiagramActions(generation);
-    if (Array.from(pending.values()).some(value => value.host === host)) return;
+    if (preloadingHosts.has(host) || Array.from(pending.values()).some(value => value.host === host)) return;
     clearHostDiagramActionFailure(host);
+    // Separate UI click order (`clickSeq`, governing HUD ownership and clipboard supersession)
+    // from native transport IDs (`nextID`, allocated only when actually posting to Swift so a
+    // delayed font preload never posts a lower transport ID after a newer action — W24-11).
+    const clickSeq = ++nextClickSeq;
+    latestClickSeq = clickSeq;
+    latestClickGeneration = generation;
+    if (action === 'copy') {
+        latestCopyClickSeq = clickSeq;
+    }
     const bridge = window.webkit?.messageHandlers.diagramAction;
     if (!bridge) {
-        latestRequestId = numericId;
-        latestRequestGeneration = generation;
         showWorkflowStatus(workflowLabels().actionUnavailable);
         showHostDiagramActionFailure(host, action);
         return;
     }
+    const isLatestHudOwner = (): boolean =>
+        generation === feedbackGeneration() && generation === latestClickGeneration && clickSeq >= latestClickSeq;
+
     const postPreparedSVG = (svg: string): void => {
+        // Supersede outdated clipboard writes if a newer Copy PNG started while fonts were loading,
+        // while keeping independent Save SVG/PNG actions valid (W24-11).
+        if (action === 'copy' && generation === latestClickGeneration && clickSeq < latestCopyClickSeq) {
+            return;
+        }
+        const transportId = String(++nextID);
         // Bound unacknowledged requests (both clipboard copies AND save handoffs) so a lost
         // native reply never permanently locks the diagram host, while clearing the timer as soon
-        // as an interactive save panel is acknowledged so open panels never expire (W13-13, W23-16).
+        // as an interactive save panel is acknowledged so open panels never expire (W13-13, W23-16, W24-02).
         const timeoutMs = action === 'copy' ? copyConfirmationTimeoutMs : saveAckTimeoutMs;
         const timer = setTimeout(() => {
-            const active = pending.get(id);
+            const active = pending.get(transportId);
             if (!active || active.generation !== generation || active.acknowledged) return;
-            pending.delete(id);
-            recordExpiredRequestId(id);
+            pending.delete(transportId);
+            recordExpiredRequestId(transportId);
             if (generation === feedbackGeneration()) {
                 // Keep failure actionable beside originating host A without overwriting newer HUD status on B (W14-10, W14-18).
                 showHostDiagramActionFailure(active.host, active.action);
-                if (generation === latestRequestGeneration && numericId === latestRequestId) {
+                if (isLatestHudOwner()) {
                     showWorkflowStatus(workflowLabels().actionUnavailable);
                 }
             }
         }, timeoutMs);
-        pending.set(id, { host, action, generation, acknowledged: false, timer });
-        latestRequestId = numericId;
-        latestRequestGeneration = generation;
-        showWorkflowStatus(workflowLabels().preparing);
+        pending.set(transportId, { host, action, generation, acknowledged: false, clickSeq, timer });
+        if (isLatestHudOwner()) {
+            showWorkflowStatus(workflowLabels().preparing);
+        }
         try {
-            bridge.postMessage({ id, generation, action, svg });
+            bridge.postMessage({ id: transportId, generation, action, svg });
         } catch {
             // Transport failure: clean up pending state and mount persistent contextual failure controls
             // without re-posting to the same failing bridge (W10-22, W14-10).
             clearTimeout(timer);
-            pending.delete(id);
-            showWorkflowStatus(workflowLabels().actionUnavailable);
+            pending.delete(transportId);
+            if (isLatestHudOwner()) {
+                showWorkflowStatus(workflowLabels().actionUnavailable);
+            }
             showHostDiagramActionFailure(host, action);
+        }
+    };
+
+    const handleDeterministicSerializationError = (err: unknown): void => {
+        // Never send an empty `svg: ''` payload to native destination selection (W24-12);
+        // surface an accessible local explanation and contextual feedback controls instead.
+        const overBudget = err instanceof DiagramExportBudgetExceededError;
+        showHostDiagramActionFailure(host, action, {
+            message: overBudget ? rendererLabels().diagramExportTooLarge : rendererLabels().diagramActionFailed,
+            allowRetry: !overBudget,
+            reason: overBudget ? 'invalidInput' : 'operationFailed',
+        });
+        if (isLatestHudOwner()) {
+            showWorkflowStatus(overBudget ? rendererLabels().diagramExportTooLarge : workflowLabels().actionUnavailable);
         }
     };
 
@@ -484,43 +596,35 @@ export function requestDiagramAction(host: Element, action: string): void {
         svg = diagramSVG(host);
     } catch (err) {
         if (err instanceof BundledWebFontUnavailableError) {
-            // Attempt one on-demand bundled font preload; if unavailable, surface a retryable
-            // preparation failure instead of posting an external-font-dependent SVG (W23-03).
-            pending.set(id, { host, action, generation, acknowledged: false });
-            latestRequestId = numericId;
-            latestRequestGeneration = generation;
-            showWorkflowStatus(workflowLabels().preparing);
+            // Attempt one on-demand bundled font preload without reserving a transport ID yet so
+            // any concurrent diagram action posts cleanly with a monotonic native ID (W23-03, W24-11).
+            const preloadEntry = { action, generation, clickSeq };
+            preloadingHosts.set(host, preloadEntry);
+            if (isLatestHudOwner()) {
+                showWorkflowStatus(workflowLabels().preparing);
+            }
             void preloadBundledWebFonts().catch(() => false).then(loaded => {
-                const active = pending.get(id);
-                if (!active || active.generation !== generation) return;
-                pending.delete(id);
+                if (preloadingHosts.get(host) !== preloadEntry) return;
+                preloadingHosts.delete(host);
                 if (generation !== feedbackGeneration() || !host.isConnected) return;
                 if (loaded) {
                     try {
                         const readySvg = diagramSVG(host);
                         postPreparedSVG(readySvg);
                         return;
-                    } catch {
-                        // Fall through to retryable preparation failure.
+                    } catch (retryErr) {
+                        handleDeterministicSerializationError(retryErr);
+                        return;
                     }
                 }
                 showHostDiagramActionFailure(host, action);
-                if (generation === latestRequestGeneration && numericId === latestRequestId) {
+                if (isLatestHudOwner()) {
                     showWorkflowStatus(workflowLabels().actionUnavailable);
                 }
             });
             return;
         }
-        // Serialization failure: notify native once (guarded) so native error UX can handle it,
-        // mounting persistent local error/report controls if the bridge itself rejects (W10-22, W14-10).
-        latestRequestId = numericId;
-        latestRequestGeneration = generation;
-        try {
-            bridge.postMessage({ id, generation, action, svg: '' });
-        } catch {
-            showWorkflowStatus(workflowLabels().actionUnavailable);
-            showHostDiagramActionFailure(host, action);
-        }
+        handleDeterministicSerializationError(err);
         return;
     }
     postPreparedSVG(svg);
@@ -528,7 +632,7 @@ export function requestDiagramAction(host: Element, action: string): void {
 export function diagramActionResult(id: string, generation: string, status: string): void {
     if (expiredRequestIds.has(id)) return;
     // Interactive save panel acknowledgement clears the unacknowledged timeout while preserving
-    // duplicate-submission protection until a terminal receipt arrives (W23-16).
+    // duplicate-submission protection until a terminal receipt arrives (W23-16, W24-02).
     if (status === 'acknowledged' || status === 'panelOpen') {
         const request = pending.get(id);
         if (!request || request.generation !== generation) return;
@@ -539,30 +643,57 @@ export function diagramActionResult(id: string, generation: string, status: stri
         request.acknowledged = true;
         return;
     }
+    // Explicit native retry reactivation (e.g. native Try Again alert or Quick Look Copy PNG
+    // fallback after a prior `failed` outcome) reactivates this ID without loosening rejection
+    // of unsolicited duplicate or contradictory terminal replies (W24-10).
+    if (status === 'retrying') {
+        const prev = completed.get(id);
+        if (!prev || prev.generation !== generation || prev.status !== 'failed') return;
+        if (generation !== feedbackGeneration() || !prev.host.isConnected) return;
+        completed.delete(id);
+        clearHostDiagramActionFailure(prev.host);
+        const retryClickSeq = ++nextClickSeq;
+        latestClickSeq = retryClickSeq;
+        latestClickGeneration = generation;
+        if (prev.action === 'copy') {
+            latestCopyClickSeq = retryClickSeq;
+        }
+        pending.set(id, {
+            host: prev.host,
+            action: prev.action,
+            generation,
+            acknowledged: true,
+            clickSeq: retryClickSeq,
+        });
+        showWorkflowStatus(workflowLabels().preparing);
+        return;
+    }
     if (status !== 'copied' && status !== 'saved' && status !== 'cancelled' && status !== 'openApp' && status !== 'failed') return;
     const request = pending.get(id);
     const prevCompleted = completed.get(id);
+    let resultClickSeq = 0;
     if (request) {
         if (request.generation !== generation) return;
         if (request.timer !== undefined) clearTimeout(request.timer);
         if (status === 'copied' || status === 'saved' || status === 'cancelled' || status === 'openApp') {
             clearHostDiagramActionFailure(request.host);
         }
+        resultClickSeq = request.clickSeq;
         pending.delete(id);
-        completed.set(id, { generation, status });
+        completed.set(id, { host: request.host, action: request.action, generation, status, clickSeq: request.clickSeq });
     } else {
         // Once a terminal receipt (`copied`, `saved`, `cancelled`, `failed`) is confirmed, reject any
         // duplicate or contradictory follow-up receipt for the same ID; only `openApp` handoffs
         // may transition to a terminal outcome (W22-31).
         if (!prevCompleted || prevCompleted.generation !== generation) return;
         if (prevCompleted.status !== 'openApp' || status === 'openApp') return;
-        completed.set(id, { generation, status });
+        resultClickSeq = prevCompleted.clickSeq;
+        completed.set(id, { ...prevCompleted, status });
     }
     while (completed.size > 100) { const oldest = completed.keys().next().value; if (oldest === undefined) break; completed.delete(oldest); }
     if (generation !== feedbackGeneration()) return;
-    const numericId = Number(id);
-    // Single ownership guard: ignore obsolete HUD updates once a newer request owns the shared status (W27, W14-18).
-    if (generation === latestRequestGeneration && Number.isFinite(numericId) && numericId < latestRequestId) {
+    // Single ownership guard: ignore obsolete HUD updates once a newer user click owns the shared status (W27, W14-18, W24-11).
+    if (generation === latestClickGeneration && resultClickSeq < latestClickSeq) {
         return;
     }
     const s = workflowLabels();

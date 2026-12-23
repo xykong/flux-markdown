@@ -49,6 +49,18 @@ export function stagePendingFeedbackGeneration(value: string): void {
 }
 
 /**
+ * Clears a staged pending generation when a deferred Quick Look refresh is cancelled before
+ * committing, without disturbing the active committed generation (W24-01).
+ */
+export function clearStagedFeedbackGeneration(expected?: string): void {
+    if (renderCommitPending) return;
+    if (expected === undefined || pendingGeneration === expected) {
+        pendingGeneration = null;
+        ++pendingGenerationRevision;
+    }
+}
+
+/**
  * Marks a new document render as pending before its DOM commits so stale controls
  * from the previous document immediately become inert and cannot record under the new generation.
  */
@@ -739,6 +751,29 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             && localRecoveryActions.has(element);
     }
 
+    function appDocumentRecoveryTitle(language: string): string {
+        if (document.documentElement.getAttribute('data-file-backed') === 'false') {
+            const saveAsTitles: Record<string, string> = {
+                en: 'Save As…',
+                zh: '存储为…',
+                de: 'Sichern unter…',
+                fr: 'Enregistrer sous…',
+                es: 'Guardar como…',
+                ar: 'حفظ باسم…',
+            };
+            return saveAsTitles[language] || saveAsTitles.en;
+        }
+        const openEditorTitles: Record<string, string> = {
+            en: 'Open in Editor',
+            zh: '在编辑器中打开',
+            de: 'Im Editor öffnen',
+            fr: 'Ouvrir dans l’éditeur',
+            es: 'Abrir en el editor',
+            ar: 'فتح في المحرر',
+        };
+        return openEditorTitles[language] || openEditorTitles.en;
+    }
+
     function recoveryTitleFor(element: Element, kind: ErrorKind, reason: string, language: string): string | null {
         if (kind === 'images') {
             if (element.getAttribute('data-choose-image-folder') === 'true') {
@@ -753,20 +788,12 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 return titles[language] || titles.en;
             }
             const provenance = element.getAttribute('data-image-provenance');
-            if (provenance === 'local' || provenance === 'embedded') {
+            if (provenance === 'local' || provenance === 'embedded' || element.getAttribute('data-invalid-image-source') === 'true') {
                 const ctx = document.documentElement.getAttribute('data-context');
                 if (ctx === 'quicklook' || ctx === 'finder') {
                     return quickLookRecoveryTitle(language);
                 }
-                const openEditorTitles: Record<string, string> = {
-                    en: 'Open in Editor',
-                    zh: '在编辑器中打开',
-                    de: 'Im Editor öffnen',
-                    fr: 'Ouvrir dans l’éditeur',
-                    es: 'Abrir en el editor',
-                    ar: 'فتح في المحرر',
-                };
-                return openEditorTitles[language] || openEditorTitles.en;
+                return appDocumentRecoveryTitle(language);
             }
             if (isRemoteImageLocalRetry(element, kind)) {
                 return RETRY_TITLES[language] || RETRY_TITLES.en;
@@ -781,15 +808,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             if (ctx === 'quicklook' || ctx === 'finder') {
                 return quickLookRecoveryTitle(language);
             }
-            const openEditorTitles: Record<string, string> = {
-                en: 'Open in Editor',
-                zh: '在编辑器中打开',
-                de: 'Im Editor öffnen',
-                fr: 'Ouvrir dans l’éditeur',
-                es: 'Abrir en el editor',
-                ar: 'فتح في المحرر',
-            };
-            return openEditorTitles[language] || openEditorTitles.en;
+            return appDocumentRecoveryTitle(language);
         }
         return null;
     }
@@ -898,10 +917,13 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         };
         const mathFailureAttr = element.getAttribute('data-math-failure') || '';
         const mathReason = kind === 'math' ? mathReasons[mathFailureAttr] : undefined;
-        const isEmbeddedImageFailure = kind === 'images' && element.getAttribute('data-image-provenance') === 'embedded';
+        const isInvalidImageInput = kind === 'images' && (
+            element.getAttribute('data-image-provenance') === 'embedded'
+            || element.getAttribute('data-invalid-image-source') === 'true'
+        );
         return element.classList.contains('module-load-error')
             ? 'moduleUnavailable'
-            : isEmbeddedImageFailure
+            : isInvalidImageInput
                 ? 'invalidInput'
                 : kind === 'images' || element.classList.contains('math-resource-unsupported')
                     ? 'resourceUnavailable'

@@ -150,56 +150,106 @@ function decodeHtmlFragmentText(rawText: string): string {
 }
 
 /**
+ * Quote-aware HTML tag end scanner starting at `<` (W24-06).
+ * Ignores `>` inside single- or double-quoted attribute values so `<div title="x > y">`
+ * is tokenized as one complete tag without leaking attribute text into visible prose.
+ */
+function findHtmlTagEnd(html: string, start: number): number {
+    let quote: '"' | "'" | null = null;
+    for (let i = start + 1; i < html.length; i++) {
+        const ch = html[i];
+        if (quote !== null) {
+            if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+            continue;
+        }
+        if (ch === '>') {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/**
  * Processes an `html_block` token while maintaining cross-block scope for both hard exclusions
  * (`display:none`, `[hidden]`, non-prose tags) and overridable `visibility` so split containers
- * match the mounted DOM walker identically (W22-07, W23-17).
+ * match the mounted DOM walker identically (W22-07, W23-17, W24-06).
  */
 function processHtmlBlockWithScope(html: string, blockStack: HtmlScopeEntry[], parts: string[]): void {
-    const tokenRe = /<!--[\s\S]*?-->|<\/?\s*[a-z][a-z0-9-]*(?:\s[^<>]*)?\/?>/gi;
-    let lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = tokenRe.exec(html)) !== null) {
-        if (match.index > lastIndex && isScopeStackVisible(blockStack)) {
-            const textChunk = decodeHtmlFragmentText(html.slice(lastIndex, match.index));
+    let pos = 0;
+    let textStart = 0;
+    const len = html.length;
+    const flushText = (end: number) => {
+        if (end > textStart && isScopeStackVisible(blockStack)) {
+            const textChunk = decodeHtmlFragmentText(html.slice(textStart, end));
             if (textChunk.trim()) parts.push(textChunk);
         }
-        lastIndex = tokenRe.lastIndex;
-        const rawTag = match[0];
-        if (rawTag.startsWith('<!--')) continue;
-        const closeMatch = /^<\s*\/\s*([a-z][a-z0-9-]*)\s*>$/i.exec(rawTag);
-        if (closeMatch) {
-            const tag = closeMatch[1].toLowerCase();
+    };
+
+    while (pos < len) {
+        const lt = html.indexOf('<', pos);
+        if (lt < 0) break;
+
+        // HTML comment `<!-- ... -->`
+        if (html.startsWith('<!--', lt)) {
+            const commentEnd = html.indexOf('-->', lt + 4);
+            flushText(lt);
+            pos = commentEnd >= 0 ? commentEnd + 3 : len;
+            textStart = pos;
+            continue;
+        }
+
+        const afterLt = html.slice(lt + 1);
+        const closeHead = /^\s*\/\s*([a-z][a-z0-9-]*)\s*>/i.exec(afterLt);
+        if (closeHead) {
+            flushText(lt);
+            const tag = closeHead[1].toLowerCase();
             for (let i = blockStack.length - 1; i >= 0; i--) {
                 if (blockStack[i].tag === tag) {
                     blockStack.splice(i);
                     break;
                 }
             }
+            pos = lt + 1 + closeHead[0].length;
+            textStart = pos;
             continue;
         }
-        const openMatch = /^<\s*([a-z][a-z0-9-]*)(?=[\s/>])/i.exec(rawTag);
-        if (!openMatch) continue;
-        const tag = openMatch[1].toLowerCase();
-        const selfClosing = /\/\s*>$/.test(rawTag);
-        const info = inspectHtmlOpenTag(rawTag, tag);
-        if (VOID_HTML_TAGS.has(tag) || selfClosing) {
-            if (tag === 'img' && !info.hardHidden) {
-                const imgStack = info.visibility === 'inherit'
-                    ? blockStack
-                    : [...blockStack, { tag, hardHidden: false, visibility: info.visibility }];
-                if (isScopeStackVisible(imgStack)) {
-                    const altText = extractVisibleTextFromHtmlSnippet(rawTag, false);
-                    if (altText.trim()) parts.push(altText);
+
+        const openHead = /^\s*([a-z][a-z0-9-]*)(?=[\s/>])/i.exec(afterLt);
+        if (openHead) {
+            const tagEnd = findHtmlTagEnd(html, lt);
+            if (tagEnd >= 0) {
+                flushText(lt);
+                const rawTag = html.slice(lt, tagEnd + 1);
+                const tag = openHead[1].toLowerCase();
+                const selfClosing = /\/\s*>$/.test(rawTag);
+                const info = inspectHtmlOpenTag(rawTag, tag);
+                if (VOID_HTML_TAGS.has(tag) || selfClosing) {
+                    if (tag === 'img' && !info.hardHidden) {
+                        const imgStack = info.visibility === 'inherit'
+                            ? blockStack
+                            : [...blockStack, { tag, hardHidden: false, visibility: info.visibility }];
+                        if (isScopeStackVisible(imgStack)) {
+                            const altText = extractVisibleTextFromHtmlSnippet(rawTag, false);
+                            if (altText.trim()) parts.push(altText);
+                        }
+                    }
+                } else {
+                    blockStack.push({ tag, hardHidden: info.hardHidden, visibility: info.visibility });
                 }
+                pos = tagEnd + 1;
+                textStart = pos;
+                continue;
             }
-            continue;
         }
-        blockStack.push({ tag, hardHidden: info.hardHidden, visibility: info.visibility });
+
+        pos = lt + 1;
     }
-    if (lastIndex < html.length && isScopeStackVisible(blockStack)) {
-        const tailText = decodeHtmlFragmentText(html.slice(lastIndex));
-        if (tailText.trim()) parts.push(tailText);
-    }
+
+    flushText(len);
 }
 
 /**
@@ -232,10 +282,11 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
                     break;
                 case 'html_inline': {
                     const raw = String(child.content || '').trim();
-                    const openMatch = /^<\s*([a-z][a-z0-9-]*)(?=[\s/>])[^>]*>$/i.exec(raw);
+                    const openHead = /^<\s*([a-z][a-z0-9-]*)(?=[\s/>])/i.exec(raw);
+                    const isCompleteOpenTag = !!openHead && findHtmlTagEnd(raw, 0) === raw.length - 1;
                     const closeMatch = /^<\s*\/\s*([a-z][a-z0-9-]*)\s*>$/i.exec(raw);
-                    if (openMatch && !/\/\s*>$/.test(raw)) {
-                        const tag = openMatch[1].toLowerCase();
+                    if (isCompleteOpenTag && openHead && !/\/\s*>$/.test(raw)) {
+                        const tag = openHead[1].toLowerCase();
                         const info = inspectHtmlOpenTag(raw, tag);
                         if (VOID_HTML_TAGS.has(tag)) {
                             if (tag === 'img' && !info.hardHidden) {

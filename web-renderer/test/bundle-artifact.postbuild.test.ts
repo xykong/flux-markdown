@@ -71,6 +71,53 @@ export function verifyPackagedTypstArtifacts(
             throw new Error(`typst-native chunk does not reference ${ref}`);
         }
     }
+
+    // Verify the emitted JS chunk binds the compiler WASM strictly to setCompilerInitOptions,
+    // the renderer WASM strictly to setRendererInitOptions, and both fonts to preloadFonts (W24-23).
+    const varToAsset = new Map<string, string>();
+    const urlAssignRe = /([A-Za-z_$][\w$]*)\s*=\s*(?:""\s*\+\s*)?new\s+URL\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)\.href/g;
+    let urlMatch: RegExpExecArray | null;
+    while ((urlMatch = urlAssignRe.exec(chunkText)) !== null) {
+        varToAsset.set(urlMatch[1], path.basename(urlMatch[2]));
+    }
+    const strAssignRe = /([A-Za-z_$][\w$]*)\s*=\s*["']([^"']+\.(?:wasm|otf))["']/g;
+    let strMatch: RegExpExecArray | null;
+    while ((strMatch = strAssignRe.exec(chunkText)) !== null) {
+        if (!varToAsset.has(strMatch[1])) {
+            varToAsset.set(strMatch[1], path.basename(strMatch[2]));
+        }
+    }
+    const resolveBindingExpr = (expr: string): string | null => {
+        const trimmed = expr.trim();
+        const quoted = /^["']([^"']+)["']$/.exec(trimmed);
+        if (quoted) return path.basename(quoted[1]);
+        const inlineUrl = /^(?:""\s*\+\s*)?new\s+URL\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)\.href$/.exec(trimmed);
+        if (inlineUrl) return path.basename(inlineUrl[1]);
+        return varToAsset.get(trimmed) ?? null;
+    };
+
+    const compilerCall = /setCompilerInitOptions\(\s*\{\s*getModule\s*:\s*\(\s*\)\s*=>\s*([^}]+?)\s*\}\s*\)/.exec(chunkText);
+    const rendererCall = /setRendererInitOptions\(\s*\{\s*getModule\s*:\s*\(\s*\)\s*=>\s*([^}]+?)\s*\}\s*\)/.exec(chunkText);
+    if (!compilerCall || !rendererCall) {
+        throw new Error('typst-native chunk missing setCompilerInitOptions or setRendererInitOptions getModule binding');
+    }
+    const boundCompiler = resolveBindingExpr(compilerCall[1]);
+    const boundRenderer = resolveBindingExpr(rendererCall[1]);
+    if (boundCompiler !== compilerWasm) {
+        throw new Error(`Compiler init options bound to ${String(boundCompiler)} instead of ${compilerWasm}`);
+    }
+    if (boundRenderer !== rendererWasm) {
+        throw new Error(`Renderer init options bound to ${String(boundRenderer)} instead of ${rendererWasm}`);
+    }
+
+    const fontsCall = /preloadFonts\(\s*\[([^\]]+)\]\s*\)/.exec(chunkText);
+    if (!fontsCall) {
+        throw new Error('typst-native chunk missing preloadFonts binding');
+    }
+    const boundFonts = fontsCall[1].split(',').map(part => resolveBindingExpr(part));
+    if (!boundFonts.includes(mathFont) || !boundFonts.includes(textFont)) {
+        throw new Error(`preloadFonts bound to [${boundFonts.join(', ')}] instead of [${mathFont}, ${textFont}]`);
+    }
 }
 
 describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
@@ -107,7 +154,15 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                     fs.writeFileSync(path.join(dir, k), v);
                 }
             };
-            const chunkRef = 'typst_ts_web_compiler-a.wasm typst_ts_renderer-b.wasm NewCMMath-Regular-c.otf NewCM10-Regular-d.otf';
+            const chunkRef = [
+                'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
+                'e.setCompilerInitOptions({getModule:()=>U});',
+                'e.setRendererInitOptions({getModule:()=>$});',
+            ].join('');
 
             const truncatedDir = path.join(tmpDir, 'truncated');
             writeCase(truncatedDir, {
@@ -128,6 +183,32 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst-native-x.js': chunkRef,
             });
             expect(() => verifyPackagedTypstArtifacts(swappedDir, expectedSources)).toThrow(/differs from locked/i);
+
+            // Negative control (W24-23): files and bytes on disk stay intact, but ONLY the getter
+            // bindings inside the emitted JS chunk are swapped between compiler and renderer.
+            const swappedBindingsChunk = chunkRef
+                .replace('setCompilerInitOptions({getModule:()=>U})', 'setCompilerInitOptions({getModule:()=>$})')
+                .replace('setRendererInitOptions({getModule:()=>$})', 'setRendererInitOptions({getModule:()=>U})');
+            const swappedBindingsDir = path.join(tmpDir, 'swapped-bindings');
+            writeCase(swappedBindingsDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': swappedBindingsChunk,
+            });
+            expect(() => verifyPackagedTypstArtifacts(swappedBindingsDir, expectedSources)).toThrow(/Compiler init options bound to/i);
+
+            // Positive control (W24-23): restoring the binding pair passes verification.
+            const validBindingsDir = path.join(tmpDir, 'valid-bindings');
+            writeCase(validBindingsDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': chunkRef,
+            });
+            expect(() => verifyPackagedTypstArtifacts(validBindingsDir, expectedSources)).not.toThrow();
         } finally {
             fs.rmSync(tmpDir, { recursive: true, force: true });
         }

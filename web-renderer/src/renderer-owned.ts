@@ -9,7 +9,8 @@ export type OwnedNodeCategory =
     | 'blockquote-placeholder'
     | 'diff-marker'
     | 'diff-char-added'
-    | 'diff-styled';
+    | 'diff-styled'
+    | 'frontmatter-truncated';
 
 const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'search-highlight': new WeakSet(),
@@ -23,6 +24,7 @@ const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'diff-marker': new WeakSet(),
     'diff-char-added': new WeakSet(),
     'diff-styled': new WeakSet(),
+    'frontmatter-truncated': new WeakSet(),
 };
 
 export function markRendererOwned(element: Element, category: OwnedNodeCategory): void {

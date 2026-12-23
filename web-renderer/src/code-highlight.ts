@@ -41,7 +41,7 @@ import langPlaintext from 'highlight.js/lib/languages/plaintext';
 import langPowershell from 'highlight.js/lib/languages/powershell';
 import langObjectivec from 'highlight.js/lib/languages/objectivec';
 import { queryRoots } from './follow-file';
-import { recordPreSnapshot } from './block-copy';
+import { recordPreSnapshot, soleCodeChild } from './block-copy';
 
 hljs.registerLanguage('javascript', langJavascript);
 hljs.registerLanguage('typescript', langTypescript);
@@ -167,7 +167,10 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
     const openStack: Element[] = [];
     const emittedIds = new WeakSet<Element>();
 
-    function appendToCurrentLine(node: Node): void {
+    function materializeOpenAncestors(requireUnemittedId: boolean): Node | null {
+        if (requireUnemittedId && !openStack.some(ancestor => ancestor.hasAttribute('id') && !emittedIds.has(ancestor))) {
+            return null;
+        }
         const current = lines[lines.length - 1];
         let target: Node = current.fragment;
         for (const ancestor of openStack) {
@@ -177,7 +180,7 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
             } else {
                 const clone = ancestor.cloneNode(false) as Element;
                 // Transfer an authored `id` to the first surviving line clone only so multi-line
-                // highlighted HTML never emits duplicate IDs (W22-32).
+                // highlighted HTML never emits duplicate IDs (W22-32, W24-20).
                 if (clone.hasAttribute('id')) {
                     if (emittedIds.has(ancestor)) {
                         clone.removeAttribute('id');
@@ -190,7 +193,12 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
                 target = clone;
             }
         }
-        target.appendChild(node);
+        return target;
+    }
+
+    function appendToCurrentLine(node: Node): void {
+        const target = materializeOpenAncestors(false);
+        target?.appendChild(node);
     }
 
     function walk(node: Node): void {
@@ -200,6 +208,10 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
             for (let i = 0; i < parts.length; i++) {
                 if (parts[i].length > 0) {
                     appendToCurrentLine(document.createTextNode(parts[i]));
+                } else if (i < parts.length - 1) {
+                    // Preserve an ID-bearing ancestor wrapping only a newline (e.g. `<span id="target">\n</span>`)
+                    // at its original position before breaking to the next line (W24-20).
+                    materializeOpenAncestors(true);
                 }
                 if (i < parts.length - 1) {
                     lines.push(newLine());
@@ -251,13 +263,13 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
 export function addLineNumbersToCodeBlocks(roots: readonly Element[]): void {
     const codeBlocks = queryRoots(roots, 'pre.hljs');
     for (const pre of codeBlocks) {
-        const code = pre.querySelector('code');
-        if (code && (
-            code.classList.contains('language-mermaid') ||
-            code.classList.contains('language-vega') ||
-            code.classList.contains('language-vega-lite') ||
-            code.classList.contains('language-dot') ||
-            code.classList.contains('language-graphviz')
+        const soleCode = soleCodeChild(pre);
+        if (soleCode && (
+            soleCode.classList.contains('language-mermaid') ||
+            soleCode.classList.contains('language-vega') ||
+            soleCode.classList.contains('language-vega-lite') ||
+            soleCode.classList.contains('language-dot') ||
+            soleCode.classList.contains('language-graphviz')
         )) {
             continue;
         }
