@@ -638,7 +638,7 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
         controller.currentURL = docURL
         controller.setPreviewModeForTesting(.compact)
         controller.asyncScriptRunnerForTesting = { _, done in
-            done(.success(["result": [:], "status": ["status": "ok"]]))
+            done(.success(["result": [:], "status": ["status": "completed"]]))
         }
         var openedURLs: [URL] = []
         controller.readingDocumentOpener = { url, done in
@@ -684,7 +684,7 @@ final class Round4SharedAndQuickLookTests: XCTestCase {
         var capturedScripts: [String] = []
         controller.asyncScriptRunnerForTesting = { script, done in
             capturedScripts.append(script)
-            done(.success(["result": [:], "status": ["status": "ok"]]))
+            done(.success(["result": [:], "status": ["status": "completed"]]))
         }
 
         controller.setPendingMarkdownForTesting("# V1\n")

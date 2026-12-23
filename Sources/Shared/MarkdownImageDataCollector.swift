@@ -65,7 +65,7 @@ struct AuthorizedLocalResource: Equatable, Hashable, Sendable {
 
     func readBounded(
         maxBytes: Int,
-        verifyRevision: Bool = false,
+        verifyRevision: Bool = true,
         shouldCancel: (() -> Bool)? = nil
     ) throws -> Data {
         let result = try BoundedFileReader.readSecure(
@@ -76,19 +76,23 @@ struct AuthorizedLocalResource: Equatable, Hashable, Sendable {
             expectedRootIdentity: rootIdentity,
             shouldCancel: shouldCancel
         )
+        // Always require in-read pre/post stability and complete byte count so torn or
+        // concurrently rewritten images can never be published from a mixed revision (Q22-26).
+        let preSize = result.stat.st_size >= 0 ? UInt64(result.stat.st_size) : UInt64.max
+        let postSize = result.postStat.st_size >= 0 ? UInt64(result.postStat.st_size) : UInt64.max
+        guard preSize == postSize,
+              UInt64(result.data.count) == preSize,
+              FileIdentity(result.postStat) == identity,
+              result.postStat.st_mtimespec.tv_sec == result.stat.st_mtimespec.tv_sec,
+              result.postStat.st_mtimespec.tv_nsec == result.stat.st_mtimespec.tv_nsec,
+              result.postStat.st_ctimespec.tv_sec == result.stat.st_ctimespec.tv_sec,
+              result.postStat.st_ctimespec.tv_nsec == result.stat.st_ctimespec.tv_nsec else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
         if verifyRevision {
-            let preSize = result.stat.st_size >= 0 ? UInt64(result.stat.st_size) : UInt64.max
-            let postSize = result.postStat.st_size >= 0 ? UInt64(result.postStat.st_size) : UInt64.max
             guard preSize == size,
-                  postSize == size,
-                  UInt64(result.data.count) == size,
-                  FileIdentity(result.postStat) == identity,
                   result.stat.st_mtimespec.tv_sec == modifiedSec,
                   result.stat.st_mtimespec.tv_nsec == modifiedNsec,
-                  result.postStat.st_mtimespec.tv_sec == modifiedSec,
-                  result.postStat.st_mtimespec.tv_nsec == modifiedNsec,
-                  result.postStat.st_ctimespec.tv_sec == result.stat.st_ctimespec.tv_sec,
-                  result.postStat.st_ctimespec.tv_nsec == result.stat.st_ctimespec.tv_nsec,
                   (changedSec == 0 && changedNsec == 0) || (result.stat.st_ctimespec.tv_sec == changedSec && result.stat.st_ctimespec.tv_nsec == changedNsec) else {
                 throw CocoaError(.fileReadCorruptFile)
             }
@@ -206,12 +210,14 @@ enum MarkdownImageDataCollector {
         )
         let matches = scan.matches
 
+        var statOutcomesByCanonicalURL: [URL: StatProbeOutcome] = [:]
         let budgeted = resolveAndBudget(
             matches: matches,
             canonicalBaseDirectory: canonicalBaseDir,
             folderPairs: folderPairs,
             limits: limits,
-            shouldCancel: shouldCancel
+            shouldCancel: shouldCancel,
+            statOutcomesByCanonicalURL: &statOutcomesByCanonicalURL
         )
 
         let payload: InlineImagePayload
@@ -232,6 +238,8 @@ enum MarkdownImageDataCollector {
                 matches: matches,
                 canonicalBaseDirectory: canonicalBaseDir,
                 readableRoots: readableRoots,
+                priorStatOutcomes: statOutcomesByCanonicalURL,
+                maxFilesystemProbes: max(limits.maxImageCount * 2, 64),
                 shouldCancel: shouldCancel
             )
         } else {
@@ -443,7 +451,7 @@ enum MarkdownImageDataCollector {
 
                 let data: Data
                 do {
-                    data = try resource.readBounded(maxBytes: Int(readCap), shouldCancel: shouldCancel)
+                    data = try resource.readBounded(maxBytes: Int(readCap), verifyRevision: true, shouldCancel: shouldCancel)
                 } catch {
                     LocalResourceDiagnostics.log(error, operation: "inline-read")
                     continue
@@ -2237,10 +2245,13 @@ enum MarkdownImageDataCollector {
             htmlUnits = masked
         }
 
-        // Single-pass O(N) HTML tag & attribute tokenizer for `<img src/srcset>`, `<source srcset>`, and SVG `<image href/xlink:href>`.
+        // Single-pass O(N) HTML tag & attribute tokenizer for `<img src/srcset>`, `<source srcset>`,
+        // and SVG `<image href/xlink:href>`, skipping non-image tags and their quoted attributes so
+        // literal `<img src="...">` inside tooltips/attributes is never counted as a resource (Q22-27).
         extractHTMLImageAttributes(
             units: htmlUnits,
             blockquoteMarkerIndices: maskResult.blockquoteMarkerIndices,
+            rawHTMLTagRanges: rawHTMLTagRanges,
             into: &pathMatches,
             ops: &ops,
             shouldCancel: shouldCancel
@@ -2252,10 +2263,12 @@ enum MarkdownImageDataCollector {
     /// Proper single-pass HTML start-tag attribute tokenizer.
     /// Correctly handles `>` inside quoted attribute values (`alt="a > b"`), skips structural
     /// blockquote `>` markers on continuation lines without prematurely closing multiline tags
-    /// (Q18-04), and matches only exact attribute names (`src`, `srcset` — never `data-src`).
+    /// (Q18-04), skips quoted attributes of non-image outer tags (Q22-27), and matches only exact
+    /// attribute names (`src`, `srcset` — never `data-src`).
     private static func extractHTMLImageAttributes(
         units: [UInt16],
         blockquoteMarkerIndices: [Int],
+        rawHTMLTagRanges: [Range<Int>] = [],
         into matches: inout [(location: Int, path: String)],
         ops: inout Int,
         shouldCancel: (() -> Bool)?
@@ -2358,13 +2371,77 @@ enum MarkdownImageDataCollector {
         }
 
         let maxTagSpan = maxCandidateUnits * 4
+        var rawRangeIdx = 0
         var i = 0
         while i < len {
             if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
             ops += 1
             guard units[i] == lt else { i += 1; continue }
             let tagLocation = i
-            guard i + 1 < len, isASCIIAlpha(units[i + 1]), let (tagKind, afterName) = matchTagName(at: i + 1) else {
+            while rawRangeIdx < rawHTMLTagRanges.count && rawHTMLTagRanges[rawRangeIdx].upperBound <= i {
+                rawRangeIdx += 1
+            }
+            let matchedRawRange: Range<Int>? = (rawRangeIdx < rawHTMLTagRanges.count
+                && rawHTMLTagRanges[rawRangeIdx].lowerBound == i) ? rawHTMLTagRanges[rawRangeIdx] : nil
+
+            guard i + 1 < len, isASCIIAlpha(units[i + 1]) else {
+                if let r = matchedRawRange {
+                    i = r.upperBound
+                    rawRangeIdx += 1
+                } else {
+                    i += 1
+                }
+                continue
+            }
+            guard let (tagKind, afterName) = matchTagName(at: i + 1) else {
+                // Non-image HTML start tag (e.g. `<span title='Example <img src="sample.png">'>`):
+                // skip the entire outer tag including its quoted attributes so literal `<img ...>`
+                // inside another tag's attribute is never extracted as an image resource (Q22-27).
+                if let r = matchedRawRange {
+                    i = r.upperBound
+                    rawRangeIdx += 1
+                    continue
+                }
+                // Fallback attribute-aware skip for non-image tags not in rawHTMLTagRanges (e.g. multiline/BQ).
+                var p = i + 1
+                let tagLimit = min(len, tagLocation + maxTagSpan)
+                while p < tagLimit && (isASCIIAlpha(units[p]) || (units[p] >= 0x30 && units[p] <= 0x39) || units[p] == 0x2D || units[p] == 0x3A) {
+                    p += 1
+                    ops += 1
+                }
+                if p < tagLimit && (isWSOrBQMarker(p) || units[p] == gt || units[p] == slash) {
+                    var inQuote: UInt16 = 0
+                    var closedOuter = false
+                    var q = p
+                    while q < tagLimit {
+                        if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
+                        ops += 1
+                        let ch = units[q]
+                        if inQuote != 0 {
+                            if ch == inQuote { inQuote = 0 }
+                            q += 1
+                            continue
+                        }
+                        if ch == dQuote || ch == sQuote {
+                            inQuote = ch
+                            q += 1
+                            continue
+                        }
+                        if ch == gt && !bqMarkers.contains(q) {
+                            closedOuter = true
+                            q += 1
+                            break
+                        }
+                        if ch == lt {
+                            break
+                        }
+                        q += 1
+                    }
+                    if closedOuter {
+                        i = q
+                        continue
+                    }
+                }
                 i += 1
                 continue
             }
@@ -2930,6 +3007,17 @@ enum MarkdownImageDataCollector {
         return Array(targetComponents.dropFirst(rootComponents.count))
     }
 
+    /// Cached filesystem probe outcome reused between authorization and unreadable-cause guidance (Q22-28).
+    private enum StatProbeOutcome {
+        case existing
+        case missing
+        case otherError
+    }
+
+    /// Optional testing hook instrumenting filesystem stat calls during image discovery/budgeting (Q22-28).
+    static var statSecureNoFollowForTesting: ((URL, [String]) throws -> (identity: FileIdentity, size: UInt64, stat: stat, rootIdentity: FileIdentity))?
+    static var isMissingFileForTesting: ((URL) -> Bool)?
+
     private static func resolveAndBudget(
         matches: [(location: Int, path: String)],
         canonicalBaseDirectory: URL,
@@ -2937,8 +3025,28 @@ enum MarkdownImageDataCollector {
         limits: Limits,
         shouldCancel: (() -> Bool)?
     ) -> [LocalImageReference] {
+        var outcomes: [URL: StatProbeOutcome] = [:]
+        return resolveAndBudget(
+            matches: matches,
+            canonicalBaseDirectory: canonicalBaseDirectory,
+            folderPairs: folderPairs,
+            limits: limits,
+            shouldCancel: shouldCancel,
+            statOutcomesByCanonicalURL: &outcomes
+        )
+    }
+
+    private static func resolveAndBudget(
+        matches: [(location: Int, path: String)],
+        canonicalBaseDirectory: URL,
+        folderPairs: [(rawComponents: [String], canonicalRoot: URL, canonicalComponents: [String])],
+        limits: Limits,
+        shouldCancel: (() -> Bool)?,
+        statOutcomesByCanonicalURL: inout [URL: StatProbeOutcome]
+    ) -> [LocalImageReference] {
         var seenPaths = Set<String>()
         var authorizedByCanonicalURL: [URL: AuthorizedLocalResource] = [:]
+        var rejectedCanonicalURLs = Set<URL>()
         var totalBytes: UInt64 = 0
         var results: [LocalImageReference] = []
         let baseComponents = canonicalBaseDirectory.pathComponents
@@ -3006,14 +3114,35 @@ enum MarkdownImageDataCollector {
                 continue
             }
 
+            // Deduplicate failed/budget-rejected canonical targets AND check the image count cap
+            // BEFORE performing filesystem stat I/O so catalogs with thousands of references or
+            // repeated paths cannot exhaust the analysis budget (Q22-28).
+            if rejectedCanonicalURLs.contains(canonicalURL) {
+                continue
+            }
+            guard authorizedByCanonicalURL.count < limits.maxImageCount,
+                  totalBytes < limits.maxTotalBytes else {
+                continue
+            }
+
             // Descriptor-safe stat with O_NOFOLLOW from `/` through trusted root and every relative component.
             let statInfo: (identity: FileIdentity, size: UInt64, stat: stat, rootIdentity: FileIdentity)
             do {
-                statInfo = try BoundedFileReader.statSecureNoFollow(
-                    relativeTo: trustedRoot,
-                    relativeComponents: relComponents
-                )
+                if let testStat = statSecureNoFollowForTesting {
+                    statInfo = try testStat(trustedRoot, relComponents)
+                } else {
+                    statInfo = try BoundedFileReader.statSecureNoFollow(
+                        relativeTo: trustedRoot,
+                        relativeComponents: relComponents
+                    )
+                }
+                statOutcomesByCanonicalURL[canonicalURL] = .existing
             } catch {
+                let ns = error as NSError
+                let isMissing = (ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.fileReadNoSuchFile.rawValue)
+                    || (ns.domain == NSPOSIXErrorDomain && (ns.code == Int(ENOENT) || ns.code == Int(ENOTDIR)))
+                statOutcomesByCanonicalURL[canonicalURL] = isMissing ? .missing : .otherError
+                rejectedCanonicalURLs.insert(canonicalURL)
                 LocalResourceDiagnostics.log(error, operation: "image-stat")
                 continue
             }
@@ -3023,6 +3152,7 @@ enum MarkdownImageDataCollector {
                   bytes <= limits.maxImageBytes,
                   bytes <= limits.maxTotalBytes,
                   totalBytes <= limits.maxTotalBytes - bytes else {
+                rejectedCanonicalURLs.insert(canonicalURL)
                 LocalResourceDiagnostics.log(CocoaError(.fileReadTooLarge), operation: "image-budget")
                 continue
             }
@@ -3059,6 +3189,8 @@ enum MarkdownImageDataCollector {
             matches: matches,
             canonicalBaseDirectory: base,
             readableRoots: readableRoots,
+            priorStatOutcomes: [:],
+            maxFilesystemProbes: 64,
             shouldCancel: nil
         )
     }
@@ -3067,12 +3199,18 @@ enum MarkdownImageDataCollector {
         matches: [(location: Int, path: String)],
         canonicalBaseDirectory: URL,
         readableRoots: [URL],
+        priorStatOutcomes: [URL: StatProbeOutcome] = [:],
+        maxFilesystemProbes: Int = 64,
         shouldCancel: (() -> Bool)?
     ) -> UnreadableImageCause? {
         let roots = readableRoots.map { $0.resolvingSymlinksInPath().standardizedFileURL.pathComponents }
         var causes = Set<UnreadableImageCause>()
+        var seenCanonicalURLs = Set<URL>()
+        var probeCount = 0
         for match in matches {
             if shouldCancel?() == true { break }
+            // `.outsideReadableFolders` has highest priority — stop scanning once found (Q22-28).
+            if causes.contains(.outsideReadableFolders) { break }
             let lowercased = match.path.lowercased()
             if match.path.isEmpty || match.path.hasPrefix("//")
                 || ["http://", "https://", "data:"].contains(where: { lowercased.hasPrefix($0) }) { continue }
@@ -3085,11 +3223,32 @@ enum MarkdownImageDataCollector {
             let stripped = stripLocalImageSuffix(match.path)
             let imageURL = resolveImageURL(stripped, relativeTo: canonicalBaseDirectory).standardizedFileURL
             guard mimeType(for: imageURL) != nil else { continue }
-            let resolvedTarget = imageURL.resolvingSymlinksInPath().standardizedFileURL
-            if !roots.isEmpty && (!roots.contains(where: { imageURL.pathComponents.starts(with: $0) })
-                                  || !roots.contains(where: { resolvedTarget.pathComponents.starts(with: $0) })) {
+            // Deduplicate normalized candidates before any filesystem I/O (Q22-28).
+            guard seenCanonicalURLs.insert(imageURL).inserted else { continue }
+            if !roots.isEmpty && !roots.contains(where: { imageURL.pathComponents.starts(with: $0) }) {
                 causes.insert(.outsideReadableFolders)
-            } else if isMissingFile(at: imageURL) {
+                break
+            }
+            // Reuse prior stat outcomes from `resolveAndBudget` to avoid redundant syscalls (Q22-28).
+            if let prior = priorStatOutcomes[imageURL] {
+                switch prior {
+                case .existing:
+                    // Already opened/verified with O_NOFOLLOW inside `imageURL`, which is already under `roots`.
+                    continue
+                case .missing:
+                    causes.insert(.notFound)
+                    continue
+                case .otherError:
+                    break
+                }
+            }
+            guard probeCount < maxFilesystemProbes else { continue }
+            probeCount += 1
+            let resolvedTarget = imageURL.resolvingSymlinksInPath().standardizedFileURL
+            if !roots.isEmpty && !roots.contains(where: { resolvedTarget.pathComponents.starts(with: $0) }) {
+                causes.insert(.outsideReadableFolders)
+                break
+            } else if !causes.contains(.notFound), isMissingFile(at: imageURL) {
                 causes.insert(.notFound)
             }
         }
@@ -3098,6 +3257,9 @@ enum MarkdownImageDataCollector {
 
     /// Distinguishes genuinely absent paths (ENOENT/ENOTDIR) from permission or sandbox errors (EACCES/EPERM).
     private static func isMissingFile(at url: URL) -> Bool {
+        if let testHook = isMissingFileForTesting {
+            return testHook(url)
+        }
         var st = stat()
         let rc = url.withUnsafeFileSystemRepresentation { path -> Int32 in
             guard let path else { errno = EINVAL; return -1 }

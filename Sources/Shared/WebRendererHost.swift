@@ -277,6 +277,7 @@ enum WebRendererHost {
                           protectedInputIdentity: FileIdentity? = nil,
                           arbiter: PDFPublicationArbiter = PDFPublicationArbiter(),
                           destinationTicket: DestinationPublicationQueue.Ticket? = nil,
+                          destinationExpectation: DestinationExpectation? = nil,
                           beginCommit: (() -> Bool)? = nil,
                           onRunnerCreated: ((@escaping () -> Void) -> Void)? = nil,
                           onRunnerCreatedWithOutcome: ((@escaping (DestinationPublicationQueue.PublicationOutcome) -> Void) -> Void)? = nil,
@@ -297,6 +298,7 @@ enum WebRendererHost {
             ioQueue: pdfExportIOQueue,
             arbiter: arbiter,
             destinationTicket: destinationTicket,
+            destinationExpectation: destinationExpectation,
             beginCommit: beginCommit,
             onPrintCaptureCompleted: onPrintCaptureCompleted,
             onCommitSettledOffMain: onCommitSettledOffMain,
@@ -526,6 +528,7 @@ final class PDFPrintOperationRunner: NSObject {
     private var stagingStarted = false
     private let ioQueue: DispatchQueue
     private let destinationTicket: DestinationPublicationQueue.Ticket?
+    private let destinationExpectation: DestinationExpectation?
     private var ticketConsumedOrCancelled = false
     private let beginCommit: (() -> Bool)?
     private let onPrintCaptureCompleted: (() -> Void)?
@@ -542,6 +545,7 @@ final class PDFPrintOperationRunner: NSObject {
         ioQueue: DispatchQueue,
         arbiter: PDFPublicationArbiter,
         destinationTicket: DestinationPublicationQueue.Ticket? = nil,
+        destinationExpectation: DestinationExpectation? = nil,
         beginCommit: (() -> Bool)?,
         onPrintCaptureCompleted: (() -> Void)? = nil,
         onCommitSettledOffMain: ((Bool) -> Void)? = nil,
@@ -554,6 +558,7 @@ final class PDFPrintOperationRunner: NSObject {
         self.ioQueue = ioQueue
         self.arbiter = arbiter
         self.destinationTicket = destinationTicket
+        self.destinationExpectation = destinationExpectation
         self.beginCommit = beginCommit
         self.onPrintCaptureCompleted = onPrintCaptureCompleted
         self.onCommitSettledOffMain = onCommitSettledOffMain
@@ -659,7 +664,12 @@ final class PDFPrintOperationRunner: NSObject {
             // release the host WebView immediately so rendering never stalls behind destination I/O (H14-09).
             self.onPrintCaptureCompleted?()
 
-            let runCommitBody: (_ isSuperseded: @escaping () -> Bool, _ done: @escaping (DestinationPublicationQueue.PublicationOutcome) -> Void) -> Void = { isSuperseded, done in
+            let runCommitBody: (
+                _ isSuperseded: @escaping () -> Bool,
+                _ ticketExpectation: DestinationExpectation?,
+                _ selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot?,
+                _ done: @escaping (DestinationPublicationQueue.PublicationOutcome, BoundedFileReader.FileRevisionSnapshot?) -> Void
+            ) -> Void = { isSuperseded, ticketExpectation, selfPublishedRevision, done in
                 let fm = FileManager.default
                 func removeStagingFileBounded(wait: Bool) {
                     let remover = Self.removeStagingItemForTesting
@@ -678,8 +688,9 @@ final class PDFPrintOperationRunner: NSObject {
                     }
                 }
                 var settledOutcome: DestinationPublicationQueue.PublicationOutcome = .cancelled
+                var publishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil
                 defer {
-                    done(settledOutcome)
+                    done(settledOutcome, publishedRevision)
                 }
                 guard !self.arbiter.isCancelled else {
                     settledOutcome = .cancelled
@@ -721,7 +732,19 @@ final class PDFPrintOperationRunner: NSObject {
                     removeStagingFileBounded(wait: false)
                     return
                 }
-                let destinationExists = fm.fileExists(atPath: destination.path)
+                // Bind destination absence or confirmed identity before committing so an unrelated
+                // file appearing or changing after probe/confirmation is never silently overwritten (Q22-01).
+                let probedExpectation = DestinationExpectation.capture(at: destination)
+                let effectiveExpectation: DestinationExpectation
+                if let explicit = self.destinationExpectation, explicit != .allowOverwrite {
+                    effectiveExpectation = explicit
+                } else if let ticketExp = ticketExpectation, ticketExp != .allowOverwrite {
+                    effectiveExpectation = ticketExp
+                } else if self.destinationExpectation == .allowOverwrite {
+                    effectiveExpectation = .allowOverwrite
+                } else {
+                    effectiveExpectation = probedExpectation
+                }
                 guard !self.arbiter.isCancelled else {
                     settledOutcome = .cancelled
                     removeStagingFileBounded(wait: false)
@@ -757,28 +780,32 @@ final class PDFPrintOperationRunner: NSObject {
 
                 replaceHook?()
                 let committed: Bool
-                do {
-                    if destinationExists {
-                        do {
-                            _ = try fm.replaceItemAt(destination, withItemAt: staging)
-                        } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
-                            try fm.moveItem(at: staging, to: destination)
-                        }
-                    } else {
-                        do {
-                            try fm.moveItem(at: staging, to: destination)
-                        } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileWriteFileExistsError {
-                            _ = try fm.replaceItemAt(destination, withItemAt: staging)
-                        }
-                    }
-                    committed = true
-                } catch {
+                // Revalidate protected input collisions immediately prior to atomic publication so
+                // a protected source moved onto the destination after preflight is never lost (Q22-01).
+                if WebRendererHost.isProtectedOutputCollision(
+                    destinationURL: destination,
+                    protectedInputURLs: protectedURLs,
+                    protectedInputIdentity: protectedIdentity
+                ) {
                     committed = false
+                } else {
+                    do {
+                        publishedRevision = try PrivateFileWriter.publishStagingFile(
+                            at: staging,
+                            to: destination,
+                            expectation: effectiveExpectation,
+                            selfPublishedRevision: selfPublishedRevision,
+                            useReplaceItemAtForExisting: true
+                        )
+                        committed = true
+                    } catch {
+                        committed = false
+                    }
                 }
                 settledOutcome = committed ? .succeeded : .failed
                 // Clean up failed staging file BEFORE firing terminal off-main CLI callbacks so
                 // `exit(1)` never leaves hidden `.flux-pdf-*` remnants in the destination directory,
-                // while bounding the wait so a hung volume still terminates cleanly (H13-08, H14-08).
+                // while bounding the wait so a hung volume still terminates cleanly (H13-08, H14-08, Q22-01).
                 if !committed {
                     removeStagingFileBounded(wait: true)
                 }
@@ -788,14 +815,14 @@ final class PDFPrintOperationRunner: NSObject {
             }
 
             if let ticket = self.claimDestinationTicket() {
-                DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(ticket: ticket, to: destination) { isSuperseded, done in
+                DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: destination) { isSuperseded, expectation, selfPubRev, done in
                     self.ioQueue.async {
-                        runCommitBody(isSuperseded, done)
+                        runCommitBody(isSuperseded, expectation, selfPubRev, done)
                     }
                 }
             } else {
                 self.ioQueue.async {
-                    runCommitBody({ false }, { _ in })
+                    runCommitBody({ false }, nil, nil, { _, _ in })
                 }
             }
         }

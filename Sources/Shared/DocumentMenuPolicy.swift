@@ -7,6 +7,8 @@ import AppKit
 enum DocumentMenuPolicy {
     private static var observers: [NSObjectProtocol] = []
     private static var scheduled = false
+    private static var isReconciling = false
+    private static var needsAnotherReconcile = false
     private static var reconcilingWindowTabMenu = false
 
     static func startObserving() {
@@ -36,11 +38,22 @@ enum DocumentMenuPolicy {
     }
 
     private static func scheduleReconcile() {
+        if isReconciling {
+            needsAnotherReconcile = true
+            return
+        }
         guard !scheduled else { return }
         scheduled = true
         DispatchQueue.main.async {
-            reconcile(NSApp.mainMenu)
             scheduled = false
+            isReconciling = true
+            needsAnotherReconcile = false
+            reconcile(NSApp.mainMenu)
+            isReconciling = false
+            if needsAnotherReconcile {
+                needsAnotherReconcile = false
+                scheduleReconcile()
+            }
         }
     }
 
@@ -145,17 +158,26 @@ enum DocumentMenuPolicy {
         }
 
         if let anchor = nextTabItem ?? prevTabItem {
-            let anchorIndex = windowMenu.index(of: anchor)
-            if anchorIndex >= 0 {
-                let desiredNextIndex = anchorIndex + 1
-                if windowMenu.index(of: nextRecentItem) != desiredNextIndex {
-                    windowMenu.removeItem(nextRecentItem)
-                    windowMenu.insertItem(nextRecentItem, at: min(desiredNextIndex, windowMenu.items.count))
-                }
-                let desiredPrevIndex = windowMenu.index(of: nextRecentItem) + 1
-                if windowMenu.index(of: prevRecentItem) != desiredPrevIndex {
-                    windowMenu.removeItem(prevRecentItem)
-                    windowMenu.insertItem(prevRecentItem, at: min(desiredPrevIndex, windowMenu.items.count))
+            let currentAnchorIdx = windowMenu.index(of: anchor)
+            if currentAnchorIdx >= 0 {
+                let alreadyAdjacent = windowMenu.index(of: nextRecentItem) == currentAnchorIdx + 1
+                    && windowMenu.index(of: prevRecentItem) == currentAnchorIdx + 2
+                if !alreadyAdjacent {
+                    // Remove moved items BEFORE computing final anchor index so removing an earlier
+                    // item cannot shift the anchor left and misplace recent-tab commands (Q22-59).
+                    if windowMenu.index(of: nextRecentItem) >= 0 {
+                        windowMenu.removeItem(nextRecentItem)
+                    }
+                    if windowMenu.index(of: prevRecentItem) >= 0 {
+                        windowMenu.removeItem(prevRecentItem)
+                    }
+                    let finalAnchorIndex = windowMenu.index(of: anchor)
+                    if finalAnchorIndex >= 0 {
+                        let insertNext = min(finalAnchorIndex + 1, windowMenu.items.count)
+                        windowMenu.insertItem(nextRecentItem, at: insertNext)
+                        let insertPrev = min(windowMenu.index(of: nextRecentItem) + 1, windowMenu.items.count)
+                        windowMenu.insertItem(prevRecentItem, at: insertPrev)
+                    }
                 }
             }
         }

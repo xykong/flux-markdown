@@ -210,7 +210,7 @@ enum DocumentFinderReveal {
         })
     }
 
-    private static func inspect(_ url: URL) -> Inspection {
+    static func inspect(_ url: URL) -> Inspection {
         guard url.isFileURL else { return .invalidURL }
 
         var st = stat()

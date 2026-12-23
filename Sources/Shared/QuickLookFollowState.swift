@@ -1,5 +1,42 @@
 import Foundation
 
+/// Strictly typed bridge status decoded from the Quick Look Follow/selection probe (Q22-13).
+/// Rejects missing or non-boolean fields (such as string `"true"`, `NSNull`, or numeric values)
+/// so malformed bridge replies never falsely admit a destructive refresh during active selection/copy.
+struct QuickLookFollowStatus: Equatable {
+    let paused: Bool
+    let selected: Bool
+    let copying: Bool
+
+    var hasSelectionOrCopy: Bool { selected || copying }
+
+    private static func strictBool(_ raw: Any?) -> Bool? {
+        guard let raw else { return nil }
+        guard CFGetTypeID(raw as CFTypeRef) == CFBooleanGetTypeID(), let b = raw as? Bool else {
+            return nil
+        }
+        return b
+    }
+
+    static func decode(_ raw: Any?, requirePaused: Bool = true) -> QuickLookFollowStatus? {
+        guard let dict = raw as? [String: Any] else { return nil }
+        let pausedValue: Bool
+        if let rawPaused = dict["paused"] {
+            guard let b = strictBool(rawPaused) else { return nil }
+            pausedValue = b
+        } else if requirePaused {
+            return nil
+        } else {
+            pausedValue = false
+        }
+        guard let selectedValue = strictBool(dict["selected"]),
+              let copyingValue = strictBool(dict["copying"]) else {
+            return nil
+        }
+        return QuickLookFollowStatus(paused: pausedValue, selected: selectedValue, copying: copyingValue)
+    }
+}
+
 /// Refresh policy shared by file metadata and content reads; contains no paths/text.
 struct QuickLookFollowState {
     var enabled = false

@@ -264,9 +264,13 @@ struct FeedbackFollowUpState: Codable {
                         merged.reports[existingIdx].issue = sessionIssue
                         merged.reports[existingIdx].discoveryProgress = nil
                         merged.reports[existingIdx].commentCursor = sessionReport.commentCursor
-                        // Clear obsolete unlinked conflict superseded by linking a new Issue while preserving any newer conflict (Q8-11).
-                        if let superseded = clearedUnlinkedConflicts[sessionReport.incident],
-                           merged.reports[existingIdx].conflictingIssue?.number == superseded {
+                        // Clear obsolete unlinked conflict superseded by linking a new Issue, AND always
+                        // normalize when the adopted primary matches the existing conflict number so a
+                        // report can never become its own unresolvable self-conflict (Q8-11, Q22-45).
+                        if merged.reports[existingIdx].conflictingIssue?.number == sessionIssue.number {
+                            merged.reports[existingIdx].conflictingIssue = nil
+                        } else if let superseded = clearedUnlinkedConflicts[sessionReport.incident],
+                                  merged.reports[existingIdx].conflictingIssue?.number == superseded {
                             merged.reports[existingIdx].conflictingIssue = nil
                         }
                         merged.reports[existingIdx].acknowledged.formUnion(sessionReport.acknowledged)
@@ -824,11 +828,28 @@ struct FeedbackFollowUpState: Codable {
 
     static let maxPersistedPaginationPage = 10_000
 
+    /// Normalizes redundant self-conflicts where `issue.number == conflictingIssue.number` (Q22-45).
+    mutating func normalizeEqualPrimaryAndConflict() {
+        for i in reports.indices {
+            if let primary = reports[i].issue,
+               let conflict = reports[i].conflictingIssue,
+               primary.number == conflict.number {
+                reports[i].conflictingIssue = nil
+            }
+        }
+    }
+
     func validateForStorage() throws {
         let iso = ISO8601DateFormatter()
+        // Enforce unique incident IDs AND unique primary Issue ownership across all reports so
+        // persisted duplicates can never silently route replies to only the first report (Q22-46).
+        let primaryIssueNumbers = reports.compactMap { $0.issue?.number }
         guard Set(reports.map(\.incident)).count == reports.count,
+              Set(primaryIssueNumbers).count == primaryIssueNumbers.count,
               reports.allSatisfy({ report in
                   guard (report.issue == nil || report.issue!.number > 0),
+                        (report.conflictingIssue == nil || report.conflictingIssue!.number > 0),
+                        (report.issue == nil || report.conflictingIssue == nil || report.issue!.number != report.conflictingIssue!.number),
                         Set(report.replies.map(\.id)).count == report.replies.count,
                         report.replies.allSatisfy({ $0.id > 0 }) else { return false }
                   // Reject malformed pagination cursors / duplicate matched Issues so automatic
@@ -864,7 +885,9 @@ struct FeedbackFollowUpState: Codable {
 
     static func load(from url: URL) throws -> Self {
         let data = try BoundedFileReader.read(url, maxBytes: Self.maxEncodedBytes)
-        let state = try JSONDecoder().decode(Self.self, from: data)
+        var state = try JSONDecoder().decode(Self.self, from: data)
+        // Normalize equal primary/conflict pairs on load before enforcing invariants (Q22-45).
+        state.normalizeEqualPrimaryAndConflict()
         try state.validateForStorage()
         return state
     }

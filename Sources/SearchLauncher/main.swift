@@ -107,8 +107,17 @@ private final class Launcher: NSObject, SearchLaunchServing {
         DirectFeedbackIssueLauncher.shared.launchWithStatus(
             requestData: data,
             opener: { url in NSWorkspace.shared.open(url) },
+            onMarkerPersistenceFinished: { persisted in
+                if !persisted {
+                    os_log("Direct feedback reply-tracking marker could not be persisted; retained for retry",
+                        log: OSLog(subsystem: "com.markdownquicklook.app", category: "SearchLauncher"),
+                        type: .error)
+                }
+            },
             reply: { status in reply(status.rawValue) }
         )
+        // opportunistically drain any previously failed tracking registrations without relaunching GitHub (Q22-38).
+        DirectFeedbackIssueLauncher.shared.retryPendingRegistrations()
     }
     private func deliverFeedbackRequest(_ request: IncidentFeedbackRequest, cleanupTransferToken: UUID?, reply: @escaping (Bool) -> Void) {
         let handoffToken: UUID

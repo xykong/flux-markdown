@@ -30,3 +30,148 @@ enum QuickLookShortcutIdentity {
             && evidence.expectedExecutable
     }
 }
+
+/// Pure, testable BFS scan evaluator for `ShortcutProbe` so partial scans (node cap, depth cap,
+/// deadline exhaustion, AX read errors, or mid-scan Finder/window focus shifts) return
+/// `inconclusive-scan` instead of overstating a verified unique target (Q22-53).
+enum QuickLookShortcutProbeScanner {
+    struct NodeResult {
+        var role: String = ""
+        var identifier: String = ""
+        var hasPressAction: Bool = false
+        var pid: pid_t? = nil
+        var children: [Int] = []
+        var axErrorOccurred: Bool = false
+    }
+
+    struct ScanReport: Equatable {
+        let visitedNodes: Int
+        let candidateCount: Int
+        let hostOwnedCandidateCount: Int
+        let authenticatedCandidateCount: Int
+        let incompleteScan: Bool
+        let truncatedByNodeCap: Bool
+        let truncatedByDepthCap: Bool
+        let truncatedByDeadline: Bool
+        let axErrorCount: Int
+        let focusChanged: Bool
+        let status: String
+        let exitCode: Int32
+    }
+
+    static func scan(
+        rootID: Int,
+        maxNodes: Int = 256,
+        maxDepth: Int = 10,
+        finderPID: pid_t,
+        permissionGranted: Bool,
+        isDeadlineExceeded: () -> Bool,
+        isFocusUnchanged: () -> Bool,
+        inspectNode: (Int) -> NodeResult,
+        authenticatePID: (pid_t) -> (valid: Bool, identifier: String, expected: Bool)
+    ) -> ScanReport {
+        var queue: [(id: Int, depth: Int)] = [(rootID, 0)]
+        var visited = 0
+        var candidates = 0
+        var authenticated = 0
+        var hostOwned = 0
+        var truncatedByNodeCap = false
+        var truncatedByDepthCap = false
+        var truncatedByDeadline = false
+        var axErrorCount = 0
+        var focusChanged = false
+
+        while visited < queue.count {
+            if isDeadlineExceeded() {
+                truncatedByDeadline = true
+                break
+            }
+            if !isFocusUnchanged() {
+                focusChanged = true
+                break
+            }
+            if visited >= maxNodes {
+                truncatedByNodeCap = true
+                break
+            }
+            let (nodeID, depth) = queue[visited]
+            visited += 1
+
+            let info = inspectNode(nodeID)
+            if info.axErrorOccurred {
+                axErrorCount += 1
+            }
+
+            if QuickLookShortcutIdentity.viewID(from: info.identifier) != nil {
+                candidates += 1
+                if let pid = info.pid {
+                    if pid == finderPID { hostOwned += 1 }
+                    let signature = authenticatePID(pid)
+                    let evidence = QuickLookShortcutEvidence(
+                        permissionGranted: permissionGranted,
+                        finderFrontmost: true,
+                        focusedWindow: true,
+                        identifier: info.identifier,
+                        buttonRole: info.role == "AXButton",
+                        pressAction: info.hasPressAction,
+                        extensionSignatureValid: signature.valid,
+                        extensionIdentifier: signature.identifier,
+                        expectedExecutable: signature.expected
+                    )
+                    if QuickLookShortcutIdentity.isEligible(evidence) {
+                        authenticated += 1
+                    }
+                } else {
+                    axErrorCount += 1
+                }
+            }
+
+            if !info.children.isEmpty {
+                if depth >= maxDepth {
+                    truncatedByDepthCap = true
+                } else {
+                    let remainingCapacity = max(0, maxNodes - queue.count)
+                    if info.children.count > remainingCapacity {
+                        truncatedByNodeCap = true
+                    }
+                    if remainingCapacity > 0 {
+                        queue.append(contentsOf: info.children.prefix(remainingCapacity).map { ($0, depth + 1) })
+                    }
+                }
+            }
+        }
+
+        if !focusChanged && !isFocusUnchanged() {
+            focusChanged = true
+        }
+
+        let incomplete = truncatedByNodeCap || truncatedByDepthCap || truncatedByDeadline
+        let status: String
+        let exitCode: Int32
+        if incomplete || axErrorCount > 0 || focusChanged {
+            status = "inconclusive-scan"
+            exitCode = 5
+        } else if authenticated == 1 {
+            status = "verified-target"
+            exitCode = 0
+        } else {
+            status = "target-not-verified"
+            exitCode = 4
+        }
+
+        return ScanReport(
+            visitedNodes: visited,
+            candidateCount: candidates,
+            hostOwnedCandidateCount: hostOwned,
+            authenticatedCandidateCount: authenticated,
+            incompleteScan: incomplete,
+            truncatedByNodeCap: truncatedByNodeCap,
+            truncatedByDepthCap: truncatedByDepthCap,
+            truncatedByDeadline: truncatedByDeadline,
+            axErrorCount: axErrorCount,
+            focusChanged: focusChanged,
+            status: status,
+            exitCode: exitCode
+        )
+    }
+}

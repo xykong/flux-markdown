@@ -719,19 +719,20 @@ final class ErrorIncidentStore {
     var incidents: [ErrorIncident] { lock.lock(); defer { lock.unlock() }; return values }
 
     private static func loadHistory(from fileURL: URL) -> HistoryLoadOutcome {
-        var st = stat()
-        let exists = fileURL.withUnsafeFileSystemRepresentation { path -> Bool in
-            guard let path else { return false }
-            return lstat(path, &st) == 0
-        }
-        if !exists {
-            return errno == ENOENT ? .absent : .unreadableOrInvalid
-        }
-        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_size <= 65536 else {
+        // Open ONCE via BoundedFileReader enforcing O_NOFOLLOW, regular-file check, and byte cap on
+        // the single open descriptor so concurrent replacement/growth cannot bypass the limit (Q22-48).
+        let data: Data
+        do {
+            data = try BoundedFileReader.read(fileURL, maxBytes: 65536, rejectSymlink: true)
+        } catch {
+            let ns = error as NSError
+            if (ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.fileReadNoSuchFile.rawValue)
+                || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT)) {
+                return .absent
+            }
             return .unreadableOrInvalid
         }
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([ErrorIncident].self, from: data),
+        guard let decoded = try? JSONDecoder().decode([ErrorIncident].self, from: data),
               decoded.count <= 100,
               decoded.allSatisfy(\.isValid) else {
             return .unreadableOrInvalid
@@ -1050,10 +1051,24 @@ struct IncidentFeedbackRequest: Codable {
     var operationID: UUID?
     /// Whether the user has reply tracking enabled when launching a direct GitHub issue form (Q16-11).
     var trackReplies: Bool?
+    /// Optional validated sample provenance metadata carried by sample-only `materialReview` handoffs
+    /// without including full document bytes or filesystem paths (Q22-42).
+    var sourceFormat: FeedbackDocumentFormat?
+    var windowScope: FeedbackPreviewWindowScope?
+    var startLineOffset: Int?
+    var startLineUnknown: Bool?
     static func decode(_ data: Data) -> IncidentFeedbackRequest? {
         guard data.count <= 16384, let request = try? JSONDecoder().decode(Self.self, from: data),
               request.incident.isValid, request.notes.utf8.count <= 8000,
               (request.sample?.utf8.count ?? 0) <= 6000, request.sample == nil || request.materialReview == true else { return nil }
+        if let offset = request.startLineOffset, (offset < 0 || offset > 100_000_000) {
+            return nil
+        }
+        let hasSampleMeta = request.sourceFormat != nil || request.windowScope != nil
+            || request.startLineOffset != nil || request.startLineUnknown != nil
+        if hasSampleMeta && request.materialReview != true {
+            return nil
+        }
         return request
     }
     var hostURL: URL? {
@@ -1068,6 +1083,9 @@ enum BrokerLaunchStatus: Int {
     case failed = 0
     case confirmed = 1
     case unconfirmed = 2
+    /// Browser launched successfully, but reply-tracking registration failed or saturated and is
+    /// retained for independent retry without re-launching GitHub (Q22-38).
+    case confirmedTrackingPending = 3
 }
 
 /// Coalesces in-flight and recently succeeded broker handoffs keyed by `operationID` so an XPC
@@ -1195,10 +1213,13 @@ final class FeedbackHandoffBrokerCoordinator {
                     waiter(status)
                 }
             case .unconfirmedExpired(let expiredAttemptID, _) where expiredAttemptID == attemptID:
-                // Late settlement for an already-retired attempt: promote only on confirmed success
-                // without disturbing any newer attempt or re-invoking already-settled waiters (Q17-11).
+                // Late settlement for an already-retired attempt: promote on confirmed success, or
+                // REMOVE the expired entry on a definitive failure so an immediate retry can launch
+                // instead of being blocked on `.unconfirmed` for up to 5 minutes (Q17-11, Q22-37).
                 if ok {
                     self.states[operationID] = .succeeded(Date())
+                } else {
+                    self.states.removeValue(forKey: operationID)
                 }
                 self.pruneExpiredLocked(now: Date())
                 self.lock.unlock()
@@ -1250,10 +1271,19 @@ final class FeedbackHandoffBrokerCoordinator {
     }
 }
 
-/// Shared broker operation for direct prefilled GitHub feedback forms (Q17-12, Q17-15):
+/// Independent tracking outcome for direct GitHub feedback launches (Q22-38).
+enum DirectFeedbackTrackingOutcome: Equatable {
+    case notRequested
+    case pending
+    case persisted
+    case failed
+}
+
+/// Shared broker operation for direct prefilled GitHub feedback forms (Q17-12, Q17-15, Q22-38):
 /// keeps ONLY workspace URL opening on the main queue, moves optional ID-only tracking marker
 /// persistence onto a dedicated bounded I/O queue so holding `transfer.lock` never stalls unrelated
-/// broker launches (e.g. Find), and persists a marker ONLY when `opened == true && trackReplies != false`.
+/// broker launches (e.g. Find), tracks launch and registration independently, and retains failed
+/// or queue-saturated registrations for idempotent retry without re-launching GitHub.
 final class DirectFeedbackIssueLauncher {
     static let shared = DirectFeedbackIssueLauncher()
     private let registrationIOQueue: DispatchQueue
@@ -1262,6 +1292,10 @@ final class DirectFeedbackIssueLauncher {
     private let pendingLock = NSLock()
     private var pendingRegistrationCount = 0
     private let maxPendingRegistrations: Int
+    private var trackingStates: [UUID: DirectFeedbackTrackingOutcome] = [:]
+    private var trackingStateOrder: [UUID] = []
+    private var failedRegistrations: [UUID: PendingDirectFeedbackRegistration] = [:]
+    private var failedRegistrationOrder: [UUID] = []
 
     init(
         coordinator: FeedbackHandoffBrokerCoordinator = .shared,
@@ -1273,6 +1307,78 @@ final class DirectFeedbackIssueLauncher {
         self.registrationIOQueue = registrationIOQueue
         self.openerQueue = openerQueue
         self.maxPendingRegistrations = max(1, maxPendingRegistrations)
+    }
+
+    func trackingState(for incidentID: UUID) -> DirectFeedbackTrackingOutcome? {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return trackingStates[incidentID]
+    }
+
+    var pendingFailedRegistrationCount: Int {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return failedRegistrations.count
+    }
+
+    private func recordTrackingStateLocked(_ state: DirectFeedbackTrackingOutcome, for incidentID: UUID) {
+        if trackingStates[incidentID] == nil {
+            trackingStateOrder.append(incidentID)
+            if trackingStateOrder.count > 128 {
+                let evicted = trackingStateOrder.removeFirst()
+                trackingStates.removeValue(forKey: evicted)
+            }
+        }
+        trackingStates[incidentID] = state
+    }
+
+    private func recordFailedRegistrationLocked(_ reg: PendingDirectFeedbackRegistration) {
+        if failedRegistrations[reg.incidentID] == nil {
+            failedRegistrationOrder.append(reg.incidentID)
+            if failedRegistrationOrder.count > 64 {
+                let evicted = failedRegistrationOrder.removeFirst()
+                failedRegistrations.removeValue(forKey: evicted)
+            }
+        }
+        failedRegistrations[reg.incidentID] = reg
+        recordTrackingStateLocked(.failed, for: reg.incidentID)
+    }
+
+    /// Idempotently retries any previously failed or queue-saturated tracking registrations on
+    /// `registrationIOQueue` WITHOUT opening GitHub again (Q22-38).
+    func retryPendingRegistrations(
+        persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool = { reg in
+            (try? reg.persist()) != nil
+        },
+        completion: ((_ persistedCount: Int, _ remainingFailedCount: Int) -> Void)? = nil
+    ) {
+        let snapshot: [PendingDirectFeedbackRegistration] = {
+            pendingLock.lock()
+            defer { pendingLock.unlock() }
+            return failedRegistrationOrder.compactMap { failedRegistrations[$0] }
+        }()
+        guard !snapshot.isEmpty else {
+            completion?(0, 0)
+            return
+        }
+        registrationIOQueue.async { [weak self] in
+            guard let self else { completion?(0, snapshot.count); return }
+            var persistedCount = 0
+            for reg in snapshot {
+                if persistMarker(reg) {
+                    persistedCount += 1
+                    self.pendingLock.lock()
+                    self.failedRegistrations.removeValue(forKey: reg.incidentID)
+                    self.failedRegistrationOrder.removeAll { $0 == reg.incidentID }
+                    self.recordTrackingStateLocked(.persisted, for: reg.incidentID)
+                    self.pendingLock.unlock()
+                }
+            }
+            self.pendingLock.lock()
+            let remaining = self.failedRegistrations.count
+            self.pendingLock.unlock()
+            completion?(persistedCount, remaining)
+        }
     }
 
     func launch(
@@ -1290,12 +1396,13 @@ final class DirectFeedbackIssueLauncher {
             persistMarker: persistMarker,
             onMarkerPersistenceFinished: onMarkerPersistenceFinished
         ) { status in
-            reply(status == .confirmed)
+            reply(status == .confirmed || status == .confirmedTrackingPending)
         }
     }
 
     /// Launches a direct prefilled GitHub feedback URL while preserving three-state broker
-    /// delivery confirmation (`.confirmed` / `.unconfirmed` / `.failed`) across retries (Q19-04).
+    /// delivery confirmation (`.confirmed` / `.unconfirmed` / `.failed`) across retries (Q19-04)
+    /// and tracking marker persistence as an independent retryable outcome (Q22-38).
     func launchWithStatus(
         requestData: Data,
         opener: @escaping (URL) -> Bool,
@@ -1321,34 +1428,60 @@ final class DirectFeedbackIssueLauncher {
         let shouldTrack = request.trackReplies != false
         let incidentID = request.incident.id
         let incidentDate = request.incident.date
-        coordinator.dispatchWithStatus(operationID: request.operationID, reply: reply) { [weak self, registrationIOQueue, openerQueue] settle in
+        var saturatedAtDispatch = false
+        let statusReply: (BrokerLaunchStatus) -> Void = { status in
+            if status == .confirmed && saturatedAtDispatch {
+                reply(.confirmedTrackingPending)
+            } else {
+                reply(status)
+            }
+        }
+        coordinator.dispatchWithStatus(operationID: request.operationID, reply: statusReply) { [weak self, registrationIOQueue, openerQueue] settle in
             openerQueue.async {
                 let opened = opener(githubURL)
-                if opened && shouldTrack, let self {
-                    // Persist tracking registration asynchronously on a bounded I/O queue so browser
-                    // confirmation and unrelated Search launches never wait on transfer.lock (Q17-12).
-                    let accepted: Bool = {
+                if opened, let self {
+                    if !shouldTrack {
                         self.pendingLock.lock()
-                        defer { self.pendingLock.unlock() }
-                        guard self.pendingRegistrationCount < self.maxPendingRegistrations else { return false }
-                        self.pendingRegistrationCount += 1
-                        return true
-                    }()
-                    if accepted {
+                        self.recordTrackingStateLocked(.notRequested, for: incidentID)
+                        self.pendingLock.unlock()
+                    } else {
                         let registration = PendingDirectFeedbackRegistration(
                             incidentID: incidentID,
                             date: incidentDate,
                             createdAt: Date()
                         )
-                        registrationIOQueue.async {
-                            let persisted = persistMarker(registration)
+                        // Persist tracking registration asynchronously on a bounded I/O queue so browser
+                        // confirmation and unrelated Search launches never wait on transfer.lock (Q17-12).
+                        let accepted: Bool = {
                             self.pendingLock.lock()
-                            self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
-                            self.pendingLock.unlock()
-                            onMarkerPersistenceFinished?(persisted)
+                            defer { self.pendingLock.unlock() }
+                            guard self.pendingRegistrationCount < self.maxPendingRegistrations else {
+                                self.recordFailedRegistrationLocked(registration)
+                                return false
+                            }
+                            self.pendingRegistrationCount += 1
+                            self.recordTrackingStateLocked(.pending, for: incidentID)
+                            return true
+                        }()
+                        if accepted {
+                            registrationIOQueue.async {
+                                let persisted = persistMarker(registration)
+                                self.pendingLock.lock()
+                                self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                                if persisted {
+                                    self.failedRegistrations.removeValue(forKey: incidentID)
+                                    self.failedRegistrationOrder.removeAll { $0 == incidentID }
+                                    self.recordTrackingStateLocked(.persisted, for: incidentID)
+                                } else {
+                                    self.recordFailedRegistrationLocked(registration)
+                                }
+                                self.pendingLock.unlock()
+                                onMarkerPersistenceFinished?(persisted)
+                            }
+                        } else {
+                            saturatedAtDispatch = true
+                            onMarkerPersistenceFinished?(false)
                         }
-                    } else {
-                        onMarkerPersistenceFinished?(false)
                     }
                 }
                 settle(opened)
@@ -1579,8 +1712,12 @@ struct IncidentDocumentTransfer: Codable {
         }
     }
 
+    /// Optional test seam injecting `unlink` failure during single-use transfer claim (Q22-36).
+    static var unlinkFileForTesting: ((String) -> Int32)?
+
     /// Opens a private regular file under the directory lock, validates owner/mode/TTL via `fstat`,
-    /// unlinks the directory entry immediately while holding the open descriptor, and returns the
+    /// unlinks the directory entry immediately while holding the open descriptor (failing closed if
+    /// `unlink` does not succeed so tokens are strictly single-use; Q22-36), and returns the
     /// owned descriptor and stat so no concurrent sweep can delete a live claimed transfer.
     fileprivate static func openAndUnlinkPrivateFileLocked(
         _ file: URL,
@@ -1600,11 +1737,20 @@ struct IncidentDocumentTransfer: Codable {
             Darwin.close(fd)
             throw CocoaError(.fileReadNoPermission)
         }
-        // Unlink under the lock before releasing it so this token is strictly single-use and
-        // immune to concurrent sweeps regardless of how long reading/decoding takes.
-        _ = file.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else { return -1 }
-            return Darwin.unlink(path)
+        // Require successful atomic removal under the directory lock BEFORE returning the claimed
+        // descriptor so a failed unlink can never leave a reusable transfer token behind (Q22-36).
+        let unlinkRC: Int32
+        if let testUnlink = unlinkFileForTesting {
+            unlinkRC = testUnlink(file.path)
+        } else {
+            unlinkRC = file.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { errno = EINVAL; return -1 }
+                return Darwin.unlink(path)
+            }
+        }
+        guard unlinkRC == 0 else {
+            Darwin.close(fd)
+            throw CocoaError(.fileWriteNoPermission)
         }
         let mtime = Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0)
         guard mtime > now.addingTimeInterval(-maxAge) else {

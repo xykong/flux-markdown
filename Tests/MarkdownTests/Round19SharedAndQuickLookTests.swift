@@ -363,6 +363,7 @@ final class Round19SharedAndQuickLookTests: XCTestCase {
                 let mapped: SearchLaunchOutcome
                 switch status {
                 case .confirmed: mapped = .confirmed
+                case .confirmedTrackingPending: mapped = .confirmedTrackingPending
                 case .unconfirmed: mapped = .unconfirmedTimeout
                 case .failed: mapped = .failed
                 }

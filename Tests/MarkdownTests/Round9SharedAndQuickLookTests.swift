@@ -924,6 +924,8 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
             handler.webView(webView, stop: taskStopOnResponse)
         }
         handler.webView(webView, start: taskStopOnResponse)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { taskStopOnResponse.responseCount == 1 })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(taskStopOnResponse.responseCount, 1)
         XCTAssertEqual(taskStopOnResponse.dataCount, 0)
         XCTAssertEqual(taskStopOnResponse.finishCount, 0)
@@ -933,6 +935,8 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
             handler.webView(webView, stop: taskStopOnData)
         }
         handler.webView(webView, start: taskStopOnData)
+        XCTAssertTrue(waitUntil(timeout: 2.0) { taskStopOnData.dataCount == 1 })
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         XCTAssertEqual(taskStopOnData.responseCount, 1)
         XCTAssertEqual(taskStopOnData.dataCount, 1)
         XCTAssertEqual(taskStopOnData.finishCount, 0)

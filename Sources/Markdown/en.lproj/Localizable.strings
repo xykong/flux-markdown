@@ -785,3 +785,8 @@
 "A saved draft on disk differs from your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "A saved draft on disk differs from your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version.";
 "%d saved draft versions exist on disk alongside your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version." = "%d saved draft versions exist on disk alongside your unsaved edits in this window. Choose Resolve Drafts… to keep both or select a version.";
 "%d saved draft versions exist on disk. Choose Resolve Drafts… to keep both or select a version." = "%d saved draft versions exist on disk. Choose Resolve Drafts… to keep both or select a version.";
+
+/* Round 22 shared feedback & recovery */
+"The original document excerpt is no longer retained after many errors. The original error details were preserved." = "The original document excerpt is no longer retained after many errors. The original error details were preserved.";
+"GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report.";
+"The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it.";

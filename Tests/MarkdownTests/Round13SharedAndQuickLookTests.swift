@@ -1008,10 +1008,10 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
         _ = prefs.observePreferenceChanges()
         XCTAssertEqual(store.diskReloadCountForTesting, 1, "observePreferenceChanges must not re-parse malformed plist per key")
 
-        // One RenderingPreferences snapshot MUST perform AT MOST 1 disk read and retain last good values!
+        // Unchanged malformed plist revision must NOT be re-parsed again and must retain last good values (Q13-18, Q22-15)!
         store.resetDiskReloadCountForTesting()
         let renderPrefs = WebRendererHost.RenderingPreferences(from: prefs)
-        XCTAssertEqual(store.diskReloadCountForTesting, 1, "RenderingPreferences(from:) must snapshot once")
+        XCTAssertEqual(store.diskReloadCountForTesting, 0, "Unchanged malformed plist fingerprint must not be re-parsed again (Q22-15)")
         XCTAssertEqual(renderPrefs.fontSize, 18.0)
         XCTAssertEqual(renderPrefs.uiLanguage, "de")
 

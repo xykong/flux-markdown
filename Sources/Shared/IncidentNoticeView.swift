@@ -284,7 +284,9 @@ final class IncidentNotice: NSView {
             contentStack.topAnchor.constraint(equalTo: flippedDocumentView.topAnchor, constant: 12),
             contentStack.bottomAnchor.constraint(equalTo: flippedDocumentView.bottomAnchor, constant: -12),
         ])
-        refreshLocalization(applyLayoutDirection: false)
+        // Always apply the active localization layout direction at construction so newly created
+        // notices match an in-process language override (e.g. English -> Arabic; Q22-55).
+        refreshLocalization(applyLayoutDirection: true)
     }
 
     /// Re-resolves all localized text, tooltips, accessibility help, menu items, and layout direction
@@ -447,7 +449,12 @@ final class IncidentNotice: NSView {
     }
     static var saveReportDestinationProvider: (() -> URL?)?
     static var saveReportFileWriterForTesting: ((String, URL) throws -> Void)?
+    static var beforeSaveReportWriteHookForTesting: ((URL) -> Void)?
     static var saveReportPublicationQueue: DestinationPublicationQueue = .shared
+    /// Optional testing hook overriding Finder reveal inspection for document handoff failures (Q22-35).
+    static var revealInspectorForTesting: ((URL) -> DocumentFinderReveal.Inspection)?
+    static var revealActivateViewerForTesting: (([URL]) -> Void)?
+    static var revealOpenFolderForTesting: ((URL) -> Bool)?
 
     static func presentDetachedSaveReportFailure(
         draft: IncidentDraft,
@@ -474,21 +481,32 @@ final class IncidentNotice: NSView {
                 chosenURL = panel.runModal() == .OK ? panel.url : nil
             }
             guard let retryDest = chosenURL else { return }
-            let writer = fileWriter ?? saveReportFileWriterForTesting ?? { report, url in
-                try PrivateFileWriter.writeAtomic(Data(report.utf8), to: url)
-            }
-            let ticket = publicationQueue.reserveTicket()
-            publicationQueue.enqueueConfirmedWriteWithOutcome(ticket: ticket, to: retryDest) { isSuperseded, done in
+            let customWriter = fileWriter ?? saveReportFileWriterForTesting
+            let beforeHook = beforeSaveReportWriteHookForTesting
+            let ticket = publicationQueue.reserveTicket(for: retryDest)
+            publicationQueue.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: retryDest) { isSuperseded, expectation, selfPubRev, done in
                 guard !isSuperseded() else {
-                    done(.superseded)
+                    done(.superseded, nil)
                     return
                 }
-                let result = Result { try writer(reportText, retryDest) }
+                let result = Result<BoundedFileReader.FileRevisionSnapshot?, Error> {
+                    if let customWriter {
+                        try customWriter(reportText, retryDest)
+                        return PrivateFileWriter.lstatRevision(at: retryDest)
+                    }
+                    beforeHook?(retryDest)
+                    return try PrivateFileWriter.writeAtomicWithExpectation(
+                        Data(reportText.utf8),
+                        to: retryDest,
+                        expectation: expectation,
+                        selfPublishedRevision: selfPubRev
+                    )
+                }
                 switch result {
-                case .success:
-                    done(.succeeded)
+                case .success(let rev):
+                    done(.succeeded, rev)
                 case .failure(let retryError):
-                    done(.failed)
+                    done(.failed, nil)
                     DispatchQueue.main.async {
                         presentDetachedSaveReportFailure(
                             draft: draft,
@@ -589,79 +607,113 @@ final class IncidentNotice: NSView {
                     textView.string = reportText
                     scroll.documentView = textView
                     scroll.heightAnchor.constraint(equalToConstant: 84).isActive = true
+                    let direction: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+                    scroll.userInterfaceLayoutDirection = direction
+                    textView.userInterfaceLayoutDirection = direction
                     stack.addArrangedSubview(scroll)
                     scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                     selectableBox = scroll
                     selectableTextView = textView
 
+                    // In the sandboxed Quick Look extension (which holds read-only user-selected
+                    // file access and cannot write arbitrary folders; Q22-41), route saving through
+                    // the host app rather than assuming undeclared extension write access, unless a
+                    // test destination provider is injected.
+                    let canSaveDirectly = !ErrorFeedback.isQuickLookProcess || saveReportDestinationProvider != nil
                     if saveButton == nil {
-                        let btn = ErrorActionButton(title: ErrorFeedback.text("Save Report…")) {
-                            // Evaluate the latest draft.finalReportText lazily at Save activation so removed notes
-                            // or excluded diagnostics are never written from a stale first copy attempt (H10, H5-11).
-                            let latestReport = draft.finalReportText
-                            selectableTextView?.string = latestReport
-                            let destination: URL?
-                            if let provider = saveReportDestinationProvider {
-                                destination = provider()
-                            } else {
-                                let panel = NSSavePanel()
-                                panel.nameFieldStringValue = "FluxMarkdown-Report.txt"
-                                destination = panel.runModal() == .OK ? panel.url : nil
-                            }
-                            if let destination, let activeNotice = mountedNotice {
-                                activeNotice.saveReportAttemptID &+= 1
-                                let attemptID = activeNotice.saveReportAttemptID
-                                let writer = saveReportFileWriterForTesting ?? { report, url in
-                                    try PrivateFileWriter.writeAtomic(Data(report.utf8), to: url)
+                        let btn: ErrorActionButton
+                        if canSaveDirectly {
+                            btn = ErrorActionButton(title: ErrorFeedback.text("Save Report…")) {
+                                // Evaluate the latest draft.finalReportText lazily at Save activation so removed notes
+                                // or excluded diagnostics are never written from a stale first copy attempt (H10, H5-11).
+                                let latestReport = draft.finalReportText
+                                let writtenBytes = Data(latestReport.utf8)
+                                selectableTextView?.string = latestReport
+                                let destination: URL?
+                                if let provider = saveReportDestinationProvider {
+                                    destination = provider()
+                                } else {
+                                    let panel = NSSavePanel()
+                                    panel.nameFieldStringValue = "FluxMarkdown-Report.txt"
+                                    destination = panel.runModal() == .OK ? panel.url : nil
                                 }
-                                let pubQueue = saveReportPublicationQueue
-                                let destProvider = saveReportDestinationProvider
-                                let ticket = pubQueue.reserveTicket()
-                                pubQueue.enqueueConfirmedWriteWithOutcome(ticket: ticket, to: destination) { [weak mountedNotice, weak status] isSuperseded, done in
-                                    guard !isSuperseded() else {
-                                        done(.superseded)
-                                        return
-                                    }
-                                    let writeResult = Result { try writer(latestReport, destination) }
-                                    switch writeResult {
-                                    case .success:
-                                        done(.succeeded)
-                                    case .failure:
-                                        done(.failed)
-                                    }
-                                    DispatchQueue.main.async {
-                                        let noticeActiveForAttempt = mountedNotice != nil
-                                            && mountedNotice?.superview != nil
-                                            && mountedNotice?.draft === draft
-                                            && mountedNotice?.saveReportAttemptID == attemptID
-                                        switch writeResult {
-                                        case .success:
-                                            if noticeActiveForAttempt {
-                                                currentStatusKey = "Report saved."
-                                                status?.stringValue = ErrorFeedback.text(currentStatusKey)
+                                if let destination, let activeNotice = mountedNotice {
+                                    activeNotice.saveReportAttemptID &+= 1
+                                    let attemptID = activeNotice.saveReportAttemptID
+                                    let customWriter = saveReportFileWriterForTesting
+                                    let beforeHook = beforeSaveReportWriteHookForTesting
+                                    let pubQueue = saveReportPublicationQueue
+                                    let destProvider = saveReportDestinationProvider
+                                    let ticket = pubQueue.reserveTicket(for: destination)
+                                    pubQueue.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: destination) { [weak mountedNotice, weak status] isSuperseded, expectation, selfPubRev, done in
+                                        guard !isSuperseded() else {
+                                            done(.superseded, nil)
+                                            return
+                                        }
+                                        let writeResult = Result<BoundedFileReader.FileRevisionSnapshot?, Error> {
+                                            if let customWriter {
+                                                try customWriter(latestReport, destination)
+                                                return PrivateFileWriter.lstatRevision(at: destination)
                                             }
-                                        case .failure(let writeError):
-                                            if noticeActiveForAttempt {
-                                                currentStatusKey = "Could not save the report."
-                                                status?.stringValue = ErrorFeedback.text(currentStatusKey)
-                                            } else {
-                                                // Confirmed report save failed after notice dismissal or after starting
-                                                // another Save to a different destination: route to recoverable Copy/Save As (Q14-11).
-                                                Self.presentDetachedSaveReportFailure(
-                                                    draft: draft,
-                                                    reportText: latestReport,
-                                                    destination: destination,
-                                                    error: writeError,
-                                                    destinationProvider: destProvider,
-                                                    fileWriter: writer,
-                                                    publicationQueue: pubQueue
-                                                )
+                                            beforeHook?(destination)
+                                            return try PrivateFileWriter.writeAtomicWithExpectation(
+                                                writtenBytes,
+                                                to: destination,
+                                                expectation: expectation,
+                                                selfPublishedRevision: selfPubRev
+                                            )
+                                        }
+                                        switch writeResult {
+                                        case .success(let rev):
+                                            done(.succeeded, rev)
+                                        case .failure:
+                                            done(.failed, nil)
+                                        }
+                                        DispatchQueue.main.async {
+                                            let noticeActiveForAttempt = mountedNotice != nil
+                                                && mountedNotice?.superview != nil
+                                                && mountedNotice?.draft === draft
+                                                && mountedNotice?.saveReportAttemptID == attemptID
+                                            switch writeResult {
+                                            case .success:
+                                                if noticeActiveForAttempt {
+                                                    // Compare exact bytes against live draft so saving an older
+                                                    // snapshot after concurrent edits is reported accurately (Q22-56).
+                                                    if Data(draft.finalReportText.utf8) == writtenBytes {
+                                                        currentStatusKey = "Report saved."
+                                                    } else {
+                                                        currentStatusKey = "Previous report snapshot saved. Current edits are not in that file."
+                                                    }
+                                                    status?.stringValue = ErrorFeedback.text(currentStatusKey)
+                                                }
+                                            case .failure(let writeError):
+                                                if noticeActiveForAttempt {
+                                                    currentStatusKey = "Could not save the report."
+                                                    status?.stringValue = ErrorFeedback.text(currentStatusKey)
+                                                } else {
+                                                    // Confirmed report save failed after notice dismissal or after starting
+                                                    // another Save to a different destination: route to recoverable Copy/Save As (Q14-11).
+                                                    Self.presentDetachedSaveReportFailure(
+                                                        draft: draft,
+                                                        reportText: latestReport,
+                                                        destination: destination,
+                                                        error: writeError,
+                                                        destinationProvider: destProvider,
+                                                        fileWriter: customWriter,
+                                                        publicationQueue: pubQueue
+                                                    )
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
+                        } else {
+                            btn = ErrorActionButton(title: ErrorFeedback.text("Review Feedback…")) {
+                                ErrorFeedback.report(draft, review: true)
+                            }
                         }
+                        btn.userInterfaceLayoutDirection = direction
                         mountedNotice?.buttonStack?.addArrangedSubview(btn)
                         saveButton = btn
                     }
@@ -671,7 +723,12 @@ final class IncidentNotice: NSView {
             }
         }, dismissesOnRecovery: false, isFallbackOverlay: true)
         mountedNotice = notice
-        notice.refreshAdditionalLocalization = { [weak status] in
+        status.userInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+        notice.refreshAdditionalLocalization = { [weak status, weak selectableBox, weak saveButton] in
+            let dir: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+            status?.userInterfaceLayoutDirection = dir
+            selectableBox?.userInterfaceLayoutDirection = dir
+            saveButton?.userInterfaceLayoutDirection = dir
             status?.stringValue = ErrorFeedback.text(currentStatusKey)
             saveButton?.title = ErrorFeedback.text("Save Report…")
         }
@@ -840,7 +897,43 @@ final class IncidentNotice: NSView {
                     ? "FluxMarkdown did not confirm opening this document in time. If the window does not appear, reveal the file in Finder to open it manually."
                     : "Could not open this document in FluxMarkdown. Reveal it in Finder to open it manually."
             recoveryTitle = PreviewLimitNotice.revealTitle
-            recovery = { NSWorkspace.shared.activateFileViewerSelecting([fileURL]) }
+            let capturedToken = Self.documentToken(for: view)
+            weak var weakView = view
+            recovery = {
+                // Use generation-bound asynchronous reveal with explicit missing-parent / copy-path /
+                // selectable-text fallback instead of fire-and-forget activateFileViewerSelecting (Q22-35).
+                let inspector = Self.revealInspectorForTesting ?? { DocumentFinderReveal.inspect($0) }
+                let activate = Self.revealActivateViewerForTesting ?? { NSWorkspace.shared.activateFileViewerSelecting($0) }
+                let openFolder = Self.revealOpenFolderForTesting ?? { NSWorkspace.shared.open($0) }
+                DocumentFinderReveal.revealAsync(fileURL, inspector: inspector, activateFileViewer: activate) { outcome in
+                    guard let hostView = weakView, Self.documentToken(for: hostView) == capturedToken else { return }
+                    guard let failure = DocumentFinderReveal.failurePresentation(
+                        for: outcome,
+                        originalURL: fileURL,
+                        openFolder: openFolder,
+                        onFolderOpenFailure: { failedURL in
+                            guard let v = weakView, Self.documentToken(for: v) == capturedToken else { return }
+                            let copyInc = ErrorFeedback.capture(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder")
+                            Self.attachCopyLinkFailure(to: v, incident: copyInc, text: failedURL.path)
+                        },
+                        onCopyFailure: { failedURL in
+                            guard let v = weakView, Self.documentToken(for: v) == capturedToken else { return }
+                            let copyInc = ErrorFeedback.capture(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder")
+                            Self.attachCopyLinkFailure(to: v, incident: copyInc, text: failedURL.path, writer: { _ in false })
+                        }
+                    ) else { return }
+                    let revealIncident = ErrorFeedback.capture(.fileRead, error: failure.error, reason: failure.reason, stage: "reveal-finder")
+                    Self.attach(
+                        to: hostView,
+                        incident: revealIncident,
+                        guidance: failure.guidance,
+                        recoveryTitle: failure.recoveryTitle,
+                        recovery: failure.recoveryAction,
+                        dismissesOnRecovery: false,
+                        preserveOtherKinds: true
+                    )
+                }
+            }
         } else {
             guidance = incident.guidance
             recoveryTitle = retryOpen != nil ? "Open in FluxMarkdown" : nil

@@ -988,12 +988,24 @@ enum ErrorFeedback {
                 request.trackReplies = track
             }
 
+            // Keep the Quick Look transport honest: `directGitHub` cannot carry uploaded attachment
+            // receipts or host-only attachment workflows (Q22-40).
+            if transport == .directGitHub && (draft.uploadedAttachment != nil || draft.uploadedAttachmentReference != nil) {
+                pending.remove(draft.incident.id)
+                draft.clearQuickLookOperationID(forSignature: opSignature)
+                notifyFailure(draft, false)
+                return
+            }
+
             let finishOutcome: (SearchLaunchOutcome) -> Void = { outcome in
                 pending.remove(draft.incident.id)
                 switch outcome {
                 case .confirmed:
                     draft.clearQuickLookOperationID(forSignature: opSignature)
                     windows[draft.incident.id]?.updateStatus(failed: false)
+                case .confirmedTrackingPending:
+                    draft.clearQuickLookOperationID(forSignature: opSignature)
+                    windows[draft.incident.id]?.updateStatus(failed: false, trackingPending: true)
                 case .failed:
                     draft.clearQuickLookOperationID(forSignature: opSignature)
                     notifyFailure(draft, false)
@@ -1056,7 +1068,10 @@ enum ErrorFeedback {
                 customDiagnostics: launchPayload.customDiagnostics
             ))
             // Keep the same draft reachable even if the browser later fails to load/sign in.
+            // Release the in-flight entry BEFORE invoking a definite failure callback so an
+            // immediate retry is never discarded; keep the 1s debounce strictly for confirmed launches (Q22-39).
             if !opened {
+                pending.remove(draft.incident.id)
                 notifyFailure(draft, false)
             } else {
                 // Register for follow-up Issue discovery only after the browser handoff actually succeeded.
@@ -1071,8 +1086,8 @@ enum ErrorFeedback {
                         await FeedbackAttachmentCoordinator.shared.markOpened(incident: incidentID, expectedKey: expectedKey)
                     }
                 }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pending.remove(draft.incident.id) }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pending.remove(draft.incident.id) }
         }
     }
 
@@ -1198,8 +1213,20 @@ enum ErrorFeedback {
                         receivedHandoffByOperationID[opID] = (incidentID: draft.incident.id, receivedAt: Date())
                     }
                     if request.materialReview == true {
+                        // Carry validated optional source format, preview window scope, and line certainty
+                        // in sample-only transfers while keeping document bytes and paths excluded (Q22-42).
                         if draft.materialContext == nil {
-                            draft.materialContext = FeedbackMaterialContext(document: nil, sample: request.sample, originalURL: nil, provenance: "user-reviewed-fragment", mode: "sample")
+                            draft.materialContext = FeedbackMaterialContext(
+                                document: nil,
+                                sample: request.sample,
+                                originalURL: nil,
+                                provenance: "user-reviewed-fragment",
+                                startLineOffset: request.startLineOffset ?? 0,
+                                mode: "sample",
+                                sourceFormat: request.sourceFormat ?? .markdown,
+                                windowScope: request.windowScope ?? .full,
+                                startLineUnknown: request.startLineUnknown ?? false
+                            )
                         }
                         materialPresenter?(draft)
                         return
@@ -1227,7 +1254,17 @@ enum ErrorFeedback {
         draft.notes = request.notes
         draft.includeDocument = false
         if request.materialReview == true {
-            draft.materialContext = FeedbackMaterialContext(document: nil, sample: request.sample, originalURL: nil, provenance: "user-reviewed-fragment", mode: "sample")
+            draft.materialContext = FeedbackMaterialContext(
+                document: nil,
+                sample: request.sample,
+                originalURL: nil,
+                provenance: "user-reviewed-fragment",
+                startLineOffset: request.startLineOffset ?? 0,
+                mode: "sample",
+                sourceFormat: request.sourceFormat ?? .markdown,
+                windowScope: request.windowScope ?? .full,
+                startLineUnknown: request.startLineUnknown ?? false
+            )
             materialPresenter?(draft)
             return true
         }
@@ -1273,6 +1310,12 @@ enum ErrorFeedback {
         let opSig = "hostMaterials|rev:\(draft.materialRevision)|notes:\(draft.notes)|sample:\(draft.materialContext?.sample ?? "")"
         var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: draft.notes)
         request.materialReview = true; request.sample = draft.materialContext?.sample
+        if let ctx = draft.materialContext {
+            request.sourceFormat = ctx.sourceFormat
+            request.windowScope = ctx.windowScope
+            request.startLineOffset = ctx.startLineOffset
+            request.startLineUnknown = ctx.startLineUnknown
+        }
         request.operationID = draft.quickLookOperationID(forSignature: opSig)
         guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
             showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed))
@@ -1423,9 +1466,13 @@ final class RendererErrorRegistry {
     /// staying unchanged across same-file staged reloads (`commitStagedDocument`) so accepted
     /// in-flight feedback handoffs keep their recovery UI on same-file refreshes (Q15-10).
     private(set) var documentEpoch: UInt64 = 0
+    private struct EvictedIncidentRecord {
+        let incident: ErrorIncident
+        let contextExpired: Bool
+    }
     private var incidents: [String: ErrorIncident] = [:]
     private var rendererOrder: [String] = []
-    private var evictedKinds: [String: FailureKind] = [:]
+    private var evictedIncidents: [String: EvictedIncidentRecord] = [:]
     private var evictedOrder: [String] = []
     var sourceContext: (() -> (String, URL?)?)?
     var sourceLineOffset: (() -> Int)?
@@ -1460,7 +1507,7 @@ final class RendererErrorRegistry {
         stagedCaptureSettingsOverrides = nil
         incidents.removeAll()
         rendererOrder.removeAll()
-        evictedKinds.removeAll()
+        evictedIncidents.removeAll()
         evictedOrder.removeAll()
         contexts.removeAll()
         sourceContext = nil
@@ -1538,7 +1585,7 @@ final class RendererErrorRegistry {
         scope = staged
         incidents.removeAll()
         rendererOrder.removeAll()
-        evictedKinds.removeAll()
+        evictedIncidents.removeAll()
         evictedOrder.removeAll()
         contexts.removeAll()
         sourceContext = stagedSourceContext
@@ -1613,15 +1660,18 @@ final class RendererErrorRegistry {
     private func recordRendererIncident(id: String, kind: FailureKind, reason: IncidentReason?, lineStart: Int?, lineEnd: Int?) -> ErrorIncident {
         while rendererOrder.count >= 100 {
             let oldest = rendererOrder.removeFirst()
+            let hadContext = (contexts.removeValue(forKey: oldest) != nil)
             if let old = incidents.removeValue(forKey: oldest) {
-                evictedKinds[oldest] = old.kind
+                // Retain the exact frozen ErrorIncident metadata (original ID, date, reason, settings)
+                // on eviction while flagging that optional excerpt context expired so later inspection
+                // never substitutes a brand-new identity or newer settings/content (Q22-47).
+                evictedIncidents[oldest] = EvictedIncidentRecord(incident: old, contextExpired: hadContext)
                 evictedOrder.append(oldest)
                 if evictedOrder.count > 1000 {
                     let drop = evictedOrder.removeFirst()
-                    evictedKinds.removeValue(forKey: drop)
+                    evictedIncidents.removeValue(forKey: drop)
                 }
             }
-            contexts.removeValue(forKey: oldest)
         }
         let incident = ErrorFeedback.capture(
             kind,
@@ -1681,10 +1731,11 @@ final class RendererErrorRegistry {
         if let incident = incidents[id], incident.kind == kind {
             return (incident, action)
         }
-        // If a previously registered control was evicted under Follow/100+ errors, reconstruct a bounded fallback incident on activation.
-        if action != "record", evictedKinds[id] == kind {
-            let fallback = recordRendererIncident(id: id, kind: kind, reason: reason, lineStart: lineStart, lineEnd: lineEnd)
-            return (fallback, action)
+        // If a previously registered control was evicted under Follow/100+ errors, return the
+        // preserved immutable incident metadata rather than fabricating a new incident or
+        // recapturing current settings/source (Q22-47).
+        if action != "record", let evicted = evictedIncidents[id], evicted.incident.kind == kind {
+            return (evicted.incident, action)
         }
         return nil
     }
@@ -1709,7 +1760,13 @@ final class RendererErrorRegistry {
             return false
         }
         let draft = IncidentDraft(event.incident)
-        if let id = body["id"] as? String { draft.materialContext = contexts[id] }
+        if let id = body["id"] as? String {
+            if let ctx = contexts[id] {
+                draft.materialContext = ctx
+            } else if let evicted = evictedIncidents[id], evicted.contextExpired {
+                draft.handoffMaterialUnavailableNotice = ErrorFeedback.text("The original document excerpt is no longer retained after many errors. The original error details were preserved.")
+            }
+        }
         if event.action == "report" { ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailureHandled) }
         if event.action == "inspect" { ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailureHandled) }
         if event.action == "materials" { ErrorFeedback.prepareMaterials(draft) }

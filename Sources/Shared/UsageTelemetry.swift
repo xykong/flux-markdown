@@ -112,24 +112,58 @@ final class UsageTelemetry {
         session.invalidateAndCancel()
     }
 
-    private func fileStat(_ file: URL) -> (exists: Bool, sec: Int, nsec: Int, size: Int64, inode: UInt64) {
-        var st = stat()
-        let ok = file.withUnsafeFileSystemRepresentation { path -> Bool in
-            guard let path else { return false }
-            return stat(path, &st) == 0
+    /// Distinguishes confirmed presence, confirmed ENOENT absence, and transient/permission I/O failure
+    /// so a failed counter lookup can never recreate enabled telemetry over an opted-out file (Q22-51).
+    enum CounterStatOutcome: Equatable {
+        case exists(sec: Int, nsec: Int, size: Int64, inode: UInt64)
+        case absent
+        case error(Int32)
+    }
+
+    /// Optional testing seam injecting transient metadata lookup failures (Q22-51).
+    var fileStatForTesting: ((URL) -> CounterStatOutcome)?
+
+    private func fileStat(_ file: URL) -> CounterStatOutcome {
+        if let override = fileStatForTesting {
+            return override(file)
         }
-        guard ok else { return (false, 0, 0, -1, 0) }
-        return (true, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, Int64(st.st_size), UInt64(st.st_ino))
+        var st = stat()
+        var savedErrno: Int32 = 0
+        let ok = file.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { savedErrno = EINVAL; return false }
+            if stat(path, &st) == 0 { return true }
+            savedErrno = errno
+            return false
+        }
+        if ok {
+            return .exists(
+                sec: st.st_mtimespec.tv_sec,
+                nsec: st.st_mtimespec.tv_nsec,
+                size: Int64(st.st_size),
+                inode: UInt64(st.st_ino)
+            )
+        }
+        if savedErrno == ENOENT || savedErrno == ENOTDIR {
+            return .absent
+        }
+        return .error(savedErrno)
     }
 
     private func updateCache(from state: UsageTelemetryState, file: URL) {
         let meta = fileStat(file)
         cacheLock.lock()
         cachedSnapshot = Snapshot(enabled: state.enabled, installationID: state.installationID, disclosed: state.disclosed)
-        cachedFileMtimeSec = meta.sec
-        cachedFileMtimeNsec = meta.nsec
-        cachedFileSize = meta.size
-        cachedFileInode = meta.inode
+        if case .exists(let sec, let nsec, let size, let inode) = meta {
+            cachedFileMtimeSec = sec
+            cachedFileMtimeNsec = nsec
+            cachedFileSize = size
+            cachedFileInode = inode
+        } else {
+            cachedFileMtimeSec = 0
+            cachedFileMtimeNsec = 0
+            cachedFileSize = -1
+            cachedFileInode = 0
+        }
         cacheLock.unlock()
     }
 
@@ -159,43 +193,48 @@ final class UsageTelemetry {
         beforeSnapshotReadForTesting?()
         let file = directory.appendingPathComponent("counters.json")
         let meta = fileStat(file)
-        cacheLock.lock()
-        if meta.exists,
-           let cached = cachedSnapshot,
-           meta.size == cachedFileSize,
-           meta.inode == cachedFileInode,
-           meta.sec == cachedFileMtimeSec,
-           meta.nsec == cachedFileMtimeNsec {
-            cacheLock.unlock()
-            return cached
-        }
-        cacheLock.unlock()
-
-        if !meta.exists {
-            // Initialize persisted state once so both processes share the same installationID.
-            // Use a short bounded wait so a concurrent off-main `readSnapshotAsync` initializing
-            // `counters.json` for the first time does not cause a spurious EWOULDBLOCK nil return.
-            return transaction(wait: true, lockTimeout: 0.25) { Snapshot(enabled: $0.enabled, installationID: $0.installationID, disclosed: $0.disclosed) }
-        }
-        do {
-            let data = try BoundedFileReader.read(file, maxBytes: 1024 * 1024)
-            let state = try JSONDecoder().decode(UsageTelemetryState.self, from: data)
-            cacheLock.lock()
-            diskReadCount += 1
-            let snap = Snapshot(enabled: state.enabled, installationID: state.installationID, disclosed: state.disclosed)
-            cachedSnapshot = snap
-            cachedFileMtimeSec = meta.sec
-            cachedFileMtimeNsec = meta.nsec
-            cachedFileSize = meta.size
-            cachedFileInode = meta.inode
-            cacheLock.unlock()
-            return snap
-        } catch {
+        switch meta {
+        case .error:
             cacheLock.lock()
             cachedSnapshot = nil
             cacheLock.unlock()
-            os_log("Usage statistics snapshot unreadable; collection skipped", type: .debug)
+            os_log("Usage statistics stat unavailable; refusing to recreate state", type: .debug)
             return nil
+        case .absent:
+            // Initialize persisted state once ONLY after confirmed ENOENT so both processes share
+            // the same installationID without clobbering an existing opted-out file on I/O errors (Q22-51).
+            return transaction(wait: true, lockTimeout: 0.25) { Snapshot(enabled: $0.enabled, installationID: $0.installationID, disclosed: $0.disclosed) }
+        case .exists(let sec, let nsec, let size, let inode):
+            cacheLock.lock()
+            if let cached = cachedSnapshot,
+               size == cachedFileSize,
+               inode == cachedFileInode,
+               sec == cachedFileMtimeSec,
+               nsec == cachedFileMtimeNsec {
+                cacheLock.unlock()
+                return cached
+            }
+            cacheLock.unlock()
+            do {
+                let data = try BoundedFileReader.read(file, maxBytes: 1024 * 1024)
+                let state = try JSONDecoder().decode(UsageTelemetryState.self, from: data)
+                cacheLock.lock()
+                diskReadCount += 1
+                let snap = Snapshot(enabled: state.enabled, installationID: state.installationID, disclosed: state.disclosed)
+                cachedSnapshot = snap
+                cachedFileMtimeSec = sec
+                cachedFileMtimeNsec = nsec
+                cachedFileSize = size
+                cachedFileInode = inode
+                cacheLock.unlock()
+                return snap
+            } catch {
+                cacheLock.lock()
+                cachedSnapshot = nil
+                cacheLock.unlock()
+                os_log("Usage statistics snapshot unreadable; collection skipped", type: .debug)
+                return nil
+            }
         }
     }
 
@@ -297,8 +336,19 @@ final class UsageTelemetry {
             let file = directory.appendingPathComponent("counters.json")
             var state: UsageTelemetryState
             var recoveredCorrupt = false
-            let existed = FileManager.default.fileExists(atPath: file.path)
-            if existed {
+            // Distinguish confirmed ENOENT absence from transient/permission lookup errors under
+            // the exclusive file lock so an existing opted-out file is NEVER overwritten with a
+            // fresh enabled identity after a transient stat error (Q22-51).
+            let statOutcome = fileStat(file)
+            let existed: Bool
+            switch statOutcome {
+            case .error(let err):
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+            case .absent:
+                existed = false
+                state = UsageTelemetryState()
+            case .exists:
+                existed = true
                 do {
                     let data = try BoundedFileReader.read(file, maxBytes: 1024 * 1024)
                     state = try JSONDecoder().decode(UsageTelemetryState.self, from: data)
@@ -311,7 +361,7 @@ final class UsageTelemetry {
                     state.disclosed = true
                     recoveredCorrupt = true
                 }
-            } else { state = UsageTelemetryState() }
+            }
             let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys]
             let before = try encoder.encode(state)
             let result = action(&state)

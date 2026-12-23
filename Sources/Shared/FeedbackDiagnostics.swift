@@ -214,20 +214,20 @@ final class SettingsHistoryStore {
     }
 
     private static func readValidatedHistory(from fileURL: URL) -> DiskReadOutcome {
-        var st = stat()
-        let exists = fileURL.withUnsafeFileSystemRepresentation { path -> Bool in
-            guard let path else { return false }
-            return lstat(path, &st) == 0
-        }
-        if !exists {
-            return errno == ENOENT ? .absent : .unreadable
-        }
-        guard (st.st_mode & S_IFMT) == S_IFREG, st.st_size <= Self.byteLimit else {
+        // Open ONCE via BoundedFileReader enforcing O_NOFOLLOW, regular-file type, and byte cap
+        // on the single open descriptor so concurrent growth/swap cannot bypass limits (Q22-48).
+        let data: Data
+        do {
+            data = try BoundedFileReader.read(fileURL, maxBytes: Self.byteLimit, rejectSymlink: true)
+        } catch {
+            let ns = error as NSError
+            if (ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.fileReadNoSuchFile.rawValue)
+                || (ns.domain == NSPOSIXErrorDomain && ns.code == Int(ENOENT)) {
+                return .absent
+            }
             return .unreadable
         }
         do {
-            let data = try Data(contentsOf: fileURL)
-            guard data.count <= Self.byteLimit else { return .unreadable }
             var decoded = try JSONDecoder().decode(SettingsHistorySnapshot.self, from: data)
             guard decoded.schemaVersion == 1 else { return .unreadable }
             decoded.events = Array(decoded.events.filter { DiagnosticSettings.defaults[$0.key] != nil }.suffix(200))

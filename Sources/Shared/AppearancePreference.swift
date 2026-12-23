@@ -658,8 +658,7 @@ public class AppearancePreference: ObservableObject {
     }
 
     @discardableResult
-    func observePreferenceChanges() -> [String: Any] {
-        let snap = sharedStore.snapshot()
+    private func applyObservedSnapshot(_ snap: [String: Any]) -> Bool {
         let currentSettings = Self.diagnosticSettings(from: snap)
         let normalized = currentSettings.mapValues { String(describing: $0) }
         let changed = !lastObservedSettings.isEmpty && normalized != lastObservedSettings
@@ -669,19 +668,48 @@ public class AppearancePreference: ObservableObject {
         // Apply validated externally changed uiLanguage to LocalizationManager before notifying views,
         // without feeding it back into sharedStore.
         let currentLanguage = Self.validatedUILanguage(snap[uiLanguageKey] as? String)
-        if let previousLanguage = lastObservedLanguage, previousLanguage != currentLanguage {
+        let languageChanged = lastObservedLanguage != nil && lastObservedLanguage != currentLanguage
+        if languageChanged {
             applyObservedLanguage(currentLanguage)
         }
         lastObservedLanguage = currentLanguage
 
         // Keep the @Published theme and SwiftUI observers in sync with any external write.
         let mode = AppearanceMode(rawValue: snap[key] as? String ?? "system") ?? .system
-        if mode != _currentMode {
+        let modeChanged = (mode != _currentMode)
+        if modeChanged {
             _currentMode = mode
         } else if changed {
             objectWillChange.send()
         }
+        return changed || languageChanged || modeChanged
+    }
+
+    @discardableResult
+    func observePreferenceChanges() -> [String: Any] {
+        let snap = sharedStore.snapshot()
+        _ = applyObservedSnapshot(snap)
         return snap
+    }
+
+    /// Applies the current in-memory cached snapshot immediately with ZERO disk I/O so Quick Look
+    /// preparation never blocks before arming its document read deadline, and schedules a bounded
+    /// off-main disk refresh that invokes `onRefreshed` once if settings changed (Q22-15).
+    @discardableResult
+    func observePreferenceChangesNonBlocking(
+        timeout: TimeInterval = 2.0,
+        onRefreshed: (([String: Any]) -> Void)? = nil
+    ) -> [String: Any] {
+        let cached = sharedStore.cachedSnapshot()
+        _ = applyObservedSnapshot(cached)
+        sharedStore.refreshAsync(timeout: timeout) { [weak self] changed, refreshedSnap in
+            guard let self else { return }
+            let appliedChange = self.applyObservedSnapshot(refreshedSnap)
+            if changed || appliedChange {
+                onRefreshed?(refreshedSnap)
+            }
+        }
+        return cached
     }
 
     private func syncObservedBaselinesAfterLocalWrite(language: String? = nil) {

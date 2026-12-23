@@ -44,28 +44,47 @@ enum QuickLookWindowSizing {
         return !fillsVisibleScreen
     }
 
+    static func constrainSize(_ size: CGSize, toVisibleFrame screenFrame: CGRect, logger: OSLog? = nil) -> CGSize {
+        guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
+            return CGSize(width: 900, height: 700)
+        }
+        let maxWidth = screenFrame.width * 0.95
+        let maxHeight = screenFrame.height * 0.95
+        guard maxWidth.isFinite, maxHeight.isFinite, maxWidth > 0, maxHeight > 0 else { return size }
+        let feasibleMinWidth = min(minimumPersistedWindowSize.width, maxWidth)
+        let feasibleMinHeight = min(minimumPersistedWindowSize.height, maxHeight)
+
+        var width = size.width
+        var height = size.height
+        if width > maxWidth || height > maxHeight {
+            let ratio = min(maxWidth / width, maxHeight / height)
+            width *= ratio
+            height *= ratio
+        }
+        // Clamp each dimension against the available maximum and feasible minimum AFTER proportional
+        // scaling so extreme aspect ratios never undershoot 320x240 when the screen can fit it (Q22-52).
+        let constrainedSize = CGSize(
+            width: min(maxWidth, max(feasibleMinWidth, width)),
+            height: min(maxHeight, max(feasibleMinHeight, height))
+        )
+        guard constrainedSize.width.isFinite, constrainedSize.height.isFinite else {
+            return CGSize(width: 900, height: 700)
+        }
+        if let logger, (abs(constrainedSize.width - size.width) > 0.5 || abs(constrainedSize.height - size.height) > 0.5) {
+            os_log("Constraining size from %.0fx%.0f to %.0fx%.0f for screen %.0fx%.0f",
+                   log: logger, type: .debug,
+                   size.width, size.height,
+                   constrainedSize.width, constrainedSize.height,
+                   screenFrame.width, screenFrame.height)
+        }
+        return constrainedSize
+    }
+
     static func constrainSizeToScreen(_ size: CGSize, screen: NSScreen?, logger: OSLog) -> CGSize {
         guard size.width.isFinite, size.height.isFinite, size.width > 0, size.height > 0 else {
             return CGSize(width: 900, height: 700)
         }
         guard let screen else { return size }
-        let screenFrame = screen.visibleFrame
-        let maxWidth = screenFrame.width * 0.95
-        let maxHeight = screenFrame.height * 0.95
-        guard maxWidth.isFinite, maxHeight.isFinite, maxWidth > 0, maxHeight > 0 else { return size }
-        if size.width <= maxWidth && size.height <= maxHeight {
-            return size
-        }
-        let ratio = min(maxWidth / size.width, maxHeight / size.height)
-        let constrainedSize = CGSize(width: size.width * ratio, height: size.height * ratio)
-        guard constrainedSize.width.isFinite, constrainedSize.height.isFinite else {
-            return CGSize(width: 900, height: 700)
-        }
-        os_log("Constraining size from %.0fx%.0f to %.0fx%.0f for screen %.0fx%.0f",
-               log: logger, type: .debug,
-               size.width, size.height,
-               constrainedSize.width, constrainedSize.height,
-               screenFrame.width, screenFrame.height)
-        return constrainedSize
+        return constrainSize(size, toVisibleFrame: screen.visibleFrame, logger: logger)
     }
 }

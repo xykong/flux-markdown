@@ -2,6 +2,7 @@ import Foundation
 
 enum SearchLaunchOutcome: Equatable {
     case confirmed
+    case confirmedTrackingPending
     case failed
     case unconfirmedTimeout
 }
@@ -97,6 +98,7 @@ enum SearchLaunchClient {
         action(proxy) { rawStatus in
             switch BrokerLaunchStatus(rawValue: rawStatus) {
             case .confirmed: finish(.confirmed)
+            case .confirmedTrackingPending: finish(.confirmedTrackingPending)
             case .unconfirmed: finish(.unconfirmedTimeout)
             case .failed, .none: finish(.failed)
             }

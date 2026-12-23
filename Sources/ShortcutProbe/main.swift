@@ -35,9 +35,14 @@ guard Bundle(url: appURL)?.bundleIdentifier == "com.xykong.Markdown" else {
 let expectedExecutable = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex/Contents/MacOS/MarkdownPreview")
     .standardizedFileURL.resolvingSymlinksInPath()
 
-func attribute(_ element: AXUIElement, _ name: CFString) -> CFTypeRef? {
+func attributeWithStatus(_ element: AXUIElement, _ name: CFString) -> (value: CFTypeRef?, error: AXError) {
     var result: CFTypeRef?
-    return AXUIElementCopyAttributeValue(element, name, &result) == .success ? result : nil
+    let err = AXUIElementCopyAttributeValue(element, name, &result)
+    return (err == .success ? result : nil, err)
+}
+
+func isFatalAXReadError(_ err: AXError) -> Bool {
+    err != .success && err != .attributeUnsupported && err != .noValue
 }
 
 func authenticatedProcess(_ pid: pid_t) -> (valid: Bool, identifier: String, expected: Bool) {
@@ -76,44 +81,97 @@ guard let finder = NSWorkspace.shared.frontmostApplication, finder.bundleIdentif
 }
 let finderAX = AXUIElementCreateApplication(finder.processIdentifier)
 AXUIElementSetMessagingTimeout(finderAX, 0.1)
-guard let rawWindow = attribute(finderAX, kAXFocusedWindowAttribute as CFString),
+let initialWindowQuery = attributeWithStatus(finderAX, kAXFocusedWindowAttribute as CFString)
+guard let rawWindow = initialWindowQuery.value,
       CFGetTypeID(rawWindow) == AXUIElementGetTypeID() else {
     report(["permissionGranted": true, "finderFrontmost": true, "focusedWindow": false,
             "status": "no-focused-window"], exitCode: 4)
 }
 let window = unsafeBitCast(rawWindow, to: AXUIElement.self)
-var queue: [(AXUIElement, Int)] = [(window, 0)]
-var visited = 0, candidates = 0, authenticated = 0, hostOwned = 0
+var elementsByID: [Int: AXUIElement] = [0: window]
+var nextElementID = 1
 let deadline = Date().addingTimeInterval(1)
-while visited < queue.count, visited < 256, Date() < deadline {
-    let (element, depth) = queue[visited]
-    visited += 1
-    AXUIElementSetMessagingTimeout(element, 0.1)
-    let role = attribute(element, kAXRoleAttribute as CFString) as? String ?? ""
-    let identifier = attribute(element, kAXIdentifierAttribute as CFString) as? String ?? ""
-    if QuickLookShortcutIdentity.viewID(from: identifier) != nil {
-        candidates += 1
-        var actions: CFArray?
-        let hasPress = AXUIElementCopyActionNames(element, &actions) == .success
-            && (actions as? [String] ?? []).contains(kAXPressAction as String)
-        var pid: pid_t = 0
-        if AXUIElementGetPid(element, &pid) == .success {
-            if pid == finder.processIdentifier { hostOwned += 1 }
-            let signature = authenticatedProcess(pid)
-            let evidence = QuickLookShortcutEvidence(permissionGranted: trusted,
-                finderFrontmost: true, focusedWindow: true, identifier: identifier,
-                buttonRole: role == (kAXButtonRole as String), pressAction: hasPress,
-                extensionSignatureValid: signature.valid, extensionIdentifier: signature.identifier,
-                expectedExecutable: signature.expected)
-            if QuickLookShortcutIdentity.isEligible(evidence) { authenticated += 1 }
+
+let scanReport = QuickLookShortcutProbeScanner.scan(
+    rootID: 0,
+    maxNodes: 256,
+    maxDepth: 10,
+    finderPID: finder.processIdentifier,
+    permissionGranted: trusted,
+    isDeadlineExceeded: { Date() >= deadline },
+    isFocusUnchanged: {
+        guard let currentFront = NSWorkspace.shared.frontmostApplication,
+              currentFront.bundleIdentifier == "com.apple.finder",
+              currentFront.processIdentifier == finder.processIdentifier else {
+            return false
         }
-    }
-    if depth < 10, let children = attribute(element, kAXChildrenAttribute as CFString) as? [AXUIElement] {
-        queue.append(contentsOf: children.prefix(max(0, 256 - queue.count)).map { ($0, depth + 1) })
-    }
-}
+        let focused = attributeWithStatus(finderAX, kAXFocusedWindowAttribute as CFString)
+        guard let currentWin = focused.value, CFGetTypeID(currentWin) == AXUIElementGetTypeID() else {
+            return false
+        }
+        return CFEqual(currentWin, window)
+    },
+    inspectNode: { nodeID in
+        guard let element = elementsByID[nodeID] else {
+            return QuickLookShortcutProbeScanner.NodeResult(axErrorOccurred: true)
+        }
+        AXUIElementSetMessagingTimeout(element, 0.1)
+        let roleQuery = attributeWithStatus(element, kAXRoleAttribute as CFString)
+        let idQuery = attributeWithStatus(element, kAXIdentifierAttribute as CFString)
+        let childrenQuery = attributeWithStatus(element, kAXChildrenAttribute as CFString)
+        var nodeErr = isFatalAXReadError(roleQuery.error)
+            || isFatalAXReadError(idQuery.error)
+            || isFatalAXReadError(childrenQuery.error)
+
+        let role = roleQuery.value as? String ?? ""
+        let identifier = idQuery.value as? String ?? ""
+        var hasPress = false
+        var pidResult: pid_t? = nil
+        if QuickLookShortcutIdentity.viewID(from: identifier) != nil {
+            var actions: CFArray?
+            let actionsErr = AXUIElementCopyActionNames(element, &actions)
+            if isFatalAXReadError(actionsErr) { nodeErr = true }
+            hasPress = actionsErr == .success && (actions as? [String] ?? []).contains(kAXPressAction as String)
+            var pid: pid_t = 0
+            let pidErr = AXUIElementGetPid(element, &pid)
+            if pidErr == .success {
+                pidResult = pid
+            } else {
+                nodeErr = true
+            }
+        }
+        var childIDs: [Int] = []
+        if let children = childrenQuery.value as? [AXUIElement] {
+            childIDs.reserveCapacity(children.count)
+            for child in children {
+                let cid = nextElementID
+                nextElementID += 1
+                elementsByID[cid] = child
+                childIDs.append(cid)
+            }
+        }
+        return QuickLookShortcutProbeScanner.NodeResult(
+            role: role,
+            identifier: identifier,
+            hasPressAction: hasPress,
+            pid: pidResult,
+            children: childIDs,
+            axErrorOccurred: nodeErr
+        )
+    },
+    authenticatePID: authenticatedProcess
+)
+
 report(["permissionGranted": true, "finderFrontmost": true, "focusedWindow": true,
-        "visitedNodes": visited, "candidateCount": candidates, "hostOwnedCandidateCount": hostOwned,
-        "authenticatedCandidateCount": authenticated,
-        "status": authenticated == 1 ? "verified-target" : "target-not-verified"],
-       exitCode: authenticated == 1 ? 0 : 4)
+        "visitedNodes": scanReport.visitedNodes,
+        "candidateCount": scanReport.candidateCount,
+        "hostOwnedCandidateCount": scanReport.hostOwnedCandidateCount,
+        "authenticatedCandidateCount": scanReport.authenticatedCandidateCount,
+        "incompleteScan": scanReport.incompleteScan,
+        "truncatedByNodeCap": scanReport.truncatedByNodeCap,
+        "truncatedByDepthCap": scanReport.truncatedByDepthCap,
+        "truncatedByDeadline": scanReport.truncatedByDeadline,
+        "axErrorCount": scanReport.axErrorCount,
+        "focusChanged": scanReport.focusChanged,
+        "status": scanReport.status],
+       exitCode: scanReport.exitCode)

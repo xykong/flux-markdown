@@ -212,13 +212,14 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
         wait(for: [prepExp], timeout: 5.0)
         XCTAssertEqual(scanEntered.wait(timeout: .now() + 3), .success)
 
-        // Wait for initial image analysis timeout notice.
+        // Wait for initial image analysis timeout notice (Q22-28 preserves readable text and surfaces an `.images` notice).
         XCTAssertTrue(waitUntil {
-            vc.currentAllNoticesForTesting().contains(where: { $0.failureKind == .renderer })
+            vc.hasCommittedUsableRenderForTesting &&
+            vc.currentAllNoticesForTesting().contains(where: { $0.failureKind == .images })
         })
         // Dismiss the notice while leaving the controller mounted and file unchanged.
-        vc.currentAllNoticesForTesting().first { $0.failureKind == .renderer }?.triggerCloseForTesting()
-        XCTAssertTrue(vc.currentAllNoticesForTesting().filter({ $0.failureKind == .renderer }).isEmpty)
+        vc.currentAllNoticesForTesting().first { $0.failureKind == .images }?.triggerCloseForTesting()
+        XCTAssertTrue(vc.currentAllNoticesForTesting().filter({ $0.failureKind == .images }).isEmpty)
 
         // Tick multiple unchanged automatic polls: must NOT spawn another image scan or recreate the notice!
         for _ in 0..<4 {
@@ -226,8 +227,8 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
             RunLoop.main.run(until: Date().addingTimeInterval(0.06))
         }
         lock.lock(); let scansAfterUnchangedPolls = scanCount; lock.unlock()
-        XCTAssertEqual(scansAfterUnchangedPolls, 1, "Unchanged polls must not restart a failed/timed-out initial render")
-        XCTAssertTrue(vc.currentAllNoticesForTesting().filter({ $0.failureKind == .renderer }).isEmpty)
+        XCTAssertEqual(scansAfterUnchangedPolls, 1, "Unchanged polls must not restart a timed-out resource scan")
+        XCTAssertTrue(vc.currentAllNoticesForTesting().filter({ $0.failureKind == .images }).isEmpty)
 
         // Explicit manual Reload must run ONE retry and commit cleanly!
         releaseFirstScan.signal()
@@ -402,9 +403,11 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
                 content: "# Unstable Huge\n![missing](missing.png)\n",
                 isTruncated: true,
                 revision: bigRev,
-                changedDuringRead: true
+                changedDuringRead: false,
+                observedPostReadSize: bigRev.size + 64
             )
         }
+        vc.reloadFileReaderForTesting = { _, _, _, _, _, _, _, _ in nil }
         var openAppCalls = 0
         var finderRevealCalls = 0
         vc.readingDocumentOpener = { _, cb in
@@ -418,7 +421,7 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
         let prepExp = expectation(description: "prep unstable oversized")
         vc.preparePreviewOfFile(at: bigURL) { _ in prepExp.fulfill() }
         wait(for: [prepExp], timeout: 5.0)
-        XCTAssertEqual(prepareAttempts, 3)
+        XCTAssertEqual(prepareAttempts, 1)
         XCTAssertTrue(waitUntil { capturedPreviewScript != nil })
         XCTAssertTrue(capturedPreviewScript?.contains("\"canOpenInHostApp\":false") == true,
                       "Unstable oversized preview must pass canOpenInHostApp:false to renderer")
@@ -437,7 +440,8 @@ final class Round17SharedAndQuickLookTests: XCTestCase {
                 content: "# Unstable Growing\n",
                 isTruncated: false,
                 revision: smallRev,
-                changedDuringRead: true
+                changedDuringRead: false,
+                observedPostReadSize: smallRev.size + 64
             )
         }
         vc.readingLimitRecheckForTesting = { _ in UInt64(BoundedFileReader.documentLimit) + 4096 }

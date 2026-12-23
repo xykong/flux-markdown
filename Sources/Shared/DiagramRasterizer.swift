@@ -18,12 +18,51 @@ struct DiagramExportRequest {
 }
 
 private final class SVGExportValidator:NSObject,XMLParserDelegate {
+    private static let svgNamespace = "http://www.w3.org/2000/svg"
+    private static let xhtmlNamespace = "http://www.w3.org/1999/xhtml"
+    private static let xlinkNamespace = "http://www.w3.org/1999/xlink"
+
     var valid=true
     var width:Double=0,height:Double=0
     var hasViewBox=false
     var nodes=0
     var styleText=""
     var inStyle=false
+    var usesPrefixedSVG=false
+    private var normalizedBuffer=""
+    private var namespaceStack:[String]=[]
+
+    var normalizedSVG:String { normalizedBuffer }
+
+    private static func escapeXMLText(_ text:String)->String {
+        var out=""
+        out.reserveCapacity(text.count)
+        for ch in text {
+            switch ch {
+            case "&": out+="&amp;"
+            case "<": out+="&lt;"
+            case ">": out+="&gt;"
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
+    private static func escapeXMLAttribute(_ text:String)->String {
+        var out=""
+        out.reserveCapacity(text.count)
+        for ch in text {
+            switch ch {
+            case "&": out+="&amp;"
+            case "<": out+="&lt;"
+            case ">": out+="&gt;"
+            case "\"": out+="&quot;"
+            default: out.append(ch)
+            }
+        }
+        return out
+    }
+
     private func safeCSS(_ text:String)->Bool {
         let css=text.lowercased()
         guard !css.contains("@import"),!css.contains("\\") else{return false}
@@ -35,31 +74,98 @@ private final class SVGExportValidator:NSObject,XMLParserDelegate {
         }
         return true
     }
+
     func parser(_ parser:XMLParser,didStartElement name:String,namespaceURI:String?,qualifiedName:String?,attributes:[String:String]) {
         nodes+=1
         if name.lowercased()=="style"{inStyle=true;styleText=""}
         if nodes==1 {
-            valid=name=="svg" && namespaceURI=="http://www.w3.org/2000/svg"
+            valid=name=="svg" && namespaceURI==Self.svgNamespace
             width=Double(attributes["width"] ?? "") ?? 0;height=Double(attributes["height"] ?? "") ?? 0
             hasViewBox=attributes.contains { $0.key.caseInsensitiveCompare("viewBox") == .orderedSame && !$0.value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         }
+        if namespaceURI==Self.svgNamespace, let q=qualifiedName, q.contains(":") {
+            usesPrefixedSVG=true
+        }
         if nodes>20000 || (["script","iframe","object","embed","audio","video","set","form","input","meta","link","base"].contains(name.lowercased()) || name.lowercased().hasPrefix("animate")){valid=false}
         for (key,value) in attributes {
-            let key=key.lowercased().split(separator:":").last.map(String.init) ?? "", value=value.lowercased()
-            if key.hasPrefix("on") || (key.hasSuffix("href") && !value.hasPrefix("#") && !value.hasPrefix("data:image/") && !(name=="a" && (value.hasPrefix("https://") || value.hasPrefix("http://")))) || value.contains("javascript:"){valid=false}
-            if (key=="style" || value.contains("url(")) && !safeCSS(value){valid=false}
-            if ["src","srcset","poster","data"].contains(key) && !value.hasPrefix("data:image/"){valid=false}
+            let localKey=key.lowercased().split(separator:":").last.map(String.init) ?? "", lowerValue=value.lowercased()
+            if localKey.hasPrefix("on") || (localKey.hasSuffix("href") && !lowerValue.hasPrefix("#") && !lowerValue.hasPrefix("data:image/") && !(name=="a" && (lowerValue.hasPrefix("https://") || lowerValue.hasPrefix("http://")))) || lowerValue.contains("javascript:"){valid=false}
+            if (localKey=="style" || lowerValue.contains("url(")) && !safeCSS(lowerValue){valid=false}
+            if ["src","srcset","poster","data"].contains(localKey) && !lowerValue.hasPrefix("data:image/"){valid=false}
         }
-        if !valid{parser.abortParsing()}
+        if !valid{parser.abortParsing(); return}
+
+        // Build namespace-normalized unprefixed XML in the same pass so prefixed SVG roots
+        // like `<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect .../></s:svg>` render
+        // identically inside HTML5 embedding (Q22-29).
+        let effectiveNS = namespaceURI ?? namespaceStack.last ?? ""
+        let parentNS = namespaceStack.last ?? ""
+        namespaceStack.append(effectiveNS)
+
+        normalizedBuffer.append("<")
+        normalizedBuffer.append(name)
+        if nodes == 1 {
+            normalizedBuffer.append(" xmlns=\"\(Self.svgNamespace)\"")
+            if !hasViewBox && width.isFinite && height.isFinite && width > 0 && height > 0 {
+                let wStr = String(format: "%g", locale: Locale(identifier: "en_US_POSIX"), width)
+                let hStr = String(format: "%g", locale: Locale(identifier: "en_US_POSIX"), height)
+                normalizedBuffer.append(" viewBox=\"0 0 \(wStr) \(hStr)\"")
+            }
+        } else if !effectiveNS.isEmpty && effectiveNS != parentNS {
+            normalizedBuffer.append(" xmlns=\"\(Self.escapeXMLAttribute(effectiveNS))\"")
+        }
+
+        var emittedXlinkNS = false
+        for (rawKey, rawVal) in attributes.sorted(by: { $0.key < $1.key }) {
+            if rawKey == "xmlns" || rawKey.hasPrefix("xmlns:") { continue }
+            var outKey = rawKey
+            if rawKey.contains(":") {
+                let parts = rawKey.split(separator: ":", maxSplits: 1)
+                let local = String(parts[1])
+                if local == "href" {
+                    outKey = "xlink:href"
+                    if !emittedXlinkNS {
+                        normalizedBuffer.append(" xmlns:xlink=\"\(Self.xlinkNamespace)\"")
+                        emittedXlinkNS = true
+                    }
+                } else if String(parts[0]).lowercased() == "xml" {
+                    outKey = rawKey
+                } else {
+                    outKey = local
+                }
+            }
+            normalizedBuffer.append(" \(outKey)=\"\(Self.escapeXMLAttribute(rawVal))\"")
+        }
+        normalizedBuffer.append(">")
     }
-    func parser(_ parser:XMLParser,foundCharacters string:String){if inStyle{styleText+=string}}
-    func parser(_ parser:XMLParser,foundCDATA block:Data){if inStyle{styleText+=String(decoding:block,as:UTF8.self)}}
+
+    func parser(_ parser:XMLParser,foundCharacters string:String){
+        if inStyle {
+            styleText += string
+            normalizedBuffer.append(string)
+        } else {
+            normalizedBuffer.append(Self.escapeXMLText(string))
+        }
+    }
+
+    func parser(_ parser:XMLParser,foundCDATA block:Data){
+        let text = String(decoding:block,as:UTF8.self)
+        if inStyle {
+            styleText += text
+            normalizedBuffer.append(text)
+        } else {
+            normalizedBuffer.append(Self.escapeXMLText(text))
+        }
+    }
+
     func parser(_ parser:XMLParser,didEndElement name:String,namespaceURI:String?,qualifiedName:String?) {
+        if !namespaceStack.isEmpty { namespaceStack.removeLast() }
         if name.lowercased()=="style" {
             inStyle=false
             if !safeCSS(styleText){valid=false}
-            if !valid{parser.abortParsing()}
+            if !valid{parser.abortParsing(); return}
         }
+        normalizedBuffer.append("</\(name)>")
     }
 }
 
@@ -72,22 +178,38 @@ final class DiagramRasterizer:NSObject,WKNavigationDelegate {
         let rawWidth: Double
         let rawHeight: Double
         let hasViewBox: Bool
+        let usesPrefixedSVG: Bool
+        let normalizedSVG: String
     }
     static func rasterizationPlan(_ svg:String)->RasterizationPlan? {
         guard !svg.isEmpty,svg.utf8.count<=8*1024*1024,!svg.localizedCaseInsensitiveContains("<!DOCTYPE"),!svg.localizedCaseInsensitiveContains("<!ENTITY") else{return nil}
-        let validator=SVGExportValidator(),parser=XMLParser(data:Data(svg.utf8));parser.delegate=validator;parser.shouldResolveExternalEntities=false;parser.shouldProcessNamespaces=true
+        let validator=SVGExportValidator(),parser=XMLParser(data:Data(svg.utf8))
+        parser.delegate=validator
+        parser.shouldResolveExternalEntities=false
+        parser.shouldProcessNamespaces=true
+        parser.shouldReportNamespacePrefixes=true
         guard parser.parse(),validator.valid,validator.width.isFinite,validator.height.isFinite,
               validator.width>0,validator.height>0,validator.width<=1_000_000,validator.height<=1_000_000 else{return nil}
         let scale=min(2,2048/max(validator.width,validator.height))
         let size=CGSize(width:max(1,(validator.width*scale).rounded()),height:max(1,(validator.height*scale).rounded()))
-        return RasterizationPlan(size:size,rawWidth:validator.width,rawHeight:validator.height,hasViewBox:validator.hasViewBox)
+        return RasterizationPlan(
+            size:size,
+            rawWidth:validator.width,
+            rawHeight:validator.height,
+            hasViewBox:validator.hasViewBox,
+            usesPrefixedSVG:validator.usesPrefixedSVG,
+            normalizedSVG:validator.normalizedSVG
+        )
     }
     static func dimensions(_ svg:String)->CGSize? {
         rasterizationPlan(svg)?.size
     }
     /// Ensures wide viewBox-less SVGs scale their full coordinate system cleanly into the capped raster viewport (S5-23),
-    /// while preserving any author-provided viewBox verbatim.
+    /// normalizes namespace-prefixed SVG roots into inline HTML5 `<svg>` (Q22-29), and preserves any author-provided viewBox verbatim.
     static func prepareSVGForRasterization(_ svg:String,plan:RasterizationPlan)->String {
+        if plan.usesPrefixedSVG {
+            return plan.normalizedSVG
+        }
         guard !plan.hasViewBox else { return svg }
         // Locate the root `<svg` start tag (skipping optional XML declaration / comments / whitespace).
         var idx = svg.startIndex
@@ -116,14 +238,14 @@ final class DiagramRasterizer:NSObject,WKNavigationDelegate {
         }
         return svg
     }
-    static func rasterizationHTML(for svg:String)->(html:String,size:CGSize)? {
-        guard let plan=rasterizationPlan(svg) else { return nil }
+    static func rasterizationHTML(for svg:String,plan existingPlan:RasterizationPlan? = nil)->(html:String,size:CGSize)? {
+        guard let plan = existingPlan ?? rasterizationPlan(svg) else { return nil }
         let preparedSVG=prepareSVGForRasterization(svg,plan:plan)
         let html="<html><head><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:\"></head><body style='margin:0;overflow:hidden'><div id='flux-raster-root' style='width:100vw;height:100vh'>\(preparedSVG)</div><style>#flux-raster-root > svg{width:100vw!important;height:100vh!important;display:block}</style></body></html>"
         return (html, plan.size)
     }
-    func render(_ svg:String,completion:@escaping(Result<Data,Error>)->Void) {
-        guard let prepared=Self.rasterizationHTML(for:svg) else{completion(.failure(NSError(domain:"DiagramExport",code:1)));return}
+    func render(_ svg:String,plan:RasterizationPlan? = nil,completion:@escaping(Result<Data,Error>)->Void) {
+        guard let prepared=Self.rasterizationHTML(for:svg,plan:plan) else{completion(.failure(NSError(domain:"DiagramExport",code:1)));return}
         self.completion=completion
         let config=WKWebViewConfiguration();config.defaultWebpagePreferences.allowsContentJavaScript=false
         let view=WKWebView(frame:CGRect(origin:.zero,size:prepared.size),configuration:config);webView=view;view.navigationDelegate=self
@@ -153,12 +275,50 @@ final class DiagramRasterizer:NSObject,WKNavigationDelegate {
 }
 
 final class DiagramExportService {
-    private var rasterizers:[String:DiagramRasterizer]=[:]
+    private struct ActiveJob {
+        let key: String
+        let isCopy: Bool
+        let cancel: () -> Void
+    }
+    private struct QueuedJob {
+        let key: String
+        let isCopy: Bool
+        let svg: String
+        let plan: DiagramRasterizer.RasterizationPlan
+        let completion: (Result<Data, Error>) -> Void
+    }
+
+    /// Maximum simultaneous live WebView rasterizations for confirmed exports (Q22-30).
+    var maxConcurrentRasterizations: Int = 2
+    private var activeJobs: [String: ActiveJob] = [:]
+    private var queuedJobs: [QueuedJob] = []
     /// Test hook allowing deterministic async rasterization ordering tests without launching WebKit.
     var rasterizeOverride:((String,@escaping(Result<Data,Error>)->Void)->(()->Void)?)?
-    private var customCancellers:[String:()->Void]=[:]
 
-    static func write(_ data:Data,to url:URL)throws {try data.write(to:url,options:.atomic);guard try Data(contentsOf:url)==data else{throw NSError(domain:"DiagramExport",code:4)}}
+    /// Testing inspection hook for bounded physical rasterization concurrency (Q22-30).
+    var activeRasterizationCountForTesting: Int { activeJobs.count }
+
+    static func write(_ data:Data,to url:URL)throws {
+        _ = try writeWithExpectation(data, to: url, expectation: .allowOverwrite, selfPublishedRevision: nil)
+    }
+
+    @discardableResult
+    static func writeWithExpectation(
+        _ data: Data,
+        to url: URL,
+        expectation: DestinationExpectation,
+        selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil
+    ) throws -> BoundedFileReader.FileRevisionSnapshot? {
+        try PrivateFileWriter.writeAtomicWithExpectation(
+            data,
+            to: url,
+            directoryPermissions: 0o755,
+            filePermissions: 0o644,
+            expectation: expectation,
+            selfPublishedRevision: selfPublishedRevision,
+            verifyWrittenBytes: true
+        )
+    }
 
     static func writeToPasteboard(_ data:Data,pasteboard:NSPasteboard,expectedChangeCount:Int?=nil)throws->Bool {
         if let expectedChangeCount,pasteboard.changeCount != expectedChangeCount {
@@ -172,32 +332,101 @@ final class DiagramExportService {
     }
 
     func cancelAll() {
-        let pendingRasterizers=Array(rasterizers.values)
-        rasterizers.removeAll()
-        let pendingCustom=Array(customCancellers.values)
-        customCancellers.removeAll()
-        for rasterizer in pendingRasterizers { rasterizer.cancel() }
-        for cancel in pendingCustom { cancel() }
+        let pending = Array(activeJobs.values)
+        activeJobs.removeAll()
+        let queued = queuedJobs
+        queuedJobs.removeAll()
+        for job in pending { job.cancel() }
+        for job in queued { job.completion(.failure(CocoaError(.userCancelled))) }
     }
 
-    /// Produces the final export bytes (raw SVG or rasterized PNG) without mutating the clipboard or disk,
-    /// so callers can verify current generation, request sequence, and pasteboard changeCount right before committing side effects.
-    func prepareData(_ request:DiagramExportRequest,completion:@escaping(Result<Data,Error>)->Void) {
-        guard DiagramRasterizer.dimensions(request.svg) != nil else{completion(.failure(NSError(domain:"DiagramExport",code:1)));return}
-        if request.action=="svg" {completion(.success(Data(request.svg.utf8)));return}
-        let key=request.generation+":"+request.id
-        if let override=rasterizeOverride {
-            let cancel=override(request.svg){[weak self] result in
-                self?.customCancellers.removeValue(forKey:key)
-                completion(result)
+    /// Cancels all in-flight and queued copy rasterizations without touching confirmed file saves (Q22-30).
+    func cancelPendingCopies() {
+        let copyKeys = activeJobs.values.filter(\.isCopy).map(\.key)
+        var toCancel: [ActiveJob] = []
+        for k in copyKeys {
+            if let job = activeJobs.removeValue(forKey: k) {
+                toCancel.append(job)
             }
-            if let cancel { customCancellers[key]=cancel }
+        }
+        var cancelledQueued: [QueuedJob] = []
+        queuedJobs.removeAll { job in
+            if job.isCopy {
+                cancelledQueued.append(job)
+                return true
+            }
+            return false
+        }
+        for job in toCancel { job.cancel() }
+        for job in cancelledQueued { job.completion(.failure(CocoaError(.userCancelled))) }
+        drainQueuedRasterizations()
+    }
+
+    private func drainQueuedRasterizations() {
+        let limit = max(1, maxConcurrentRasterizations)
+        while activeJobs.count < limit, !queuedJobs.isEmpty {
+            let next = queuedJobs.removeFirst()
+            startRasterization(next)
+        }
+    }
+
+    private func startRasterization(_ job: QueuedJob) {
+        let key = job.key
+        var settled = false
+        let finishOnce: (Result<Data, Error>) -> Void = { [weak self] result in
+            guard !settled else { return }
+            settled = true
+            self?.activeJobs.removeValue(forKey: key)
+            job.completion(result)
+            self?.drainQueuedRasterizations()
+        }
+
+        if let override = rasterizeOverride {
+            var cancelClosure: (() -> Void)?
+            var completedSynchronously = false
+            let cancel = override(job.svg) { result in
+                completedSynchronously = true
+                finishOnce(result)
+            }
+            cancelClosure = cancel
+            if !completedSynchronously && !settled {
+                activeJobs[key] = ActiveJob(key: key, isCopy: job.isCopy) {
+                    cancelClosure?()
+                    finishOnce(.failure(CocoaError(.userCancelled)))
+                }
+            }
             return
         }
-        let rasterizer=DiagramRasterizer();rasterizers[key]=rasterizer
-        rasterizer.render(request.svg){[weak self] result in
-            self?.rasterizers.removeValue(forKey:key)
-            completion(result)
+
+        let rasterizer = DiagramRasterizer()
+        activeJobs[key] = ActiveJob(key: key, isCopy: job.isCopy) {
+            rasterizer.cancel()
+        }
+        rasterizer.render(job.svg, plan: job.plan) { result in
+            finishOnce(result)
+        }
+    }
+
+    /// Produces the final export bytes (raw SVG or rasterized PNG) using a single validated
+    /// `RasterizationPlan`, cancelling superseded copies and bounding live WebView concurrency (Q22-29, Q22-30).
+    func prepareData(_ request:DiagramExportRequest,completion:@escaping(Result<Data,Error>)->Void) {
+        guard let plan = DiagramRasterizer.rasterizationPlan(request.svg) else {
+            completion(.failure(NSError(domain:"DiagramExport",code:1)))
+            return
+        }
+        if request.action=="svg" {completion(.success(Data(request.svg.utf8)));return}
+        let isCopy = (request.action == "copy")
+        if isCopy {
+            // Cancel any superseded in-flight/queued copy rasterization immediately so rapid
+            // clicks never spawn unbounded simultaneous WebViews (Q22-30).
+            cancelPendingCopies()
+        }
+        let key = request.generation + ":" + request.id + ":" + UUID().uuidString
+        let job = QueuedJob(key: key, isCopy: isCopy, svg: request.svg, plan: plan, completion: completion)
+        if activeJobs.count < max(1, maxConcurrentRasterizations) {
+            startRasterization(job)
+        } else {
+            queuedJobs.append(job)
         }
     }
 

@@ -356,3 +356,8 @@
 "FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report." = "FluxMarkdown 尚未确认已打开附加材料窗口。应用可能仍在启动中，请稍候、使用同一请求重试，或复制/保存此报告。";
 "FluxMarkdown could not be opened to show My Feedback. Try opening My Feedback again, or open FluxMarkdown directly." = "无法打开 FluxMarkdown 以查看“我的反馈”。请重试打开“我的反馈”，或直接启动 FluxMarkdown。";
 "FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request." = "FluxMarkdown 尚未确认已打开“我的反馈”。应用可能仍在启动中，请稍候或使用同一请求重试。";
+
+/* Round 22 shared feedback & recovery */
+"The original document excerpt is no longer retained after many errors. The original error details were preserved." = "发生较多错误后已不再保留原始文档片段，但原始错误详情已完整保留。";
+"GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "已打开 GitHub，但暂时无法自动登记回复追踪。请在 FluxMarkdown 中打开“我的反馈”来追踪此报告。";
+"The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "此前保存的附件上传记录在服务器上已不可用。请点击“继续”重新上传一份副本，或取消勾选附件以继续。";

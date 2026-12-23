@@ -215,7 +215,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     /// so any queued or in-flight scheme reads for the previous document abort without firing callbacks.
     func invalidateResources() {
         stateLock.lock()
-        resourceGeneration += 1
+        resourceGeneration = max(resourceGeneration, nextStagedGeneration) + 1
+        nextStagedGeneration = resourceGeneration
+        stagedResources = nil
         rotateGenerationQueueLocked()
         committedBytesByPath.removeAll()
         reservedBytesByPath.removeAll()
@@ -225,6 +227,80 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         _baseDirectory = nil
         stateLock.unlock()
         settleGenerationCancelledTasks(retired)
+    }
+
+    private struct StagedResourceSet {
+        let generation: Int
+        let baseDirectory: URL?
+        let resourcesByPath: [String: AuthorizedLocalResource]
+        let prefixAliases: [(rawPrefix: String, canonicalPrefix: String)]
+    }
+    private var nextStagedGeneration: Int = 0
+    private var stagedResources: StagedResourceSet?
+
+    /// Stages a candidate render's authorized resources WITHOUT retiring the currently visible
+    /// DOM's authorized resources or in-flight image tasks until DOM commit (Q22-24).
+    /// Call `commitStagedResources(generation:)` on DOM commit, or `discardStagedResources(generation:)`
+    /// if the candidate render fails or is superseded.
+    @discardableResult
+    func stageAuthorizedResources(
+        _ resources: [AuthorizedLocalResource],
+        baseDirectory: URL?,
+        prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
+    ) -> Int {
+        var map: [String: AuthorizedLocalResource] = [:]
+        map.reserveCapacity(resources.count)
+        for resource in resources {
+            map[resource.canonicalPath] = resource
+        }
+        stateLock.lock()
+        nextStagedGeneration = max(resourceGeneration, nextStagedGeneration) + 1
+        let assigned = nextStagedGeneration
+        stagedResources = StagedResourceSet(
+            generation: assigned,
+            baseDirectory: baseDirectory,
+            resourcesByPath: map,
+            prefixAliases: prefixAliases
+        )
+        stateLock.unlock()
+        return assigned
+    }
+
+    /// Atomically promotes staged resources to the sole committed generation and retires tasks from
+    /// the replaced previous DOM (Q22-24).
+    @discardableResult
+    func commitStagedResources(generation: Int) -> Bool {
+        stateLock.lock()
+        guard let staged = stagedResources, staged.generation == generation else {
+            stateLock.unlock()
+            return false
+        }
+        stagedResources = nil
+        resourceGeneration = staged.generation
+        rotateGenerationQueueLocked()
+        committedBytesByPath.removeAll()
+        reservedBytesByPath.removeAll()
+        let retired = retireInFlightGroupsLocked()
+        _baseDirectory = staged.baseDirectory
+        authorizedResourcesByPath = staged.resourcesByPath
+        self.prefixAliases = staged.prefixAliases
+        stateLock.unlock()
+        settleGenerationCancelledTasks(retired)
+        return true
+    }
+
+    /// Discards uncommitted staged resources for a failed or superseded render while leaving the
+    /// currently visible committed preview's image authorizations completely intact (Q22-24).
+    func discardStagedResources(generation: Int? = nil) {
+        stateLock.lock()
+        if let generation {
+            if stagedResources?.generation == generation {
+                stagedResources = nil
+            }
+        } else {
+            stagedResources = nil
+        }
+        stateLock.unlock()
     }
 
     /// Atomically installs a pre-validated, descriptor-bound resource snapshot computed off the main thread.
@@ -241,7 +317,9 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
             map[resource.canonicalPath] = resource
         }
         stateLock.lock()
-        resourceGeneration += 1
+        resourceGeneration = max(resourceGeneration, nextStagedGeneration) + 1
+        nextStagedGeneration = resourceGeneration
+        stagedResources = nil
         rotateGenerationQueueLocked()
         let assigned = resourceGeneration
         committedBytesByPath.removeAll()
@@ -435,10 +513,28 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         guard let url = urlSchemeTask.request.url else { return }
 
         stateLock.lock()
-        let hasBase = _baseDirectory != nil
+        let hasBase = (_baseDirectory != nil) || (stagedResources?.baseDirectory != nil)
         let generation = resourceGeneration
         let readLimits = activeLimits
-        let resource = hasBase ? lookupAuthorizedResourceLocked(for: url) : nil
+        let resource: AuthorizedLocalResource?
+        if hasBase {
+            let committedHit = (_baseDirectory != nil) ? lookupAuthorizedResourceLocked(for: url) : nil
+            if let committedHit {
+                resource = committedHit
+            } else if let staged = stagedResources, staged.baseDirectory != nil {
+                let rawPath = resolveFilePath(from: url)
+                let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path
+                resource = Self.lookupNormalizedResource(
+                    standardizedPath: standardized,
+                    resources: staged.resourcesByPath,
+                    prefixAliases: staged.prefixAliases
+                )
+            } else {
+                resource = nil
+            }
+        } else {
+            resource = nil
+        }
         stateLock.unlock()
 
         guard hasBase else {
@@ -588,7 +684,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                     if let readOverride {
                         return try readOverride(resource, effectiveMaxBytes, isCancelled)
                     }
-                    return try resource.readBounded(maxBytes: effectiveMaxBytes, shouldCancel: isCancelled)
+                    return try resource.readBounded(maxBytes: effectiveMaxBytes, verifyRevision: true, shouldCancel: isCancelled)
                 }
             }
 

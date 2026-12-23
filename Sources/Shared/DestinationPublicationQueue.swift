@@ -22,6 +22,20 @@ final class DestinationPublicationQueue {
 
     struct Ticket: Hashable {
         fileprivate let sequence: UInt64
+        let expectation: DestinationExpectation
+
+        fileprivate init(sequence: UInt64, expectation: DestinationExpectation = .allowOverwrite) {
+            self.sequence = sequence
+            self.expectation = expectation
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(sequence)
+        }
+
+        static func == (lhs: Ticket, rhs: Ticket) -> Bool {
+            lhs.sequence == rhs.sequence
+        }
     }
 
     private final class DrainWaiter {
@@ -47,6 +61,7 @@ final class DestinationPublicationQueue {
     private var queuesByKey: [String: DispatchQueue] = [:]
     private var pendingCountByKey: [String: Int] = [:]
     private var highWaterByKey: [String: UInt64] = [:]
+    private var lastPublishedRevisionByKey: [String: BoundedFileReader.FileRevisionSnapshot] = [:]
     private var drainWaiters: [DrainWaiter] = []
 
     /// True when one or more confirmed destination saves (reports, HTML/PDF exports, ZIPs, drafts)
@@ -119,17 +134,89 @@ final class DestinationPublicationQueue {
 
     /// Optional test hook replacing off-main canonical path resolution to simulate slow mounts (H11-14).
     var canonicalPathResolverForTesting: ((URL) -> String)?
+    /// Optional test hook overriding volume case-sensitivity detection for deterministic
+    /// case-insensitive vs case-sensitive destination key verification (Q22-02).
+    var volumeCaseSensitiveOverrideForTesting: ((URL) -> Bool)?
+
+    /// Computes a stable physical destination key anchored on the nearest existing ancestor
+    /// directory's kernel `(st_dev, st_ino)` identity plus volume-aware leaf case folding so
+    /// case variants of an absent file (e.g. `Diagram.png` vs `diagram.png`) serialize on a
+    /// case-insensitive volume while remaining distinct on a case-sensitive volume (Q22-02).
+    static func canonicalDestinationKey(
+        for url: URL,
+        volumeCaseSensitiveOverride: ((URL) -> Bool)? = nil
+    ) -> String {
+        let standardized = url.standardizedFileURL
+        var trailingComponents: [String] = []
+        var cursor = standardized
+        let fm = FileManager.default
+
+        // Walk up to the nearest existing ancestor (starting from parent so an existing leaf
+        // still anchors on its parent directory + leaf spelling, or resolves directory symlinks).
+        var ancestor = cursor.deletingLastPathComponent()
+        trailingComponents.append(cursor.lastPathComponent)
+        while !fm.fileExists(atPath: ancestor.path) {
+            let parent = ancestor.deletingLastPathComponent()
+            if parent.path == ancestor.path { break }
+            trailingComponents.append(ancestor.lastPathComponent)
+            ancestor = parent
+        }
+        trailingComponents.reverse()
+
+        let resolvedAncestor = ancestor.resolvingSymlinksInPath().standardizedFileURL
+        var st = stat()
+        let hasStat = resolvedAncestor.withUnsafeFileSystemRepresentation { path -> Bool in
+            guard let path else { return false }
+            return stat(path, &st) == 0
+        }
+        let anchorPrefix: String
+        if hasStat {
+            anchorPrefix = "dev:\(st.st_dev):ino:\(st.st_ino)"
+        } else {
+            anchorPrefix = "path:\(resolvedAncestor.path)"
+        }
+
+        let isCaseSensitive: Bool
+        if let override = volumeCaseSensitiveOverride {
+            isCaseSensitive = override(resolvedAncestor)
+        } else if let values = try? resolvedAncestor.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey]),
+                  let flag = values.volumeSupportsCaseSensitiveNames {
+            isCaseSensitive = flag
+        } else {
+            let pc = resolvedAncestor.withUnsafeFileSystemRepresentation { path -> Int in
+                guard let path else { return -1 }
+                return pathconf(path, _PC_CASE_SENSITIVE)
+            }
+            // Default to case-insensitive (macOS APFS/HFS+ default) when indeterminate.
+            isCaseSensitive = (pc == 1)
+        }
+
+        let normalizedTail = trailingComponents.map { component -> String in
+            if isCaseSensitive {
+                return component
+            }
+            return component.precomposedStringWithCanonicalMapping.lowercased(with: Locale(identifier: "en_US_POSIX"))
+        }.joined(separator: "/")
+
+        return "\(anchorPrefix)/\(normalizedTail)"
+    }
 
     /// Allocates a confirmation-order ticket synchronously with ZERO filesystem I/O.
-    /// Every reserved ticket MUST either be passed to `enqueueConfirmedWrite(ticket:to:execute:)`
+    /// Every reserved ticket MUST either be passed to `enqueueConfirmedWrite*`
     /// or retired via `cancelTicket(_:)` if aborted before enqueue.
-    func reserveTicket() -> Ticket {
+    func reserveTicket(expectation: DestinationExpectation = .allowOverwrite) -> Ticket {
         lock.lock()
         nextSequence &+= 1
         let seq = nextSequence
         inFlightTickets.insert(seq)
         lock.unlock()
-        return Ticket(sequence: seq)
+        return Ticket(sequence: seq, expectation: expectation)
+    }
+
+    /// Allocates a confirmation-order ticket bound to the destination's captured state
+    /// (`.mustNotExist` or `.replaceExisting(revision)`) at confirmation time (Q22-01).
+    func reserveTicket(for destinationURL: URL) -> Ticket {
+        reserveTicket(expectation: DestinationExpectation.capture(at: destinationURL))
     }
 
     /// Retires an unused ticket that aborted before reaching destination publication.
@@ -144,25 +231,32 @@ final class DestinationPublicationQueue {
         notifyDrainedWaiters(waiters)
     }
 
-    /// Enqueues a confirmed destination write ordered by `ticket`, capturing the explicit
-    /// `PublicationOutcome` so drain waiters distinguish succeeded, failed, cancelled, and
-    /// superseded writes (Q14-11, H14-05).
+    /// Enqueues a confirmed destination write ordered by `ticket`, providing the captured
+    /// `DestinationExpectation` and any self-published revision from an earlier ticket on the
+    /// same destination key so external sentinel files are never silently overwritten (Q22-01, Q22-02).
     @discardableResult
-    func enqueueConfirmedWriteWithOutcome(
+    func enqueueConfirmedWriteWithExpectation(
         ticket existingTicket: Ticket? = nil,
         to url: URL,
-        execute: @escaping (_ isSuperseded: @escaping () -> Bool, _ done: @escaping (PublicationOutcome) -> Void) -> Void
+        execute: @escaping (
+            _ isSuperseded: @escaping () -> Bool,
+            _ expectation: DestinationExpectation,
+            _ selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot?,
+            _ done: @escaping (PublicationOutcome, BoundedFileReader.FileRevisionSnapshot?) -> Void
+        ) -> Void
     ) -> Ticket {
         let ticket = existingTicket ?? reserveTicket()
         let mySeq = ticket.sequence
+        let ticketExpectation = ticket.expectation
         let resolver = canonicalPathResolverForTesting
+        let caseOverride = volumeCaseSensitiveOverrideForTesting
 
         resolveQueue.async { [weak self] in
             guard let self else {
-                execute({ true }, { _ in })
+                execute({ true }, ticketExpectation, nil, { _, _ in })
                 return
             }
-            let destKey = resolver?(url) ?? url.standardizedFileURL.resolvingSymlinksInPath().path
+            let destKey = resolver?(url) ?? Self.canonicalDestinationKey(for: url, volumeCaseSensitiveOverride: caseOverride)
 
             self.lock.lock()
             let existingHigh = self.highWaterByKey[destKey] ?? 0
@@ -173,7 +267,7 @@ final class DestinationPublicationQueue {
                 let waiters = self.takeDrainWaitersIfIdleLocked()
                 self.lock.unlock()
                 self.notifyDrainedWaiters(waiters)
-                execute({ true }, { _ in })
+                execute({ true }, ticketExpectation, nil, { _, _ in })
                 return
             }
             self.highWaterByKey[destKey] = mySeq
@@ -197,23 +291,35 @@ final class DestinationPublicationQueue {
             }
 
             destQueue.async { [weak self] in
+                guard let self else {
+                    execute({ true }, ticketExpectation, nil, { _, _ in })
+                    return
+                }
+                self.lock.lock()
+                let priorSelfPublished = self.lastPublishedRevisionByKey[destKey]
+                self.lock.unlock()
+
                 let sem = DispatchSemaphore(value: 0)
                 let releaseLock = NSLock()
                 var released = false
                 var reportedOutcome: PublicationOutcome = .succeeded
-                let finish: (PublicationOutcome) -> Void = { outcome in
+                var newlyPublishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil
+                let finish: (PublicationOutcome, BoundedFileReader.FileRevisionSnapshot?) -> Void = { outcome, publishedRev in
                     releaseLock.lock()
                     guard !released else { releaseLock.unlock(); return }
                     released = true
                     reportedOutcome = outcome
+                    newlyPublishedRevision = publishedRev
                     releaseLock.unlock()
                     sem.signal()
                 }
-                execute(isSuperseded, finish)
+                execute(isSuperseded, ticketExpectation, priorSelfPublished, finish)
                 sem.wait()
 
-                guard let self else { return }
                 self.lock.lock()
+                if reportedOutcome == .succeeded, let rev = newlyPublishedRevision {
+                    self.lastPublishedRevisionByKey[destKey] = rev
+                }
                 let remaining = (self.pendingCountByKey[destKey] ?? 1) - 1
                 if remaining <= 0 {
                     self.pendingCountByKey.removeValue(forKey: destKey)
@@ -232,6 +338,23 @@ final class DestinationPublicationQueue {
         return ticket
     }
 
+    /// Enqueues a confirmed destination write ordered by `ticket`, capturing the explicit
+    /// `PublicationOutcome` so drain waiters distinguish succeeded, failed, cancelled, and
+    /// superseded writes (Q14-11, H14-05).
+    @discardableResult
+    func enqueueConfirmedWriteWithOutcome(
+        ticket existingTicket: Ticket? = nil,
+        to url: URL,
+        execute: @escaping (_ isSuperseded: @escaping () -> Bool, _ done: @escaping (PublicationOutcome) -> Void) -> Void
+    ) -> Ticket {
+        enqueueConfirmedWriteWithExpectation(ticket: existingTicket, to: url) { isSuperseded, _, _, done in
+            execute(isSuperseded) { outcome in
+                let rev = (outcome == .succeeded) ? PrivateFileWriter.lstatRevision(at: url) : nil
+                done(outcome, rev)
+            }
+        }
+    }
+
     /// Backwards-compatible wrapper for callers that settle without an explicit outcome.
     @discardableResult
     func enqueueConfirmedWrite(
@@ -247,6 +370,7 @@ final class DestinationPublicationQueue {
     private func pruneHighWaterLocked() {
         if inFlightTickets.isEmpty {
             highWaterByKey.removeAll()
+            lastPublishedRevisionByKey.removeAll()
             return
         }
         guard let oldestInFlight = inFlightTickets.min() else { return }
@@ -254,6 +378,9 @@ final class DestinationPublicationQueue {
         // AND keep any key with currently pending writes.
         highWaterByKey = highWaterByKey.filter { key, highSeq in
             pendingCountByKey[key] != nil || highSeq >= oldestInFlight
+        }
+        lastPublishedRevisionByKey = lastPublishedRevisionByKey.filter { key, _ in
+            highWaterByKey[key] != nil
         }
     }
 

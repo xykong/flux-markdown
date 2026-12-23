@@ -49,8 +49,11 @@ public class SharedPreferenceStore {
         case uninitialized
         case valid(FileFingerprint)
         case absent
-        case invalidOnDisk
+        case invalidOnDisk(FileFingerprint?)
     }
+
+    /// Cap preference plist input so a huge or malformed plist cannot exhaust memory or CPU (Q22-15).
+    static let maxPreferenceFileBytes = 2 * 1024 * 1024
 
     private enum DiskReadOutcome {
         case loaded([String: Any])
@@ -71,6 +74,11 @@ public class SharedPreferenceStore {
     /// Dedicated serial I/O queue so cross-process `flock` waits never block in-memory reads
     /// or the main thread during debounced saves / relaunch persistence (H7-12).
     private let ioQueue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore.IO", qos: .utility)
+    /// Dedicated concurrent queue for bounded off-main preference refreshes (Q22-15).
+    private let refreshIOQueue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore.Refresh", qos: .utility, attributes: .concurrent)
+    private var asyncRefreshInFlight = false
+    private var asyncRefreshPending = false
+    private var asyncRefreshWaiters: [(Bool, [String: Any]) -> Void] = []
 
     /// Retained for source compatibility; both host and extension now use fast
     /// stat-fingerprint (inode + nanosecond mtime/ctime + size) invalidation.
@@ -214,11 +222,14 @@ public class SharedPreferenceStore {
             if let reader = diskDataReaderForTesting {
                 data = try reader(fileURL)
             } else {
-                data = try Data(contentsOf: fileURL)
+                data = try BoundedFileReader.read(fileURL, maxBytes: Self.maxPreferenceFileBytes, rejectSymlink: false)
             }
         } catch {
             if Self.isNoSuchFileError(error) {
                 return .absent
+            }
+            if (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.fileReadTooLarge.rawValue {
+                return .corruptPlist
             }
             throw error
         }
@@ -235,11 +246,28 @@ public class SharedPreferenceStore {
 
     private static func loadValidatedSnapshot(
         from fileURL: URL,
+        diskReader: ((URL) throws -> Data)? = nil,
         afterReadHook: (() -> Void)? = nil
     ) -> (dict: [String: Any]?, fingerprint: FileFingerprint?, fileExists: Bool) {
         for attempt in 0..<2 {
             let before = fileFingerprint(of: fileURL)
-            let dict = NSDictionary(contentsOf: fileURL) as? [String: Any]
+            let dict: [String: Any]?
+            do {
+                let rawData: Data
+                if let diskReader {
+                    rawData = try diskReader(fileURL)
+                } else {
+                    rawData = try BoundedFileReader.read(fileURL, maxBytes: Self.maxPreferenceFileBytes, rejectSymlink: false)
+                }
+                if rawData.count <= Self.maxPreferenceFileBytes,
+                   let parsed = try? PropertyListSerialization.propertyList(from: rawData, options: [], format: nil) as? [String: Any] {
+                    dict = parsed
+                } else {
+                    dict = nil
+                }
+            } catch {
+                dict = nil
+            }
             if attempt == 0 { afterReadHook?() }
             let after = fileFingerprint(of: fileURL)
             if before == after {
@@ -248,7 +276,7 @@ public class SharedPreferenceStore {
             }
             if attempt == 1 {
                 let exists = (after != nil) || FileManager.default.fileExists(atPath: fileURL.path)
-                return (dict, nil, exists)
+                return (dict, after, exists)
             }
         }
         return (nil, nil, FileManager.default.fileExists(atPath: fileURL.path))
@@ -295,7 +323,7 @@ public class SharedPreferenceStore {
             self.snapshotState = initial.fingerprint.map { .valid($0) } ?? .uninitialized
         } else if initial.fileExists {
             self.cache = [:]
-            self.snapshotState = .invalidOnDisk
+            self.snapshotState = .invalidOnDisk(initial.fingerprint)
         } else {
             self.cache = [:]
             self.snapshotState = .absent
@@ -485,6 +513,119 @@ public class SharedPreferenceStore {
     }
 
     // MARK: - Reading
+
+    /// Returns the validated in-memory snapshot immediately with ZERO filesystem I/O so UI and
+    /// Quick Look preparation paths never block behind a stalled preferences directory or bad plist (Q22-15).
+    public func cachedSnapshot() -> [String: Any] {
+        queue.sync { cache }
+    }
+
+    /// Performs a bounded off-main disk refresh without blocking `cachedSnapshot()`, coalescing
+    /// concurrent refresh requests and settling callers within `timeout` seconds (Q22-15).
+    public func refreshAsync(
+        timeout: TimeInterval = 2.0,
+        completion: ((_ changed: Bool, _ snapshot: [String: Any]) -> Void)? = nil
+    ) {
+        let shouldStart: Bool = queue.sync {
+            if let completion {
+                var settled = false
+                let lock = NSLock()
+                let deliverOnce: (Bool, [String: Any]) -> Void = { changed, snap in
+                    lock.lock()
+                    guard !settled else { lock.unlock(); return }
+                    settled = true
+                    lock.unlock()
+                    DispatchQueue.main.async { completion(changed, snap) }
+                }
+                asyncRefreshWaiters.append(deliverOnce)
+                let snapFallback = cache
+                DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout)) {
+                    deliverOnce(false, snapFallback)
+                }
+            }
+            if asyncRefreshInFlight {
+                asyncRefreshPending = true
+                return false
+            }
+            asyncRefreshInFlight = true
+            return true
+        }
+        guard shouldStart else { return }
+        runNextAsyncRefresh()
+    }
+
+    private func runNextAsyncRefresh() {
+        let url = fileURL
+        let reader = diskDataReaderForTesting
+        let hook = afterDiskReadBeforeFingerprintCapture
+        let currentState: SnapshotState = queue.sync { snapshotState }
+
+        refreshIOQueue.async { [weak self] in
+            guard let self else { return }
+            let currentFP = Self.fileFingerprint(of: url)
+            let needsRead: Bool
+            if let currentFP {
+                switch currentState {
+                case .valid(let prev) where prev == currentFP:
+                    needsRead = false
+                case .invalidOnDisk(let bad) where bad == currentFP:
+                    needsRead = false
+                default:
+                    needsRead = true
+                }
+            } else {
+                needsRead = !(currentState == .absent && !FileManager.default.fileExists(atPath: url.path))
+            }
+
+            let loadedSnapshot: (dict: [String: Any]?, fingerprint: FileFingerprint?, fileExists: Bool)? = needsRead
+                ? Self.loadValidatedSnapshot(from: url, diskReader: reader, afterReadHook: hook)
+                : nil
+
+            let (changed, updatedSnap, waiters, runAgain): (Bool, [String: Any], [(Bool, [String: Any]) -> Void], Bool) = self.queue.sync {
+                var didChange = false
+                if let snapshot = loadedSnapshot {
+                    self._diskReloadCountForTesting += 1
+                    let prevComparable = self.cache.mapValues { String(describing: $0) }
+                    var loaded: [String: Any]
+                    if let dict = snapshot.dict {
+                        loaded = dict
+                        self.snapshotState = snapshot.fingerprint.map { .valid($0) } ?? .uninitialized
+                    } else if snapshot.fileExists {
+                        os_log("WARNING: plist at %{private}@ exists but failed to parse — keeping cached values",
+                               log: self.logger, type: .error, self.fileURL.path)
+                        loaded = self.cache
+                        self.snapshotState = .invalidOnDisk(snapshot.fingerprint ?? currentFP)
+                    } else {
+                        loaded = [:]
+                        self.snapshotState = .absent
+                    }
+                    for key in self.dirtyRemovals {
+                        loaded.removeValue(forKey: key)
+                    }
+                    for (key, value) in self.dirtyValues {
+                        loaded[key] = value
+                    }
+                    self.cache = loaded
+                    let nextComparable = loaded.mapValues { String(describing: $0) }
+                    didChange = (prevComparable != nextComparable)
+                }
+                let callbacks = self.asyncRefreshWaiters
+                self.asyncRefreshWaiters.removeAll()
+                let pending = self.asyncRefreshPending
+                self.asyncRefreshPending = false
+                if !pending {
+                    self.asyncRefreshInFlight = false
+                }
+                return (didChange, self.cache, callbacks, pending)
+            }
+            for cb in waiters {
+                cb(changed, updatedSnap)
+            }
+            if runAgain {
+                self.runNextAsyncRefresh()
+            }
+        }
+    }
 
     /// Returns one validated snapshot (with local dirty overlays applied) from at most ONE disk
     /// reload attempt so batch observations and render setups never re-parse a malformed plist
@@ -742,29 +883,37 @@ public class SharedPreferenceStore {
 
     /// Must be called within `queue.sync`.
     /// Uses nanosecond stat fingerprint (device, inode, size, mtime, ctime) with before/after
-    /// validation and distinguishes verified absence from on-disk parse corruption (S2-23).
+    /// validation, distinguishes verified absence from on-disk parse corruption (S2-23), and
+    /// suppresses repeated parse attempts for the exact same invalid on-disk revision (Q22-15).
     private func reloadIfNeeded() {
         let current = Self.fileFingerprint(of: fileURL)
         if let current {
             if case .valid(let prev) = snapshotState, prev == current {
                 return
             }
-            reloadFromDisk()
+            if case .invalidOnDisk(let badFP) = snapshotState, let badFP, badFP == current {
+                return
+            }
+            reloadFromDisk(preCapturedFingerprint: current)
         } else {
             // File is absent (or unstatable): only skip reload when we ALREADY verified absence.
             // If the previous state was `.valid` or `.invalidOnDisk`, reload so stale cached keys clear (S2-23).
             if snapshotState == .absent && !FileManager.default.fileExists(atPath: fileURL.path) {
                 return
             }
-            reloadFromDisk()
+            reloadFromDisk(preCapturedFingerprint: nil)
         }
     }
 
     /// Must be called within `queue.sync`. Replays any pending local dirty keys on top of
     /// newly loaded disk contents so external writes never clobber unsaved local edits.
-    private func reloadFromDisk() {
+    private func reloadFromDisk(preCapturedFingerprint: FileFingerprint? = nil) {
         _diskReloadCountForTesting += 1
-        let snapshot = Self.loadValidatedSnapshot(from: fileURL, afterReadHook: afterDiskReadBeforeFingerprintCapture)
+        let snapshot = Self.loadValidatedSnapshot(
+            from: fileURL,
+            diskReader: diskDataReaderForTesting,
+            afterReadHook: afterDiskReadBeforeFingerprintCapture
+        )
         var loaded: [String: Any]
         if let dict = snapshot.dict {
             loaded = dict
@@ -773,7 +922,7 @@ public class SharedPreferenceStore {
             os_log("WARNING: plist at %{private}@ exists but failed to parse — keeping cached values",
                    log: logger, type: .error, fileURL.path)
             loaded = cache
-            snapshotState = .invalidOnDisk
+            snapshotState = .invalidOnDisk(snapshot.fingerprint ?? preCapturedFingerprint)
         } else {
             loaded = [:]
             snapshotState = .absent

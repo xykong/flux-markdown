@@ -366,8 +366,11 @@ enum LinkNavigation {
     }
 
     private static func isRegularFile(_ url: URL) -> Bool {
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return false }
-        return !isDirectory.boolValue
+        var st = stat()
+        let rc = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return stat(path, &st)
+        }
+        return rc == 0 && (st.st_mode & S_IFMT) == S_IFREG
     }
 }

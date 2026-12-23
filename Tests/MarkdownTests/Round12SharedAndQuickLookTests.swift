@@ -796,13 +796,15 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
         var callbacks: [(Bool) -> Void] = []
         vc.searchDocumentOpener = { _, cb in callbacks.append(cb) }
 
-        // Fire two Cmd-F requests while the first is still pending.
+        // Fire Cmd-F, advance document size/content so a second distinct Cmd-F supersedes the first
+        // (identical repeated Cmd-F while pending is intentionally coalesced per Q22-34).
         let keyEvent = NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [.command],
             timestamp: 0, windowNumber: 0, context: nil,
             characters: "f", charactersIgnoringModifiers: "f", isARepeat: false, keyCode: 3
         )!
         _ = vc.performKeyEquivalent(with: keyEvent)
+        vc.setPendingMarkdownForTesting("# Search updated\n", fileSize: 17)
         _ = vc.performKeyEquivalent(with: keyEvent)
         XCTAssertEqual(callbacks.count, 2)
 

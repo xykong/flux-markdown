@@ -235,6 +235,7 @@ final class HostFileMonitor {
 
     private let customIOQueue: DispatchQueue?
     private let startupTimeout: TimeInterval
+    private let pollTimeout: TimeInterval
     private let revisionProvider: (URL) -> BoundedFileReader.FileRevisionSnapshot?
     private let openDescriptor: (URL) -> Int32
     private let closeDescriptor: (Int32) -> Void
@@ -248,6 +249,11 @@ final class HostFileMonitor {
     private var fileMonitor: DispatchSourceFileSystemObject?
     private var pollingTimer: Timer?
     private var pendingRenameWorkItem: DispatchWorkItem?
+    private var activePollToken: UUID?
+    private var activePollTimeoutWorkItem: DispatchWorkItem?
+    private var activePhysicalPollCount = 0
+    private let maxPhysicalPollProbes = 2
+    private var unavailableNotifiedInGeneration = false
     private(set) var isPollProbeInFlight = false
     private(set) var lastKnownRevision: BoundedFileReader.FileRevisionSnapshot?
     private(set) var lastObservedDiskRevision: BoundedFileReader.FileRevisionSnapshot?
@@ -255,12 +261,14 @@ final class HostFileMonitor {
     init(
         ioQueue: DispatchQueue? = nil,
         startupTimeout: TimeInterval = 5.0,
+        pollTimeout: TimeInterval = 5.0,
         revisionProvider: @escaping (URL) -> BoundedFileReader.FileRevisionSnapshot? = { BoundedFileReader.revision(at: $0) },
         openDescriptor: @escaping (URL) -> Int32 = { Darwin.open($0.path, O_EVTONLY) },
         closeDescriptor: @escaping (Int32) -> Void = { _ = Darwin.close($0) }
     ) {
         self.customIOQueue = ioQueue
         self.startupTimeout = max(0.05, startupTimeout)
+        self.pollTimeout = max(0.05, pollTimeout)
         self.revisionProvider = revisionProvider
         self.openDescriptor = openDescriptor
         self.closeDescriptor = closeDescriptor
@@ -275,16 +283,65 @@ final class HostFileMonitor {
         if let rev { lastObservedDiskRevision = rev }
     }
 
+    private func installDispatchSourceIfValid(
+        fd: Int32,
+        expectedGeneration: Int,
+        isStillActive: @escaping () -> Bool,
+        onWriteEvent: @escaping () -> Void,
+        onRenameOrDelete: @escaping () -> Void
+    ) {
+        let closeFD = closeDescriptor
+        guard fd >= 0, fileMonitor == nil, monitorGeneration == expectedGeneration, isStillActive() else {
+            if fd >= 0 { closeFD(fd) }
+            return
+        }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .delete, .rename],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            guard let self, self.monitorGeneration == expectedGeneration, isStillActive() else { return }
+            let flags = source.data
+            if flags.contains(.delete) || flags.contains(.rename) {
+                self.stopDispatchMonitor()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self, self.monitorGeneration == expectedGeneration, isStillActive() else { return }
+                    self.pendingRenameWorkItem = nil
+                    onRenameOrDelete()
+                }
+                self.pendingRenameWorkItem?.cancel()
+                self.pendingRenameWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+                return
+            }
+            onWriteEvent()
+        }
+        let capturedFD = fd
+        source.setCancelHandler {
+            closeFD(capturedFD)
+        }
+        source.resume()
+        self.fileMonitor = source
+    }
+
     private func ensurePollingTimerInstalled(
         url: URL,
         pollingInterval: TimeInterval,
         expectedGeneration: Int,
         isStillActive: @escaping () -> Bool,
-        onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void
+        onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void,
+        onPollUnavailable: (() -> Void)? = nil
     ) {
         guard monitorGeneration == expectedGeneration, pollingTimer == nil else { return }
         pollingTimer = Timer.scheduledTimer(withTimeInterval: pollingInterval, repeats: true) { [weak self] _ in
-            self?.pollOnce(url: url, expectedGeneration: expectedGeneration, isStillActive: isStillActive, onPollRevision: onPollRevision)
+            self?.pollOnce(
+                url: url,
+                expectedGeneration: expectedGeneration,
+                isStillActive: isStillActive,
+                onPollRevision: onPollRevision,
+                onPollUnavailable: onPollUnavailable
+            )
         }
     }
 
@@ -295,20 +352,22 @@ final class HostFileMonitor {
         onInitialRevision: @escaping (BoundedFileReader.FileRevisionSnapshot?) -> Void,
         onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void,
         onWriteEvent: @escaping () -> Void,
-        onRenameOrDelete: @escaping () -> Void
+        onRenameOrDelete: @escaping () -> Void,
+        onPollUnavailable: (() -> Void)? = nil
     ) {
         stop()
         monitorGeneration += 1
         let capturedGen = monitorGeneration
-        // Give each generation separate startup and poll serial queues so a stalled descriptor open
-        // never blocks fallback polling for the same document OR startup for a later document (Q15-08, Q16-04).
+        // Give each generation separate startup and concurrent poll queues so a stalled descriptor
+        // open or stalled fallback poll never blocks replacement probes or unrelated documents (Q15-08, Q16-04, Q22-14).
         let startupQueue = customIOQueue ?? DispatchQueue(
             label: "com.xykong.Markdown.FileMonitorIO.startup-\(capturedGen)",
             qos: .utility
         )
         let pollQueue = DispatchQueue(
             label: "com.xykong.Markdown.FileMonitorIO.poll-\(capturedGen)",
-            qos: .utility
+            qos: .utility,
+            attributes: .concurrent
         )
         let cancelToken = GenerationCancelToken()
         activeStartupQueue = startupQueue
@@ -316,6 +375,7 @@ final class HostFileMonitor {
         activeCancelToken = cancelToken
         startupFallbackActive = false
         didObserveFallbackPollRevision = false
+        unavailableNotifiedInGeneration = false
         let revProvider = revisionProvider
         let openFD = openDescriptor
         let closeFD = closeDescriptor
@@ -334,13 +394,15 @@ final class HostFileMonitor {
                 pollingInterval: pollingInterval,
                 expectedGeneration: capturedGen,
                 isStillActive: isStillActive,
-                onPollRevision: onPollRevision
+                onPollRevision: onPollRevision,
+                onPollUnavailable: onPollUnavailable
             )
             self.pollOnce(
                 url: url,
                 expectedGeneration: capturedGen,
                 isStillActive: isStillActive,
-                onPollRevision: onPollRevision
+                onPollRevision: onPollRevision,
+                onPollUnavailable: onPollUnavailable
             )
         }
         startupFallbackWorkItem = fallbackWork
@@ -355,6 +417,10 @@ final class HostFileMonitor {
                 if fd >= 0 { closeFD(fd) }
                 return
             }
+            // Validate the late descriptor's live stat if needed before hopping to main.
+            var fdStat = stat()
+            let fdStatOK = (fd >= 0) && (Darwin.fstat(fd, &fdStat) == 0)
+            let fdIdentity: FileIdentity? = fdStatOK ? FileIdentity(fdStat) : nil
             DispatchQueue.main.async {
                 guard let self,
                       self.monitorGeneration == capturedGen,
@@ -365,11 +431,32 @@ final class HostFileMonitor {
                 }
                 self.startupFallbackWorkItem?.cancel()
                 self.startupFallbackWorkItem = nil
-                // Once fallback polling has taken over after startup timeout, close the obsolete
-                // late descriptor and never let the stale pre-stall initial revision overwrite or
-                // regress a newer poll baseline (Q16-04).
+                // Once fallback polling has taken over after startup timeout, never let a stale
+                // pre-stall initial revision regress a newer poll baseline; however, if the late
+                // descriptor is valid (and matches any observed poll inode or fallback has not yet
+                // observed a revision), adopt it for live kernel write/rename events (Q16-04, Q22-14).
                 if self.startupFallbackActive {
-                    if fd >= 0 { closeFD(fd) }
+                    let canAdoptFD: Bool
+                    if fd >= 0 {
+                        if let observed = self.lastObservedDiskRevision, let fdIdentity {
+                            canAdoptFD = (observed.identity == fdIdentity)
+                        } else {
+                            canAdoptFD = !self.didObserveFallbackPollRevision
+                        }
+                    } else {
+                        canAdoptFD = false
+                    }
+                    if canAdoptFD {
+                        self.installDispatchSourceIfValid(
+                            fd: fd,
+                            expectedGeneration: capturedGen,
+                            isStillActive: isStillActive,
+                            onWriteEvent: onWriteEvent,
+                            onRenameOrDelete: onRenameOrDelete
+                        )
+                    } else if fd >= 0 {
+                        closeFD(fd)
+                    }
                     return
                 }
                 // Keep observed disk revision separate from displayed `lastKnownRevision` on monitor startup
@@ -385,34 +472,13 @@ final class HostFileMonitor {
                 }
 
                 if fd >= 0 {
-                    let source = DispatchSource.makeFileSystemObjectSource(
-                        fileDescriptor: fd,
-                        eventMask: [.write, .delete, .rename],
-                        queue: .main
+                    self.installDispatchSourceIfValid(
+                        fd: fd,
+                        expectedGeneration: capturedGen,
+                        isStillActive: isStillActive,
+                        onWriteEvent: onWriteEvent,
+                        onRenameOrDelete: onRenameOrDelete
                     )
-                    source.setEventHandler { [weak self] in
-                        guard let self, self.monitorGeneration == capturedGen, isStillActive() else { return }
-                        let flags = source.data
-                        if flags.contains(.delete) || flags.contains(.rename) {
-                            self.stopDispatchMonitor()
-                            let work = DispatchWorkItem { [weak self] in
-                                guard let self, self.monitorGeneration == capturedGen, isStillActive() else { return }
-                                self.pendingRenameWorkItem = nil
-                                onRenameOrDelete()
-                            }
-                            self.pendingRenameWorkItem?.cancel()
-                            self.pendingRenameWorkItem = work
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
-                            return
-                        }
-                        onWriteEvent()
-                    }
-                    let capturedFD = fd
-                    source.setCancelHandler {
-                        closeFD(capturedFD)
-                    }
-                    source.resume()
-                    self.fileMonitor = source
                 }
 
                 self.ensurePollingTimerInstalled(
@@ -420,7 +486,8 @@ final class HostFileMonitor {
                     pollingInterval: pollingInterval,
                     expectedGeneration: capturedGen,
                     isStillActive: isStillActive,
-                    onPollRevision: onPollRevision
+                    onPollRevision: onPollRevision,
+                    onPollUnavailable: onPollUnavailable
                 )
             }
         }
@@ -430,27 +497,70 @@ final class HostFileMonitor {
         url: URL,
         expectedGeneration: Int? = nil,
         isStillActive: @escaping () -> Bool,
-        onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void
+        onPollRevision: @escaping (BoundedFileReader.FileRevisionSnapshot) -> Void,
+        onPollUnavailable: (() -> Void)? = nil
     ) {
         let targetGen = expectedGeneration ?? monitorGeneration
         guard !isPollProbeInFlight, monitorGeneration == targetGen else { return }
+        if activePhysicalPollCount >= maxPhysicalPollProbes {
+            if !unavailableNotifiedInGeneration {
+                unavailableNotifiedInGeneration = true
+                onPollUnavailable?()
+            }
+            return
+        }
         let cancelToken = activeCancelToken ?? GenerationCancelToken()
         let queue = activePollQueue ?? DispatchQueue(
             label: "com.xykong.Markdown.FileMonitorIO.poll-\(targetGen)",
-            qos: .utility
+            qos: .utility,
+            attributes: .concurrent
         )
+        let pollToken = UUID()
         isPollProbeInFlight = true
+        activePollToken = pollToken
+        activePhysicalPollCount += 1
+
+        // Expire a stalled poll owner after `pollTimeout` so monitoring never stays silenced
+        // for the rest of the session, while rejecting any late stale result from the expired probe (Q22-14).
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.monitorGeneration == targetGen,
+                  self.activePollToken == pollToken else { return }
+            self.activePollToken = nil
+            self.activePollTimeoutWorkItem = nil
+            self.isPollProbeInFlight = false
+            if !self.unavailableNotifiedInGeneration {
+                self.unavailableNotifiedInGeneration = true
+                onPollUnavailable?()
+            }
+        }
+        activePollTimeoutWorkItem?.cancel()
+        activePollTimeoutWorkItem = timeoutWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + pollTimeout, execute: timeoutWork)
+
         let revProvider = revisionProvider
         queue.async { [weak self] in
-            guard !cancelToken.isCancelled else { return }
-            let rev = revProvider(url)
-            guard !cancelToken.isCancelled else { return }
+            let rev = cancelToken.isCancelled ? nil : revProvider(url)
             DispatchQueue.main.async {
                 guard let self else { return }
-                if self.monitorGeneration == targetGen {
-                    self.isPollProbeInFlight = false
+                self.activePhysicalPollCount = max(0, self.activePhysicalPollCount - 1)
+                // Only the current unexpired poll owner may clear `isPollProbeInFlight` or publish results (Q22-14).
+                guard self.monitorGeneration == targetGen,
+                      self.activePollToken == pollToken,
+                      !cancelToken.isCancelled else { return }
+                self.activePollTimeoutWorkItem?.cancel()
+                self.activePollTimeoutWorkItem = nil
+                self.activePollToken = nil
+                self.isPollProbeInFlight = false
+                guard isStillActive() else { return }
+                guard let rev else {
+                    if !self.unavailableNotifiedInGeneration {
+                        self.unavailableNotifiedInGeneration = true
+                        onPollUnavailable?()
+                    }
+                    return
                 }
-                guard self.monitorGeneration == targetGen, !cancelToken.isCancelled, isStillActive(), let rev else { return }
+                self.unavailableNotifiedInGeneration = false
                 if self.startupFallbackActive {
                     self.didObserveFallbackPollRevision = true
                 }
@@ -475,8 +585,12 @@ final class HostFileMonitor {
         activePollQueue = nil
         startupFallbackWorkItem?.cancel()
         startupFallbackWorkItem = nil
+        activePollTimeoutWorkItem?.cancel()
+        activePollTimeoutWorkItem = nil
+        activePollToken = nil
         startupFallbackActive = false
         didObserveFallbackPollRevision = false
+        unavailableNotifiedInGeneration = false
         isPollProbeInFlight = false
         stopDispatchMonitor()
         pollingTimer?.invalidate()

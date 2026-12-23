@@ -169,7 +169,26 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// Preserves the last reviewed per-resource digests across description edits so changed on-disk
     /// resource bytes cannot bypass renewed confirmation when the ZIP is rebuilt (H01).
     private var reviewedResourceDigests: [String: String]?
-    private static let attachmentIOQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackAttachmentIO", qos: .userInitiated)
+    /// Concurrent bounded metadata-inspection pool so a stalled journal inspection on one incident
+    /// never deadlocks editing or blocks unrelated report windows (Q22-43).
+    private static let attachmentIOQueue = DispatchQueue(
+        label: "com.xykong.Markdown.FeedbackAttachmentIO",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private static let attachmentInspectionGate = DispatchSemaphore(value: 4)
+    /// Configurable deadline for off-main attachment metadata reads (Q22-43).
+    var metadataInspectionTimeoutForTesting: TimeInterval?
+    static var defaultMetadataInspectionTimeoutForTesting: TimeInterval?
+    private let defaultMetadataInspectionTimeout: TimeInterval = 5.0
+    /// True when this fallback report window is hosted inside the sandboxed Quick Look extension,
+    /// where `FeedbackUploads` write access and attachment receipt transport are unavailable (Q22-40).
+    let isQuickLookFallback: Bool
+    /// Tracks whether the user was explicitly informed an old saved receipt expired and can now
+    /// initiate a replacement upload on their next Continue activation (Q22-44).
+    private var allowReplacementUploadAfterExpiry = false
+    /// Optional hook invoked right before default expectation-checked Save Report write (Q22-01).
+    var beforeSaveReportWriteHookForTesting: ((URL) -> Void)?
     /// Dedicated bounded concurrent queue for reading user-selected replacement documents so a
     /// stalled volume cannot block attachment metadata inspection in this or other report windows (Q13-11).
     private static let documentReplaceQueue = DispatchQueue(
@@ -383,6 +402,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     init(draft: IncidentDraft) {
         self.draft = draft
+        self.isQuickLookFallback = ErrorFeedback.isQuickLookProcess
+        if self.isQuickLookFallback {
+            draft.includeDocument = false
+            draft.shareAttachment = false
+        }
         self.displayedMaterialRevision = draft.materialRevision
         self.lastObservedRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id)
         draft.prepareDefaultContent()
@@ -570,6 +594,18 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         attachmentStack.addArrangedSubview(privacyRow)
 
         attachmentCard.addSubview(attachmentStack)
+        // Quick Look's fallback report transport (`directGitHub`) cannot upload attachments or carry
+        // attachment receipts; keep attachment workflows strictly in the host app (Q22-40).
+        if isQuickLookFallback {
+            includeFile.state = .off
+            includeFile.isEnabled = false
+            shareFile.state = .off
+            shareFile.isEnabled = false
+            revealFile.isEnabled = false
+            chooseFileButton.isEnabled = false
+            deleteAttachment.isHidden = true
+            attachmentCard.isHidden = true
+        }
         content.addArrangedSubview(attachmentCard)
 
         // Section 3: Collapsible Diagnostic Report Card
@@ -970,13 +1006,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         metadataInspectorForTesting ?? Self.defaultMetadataInspectorForTesting ?? FeedbackAttachmentJob.inspectMetadata
     }
 
-    /// Inspects persisted attachment metadata off the main thread, coalescing concurrent notifications
-    /// and applying only matching incident results on the main actor (Q11-15).
+    /// Inspects persisted attachment metadata off the main thread under a bounded deadline and
+    /// bounded physical concurrency, coalescing concurrent notifications and ignoring late stale
+    /// results so a stalled journal read can never lock the editor or other windows (Q11-15, Q22-43).
     private func scheduleMetadataRefresh(
         forceRebindDeleteTarget: Bool = false,
         completion: ((FeedbackAttachmentMetadataInspection) -> Void)? = nil
     ) {
-        guard !isClosed else {
+        guard !isClosed, !isQuickLookFallback else {
             completion?(.absent)
             return
         }
@@ -999,14 +1036,22 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
         let inspector = currentMetadataInspector()
         let threadHook = Self.onMetadataInspectThreadForTesting
-        Self.attachmentIOQueue.async { [weak self] in
-            threadHook?(Thread.isMainThread)
-            let inspection = inspector(incidentID)
-            DispatchQueue.main.async {
+        let timeout = max(0.05, metadataInspectionTimeoutForTesting ?? Self.defaultMetadataInspectionTimeoutForTesting ?? defaultMetadataInspectionTimeout)
+        let settleLock = NSLock()
+        var settled = false
+
+        func finishRefresh(_ inspection: FeedbackAttachmentMetadataInspection) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            settleLock.unlock()
+
+            DispatchQueue.main.async { [weak self] in
                 guard let self else {
                     completion?(inspection)
                     return
                 }
+                guard self.metadataRefreshGeneration == capturedRefreshGen else { return }
                 self.metadataRefreshInFlight = false
                 let callbacks = self.activeMetadataRefreshCompletions
                 self.activeMetadataRefreshCompletions.removeAll()
@@ -1017,7 +1062,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.metadataRefreshQueuedForceRebind = false
                 self.queuedMetadataRefreshCompletions.removeAll()
 
-                if !self.isClosed && self.draft.incident.id == incidentID && self.metadataRefreshGeneration == capturedRefreshGen {
+                if !self.isClosed && self.draft.incident.id == incidentID {
                     self.cachedMetadataInspection = inspection
                     self.applyDeleteJobBinding(from: inspection, forceRebind: forceRebindDeleteTarget)
                     self.updateSubmitAvailability()
@@ -1032,15 +1077,50 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 }
             }
         }
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
+            finishRefresh(.transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+        }
+        Self.attachmentIOQueue.async {
+            let acquired = Self.attachmentInspectionGate.wait(timeout: .now() + timeout) == .success
+            guard acquired else {
+                finishRefresh(.transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                return
+            }
+            defer { Self.attachmentInspectionGate.signal() }
+            threadHook?(Thread.isMainThread)
+            let inspection = inspector(incidentID)
+            finishRefresh(inspection)
+        }
     }
 
     private func inspectMetadataOffMain(_ incidentID: UUID) async -> FeedbackAttachmentMetadataInspection {
+        if isQuickLookFallback { return .absent }
         let inspector = currentMetadataInspector()
         let threadHook = Self.onMetadataInspectThreadForTesting
+        let timeout = max(0.05, metadataInspectionTimeoutForTesting ?? Self.defaultMetadataInspectionTimeoutForTesting ?? defaultMetadataInspectionTimeout)
         return await withCheckedContinuation { continuation in
+            let lock = NSLock()
+            var resumed = false
+            func resumeOnce(_ result: FeedbackAttachmentMetadataInspection) {
+                lock.lock()
+                guard !resumed else { lock.unlock(); return }
+                resumed = true
+                lock.unlock()
+                continuation.resume(returning: result)
+            }
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) {
+                resumeOnce(.transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+            }
             Self.attachmentIOQueue.async {
+                let acquired = Self.attachmentInspectionGate.wait(timeout: .now() + timeout) == .success
+                guard acquired else {
+                    resumeOnce(.transientIOError(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                    return
+                }
+                defer { Self.attachmentInspectionGate.signal() }
                 threadHook?(Thread.isMainThread)
-                continuation.resume(returning: inspector(incidentID))
+                resumeOnce(inspector(incidentID))
             }
         }
     }
@@ -1176,12 +1256,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     private func setEditingEnabled(_ enabled: Bool) {
         let effective = enabled && !isReplacingDocument
-        submit.isEnabled = effective && !verifyingReviewedResources && !awaitingInitialPersistedJobMetadata && (!draft.includeDocument || persistedBlockingMessage() == nil)
-        includeFile.isEnabled = effective
-        shareFile.isEnabled = effective && draft.includeDocument
-        chooseFileButton.isEnabled = enabled
+        submit.isEnabled = effective && !verifyingReviewedResources && !awaitingInitialPersistedJobMetadata && (isQuickLookFallback || !draft.includeDocument || persistedBlockingMessage() == nil)
+        includeFile.isEnabled = effective && !isQuickLookFallback
+        shareFile.isEnabled = effective && !isQuickLookFallback && draft.includeDocument
+        chooseFileButton.isEnabled = enabled && !isQuickLookFallback
         includeDiagnosticsCheckbox.isEnabled = effective
-        deleteAttachment.isEnabled = enabled
+        deleteAttachment.isEnabled = enabled && !isQuickLookFallback
         notes.isEditable = enabled
     }
 
@@ -1378,7 +1458,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         syncStatusBannerAppearance(for: message)
     }
 
-    func updateStatus(failed: Bool?, unconfirmed: Bool = false, hostHandoffFailure newHostFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil) {
+    func updateStatus(
+        failed: Bool?,
+        unconfirmed: Bool = false,
+        hostHandoffFailure newHostFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil,
+        trackingPending: Bool = false
+    ) {
         if let failed {
             browserLaunchFailed = failed
             browserLaunchUnconfirmed = failed && unconfirmed
@@ -1402,7 +1487,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // Keep Copy Report and Save Report reachable whenever browser launch failed, host handoff
         // failed/unconfirmed, OR prefill truncates (H6-21, H7-16, Q20-08).
         let wasHidden = failureActions.isHidden
-        failureActions.isHidden = !(isFailed || activeHostFailure != nil || truncated)
+        failureActions.isHidden = !(isFailed || activeHostFailure != nil || truncated || trackingPending)
         if let activeHostFailure {
             hostHandoffRetryButton.title = ErrorFeedback.text(
                 activeHostFailure.action == .hostMaterials ? "Continue in FluxMarkdown" : "Open My Feedback"
@@ -1411,7 +1496,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             status.stringValue = Self.hostHandoffMessage(for: activeHostFailure)
         } else {
             hostHandoffRetryButton.isHidden = true
-            if isFailed {
+            if trackingPending {
+                status.stringValue = ErrorFeedback.text("GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report.")
+            } else if isFailed {
                 status.stringValue = ErrorFeedback.text(
                     isUnconfirmed
                         ? "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."
@@ -1431,7 +1518,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if wasHidden != failureActions.isHidden {
             fitWindowHeightToContent(animated: false)
         }
-        if draft.includeDiagnostics && draft.includeDocument {
+        if !isQuickLookFallback && draft.includeDiagnostics && draft.includeDocument {
             updateSubmitAvailability()
             prepareAttachment(consent: nil, deferIfSlotBusy: true)
         }
@@ -1494,6 +1581,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     private func prepareAttachment(consent: ConsentSnapshot? = nil, deferIfSlotBusy: Bool = false) {
         guard uploadTask == nil, !isReplacingDocument else { return }
+        if isQuickLookFallback {
+            draft.includeDocument = false
+            draft.shareAttachment = false
+            submit.title = ErrorFeedback.text("Continue Without Attachment…")
+            submit.isEnabled = true
+            return
+        }
         cancelActiveVerify()
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         submit.isEnabled = !awaitingInitialPersistedJobMetadata
@@ -2246,14 +2340,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             self.deleteAttachment.isHidden = false
             self.attachmentInfo.stringValue = ErrorFeedback.text("Uploading and verifying attachment…")
 
+            let allowReplacement = self.allowReplacementUploadAfterExpiry
             do {
                 let receipt = try await FeedbackAttachmentCoordinator.shared.upload(
                     incident: incidentID,
                     expectedKey: key,
                     expectedSHA256: expectedSHA,
                     sharePublic: sharePublic,
-                    client: client
+                    client: client,
+                    allowReplacementUpload: allowReplacement
                 )
+                self.allowReplacementUploadAfterExpiry = false
                 guard !self.isClosed, !Task.isCancelled else { return }
                 // Re-verify incident identity, key, revocation generation, and persisted metadata OFF MainActor
                 // after awaiting upload so a concurrent Delete from My Feedback can never open the browser
@@ -2297,6 +2394,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.draft.uploadedAttachmentVisibility = receipt.visibility
                 self.attachmentInfo.stringValue = ErrorFeedback.text(receipt.visibility == "private" ? "Attachment submitted privately; only maintainers can retrieve it." : "Attachment uploaded and download verified.")
                 self.openFeedback(self.draft)
+            } catch FeedbackAttachmentError.existingReceiptMissing {
+                guard !self.isClosed else { return }
+                self.allowReplacementUploadAfterExpiry = true
+                self.draft.clearUploadedReceipt()
+                let postExpiryInspection = await self.inspectMetadataOffMain(incidentID)
+                guard !self.isClosed else { return }
+                self.cachedMetadataInspection = postExpiryInspection
+                self.applyDeleteJobBinding(from: postExpiryInspection, forceRebind: false)
+                let expiryMsg = ErrorFeedback.text("The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it.")
+                self.refreshAttachmentInfoFromPersistedState(fallback: expiryMsg)
+                self.setActionableStatusError(expiryMsg)
             } catch FeedbackAttachmentError.tampered {
                 guard !self.isClosed else { return }
                 let postFailureInspection = await self.inspectMetadataOffMain(incidentID)
@@ -2717,7 +2825,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             updateStatus(failed: false)
         }
         let consent = currentConsentSnapshot()
-        if !draft.includeDocument {
+        if isQuickLookFallback || !draft.includeDocument {
+            draft.includeDocument = false
+            draft.clearUploadedReceipt()
             openFeedback(draft)
             return
         }
@@ -2787,25 +2897,36 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         saveReportAttemptID &+= 1
         let attemptID = saveReportAttemptID
         let capturedErrorRev = statusErrorRevision
-        let writer = saveReportFileWriterForTesting ?? { text, dest in
-            try PrivateFileWriter.writeAtomic(Data(text.utf8), to: dest)
-        }
+        let customWriter = saveReportFileWriterForTesting
+        let beforeHook = beforeSaveReportWriteHookForTesting
         let copyWriter = copyToPasteboard
         let destProvider = saveReportDestinationProviderForTesting
         let detachedPresenter = detachedSaveFailurePresenterForTesting
         let pubQueue = reportPublicationQueue
-        let ticket = pubQueue.reserveTicket()
-        pubQueue.enqueueConfirmedWriteWithOutcome(ticket: ticket, to: url) { [weak self] isSuperseded, done in
+        let ticket = pubQueue.reserveTicket(for: url)
+        pubQueue.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, done in
             guard !isSuperseded() else {
-                done(.superseded)
+                done(.superseded, nil)
                 return
             }
-            let result = Result { try writer(reportText, url) }
+            let result = Result<BoundedFileReader.FileRevisionSnapshot?, Error> {
+                if let customWriter {
+                    try customWriter(reportText, url)
+                    return PrivateFileWriter.lstatRevision(at: url)
+                }
+                beforeHook?(url)
+                return try PrivateFileWriter.writeAtomicWithExpectation(
+                    writtenBytes,
+                    to: url,
+                    expectation: expectation,
+                    selfPublishedRevision: selfPubRev
+                )
+            }
             switch result {
-            case .success:
-                done(.succeeded)
+            case .success(let rev):
+                done(.succeeded, rev)
             case .failure:
-                done(.failed)
+                done(.failed, nil)
             }
             DispatchQueue.main.async {
                 let windowActiveForAttempt = self != nil
@@ -2852,7 +2973,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                             error: writeError,
                             copyWriter: copyWriter,
                             destinationProvider: destProvider,
-                            fileWriter: writer,
+                            fileWriter: customWriter,
                             publicationQueue: pubQueue,
                             detachedPresenterOverride: detachedPresenter
                         )

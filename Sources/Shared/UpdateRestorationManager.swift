@@ -37,19 +37,24 @@ public class UpdateRestorationManager {
     }
 
     /// Updates the persisted restoration target when a mounted document scene's URL changes
-    /// (rename A -> B or untitled first save nil -> B) without letting an unrelated background
-    /// window steal restoration ownership from the currently tracked document (H8-33).
+    /// (rename A -> B or untitled first save nil -> B) atomically under `lock` without letting an
+    /// unrelated or stale background rename overwrite a newer active restoration choice (H8-33, Q22-50).
     func handleMountedDocumentURLChange(
         from oldURL: URL?,
         to newURL: URL?,
         isActiveWindow: Bool
     ) {
         guard let newURL, newURL.isFileURL else { return }
-        let currentSaved = store.string(forKey: lastOpenedFileKey)
+        lock.lock()
+        defer { lock.unlock() }
         if isActiveWindow {
-            saveLastOpenedFile(url: newURL)
-        } else if let oldURL, currentSaved == oldURL.path {
-            saveLastOpenedFile(url: newURL)
+            restorationGeneration &+= 1
+            store.set(newURL.path, forKey: lastOpenedFileKey)
+            store.synchronize()
+        } else if let oldURL, store.string(forKey: lastOpenedFileKey) == oldURL.path {
+            restorationGeneration &+= 1
+            store.set(newURL.path, forKey: lastOpenedFileKey)
+            store.synchronize()
         }
     }
 
@@ -143,6 +148,40 @@ public class UpdateRestorationManager {
 
     /// Optional test hook intercepting unavailable-file restoration recovery without blocking on a modal alert (H7-18).
     var unavailablePresenterForTesting: ((ErrorIncident, URL, _ retry: @escaping () -> Void, _ chooseAnother: @escaping () -> Void, _ dismiss: @escaping () -> Void) -> Void)?
+    /// Optional test hooks for bounded error-preserving metadata probes during post-update restoration (Q22-49).
+    enum AvailabilityProbeResult: Equatable {
+        case available
+        case missing
+        case failed(NSError)
+    }
+    var availabilityProbeForTesting: ((URL) -> AvailabilityProbeResult)?
+    var availabilityProbeTimeoutForTesting: TimeInterval?
+    var restorationFailurePresenterForTesting: ((ErrorIncident, URL) -> Void)?
+
+    private static let probeIOQueue = DispatchQueue(
+        label: "com.xykong.Markdown.UpdateRestoration.Probe",
+        qos: .utility,
+        attributes: .concurrent
+    )
+
+    private static func defaultAvailabilityProbe(at fileURL: URL) -> AvailabilityProbeResult {
+        var st = stat()
+        let rc = fileURL.withUnsafeFileSystemRepresentation { p -> Int32 in
+            guard let p else { errno = EINVAL; return -1 }
+            return stat(p, &st)
+        }
+        if rc == 0 {
+            return .available
+        }
+        let err = errno
+        if err == ENOENT || err == ENOTDIR {
+            return .missing
+        }
+        if err == EACCES || err == EPERM {
+            return .failed(CocoaError(.fileReadNoPermission, userInfo: [NSURLErrorKey: fileURL]) as NSError)
+        }
+        return .failed(NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [NSURLErrorKey: fileURL]))
+    }
 
     private func attemptRestoreUnavailableTarget(
         path: String,
@@ -150,16 +189,26 @@ public class UpdateRestorationManager {
         controller: DocumentOpening
     ) {
         let fileURL = URL(fileURLWithPath: path)
-        Self.ioQueue.async { [weak self] in
-            guard let self else { return }
-            let exists = FileManager.default.fileExists(atPath: path)
+        let probe = availabilityProbeForTesting ?? Self.defaultAvailabilityProbe
+        let timeout = max(0.05, availabilityProbeTimeoutForTesting ?? 5.0)
+        let settleLock = NSLock()
+        var settled = false
+
+        func settleOnce(_ result: AvailabilityProbeResult) {
+            settleLock.lock()
+            guard !settled else { settleLock.unlock(); return }
+            settled = true
+            settleLock.unlock()
+
             DispatchQueue.main.async { [weak self] in
                 guard let self,
                       self.isGenerationCurrent(generation),
                       LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-                guard exists else {
+
+                switch result {
+                case .missing:
                     // Keep the saved path intact when a removable/network volume is temporarily absent
-                    // and present nonblocking retry / choose-another recovery (H7-18).
+                    // and present nonblocking retry / choose-another recovery (H7-18, Q22-49).
                     let missingError = CocoaError(.fileReadNoSuchFile, userInfo: [NSURLErrorKey: fileURL])
                     DocumentOpenSupport.captureOpenFailureAsync(missingError, for: fileURL) { [weak self] incident in
                         guard let self,
@@ -187,49 +236,104 @@ public class UpdateRestorationManager {
                             )
                         }
                     }
-                    return
-                }
-                DocumentOpenSupport.resolveForOpeningAsync(fileURL) { [weak self] result in
-                    guard let self,
-                          self.isGenerationCurrent(generation),
-                          LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-                    switch result {
-                    case .failure(let error):
-                        os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
+
+                case .failed(let probeError):
+                    // Preserve permission denials, timeouts, and I/O errors instead of misreporting them
+                    // as a missing file, while keeping retry available on transient timeouts (Q22-49).
+                    let isTimeout = (probeError.domain == NSPOSIXErrorDomain && probeError.code == Int(ETIMEDOUT))
+                    if !isTimeout {
                         self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
-                        DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
-                            self?.presentRestorationFailureIfCurrent(
+                    }
+                    DocumentOpenSupport.captureOpenFailureAsync(probeError, for: fileURL) { [weak self] incident in
+                        guard let self,
+                              self.isGenerationCurrent(generation),
+                              LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+                        if isTimeout {
+                            let retry: () -> Void = { [weak self] in
+                                guard let self, self.isGenerationCurrent(generation) else { return }
+                                self.attemptRestoreUnavailableTarget(path: path, generation: generation, controller: controller)
+                            }
+                            let chooseAnother: () -> Void = { [weak self] in
+                                self?.clearLastOpenedFile(ifMatchingPath: path)
+                                controller.openDocument(nil)
+                            }
+                            let dismiss: () -> Void = { [weak self] in
+                                self?.clearLastOpenedFile(ifMatchingPath: path)
+                            }
+                            if let hook = self.unavailablePresenterForTesting {
+                                hook(incident, fileURL, retry, chooseAnother, dismiss)
+                            } else {
+                                self.presentUnavailableRecoveryAlert(
+                                    incident: incident,
+                                    retry: retry,
+                                    chooseAnother: chooseAnother,
+                                    dismiss: dismiss
+                                )
+                            }
+                        } else {
+                            self.presentRestorationFailureIfCurrent(
                                 incident: incident,
                                 targetURL: fileURL,
                                 generation: generation,
                                 controller: controller
                             )
                         }
-                    case .success(let resolvedURL):
-                        controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
-                            DispatchQueue.main.async { [weak self] in
-                                guard let self,
-                                      self.isGenerationCurrent(generation),
-                                      LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
-                                if let error {
-                                    os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
-                                    self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
-                                    DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { [weak self] incident in
-                                        self?.presentRestorationFailureIfCurrent(
-                                            incident: incident,
-                                            targetURL: resolvedURL,
-                                            generation: generation,
-                                            controller: controller
-                                        )
+                    }
+
+                case .available:
+                    DocumentOpenSupport.resolveForOpeningAsync(fileURL) { [weak self] result in
+                        guard let self,
+                              self.isGenerationCurrent(generation),
+                              LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+                        switch result {
+                        case .failure(let error):
+                            os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
+                            self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
+                            DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
+                                self?.presentRestorationFailureIfCurrent(
+                                    incident: incident,
+                                    targetURL: fileURL,
+                                    generation: generation,
+                                    controller: controller
+                                )
+                            }
+                        case .success(let resolvedURL):
+                            controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in
+                                DispatchQueue.main.async { [weak self] in
+                                    guard let self,
+                                          self.isGenerationCurrent(generation),
+                                          LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+                                    if let error {
+                                        os_log("Could not reopen the previous document after the update", log: Self.logger, type: .error)
+                                        self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
+                                        DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { [weak self] incident in
+                                            self?.presentRestorationFailureIfCurrent(
+                                                incident: incident,
+                                                targetURL: resolvedURL,
+                                                generation: generation,
+                                                controller: controller
+                                            )
+                                        }
+                                    } else {
+                                        os_log("Reopened the previous document after the update", log: Self.logger, type: .info)
                                     }
-                                } else {
-                                    os_log("Reopened the previous document after the update", log: Self.logger, type: .info)
                                 }
                             }
                         }
                     }
                 }
             }
+        }
+
+        // Bound the pre-open metadata probe on a concurrent queue so a disconnected/stalled drive
+        // never hangs restoration indefinitely or blocks unrelated restoration attempts (Q22-49).
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+            let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT), userInfo: [NSURLErrorKey: fileURL])
+            settleOnce(.failed(timeoutErr))
+        }
+        Self.probeIOQueue.async {
+            let result = probe(fileURL)
+            settleOnce(result)
         }
     }
 
@@ -243,6 +347,10 @@ public class UpdateRestorationManager {
     ) {
         guard isGenerationCurrent(generation),
               LaunchDocumentRestoration.isEnabled(in: store) else { return }
+        if let hook = restorationFailurePresenterForTesting {
+            hook(incident, targetURL)
+            return
+        }
         let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: targetURL) {
             controller.openDocument(nil)
         }

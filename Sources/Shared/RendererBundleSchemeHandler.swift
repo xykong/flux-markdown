@@ -1,13 +1,26 @@
+import Darwin
 import WebKit
 import os.log
 
 final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
     static let scheme = "flux-renderer"
+    /// Hard upper bound for a single bundled renderer asset (32 MiB) so a corrupt/unexpected file
+    /// cannot exhaust extension memory (Q22-25).
+    static let maxResourceBytes = 32 * 1024 * 1024
 
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "RendererBundleSchemeHandler")
     private let rootDirectory: URL
     private let taskLock = NSLock()
     private var activeTasks: [ObjectIdentifier: UUID] = [:]
+    private let ioQueue = DispatchQueue(
+        label: "com.xykong.Markdown.RendererBundleScheme.IO",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let concurrencyGate = DispatchSemaphore(value: 4)
+    /// Optional testing seam replacing disk file reading to verify non-blocking main-queue delivery
+    /// and cancellation between chunks (Q22-25).
+    var fileReaderForTesting: ((URL, _ isActive: @escaping () -> Bool) throws -> Data)?
 
     init(rootDirectory: URL) {
         self.rootDirectory = rootDirectory.standardizedFileURL.resolvingSymlinksInPath()
@@ -35,6 +48,54 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         return true
     }
 
+    private static func readBoundedResource(at fileURL: URL, isActive: () -> Bool) throws -> Data {
+        guard isActive() else { throw CocoaError(.userCancelled) }
+        let fd: Int32 = fileURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { errno = EINVAL; return -1 }
+            return Darwin.open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        }
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        guard st.st_size >= 0 && UInt64(st.st_size) <= UInt64(maxResourceBytes) else {
+            throw CocoaError(.fileReadTooLarge)
+        }
+
+        var data = Data()
+        data.reserveCapacity(min(Int(st.st_size), 256 * 1024))
+        let chunkSize = 64 * 1024
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+        while true {
+            guard isActive() else { throw CocoaError(.userCancelled) }
+            let remaining = (maxResourceBytes + 1) - data.count
+            if remaining <= 0 { throw CocoaError(.fileReadTooLarge) }
+            let toRead = min(chunkSize, remaining)
+            let bytesRead = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, toRead)
+            }
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            if bytesRead == 0 { break }
+            data.append(buffer, count: bytesRead)
+            if data.count > maxResourceBytes {
+                throw CocoaError(.fileReadTooLarge)
+            }
+        }
+        return data
+    }
+
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         let key = ObjectIdentifier(urlSchemeTask)
         let token = UUID()
@@ -42,8 +103,7 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
         activeTasks[key] = token
         taskLock.unlock()
 
-        guard let url = urlSchemeTask.request.url,
-              let fileURL = resolveContainedFileURL(from: url) else {
+        guard let url = urlSchemeTask.request.url else {
             if claimTerminalDelivery(key, token: token) {
                 urlSchemeTask.didFailWithError(NSError(
                     domain: "RendererBundleSchemeHandler",
@@ -54,22 +114,60 @@ final class RendererBundleSchemeHandler: NSObject, WKURLSchemeHandler {
             return
         }
 
-        do {
-            let data = try Data(contentsOf: fileURL)
-            let response = buildResponse(for: url, fileURL: fileURL, data: data)
-            // Recheck task ownership around each synchronous WebKit callback so a synchronous `stop`
-            // invoked during `didReceive(response)` or `didReceive(data)` halts further delivery (Q9-14).
-            guard isTaskActive(key, token: token) else { return }
-            urlSchemeTask.didReceive(response)
-            guard isTaskActive(key, token: token) else { return }
-            urlSchemeTask.didReceive(data)
-            guard claimTerminalDelivery(key, token: token) else { return }
-            urlSchemeTask.didFinish()
-        } catch {
-            let nsError = error as NSError
-            os_log("Failed to load renderer resource %{private}@ (domain=%{public}@ code=%ld)", log: logger, type: .error, fileURL.lastPathComponent, nsError.domain, nsError.code)
-            if claimTerminalDelivery(key, token: token) {
-                urlSchemeTask.didFailWithError(error)
+        let testReader = fileReaderForTesting
+        ioQueue.async { [weak self] in
+            guard let self else { return }
+            self.concurrencyGate.wait()
+            defer { self.concurrencyGate.signal() }
+
+            let checkActive: () -> Bool = { [weak self] in
+                self?.isTaskActive(key, token: token) ?? false
+            }
+            guard checkActive() else { return }
+
+            guard let fileURL = self.resolveContainedFileURL(from: url) else {
+                DispatchQueue.main.async {
+                    if self.claimTerminalDelivery(key, token: token) {
+                        urlSchemeTask.didFailWithError(NSError(
+                            domain: "RendererBundleSchemeHandler",
+                            code: -1,
+                            userInfo: [NSLocalizedDescriptionKey: "Renderer resource not found or outside bundle"]
+                        ))
+                    }
+                }
+                return
+            }
+
+            let readResult = Result<Data, Error> {
+                if let testReader {
+                    return try testReader(fileURL, checkActive)
+                }
+                return try Self.readBoundedResource(at: fileURL, isActive: checkActive)
+            }
+
+            guard checkActive() else { return }
+
+            DispatchQueue.main.async {
+                switch readResult {
+                case .success(let data):
+                    let response = self.buildResponse(for: url, fileURL: fileURL, data: data)
+                    // Recheck task ownership around each main-queue WebKit callback so a synchronous
+                    // `stop` invoked during `didReceive(response)` or `didReceive(data)` halts further delivery (Q9-14, Q22-25).
+                    guard self.isTaskActive(key, token: token) else { return }
+                    urlSchemeTask.didReceive(response)
+                    guard self.isTaskActive(key, token: token) else { return }
+                    urlSchemeTask.didReceive(data)
+                    guard self.claimTerminalDelivery(key, token: token) else { return }
+                    urlSchemeTask.didFinish()
+                case .failure(let error):
+                    let nsError = error as NSError
+                    if !(nsError.domain == NSCocoaErrorDomain && nsError.code == CocoaError.userCancelled.rawValue) {
+                        os_log("Failed to load renderer resource %{private}@ (domain=%{public}@ code=%ld)", log: self.logger, type: .error, fileURL.lastPathComponent, nsError.domain, nsError.code)
+                    }
+                    if self.claimTerminalDelivery(key, token: token) {
+                        urlSchemeTask.didFailWithError(error)
+                    }
+                }
             }
         }
     }

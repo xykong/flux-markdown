@@ -47,7 +47,7 @@ struct FeedbackAttachmentReceipt: Codable {
 }
 
 enum FeedbackAttachmentError: Error, Equatable {
-    case invalid, http(Int), tooLarge, busy, capacityReached, tampered, unreadableJournal, transientReadError, persistenceFailed, timedOut
+    case invalid, http(Int), tooLarge, busy, capacityReached, tampered, unreadableJournal, transientReadError, persistenceFailed, timedOut, existingReceiptMissing
 }
 
 enum FeedbackAttachmentMetadataInspection {
@@ -261,6 +261,36 @@ final class FeedbackAttachmentClient {
             box.cancel()
         }
     }
+    /// Read-only verification of an already-saved upload receipt: performs `GET /uploads` with
+    /// `X-Upload-Key` (plus public download verification when `sharePublic`) and NEVER falls
+    /// through to `POST /uploads` on 404 (Q22-44).
+    func verifyExisting(
+        _ bytes: Data,
+        key: String,
+        expectedReceiptID: String,
+        sharePublic: Bool
+    ) async throws -> FeedbackAttachmentReceipt? {
+        guard !bytes.isEmpty, bytes.count <= FeedbackAttachmentJob.maxArchiveBytes, FeedbackAttachmentReceipt.hex(key) else {
+            throw FeedbackAttachmentError.tooLarge
+        }
+        let sha = Self.digest(bytes)
+        let (statusData, status) = try await send(request("uploads", headers: ["X-Upload-Key": key]))
+        if status == 404 { return nil }
+        guard status == 200 else { throw FeedbackAttachmentError.http(status) }
+        let receipt = try JSONDecoder().decode(FeedbackAttachmentReceipt.self, from: statusData)
+        guard receipt.schema_version == 2,
+              receipt.visibility == (sharePublic ? "public" : "private"),
+              receipt.valid(size: bytes.count, sha: sha) else { throw FeedbackAttachmentError.invalid }
+        guard receipt.id == expectedReceiptID else { return nil }
+        guard sharePublic, let url = receipt.url else { return receipt }
+        try Task.checkCancellation()
+        let (download, code) = try await send(request("files/\(url.lastPathComponent)"), maxResponseBytes: bytes.count)
+        guard code == 200, download.count == bytes.count, Self.digest(download) == sha else {
+            throw FeedbackAttachmentError.invalid
+        }
+        return receipt
+    }
+
     func upload(_ bytes: Data, incident: UUID, key: String, sharePublic: Bool = false) async throws -> FeedbackAttachmentReceipt {
         guard !bytes.isEmpty, bytes.count <= FeedbackAttachmentJob.maxArchiveBytes, FeedbackAttachmentReceipt.hex(key) else {
             throw FeedbackAttachmentError.tooLarge
@@ -1812,6 +1842,7 @@ actor FeedbackAttachmentCoordinator {
         expectedSHA256: String,
         sharePublic: Bool,
         client: FeedbackAttachmentClient,
+        allowReplacementUpload: Bool = false,
         now: () -> Date = Date.init
     ) async throws -> FeedbackAttachmentReceipt {
         await acquire(incident)
@@ -1830,24 +1861,65 @@ actor FeedbackAttachmentCoordinator {
         guard FeedbackAttachmentClient.digest(bytes) == expectedSHA256 else {
             throw FeedbackAttachmentError.tampered
         }
-        if job.receipt == nil {
-            let marked = try FeedbackAttachmentJob.updateMetadataCAS(
-                incident: incident,
-                expectedKey: expectedKey,
-                expectedRevision: job.effectiveRevision
-            ) { current in
-                // Reject upload under the journal lock while deletion confirmation is pending (S2-02, H04).
-                guard current.uncertainDeletionRequestedAt == nil,
-                      current.effectiveUploadState != .revoked else {
-                    return false
+
+        // Separate read-only receipt verification from explicit replacement re-upload (Q22-44):
+        // When an existing receipt is saved, first verify it via GET without silently POSTing a new object.
+        if let existingReceipt = job.receipt {
+            if !allowReplacementUpload {
+                if let verified = try await client.verifyExisting(
+                    bytes,
+                    key: job.key,
+                    expectedReceiptID: existingReceipt.id,
+                    sharePublic: sharePublic
+                ) {
+                    return verified
                 }
-                current.uploadState = .uploading
-                current.lastAttemptAt = now()
-                return true
+                // Server reported 404 or a different object ID: clear stale receipt/association state
+                // and mark `.staged` so explicit retry creates a clean replacement without stale linkage (Q22-44).
+                _ = try? FeedbackAttachmentJob.updateMetadataCAS(
+                    incident: incident,
+                    expectedKey: expectedKey,
+                    expectedRevision: job.effectiveRevision
+                ) { current in
+                    guard current.uncertainDeletionRequestedAt == nil,
+                          current.effectiveUploadState != .revoked else {
+                        return false
+                    }
+                    current.receipt = nil
+                    current.linked = false
+                    current.linkedIssueNumber = nil
+                    current.opened = false
+                    current.uploadState = .staged
+                    return true
+                }
+                throw FeedbackAttachmentError.existingReceiptMissing
             }
-            guard let marked, marked.effectiveUploadState == .uploading, marked.uncertainDeletionRequestedAt == nil else {
-                throw FeedbackAttachmentError.busy
+        }
+
+        // Journal `.uploading` (clearing any stale receipt/association/opened flags before a fresh POST)
+        // so an unconfirmed replacement POST reconciles via X-Upload-Key instead of deleting an old ID (Q22-44).
+        let marked = try FeedbackAttachmentJob.updateMetadataCAS(
+            incident: incident,
+            expectedKey: expectedKey,
+            expectedRevision: job.effectiveRevision
+        ) { current in
+            // Reject upload under the journal lock while deletion confirmation is pending (S2-02, H04).
+            guard current.uncertainDeletionRequestedAt == nil,
+                  current.effectiveUploadState != .revoked else {
+                return false
             }
+            if current.receipt != nil {
+                current.receipt = nil
+                current.linked = false
+                current.linkedIssueNumber = nil
+                current.opened = false
+            }
+            current.uploadState = .uploading
+            current.lastAttemptAt = now()
+            return true
+        }
+        guard let marked, marked.effectiveUploadState == .uploading, marked.uncertainDeletionRequestedAt == nil else {
+            throw FeedbackAttachmentError.busy
         }
 
         let activeUploadToken = "\(incident.uuidString):\(expectedKey)"
@@ -1857,6 +1929,8 @@ actor FeedbackAttachmentCoordinator {
         do {
             let receipt = try await client.upload(bytes, incident: job.incident.id, key: job.key, sharePublic: sharePublic)
             // Durably persist the confirmed receipt via metadata-only CAS (never depends on document.txt).
+            // Reset stale `linked` / `linkedIssueNumber` / `opened` whenever a replacement receipt ID is
+            // stored so `associate` never skips linking the new object (Q22-44).
             // Preserve a concurrent cross-instance deletion request (`uncertainDeletionRequestedAt`) while
             // recording the receipt so Delete can now revoke the server object and Continue stays gated (Q9-04).
             var preservedPendingDeletion = false
@@ -1864,7 +1938,13 @@ actor FeedbackAttachmentCoordinator {
                 incident: incident,
                 expectedKey: expectedKey
             ) { current in
+                let replacedObject = (current.receipt?.id != receipt.id)
                 current.receipt = receipt
+                if replacedObject {
+                    current.linked = false
+                    current.linkedIssueNumber = nil
+                    current.opened = false
+                }
                 if current.uncertainDeletionRequestedAt != nil {
                     current.uploadState = .uncertain
                     preservedPendingDeletion = true
@@ -2077,14 +2157,16 @@ actor FeedbackAttachmentCoordinator {
             for _ in 0..<3 {
                 guard let latest = try? FeedbackAttachmentJob.loadMetadataIfPresent(incident),
                       latest.key == expectedKey,
-                      latest.effectiveUploadState == .uploaded else { return }
+                      latest.effectiveUploadState == .uploaded,
+                      latest.receipt?.id == receipt.id else { return }
                 if latest.linkedIssueNumber == issue && latest.linked { return }
                 if (try? FeedbackAttachmentJob.updateMetadataCAS(
                     incident: incident,
                     expectedKey: expectedKey,
                     expectedRevision: latest.effectiveRevision,
                     mutate: { current in
-                        guard current.effectiveUploadState == .uploaded else { return false }
+                        guard current.effectiveUploadState == .uploaded,
+                              current.receipt?.id == receipt.id else { return false }
                         current.linked = true
                         current.linkedIssueNumber = issue
                         return true

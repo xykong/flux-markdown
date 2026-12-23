@@ -23,8 +23,15 @@ final class DiagramExportBridge {
     }
     /// Optional test observer capturing `(id, generation, status)` replies delivered to the renderer.
     var replyObserver: ((String, String, String) -> Void)?
-    /// Injectable file writer (defaults to validated atomic `DiagramExportService.write`) executed via `publicationQueue` (H8-06, Q12-01).
-    var fileWriter: (Data, URL) throws -> Void = { try DiagramExportService.write($0, to: $1) }
+    /// Injectable file writer override for testing; when nil, uses expectation-checked
+    /// `DiagramExportService.writeWithExpectation` so external files created/changed after panel
+    /// confirmation are never silently overwritten (H8-06, Q12-01, Q22-01).
+    private var hasCustomFileWriter = false
+    var fileWriter: (Data, URL) throws -> Void = { try DiagramExportService.write($0, to: $1) } {
+        didSet { hasCustomFileWriter = true }
+    }
+    /// Optional hook invoked right before atomic publication inside default expectation-checked write (Q22-01).
+    var beforeDestinationWriteHookForTesting: ((URL) -> Void)?
     /// Shared confirmation-ordered destination queue preventing older rasterizations from overwriting newer exports (Q12-01).
     var publicationQueue: DestinationPublicationQueue = .shared
     /// Optional test override bypassing NSSavePanel so off-main file writing can be tested deterministically (H8-06).
@@ -281,7 +288,7 @@ final class DiagramExportBridge {
                 self.performOpenForReading(fileURL) { [weak self, weak webView] outcome in
                     guard let self, isCurrent(), self.scope == generation else { reply("cancelled"); return }
                     switch outcome {
-                    case .confirmed:
+                    case .confirmed, .confirmedTrackingPending:
                         reply("openApp")
                     case .failed, .unconfirmedTimeout:
                         if let view = weakNoticeContainer ?? webView {
@@ -323,7 +330,7 @@ final class DiagramExportBridge {
             guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
             if let provider = self.saveDestinationProviderForTesting {
                 if let url = provider("Diagram." + request.action) {
-                    let ticket = self.publicationQueue.reserveTicket()
+                    let ticket = self.publicationQueue.reserveTicket(for: url)
                     run(url, attemptToken: attemptToken, destinationTicket: ticket)
                 } else {
                     reply("cancelled")
@@ -337,7 +344,7 @@ final class DiagramExportBridge {
                 panel.beginSheetModal(for: window) { [weak self] result in
                     guard let self, isCurrent(), self.scope == generation else { reply("cancelled"); return }
                     if result == .OK, let url = panel.url {
-                        let ticket = self.publicationQueue.reserveTicket()
+                        let ticket = self.publicationQueue.reserveTicket(for: url)
                         run(url, attemptToken: attemptToken, destinationTicket: ticket)
                     } else {
                         reply("cancelled")
@@ -345,7 +352,7 @@ final class DiagramExportBridge {
                 }
             } else if panel.runModal() == .OK, let url = panel.url {
                 guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
-                let ticket = self.publicationQueue.reserveTicket()
+                let ticket = self.publicationQueue.reserveTicket(for: url)
                 run(url, attemptToken: attemptToken, destinationTicket: ticket)
             } else {
                 reply("cancelled")
@@ -409,14 +416,16 @@ final class DiagramExportBridge {
                     } else if let destination {
                         // Publish through the shared confirmation-ordered DestinationPublicationQueue using
                         // the ticket reserved at panel confirmation so an older slow rasterization can never
-                        // overwrite a newer confirmed export to the same file path (H8-06, Q9-05, Q11-17, Q12-01).
-                        let writer = self.fileWriter
+                        // overwrite a newer confirmed export or an unrelated file created after confirmation (H8-06, Q9-05, Q11-17, Q12-01, Q22-01).
+                        let useCustomWriter = self.hasCustomFileWriter
+                        let customWriter = self.fileWriter
+                        let beforeWriteHook = self.beforeDestinationWriteHookForTesting
                         let destProvider = self.saveDestinationProviderForTesting
                         let detachedPresenter = self.detachedFailurePresenterForTesting
                         let exportAction = request.action
                         let originalScope = UUID(uuidString: generation)
                         let activeToken = writeToken ?? {
-                            let fallback = PendingFileWrite(ticket: pubQueue.reserveTicket(), queue: pubQueue)
+                            let fallback = PendingFileWrite(ticket: pubQueue.reserveTicket(for: destination), queue: pubQueue)
                             self.pendingFileWrites.append(fallback)
                             return fallback
                         }()
@@ -424,6 +433,25 @@ final class DiagramExportBridge {
                             self.pendingFileWrites.removeAll { $0 === activeToken }
                             reply("cancelled")
                             return
+                        }
+
+                        func publishBytes(
+                            _ bytes: Data,
+                            to targetURL: URL,
+                            expectation: DestinationExpectation,
+                            selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot?
+                        ) throws -> BoundedFileReader.FileRevisionSnapshot? {
+                            if useCustomWriter {
+                                try customWriter(bytes, targetURL)
+                                return PrivateFileWriter.lstatRevision(at: targetURL)
+                            }
+                            beforeWriteHook?(targetURL)
+                            return try DiagramExportService.writeWithExpectation(
+                                bytes,
+                                to: targetURL,
+                                expectation: expectation,
+                                selfPublishedRevision: selfPublishedRevision
+                            )
                         }
 
                         func presentDetachedWriteFailure(_ writeError: Error, preparedData: Data) {
@@ -440,18 +468,18 @@ final class DiagramExportBridge {
                                     chosenDestination = (panel.runModal() == .OK) ? panel.url : nil
                                 }
                                 guard let retryDestination = chosenDestination else { return }
-                                let retryTicket = pubQueue.reserveTicket()
-                                pubQueue.enqueueConfirmedWriteWithOutcome(ticket: retryTicket, to: retryDestination) { isSuperseded, done in
+                                let retryTicket = pubQueue.reserveTicket(for: retryDestination)
+                                pubQueue.enqueueConfirmedWriteWithExpectation(ticket: retryTicket, to: retryDestination) { isSuperseded, expectation, selfPubRev, done in
                                     guard !isSuperseded() else {
-                                        done(.superseded)
+                                        done(.superseded, nil)
                                         return
                                     }
-                                    let retryResult = Result { try writer(preparedData, retryDestination) }
+                                    let retryResult = Result { try publishBytes(preparedData, to: retryDestination, expectation: expectation, selfPublishedRevision: selfPubRev) }
                                     switch retryResult {
-                                    case .success:
-                                        done(.succeeded)
+                                    case .success(let rev):
+                                        done(.succeeded, rev)
                                     case .failure(let retryError):
-                                        done(.failed)
+                                        done(.failed, nil)
                                         DispatchQueue.main.async {
                                             presentDetachedWriteFailure(retryError, preparedData: preparedData)
                                         }
@@ -465,21 +493,21 @@ final class DiagramExportBridge {
                             }
                         }
 
-                        pubQueue.enqueueConfirmedWriteWithOutcome(ticket: claimedTicket, to: destination) { [weak self, weak webView] isSuperseded, done in
+                        pubQueue.enqueueConfirmedWriteWithExpectation(ticket: claimedTicket, to: destination) { [weak self, weak webView] isSuperseded, expectation, selfPubRev, done in
                             guard !isSuperseded(), activeToken.tryClaimForWrite() else {
-                                done(isSuperseded() ? .superseded : .cancelled)
+                                done(isSuperseded() ? .superseded : .cancelled, nil)
                                 DispatchQueue.main.async {
                                     self?.pendingFileWrites.removeAll { $0 === activeToken }
                                     reply("cancelled")
                                 }
                                 return
                             }
-                            let writeResult = Result { try writer(data, destination) }
+                            let writeResult = Result { try publishBytes(data, to: destination, expectation: expectation, selfPublishedRevision: selfPubRev) }
                             switch writeResult {
-                            case .success:
-                                done(.succeeded)
+                            case .success(let rev):
+                                done(.succeeded, rev)
                             case .failure:
-                                done(.failed)
+                                done(.failed, nil)
                             }
                             DispatchQueue.main.async {
                                 self?.pendingFileWrites.removeAll { $0 === activeToken }

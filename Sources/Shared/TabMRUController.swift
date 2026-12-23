@@ -20,6 +20,7 @@ struct TabMRUOrdering<ID: Hashable> {
         var snapshot: [ID]
         var cursor: Int
         var origin: ID
+        var cursorInvalidatedByClose: Bool = false
     }
 
     private var sequence: UInt64 = 0
@@ -32,19 +33,41 @@ struct TabMRUOrdering<ID: Hashable> {
         lastActivated[id] = sequence
     }
 
-    mutating func recordClose(_ id: ID) {
+    /// Records a tab close while keeping the MRU hold-modifier cursor sound when the currently
+    /// highlighted tab closes: rebases onto the actual selected window if supplied and still in
+    /// the snapshot, otherwise marks the cursor invalidated so releasing Control never commits an
+    /// unvisited successor tab as most recently used while a subsequent step still rebases onto
+    /// AppKit's actual selected tab without skipping remaining tabs (Q22-58).
+    mutating func recordClose(_ id: ID, actualSelected: ID? = nil) {
         lastActivated.removeValue(forKey: id)
         guard var current = session else { return }
         guard let removedIndex = current.snapshot.firstIndex(of: id) else { return }
+        let closedActiveCursor = !current.cursorInvalidatedByClose && (removedIndex == current.cursor)
         current.snapshot.remove(at: removedIndex)
         if current.snapshot.count < 2 {
             session = nil
             return
         }
-        if removedIndex < current.cursor {
-            current.cursor -= 1
-        } else if current.cursor >= current.snapshot.count {
-            current.cursor = current.snapshot.count - 1
+        if closedActiveCursor {
+            if let actualSelected, let rebasedIndex = current.snapshot.firstIndex(of: actualSelected) {
+                current.cursor = rebasedIndex
+                current.cursorInvalidatedByClose = false
+                session = current
+            } else {
+                current.cursorInvalidatedByClose = true
+                current.cursor = min(removedIndex, current.snapshot.count - 1)
+                session = current
+            }
+            return
+        }
+        if !current.cursorInvalidatedByClose {
+            if removedIndex < current.cursor {
+                current.cursor -= 1
+            } else if current.cursor >= current.snapshot.count {
+                current.cursor = current.snapshot.count - 1
+            }
+        } else {
+            current.cursor = min(current.cursor, current.snapshot.count - 1)
         }
         session = current
     }
@@ -77,19 +100,23 @@ struct TabMRUOrdering<ID: Hashable> {
         let liveSet = Set(uniqueLive)
         var active: Session
         if var existing = session {
-            let previousCurrent = existing.snapshot.indices.contains(existing.cursor)
+            let previousCurrent = (!existing.cursorInvalidatedByClose && existing.snapshot.indices.contains(existing.cursor))
                 ? existing.snapshot[existing.cursor]
                 : nil
             existing.snapshot = existing.snapshot.filter { liveSet.contains($0) }
             if existing.snapshot.count >= 2 {
                 if let previousCurrent, let keptIndex = existing.snapshot.firstIndex(of: previousCurrent) {
                     existing.cursor = keptIndex
+                    existing.cursorInvalidatedByClose = false
+                    active = existing
                 } else if let selected, let selectedIndex = existing.snapshot.firstIndex(of: selected) {
                     existing.cursor = selectedIndex
+                    existing.cursorInvalidatedByClose = false
+                    active = existing
                 } else {
-                    existing.cursor = min(existing.cursor, existing.snapshot.count - 1)
+                    let snap = ordered(live: uniqueLive, selected: selected)
+                    active = Session(snapshot: snap, cursor: 0, origin: selected ?? snap[0])
                 }
-                active = existing
             } else {
                 let snap = ordered(live: uniqueLive, selected: selected)
                 active = Session(snapshot: snap, cursor: 0, origin: selected ?? snap[0])
@@ -103,6 +130,7 @@ struct TabMRUOrdering<ID: Hashable> {
         active.cursor = backward
             ? (active.cursor - 1 + count) % count
             : (active.cursor + 1) % count
+        active.cursorInvalidatedByClose = false
         let target = active.snapshot[active.cursor]
         session = active
 
@@ -116,6 +144,7 @@ struct TabMRUOrdering<ID: Hashable> {
     mutating func commit(live: [ID]) -> ID? {
         guard let active = session else { return nil }
         session = nil
+        guard !active.cursorInvalidatedByClose else { return nil }
         let liveSet = Set(live)
         guard active.snapshot.indices.contains(active.cursor) else { return nil }
         let chosen = active.snapshot[active.cursor]
@@ -262,8 +291,12 @@ final class TabMRUController: NSObject, NSMenuItemValidation {
 
     func recordClose(_ window: NSWindow) {
         guard let id = windowIDs.object(forKey: window) as UUID? else { return }
+        let actualSelectedID: UUID? = {
+            guard let selected = activeSessionGroup?.selectedWindow, selected !== window else { return nil }
+            return windowIDs.object(forKey: selected) as UUID?
+        }()
         windowIDs.removeObject(forKey: window)
-        ordering.recordClose(id)
+        ordering.recordClose(id, actualSelected: actualSelectedID)
         if ordering.session == nil {
             activeSessionGroup = nil
         }
