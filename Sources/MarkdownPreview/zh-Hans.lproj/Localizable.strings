@@ -345,3 +345,4 @@
 "FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "FluxMarkdown 未能及时确认已打开此文档以保存图表。如果尚未打开，您可以改为将此图表复制为 PNG。";
 "Include captured preview excerpt (beginning)" = "附带已捕获的预览片段（开头）";
 "Include captured preview excerpt (end)" = "附带已捕获的预览片段（结尾）";
+"Include captured file content" = "附带已捕获的文件内容";

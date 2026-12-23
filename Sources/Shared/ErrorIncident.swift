@@ -1058,16 +1058,30 @@ final class FeedbackHandoffBrokerCoordinator {
     static let shared = FeedbackHandoffBrokerCoordinator()
 
     private enum State {
-        case inFlight(waiters: [(Bool) -> Void])
+        case inFlight(attemptID: UUID, startedAt: Date, waiters: [(Bool) -> Void], leaseTimer: DispatchWorkItem?)
+        case unconfirmedExpired(attemptID: UUID, expiredAt: Date)
         case succeeded(Date)
     }
 
     private let lock = NSLock()
     private var states: [UUID: State] = [:]
     private let ttl: TimeInterval
+    private let inFlightLeaseTimeout: TimeInterval
+    private let maxWaitersPerOperation = 16
+    private let leaseQueue = DispatchQueue(label: "com.xykong.Markdown.BrokerLease", qos: .utility)
 
-    init(ttl: TimeInterval = 300) {
+    init(ttl: TimeInterval = 300, inFlightLeaseTimeout: TimeInterval = 12.0) {
         self.ttl = ttl
+        self.inFlightLeaseTimeout = max(0.05, inFlightLeaseTimeout)
+    }
+
+    internal var retainedWaiterCountForTesting: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return states.values.reduce(0) { sum, state in
+            if case .inFlight(_, _, let waiters, _) = state { return sum + waiters.count }
+            return sum
+        }
     }
 
     func dispatch(
@@ -1084,44 +1098,99 @@ final class FeedbackHandoffBrokerCoordinator {
         pruneExpiredLocked(now: now)
         if let existing = states[operationID] {
             switch existing {
-            case .inFlight(var waiters):
+            case .inFlight(let attemptID, let startedAt, var waiters, let timer):
+                // Bound waiter retention and expire overdue in-flight attempts cleanly (Q17-11).
+                if now.timeIntervalSince(startedAt) >= inFlightLeaseTimeout {
+                    timer?.cancel()
+                    states[operationID] = .unconfirmedExpired(attemptID: attemptID, expiredAt: now)
+                    pruneExpiredLocked(now: now)
+                    lock.unlock()
+                    for waiter in waiters { waiter(false) }
+                    reply(false)
+                    return
+                }
+                guard waiters.count < maxWaitersPerOperation else {
+                    lock.unlock()
+                    reply(false)
+                    return
+                }
                 waiters.append(reply)
-                states[operationID] = .inFlight(waiters: waiters)
+                states[operationID] = .inFlight(attemptID: attemptID, startedAt: startedAt, waiters: waiters, leaseTimer: timer)
                 lock.unlock()
+                return
+            case .unconfirmedExpired(_, let expiredAt) where now.timeIntervalSince(expiredAt) <= ttl:
+                // Bounded deduplication record after an unanswered launch: never auto-relaunch a
+                // potentially duplicated host open, and never retain waiting closures (Q17-11).
+                lock.unlock()
+                reply(false)
                 return
             case .succeeded(let completedAt) where now.timeIntervalSince(completedAt) <= ttl:
                 lock.unlock()
                 reply(true)
                 return
-            case .succeeded:
+            case .unconfirmedExpired, .succeeded:
                 states.removeValue(forKey: operationID)
             }
         }
-        states[operationID] = .inFlight(waiters: [reply])
+        let attemptID = UUID()
+        let leaseTimer = DispatchWorkItem { [weak self] in
+            self?.expireInFlightAttempt(operationID: operationID, attemptID: attemptID)
+        }
+        states[operationID] = .inFlight(attemptID: attemptID, startedAt: now, waiters: [reply], leaseTimer: leaseTimer)
         lock.unlock()
+        leaseQueue.asyncAfter(deadline: .now() + inFlightLeaseTimeout, execute: leaseTimer)
 
         perform { [weak self] ok in
             guard let self else {
-                reply(ok)
                 return
             }
             self.lock.lock()
-            let waiters: [(Bool) -> Void]
-            if case .inFlight(let pending) = self.states[operationID] {
-                waiters = pending
-            } else {
-                waiters = []
+            guard let current = self.states[operationID] else {
+                self.lock.unlock()
+                return
             }
-            if ok {
-                self.states[operationID] = .succeeded(Date())
+            switch current {
+            case .inFlight(let activeAttemptID, _, let pending, let timer) where activeAttemptID == attemptID:
+                timer?.cancel()
+                if ok {
+                    self.states[operationID] = .succeeded(Date())
+                    self.pruneExpiredLocked(now: Date())
+                } else {
+                    self.states.removeValue(forKey: operationID)
+                }
+                self.lock.unlock()
+                for waiter in pending {
+                    waiter(ok)
+                }
+            case .unconfirmedExpired(let expiredAttemptID, _) where expiredAttemptID == attemptID:
+                // Late settlement for an already-retired attempt: promote only on confirmed success
+                // without disturbing any newer attempt or re-invoking already-settled waiters (Q17-11).
+                if ok {
+                    self.states[operationID] = .succeeded(Date())
+                }
                 self.pruneExpiredLocked(now: Date())
-            } else {
-                self.states.removeValue(forKey: operationID)
+                self.lock.unlock()
+            default:
+                // Belongs to a retired attempt superseded by a newer operation: ignore completely.
+                self.lock.unlock()
             }
-            self.lock.unlock()
-            for waiter in waiters {
-                waiter(ok)
-            }
+        }
+    }
+
+    private func expireInFlightAttempt(operationID: UUID, attemptID: UUID) {
+        let now = Date()
+        lock.lock()
+        guard case .inFlight(let activeAttemptID, _, let waiters, let timer) = states[operationID],
+              activeAttemptID == attemptID else {
+            lock.unlock()
+            return
+        }
+        timer?.cancel()
+        states[operationID] = .unconfirmedExpired(attemptID: attemptID, expiredAt: now)
+        pruneExpiredLocked(now: now)
+        lock.unlock()
+        for waiter in waiters {
+            waiter(false)
         }
     }
 
@@ -1130,16 +1199,103 @@ final class FeedbackHandoffBrokerCoordinator {
         states = states.filter { _, state in
             switch state {
             case .inFlight: return true
+            case .unconfirmedExpired(_, let date): return date > cutoff
             case .succeeded(let date): return date > cutoff
             }
         }
         if states.count > 100 {
-            let completed = states.compactMap { id, state -> (UUID, Date)? in
-                if case .succeeded(let date) = state { return (id, date) }
-                return nil
+            let terminal = states.compactMap { id, state -> (UUID, Date)? in
+                switch state {
+                case .succeeded(let date): return (id, date)
+                case .unconfirmedExpired(_, let date): return (id, date)
+                case .inFlight: return nil
+                }
             }.sorted { $0.1 < $1.1 }
-            for (id, _) in completed.prefix(max(0, states.count - 100)) {
+            for (id, _) in terminal.prefix(max(0, states.count - 100)) {
                 states.removeValue(forKey: id)
+            }
+        }
+    }
+}
+
+/// Shared broker operation for direct prefilled GitHub feedback forms (Q17-12, Q17-15):
+/// keeps ONLY workspace URL opening on the main queue, moves optional ID-only tracking marker
+/// persistence onto a dedicated bounded I/O queue so holding `transfer.lock` never stalls unrelated
+/// broker launches (e.g. Find), and persists a marker ONLY when `opened == true && trackReplies != false`.
+final class DirectFeedbackIssueLauncher {
+    static let shared = DirectFeedbackIssueLauncher()
+    private let registrationIOQueue: DispatchQueue
+    private let coordinator: FeedbackHandoffBrokerCoordinator
+    private let pendingLock = NSLock()
+    private var pendingRegistrationCount = 0
+    private let maxPendingRegistrations: Int
+
+    init(
+        coordinator: FeedbackHandoffBrokerCoordinator = .shared,
+        registrationIOQueue: DispatchQueue = DispatchQueue(label: "com.xykong.Markdown.DirectFeedbackRegistrationIO", qos: .utility),
+        maxPendingRegistrations: Int = 64
+    ) {
+        self.coordinator = coordinator
+        self.registrationIOQueue = registrationIOQueue
+        self.maxPendingRegistrations = max(1, maxPendingRegistrations)
+    }
+
+    func launch(
+        requestData: Data,
+        opener: @escaping (URL) -> Bool,
+        persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool = { reg in
+            (try? reg.persist()) != nil
+        },
+        onMarkerPersistenceFinished: ((Bool) -> Void)? = nil,
+        reply: @escaping (Bool) -> Void
+    ) {
+        guard let request = IncidentFeedbackRequest.decode(requestData),
+              !request.review,
+              request.materialReview != true,
+              request.followUp != true,
+              request.transferToken == nil,
+              request.includeDocument != true else {
+            reply(false)
+            return
+        }
+        let githubURL = request.incident.feedbackURL(
+            includeDiagnostics: request.includeDiagnostics,
+            notes: request.notes
+        )
+        let shouldTrack = request.trackReplies != false
+        let incidentID = request.incident.id
+        let incidentDate = request.incident.date
+        coordinator.dispatch(operationID: request.operationID, reply: reply) { [weak self, registrationIOQueue] settle in
+            DispatchQueue.main.async {
+                let opened = opener(githubURL)
+                if opened && shouldTrack, let self {
+                    // Persist tracking registration asynchronously on a bounded I/O queue so browser
+                    // confirmation and unrelated Search launches never wait on transfer.lock (Q17-12).
+                    let accepted: Bool = {
+                        self.pendingLock.lock()
+                        defer { self.pendingLock.unlock() }
+                        guard self.pendingRegistrationCount < self.maxPendingRegistrations else { return false }
+                        self.pendingRegistrationCount += 1
+                        return true
+                    }()
+                    if accepted {
+                        let registration = PendingDirectFeedbackRegistration(
+                            incidentID: incidentID,
+                            date: incidentDate,
+                            createdAt: Date()
+                        )
+                        registrationIOQueue.async {
+                            let persisted = persistMarker(registration)
+                            self.pendingLock.lock()
+                            self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                            self.pendingLock.unlock()
+                            onMarkerPersistenceFinished?(persisted)
+                        }
+                    } else {
+                        onMarkerPersistenceFinished?(false)
+                    }
+                }
+                settle(opened)
             }
         }
     }
@@ -1225,11 +1381,13 @@ enum FeedbackDocumentFormat: String, Codable, Equatable {
     }
 }
 
-/// Captures whether attached reproduction text represents the full document or a bounded preview excerpt (Q16-16).
+/// Captures whether attached reproduction text represents the full document, a bounded preview
+/// excerpt, or an unknown legacy capture whose excerpt scope was not persisted (Q16-16, Q17-10).
 enum FeedbackPreviewWindowScope: String, Codable, Equatable {
     case full
     case head
     case tail
+    case unknown
 }
 
 /// Bulk document snapshots use authenticated XPC and a private one-time file.

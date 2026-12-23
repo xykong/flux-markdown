@@ -1349,8 +1349,15 @@ final class RendererErrorRegistry {
     private var stagedCaptureSettingsOverrides: (() -> [String: Any])?
 
     func beginDocument() -> String {
-        scope = UUID()
         documentEpoch &+= 1
+        return rotateScopeForSameDocument()
+    }
+
+    /// Rotates the active renderer feedback scope for a same-document reset (e.g. forced Source
+    /// view reload or WebContent rebuild) WITHOUT advancing `documentEpoch`, so in-flight feedback
+    /// handoffs for the same document still deliver their fallback overlay on failure/timeout (Q17-03).
+    func rotateScopeForSameDocument() -> String {
+        scope = UUID()
         stagedScope = nil
         stagedSourceContext = nil
         stagedSourceLineOffset = nil

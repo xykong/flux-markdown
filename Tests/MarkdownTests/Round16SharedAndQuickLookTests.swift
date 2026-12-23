@@ -246,9 +246,41 @@ final class Round16SharedAndQuickLookTests: XCTestCase {
         vc.markCommittedVisibleRenderForTesting()
         vc.setWebViewLoadedForTesting(true)
 
-        var readCalls = 0
-        vc.reloadFileReaderForTesting = { _, _, _, _, _, _, _, _ in
-            readCalls += 1
+        let countLock = NSLock()
+        var tailReadCalls = 0
+        var unexpectedHeadCalls = 0
+        var secondTailReached = false
+        let releaseSecondTail = DispatchSemaphore(value: 0)
+        defer { releaseSecondTail.signal() }
+
+        let readCount: () -> Int = {
+            countLock.lock(); defer { countLock.unlock() }
+            return tailReadCalls
+        }
+        let headCount: () -> Int = {
+            countLock.lock(); defer { countLock.unlock() }
+            return unexpectedHeadCalls
+        }
+        let hasReachedSecondTail: () -> Bool = {
+            countLock.lock(); defer { countLock.unlock() }
+            return secondTailReached
+        }
+
+        vc.reloadFileReaderForTesting = { _, _, _, _, _, following, _, _ in
+            guard following else {
+                countLock.lock(); unexpectedHeadCalls += 1; countLock.unlock()
+                throw CocoaError(.fileReadUnknown)
+            }
+            countLock.lock()
+            tailReadCalls += 1
+            let attempt = tailReadCalls
+            if attempt == 2 {
+                secondTailReached = true
+            }
+            countLock.unlock()
+            if attempt == 2 {
+                _ = releaseSecondTail.wait(timeout: .now() + 5)
+            }
             return PreviewFileReader.Snapshot(
                 content: "",
                 isTruncated: false,
@@ -263,33 +295,31 @@ final class Round16SharedAndQuickLookTests: XCTestCase {
             cb(true)
         }
 
-        // Queue Follow + request search while tail keeps returning truncated/replaced snapshots.
+        // Start Follow -> 1st tail read sees tailTruncatedOrReplaced, schedules 2nd tail read and holds inside it (Q17-16).
         vc.startFollowingForTesting()
+        XCTAssertTrue(waitUntil(timeout: 3.0) { hasReachedSecondTail() })
+
+        // Queue Find while the 2nd tail read is STILL active -> must wait on unstable tail without launching host!
+        vc.triggerSearchRequestForTesting()
+        XCTAssertEqual(searchOpenCalls, 0)
+
+        // Release 2nd tail read -> 3rd tail read exhausts resamples, stops Follow, settles queued Find with .search + .reload notices!
+        releaseSecondTail.signal()
         XCTAssertTrue(waitUntil {
-            readCalls >= 3 &&
+            readCount() >= 3 &&
             !vc.isFollowEnabledForTesting &&
+            vc.view.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { $0.failureKind == .search }) &&
             vc.view.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { $0.failureKind == .reload })
         })
-        let readsAfterExhaustion = readCalls
-        XCTAssertEqual(readsAfterExhaustion, 3, "Initial read + 2 resamples must exhaust at 3 attempts")
+        XCTAssertEqual(readCount(), 3, "Initial tail read + 2 resamples must exhaust at 3 tail attempts")
+        XCTAssertEqual(headCount(), 0, "Tail exhaustion path must not issue accidental head reads")
+        XCTAssertEqual(searchOpenCalls, 0, "Unstable exhausted resample must not launch search on an unverified size")
 
         // Next ordinary poll tick during backoff must NOT immediately start another burst.
         vc.triggerFollowPollTickForTesting()
         RunLoop.main.run(until: Date().addingTimeInterval(0.08))
-        XCTAssertEqual(readCalls, readsAfterExhaustion, "Backoff must prevent an immediate new resample burst")
-
-        // Repeat on manual reload with a queued search waiting on unstable size: search must settle (fail, not hang).
-        vc.triggerSearchRequestForTesting()
-        var manualOutcome: QuickLookReloadOutcome?
-        vc.triggerManualReloadForTesting { outcome in
-            manualOutcome = outcome
-        }
-        XCTAssertTrue(waitUntil {
-            manualOutcome == .failed &&
-            vc.view.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { $0.failureKind == .search }) &&
-            vc.view.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { $0.failureKind == .reload })
-        })
-        XCTAssertEqual(searchOpenCalls, 0, "Unstable exhausted resample must not launch search on an unverified size")
+        XCTAssertEqual(readCount(), 3, "Backoff must prevent an immediate new resample burst")
+        XCTAssertEqual(searchOpenCalls, 0)
     }
 
     // MARK: - Q16-04
@@ -713,29 +743,70 @@ final class Round16SharedAndQuickLookTests: XCTestCase {
         ErrorFeedback.preferenceProvider = { prefs }
         ErrorFeedback.isQuickLookProcessOverrideForTesting = true
 
-        // 1. Tracking enabled -> direct Quick Look form sets trackReplies=true and broker persists ID-only marker.
+        // 1. Exercise the REAL broker DirectFeedbackIssueLauncher (Q17-15):
+        //    (a) tracking enabled + browser open succeeds -> writes ID-only marker
+        //    (b) tracking enabled + browser refuses -> writes NO marker
+        //    (c) tracking disabled + browser open succeeds -> writes NO marker
+        let brokerCoord = FeedbackHandoffBrokerCoordinator(ttl: 300)
+        let launcher = DirectFeedbackIssueLauncher(coordinator: brokerCoord)
+
         prefs.feedbackFollowRepliesEnabled = true
         let incidentA = ErrorFeedback.capture(.mermaid, stage: "render")
         let draftA = IncidentDraft(incidentA)
         draftA.notes = "PRIVATE USER NOTES MUST NEVER APPEAR IN DIRECT MARKER"
 
         var capturedRequestData: Data?
+        let persistedAExp = expectation(description: "broker persisted marker for incidentA")
+        let replyAExp = expectation(description: "broker replied for incidentA")
         ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, completion in
             XCTAssertEqual(transport, .directGitHub)
             capturedRequestData = data
-            if let req = IncidentFeedbackRequest.decode(data), req.trackReplies != false {
-                _ = try? PendingDirectFeedbackRegistration(
-                    incidentID: req.incident.id,
-                    date: req.incident.date,
-                    createdAt: Date()
-                ).persist(in: regDir)
-            }
-            completion(.confirmed)
+            launcher.launch(
+                requestData: data,
+                opener: { _ in true },
+                persistMarker: { reg in (try? reg.persist(in: regDir)) != nil },
+                onMarkerPersistenceFinished: { ok in
+                    XCTAssertTrue(ok)
+                    persistedAExp.fulfill()
+                },
+                reply: { opened in
+                    completion(opened ? .confirmed : .failed)
+                    replyAExp.fulfill()
+                }
+            )
         }
         ErrorFeedback.report(draftA, review: false)
+        await fulfillment(of: [replyAExp, persistedAExp], timeout: 5.0)
         let encodedReq = try XCTUnwrap(capturedRequestData)
         let decodedReq = try XCTUnwrap(IncidentFeedbackRequest.decode(encodedReq))
         XCTAssertEqual(decodedReq.trackReplies, true)
+
+        // (b) Tracking enabled + browser open REFUSED -> broker must NOT write a marker!
+        let incidentRefused = ErrorFeedback.capture(.math, stage: "render")
+        let draftRefused = IncidentDraft(incidentRefused)
+        let replyRefusedExp = expectation(description: "broker refused reply")
+        var refusedMarkerCalled = false
+        ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, transport, completion in
+            XCTAssertEqual(transport, .directGitHub)
+            launcher.launch(
+                requestData: data,
+                opener: { _ in false },
+                persistMarker: { reg in
+                    refusedMarkerCalled = true
+                    return (try? reg.persist(in: regDir)) != nil
+                },
+                reply: { opened in
+                    XCTAssertFalse(opened)
+                    completion(opened ? .confirmed : .failed)
+                    replyRefusedExp.fulfill()
+                }
+            )
+        }
+        ErrorFeedback.report(draftRefused, review: false)
+        await fulfillment(of: [replyRefusedExp], timeout: 5.0)
+        XCTAssertFalse(refusedMarkerCalled, "Refused browser open must never persist a tracking marker")
+        let refusedMarkerPath = regDir.appendingPathComponent(PendingDirectFeedbackRegistration.prefix + incidentRefused.id.uuidString + ".json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: refusedMarkerPath.path))
 
         // Confirm marker file on disk contains ONLY ID/dates — zero notes or document bytes.
         let markerFile = regDir.appendingPathComponent(PendingDirectFeedbackRegistration.prefix + incidentA.id.uuidString + ".json")
@@ -796,18 +867,36 @@ final class Round16SharedAndQuickLookTests: XCTestCase {
             "Published exact incident ID must link automatically in My Feedback"
         )
 
-        // 2. Disable reply tracking -> direct Quick Look form sets trackReplies=false and host records nothing.
+        // 2. Disable reply tracking -> direct Quick Look form sets trackReplies=false and broker writes NO marker even on open success.
         controller.enable(false)
         XCTAssertFalse(prefs.feedbackFollowRepliesEnabled)
         let incidentB = ErrorFeedback.capture(.math, stage: "render")
         let draftB = IncidentDraft(incidentB)
         var capturedB: IncidentFeedbackRequest?
+        var disabledMarkerCalled = false
+        let replyBExp = expectation(description: "broker disabled reply")
         ErrorFeedback.quickLookReportOutcomeSenderForTesting = { data, _, completion in
             capturedB = IncidentFeedbackRequest.decode(data)
-            completion(.confirmed)
+            launcher.launch(
+                requestData: data,
+                opener: { _ in true },
+                persistMarker: { reg in
+                    disabledMarkerCalled = true
+                    return (try? reg.persist(in: regDir)) != nil
+                },
+                reply: { opened in
+                    XCTAssertTrue(opened)
+                    completion(opened ? .confirmed : .failed)
+                    replyBExp.fulfill()
+                }
+            )
         }
         ErrorFeedback.report(draftB, review: false)
+        await fulfillment(of: [replyBExp], timeout: 5.0)
         XCTAssertEqual(capturedB?.trackReplies, false, "Disabled tracking must propagate trackReplies=false")
+        XCTAssertFalse(disabledMarkerCalled, "Disabled tracking must never persist a tracking marker")
+        let disabledMarkerPath = regDir.appendingPathComponent(PendingDirectFeedbackRegistration.prefix + incidentB.id.uuidString + ".json")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: disabledMarkerPath.path))
 
         // Even if a stale marker existed on disk, disabled host tracking must discard it without recording.
         _ = try PendingDirectFeedbackRegistration(incidentID: incidentB.id, date: incidentB.date, createdAt: Date()).persist(in: regDir)

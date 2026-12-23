@@ -1412,6 +1412,10 @@ enum PreviewFileReader {
         /// True when a tail read observed in-place truncation, short read, or file replacement so
         /// callers preserve the last usable preview and resample instead of displaying an empty tail (Q15-05).
         var tailTruncatedOrReplaced: Bool = false
+        /// Largest file size observed at post-read stability check when the file grew during a tail read
+        /// (allowing threshold eligibility checks such as the 32 MiB host limit to see growth immediately
+        /// while keeping `revision` at the opening snapshot so the next poll still renders appended bytes; Q17-06).
+        var observedPostReadSize: UInt64? = nil
     }
     static let previewLimit = 500 * 1024
     /// Default bounded prefix-scan budget for ordinary non-append-only growing files in Follow mode (Q7-09).
@@ -1558,31 +1562,33 @@ enum PreviewFileReader {
         openFileRevision: BoundedFileReader.FileRevisionSnapshot,
         expectedBytes: UInt64,
         actualBytes: Int
-    ) -> (changedDuringRead: Bool, shrunkOrReplaced: Bool) {
+    ) -> (changedDuringRead: Bool, shrunkOrReplaced: Bool, observedMaxSize: UInt64) {
         let shortRead = UInt64(actualBytes) < expectedBytes
         var postStat = stat()
         let postOK = Darwin.fstat(file.fileDescriptor, &postStat) == 0
         guard postOK else {
-            return (true, true)
+            return (true, true, openFileRevision.size)
         }
         let postFileRevision = BoundedFileReader.FileRevisionSnapshot(postStat)
         let pathRevision = BoundedFileReader.revision(at: url)
+        let observedMaxSize = max(openFileRevision.size, max(postFileRevision.size, pathRevision?.size ?? 0))
         let fdIdentityChanged = postFileRevision.identity != openFileRevision.identity
         let pathIdentityChanged = pathRevision == nil || pathRevision!.identity != openFileRevision.identity
         let shrunk = postFileRevision.size < openFileRevision.size || (pathRevision?.size ?? 0) < openFileRevision.size
         let shrunkOrReplaced = shortRead || fdIdentityChanged || pathIdentityChanged || shrunk
         if shrunkOrReplaced {
-            return (true, true)
+            return (true, true, observedMaxSize)
         }
         // Pure append beyond the fully read opening window on the same inode lets a busy growing log
         // make forward progress; the next poll naturally advances from `openFileRevision.size` (Q15-05).
+        // Carry `observedMaxSize` separately so crossing the 32 MiB host limit takes effect immediately (Q17-06).
         let pureAppendOnly = (postFileRevision.size > openFileRevision.size || (pathRevision?.size ?? 0) > openFileRevision.size)
             && !shortRead
         if pureAppendOnly {
-            return (false, false)
+            return (false, false, observedMaxSize)
         }
         let inPlaceModified = postFileRevision != openFileRevision || pathRevision != openFileRevision
-        return (inPlaceModified, false)
+        return (inPlaceModified, false, observedMaxSize)
     }
 
     static func readTail(
@@ -1874,7 +1880,8 @@ enum PreviewFileReader {
             encoding: finalEncoding,
             hasIncompleteTrailingSequence: hasIncompleteTrailingSequence,
             changedDuringRead: tailStability.changedDuringRead,
-            tailTruncatedOrReplaced: tailStability.shrunkOrReplaced
+            tailTruncatedOrReplaced: tailStability.shrunkOrReplaced,
+            observedPostReadSize: tailStability.observedMaxSize > revision.size ? tailStability.observedMaxSize : nil
         )
     }
 
@@ -2007,7 +2014,8 @@ enum PreviewFileReader {
             prefixScanBounded: prefixScanBounded,
             encoding: info.encoding,
             changedDuringRead: tailStability.changedDuringRead,
-            tailTruncatedOrReplaced: tailStability.shrunkOrReplaced
+            tailTruncatedOrReplaced: tailStability.shrunkOrReplaced,
+            observedPostReadSize: tailStability.observedMaxSize > revision.size ? tailStability.observedMaxSize : nil
         )
     }
 

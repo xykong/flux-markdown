@@ -33,6 +33,11 @@ public enum LocalizationManager {
         SwizzleBundleStorage.activeLanguage
     }
 
+    public static var isRightToLeft: Bool {
+        let code = activeLanguage ?? Locale.preferredLanguages.first ?? "en"
+        return Locale.characterDirection(forLanguage: code) == .rightToLeft
+    }
+
     /// Injectable defaults backing store so tests can verify `bootstrap` / `bootstrapInProcess`
     /// without mutating `UserDefaults.standard` (B7-35).
     static var defaultsStore: UserDefaults = .standard

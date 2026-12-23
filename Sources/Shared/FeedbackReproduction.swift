@@ -223,8 +223,9 @@ enum FeedbackReproduction {
             "notIncludedReferences": missing
         ]
         if windowScope != .full {
-            manifest["startLineUnknown"] = startLineUnknown
-            if !startLineUnknown && startLineOffset > 0 {
+            let effectiveStartLineUnknown = startLineUnknown || windowScope == .unknown
+            manifest["startLineUnknown"] = effectiveStartLineUnknown
+            if !effectiveStartLineUnknown && startLineOffset > 0 {
                 manifest["startLineOffset"] = startLineOffset
             }
         }
@@ -318,8 +319,9 @@ enum FeedbackReproduction {
             "notIncludedReferences": missing
         ]
         if windowScope != .full {
-            manifest["startLineUnknown"] = startLineUnknown
-            if !startLineUnknown && startLineOffset > 0 {
+            let effectiveStartLineUnknown = startLineUnknown || windowScope == .unknown
+            manifest["startLineUnknown"] = effectiveStartLineUnknown
+            if !effectiveStartLineUnknown && startLineOffset > 0 {
                 manifest["startLineOffset"] = startLineOffset
             }
         }

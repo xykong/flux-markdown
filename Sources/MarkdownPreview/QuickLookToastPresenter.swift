@@ -16,7 +16,13 @@ final class QuickLookToastPresenter {
         currentHintForTesting = nil
     }
 
-    func show(in containerView: NSView, message: String, hint: String?, iconName: String, duration: TimeInterval = 3, isStillValid: (() -> Bool)? = nil) {
+    func dismiss(token: UInt64) {
+        guard generation == token else { return }
+        dismiss()
+    }
+
+    @discardableResult
+    func show(in containerView: NSView, message: String, hint: String?, iconName: String, duration: TimeInterval = 3, isStillValid: (() -> Bool)? = nil) -> UInt64 {
         generation &+= 1
         let capturedGen = generation
         DispatchQueue.main.async { [weak self, weak containerView] in
@@ -111,5 +117,6 @@ final class QuickLookToastPresenter {
             self.dismissWorkItem = workItem
             DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: workItem)
         }
+        return capturedGen
     }
 }

@@ -7,11 +7,21 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private var authorizedResourcesByPath: [String: AuthorizedLocalResource] = [:]
     private var prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
     private var activeLimits: MarkdownImageDataCollector.Limits = .default
-    /// Per-generation serial queue rotated on every generation change so a cancelled stalled read
-    /// on an unresponsive volume cannot head-of-line block a replacement generation's local images (Q13-10).
-    private var currentGenerationQueue = DispatchQueue(label: "com.xykong.Markdown.images.gen.0", qos: .userInitiated)
+    /// Per-generation concurrent worker queue paired with a bounded physical read pool and FIFO
+    /// pending queue so one stalled image cannot head-of-line block healthy sibling images in the
+    /// same generation, while retiring a generation isolates stalled reads from replacements (Q13-10, Q17-08).
+    private var currentGenerationQueue = DispatchQueue(label: "com.xykong.Markdown.images.gen.0", qos: .userInitiated, attributes: .concurrent)
     private var activePhysicalReadCount = 0
+    private var activeCurrentGenerationReadCount = 0
     private let maxConcurrentPhysicalReads = 4
+    private struct PendingPhysicalRead {
+        let generation: Int
+        let canonicalPath: String
+        let groupID: UUID
+        let queue: DispatchQueue
+        let execute: () -> Void
+    }
+    private var pendingPhysicalReads: [PendingPhysicalRead] = []
     var readTimeoutForTesting: TimeInterval?
     private let defaultReadTimeoutSeconds: TimeInterval = 15.0
     private struct InFlightWaiter {
@@ -118,14 +128,53 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         stateLock.lock()
         let queue = currentGenerationQueue
         stateLock.unlock()
-        queue.sync {}
+        queue.sync(flags: .barrier) {}
     }
 
     private func rotateGenerationQueueLocked() {
+        pendingPhysicalReads.removeAll()
+        activeCurrentGenerationReadCount = 0
         currentGenerationQueue = DispatchQueue(
             label: "com.xykong.Markdown.images.gen.\(resourceGeneration)",
-            qos: .userInitiated
+            qos: .userInitiated,
+            attributes: .concurrent
         )
+    }
+
+    private func tryAcquirePhysicalReadSlotLocked(for generation: Int) -> Bool {
+        guard resourceGeneration == generation else { return false }
+        // Allow up to `maxConcurrentPhysicalReads` concurrent physical reads globally, PLUS reserve
+        // 1 overflow slot for the active generation if all global slots are occupied by stalled reads
+        // from retired generations so a replacement render is never blocked by dead reads (Q13-10, Q17-08).
+        if activePhysicalReadCount < maxConcurrentPhysicalReads {
+            activePhysicalReadCount += 1
+            activeCurrentGenerationReadCount += 1
+            return true
+        }
+        if activeCurrentGenerationReadCount == 0 {
+            activePhysicalReadCount += 1
+            activeCurrentGenerationReadCount += 1
+            return true
+        }
+        return false
+    }
+
+    private func dequeueNextLivePendingReadLocked() -> PendingPhysicalRead? {
+        while !pendingPhysicalReads.isEmpty {
+            let next = pendingPhysicalReads.removeFirst()
+            guard next.generation == resourceGeneration,
+                  let group = inFlightTasksByPath[next.canonicalPath],
+                  group.id == next.groupID,
+                  !group.waiters.isEmpty else {
+                continue
+            }
+            if tryAcquirePhysicalReadSlotLocked(for: next.generation) {
+                return next
+            }
+            pendingPhysicalReads.insert(next, at: 0)
+            return nil
+        }
+        return nil
     }
 
     var baseDirectory: URL? {
@@ -466,8 +515,20 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
         let readOverride = self.readResourceOverride
 
-        workerQueue.async { [weak self] in
+        let runPhysicalRead: () -> Void = { [weak self] in
             guard let self else { return }
+            defer {
+                self.stateLock.lock()
+                self.activePhysicalReadCount = max(0, self.activePhysicalReadCount - 1)
+                if self.resourceGeneration == generation {
+                    self.activeCurrentGenerationReadCount = max(0, self.activeCurrentGenerationReadCount - 1)
+                }
+                let nextPending = self.dequeueNextLivePendingReadLocked()
+                self.stateLock.unlock()
+                if let nextPending {
+                    nextPending.queue.async(execute: nextPending.execute)
+                }
+            }
 
             let isCancelled: () -> Bool = { [weak self] in
                 guard let self else { return true }
@@ -489,20 +550,10 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 return
             }
 
-            // Recompute tight remaining read ceiling and claim a bounded physical worker slot so
-            // cancelled stalled volumes cannot exhaust libdispatch threads while healthy replacement
-            // generations proceed immediately on their own queue (Q13-10).
             self.stateLock.lock()
             let stillCurrent = self.resourceGeneration == generation && self.inFlightTasksByPath[canonicalPath]?.id == groupID
             let currentUsage = self.aggregateUsageLocked(excluding: canonicalPath)
             let currentLimits = self.activeLimits
-            let acquiredPhysicalSlot: Bool
-            if stillCurrent && self.activePhysicalReadCount < self.maxConcurrentPhysicalReads {
-                self.activePhysicalReadCount += 1
-                acquiredPhysicalSlot = true
-            } else {
-                acquiredPhysicalSlot = false
-            }
             self.stateLock.unlock()
 
             guard stillCurrent else {
@@ -512,33 +563,24 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                 return
             }
 
-            let result: Result<Data, Error>
-            if !acquiredPhysicalSlot {
-                result = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+            let curTotalLimit = Int(min(currentLimits.maxTotalBytes, UInt64(Int.max)))
+            let curPerImageLimit = Int(min(currentLimits.maxImageBytes, UInt64(Int.max)))
+            let effectiveMaxBytes: Int
+            if currentUsage.distinctCount >= currentLimits.maxImageCount || currentUsage.totalBytes > curTotalLimit {
+                effectiveMaxBytes = -1
             } else {
-                defer {
-                    self.stateLock.lock()
-                    self.activePhysicalReadCount = max(0, self.activePhysicalReadCount - 1)
-                    self.stateLock.unlock()
-                }
-                let curTotalLimit = Int(min(currentLimits.maxTotalBytes, UInt64(Int.max)))
-                let curPerImageLimit = Int(min(currentLimits.maxImageBytes, UInt64(Int.max)))
-                let effectiveMaxBytes: Int
-                if currentUsage.distinctCount >= currentLimits.maxImageCount || currentUsage.totalBytes > curTotalLimit {
-                    effectiveMaxBytes = -1
-                } else {
-                    effectiveMaxBytes = min(maxReadBytes, min(curPerImageLimit, curTotalLimit - currentUsage.totalBytes))
-                }
+                effectiveMaxBytes = min(maxReadBytes, min(curPerImageLimit, curTotalLimit - currentUsage.totalBytes))
+            }
 
-                if effectiveMaxBytes < 0 {
-                    result = .failure(CocoaError(.fileReadTooLarge))
-                } else {
-                    result = Result<Data, Error> {
-                        if let readOverride {
-                            return try readOverride(resource, effectiveMaxBytes, isCancelled)
-                        }
-                        return try resource.readBounded(maxBytes: effectiveMaxBytes, shouldCancel: isCancelled)
+            let result: Result<Data, Error>
+            if effectiveMaxBytes < 0 {
+                result = .failure(CocoaError(.fileReadTooLarge))
+            } else {
+                result = Result<Data, Error> {
+                    if let readOverride {
+                        return try readOverride(resource, effectiveMaxBytes, isCancelled)
                     }
+                    return try resource.readBounded(maxBytes: effectiveMaxBytes, shouldCancel: isCancelled)
                 }
             }
 
@@ -578,6 +620,24 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
                     payloadHolder: payloadHolder
                 )
             }
+        }
+
+        // Schedule immediately if a worker slot is available; otherwise queue in bounded FIFO order
+        // so the 5th+ healthy image waits for a slot instead of immediately failing ETIMEDOUT (Q17-08).
+        stateLock.lock()
+        let startImmediately = tryAcquirePhysicalReadSlotLocked(for: generation)
+        if !startImmediately {
+            pendingPhysicalReads.append(PendingPhysicalRead(
+                generation: generation,
+                canonicalPath: canonicalPath,
+                groupID: groupID,
+                queue: workerQueue,
+                execute: runPhysicalRead
+            ))
+        }
+        stateLock.unlock()
+        if startImmediately {
+            workerQueue.async(execute: runPhysicalRead)
         }
     }
 

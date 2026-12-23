@@ -345,3 +345,4 @@
 "FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "FluxMarkdown n’a pas confirmé à temps l’ouverture de ce document pour enregistrer le diagramme. S’il ne s’est pas ouvert, vous pouvez le copier au format PNG à la place.";
 "Include captured preview excerpt (beginning)" = "Inclure l’extrait d’aperçu capturé (début)";
 "Include captured preview excerpt (end)" = "Inclure l’extrait d’aperçu capturé (fin)";
+"Include captured file content" = "Inclure le contenu de fichier capturé";

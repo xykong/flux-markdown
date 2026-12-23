@@ -276,6 +276,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var onVerifyMainPathCompletedForTesting: (() -> Void)?
     /// Test hook observing whether `FeedbackAttachmentJob.prepare` ran off the main thread (S5-28/H5-12).
     var onPrepareThreadForTesting: ((Bool) -> Void)?
+    var onPrepareWorkerCompletedForTesting: (() -> Void)?
+    var onUploadStartForTesting: (() -> Void)?
     /// Test hook observing whether persisted attachment job/ZIP reads ran off the main thread (Q9-17).
     static var onPersistedJobReadForTesting: ((Bool) -> Void)?
     /// Test hook replacing off-main persisted metadata inspection for deterministic coalescing/delay tests (Q11-15).
@@ -1117,6 +1119,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             includeFile.title = ErrorFeedback.text("Include captured preview excerpt (beginning)")
         case .tail:
             includeFile.title = ErrorFeedback.text("Include captured preview excerpt (end)")
+        case .unknown:
+            includeFile.title = ErrorFeedback.text("Include captured file content")
         }
     }
 
@@ -1496,8 +1500,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let persistedProbeHook = Self.onPersistedJobReadForTesting
         let metadataInspector = currentMetadataInspector()
         let metadataThreadHook = Self.onMetadataInspectThreadForTesting
+        let onPrepareWorkerCompletedHook = onPrepareWorkerCompletedForTesting
         Self.attachmentPrepareQueue.async { [weak self] in
             defer {
+                onPrepareWorkerCompletedHook?()
                 Self.releaseAttachmentPrepareSlot(for: incidentID)
                 DispatchQueue.main.async { [weak self] in
                     guard let self, !self.isClosed, self.pendingPrepareRebuildAfterSlotRelease else { return }
@@ -1967,6 +1973,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     private func uploadAttachment(_ url: URL, expectedZipSHA256: String, consent: ConsentSnapshot, expectedRevocationGeneration: UInt64? = nil) {
+        onUploadStartForTesting?()
         guard uploadTask == nil else { return }
         guard displayedMaterialRevision == draft.materialRevision else {
             refreshFromDraft(invalidateConsent: true, failed: false)

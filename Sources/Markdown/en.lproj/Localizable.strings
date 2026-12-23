@@ -712,6 +712,7 @@
 "FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead.";
 "Include captured preview excerpt (beginning)" = "Include captured preview excerpt (beginning)";
 "Include captured preview excerpt (end)" = "Include captured preview excerpt (end)";
+"Include captured file content" = "Include captured file content";
 
 /* Round 16 Host App */
 "Local attachment record is damaged and cannot delete remote uploads. Recheck the record or discard it locally." = "Local attachment record is damaged and cannot delete remote uploads. Recheck the record or discard it locally.";

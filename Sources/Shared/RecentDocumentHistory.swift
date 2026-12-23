@@ -44,12 +44,19 @@ final class RecentDocumentHistory: ObservableObject {
         save([url] + existing)
     }
 
-    /// Removes `path` in place without re-inserting or reordering other entries (Q16-05 / H16-12).
-    private func removePathInPlace(_ path: String) {
+    /// Removes `path` in place without re-inserting or reordering other entries, optionally
+    /// backfilling a tail entry displaced during a pending move classification when still eligible (Q16-05, H16-12, Q17-13).
+    private func removePathInPlace(_ path: String, backfillDisplacedTail displaced: URL? = nil) {
         let current = urls
-        let filtered = current.filter { $0.standardizedFileURL.path != path }
+        var filtered = current.filter { $0.standardizedFileURL.path != path }
         guard filtered.count != current.count else { return }
         lastRecordedSequenceByPath.removeValue(forKey: path)
+        if let displaced, displaced.isFileURL, filtered.count < limit {
+            let displacedPath = displaced.standardizedFileURL.path
+            if displacedPath != path && !filtered.contains(where: { $0.standardizedFileURL.path == displacedPath }) {
+                filtered.append(displaced)
+            }
+        }
         save(filtered)
     }
 
@@ -63,7 +70,7 @@ final class RecentDocumentHistory: ObservableObject {
     /// view callback. Immediately records `newURL` once, then off-main checks whether `previousURL`
     /// moved/renamed to `newURL` (old path absent OR identical physical `(dev, ino)`). A late
     /// positive classification only removes `previousURL` in place if history has not been cleared
-    /// and `previousURL` has not been independently re-recorded since (H15-20, Q16-05, H16-12).
+    /// and `previousURL` has not been independently re-recorded since (H15-20, Q16-05, H16-12, Q17-13).
     func recordMountedDocumentURLChange(
         from previousURL: URL?,
         to newURL: URL?,
@@ -73,12 +80,27 @@ final class RecentDocumentHistory: ObservableObject {
             completion?()
             return
         }
+        let newPath = newURL.standardizedFileURL.path
         let previousPath = previousURL?.isFileURL == true ? previousURL!.standardizedFileURL.path : nil
+        let priorURLs = urls
+        // Capture any tail entry that `record(newURL)` is about to displace at the capacity limit
+        // while `previousPath` is still pending move classification, so confirming the move
+        // backfills the freed slot instead of losing an unrelated recent document (Q17-13).
+        let displacedTailURL: URL? = {
+            guard let previousPath, previousPath != newPath,
+                  priorURLs.count >= limit,
+                  !priorURLs.contains(where: { $0.standardizedFileURL.path == newPath }),
+                  let prevIdx = priorURLs.firstIndex(where: { $0.standardizedFileURL.path == previousPath }),
+                  prevIdx < limit - 1 else {
+                return nil
+            }
+            return priorURLs[limit - 1]
+        }()
         let expectedPreviousSeq = previousPath.flatMap { lastRecordedSequenceByPath[$0] }
         record(newURL)
         let expectedClearGen = clearGeneration
         guard let previousURL, let previousPath,
-              previousPath != newURL.standardizedFileURL.path else {
+              previousPath != newPath else {
             completion?()
             return
         }
@@ -89,7 +111,7 @@ final class RecentDocumentHistory: ObservableObject {
                 if moved, let self,
                    self.clearGeneration == expectedClearGen,
                    self.lastRecordedSequenceByPath[previousPath] == expectedPreviousSeq {
-                    self.removePathInPlace(previousPath)
+                    self.removePathInPlace(previousPath, backfillDisplacedTail: displacedTailURL)
                 }
                 completion?()
             }

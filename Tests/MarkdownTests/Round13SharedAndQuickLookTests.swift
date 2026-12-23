@@ -698,7 +698,41 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
     @MainActor
     func testQ13_13_FallbackNoticeFitsMinimum320x240With52ptInsetInLTRAndArabic() throws {
         IncidentNotice.copyReportWriter = { _ in false }
-        for direction in [NSUserInterfaceLayoutDirection.leftToRight, .rightToLeft] {
+        let extBundle = Bundle(for: PreviewViewController.self)
+        let enPath = try XCTUnwrap(extBundle.path(forResource: "en", ofType: "lproj"))
+        let arPath = try XCTUnwrap(extBundle.path(forResource: "ar", ofType: "lproj"))
+        let enBundle = try XCTUnwrap(Bundle(path: enPath))
+        let arBundle = try XCTUnwrap(Bundle(path: arPath))
+        XCTAssertNotEqual(
+            enBundle.localizedString(forKey: "Copy Report", value: nil, table: nil),
+            arBundle.localizedString(forKey: "Copy Report", value: nil, table: nil),
+            "Extension en.lproj and ar.lproj must supply distinct Copy Report strings"
+        )
+        XCTAssertNotEqual(
+            enBundle.localizedString(forKey: "Close", value: nil, table: nil),
+            arBundle.localizedString(forKey: "Close", value: nil, table: nil),
+            "Extension en.lproj and ar.lproj must supply distinct Close strings"
+        )
+
+        LocalizationManager.resetForTesting(defaults: isolation.defaults)
+        LocalizationManager.resourceBundleProvider = { extBundle }
+        LocalizationManager.bootstrapInProcess(initialPreference: "en")
+        defer {
+            LocalizationManager.resetForTesting(defaults: isolation.defaults)
+            LocalizationManager.apply(languageCode: "en")
+        }
+
+        let cases: [(locale: String, direction: NSUserInterfaceLayoutDirection, bundle: Bundle)] = [
+            ("en", .leftToRight, enBundle),
+            ("ar", .rightToLeft, arBundle),
+        ]
+        for testCase in cases {
+            LocalizationManager.apply(languageCode: testCase.locale)
+            XCTAssertEqual(LocalizationManager.activeLanguage, testCase.locale)
+            let expectedCopy = testCase.bundle.localizedString(forKey: "Copy Report", value: nil, table: nil)
+            let expectedSave = testCase.bundle.localizedString(forKey: "Save Report…", value: nil, table: nil)
+            let expectedClose = testCase.bundle.localizedString(forKey: "Close", value: nil, table: nil)
+
             let window = NSWindow(
                 contentRect: NSRect(x: -10000, y: -10000, width: 320, height: 240),
                 styleMask: [.borderless],
@@ -707,7 +741,7 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
             )
             window.alphaValue = 0
             let parent = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
-            parent.userInterfaceLayoutDirection = direction
+            parent.userInterfaceLayoutDirection = testCase.direction
             window.contentView = parent
             IncidentNotice.setBottomInset(52, for: parent)
 
@@ -742,16 +776,24 @@ final class Round13SharedAndQuickLookTests: XCTestCase {
             }
             let buttons = collectViews(docView, as: NSButton.self)
             let titles = buttons.map(\.title)
-            XCTAssertTrue(titles.contains(ErrorFeedback.text("Copy Report")))
-            XCTAssertTrue(titles.contains(ErrorFeedback.text("Save Report…")))
-            XCTAssertTrue(titles.contains(ErrorFeedback.text("Close")))
+            XCTAssertTrue(titles.contains(expectedCopy), "Missing \(testCase.locale) Copy Report title: \(titles)")
+            XCTAssertTrue(titles.contains(expectedSave), "Missing \(testCase.locale) Save Report title: \(titles)")
+            XCTAssertTrue(titles.contains(expectedClose), "Missing \(testCase.locale) Close title: \(titles)")
             XCTAssertFalse(collectViews(docView, as: NSTextView.self).isEmpty)
 
-            // Scrolling Close into view must make it visible within clipView's visibleRect!
-            let closeBtn = try XCTUnwrap(buttons.first { $0.title == ErrorFeedback.text("Close") })
-            let rectInDoc = closeBtn.convert(closeBtn.bounds, to: docView)
-            docView.scrollToVisible(rectInDoc)
-            XCTAssertTrue(docView.visibleRect.intersects(rectInDoc), "Close button must be scrollable into view (\(direction))")
+            // Scroll Copy, Save, and Close into view and verify their full hit areas fit inside clipView's visibleRect (Q17-17).
+            for title in [expectedCopy, expectedSave, expectedClose] {
+                let button = try XCTUnwrap(buttons.first { $0.title == title })
+                let rectInDoc = button.convert(button.bounds, to: docView)
+                XCTAssertGreaterThan(rectInDoc.width, 0)
+                XCTAssertGreaterThan(rectInDoc.height, 0)
+                docView.scrollToVisible(rectInDoc)
+                let visible = docView.visibleRect
+                XCTAssertTrue(
+                    visible.insetBy(dx: -1.0, dy: -1.0).contains(rectInDoc),
+                    "\(title) (\(testCase.locale)) full hit rect \(rectInDoc) must fit inside visibleRect \(visible)"
+                )
+            }
         }
     }
 

@@ -725,6 +725,10 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
         let winA = IncidentReportWindow(draft: draftA)
         defer { winA.close() }
         winA.attachmentPrepareTimeoutForTesting = 0.15
+        let workerFinished = DispatchSemaphore(value: 0)
+        var uploadStartCount = 0
+        winA.onUploadStartForTesting = { uploadStartCount += 1 }
+        winA.onPrepareWorkerCompletedForTesting = { workerFinished.signal() }
         var blockFirst = true
         winA.metadataInspectorForTesting = { _ in
             if blockFirst {
@@ -751,19 +755,28 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 3.0) { winB.isRevealEnabledForTesting && draftB.attachmentURL != nil },
                       "Unrelated report window B must prepare local ZIP without waiting on stalled window A")
 
-        // Window A hits its prepare timeout -> restores controls and discards pendingConsent!
+        // Window A hits its prepare timeout -> restores controls, displays exact localized timeout message, and discards pendingConsent (B17-28).
+        let expectedTimeoutMessage = ErrorFeedback.text(
+            "Preparing the attachment timed out. You can try again, choose another document, or continue without an attachment."
+        )
         XCTAssertTrue(waitUntil(timeout: 3.0) { !winA.isPreparingForTesting && winA.isSubmitEnabledForTesting })
-        XCTAssertTrue(winA.statusTextForTesting.contains("timed out") || !winA.statusTextForTesting.isEmpty)
+        XCTAssertEqual(winA.statusTextForTesting, expectedTimeoutMessage)
 
-        // Release A's stalled worker -> must NOT trigger an automatic upload!
+        // Release A's stalled worker, wait deterministically for the worker + main queue to drain,
+        // and require ZERO upload starts before explicit retry (B17-28).
         releaseBlocked.signal()
-        _ = waitUntil(timeout: 0.25) { false }
-        XCTAssertFalse(winA.isUploadingOrDeletingForTesting, "Late timed-out prepare must not start an automatic upload")
+        XCTAssertEqual(workerFinished.wait(timeout: .now() + 3), .success)
+        let drainedMain = expectation(description: "drain main after late prepare")
+        DispatchQueue.main.async { drainedMain.fulfill() }
+        wait(for: [drainedMain], timeout: 3.0)
+        XCTAssertEqual(uploadStartCount, 0, "Late timed-out prepare must NEVER start an automatic upload")
+        XCTAssertFalse(winA.isUploadingOrDeletingForTesting)
 
         // Window A can now recover cleanly on retry!
         winA.attachmentPrepareTimeoutForTesting = nil
         winA.setIncludeDocumentForTesting(true)
         XCTAssertTrue(waitUntil(timeout: 3.0) { winA.isRevealEnabledForTesting && draftA.attachmentURL != nil })
+        XCTAssertEqual(uploadStartCount, 0, "Local re-prepare without explicit Continue must not start upload")
     }
 
     // MARK: - Q14-11: Confirmed report save failures survive window closure and concurrent save to destination B

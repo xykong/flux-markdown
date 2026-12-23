@@ -100,34 +100,11 @@ private final class Launcher: NSObject, SearchLaunchServing {
         }
     }
     func openPrefilledFeedbackIssue(_ data: Data, reply: @escaping (Bool) -> Void) {
-        guard let request = IncidentFeedbackRequest.decode(data),
-              !request.review,
-              request.materialReview != true,
-              request.followUp != true,
-              request.transferToken == nil,
-              request.includeDocument != true else {
-            reply(false)
-            return
-        }
-        let githubURL = request.incident.feedbackURL(
-            includeDiagnostics: request.includeDiagnostics,
-            notes: request.notes
+        DirectFeedbackIssueLauncher.shared.launch(
+            requestData: data,
+            opener: { url in NSWorkspace.shared.open(url) },
+            reply: reply
         )
-        FeedbackHandoffBrokerCoordinator.shared.dispatch(operationID: request.operationID, reply: reply) { settle in
-            DispatchQueue.main.async {
-                let opened = NSWorkspace.shared.open(githubURL)
-                if opened, request.trackReplies != false {
-                    // Persist an ID-only pending discovery marker after confirmed browser handoff
-                    // so My Feedback can match the published issue without carrying notes/documents (Q16-11).
-                    _ = try? PendingDirectFeedbackRegistration(
-                        incidentID: request.incident.id,
-                        date: request.incident.date,
-                        createdAt: Date()
-                    ).persist()
-                }
-                settle(opened)
-            }
-        }
     }
     private func deliverFeedbackRequest(_ request: IncidentFeedbackRequest, cleanupTransferToken: UUID?, reply: @escaping (Bool) -> Void) {
         let handoffToken: UUID

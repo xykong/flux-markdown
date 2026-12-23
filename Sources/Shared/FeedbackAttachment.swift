@@ -465,12 +465,17 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
     let linkedIssueNumber: Int?
     let resourceCount: Int?
     let customDiagnosticsSHA256: String?
+    let sourceFormat: FeedbackDocumentFormat?
+    let windowScope: FeedbackPreviewWindowScope?
+    let startLineOffset: Int?
+    let startLineUnknown: Bool?
 
     enum CodingKeys: String, CodingKey {
         case incident, notes, includeDiagnostics, displayName, fingerprint, key
         case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize
         case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
         case hasCustomDiagnosticsSidecar, linkedIssueNumber, resourceCount, customDiagnosticsSHA256
+        case sourceFormat, windowScope, startLineOffset, startLineUnknown
     }
 
     init(from decoder: Decoder) throws {
@@ -497,6 +502,10 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
         linkedIssueNumber = try c.decodeIfPresent(Int.self, forKey: .linkedIssueNumber)
         resourceCount = try c.decodeIfPresent(Int.self, forKey: .resourceCount)
         customDiagnosticsSHA256 = try c.decodeIfPresent(String.self, forKey: .customDiagnosticsSHA256)
+        sourceFormat = try c.decodeIfPresent(FeedbackDocumentFormat.self, forKey: .sourceFormat)
+        windowScope = try c.decodeIfPresent(FeedbackPreviewWindowScope.self, forKey: .windowScope)
+        startLineOffset = try c.decodeIfPresent(Int.self, forKey: .startLineOffset)
+        startLineUnknown = try c.decodeIfPresent(Bool.self, forKey: .startLineUnknown)
     }
 
     func toJob() throws -> FeedbackAttachmentJob {
@@ -523,7 +532,11 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
             hasCustomDiagnosticsSidecar: hasCustomDiagnosticsSidecar,
             linkedIssueNumber: linkedIssueNumber,
             resourceCount: resourceCount,
-            customDiagnosticsSHA256: customDiagnosticsSHA256
+            customDiagnosticsSHA256: customDiagnosticsSHA256,
+            sourceFormat: sourceFormat,
+            windowScope: windowScope,
+            startLineOffset: startLineOffset,
+            startLineUnknown: startLineUnknown
         )
         try job.validateMetadata()
         return job
@@ -567,6 +580,11 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     var linkedIssueNumber: Int? = nil
     var resourceCount: Int? = nil
     var customDiagnosticsSHA256: String? = nil
+    /// Preserves source format & preview excerpt scope across app restart restoration (Q17-10).
+    var sourceFormat: FeedbackDocumentFormat? = nil
+    var windowScope: FeedbackPreviewWindowScope? = nil
+    var startLineOffset: Int? = nil
+    var startLineUnknown: Bool? = nil
     /// Transient in-memory carrier used only when rewriting nonterminal metadata of a legacy job
     /// that has no verified `document.txt` sidecar yet, so the inline `"document"` field is never lost (S2-03).
     private var preservedInlineLegacyDocument: String? = nil
@@ -635,6 +653,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         case receipt, sharePublic, opened, linked, created, zipSHA256, zipSize
         case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
         case hasCustomDiagnosticsSidecar, linkedIssueNumber, resourceCount, customDiagnosticsSHA256
+        case sourceFormat, windowScope, startLineOffset, startLineUnknown
     }
 
     init(
@@ -660,7 +679,11 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         hasCustomDiagnosticsSidecar: Bool? = nil,
         linkedIssueNumber: Int? = nil,
         resourceCount: Int? = nil,
-        customDiagnosticsSHA256: String? = nil
+        customDiagnosticsSHA256: String? = nil,
+        sourceFormat: FeedbackDocumentFormat? = nil,
+        windowScope: FeedbackPreviewWindowScope? = nil,
+        startLineOffset: Int? = nil,
+        startLineUnknown: Bool? = nil
     ) {
         self.incident = incident
         self.notes = notes
@@ -685,6 +708,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         self.linkedIssueNumber = linkedIssueNumber
         self.resourceCount = resourceCount
         self.customDiagnosticsSHA256 = customDiagnosticsSHA256
+        self.sourceFormat = sourceFormat
+        self.windowScope = windowScope
+        self.startLineOffset = startLineOffset
+        self.startLineUnknown = startLineUnknown
     }
 
     init(from decoder: Decoder) throws {
@@ -712,6 +739,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         linkedIssueNumber = try c.decodeIfPresent(Int.self, forKey: .linkedIssueNumber)
         resourceCount = try c.decodeIfPresent(Int.self, forKey: .resourceCount)
         customDiagnosticsSHA256 = try c.decodeIfPresent(String.self, forKey: .customDiagnosticsSHA256)
+        sourceFormat = try c.decodeIfPresent(FeedbackDocumentFormat.self, forKey: .sourceFormat)
+        windowScope = try c.decodeIfPresent(FeedbackPreviewWindowScope.self, forKey: .windowScope)
+        startLineOffset = try c.decodeIfPresent(Int.self, forKey: .startLineOffset)
+        startLineUnknown = try c.decodeIfPresent(Bool.self, forKey: .startLineUnknown)
         try validateMetadata()
     }
 
@@ -744,6 +775,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         try c.encodeIfPresent(linkedIssueNumber, forKey: .linkedIssueNumber)
         try c.encodeIfPresent(resourceCount, forKey: .resourceCount)
         try c.encodeIfPresent(customDiagnosticsSHA256, forKey: .customDiagnosticsSHA256)
+        try c.encodeIfPresent(sourceFormat, forKey: .sourceFormat)
+        try c.encodeIfPresent(windowScope, forKey: .windowScope)
+        try c.encodeIfPresent(startLineOffset, forKey: .startLineOffset)
+        try c.encodeIfPresent(startLineUnknown, forKey: .startLineUnknown)
     }
 
     func validateMetadata() throws {
@@ -777,6 +812,11 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         }
         if let mode {
             guard mode == "document" || mode == "sample" else {
+                throw FeedbackAttachmentError.invalid
+            }
+        }
+        if let startLineOffset {
+            guard startLineOffset >= 0, startLineOffset <= 100_000_000 else {
                 throw FeedbackAttachmentError.invalid
             }
         }
@@ -1131,6 +1171,10 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                         previous.zipSHA256 = candidateSHA
                         previous.zipSize = candidateSize
                         previous.notes = draft.notes
+                        previous.sourceFormat = draft.materialContext?.sourceFormat ?? previous.sourceFormat
+                        previous.windowScope = draft.materialContext?.windowScope ?? previous.windowScope
+                        previous.startLineOffset = draft.materialContext?.startLineOffset ?? previous.startLineOffset
+                        previous.startLineUnknown = draft.materialContext?.startLineUnknown ?? previous.startLineUnknown
                         previous.revision = try previous.checkedNextRevision()
                         try previous.validateMetadata()
                         try PrivateFileWriter.writeAtomic(Data(previous.document.utf8), to: previous.documentFile)
@@ -1178,7 +1222,11 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 hasCustomDiagnosticsSidecar: customDiagPayload != nil,
                 linkedIssueNumber: nil,
                 resourceCount: draft.attachmentResources.count,
-                customDiagnosticsSHA256: customDiagPayload.map { FeedbackAttachmentClient.digest($0) }
+                customDiagnosticsSHA256: customDiagPayload.map { FeedbackAttachmentClient.digest($0) },
+                sourceFormat: draft.materialContext?.sourceFormat,
+                windowScope: draft.materialContext?.windowScope,
+                startLineOffset: draft.materialContext?.startLineOffset,
+                startLineUnknown: draft.materialContext?.startLineUnknown
             )
 
             // Stage a complete private job directory atomically before exposing it under the incident UUID.
@@ -1391,13 +1439,21 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 draft.requiresDiagnosticsReview = true
             }
         }
+        let resolvedFormat = sourceFormat ?? FeedbackDocumentFormat.infer(from: nil, displayName: displayName)
+        let resolvedWindowScope = windowScope ?? .unknown
+        let resolvedStartLineUnknown = resolvedWindowScope == .unknown ? true : (startLineUnknown ?? false)
+        let resolvedStartLineOffset = resolvedStartLineUnknown ? 0 : max(0, startLineOffset ?? 0)
         draft.materialContext = FeedbackMaterialContext(
             document: resolvedDocument,
             sample: nil,
             originalURL: nil,
             provenance: "restored-feedback-draft",
             displayName: displayName,
-            mode: effectiveMode
+            startLineOffset: resolvedStartLineOffset,
+            mode: effectiveMode,
+            sourceFormat: resolvedFormat,
+            windowScope: resolvedWindowScope,
+            startLineUnknown: resolvedStartLineUnknown
         )
         draft.attachmentURL = zip
         draft.restoredUpload = true

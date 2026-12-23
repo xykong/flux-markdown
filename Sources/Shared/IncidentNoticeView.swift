@@ -89,6 +89,8 @@ final class IncidentNotice: NSView {
     let attemptSequence: UInt64
     let noticeGroupKey: String?
     private let draft: IncidentDraft
+    private let guidanceKey: String?
+    private let recoveryTitleKey: String?
     private let recovery: (() -> Void)?
     private let onDismiss: (() -> Void)?
     private let dismissesOnRecovery: Bool
@@ -96,6 +98,12 @@ final class IncidentNotice: NSView {
     private let dismissalFlag = ExplicitDismissalFlag()
     private var bottomConstraint: NSLayoutConstraint?
     private var buttonStack: NSStackView?
+    private var messageLabel: NSTextField?
+    private var primaryRecoveryButton: NSButton?
+    private var reportButtonView: NSButton?
+    private var optionsPopupButton: NSPopUpButton?
+    private var closeButtonView: NSButton?
+    private var refreshAdditionalLocalization: (() -> Void)?
     private let contentStack = NSStackView()
     private let outerScrollView = NSScrollView()
     private let flippedDocumentView = FlippedNoticeDocumentView()
@@ -186,6 +194,8 @@ final class IncidentNotice: NSView {
         noticeGroupKey: String? = nil
     ) {
         self.draft = draft
+        self.guidanceKey = guidance
+        self.recoveryTitleKey = recoveryTitle
         self.recovery = recovery
         self.dismissesOnRecovery = dismissesOnRecovery
         self.onDismiss = onDismiss
@@ -195,67 +205,41 @@ final class IncidentNotice: NSView {
         super.init(frame: .zero)
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel(ErrorFeedback.text(draft.incident.displayTitle))
         wantsLayer = true
         layer?.cornerRadius = FeedbackPanelStyle.cardCornerRadius
         layer?.masksToBounds = false
 
-        let titleText = ErrorFeedback.text(draft.incident.displayTitle)
-        let guidanceText = ErrorFeedback.text(guidance ?? draft.incident.guidance)
-        let message = NSTextField(wrappingLabelWithString: titleText + ". " + guidanceText)
-        let attributed = NSMutableAttributedString(
-            string: titleText + ". ",
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
-                .foregroundColor: NSColor.labelColor,
-            ]
-        )
-        attributed.append(NSAttributedString(
-            string: guidanceText,
-            attributes: [
-                .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
-                .foregroundColor: NSColor.secondaryLabelColor,
-            ]
-        ))
-        message.attributedStringValue = attributed
+        let message = NSTextField(wrappingLabelWithString: "")
+        messageLabel = message
 
         let buttons = NSStackView(); buttons.orientation = .horizontal; buttons.spacing = 8
         buttonStack = buttons
-        if let recoveryTitle, recovery != nil {
-            let primaryBtn = NSButton(title: ErrorFeedback.text(recoveryTitle), target: self, action: #selector(recover))
+        if recoveryTitle != nil, recovery != nil {
+            let primaryBtn = NSButton(title: "", target: self, action: #selector(recover))
             FeedbackPanelStyle.stylePrimaryButton(primaryBtn)
             buttons.addArrangedSubview(primaryBtn)
+            primaryRecoveryButton = primaryBtn
         }
-        let reportButton = NSButton(title: ErrorFeedback.text("Report This Problem"), target: self, action: #selector(report))
+        let reportButton = NSButton(title: "", target: self, action: #selector(report))
         FeedbackPanelStyle.styleSecondaryButton(reportButton)
-        let reportHelp = ErrorFeedback.reportActionHelp
-        reportButton.toolTip = reportHelp
-        reportButton.setAccessibilityHelp(reportHelp)
         buttons.addArrangedSubview(reportButton)
+        reportButtonView = reportButton
 
-        let hasCapturedDocument = draft.materialContext?.document != nil
-        let reviewHelp = ErrorFeedback.reviewActionHelp(hasCapturedDocument: hasCapturedDocument)
         let options = NSPopUpButton(frame: .zero, pullsDown: true)
-        let optionsTitle = ErrorFeedback.text("Feedback Options")
-        options.addItem(withTitle: optionsTitle)
-        options.setAccessibilityLabel(optionsTitle)
-        let optionsHelp = ErrorFeedback.isQuickLookProcess ? reviewHelp : ErrorFeedback.disclosure
-        options.toolTip = optionsHelp
-        options.setAccessibilityHelp(optionsHelp)
-        for (title, action) in [("Review Feedback…", #selector(review)),
-                                ("Attach Reproduction Materials…", #selector(prepareMaterials)),
-                                ("My Feedback", #selector(openFollowUp))] {
-            let item = NSMenuItem(title: ErrorFeedback.text(title), action: action, keyEquivalent: "")
+        options.addItem(withTitle: "")
+        for action in [#selector(review), #selector(prepareMaterials), #selector(openFollowUp)] {
+            let item = NSMenuItem(title: "", action: action, keyEquivalent: "")
             item.target = self
-            if title == "Review Feedback…" {
-                item.toolTip = reviewHelp
-            }
             options.menu?.addItem(item)
         }
         buttons.addArrangedSubview(options)
-        let closeBtn = NSButton(title: ErrorFeedback.text("Close"), target: self, action: #selector(close))
+        optionsPopupButton = options
+
+        let closeBtn = NSButton(title: "", target: self, action: #selector(close))
         FeedbackPanelStyle.styleSecondaryButton(closeBtn)
         buttons.addArrangedSubview(closeBtn)
+        closeButtonView = closeBtn
+
         contentStack.orientation = .vertical
         contentStack.alignment = .leading
         contentStack.spacing = 10
@@ -300,6 +284,77 @@ final class IncidentNotice: NSView {
             contentStack.topAnchor.constraint(equalTo: flippedDocumentView.topAnchor, constant: 12),
             contentStack.bottomAnchor.constraint(equalTo: flippedDocumentView.bottomAnchor, constant: -12),
         ])
+        refreshLocalization(applyLayoutDirection: false)
+    }
+
+    /// Re-resolves all localized text, tooltips, accessibility help, menu items, and layout direction
+    /// on an already-mounted notice after an in-place language change while preserving the incident,
+    /// draft, dismissal state, and recovery closure (Q17-14).
+    func refreshLocalization(applyLayoutDirection: Bool = true) {
+        if applyLayoutDirection {
+            let direction: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+            userInterfaceLayoutDirection = direction
+            outerScrollView.userInterfaceLayoutDirection = direction
+            flippedDocumentView.userInterfaceLayoutDirection = direction
+            contentStack.userInterfaceLayoutDirection = direction
+            buttonStack?.userInterfaceLayoutDirection = direction
+        }
+        let titleText = ErrorFeedback.text(draft.incident.displayTitle)
+        let guidanceText = ErrorFeedback.text(guidanceKey ?? draft.incident.guidance)
+        setAccessibilityLabel(titleText)
+        let attributed = NSMutableAttributedString(
+            string: titleText + ". ",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+                .foregroundColor: NSColor.labelColor,
+            ]
+        )
+        attributed.append(NSAttributedString(
+            string: guidanceText,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        ))
+        messageLabel?.attributedStringValue = attributed
+
+        if let recoveryTitleKey {
+            primaryRecoveryButton?.title = ErrorFeedback.text(recoveryTitleKey)
+        }
+        let reportHelp = ErrorFeedback.reportActionHelp
+        reportButtonView?.title = ErrorFeedback.text("Report This Problem")
+        reportButtonView?.toolTip = reportHelp
+        reportButtonView?.setAccessibilityHelp(reportHelp)
+
+        let hasCapturedDocument = draft.materialContext?.document != nil
+        let reviewHelp = ErrorFeedback.reviewActionHelp(hasCapturedDocument: hasCapturedDocument)
+        let optionsTitle = ErrorFeedback.text("Feedback Options")
+        let optionsHelp = ErrorFeedback.isQuickLookProcess ? reviewHelp : ErrorFeedback.disclosure
+        if let options = optionsPopupButton {
+            if let titleItem = options.item(at: 0) {
+                titleItem.title = optionsTitle
+            }
+            options.setAccessibilityLabel(optionsTitle)
+            options.toolTip = optionsHelp
+            options.setAccessibilityHelp(optionsHelp)
+            let menuKeys: [(Selector, String)] = [
+                (#selector(review), "Review Feedback…"),
+                (#selector(prepareMaterials), "Attach Reproduction Materials…"),
+                (#selector(openFollowUp), "My Feedback"),
+            ]
+            for (selector, key) in menuKeys {
+                if let item = options.menu?.items.first(where: { $0.action == selector }) {
+                    item.title = ErrorFeedback.text(key)
+                    if selector == #selector(review) {
+                        item.toolTip = reviewHelp
+                    }
+                }
+            }
+        }
+        closeButtonView?.title = ErrorFeedback.text("Close")
+        refreshAdditionalLocalization?()
+        updatePreferredScrollHeight()
+        needsLayout = true
     }
     convenience init(incident: ErrorIncident, guidance: String? = nil, recoveryTitle: String? = nil, recovery: (() -> Void)? = nil, onDismiss: (() -> Void)? = nil, attemptSequence: UInt64 = 0) {
         self.init(draft: IncidentDraft(incident), guidance: guidance, recoveryTitle: recoveryTitle, recovery: recovery, dismissesOnRecovery: true, onDismiss: onDismiss, attemptSequence: attemptSequence)
@@ -490,6 +545,7 @@ final class IncidentNotice: NSView {
         let initialStatusKey = unconfirmed
             ? "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."
             : "The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."
+        var currentStatusKey = initialStatusKey
         let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text(initialStatusKey))
         var selectableBox: NSScrollView?
         var selectableTextView: NSTextView?
@@ -506,9 +562,11 @@ final class IncidentNotice: NSView {
                 copied = NSPasteboard.general.setString(reportText, forType: .string)
             }
             if copied {
-                status.stringValue = ErrorFeedback.text("Report copied.")
+                currentStatusKey = "Report copied."
+                status.stringValue = ErrorFeedback.text(currentStatusKey)
             } else {
-                status.stringValue = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
+                currentStatusKey = "Could not copy the report. Select the text or save it instead."
+                status.stringValue = ErrorFeedback.text(currentStatusKey)
                 // Refresh existing selectable text on repeated rejection or draft edits (H10).
                 if let existingTextView = selectableTextView {
                     existingTextView.string = reportText
@@ -579,11 +637,13 @@ final class IncidentNotice: NSView {
                                         switch writeResult {
                                         case .success:
                                             if noticeActiveForAttempt {
-                                                status?.stringValue = ErrorFeedback.text("Report saved.")
+                                                currentStatusKey = "Report saved."
+                                                status?.stringValue = ErrorFeedback.text(currentStatusKey)
                                             }
                                         case .failure(let writeError):
                                             if noticeActiveForAttempt {
-                                                status?.stringValue = ErrorFeedback.text("Could not save the report.")
+                                                currentStatusKey = "Could not save the report."
+                                                status?.stringValue = ErrorFeedback.text(currentStatusKey)
                                             } else {
                                                 // Confirmed report save failed after notice dismissal or after starting
                                                 // another Save to a different destination: route to recoverable Copy/Save As (Q14-11).
@@ -611,6 +671,10 @@ final class IncidentNotice: NSView {
             }
         }, dismissesOnRecovery: false, isFallbackOverlay: true)
         mountedNotice = notice
+        notice.refreshAdditionalLocalization = { [weak status] in
+            status?.stringValue = ErrorFeedback.text(currentStatusKey)
+            saveButton?.title = ErrorFeedback.text("Save Report…")
+        }
 
         notice.contentStack.insertArrangedSubview(status, at: 0)
         status.widthAnchor.constraint(equalTo: notice.contentStack.widthAnchor).isActive = true
@@ -821,9 +885,11 @@ final class IncidentNotice: NSView {
             mountedNotice?.needsLayout = true
             failureLabel = label
             selectableField = field
-            _ = failureLabel
         }, dismissesOnRecovery: false)
         mountedNotice = notice
+        notice.refreshAdditionalLocalization = {
+            failureLabel?.stringValue = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
+        }
 
         mount(notice, in: view, preserveOtherKinds: true)
     }

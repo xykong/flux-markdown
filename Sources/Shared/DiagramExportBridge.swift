@@ -233,7 +233,7 @@ final class DiagramExportBridge {
                         } catch {
                             if let view = weakNoticeContainer ?? currentWebView {
                                 let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
-                                let attached = IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: "Try Again", recovery: copyLocalPNG, noticeGroupKey: "diagram-export")
+                                let attached = IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: "Try Again", recovery: copyLocalPNG, attemptSequence: initialSequence, noticeGroupKey: "diagram-export")
                                 notice = attached
                                 self.trackNotice(attached)
                             }
@@ -249,6 +249,7 @@ final class DiagramExportBridge {
                                 incident: errInc,
                                 recoveryTitle: Self.failureRecoveryTitle(for: error, action: "copy"),
                                 recovery: invalid ? reload : copyLocalPNG,
+                                attemptSequence: initialSequence,
                                 noticeGroupKey: "diagram-export"
                             )
                             notice = attached
@@ -268,6 +269,7 @@ final class DiagramExportBridge {
                     recoveryTitle: "Copy PNG",
                     recovery: copyLocalPNG,
                     dismissesOnRecovery: false,
+                    attemptSequence: initialSequence,
                     noticeGroupKey: "diagram-export"
                 )
                 notice = attached
@@ -303,6 +305,7 @@ final class DiagramExportBridge {
                                 recoveryTitle: "Copy PNG",
                                 recovery: copyLocalPNG,
                                 dismissesOnRecovery: false,
+                                attemptSequence: initialSequence,
                                 noticeGroupKey: "diagram-export"
                             )
                             notice = attached

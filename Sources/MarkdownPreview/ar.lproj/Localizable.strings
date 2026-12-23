@@ -340,3 +340,4 @@
 "FluxMarkdown did not confirm opening this document in time to save the diagram. If it did not open, you can copy this diagram as PNG instead." = "لم يؤكد FluxMarkdown فتح هذا المستند في الوقت المناسب لحفظ المخطط. إذا لم يفتح، يمكنك نسخ هذا المخطط بصيغة PNG بدلاً من ذلك.";
 "Include captured preview excerpt (beginning)" = "تضمين مقتطف المعاينة الملتقط (البداية)";
 "Include captured preview excerpt (end)" = "تضمين مقتطف المعاينة الملتقط (النهاية)";
+"Include captured file content" = "تضمين محتوى الملف الملتقط";
