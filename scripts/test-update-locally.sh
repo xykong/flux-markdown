@@ -372,6 +372,52 @@ if [ -z "$PORT" ]; then
     echo "❌ Failed to start loopback HTTP server for local Sparkle feed." >&2
     exit 1
 fi
+# B18-11: Repair server.json if the child's own ps lookup failed while parent lookup (or a retry)
+# recovered a verified lstart; refuse to hand off a server with an incomplete server.json record!
+if [ -z "$HTTP_LSTART" ]; then
+    HTTP_LSTART=$(pid_lstart_retry "$HTTP_PID" 800)
+fi
+if ! python3 - "$SERVER_INFO" "$HTTP_PID" "$PORT" "$HTTP_LSTART" "$SERVE_DIR" <<'PY_VERIFY_SERVER_JSON'
+import json, os, pathlib, sys, tempfile
+
+info_path = pathlib.Path(sys.argv[1])
+expected_pid = int(sys.argv[2])
+expected_port = int(sys.argv[3])
+parent_lstart = " ".join(sys.argv[4].split())
+expected_serve_dir = sys.argv[5]
+
+data = json.loads(info_path.read_text(encoding="utf-8"))
+if int(data.get("pid", -1)) != expected_pid or int(data.get("port", -1)) != expected_port:
+    sys.exit("❌ Loopback server.json pid/port disagrees with spawned child.")
+if str(data.get("serve_dir", "")) != expected_serve_dir:
+    sys.exit("❌ Loopback server.json serve_dir disagrees with workspace.")
+recorded_lstart = " ".join(str(data.get("lstart", "")).split())
+if not recorded_lstart:
+    if not parent_lstart:
+        sys.exit("❌ Failed to capture verified process start time (lstart) for loopback HTTP server; refusing incomplete handoff.")
+    data["lstart"] = parent_lstart
+    fd, tmp = tempfile.mkstemp(prefix=".server-info.", suffix=".tmp", dir=str(info_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(data))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, info_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    readback = json.loads(info_path.read_text(encoding="utf-8"))
+    if readback != data or not " ".join(str(readback.get("lstart", "")).split()):
+        sys.exit("❌ Loopback server.json identity repair failed readback verification.")
+elif parent_lstart and recorded_lstart != parent_lstart:
+    sys.exit(f"❌ Loopback server.json lstart ({recorded_lstart!r}) disagrees with parent lookup ({parent_lstart!r}).")
+PY_VERIFY_SERVER_JSON
+then
+    exit 1
+fi
 LOCAL_FEED_URL="http://127.0.0.1:${PORT}/appcast.xml"
 
 # Configure new app copy with BOTH ephemeral public key AND loopback SUFeedURL before signing & zipping
@@ -729,6 +775,27 @@ sys.exit(1)
 PY
 STOP_EOF
     chmod 700 "$WORK_DIR/stop-server.sh"
+    # B18-11: Re-verify complete server.json identity and live child match BEFORE creating handoff marker!
+    FINAL_LSTART=$(pid_lstart_retry "$HTTP_PID" 800)
+    if ! python3 - "$SERVER_INFO" "$HTTP_PID" "$FINAL_LSTART" "$SERVE_DIR" <<'PY_PRE_HANDOFF'
+import json, pathlib, sys
+info = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+expected_pid = int(sys.argv[2])
+live_lstart = " ".join(sys.argv[3].split())
+expected_serve_dir = sys.argv[4]
+rec_lstart = " ".join(str(info.get("lstart", "")).split())
+if (
+    int(info.get("pid", -1)) != expected_pid
+    or str(info.get("serve_dir", "")) != expected_serve_dir
+    or not rec_lstart
+    or not live_lstart
+    or rec_lstart != live_lstart
+):
+    sys.exit("❌ Refusing server handoff: server.json identity incomplete or live process changed.")
+PY_PRE_HANDOFF
+    then
+        exit 1
+    fi
     : > "$HANDOFF_FILE"
 fi
 

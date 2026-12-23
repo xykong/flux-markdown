@@ -101,6 +101,96 @@ final class FeedbackFollowUpTests: XCTestCase {
 }
 
 extension FeedbackFollowUpTests {
+    enum NativeCaptureOutcome: Equatable {
+        case succeeded(Data)
+        case timedOut
+        case unavailable
+        case failed(Int32)
+    }
+
+    static func validateNonBlankPNG(_ data: Data) -> Bool {
+        guard !data.isEmpty,
+              let rep = NSBitmapImageRep(data: data),
+              rep.pixelsWide > 0,
+              rep.pixelsHigh > 0 else {
+            return false
+        }
+        // Sample a bounded grid across the image to verify at least one visible (non-zero alpha) pixel.
+        let stepX = max(1, rep.pixelsWide / 32)
+        let stepY = max(1, rep.pixelsHigh / 32)
+        for y in stride(from: 0, to: rep.pixelsHigh, by: stepY) {
+            for x in stride(from: 0, to: rep.pixelsWide, by: stepX) {
+                if let color = rep.colorAt(x: x, y: y), color.alphaComponent > 0.01 {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    static func runBoundedNativeWindowCapture(
+        windowNumber: Int,
+        destinationURL: URL,
+        timeoutSeconds: TimeInterval
+    ) -> NativeCaptureOutcome {
+        let capture = Process()
+        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
+        capture.arguments = ["-x", "-o", "-l", String(windowNumber), destinationURL.path]
+        let exitSem = DispatchSemaphore(value: 0)
+        capture.terminationHandler = { _ in exitSem.signal() }
+        do {
+            try capture.run()
+        } catch {
+            return .unavailable
+        }
+        let waitResult = exitSem.wait(timeout: .now() + max(0.1, timeoutSeconds))
+        if waitResult == .timedOut {
+            capture.terminate()
+            if exitSem.wait(timeout: .now() + 0.5) == .timedOut {
+                kill(capture.processIdentifier, SIGKILL)
+                _ = exitSem.wait(timeout: .now() + 1.0)
+            }
+            return .timedOut
+        }
+        guard capture.terminationStatus == 0 else {
+            return .failed(capture.terminationStatus)
+        }
+        guard let data = try? Data(contentsOf: destinationURL) else {
+            return .unavailable
+        }
+        return .succeeded(data)
+    }
+
+    static func evaluateNativeWindowCapture(
+        environment: [String: String],
+        screenCount: Int,
+        destinationURL: URL,
+        timeoutSeconds: TimeInterval = 5.0,
+        runner: (URL, TimeInterval) -> NativeCaptureOutcome
+    ) -> (status: String, pngData: Data?) {
+        // B18-21: Never invoke `/usr/sbin/screencapture` automatically during routine XCTest runs;
+        // require explicit `FLUX_ENABLE_NATIVE_SCREENCAPTURE=1` opt-in plus multi-screen suitability.
+        guard environment["FLUX_ENABLE_NATIVE_SCREENCAPTURE"] == "1" else {
+            return ("disabled-without-opt-in", nil)
+        }
+        guard screenCount > 1 else {
+            return ("not-captured-single-screen", nil)
+        }
+        switch runner(destinationURL, timeoutSeconds) {
+        case .timedOut:
+            return ("capture-timeout", nil)
+        case .unavailable:
+            return ("capture-unavailable", nil)
+        case .failed(let code):
+            return ("capture-failed-\(code)", nil)
+        case .succeeded(let data):
+            guard validateNonBlankPNG(data) else {
+                return ("capture-blank-or-invalid", nil)
+            }
+            return ("captured", data)
+        }
+    }
+
     @MainActor func testNativeMaterialWindowLayoutAndIncidentScopedFragment() throws {
         let registry = RendererErrorRegistry()
         let generation = registry.beginDocument()
@@ -154,21 +244,20 @@ extension FeedbackFollowUpTests {
             cacheAttachment.lifetime = .keepAlways
             add(cacheAttachment)
 
-            var nativeStatus = "not-captured-single-screen"
-            if NSScreen.screens.count > 1 {
-                let nativeURL = evidenceRoot.appendingPathComponent("materials.png")
-                let capture = Process(); capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-                capture.arguments = ["-x", "-o", "-l", String(window.windowNumber), nativeURL.path]
-                try capture.run(); capture.waitUntilExit()
-                if capture.terminationStatus == 0, let nativeData = try? Data(contentsOf: nativeURL) {
-                    nativeStatus = "captured"
-                    let nativeAttachment = XCTAttachment(data: nativeData, uniformTypeIdentifier: "public.png")
-                    nativeAttachment.name = "materials-native-\(runID).png"
-                    nativeAttachment.lifetime = .keepAlways
-                    add(nativeAttachment)
-                } else {
-                    nativeStatus = "capture-failed-\(capture.terminationStatus)"
-                }
+            let nativeURL = evidenceRoot.appendingPathComponent("materials.png")
+            let nativeOutcome = Self.evaluateNativeWindowCapture(
+                environment: ProcessInfo.processInfo.environment,
+                screenCount: NSScreen.screens.count,
+                destinationURL: nativeURL
+            ) { url, timeout in
+                Self.runBoundedNativeWindowCapture(windowNumber: window.windowNumber, destinationURL: url, timeoutSeconds: timeout)
+            }
+            let nativeStatus = nativeOutcome.status
+            if let nativeData = nativeOutcome.pngData {
+                let nativeAttachment = XCTAttachment(data: nativeData, uniformTypeIdentifier: "public.png")
+                nativeAttachment.name = "materials-native-\(runID).png"
+                nativeAttachment.lifetime = .keepAlways
+                add(nativeAttachment)
             }
             // Derive layoutVerified from the exact computed checks above so evidence never contradicts assertions (B9-60).
             let manifest: [String: Any] = [
@@ -184,6 +273,100 @@ extension FeedbackFollowUpTests {
         _ = registry.beginDocument()
         XCTAssertNil(registry.sourceContext)
         XCTAssertNil(registry.receive(action))
+    }
+
+    func testB18_21_NativeScreencaptureRequiresExplicitOptInAndValidatesOutput() throws {
+        let dummyURL = FileManager.default.temporaryDirectory.appendingPathComponent("b18-21-unused.png")
+
+        // 1. Default multi-display run (no FLUX_ENABLE_NATIVE_SCREENCAPTURE=1) invokes capture ZERO times!
+        var invocations = 0
+        let defaultResult = Self.evaluateNativeWindowCapture(
+            environment: [:],
+            screenCount: 2,
+            destinationURL: dummyURL
+        ) { _, _ in
+            invocations += 1
+            return .unavailable
+        }
+        XCTAssertEqual(invocations, 0, "Routine two-screen XCTest must never invoke native screencapture without opt-in")
+        XCTAssertEqual(defaultResult.status, "disabled-without-opt-in")
+        XCTAssertNil(defaultResult.pngData)
+
+        // 2. Opted-in single-screen records not-captured-single-screen with zero invocations.
+        let singleScreen = Self.evaluateNativeWindowCapture(
+            environment: ["FLUX_ENABLE_NATIVE_SCREENCAPTURE": "1"],
+            screenCount: 1,
+            destinationURL: dummyURL
+        ) { _, _ in
+            invocations += 1
+            return .unavailable
+        }
+        XCTAssertEqual(invocations, 0)
+        XCTAssertEqual(singleScreen.status, "not-captured-single-screen")
+
+        // 3. Opted-in two-screen timeout and unavailable outcomes are distinguished.
+        let timedOut = Self.evaluateNativeWindowCapture(
+            environment: ["FLUX_ENABLE_NATIVE_SCREENCAPTURE": "1"],
+            screenCount: 2,
+            destinationURL: dummyURL
+        ) { _, _ in .timedOut }
+        XCTAssertEqual(timedOut.status, "capture-timeout")
+        XCTAssertNil(timedOut.pngData)
+
+        let unavail = Self.evaluateNativeWindowCapture(
+            environment: ["FLUX_ENABLE_NATIVE_SCREENCAPTURE": "1"],
+            screenCount: 2,
+            destinationURL: dummyURL
+        ) { _, _ in .unavailable }
+        XCTAssertEqual(unavail.status, "capture-unavailable")
+
+        // 4. Empty or fully transparent PNG is rejected as capture-blank-or-invalid (never "captured").
+        let emptyResult = Self.evaluateNativeWindowCapture(
+            environment: ["FLUX_ENABLE_NATIVE_SCREENCAPTURE": "1"],
+            screenCount: 2,
+            destinationURL: dummyURL
+        ) { _, _ in .succeeded(Data()) }
+        XCTAssertEqual(emptyResult.status, "capture-blank-or-invalid")
+        XCTAssertNil(emptyResult.pngData)
+
+        let clearRep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: clearRep)
+        NSColor.clear.setFill()
+        NSRect(x: 0, y: 0, width: 4, height: 4).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let clearPNG = try XCTUnwrap(clearRep.representation(using: .png, properties: [:]))
+        let blankResult = Self.evaluateNativeWindowCapture(
+            environment: ["FLUX_ENABLE_NATIVE_SCREENCAPTURE": "1"],
+            screenCount: 2,
+            destinationURL: dummyURL
+        ) { _, _ in .succeeded(clearPNG) }
+        XCTAssertEqual(blankResult.status, "capture-blank-or-invalid")
+        XCTAssertNil(blankResult.pngData)
+
+        // 5. Non-blank opaque PNG succeeds as "captured".
+        let opaqueRep = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: opaqueRep)
+        NSColor.systemBlue.setFill()
+        NSRect(x: 0, y: 0, width: 4, height: 4).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let opaquePNG = try XCTUnwrap(opaqueRep.representation(using: .png, properties: [:]))
+        let okResult = Self.evaluateNativeWindowCapture(
+            environment: ["FLUX_ENABLE_NATIVE_SCREENCAPTURE": "1"],
+            screenCount: 2,
+            destinationURL: dummyURL
+        ) { _, _ in .succeeded(opaquePNG) }
+        XCTAssertEqual(okResult.status, "captured")
+        XCTAssertEqual(okResult.pngData, opaquePNG)
     }
     @MainActor func testControllerClickAcknowledgesOnlyThatCommentAndFailedOpenPreservesBadge() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
 import sys
+import tempfile
 
 EXPECTED_WIDTHS = (320, 600, 960)
 EXPECTED_ZOOMS = (1, 2)
 EXPECTED_THEMES = ("light", "dark")
 EXPECTED_CONTEXTS = ("app", "quicklook", "finder")
 EXPECTED_LANGUAGES = ("en", "ar")
+_CASE_FILENAME_RE = re.compile(r"^layout-(?:320|600|960)-(?:1|2)-(?:light|dark)\.json$")
 
 
 def validate_layout_matrix(cases: list[dict]) -> dict:
@@ -116,27 +120,80 @@ def validate_layout_matrix(cases: list[dict]) -> dict:
     }
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    if not args:
-        sys.exit("Usage: verify-math-layout-matrix.py <layout-json-or-dir> [...]")
-    cases: list[dict] = []
-    for raw in args:
+def expected_case_filenames() -> list[str]:
+    return [
+        f"layout-{w}-{z}-{t}.json"
+        for w in EXPECTED_WIDTHS
+        for z in EXPECTED_ZOOMS
+        for t in EXPECTED_THEMES
+    ]
+
+
+def collect_case_files(raw_args: list[str]) -> list[Path]:
+    files: list[Path] = []
+    for raw in raw_args:
         p = Path(raw)
         if p.is_dir():
-            files = sorted(p.glob("layout-*.json"))
+            # B18-04: Prefer dedicated `layout-cases/` subdirectory when present, and in flat
+            # directory mode select ONLY the 12 layout case files (never the summary JSON itself!).
+            cases_subdir = p / "layout-cases"
+            search_dir = cases_subdir if cases_subdir.is_dir() else p
+            matched = sorted(
+                fp for fp in search_dir.glob("layout-*.json")
+                if _CASE_FILENAME_RE.match(fp.name)
+            )
+            files.extend(matched)
         else:
-            files = [p]
-        for fp in files:
-            data = json.loads(fp.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and isinstance(data.get("cases"), list):
-                cases.extend(data["cases"])
-            elif isinstance(data, list):
-                cases.extend(data)
-            else:
-                sys.exit(f"Unexpected JSON structure in {fp}")
+            files.append(p)
+    return files
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    output_path: Path | None = None
+    positional: list[str] = []
+    idx = 0
+    while idx < len(raw_args):
+        tok = raw_args[idx]
+        if tok in ("-o", "--output"):
+            if idx + 1 >= len(raw_args):
+                sys.exit("Usage: verify-math-layout-matrix.py [--output SUMMARY_JSON] <layout-json-or-dir> [...]")
+            output_path = Path(raw_args[idx + 1])
+            idx += 2
+        else:
+            positional.append(tok)
+            idx += 1
+    if not positional:
+        sys.exit("Usage: verify-math-layout-matrix.py [--output SUMMARY_JSON] <layout-json-or-dir> [...]")
+    files = collect_case_files(positional)
+    cases: list[dict] = []
+    for fp in files:
+        data = json.loads(fp.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("cases"), list):
+            cases.extend(data["cases"])
+        elif isinstance(data, list):
+            cases.extend(data)
+        else:
+            sys.exit(f"Unexpected JSON structure in {fp}")
     summary = validate_layout_matrix(cases)
-    print(json.dumps(summary, indent=2, sort_keys=True))
+    rendered = json.dumps(summary, indent=2, sort_keys=True) + "\n"
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".layout-matrix.", suffix=".tmp", dir=str(output_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(rendered)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, output_path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    else:
+        sys.stdout.write(rendered)
     return 0
 
 

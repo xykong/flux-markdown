@@ -84,21 +84,32 @@ function run(args){
         }
         var target=m[1]===cfg.selfToken?out.selfTest:m[1]===cfg.finderToken?out.finder:null;
         if(!target)return;
-        if(canonical(e.processImagePath)!==canonical(cfg.expectedExecutable)||m[2]!==cfg.version||m[3]!==cfg.build){target.identityMismatches++;target.status='identity-mismatch';return;}
-        target.lastStage=m[6];target.status=m[6]==='rendered'?'rendered':m[6]==='renderUnverified'?'render-unverified':/Failed$|Timeout$/.test(m[6])?'explicit-failure':'unconfirmed';
+        if(canonical(e.processImagePath)!==canonical(cfg.expectedExecutable)||m[2]!==cfg.version||m[3]!==cfg.build){target.identityMismatches++;return;}
+        var verifiedStatus=m[6]==='rendered'?'rendered':m[6]==='renderUnverified'?'render-unverified':/Failed$|Timeout$/.test(m[6])?'explicit-failure':'unconfirmed';
+        target.lastStage=m[6];target.status=verifiedStatus;
         var attempt=target.attempts.filter(function(a){return a.id===m[4];})[0];
         if(!attempt && target.attempts.length<20){attempt={id:m[4],contexts:[]};target.attempts.push(attempt);}
         if(attempt){
             if(attempt.contexts.indexOf(m[5])<0)attempt.contexts.push(m[5]);
             attempt.context=attempt.contexts.length===1?attempt.contexts[0]:'mixed';
             attempt.lastStage=m[6];
-            attempt.status=target.status;
+            attempt.status=verifiedStatus;
         }
         else out.capture.eventLimitReached=true;
         if(target.events.length<80)target.events.push({attempt:m[4],context:m[5],stage:m[6],errorDomain:m[7],errorCode:Number(m[8]),pid:Number.isInteger(e.processID)&&e.processID>0?e.processID:null});
         else out.capture.eventLimitReached=true;
     });
-    [out.selfTest,out.finder].forEach(function(t){if(t.attempts.length>1)t.status='multiple-attempts';});
+    // B18-24: Derive aggregate identity verdict and status deterministically AFTER all events
+    // so log arrival order never flips `status` between `rendered` and `identity-mismatch`!
+    [out.selfTest,out.finder].forEach(function(t){
+        if(t.identityMismatches>0){
+            t.identityStatus=t.attempts.length>0?'mixed-identity':'identity-mismatch';
+            t.status=t.identityStatus;
+        }else{
+            t.identityStatus=t.attempts.length>0?'verified':'none';
+            if(t.attempts.length>1)t.status='multiple-attempts';
+        }
+    });
     var streamComplete=!out.capture.eventLimitReached&&input.state==='read'&&(out.capture.stream==='completed'||out.capture.stream==='stopped');
     if(!streamComplete){
         [out.selfTest,out.finder].forEach(function(t){if(t.status==='rendered')t.status='unconfirmed-incomplete-capture';});

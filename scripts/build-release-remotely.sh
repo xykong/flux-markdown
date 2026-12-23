@@ -8,20 +8,8 @@ source "$SCRIPT_DIR/release-repo-guard.sh"
 
 ref=${1:?Usage: build-release-remotely.sh REF [EXPECTED_COMMIT]}
 pinned_commit="${2:-}"
-resolve_canonical_release_repo
-verify_origin_matches_target_repo
-verify_github_repo_access
-
-expected_commit=$(git rev-parse --verify "$ref^{commit}")
-if [ -n "$pinned_commit" ]; then
-    pinned_resolved=$(git rev-parse --verify "${pinned_commit}^{commit}")
-    if [ "$expected_commit" != "$pinned_resolved" ]; then
-        echo "❌ Ref $ref ($expected_commit) does not match pinned release commit ($pinned_resolved)." >&2
-        exit 1
-    fi
-    expected_commit="$pinned_resolved"
-fi
-expected_version=$(git show "${expected_commit}:.version" | tr -d '[:space:]')
+# B18-08: Parse and validate the shared deadline BEFORE any GitHub access preflight so a stalled
+# repository lookup can never bypass RELEASE_REMOTE_BUILD_TIMEOUT_SECONDS and hold release locks!
 deadline_seconds="${RELEASE_REMOTE_BUILD_TIMEOUT_SECONDS:-1800}"
 if ! python3 - "$deadline_seconds" <<'PY_CHK_TIMEOUT'
 import math, sys
@@ -37,14 +25,31 @@ then
     exit 1
 fi
 
+resolve_canonical_release_repo
+verify_origin_matches_target_repo
+
+expected_commit=$(git rev-parse --verify "$ref^{commit}")
+if [ -n "$pinned_commit" ]; then
+    pinned_resolved=$(git rev-parse --verify "${pinned_commit}^{commit}")
+    if [ "$expected_commit" != "$pinned_resolved" ]; then
+        echo "❌ Ref $ref ($expected_commit) does not match pinned release commit ($pinned_resolved)." >&2
+        exit 1
+    fi
+    expected_commit="$pinned_resolved"
+fi
+expected_version=$(git show "${expected_commit}:.version" | tr -d '[:space:]')
+
 run_state_file="$PWD/build/artifacts/remote-build-run-v${expected_version}.json"
 mkdir -p "$(dirname "$run_state_file")"
 
-# B16-05: Enforce a shared monotonic deadline across dispatch/rejoin, watch, metadata read, and download,
-# persisting the run ID + pinned commit BEFORE waiting so a timeout reaps ONLY local waiting commands,
-# releases release locks cleanly, and allows --resume to rejoin the same run without redispatching!
+# B16-05, B18-08, B18-17: Enforce ONE shared monotonic deadline from GitHub repo access preflight
+# through dispatch/reconciliation, watch, metadata read, download, extraction, plist inspection,
+# and release verification; persist a dispatch intent with a unique token BEFORE dispatching so a
+# lost response reconciles cleanly without duplicate builds!
 exec python3 - "$TARGET_REPO" "$ref" "$expected_commit" "$expected_version" "$run_state_file" "$deadline_seconds" "$SCRIPT_DIR/verify-release-entitlements.sh" "$PWD" <<'PY_REMOTE_BUILD'
 from __future__ import annotations
+import datetime
+import errno
 import hashlib
 import json
 import os
@@ -54,6 +59,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 target_repo, ref, expected_commit, expected_version, run_state_raw, timeout_raw, verify_script, cwd_raw = sys.argv[1:9]
@@ -98,29 +104,51 @@ for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
     signal.signal(_sig, _handle_signal)
 
 
-def _terminate_and_reap_group(proc: subprocess.Popen) -> None:
+def _group_alive(pgid: int) -> bool:
     try:
-        os.killpg(proc.pid, signal.SIGTERM)
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
+def _terminate_and_reap_group(proc: subprocess.Popen) -> bool:
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
     except ProcessLookupError:
         pass
-    try:
-        proc.communicate(timeout=1.5)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    try:
-        proc.communicate(timeout=2.0)
-    except subprocess.TimeoutExpired:
-        for pipe in (proc.stdout, proc.stderr):
-            if pipe is not None:
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
+    td = time.monotonic() + 1.5
+    while time.monotonic() < td:
+        if proc.poll() is not None and not _group_alive(pgid):
+            break
+        time.sleep(0.02)
+    if proc.poll() is None or _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        kd = time.monotonic() + 2.5
+        while time.monotonic() < kd:
+            if proc.poll() is not None and not _group_alive(pgid):
+                break
+            time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    return proc.poll() is not None and not _group_alive(pgid)
 
 
 def run_bounded(argv: list[str], *, capture_stdout: bool = True, stream_to_stderr: bool = False) -> tuple[int, str, str]:
@@ -208,6 +236,74 @@ def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
     return 'transient-error', None, f'Unrecognized run status {status!r} for run {run_id}'
 
 
+# B18-08: Run GitHub repository access preflight UNDER the shared monotonic deadline!
+rc, actual_repo_out, err = run_bounded(['gh', 'api', f'repos/{target_repo}', '--jq', '.full_name'])
+if rc == 124:
+    sys.stderr.write(f'❌ Timed out verifying GitHub repository access for {target_repo} after {timeout_total:.1f}s.\n')
+    raise SystemExit(124)
+if rc != 0:
+    sys.stderr.write(f'❌ Error: Cannot access GitHub repository {target_repo} (refusing to infer missing releases from auth/repo errors):\n')
+    if err:
+        sys.stderr.write(err)
+    raise SystemExit(1)
+actual_repo = actual_repo_out.strip()
+if actual_repo.lower() != target_repo.lower():
+    sys.stderr.write(f"❌ Error: GitHub API resolved repository '{actual_repo}', expected '{target_repo}'.\n")
+    raise SystemExit(1)
+rc, _, err = run_bounded(['gh', 'api', f'repos/{target_repo}/releases?per_page=1'])
+if rc == 124:
+    sys.stderr.write(f'❌ Timed out reading GitHub releases inventory for {target_repo} after {timeout_total:.1f}s.\n')
+    raise SystemExit(124)
+if rc != 0:
+    sys.stderr.write(f'❌ Error: Cannot read GitHub releases inventory for {target_repo}:\n')
+    if err:
+        sys.stderr.write(err)
+    raise SystemExit(1)
+
+
+def reconcile_pending_dispatch(dispatch_token: str) -> tuple[str, str, str, str]:
+    """Reconcile an unknown dispatch outcome by unique dispatch_token (B18-17).
+    Returns (status, run_id, run_url, detail) where status is one of:
+      'found', 'pending', 'ambiguous', 'timeout', 'transient-error'.
+    """
+    rc, out, err = run_bounded([
+        'gh', 'run', 'list',
+        '--workflow', 'release-build.yml',
+        '--repo', target_repo,
+        '--event', 'workflow_dispatch',
+        '--limit', '25',
+        '--json', 'databaseId,displayTitle,headSha,status,conclusion,url',
+    ])
+    if rc == 124:
+        return 'timeout', '', '', f'Timed out reconciling pending workflow dispatch token {dispatch_token}'
+    if rc != 0:
+        return 'transient-error', '', '', f'Could not query workflow runs to reconcile {dispatch_token} (rc={rc}): {(err or out).strip()}'
+    try:
+        runs = json.loads(out)
+    except Exception as exc:
+        return 'transient-error', '', '', f'Malformed JSON from gh run list while reconciling {dispatch_token}: {exc}'
+    if not isinstance(runs, list):
+        return 'transient-error', '', '', f'Unexpected gh run list schema while reconciling {dispatch_token}'
+    marker = f'[{dispatch_token}]'
+    matches = []
+    for r in runs:
+        if not isinstance(r, dict):
+            continue
+        if str(r.get('headSha') or '').strip() != expected_commit:
+            continue
+        title = str(r.get('displayTitle') or '')
+        if marker in title:
+            rid = str(r.get('databaseId') or '').strip()
+            if re.fullmatch(r'[0-9]+', rid):
+                matches.append((rid, str(r.get('url') or '').strip()))
+    if len(matches) == 1:
+        return 'found', matches[0][0], matches[0][1], ''
+    if len(matches) > 1:
+        ids = ', '.join(m[0] for m in matches)
+        return 'ambiguous', '', '', f'Multiple workflow runs ({ids}) matched dispatch token {dispatch_token}'
+    return 'pending', '', '', f'No workflow run matching dispatch token {dispatch_token} is visible yet on {target_repo}'
+
+
 run_id = ''
 run_url = ''
 rejoined_info = None
@@ -221,52 +317,116 @@ if run_state_path.is_file():
         and saved.get('version') == expected_version
         and saved.get('commit') == expected_commit
         and saved.get('repo') == target_repo
-        and re.fullmatch(r'[0-9]+', str(saved.get('run_id') or ''))
     ):
-        cand_id = str(saved['run_id'])
-        disposition, info, detail = inspect_existing_run(cand_id)
-        if disposition == 'rejoin' and info is not None:
-            rejoined_info = info
-            run_id = cand_id
-            run_url = str(rejoined_info.get('url') or saved.get('run_url') or '')
-            sys.stderr.write(f'ℹ️  Rejoining existing remote release build run {run_id} for {expected_commit[:12]} ({run_url})\n')
-        elif disposition == 'terminal-retire':
-            sys.stderr.write(f'ℹ️  Retiring unusable remote build run {cand_id}: {detail}; dispatching a fresh build for {expected_commit[:12]}.\n')
-            run_state_path.unlink(missing_ok=True)
-        elif disposition == 'timeout':
-            sys.stderr.write(f'❌ {detail}; state preserved at {run_state_path} for resume.\n')
-            raise SystemExit(124)
-        else:
-            # B17-15: Preserve saved run ID and exit retryably on transient lookup errors without duplicate dispatch!
-            sys.stderr.write(
-                f'❌ Could not verify saved remote build run {cand_id} ({detail}); '
-                f'preserving {run_state_path} without dispatching a duplicate build. Retry once GitHub API recovers.\n'
-            )
-            raise SystemExit(1)
+        cand_id = str(saved.get('run_id') or '').strip()
+        pending_token = str(saved.get('dispatch_token') or '').strip()
+        if not re.fullmatch(r'[0-9]+', cand_id) and pending_token:
+            # B18-17: Reconcile previously persisted dispatch intent before ever dispatching a duplicate!
+            rec_status, rec_id, rec_url, rec_detail = reconcile_pending_dispatch(pending_token)
+            if rec_status == 'found':
+                cand_id = rec_id
+                saved = dict(saved)
+                saved['run_id'] = rec_id
+                saved['run_url'] = rec_url
+                saved['dispatch_state'] = 'dispatched'
+                atomic_write_json(run_state_path, saved)
+                sys.stderr.write(f'ℹ️  Reconciled pending dispatch token {pending_token} -> run {rec_id} ({rec_url}).\n')
+            elif rec_status == 'timeout':
+                sys.stderr.write(f'❌ {rec_detail}; preserving dispatch intent at {run_state_path} without duplicate dispatch.\n')
+                raise SystemExit(124)
+            elif rec_status == 'pending':
+                sys.stderr.write(
+                    f'❌ Dispatch identification pending for token {pending_token} ({rec_detail}); '
+                    f'preserving {run_state_path} without dispatching a duplicate build. '
+                    'Retry once GitHub indexes the run, or remove the intent file if you verified no run was created.\n'
+                )
+                raise SystemExit(1)
+            else:
+                sys.stderr.write(
+                    f'❌ Could not reconcile pending dispatch token {pending_token} ({rec_detail}); '
+                    f'preserving {run_state_path} without dispatching a duplicate build.\n'
+                )
+                raise SystemExit(1)
+        if re.fullmatch(r'[0-9]+', cand_id):
+            disposition, info, detail = inspect_existing_run(cand_id)
+            if disposition == 'rejoin' and info is not None:
+                rejoined_info = info
+                run_id = cand_id
+                run_url = str(rejoined_info.get('url') or saved.get('run_url') or '')
+                sys.stderr.write(f'ℹ️  Rejoining existing remote release build run {run_id} for {expected_commit[:12]} ({run_url})\n')
+            elif disposition == 'terminal-retire':
+                sys.stderr.write(f'ℹ️  Retiring unusable remote build run {cand_id}: {detail}; dispatching a fresh build for {expected_commit[:12]}.\n')
+                run_state_path.unlink(missing_ok=True)
+            elif disposition == 'timeout':
+                sys.stderr.write(f'❌ {detail}; state preserved at {run_state_path} for resume.\n')
+                raise SystemExit(124)
+            else:
+                # B17-15: Preserve saved run ID and exit retryably on transient lookup errors without duplicate dispatch!
+                sys.stderr.write(
+                    f'❌ Could not verify saved remote build run {cand_id} ({detail}); '
+                    f'preserving {run_state_path} without dispatching a duplicate build. Retry once GitHub API recovers.\n'
+                )
+                raise SystemExit(1)
 
 if not run_id:
-    rc, out, err = run_bounded(['gh', 'workflow', 'run', 'release-build.yml', '--repo', target_repo, '--ref', ref])
+    # B18-17: Persist a durable dispatch intent with a unique operation token BEFORE calling GitHub
+    # so a lost/timed-out dispatch response can reconcile and rejoin on resume without duplicating builds!
+    dispatch_token = f'flux-{expected_version}-{uuid.uuid4().hex[:12]}'
+    dispatch_started_at = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+    atomic_write_json(run_state_path, {
+        'version': expected_version,
+        'ref': ref,
+        'commit': expected_commit,
+        'repo': target_repo,
+        'dispatch_state': 'dispatching',
+        'dispatch_token': dispatch_token,
+        'dispatch_started_at': dispatch_started_at,
+        'run_id': '',
+        'run_url': '',
+    })
+    rc, out, err = run_bounded([
+        'gh', 'workflow', 'run', 'release-build.yml',
+        '--repo', target_repo, '--ref', ref,
+        '-f', f'dispatch_token={dispatch_token}',
+    ])
     if rc == 124:
-        sys.stderr.write(f'❌ Timed out dispatching remote release build after {timeout_total:.1f}s.\n')
+        sys.stderr.write(
+            f'❌ Timed out dispatching remote release build after {timeout_total:.1f}s '
+            f'(dispatch_token={dispatch_token}); preserved intent at {run_state_path} for reconciliation on resume.\n'
+        )
         raise SystemExit(124)
     if rc != 0:
         if err:
             sys.stderr.write(err)
-        sys.stderr.write(f'❌ Failed to dispatch remote release build workflow (rc={rc}).\n')
+        sys.stderr.write(
+            f'❌ Failed to dispatch remote release build workflow (rc={rc}, dispatch_token={dispatch_token}); '
+            f'preserved intent at {run_state_path} so resume can reconcile before any retry.\n'
+        )
         raise SystemExit(rc or 1)
     run_url = out.strip().splitlines()[-1].strip() if out.strip() else ''
     if run_url:
         sys.stderr.write(run_url + '\n')
     run_id = run_url.rsplit('/', 1)[-1] if run_url else ''
     if not re.fullmatch(r'[0-9]+', run_id):
-        sys.stderr.write('Missing workflow run ID\n')
-        raise SystemExit(1)
+        # Attempt immediate token reconciliation within remaining budget when gh omits run URL!
+        rec_status, rec_id, rec_url, rec_detail = reconcile_pending_dispatch(dispatch_token)
+        if rec_status == 'found':
+            run_id, run_url = rec_id, rec_url
+        else:
+            sys.stderr.write(
+                f'Missing workflow run ID (dispatch_token={dispatch_token}; {rec_detail}); '
+                f'preserved intent at {run_state_path} for reconciliation on resume.\n'
+            )
+            raise SystemExit(124 if rec_status == 'timeout' else 1)
     # Persist run ID + pinned commit BEFORE waiting so local timeout or interruption can rejoin cleanly (B16-05).
     atomic_write_json(run_state_path, {
         'version': expected_version,
         'ref': ref,
         'commit': expected_commit,
         'repo': target_repo,
+        'dispatch_state': 'dispatched',
+        'dispatch_token': dispatch_token,
+        'dispatch_started_at': dispatch_started_at,
         'run_id': run_id,
         'run_url': run_url,
     })
@@ -322,15 +482,38 @@ actual_zip_sha = hashlib.sha256((output_dir / 'FluxMarkdown.app.zip').read_bytes
 if actual_zip_sha != checksum:
     raise SystemExit(1)
 
-subprocess.run(['ditto', '-x', '-k', str(output_dir / 'FluxMarkdown.app.zip'), str(output_dir)], check=True)
+# B18-08: Supervise post-download extraction, plist inspection, and entitlement verification under
+# the SAME shared monotonic deadline and owned-PGID reaping so no phase can hold release locks forever!
+rc, _, err = run_bounded(['ditto', '-x', '-k', str(output_dir / 'FluxMarkdown.app.zip'), str(output_dir)])
+if rc == 124:
+    sys.stderr.write(f'❌ Timed out extracting remote release bundle for run {run_id}; recorded resumable run at {run_state_path}.\n')
+    raise SystemExit(124)
+if rc != 0:
+    if err:
+        sys.stderr.write(err)
+    raise SystemExit(rc or 1)
+
 app_path = output_dir / 'FluxMarkdown.app'
-plist_ver = subprocess.check_output(
-    ['/usr/libexec/PlistBuddy', '-c', 'Print :CFBundleShortVersionString', str(app_path / 'Contents/Info.plist')],
-    text=True,
-).strip()
+rc, plist_out, err = run_bounded([
+    '/usr/libexec/PlistBuddy', '-c', 'Print :CFBundleShortVersionString',
+    str(app_path / 'Contents/Info.plist'),
+])
+if rc == 124:
+    sys.stderr.write(f'❌ Timed out reading Info.plist version from remote release bundle for run {run_id}.\n')
+    raise SystemExit(124)
+if rc != 0:
+    if err:
+        sys.stderr.write(err)
+    raise SystemExit(rc or 1)
+plist_ver = plist_out.strip()
 if plist_ver != expected_version:
     raise SystemExit(1)
 
-subprocess.run([verify_script, '--expected-version', expected_version, str(app_path)], stdout=sys.stderr, check=True)
+rc, _, _ = run_bounded([verify_script, '--expected-version', expected_version, str(app_path)], capture_stdout=False, stream_to_stderr=True)
+if rc == 124:
+    sys.stderr.write(f'❌ Timed out verifying remote release entitlements/signatures for run {run_id}; recorded resumable run at {run_state_path}.\n')
+    raise SystemExit(124)
+if rc != 0:
+    raise SystemExit(rc or 1)
 print(str(app_path))
 PY_REMOTE_BUILD

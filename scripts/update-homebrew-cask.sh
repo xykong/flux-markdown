@@ -679,6 +679,7 @@ tap_tmp = None
 official_tmp = None
 tap_replaced = False
 official_replaced = False
+committed = False
 deferred_sig: list[int] = []
 prev_handlers: dict[int, object] = {}
 
@@ -699,7 +700,6 @@ try:
     if deferred_sig:
         raise SystemExit(128 + deferred_sig[0])
 
-    committed = False
     if tap_tmp is not None:
         if not _swap_files(tap_tmp, str(tap_path)):
             raise OSError(f"Atomic RENAME_SWAP failed for {tap_path}")

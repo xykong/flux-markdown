@@ -27,18 +27,120 @@ if [[ "$PROFILE" == legacy ]]; then
     git archive "$SOURCE_COMMIT" web-renderer | tar -x -C "$ARTIFACT/source"
     RENDERER_SOURCE="$ARTIFACT/source/web-renderer"
     (cd "$RENDERER_SOURCE" && npm ci) > "$ARTIFACT/install.log" 2>&1
-else
-    SOURCE_COMMIT=$(git rev-parse HEAD)
-    RENDERER_SOURCE="$PROJECT_ROOT/web-renderer"
-fi
-(cd "$RENDERER_SOURCE" && npm run build -- --outDir "$ARTIFACT/bundle") > "$ARTIFACT/build.log" 2>&1
-python3 - "$PROFILE" "$ARTIFACT" "$SOURCE_COMMIT" "$RENDERER_SOURCE" <<'PY'
+    (cd "$RENDERER_SOURCE" && npm run build -- --outDir "$ARTIFACT/bundle") > "$ARTIFACT/build.log" 2>&1
+    python3 - "$PROFILE" "$ARTIFACT" "$SOURCE_COMMIT" "$RENDERER_SOURCE" <<'PY'
 from pathlib import Path
 import hashlib,json,subprocess,sys
 profile,out,commit,source=sys.argv[1:];out=Path(out);source=Path(source)
 digest=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
-status=subprocess.check_output(['git','status','--porcelain','--','web-renderer'],text=True).strip() if profile=='current' else ''
-report={'profile':profile,'sourceCommit':commit,'legacyRelease':'v1.42.645' if profile=='legacy' else None,'rendererWorkingTreeChanges':status.splitlines(),'packageLockSha256':digest(source/'package-lock.json'),'bundleIndexSha256':digest(out/'bundle/index.html'),'nodeVersion':subprocess.check_output(['node','--version'],text=True).strip(),'bundleDirectory':str(out/'bundle'),'scope':'Complete renderer version/configuration for developer comparison; no per-formula engine mixing and no installation. Legacy is not eligible for issue-64 feature acceptance.'}
+report={'profile':profile,'sourceCommit':commit,'legacyRelease':'v1.42.645','rendererWorkingTreeChanges':[],'packageLockSha256':digest(source/'package-lock.json'),'bundleIndexSha256':digest(out/'bundle/index.html'),'nodeVersion':subprocess.check_output(['node','--version'],text=True).strip(),'bundleDirectory':str(out/'bundle'),'scope':'Complete renderer version/configuration for developer comparison; no per-formula engine mixing and no installation. Legacy is not eligible for issue-64 feature acceptance.'}
 (out/'profile.json').write_text(json.dumps(report,indent=2)+'\n')
 PY
+else
+    # B18-23: Snapshot HEAD, package-lock digest, git status, and complete renderer input tree
+    # BEFORE building and re-verify after building so a concurrent checkout switch or edit can
+    # never produce a profile.json mixing two different source revisions!
+    RENDERER_SOURCE="$PROJECT_ROOT/web-renderer"
+    PRE_SNAPSHOT=$(python3 - "$PROJECT_ROOT" "$RENDERER_SOURCE" <<'PY_SNAP'
+from pathlib import Path
+import hashlib, json, os, subprocess, sys
+
+root = Path(sys.argv[1])
+src = Path(sys.argv[2])
+
+def snapshot() -> dict:
+    head = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+    raw_status = subprocess.check_output(['git', '-C', str(root), 'status', '--porcelain', '-z', '--', 'web-renderer'])
+    status_lines = subprocess.check_output(['git', '-C', str(root), 'status', '--porcelain', '--', 'web-renderer'], text=True).splitlines()
+    lock_sha = hashlib.sha256((src / 'package-lock.json').read_bytes()).hexdigest()
+    h = hashlib.sha256()
+    for dirpath, dirnames, filenames in os.walk(src):
+        dirnames[:] = sorted(d for d in dirnames if d not in ('node_modules', 'dist', '.git'))
+        for fname in sorted(filenames):
+            fp = Path(dirpath) / fname
+            rel = fp.relative_to(src).as_posix()
+            h.update(rel.encode('utf-8') + b'\0')
+            if fp.is_symlink():
+                h.update(b'L' + os.readlink(fp).encode('utf-8', 'surrogateescape') + b'\0')
+            else:
+                h.update(b'F' + hashlib.sha256(fp.read_bytes()).digest() + b'\0')
+    return {
+        'head': head,
+        'statusSha256': hashlib.sha256(raw_status).hexdigest(),
+        'statusLines': status_lines,
+        'packageLockSha256': lock_sha,
+        'treeDigest': h.hexdigest(),
+    }
+
+print(json.dumps(snapshot(), sort_keys=True))
+PY_SNAP
+    )
+    (cd "$RENDERER_SOURCE" && npm run build -- --outDir "$ARTIFACT/bundle") > "$ARTIFACT/build.log" 2>&1
+    if [[ -n "${FLUX_TEST_MATH_BACKEND_READY_FILE:-}" ]]; then
+        printf 'ready\n' > "$FLUX_TEST_MATH_BACKEND_READY_FILE"
+    fi
+    if [[ -n "${FLUX_TEST_MATH_BACKEND_RELEASE_FILE:-}" ]]; then
+        python3 - "$FLUX_TEST_MATH_BACKEND_RELEASE_FILE" <<'PY_WAIT'
+import sys, time
+from pathlib import Path
+target = Path(sys.argv[1])
+dl = time.monotonic() + 10.0
+while time.monotonic() < dl and not target.exists():
+    time.sleep(0.02)
+PY_WAIT
+    fi
+    python3 - "$PROFILE" "$ARTIFACT" "$PROJECT_ROOT" "$RENDERER_SOURCE" "$PRE_SNAPSHOT" <<'PY_VERIFY'
+from pathlib import Path
+import hashlib, json, os, subprocess, sys
+
+profile, out_raw, root_raw, source_raw, pre_raw = sys.argv[1:6]
+out = Path(out_raw)
+root = Path(root_raw)
+src = Path(source_raw)
+pre = json.loads(pre_raw)
+
+post_head = subprocess.check_output(['git', '-C', str(root), 'rev-parse', 'HEAD'], text=True).strip()
+post_raw_status = subprocess.check_output(['git', '-C', str(root), 'status', '--porcelain', '-z', '--', 'web-renderer'])
+post_status_sha = hashlib.sha256(post_raw_status).hexdigest()
+post_lock_sha = hashlib.sha256((src / 'package-lock.json').read_bytes()).hexdigest()
+h = hashlib.sha256()
+for dirpath, dirnames, filenames in os.walk(src):
+    dirnames[:] = sorted(d for d in dirnames if d not in ('node_modules', 'dist', '.git'))
+    for fname in sorted(filenames):
+        fp = Path(dirpath) / fname
+        rel = fp.relative_to(src).as_posix()
+        h.update(rel.encode('utf-8') + b'\0')
+        if fp.is_symlink():
+            h.update(b'L' + os.readlink(fp).encode('utf-8', 'surrogateescape') + b'\0')
+        else:
+            h.update(b'F' + hashlib.sha256(fp.read_bytes()).digest() + b'\0')
+post_tree = h.hexdigest()
+
+if (
+    post_head != pre['head']
+    or post_lock_sha != pre['packageLockSha256']
+    or post_status_sha != pre['statusSha256']
+    or post_tree != pre['treeDigest']
+):
+    raise SystemExit(
+        'Checkout or web-renderer inputs changed while building current math backend profile '
+        f"(head {pre['head'][:12]} -> {post_head[:12]}, lock {pre['packageLockSha256'][:12]} -> {post_lock_sha[:12]}, "
+        f"tree {pre['treeDigest'][:12]} -> {post_tree[:12]}); refusing inconsistent profile.json."
+    )
+
+digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+report = {
+    'profile': profile,
+    'sourceCommit': pre['head'],
+    'legacyRelease': None,
+    'rendererWorkingTreeChanges': pre['statusLines'],
+    'packageLockSha256': pre['packageLockSha256'],
+    'bundleIndexSha256': digest(out / 'bundle/index.html'),
+    'nodeVersion': subprocess.check_output(['node', '--version'], text=True).strip(),
+    'bundleDirectory': str(out / 'bundle'),
+    'scope': 'Complete renderer version/configuration for developer comparison; no per-formula engine mixing and no installation. Legacy is not eligible for issue-64 feature acceptance.',
+}
+(out / 'profile.json').write_text(json.dumps(report, indent=2) + '\n')
+PY_VERIFY
+fi
 printf 'Built %s renderer profile: %s/bundle\n' "$PROFILE" "$ARTIFACT"

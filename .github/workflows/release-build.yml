@@ -1,6 +1,13 @@
 name: Release build
+run-name: ${{ inputs.dispatch_token != '' && format('Release build [{0}]', inputs.dispatch_token) || 'Release build' }}
 on:
   workflow_dispatch:
+    inputs:
+      dispatch_token:
+        description: 'Optional idempotency token for release dispatch reconciliation'
+        required: false
+        default: ''
+        type: string
 permissions:
   contents: read
 jobs:

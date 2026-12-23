@@ -973,6 +973,17 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('This change is not meant to fix #10 or to resolve #11.'), []);
   assert.deepEqual(await runBody('This change is not meant to fix #10 or resolve #11.'), []);
   assert.deepEqual(await runBody('This patch does not intend to fix #10 or to fully resolve #11. Fixes #12.'), [12]);
+
+  // B18-20: Carry negation across comma-separated parallel negative closing verbs while preserving
+  // comma-separated affirmative clauses (`Does not fix #99, closes #46`), contrast conjunctions,
+  // non-issue clauses, and sentence boundaries!
+  assert.deepEqual(await runBody('This does not fix #10, resolve #11, or close #12.'), []);
+  assert.deepEqual(await runBody('This neither fixes #10, resolves #11, nor closes #12.'), []);
+  assert.deepEqual(await runBody('This does not fix #10, resolve #11, or close #12. Fixes #13.'), [13]);
+  assert.deepEqual(await runBody('This does not fix #10, resolve #11, or close #12, but it fixes #14.'), [14]);
+  assert.deepEqual(await runBody('This does not fix #10, yet resolves #15.'), [15]);
+  assert.deepEqual(await runBody('This is not a bug, fixes #16.'), [16]);
+  assert.deepEqual(await runBody('Does not fix #99, closes #46'), [46]);
 });
 
 test('feishu-upstream-watch workflow records authoritative generation artifacts outside evictable cache (B10-22)', () => {

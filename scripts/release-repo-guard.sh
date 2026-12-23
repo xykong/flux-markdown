@@ -22,50 +22,122 @@ resolve_canonical_release_repo() {
 }
 
 # Bounded hdiutil runner: executes hdiutil in its own process group with a strict monotonic
-# timeout and bounded final reaping so stalled disk utilities never block release locks (B16-06, B17-02).
+# timeout, HUP/INT/TERM interception from before launch through reaping, and verified PGID
+# quiescence so an interrupted or stalled disk utility never outlives cleanup (B16-06, B17-02, B18-09).
 _run_bounded_hdiutil() {
     local timeout_secs="$1"
     shift
     python3 - "$timeout_secs" "$@" <<'PY_HDIUTIL'
 from __future__ import annotations
-import os, signal, subprocess, sys
+import errno, os, signal, subprocess, sys, time
 
 timeout = max(0.05, float(sys.argv[1]))
 argv = sys.argv[2:]
-proc = subprocess.Popen(
-    argv,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    start_new_session=True,
-)
+
+
+class _InterruptedSignal(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"interrupted by signal {signum}")
+        self.signum = signum
+
+
+_launching = False
+_deferred_sig: int | None = None
+
+
+def _on_signal(signum: int, _frame) -> None:
+    global _deferred_sig
+    if _deferred_sig is None:
+        _deferred_sig = signum
+    if not _launching:
+        raise _InterruptedSignal(signum)
+
+
+for _sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+    if signal.getsignal(_sig) != signal.SIG_IGN:
+        signal.signal(_sig, _on_signal)
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
+def _quiesce_group(proc: subprocess.Popen) -> bool:
+    for _s in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(_s, signal.SIG_IGN)
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    td = time.monotonic() + 0.5
+    while time.monotonic() < td:
+        if proc.poll() is not None and not _group_alive(pgid):
+            break
+        time.sleep(0.02)
+    if proc.poll() is None or _group_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        kd = time.monotonic() + 3.0
+        while time.monotonic() < kd:
+            if proc.poll() is not None and not _group_alive(pgid):
+                break
+            time.sleep(0.02)
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            pass
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:
+                pass
+    return proc.poll() is not None and not _group_alive(pgid)
+
+
+proc: subprocess.Popen | None = None
 try:
+    _launching = True
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    _launching = False
+    if _deferred_sig is not None:
+        raise _InterruptedSignal(_deferred_sig)
     out, _ = proc.communicate(timeout=timeout)
     if out:
         sys.stdout.buffer.write(out)
         sys.stdout.buffer.flush()
     raise SystemExit(proc.returncode)
 except subprocess.TimeoutExpired:
-    try:
-        os.killpg(proc.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    try:
-        proc.communicate(timeout=0.5)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        try:
-            proc.communicate(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except OSError:
-                        pass
-    raise SystemExit(124)
+    assert proc is not None
+    quiesced = _quiesce_group(proc)
+    raise SystemExit(124 if quiesced else 125)
+except _InterruptedSignal as sig_exc:
+    if proc is not None:
+        quiesced = _quiesce_group(proc)
+        if not quiesced:
+            raise SystemExit(125)
+    raise SystemExit(128 + sig_exc.signum)
+except BaseException:
+    if proc is not None and (proc.poll() is None or _group_alive(proc.pid)):
+        _quiesce_group(proc)
+    raise
 PY_HDIUTIL
 }
 
@@ -548,14 +620,19 @@ EOF
 }
 
 verify_github_repo_access() {
+    local timeout_secs="${1:-${RELEASE_GH_API_TIMEOUT_SECONDS:-60}}"
     local err_file rc=0 actual_repo expected_lower
     err_file=$(mktemp)
-    actual_repo=$(gh api "repos/$TARGET_REPO" --jq '.full_name' 2>"$err_file") || rc=$?
+    actual_repo=$(_run_bounded_hdiutil "$timeout_secs" gh api "repos/$TARGET_REPO" --jq '.full_name' 2>"$err_file") || rc=$?
     if [ "$rc" -ne 0 ]; then
-        echo "❌ Error: Cannot access GitHub repository $TARGET_REPO (refusing to infer missing releases from auth/repo errors):" >&2
-        cat "$err_file" >&2
+        if [ "$rc" -eq 124 ]; then
+            echo "❌ Error: Timed out (${timeout_secs}s) verifying GitHub repository access for $TARGET_REPO." >&2
+        else
+            echo "❌ Error: Cannot access GitHub repository $TARGET_REPO (refusing to infer missing releases from auth/repo errors):" >&2
+            cat "$err_file" >&2
+        fi
         rm -f "$err_file"
-        return 1
+        return "$rc"
     fi
     expected_lower=$(printf '%s' "$TARGET_REPO" | tr '[:upper:]' '[:lower:]')
     if [ "$(printf '%s' "$actual_repo" | tr '[:upper:]' '[:lower:]')" != "$expected_lower" ]; then
@@ -563,12 +640,18 @@ verify_github_repo_access() {
         rm -f "$err_file"
         return 1
     fi
-    # Confirm releases inventory endpoint is also readable for this repo.
-    if ! gh api "repos/$TARGET_REPO/releases?per_page=1" >/dev/null 2>"$err_file"; then
-        echo "❌ Error: Cannot read GitHub releases inventory for $TARGET_REPO:" >&2
-        cat "$err_file" >&2
+    # Confirm releases inventory endpoint is also readable for this repo under the finite budget.
+    rc=0
+    _run_bounded_hdiutil "$timeout_secs" gh api "repos/$TARGET_REPO/releases?per_page=1" >/dev/null 2>"$err_file" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        if [ "$rc" -eq 124 ]; then
+            echo "❌ Error: Timed out (${timeout_secs}s) reading GitHub releases inventory for $TARGET_REPO." >&2
+        else
+            echo "❌ Error: Cannot read GitHub releases inventory for $TARGET_REPO:" >&2
+            cat "$err_file" >&2
+        fi
         rm -f "$err_file"
-        return 1
+        return "$rc"
     fi
     rm -f "$err_file"
 }

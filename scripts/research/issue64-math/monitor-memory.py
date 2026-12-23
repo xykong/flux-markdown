@@ -48,6 +48,7 @@ def _handle_signal(signum, _frame):
 
 signal.signal(signal.SIGTERM, _handle_signal)
 signal.signal(signal.SIGINT, _handle_signal)
+signal.signal(signal.SIGHUP, _handle_signal)
 
 
 def processes(timeout: float = 5.0):
@@ -331,11 +332,12 @@ try:
                     identity_failure_reason = str(exc)
             raise
         finally:
-            # B13-34: Ignore any second INT/TERM during cleanup so probe escalation, reaping,
-            # samples.json persistence, and outer lock release always complete atomically,
+            # B13-34 & B18-12: Ignore any second HUP/INT/TERM during cleanup so probe escalation,
+            # reaping, samples.json persistence, and outer lock release always complete atomically,
             # while retaining the first recorded `terminated_by_signal` reason!
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
             if p is not None:
                 if probe_pgid is not None:
                     _quiesce_probe_group(p, probe_pgid, allow_grace=False)

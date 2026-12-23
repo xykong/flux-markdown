@@ -57,6 +57,7 @@ let pageHeight = mediaBox.height
 let pageWidth = mediaBox.width
 
 // Convert reviewed top-down candidate crop boxes from build-review-packet.py into PDFKit bottom-up coordinates:
+//   M08 (matrix & piecewise):   top-down (x0: 134, y0: 325, x1: 460, y1: 381)
 //   M09 (Pythagorean equation): top-down (x0: 244, y0: 432, x1: 540, y1: 465)
 //   M10 (`(1)` reference):      top-down (x0: 170.5, y0: 476, x1: 193.2, y1: 503)
 //   M11 (lower equation):       top-down (x0: 247, y0: 558, x1: 348, y1: 605)
@@ -64,6 +65,7 @@ func topDownToPDFKit(_ x0: CGFloat, _ y0: CGFloat, _ x1: CGFloat, _ y1: CGFloat)
     CGRect(x: x0, y: pageHeight - y1, width: x1 - x0, height: y1 - y0)
 }
 
+let expectedM08Rect = topDownToPDFKit(134, 325, 460, 381)
 let expectedM09Rect = topDownToPDFKit(244, 432, 540, 465)
 let expectedM10Rect = topDownToPDFKit(170.5, 476, 193.2, 503)
 let expectedM11Rect = topDownToPDFKit(247, 558, 348, 605)
@@ -100,15 +102,18 @@ guard annotationCoversM10 else {
     exit(1)
 }
 
-// 2. Locate M09 target region using text anchors on page 2 (if extractable) combined with reviewed M09 box.
+// 2. B18-05: Locate M09 target region using text anchors strictly bounded to M09 (above M10 and
+// strictly below adjacent M08 in PDFKit bottom-up coordinates), falling back to reviewed M09 box.
 var m09TargetRect = expectedM09Rect
+let m09AnchorRegion = expectedM09Rect.insetBy(dx: -40.0, dy: -20.0)
 let m09AnchorQueries = ["Pythagorean", "a²", "b²", "c²", "a2 + b2", "a+b"]
 var anchorRects: [CGRect] = []
 for q in m09AnchorQueries {
     for sel in document.findString(q, withOptions: [.caseInsensitive]) where sel.pages.contains(page2) {
         let r = sel.bounds(for: page2)
-        // Must lie above the M10 reference in PDFKit bottom-up coordinates (r.minY >= annBounds.maxY - 12).
-        if r.minY >= annBounds.maxY - 12 {
+        if r.minY >= annBounds.maxY - 12
+            && r.maxY < expectedM08Rect.minY - 4
+            && r.intersects(m09AnchorRegion) {
             anchorRects.append(r)
         }
     }
@@ -124,16 +129,23 @@ guard destPoint.x >= mediaBox.minX + marginInset && destPoint.x <= mediaBox.maxX
     exit(1)
 }
 
-// In PDFKit bottom-up coordinates, M09 lies strictly ABOVE M10 (greater Y), whereas M11 lies BELOW M10 (smaller Y).
-// Require destination Y to be strictly above M10's annotation top (rejecting M11 & self-links) AND within
-// a bounded vertical window around the M09 equation (rejecting top blank margin or unrelated earlier sections)!
+// In PDFKit bottom-up coordinates, M09 lies strictly ABOVE M10 (greater Y) and strictly BELOW M08
+// (smaller Y), whereas M11 lies BELOW M10. Bound the accepted Y window tightly around M09 and
+// explicitly exclude both adjacent formula boxes M08 and M11 (B18-05).
 guard destPoint.y > annBounds.maxY else {
     fputs("Equation-reference destination Y (\(destPoint.y)) does not land above M10 reference (annMaxY=\(annBounds.maxY)); likely points to M11 or below\n", stderr)
     exit(1)
 }
-let m09VerticalBand = (minY: m09TargetRect.minY - 35.0, maxY: m09TargetRect.maxY + 75.0)
+let m09VerticalBand = (
+    minY: max(annBounds.maxY + 1.0, m09TargetRect.minY - 24.0),
+    maxY: min(expectedM08Rect.minY - 4.0, m09TargetRect.maxY + 32.0)
+)
 guard destPoint.y >= m09VerticalBand.minY && destPoint.y <= m09VerticalBand.maxY else {
-    fputs("Equation-reference destination Y (\(destPoint.y)) falls outside M09 equation band [\(m09VerticalBand.minY), \(m09VerticalBand.maxY)]\n", stderr)
+    fputs("Equation-reference destination Y (\(destPoint.y)) falls outside M09 equation band [\(m09VerticalBand.minY), \(m09VerticalBand.maxY)] (M08 minY=\(expectedM08Rect.minY))\n", stderr)
+    exit(1)
+}
+if expectedM08Rect.insetBy(dx: -8, dy: -8).contains(destPoint) {
+    fputs("Equation-reference destination \(destPoint) erroneously targets M08 equation\n", stderr)
     exit(1)
 }
 if expectedM11Rect.insetBy(dx: -20, dy: -20).contains(destPoint) {

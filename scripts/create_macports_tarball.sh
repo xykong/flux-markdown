@@ -15,7 +15,58 @@ set -euo pipefail
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 PROJECT_ROOT="$SCRIPT_DIR/.."
+if [ -f "$SCRIPT_DIR/release-repo-guard.sh" ]; then
+    # shellcheck source=scripts/release-repo-guard.sh
+    source "$SCRIPT_DIR/release-repo-guard.sh"
+else
+    RELEASE_CHECKOUT_LOCK_ACQUIRED=false
+    RELEASE_CHECKOUT_LOCK_FILE=""
+    acquire_checkout_release_lock() {
+        local timeout="${FLUX_RELEASE_LOCK_TIMEOUT:-60}"
+        local git_common_dir
+        git_common_dir=$(git rev-parse --git-common-dir 2>/dev/null || printf '.git')
+        mkdir -p "$git_common_dir"
+        RELEASE_CHECKOUT_LOCK_FILE="${git_common_dir}/flux-release-checkout.flock"
+        if [ -L "$RELEASE_CHECKOUT_LOCK_FILE" ] || [ -d "$RELEASE_CHECKOUT_LOCK_FILE" ]; then
+            echo "❌ Refusing unsafe release lock path: $RELEASE_CHECKOUT_LOCK_FILE" >&2
+            return 1
+        fi
+        exec 7<>"$RELEASE_CHECKOUT_LOCK_FILE"
+        if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MScalar::Util=looks_like_number -e '
+            my ($fd, $t) = @ARGV;
+            die "invalid lock timeout: $t\n" if !defined($t) || !looks_like_number($t) || $t !~ /\A[0-9]+(?:\.[0-9]+)?\z/;
+            open(my $fh, "+<&=", $fd) or die "fdopen $fd failed: $!\n";
+            my $dl = clock_gettime(CLOCK_MONOTONIC) + $t;
+            while (1) { exit 0 if flock($fh, LOCK_EX | LOCK_NB); exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $dl; sleep 0.05; }
+        ' 7 "$timeout"; then
+            { exec 7>&-; } 2>/dev/null || true
+            echo "❌ Timed out waiting for concurrent release lock: $RELEASE_CHECKOUT_LOCK_FILE" >&2
+            return 1
+        fi
+        RELEASE_CHECKOUT_LOCK_ACQUIRED=true
+    }
+    release_checkout_release_lock() {
+        if [ "${RELEASE_CHECKOUT_LOCK_ACQUIRED:-false}" = true ]; then
+            /usr/bin/perl -MFcntl=:flock -e 'open(my $fh, "+<&=", 7) && flock($fh, LOCK_UN);' 2>/dev/null || true
+            { exec 7>&-; } 2>/dev/null || true
+            RELEASE_CHECKOUT_LOCK_ACQUIRED=false
+        fi
+    }
+fi
 cd "$PROJECT_ROOT"
+
+HOLDING_LOCK="${RELEASE_HOLDING_LOCK:-0}"
+ACQUIRED_LOCAL_LOCK=false
+STAGING_ROOT=""
+cleanup() {
+    if [ -n "$STAGING_ROOT" ] && [ -d "$STAGING_ROOT" ]; then
+        rm -rf "$STAGING_ROOT"
+    fi
+    if [ "$ACQUIRED_LOCAL_LOCK" = true ]; then
+        release_checkout_release_lock
+    fi
+}
+trap cleanup EXIT
 
 VERSION=""
 PINNED_COMMIT="${RELEASE_PACKAGE_COMMIT:-}"
@@ -62,6 +113,14 @@ if ! command -v npm >/dev/null 2>&1; then
     exit 1
 fi
 
+# B18-15: Coordinate standalone MacPorts export with the checkout-wide release lock so an
+# independent export cannot race between release preparation and manifest freezing and overwrite
+# a newly frozen release archive! Parent callers (scripts/release.sh) pass RELEASE_HOLDING_LOCK=1.
+if [ "$HOLDING_LOCK" != "1" ]; then
+    acquire_checkout_release_lock ""
+    ACQUIRED_LOCAL_LOCK=true
+fi
+
 # ── 1. Prepare invocation-unique isolated staging directory from pinned commit OID ──
 if [ -n "$PINNED_COMMIT" ]; then
     ARCHIVE_COMMIT=$(git rev-parse --verify "${PINNED_COMMIT}^{commit}")
@@ -96,7 +155,6 @@ fi
 STAGING_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/flux-macports-staging.XXXXXX")
 STAGING_DIR="$STAGING_ROOT/FluxMarkdown-${VERSION}"
 mkdir -p "$STAGING_DIR"
-trap 'rm -rf "$STAGING_ROOT"' EXIT
 
 # Extract ONLY the exact pinned commit OID so a concurrently moved tag or working-tree edit can NEVER leak in (B11-07).
 git archive "$ARCHIVE_COMMIT" | tar -x -C "$STAGING_DIR"
@@ -548,6 +606,50 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             if deferred_sig:
                 raise SystemExit(128 + deferred_sig[0])
 
+            # B18-15: Re-check frozen release manifests right after staging/barrier before touching
+            # Portfile or final tarball (defense in depth alongside checkout lock coordination).
+            for mf_path, is_versioned_file in ((versioned_mf_path, True), (latest_mf_path, False)):
+                if not mf_path.is_file():
+                    continue
+                try:
+                    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                    if not isinstance(mf, dict):
+                        raise ValueError("manifest root is not a JSON object")
+                except Exception as exc:
+                    alt_path = stage_rebuilt_copy()
+                    sys.exit(
+                        f"❌ Frozen manifest {mf_path} became unreadable ({exc}); refusing to overwrite {final_tarball}. "
+                        f"Rebuilt copy staged separately at {alt_path}."
+                    )
+                mf_ver = mf.get("version")
+                if is_versioned_file:
+                    if mf_ver != version:
+                        alt_path = stage_rebuilt_copy()
+                        sys.exit(
+                            f"❌ Versioned release manifest {mf_path} declares conflicting version {mf_ver!r} (expected {version!r}); "
+                            f"refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
+                        )
+                else:
+                    if mf_ver != version:
+                        continue
+                sha_map = mf.get("sha256")
+                frozen_sha = sha_map.get(tarball_rel_key) if isinstance(sha_map, dict) else None
+                if not isinstance(frozen_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", frozen_sha):
+                    alt_path = stage_rebuilt_copy()
+                    sys.exit(
+                        f"❌ Frozen release manifest {mf_path} is missing a valid 64-hex sha256 for {tarball_rel_key}; "
+                        f"refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
+                    )
+                if sha256 == frozen_sha and final_tarball.is_file() and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == frozen_sha:
+                    print(f"✅ Rebuilt tarball matches frozen manifest {mf_path} (sha256={frozen_sha}); existing tarball and Portfile preserved unchanged.")
+                    raise SystemExit(0)
+                alt_path = stage_rebuilt_copy()
+                sys.exit(
+                    f"❌ Refusing to overwrite frozen MacPorts tarball for v{version}: "
+                    f"manifest {mf_path} binds sha256={frozen_sha}, rebuilt sha256={sha256}. "
+                    f"Existing tarball and macports/Portfile left untouched; rebuilt copy saved at {alt_path}."
+                )
+
             # Re-verify git status/index AND Portfile bytes AFTER large tarball staging completes (B15-06).
             dirty_after = git_portfile_status()
             if dirty_after or portfile.read_bytes() != pre_write_worktree_bytes:
@@ -556,11 +658,13 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     "aborting before replacing tarball or Portfile so your edits are preserved."
                 )
 
-            # B17-10: Persist & fsync export intent with original + rendered digests and recovery paths
-            # BEFORE swapping macports/Portfile so a hard stop after Portfile swap or tarball replace
-            # can be cleanly reconciled by `scripts/release.sh --resume`!
+            # B17-10 & B18-14: Persist & fsync export intent with original + rendered digests,
+            # original dev:ino identity, and recovery paths BEFORE swapping macports/Portfile so a
+            # hard stop after Portfile swap or tarball replace can be reconciled safely without
+            # ever discarding concurrent edits!
             rendered_pf_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
             orig_pf_sha = hashlib.sha256(pre_write_worktree_bytes).hexdigest()
+            orig_pf_dev_ino = f"{pre_write_stat.st_dev}:{pre_write_stat.st_ino}"
             digest_out = os.environ.get("FLUX_PORTFILE_DIGEST_OUT", "").strip()
             intent_out_raw = os.environ.get("FLUX_PORTFILE_INTENT_OUT", "").strip()
             export_intent_path = (
@@ -574,6 +678,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 intent_payload = json.dumps({
                     "version": version,
                     "original_portfile_sha256": orig_pf_sha,
+                    "original_portfile_dev_ino": orig_pf_dev_ino,
                     "rendered_portfile_sha256": rendered_pf_sha,
                     "displaced_portfile_path": ptmp,
                     "final_tarball_path": str(final_tarball),

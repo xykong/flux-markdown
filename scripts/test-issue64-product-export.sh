@@ -5,7 +5,7 @@ if [[ $# -ne 2 ]]; then
     printf 'Usage: %s /path/to/FluxMarkdown.app NEW_EVIDENCE_DIRECTORY\n' "$0" >&2
     exit 2
 fi
-ISSUE64_APP="$1"
+ISSUE64_APP_RAW="$1"
 ISSUE64_EXPORT="$2"
 # B16-23: Reject an unignored in-tree output directory upfront BEFORE creating it or running exports,
 # so the harness never mistakes its own newly created evidence directory for a checkout change!
@@ -34,6 +34,31 @@ if chk.returncode != 0:
     )
     raise SystemExit(2)
 PY_CHK_OUT
+# B18-19: Resolve candidate app, adjacent provenance, and any explicit provenance path against the
+# CALLER's working directory BEFORE creating the output directory or `cd "$PROJECT_ROOT"`!
+RESOLVED_CALLER_PATHS=$(python3 - "$ISSUE64_APP_RAW" "${FLUX_CANDIDATE_PROVENANCE_JSON:-}" <<'PY_RESOLVE_CALLER'
+import os, shlex, sys
+from pathlib import Path
+
+raw_app, raw_prov = sys.argv[1:3]
+cwd = Path.cwd()
+app_p = Path(raw_app).expanduser()
+abs_app = (app_p if app_p.is_absolute() else (cwd / app_p)).resolve()
+if not abs_app.is_dir():
+    sys.stderr.write(f"❌ Candidate app bundle not found at caller-resolved path: {abs_app} (input={raw_app!r})\n")
+    raise SystemExit(2)
+abs_prov = ""
+if raw_prov.strip():
+    prov_p = Path(raw_prov.strip()).expanduser()
+    abs_prov = str((prov_p if prov_p.is_absolute() else (cwd / prov_p)).resolve())
+print(f"ISSUE64_APP={shlex.quote(str(abs_app))}")
+print(f"RESOLVED_ENV_PROVENANCE={shlex.quote(abs_prov)}")
+PY_RESOLVE_CALLER
+)
+eval "$RESOLVED_CALLER_PATHS"
+if [ -n "$RESOLVED_ENV_PROVENANCE" ]; then
+    export FLUX_CANDIDATE_PROVENANCE_JSON="$RESOLVED_ENV_PROVENANCE"
+fi
 mkdir "$ISSUE64_EXPORT"
 ISSUE64_EXPORT=$(cd "$ISSUE64_EXPORT" && pwd)
 SNAPSHOT_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-issue64-candidate.XXXXXX")

@@ -469,6 +469,7 @@ def main(argv=None) -> int:
                     stored_dmg_path = k
                     break
         tag_commit = git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
+        effective_target_commit = target_commit
         resolved_pf_commit = portfile_commit
         if resolved_pf_commit is None:
             if feed_base is not None:
@@ -485,12 +486,16 @@ def main(argv=None) -> int:
                         'refusing manifest verification'
                     )
                 resolved_pf_commit = pf_cand
+                # B18-06: Always compare the outgoing target (HEAD when --target-commit omitted in
+                # normal mode) against the prepared Portfile blob before any publication mutation!
+                if effective_target_commit is None:
+                    effective_target_commit = head_bound
             else:
                 resolved_pf_commit = target_commit
         manifest = build_manifest(
             version,
             require_prep=require_prep,
-            target_commit=target_commit,
+            target_commit=effective_target_commit,
             preferred_dmg_path=stored_dmg_path,
             portfile_commit=resolved_pf_commit,
         )

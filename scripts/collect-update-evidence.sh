@@ -51,22 +51,26 @@ xattr_bin="${FLUX_XATTR_BIN:-/usr/bin/xattr}"
 pgrep_bin="${FLUX_PGREP_BIN:-/usr/bin/pgrep}"
 log_bin="${FLUX_LOG_BIN:-/usr/bin/log}"
 
+COLLECTOR_HAD_ERROR=0
+
 capture() {
   local label=$1
   shift
   local out_file="$output_dir/$label.txt"
   local meta_file="$output_dir/.$label.meta"
-  local status=0 timed_out=false truncated=false
-  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
+  local perl_rc=0 status=1 timed_out=false truncated=false io_err=false collector_error=false
+  # B18-22: Check every sysread/print/close($ofh) and metadata write return value; fail loudly with
+  # collectorError=true (and non-zero script exit) instead of reporting exit=0 after losing evidence!
+  FLUX_EVIDENCE_LABEL="$label" /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h,:errno_h -MFcntl=F_GETFL,F_SETFL,O_NONBLOCK -e '
     my ($timeout_raw, $max_bytes_raw, $out_file, $meta_file, @cmd) = @ARGV;
     my $timeout = (defined $timeout_raw && $timeout_raw =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout_raw > 0) ? ($timeout_raw + 0) : 30.0;
     $timeout = 120.0 if $timeout > 120.0;
     my $max_bytes = (defined $max_bytes_raw && $max_bytes_raw =~ /^\d+$/ && $max_bytes_raw > 0) ? int($max_bytes_raw) : 4194304;
 
-    open(my $ofh, ">:raw", $out_file) or exit 1;
-    pipe(my $r, my $w) or exit 1;
+    open(my $ofh, ">:raw", $out_file) or exit 97;
+    pipe(my $r, my $w) or exit 97;
     my $cpid = fork();
-    exit 1 unless defined $cpid;
+    exit 97 unless defined $cpid;
     if ($cpid == 0) {
       close($r);
       close($ofh);
@@ -83,7 +87,7 @@ capture() {
     fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
 
     my $dl = clock_gettime(CLOCK_MONOTONIC) + $timeout;
-    my ($written, $truncated, $timed_out, $eof, $reaped, $st) = (0, 0, 0, 0, 0, 0);
+    my ($written, $truncated, $timed_out, $eof, $reaped, $st, $io_err) = (0, 0, 0, 0, 0, 0, 0);
     while (!$reaped || !$eof) {
       my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
       if ($rem <= 0) {
@@ -98,14 +102,21 @@ capture() {
           my $buf = "";
           my $n = sysread($r, $buf, 8192);
           if (!defined $n) {
-            if ($! != EAGAIN && $! != EINTR) { $eof = 1; }
+            if ($! != EAGAIN && $! != EINTR) {
+              $io_err = 1;
+              last;
+            }
           } elsif ($n == 0) {
             $eof = 1;
           } else {
             my $room = $max_bytes - $written;
             if ($room > 0) {
               my $take = $n <= $room ? $n : $room;
-              print $ofh substr($buf, 0, $take);
+              my $ok = print $ofh substr($buf, 0, $take);
+              if (!$ok) {
+                $io_err = 1;
+                last;
+              }
               $written += $take;
             }
             if ($n > $room) {
@@ -143,19 +154,60 @@ capture() {
         }
       }
     }
-    close($ofh);
-    my $exit_code = $timed_out ? 124 : ($truncated ? 141 : (($st & 127) ? (128 + ($st & 127)) : ($st >> 8)));
-    if (open(my $mf, ">", $meta_file)) {
-      printf $mf "%d %s %s\n", $exit_code, ($timed_out ? "true" : "false"), ($truncated ? "true" : "false");
-      close($mf);
+    if (!close($ofh)) {
+      $io_err = 1;
     }
-    exit 0;
-  ' -- "$cmd_timeout_sec" "$max_output_bytes" "$out_file" "$meta_file" "$@" || status=$?
+    my $lbl = $ENV{FLUX_EVIDENCE_LABEL} // "";
+    if ($lbl ne "" && ($ENV{FLUX_TEST_INJECT_EVIDENCE_CLOSE_FAIL_LABEL} // "") eq $lbl) {
+      $io_err = 1;
+    }
+    if ($lbl ne "" && ($ENV{FLUX_TEST_INJECT_EVIDENCE_META_FAIL_LABEL} // "") eq $lbl) {
+      exit 98;
+    }
+    my $exit_code = $timed_out ? 124 : ($truncated ? 141 : (($st & 127) ? (128 + ($st & 127)) : ($st >> 8)));
+    my $mf;
+    if (!open($mf, ">", $meta_file)) {
+      exit 98;
+    }
+    if (!(printf $mf "%d %s %s %s\n", $exit_code, ($timed_out ? "true" : "false"), ($truncated ? "true" : "false"), ($io_err ? "true" : "false"))) {
+      close($mf);
+      unlink($meta_file);
+      exit 98;
+    }
+    if (!close($mf)) {
+      unlink($meta_file);
+      exit 98;
+    }
+    exit($io_err ? 97 : 0);
+  ' -- "$cmd_timeout_sec" "$max_output_bytes" "$out_file" "$meta_file" "$@" || perl_rc=$?
+  local meta_parsed=false
   if [ -f "$meta_file" ]; then
-    read -r status timed_out truncated < "$meta_file" || true
+    local raw_st="" raw_to="" raw_tr="" raw_io=""
+    if read -r raw_st raw_to raw_tr raw_io < "$meta_file"; then
+      if [[ "$raw_st" =~ ^[0-9]+$ ]] && [[ "$raw_to" =~ ^(true|false)$ ]] && [[ "$raw_tr" =~ ^(true|false)$ ]] && [[ "$raw_io" =~ ^(true|false)$ ]]; then
+        status="$raw_st"
+        timed_out="$raw_to"
+        truncated="$raw_tr"
+        io_err="$raw_io"
+        meta_parsed=true
+      fi
+    fi
     rm -f "$meta_file" || true
   fi
-  printf '%s exit=%s timedOut=%s truncated=%s\n' "$label" "$status" "$timed_out" "$truncated" >> "$output_dir/checks.txt"
+  if [ "$perl_rc" -ne 0 ] || [ "$meta_parsed" != true ] || [ "$io_err" = true ]; then
+    collector_error=true
+    COLLECTOR_HAD_ERROR=1
+    if [ "$meta_parsed" != true ]; then
+      status="${perl_rc:-98}"
+      [ "$status" -eq 0 ] && status=98
+    elif [ "$status" -eq 0 ]; then
+      status="${perl_rc:-97}"
+      [ "$status" -eq 0 ] && status=97
+    fi
+    printf '%s exit=%s timedOut=%s truncated=%s collectorError=true\n' "$label" "$status" "$timed_out" "$truncated" >> "$output_dir/checks.txt"
+  else
+    printf '%s exit=%s timedOut=%s truncated=%s\n' "$label" "$status" "$timed_out" "$truncated" >> "$output_dir/checks.txt"
+  fi
 }
 cat > "$output_dir/README.txt" <<'NOTE'
 LOCAL RAW EVIDENCE — NOT READY TO UPLOAD
@@ -189,3 +241,7 @@ capture processes "$pgrep_bin" -fl 'FluxMarkdown|Autoupdate|org.sparkle-project|
 predicate='subsystem == "org.sparkle-project.Sparkle" OR process == "Autoupdate" OR process == "Updater" OR process == "FluxMarkdown" OR ((process == "amfid" OR process == "syspolicyd" OR process == "launchd" OR process == "taskgated-helper" OR process == "sandboxd") AND (eventMessage CONTAINS[c] "FluxMarkdown" OR eventMessage CONTAINS[c] "com.xykong.Markdown" OR eventMessage CONTAINS[c] "org.sparkle-project" OR eventMessage CONTAINS[c] "Autoupdate"))'
 capture update-log "$log_bin" show --last 10m --style compact --info --debug --predicate "$predicate"
 printf 'Evidence saved locally: %s\nReview README.txt and checks.txt before sharing.\n' "$output_dir"
+if [ "$COLLECTOR_HAD_ERROR" -ne 0 ]; then
+  printf '❌ One or more evidence checks failed to commit output or metadata (collectorError=true); inspect %s/checks.txt.\n' "$output_dir" >&2
+  exit 1
+fi

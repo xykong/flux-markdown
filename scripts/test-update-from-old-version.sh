@@ -125,25 +125,47 @@ fi
 WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-old-version-test.XXXXXX")
 MOUNT_DIR="$WORK_DIR/mount"
 MOUNT_ATTEMPTED=0
+ATTACHED_DMG_DEV_SAVED=""
 SUCCESS=0
+CONNECT_TIMEOUT="${FLUX_OLD_VERSION_CONNECT_TIMEOUT:-30}"
+MAX_TIME="${FLUX_OLD_VERSION_MAX_TIME:-300}"
+ATTACH_TIMEOUT="${FLUX_OLD_VERSION_ATTACH_TIMEOUT:-${FLUX_HDIUTIL_CMD_TIMEOUT:-60}}"
+
+python3 - "$CONNECT_TIMEOUT" "$MAX_TIME" "$ATTACH_TIMEOUT" <<'PY_VAL_TO'
+import math, sys
+for name, raw in (
+    ("FLUX_OLD_VERSION_CONNECT_TIMEOUT", sys.argv[1]),
+    ("FLUX_OLD_VERSION_MAX_TIME", sys.argv[2]),
+    ("FLUX_OLD_VERSION_ATTACH_TIMEOUT", sys.argv[3]),
+):
+    try:
+        v = float(raw)
+    except ValueError:
+        sys.exit(f"❌ Invalid {name}={raw!r}: expected finite positive number <= 3600")
+    if not (math.isfinite(v) and 0 < v <= 3600):
+        sys.exit(f"❌ Invalid {name}={raw!r}: expected finite positive number <= 3600")
+PY_VAL_TO
 
 cleanup() {
     local code=$?
     local detach_ok=true
-    if [ "$MOUNT_ATTEMPTED" -eq 1 ] && [ -e "$MOUNT_DIR" ]; then
-        if detach_dmg_mount_verified "$MOUNT_DIR" "${OLD_DMG:-}"; then
+    # B18-10: Always reconcile attachment state whenever MOUNT_ATTEMPTED=1, EVEN if $MOUNT_DIR
+    # was not created or removed after a failed device-only attach!
+    if [ "$MOUNT_ATTEMPTED" -eq 1 ]; then
+        if detach_dmg_mount_verified "$MOUNT_DIR" "${OLD_DMG:-}" "${ATTACHED_DMG_DEV_SAVED:-}"; then
             MOUNT_ATTEMPTED=0
+            ATTACHED_DMG_DEV_SAVED=""
         else
             detach_ok=false
         fi
     fi
-    # Never delete WORK_DIR while MOUNT_DIR is still mounted inside it (B11-09).
+    # Never delete WORK_DIR while MOUNT_DIR or an attached disk device remains active (B11-09, B18-10).
     if [ "$SUCCESS" -ne 1 ] && [ "$detach_ok" = true ] && [ -d "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR"
     elif [ "$detach_ok" != true ] && [ -d "$WORK_DIR" ]; then
-        echo "⚠️  Retaining $WORK_DIR while mount $MOUNT_DIR remains active." >&2
+        echo "⚠️  Retaining $WORK_DIR while mount/device (${ATTACHED_DMG_DEV_SAVED:-$MOUNT_DIR}) remains active." >&2
         echo "   Detach and clean up manually:" >&2
-        printf '   hdiutil detach -force %q && rm -rf %q\n' "$MOUNT_DIR" "$WORK_DIR" >&2
+        printf '   hdiutil detach -force %q && rm -rf %q\n' "${ATTACHED_DMG_DEV_SAVED:-$MOUNT_DIR}" "$WORK_DIR" >&2
         if [ "$code" -eq 0 ]; then
             code=1
         fi
@@ -164,8 +186,8 @@ if [ -n "$LOCAL_DMG_PATH" ]; then
     echo "📦 Using local DMG fixture: $LOCAL_DMG_PATH"
     cp "$LOCAL_DMG_PATH" "$OLD_DMG"
 else
-    echo "📦 Downloading $OLD_DMG_URL ..."
-    curl -fsSL "$OLD_DMG_URL" -o "$OLD_DMG"
+    echo "📦 Downloading $OLD_DMG_URL (connect-timeout=${CONNECT_TIMEOUT}s, max-time=${MAX_TIME}s) ..."
+    curl -fsSL --connect-timeout "$CONNECT_TIMEOUT" --max-time "$MAX_TIME" "$OLD_DMG_URL" -o "$OLD_DMG"
 fi
 
 ACTUAL_SHA256=$(shasum -a 256 "$OLD_DMG" | awk '{print $1}')
@@ -176,9 +198,20 @@ if [ -n "$EXPECTED_SHA256" ] && [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
 fi
 
 mkdir -p "$MOUNT_DIR"
-# Record mount attempt BEFORE hdiutil attach so an interrupt mid-attach ALWAYS queries & detaches (B13-19).
+# Record mount attempt BEFORE bounded hdiutil attach so timeout/failure/interrupt ALWAYS reconciles
+# by mount path, backing image, and captured dev-entry (B13-19, B18-10).
 MOUNT_ATTEMPTED=1
-hdiutil attach "$OLD_DMG" -mountpoint "$MOUNT_DIR" -nobrowse -readonly -quiet
+ATTACH_RC=0
+attach_dmg_mount_bounded "$OLD_DMG" "$MOUNT_DIR" "$ATTACH_TIMEOUT" || ATTACH_RC=$?
+ATTACHED_DMG_DEV_SAVED="${ATTACHED_DMG_DEV:-}"
+if [ "$ATTACH_RC" -ne 0 ]; then
+    if [ "$ATTACH_RC" -eq 124 ]; then
+        echo "❌ Timed out attaching DMG $OLD_DMG after ${ATTACH_TIMEOUT}s." >&2
+    else
+        echo "❌ Failed to attach DMG $OLD_DMG (rc=$ATTACH_RC)." >&2
+    fi
+    exit "$ATTACH_RC"
+fi
 MOUNTED_APP="$MOUNT_DIR/$BUNDLE_NAME"
 [ -d "$MOUNTED_APP" ] && [ -f "$MOUNTED_APP/Contents/Info.plist" ] || {
     echo "❌ Mounted DMG does not contain $BUNDLE_NAME" >&2
@@ -195,11 +228,12 @@ fi
 
 ISOLATED_APP="$WORK_DIR/${BUNDLE_NAME%.app}-${OLD_VERSION}.app"
 /usr/bin/ditto "$MOUNTED_APP" "$ISOLATED_APP"
-if ! detach_dmg_mount_verified "$MOUNT_DIR" "$OLD_DMG"; then
+if ! detach_dmg_mount_verified "$MOUNT_DIR" "$OLD_DMG" "$ATTACHED_DMG_DEV_SAVED"; then
     echo "❌ Failed to detach DMG mount $MOUNT_DIR; refusing to declare fixture ready." >&2
     exit 1
 fi
 MOUNT_ATTEMPTED=0
+ATTACHED_DMG_DEV_SAVED=""
 /usr/bin/codesign --verify --deep --strict "$ISOLATED_APP"
 
 SUCCESS=1

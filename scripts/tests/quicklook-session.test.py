@@ -57,8 +57,25 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(len(incomplete['finder']['attempts']), 1)
     def test_other_copy_version_build_and_unrelated_token(self):
         for e in [event('rendered',path='/tmp/secret/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/MacOS/MarkdownPreview'),event('rendered',build='762'),event('rendered',version='old')]:
-            x=self.summarize([e]);self.assertEqual(x['finder']['status'],'identity-mismatch');self.assertNotIn('secret',json.dumps(x))
+            x=self.summarize([e]);self.assertEqual(x['finder']['status'],'identity-mismatch');self.assertEqual(x['finder']['identityStatus'],'identity-mismatch');self.assertNotIn('secret',json.dumps(x))
         x=self.summarize([event('rendered',token='33333333-3333-4333-8333-333333333333')]);self.assertEqual(x['finder']['status'],'unconfirmed')
+        # B18-24: Mixed verified + mismatched events MUST produce identical aggregate status,
+        # identityStatus, lastStage, and visual correlation regardless of log arrival order!
+        mismatch_ev = event('rendered', build='762')
+        verified_ev = event('rendered')
+        order_a = self.summarize([mismatch_ev, verified_ev], observed='blank')
+        order_b = self.summarize([verified_ev, mismatch_ev], observed='blank')
+        for res in (order_a, order_b):
+            self.assertEqual(res['finder']['status'], 'mixed-identity')
+            self.assertEqual(res['finder']['identityStatus'], 'mixed-identity')
+            self.assertEqual(res['finder']['lastStage'], 'rendered')
+            self.assertEqual(res['finder']['identityMismatches'], 1)
+            self.assertEqual(len(res['finder']['attempts']), 1)
+            self.assertEqual(res['visibleOutcomeCorrelation'], 'uncorrelated-identity-mismatch')
+            self.assertFalse(res['visibleOutcomeMismatch'])
+        self.assertEqual(order_a['finder']['status'], order_b['finder']['status'])
+        self.assertEqual(order_a['finder']['identityStatus'], order_b['finder']['identityStatus'])
+        self.assertEqual(order_a['finder']['lastStage'], order_b['finder']['lastStage'])
     def test_explicit_failures_not_inferred_from_absence(self):
         for stage in ['fileReadFailed','handshakeTimeout','rendererFailed','renderUnverified','sourceMode']:
             x=self.summarize([event(stage,error='NSCocoaErrorDomain',code='513')]);self.assertEqual(x['finder']['lastStage'],stage);self.assertNotEqual(x['finder']['status'],'rendered')

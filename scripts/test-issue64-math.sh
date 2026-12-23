@@ -138,14 +138,20 @@ if grep -Fq 'FORBIDDEN_MATH_RESOURCE_REQUEST' "$ISSUE64_RUN/math-resource-bounda
     exit 1
 fi
 python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/verify-math-resource-http.py" "$ISSUE64_RUN/probe" "$FROZEN_DIST" "$ISSUE64_RUN/http-resource-boundary" > "$ISSUE64_RUN/http-resource-boundary-run.log" 2>&1
+mkdir -p "$ISSUE64_RUN/layout-cases"
+ISSUE64_LAYOUT_CASE_FILES=()
 for ISSUE64_WIDTH in 320 600 960; do
     for ISSUE64_ZOOM in 1 2; do
         for ISSUE64_THEME in light dark; do
-            FLUX_MATH_PROBE_WIDTH="$ISSUE64_WIDTH" FLUX_MATH_PROBE_ZOOM="$ISSUE64_ZOOM" FLUX_MATH_PROBE_THEME="$ISSUE64_THEME" "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/math-layout.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_RUN/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.json" 2> "$ISSUE64_RUN/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.log"
+            ISSUE64_CASE_JSON="$ISSUE64_RUN/layout-cases/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.json"
+            ISSUE64_CASE_LOG="$ISSUE64_RUN/layout-cases/layout-$ISSUE64_WIDTH-$ISSUE64_ZOOM-$ISSUE64_THEME.log"
+            FLUX_MATH_PROBE_WIDTH="$ISSUE64_WIDTH" FLUX_MATH_PROBE_ZOOM="$ISSUE64_ZOOM" FLUX_MATH_PROBE_THEME="$ISSUE64_THEME" "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/math-layout.js" "$ISSUE64_RUN/input.json" 45 > "$ISSUE64_CASE_JSON" 2> "$ISSUE64_CASE_LOG"
+            ISSUE64_LAYOUT_CASE_FILES+=("$ISSUE64_CASE_JSON")
         done
     done
 done
-python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/verify-math-layout-matrix.py" "$ISSUE64_RUN" > "$ISSUE64_RUN/layout-matrix-verification.json"
+# B18-04: Validate explicit 12 case files and publish summary atomically outside the case directory.
+python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/verify-math-layout-matrix.py" --output "$ISSUE64_RUN/layout-matrix-verification.json" "${ISSUE64_LAYOUT_CASE_FILES[@]}"
 python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" --renderer-dir "$FROZEN_VALIDATION_DIR/web-renderer" "$FROZEN_DIST" > "$ISSUE64_RUN/asset-closure.json"
 "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 60 > "$ISSUE64_RUN/asset-runtime.json" 2> "$ISSUE64_RUN/asset-runtime.log"
 python3 - "$ISSUE64_RUN" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" "$FROZEN_VALIDATION_DIR/web-renderer" <<'PY'
@@ -229,7 +235,8 @@ report['resourceFailure']=json.loads((out/'resource-failure.json').read_text())
 report['mathResourceBoundary']=json.loads((out/'math-resource-boundary.json').read_text())
 report['mathResourceBoundary']['sentinelResourceRequests']=(out/'math-resource-boundary.log').read_text().count('FORBIDDEN_MATH_RESOURCE_REQUEST')
 report['mathResourceHTTP']=json.loads((out/'http-resource-boundary/report.json').read_text())
-report['mathLayout']=[case for path in sorted(out.glob('layout-*.json')) for case in json.loads(path.read_text())['cases']]
+expected_layout_paths=[out/'layout-cases'/f'layout-{w}-{z}-{t}.json' for w in (320,600,960) for z in (1,2) for t in ('light','dark')]
+report['mathLayout']=[case for path in expected_layout_paths for case in json.loads(path.read_text())['cases']]
 report['mathLayoutMatrix']=json.loads((out/'layout-matrix-verification.json').read_text())
 report['unverifiedOutOfScope']=[
     'macOS 11 runtime: waived per maintainer decision (2026-11-09)',

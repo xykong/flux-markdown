@@ -57,15 +57,24 @@ def validate_cases_contract(cases: object) -> list[dict]:
 
 
 def scope_covers_required_cases(raw_scope: object) -> bool:
-    """Compare review receipt scope strictly against fixed M01..M13 contract (B15-34)."""
+    """Compare review receipt scope strictly against fixed M01..M13 contract (B15-34, B18-18)."""
     if isinstance(raw_scope, str):
         norm = raw_scope.strip()
         if norm in ('all', 'M01-M13', 'M01–M13'):
             return True
-        tokens = {tok.strip() for tok in norm.replace(',', ' ').split() if tok.strip()}
-        return _REQUIRED_CASE_ID_SET.issubset(tokens)
+        if not norm:
+            return False
+        # Require strictly comma/whitespace-delimited valid M01..M13 case IDs with ZERO prose,
+        # exclusions (e.g. "except M13"), or unknown tokens.
+        parts = [tok for tok in re.split(r'[\s,]+', norm) if tok]
+        if not parts or not all(tok in _REQUIRED_CASE_ID_SET for tok in parts):
+            return False
+        return set(parts) == _REQUIRED_CASE_ID_SET
     if isinstance(raw_scope, list) and all(isinstance(x, str) for x in raw_scope):
-        return _REQUIRED_CASE_ID_SET.issubset(set(raw_scope))
+        cleaned = [x.strip() for x in raw_scope]
+        if not cleaned or not all(tok in _REQUIRED_CASE_ID_SET for tok in cleaned):
+            return False
+        return set(cleaned) == _REQUIRED_CASE_ID_SET
     return False
 
 

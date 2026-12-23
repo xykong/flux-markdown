@@ -307,8 +307,45 @@ if [ -n "$UNSTAGED_NON_APPCAST" ]; then
     exit 1
 fi
 
+# B18-07: Validate EVERY individual commit in base..tip for --feed-only recovery using linear
+# ancestry + NUL-delimited per-commit diff-tree so canceling local commits (e.g. add+revert README)
+# can NEVER be pushed to origin/master alongside appcast.xml!
+verify_feed_only_commit_range() {
+    local base_oid="$1"
+    local tip_oid="$2"
+    python3 - "$base_oid" "$tip_oid" <<'PY_FEED_RANGE'
+import subprocess, sys
+
+base_oid, tip_oid = sys.argv[1:3]
+if base_oid == tip_oid:
+    raise SystemExit(0)
+if subprocess.run(["git", "merge-base", "--is-ancestor", base_oid, tip_oid]).returncode != 0:
+    sys.exit(f"❌ Refusing --feed-only recovery: {base_oid[:12]} is not an ancestor of {tip_oid[:12]}.")
+commits = [
+    line.strip()
+    for line in subprocess.check_output(["git", "rev-list", "--reverse", f"{base_oid}..{tip_oid}"], text=True).splitlines()
+    if line.strip()
+]
+for oid in commits:
+    parents = subprocess.check_output(["git", "show", "-s", "--format=%P", oid], text=True).strip().split()
+    if len(parents) != 1:
+        sys.exit(f"❌ Refusing --feed-only recovery with non-linear/merge commit {oid[:12]} after origin/master ({base_oid[:12]}).")
+    raw_paths = subprocess.check_output(
+        ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", "-z", "--root", oid]
+    )
+    paths = [p.decode("utf-8", "surrogateescape") for p in raw_paths.split(b"\0") if p]
+    disallowed = [p for p in paths if p != "appcast.xml"]
+    if disallowed:
+        sys.exit(
+            f"❌ Refusing --feed-only recovery: local commit {oid[:12]} after origin/master ({base_oid[:12]}) "
+            f"touches non-appcast file(s): {', '.join(disallowed)}"
+        )
+PY_FEED_RANGE
+}
+
 # Verify appcast.xml baseline against the verified release tag (normal mode) or current origin/master
 # (--feed-only recovery after an already-published GitHub release when origin/master moved later, B16-01).
+PREFLIGHT_HEAD_OID=$(git rev-parse --verify HEAD)
 TMP_BASELINE=$(mktemp)
 if [ "$FEED_ONLY" -eq 1 ]; then
     FEED_BASE_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
@@ -316,37 +353,27 @@ if [ "$FEED_ONLY" -eq 1 ]; then
         echo "❌ Remote refs/heads/master is unavailable on origin; cannot perform --feed-only recovery." >&2
         exit 1
     fi
-    if ! git cat-file -e "${FEED_BASE_OID}^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "$FEED_BASE_OID" HEAD 2>/dev/null; then
+    if ! git cat-file -e "${FEED_BASE_OID}^{commit}" 2>/dev/null || ! git merge-base --is-ancestor "$FEED_BASE_OID" "$PREFLIGHT_HEAD_OID" 2>/dev/null; then
         echo "❌ Local HEAD is not descended from remote origin/master ($FEED_BASE_OID); fetch and fast-forward/rebase master before running --feed-only." >&2
         exit 1
     fi
     git show "${FEED_BASE_OID}:appcast.xml" > "$TMP_BASELINE"
     python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" appcast.xml "$NEW_FULL_VERSION"
     # Verify artifacts & tag bindings without rejecting unrelated post-tag source commits already on origin/master;
-    # require that the release tag commit is in HEAD's ancestry and FEED_BASE_OID..HEAD only touches appcast.xml.
+    # require that the release tag commit is in HEAD's ancestry and every commit in FEED_BASE_OID..HEAD only touches appcast.xml.
     TAG_COMMIT_OID=$(git rev-parse --verify "refs/tags/${TAG}^{commit}")
-    if ! git merge-base --is-ancestor "$TAG_COMMIT_OID" HEAD 2>/dev/null; then
+    if ! git merge-base --is-ancestor "$TAG_COMMIT_OID" "$PREFLIGHT_HEAD_OID" 2>/dev/null; then
         echo "❌ Refusing --feed-only recovery: tag $TAG ($TAG_COMMIT_OID) is not an ancestor of HEAD." >&2
         exit 1
     fi
     python3 "$SCRIPT_DIR/release-manifest.py" verify --history-commit "$TAG_COMMIT_OID" --feed-base "$FEED_BASE_OID"
-    if [ "$(git rev-parse HEAD)" != "$FEED_BASE_OID" ]; then
-        FEED_MERGES=$(git rev-list --merges "${FEED_BASE_OID}..HEAD")
-        if [ -n "$FEED_MERGES" ]; then
-            echo "❌ Refusing --feed-only recovery with merge commits after origin/master ($FEED_BASE_OID)." >&2
-            exit 1
-        fi
-        FEED_EXTRA_FILES=$(git diff --name-only "${FEED_BASE_OID}..HEAD" | awk '$0 != "appcast.xml" && $0 != ""')
-        if [ -n "$FEED_EXTRA_FILES" ]; then
-            echo "❌ Refusing --feed-only recovery: local commits after origin/master touch non-appcast files:" >&2
-            printf '%s\n' "$FEED_EXTRA_FILES" >&2
-            exit 1
-        fi
-    fi
+    verify_feed_only_commit_range "$FEED_BASE_OID" "$PREFLIGHT_HEAD_OID"
 else
     git show "refs/tags/${TAG}:appcast.xml" > "$TMP_BASELINE"
     python3 "$SCRIPT_DIR/write-appcast-item.py" --verify-baseline "$TMP_BASELINE" appcast.xml "$NEW_FULL_VERSION"
-    python3 "$SCRIPT_DIR/release-manifest.py" verify
+    # B18-06: Validate explicit PREFLIGHT_HEAD_OID (including outgoing macports/Portfile and full
+    # post-tag history) BEFORE any GitHub draft creation, upload, or promotion!
+    python3 "$SCRIPT_DIR/release-manifest.py" verify --target-commit "$PREFLIGHT_HEAD_OID"
 fi
 
 # Freeze manifest digests and expected commit in memory before any network operation.
@@ -779,8 +806,13 @@ if [ "$MODE" = "draft" ]; then
         echo "❌ --feed-only recovery requires an already-published GitHub release for $TAG (found draft id=$RELEASE_ID); refusing promotion." >&2
         exit 1
     fi
-    # Recheck remote tag, remote origin/master pushability, and immutable draft ID + complete asset snapshot
-    # immediately before promotion so GitHub never publishes ahead of an already-diverged master (B7-02, P2-03, B16-01).
+    # Recheck remote tag, pinned local HEAD, remote origin/master pushability, and immutable draft ID +
+    # complete asset snapshot immediately before promotion so GitHub never publishes ahead of a moved
+    # local HEAD or diverged master (B7-02, P2-03, B16-01, B18-06).
+    if [ "$(git rev-parse --verify HEAD)" != "$PREFLIGHT_HEAD_OID" ]; then
+        echo "❌ Local HEAD moved since preflight validation (expected $PREFLIGHT_HEAD_OID, got $(git rev-parse --verify HEAD)); refusing GitHub promotion." >&2
+        exit 1
+    fi
     verify_remote_tag_matches_commit
     verify_remote_master_pushable_for_sparkle
     verify_release_metadata_by_id "$RELEASE_ID" "draft" "$FROZEN_ASSET_SNAPSHOT" >/dev/null
@@ -831,16 +863,7 @@ if [ "$PINNED_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
 fi
 if [ "$FEED_ONLY" -eq 1 ]; then
     python3 "$SCRIPT_DIR/release-manifest.py" verify --history-commit "$EXPECTED_COMMIT" --feed-base "$FEED_BASE_OID"
-    FEED_MERGES_AFTER=$(git rev-list --merges "${FEED_BASE_OID}..${SPARKLE_PUSH_COMMIT}")
-    if [ -n "$FEED_MERGES_AFTER" ]; then
-        echo "❌ Refusing --feed-only push with merge commit(s) after origin/master ($FEED_BASE_OID)." >&2
-        exit 1
-    fi
-    FEED_FILES_AFTER=$(git diff --name-only "${FEED_BASE_OID}..${SPARKLE_PUSH_COMMIT}" | awk '$0 != "appcast.xml" && $0 != ""')
-    if [ -n "$FEED_FILES_AFTER" ]; then
-        echo "❌ Refusing --feed-only push touching non-appcast files after origin/master ($FEED_BASE_OID)." >&2
-        exit 1
-    fi
+    verify_feed_only_commit_range "$FEED_BASE_OID" "$SPARKLE_PUSH_COMMIT"
 else
     python3 "$SCRIPT_DIR/release-manifest.py" verify --target-commit "$SPARKLE_PUSH_COMMIT"
 fi

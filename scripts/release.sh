@@ -163,6 +163,9 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
             cl_mode = stat.S_IMODE(cl_path.stat().st_mode)
             new_cl_bytes = staged_cl_p.read_bytes()
             cfd, cl_tmp = tempfile.mkstemp(prefix='.CHANGELOG.resume.', dir=str(cl_path.parent))
+            # B18-13: Track whether cl_tmp holds verified discardable bytes (generated or unmodified
+            # base). Once swapped with CHANGELOG.md, NEVER unlink cl_tmp unless verified safe!
+            cl_tmp_safe_to_unlink = True
             try:
                 os.fchmod(cfd, cl_mode)
                 with os.fdopen(cfd, 'wb') as cf:
@@ -174,14 +177,37 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
                 libc.renameatx_np.restype = ctypes.c_int
                 if libc.renameatx_np(-2, os.fsencode(cl_tmp), -2, os.fsencode(str(cl_path)), 0x00000002) != 0:
                     raise OSError('RENAME_SWAP failed while completing interrupted CHANGELOG.md swap')
-                if hashlib.sha256(Path(cl_tmp).read_bytes()).hexdigest() != expected_base_cl_sha:
-                    libc.renameatx_np(-2, os.fsencode(cl_tmp), -2, os.fsencode(str(cl_path)), 0x00000002)
-                    sys.exit('❌ Concurrent edit detected on CHANGELOG.md while completing interrupted version bump; preserving edits.')
-            finally:
+                cl_tmp_safe_to_unlink = False
                 try:
-                    os.unlink(cl_tmp)
-                except OSError:
-                    pass
+                    displaced_cl_bytes = Path(cl_tmp).read_bytes()
+                except OSError as read_err:
+                    sys.exit(
+                        f'❌ Could not verify displaced CHANGELOG.md bytes after swap ({read_err}); '
+                        f'preserving displaced file untouched at {cl_tmp}.'
+                    )
+                if hashlib.sha256(displaced_cl_bytes).hexdigest() != expected_base_cl_sha:
+                    rev_rc = libc.renameatx_np(-2, os.fsencode(cl_tmp), -2, os.fsencode(str(cl_path)), 0x00000002)
+                    if rev_rc == 0:
+                        try:
+                            restored_live = cl_path.read_bytes()
+                            restored_tmp = Path(cl_tmp).read_bytes()
+                        except OSError:
+                            restored_live = None
+                            restored_tmp = None
+                        if restored_live == displaced_cl_bytes and restored_tmp == new_cl_bytes:
+                            cl_tmp_safe_to_unlink = True
+                            sys.exit('❌ Concurrent edit detected on CHANGELOG.md while completing interrupted version bump; restored and preserved edits.')
+                    sys.exit(
+                        f'❌ Concurrent edit detected on CHANGELOG.md and reverse swap could not be confirmed; '
+                        f'preserving displaced edits untouched at {cl_tmp}.'
+                    )
+                cl_tmp_safe_to_unlink = True
+            finally:
+                if cl_tmp_safe_to_unlink:
+                    try:
+                        os.unlink(cl_tmp)
+                    except OSError:
+                        pass
             cl_bytes = Path(changelog_file).read_bytes()
             cl_sha = hashlib.sha256(cl_bytes).hexdigest()
             sys.stderr.write(f'ℹ️  Completed interrupted .version/CHANGELOG.md exchange for v{cur_ver}.\n')
@@ -261,6 +287,40 @@ if dirty_paths == {'macports/Portfile'}:
             rendered_sha = str(exp_intent.get('rendered_portfile_sha256') or '')
             if not re.fullmatch(r'[0-9a-f]{64}', rendered_sha) or actual_sha != rendered_sha:
                 sys.exit('❌ Working macports/Portfile differs from recorded MacPorts export intent; preserving edits and aborting --resume.')
+            # B18-14: Verify the displaced Portfile exists, is readable, and matches the recorded
+            # original_portfile_sha256 (and dev:ino if recorded) BEFORE installing any tarball or
+            # deleting displaced files/intent so concurrent Portfile edits are NEVER discarded!
+            orig_pf_sha = str(exp_intent.get('original_portfile_sha256') or '')
+            displaced_pf_raw = str(exp_intent.get('displaced_portfile_path') or '')
+            if not re.fullmatch(r'[0-9a-f]{64}', orig_pf_sha) or not displaced_pf_raw:
+                sys.exit(
+                    f'❌ MacPorts export intent {export_intent_path} is missing original Portfile verification metadata; '
+                    'preserving displaced files and intent for manual reconciliation.'
+                )
+            displaced_pf_p = Path(displaced_pf_raw)
+            if not displaced_pf_p.is_file() or displaced_pf_p.is_symlink():
+                sys.exit(
+                    f'❌ Displaced Portfile {displaced_pf_p} recorded by {export_intent_path} is missing or unreadable; '
+                    'preserving intent and tarball untouched for manual reconciliation.'
+                )
+            try:
+                displaced_st = os.lstat(displaced_pf_p)
+                displaced_bytes = displaced_pf_p.read_bytes()
+            except OSError as exc:
+                sys.exit(
+                    f'❌ Could not read displaced Portfile {displaced_pf_p} ({exc}); '
+                    f'preserving {displaced_pf_p} and {export_intent_path} untouched.'
+                )
+            recorded_orig_id = str(exp_intent.get('original_portfile_dev_ino') or '')
+            actual_displaced_id = f'{displaced_st.st_dev}:{displaced_st.st_ino}'
+            actual_displaced_sha = hashlib.sha256(displaced_bytes).hexdigest()
+            if actual_displaced_sha != orig_pf_sha or (recorded_orig_id and actual_displaced_id != recorded_orig_id):
+                sys.exit(
+                    f'❌ Displaced Portfile {displaced_pf_p} diverged from recorded original '
+                    f'(sha256={actual_displaced_sha[:12]} expected {orig_pf_sha[:12]}, '
+                    f'id={actual_displaced_id} expected {recorded_orig_id or "unrecorded"}); '
+                    f'preserving displaced edits at {displaced_pf_p} and intent at {export_intent_path} untouched.'
+                )
             staged_tar_sha = str(exp_intent.get('staged_tarball_sha256') or '')
             staged_tar_raw = str(exp_intent.get('staged_tarball_path') or '')
             staged_tar_p = Path(staged_tar_raw) if staged_tar_raw else None
@@ -1135,7 +1195,7 @@ fi
 # B14-03: Preserve the last verified tarball and digest receipt until a replacement pair and
 # manifest are durable; write the new digest atomically only after export succeeds!
 PORTFILE_INTENT_FILE="build/artifacts/.portfile-export-intent-v${NEW_FULL_VERSION}.json"
-if FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" FLUX_PORTFILE_INTENT_OUT="$PORTFILE_INTENT_FILE" ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION" --commit "$TAG_COMMIT"; then
+if RELEASE_HOLDING_LOCK=1 FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" FLUX_PORTFILE_INTENT_OUT="$PORTFILE_INTENT_FILE" ./scripts/create_macports_tarball.sh "$NEW_FULL_VERSION" --commit "$TAG_COMMIT"; then
     echo "✅ MacPorts tarball created: $MACPORTS_TARBALL"
     EXPECTED_PORTFILE_SHA=""
     if [ -f "$PORTFILE_DIGEST_FILE" ]; then

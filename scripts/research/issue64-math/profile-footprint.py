@@ -38,6 +38,7 @@ def _handle_driver_signal(signum, _frame):
 
 signal.signal(signal.SIGTERM, _handle_driver_signal)
 signal.signal(signal.SIGINT, _handle_driver_signal)
+signal.signal(signal.SIGHUP, _handle_driver_signal)
 
 
 def read_memphases(trace_path: Path):
@@ -194,9 +195,10 @@ with (out / 'monitor.log').open('w') as log:
     except _DriverTerminationSignal as sig_exc:
         terminated_signum = sig_exc.signum
     finally:
-        # Ignore secondary signals during single bounded descendant cleanup (B12-29).
+        # Ignore secondary signals during single bounded descendant cleanup (B12-29, B18-12).
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
         if monitor is not None and monitor.poll() is None:
             # Signal monitor-memory.py with SIGTERM first; its signal handler cleanly terminates,
             # waits, and reaps the child probe even when process-identity.json was never written (B5-31).

@@ -1819,8 +1819,42 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
                                 fputs("FAIL host HTML element-level image substitution mismatch: imgs=\(imgSrcs.count) sources=\(sourceSrcsets.count)\n", stderr)
                                 self.exitProbe(1)
                             }
-                            let srcsetParts = sourceSrcsets[0].components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            // B18-03: Split srcset candidates without breaking on the internal comma
+                            // inside `data:image/png;base64,<payload>`, and compare against the exact
+                            // expected 2x1 PNG data URI + remote 1x descriptor + literal code sentinel.
+                            func splitSrcsetCandidates(_ value: String) -> [String] {
+                                var candidates: [String] = []
+                                var current = ""
+                                var idx = value.startIndex
+                                var insideDataURIHeader = false
+                                while idx < value.endIndex {
+                                    let ch = value[idx]
+                                    if current.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                                       value[idx...].lowercased().hasPrefix("data:") {
+                                        insideDataURIHeader = true
+                                    }
+                                    if ch == "," {
+                                        if insideDataURIHeader {
+                                            insideDataURIHeader = false
+                                            current.append(ch)
+                                        } else {
+                                            let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            if !trimmed.isEmpty { candidates.append(trimmed) }
+                                            current = ""
+                                        }
+                                    } else {
+                                        current.append(ch)
+                                    }
+                                    idx = value.index(after: idx)
+                                }
+                                let tail = current.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !tail.isEmpty { candidates.append(tail) }
+                                return candidates
+                            }
+                            let expectedPNG2x1URI = "data:image/png;base64,\(self.expectedPNG2x1.base64EncodedString())"
+                            let srcsetParts = splitSrcsetCandidates(sourceSrcsets[0])
                             guard srcsetParts.count == 2,
+                                  srcsetParts[0] == "\(expectedPNG2x1URI) 2x",
                                   srcsetParts[0].hasSuffix(" 2x"),
                                   decodeDataURI(String(srcsetParts[0].dropLast(3)).trimmingCharacters(in: .whitespaces)) == self.expectedPNG2x1,
                                   srcsetParts[1] == "https://example.com/r.png 1x",
