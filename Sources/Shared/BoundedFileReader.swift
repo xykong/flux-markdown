@@ -7,7 +7,8 @@ enum PrivateFileWriter {
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: directoryPermissions])
-        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        // Use a fixed-length UUID temp basename so valid 214..255-byte user filenames never hit ENAMETOOLONG (Q19-10).
+        let tempURL = dir.appendingPathComponent(".flux-tmp-\(UUID().uuidString).tmp")
         let fd = Darwin.open(tempURL.path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0o600)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))

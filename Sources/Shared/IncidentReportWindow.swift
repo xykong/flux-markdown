@@ -182,17 +182,31 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         qos: .utility,
         attributes: .concurrent
     )
+    private final class WeakAttachmentPrepareWaiter {
+        weak var window: IncidentReportWindow?
+        init(_ window: IncidentReportWindow) { self.window = window }
+    }
     private static let attachmentPrepareCapLock = NSLock()
     private static var activeAttachmentPrepareTotal = 0
     private static var activeAttachmentPreparesByIncident: [UUID: Int] = [:]
+    private static var pendingAttachmentPrepareWaiters: [WeakAttachmentPrepareWaiter] = []
     private static let maxConcurrentAttachmentPreparesTotal = 4
     private static let maxConcurrentAttachmentPreparesPerIncident = 2
 
-    private static func tryAcquireAttachmentPrepareSlot(for incidentID: UUID) -> Bool {
+    private static func tryAcquireAttachmentPrepareSlot(
+        for incidentID: UUID,
+        registerWaiterIfBusy waiter: IncidentReportWindow? = nil
+    ) -> Bool {
         attachmentPrepareCapLock.lock()
         defer { attachmentPrepareCapLock.unlock() }
         guard activeAttachmentPrepareTotal < maxConcurrentAttachmentPreparesTotal,
               (activeAttachmentPreparesByIncident[incidentID] ?? 0) < maxConcurrentAttachmentPreparesPerIncident else {
+            if let waiter {
+                pendingAttachmentPrepareWaiters.removeAll { $0.window == nil }
+                if !pendingAttachmentPrepareWaiters.contains(where: { $0.window === waiter }) {
+                    pendingAttachmentPrepareWaiters.append(WeakAttachmentPrepareWaiter(waiter))
+                }
+            }
             return false
         }
         activeAttachmentPrepareTotal += 1
@@ -200,7 +214,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         return true
     }
 
-    private static func releaseAttachmentPrepareSlot(for incidentID: UUID) {
+    private static func releaseAttachmentPrepareSlot(for incidentID: UUID) -> [IncidentReportWindow] {
         attachmentPrepareCapLock.lock()
         activeAttachmentPrepareTotal = max(0, activeAttachmentPrepareTotal - 1)
         let rem = (activeAttachmentPreparesByIncident[incidentID] ?? 1) - 1
@@ -209,7 +223,24 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         } else {
             activeAttachmentPreparesByIncident[incidentID] = rem
         }
+        pendingAttachmentPrepareWaiters.removeAll { $0.window == nil }
+        let waiters: [IncidentReportWindow]
+        if activeAttachmentPrepareTotal < maxConcurrentAttachmentPreparesTotal {
+            waiters = pendingAttachmentPrepareWaiters.compactMap(\.window)
+            pendingAttachmentPrepareWaiters.removeAll()
+        } else {
+            waiters = []
+        }
         attachmentPrepareCapLock.unlock()
+        return waiters
+    }
+
+    private func resumeDeferredPrepareAfterSlotRelease() {
+        guard !isClosed, pendingPrepareRebuildAfterSlotRelease else { return }
+        pendingPrepareRebuildAfterSlotRelease = false
+        if draft.includeDocument && uploadTask == nil && !isReplacingDocument && !isPreparingAttachment {
+            prepareAttachment(consent: nil, deferIfSlotBusy: true)
+        }
     }
 
     /// Dedicated bounded concurrent queue for final pre-upload ZIP and resource verification so
@@ -1430,10 +1461,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             return
         }
         let incidentID = draft.incident.id
-        guard Self.tryAcquireAttachmentPrepareSlot(for: incidentID) else {
+        guard Self.tryAcquireAttachmentPrepareSlot(for: incidentID, registerWaiterIfBusy: deferIfSlotBusy ? self : nil) else {
             if deferIfSlotBusy {
-                // Previous cancelled preparation is still draining its worker slot: coalesce one
-                // rebuild once that slot frees instead of flashing a false timeout on rapid typing (Q16-06).
+                // Previous or sibling preparation occupies the bounded worker pool: coalesce one
+                // rebuild when ANY global or per-incident slot frees (Q16-06, Q19-09).
                 pendingPrepareRebuildAfterSlotRelease = true
                 attachmentInfo.stringValue = ErrorFeedback.text("Preparing current document…")
                 updateSubmitAvailability()
@@ -1504,12 +1535,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         Self.attachmentPrepareQueue.async { [weak self] in
             defer {
                 onPrepareWorkerCompletedHook?()
-                Self.releaseAttachmentPrepareSlot(for: incidentID)
+                let waitingWindows = Self.releaseAttachmentPrepareSlot(for: incidentID)
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, !self.isClosed, self.pendingPrepareRebuildAfterSlotRelease else { return }
-                    self.pendingPrepareRebuildAfterSlotRelease = false
-                    if self.draft.includeDocument && self.uploadTask == nil && !self.isReplacingDocument && !self.isPreparingAttachment {
-                        self.prepareAttachment(consent: nil, deferIfSlotBusy: true)
+                    self?.resumeDeferredPrepareAfterSlotRelease()
+                    for waiter in waitingWindows where waiter !== self {
+                        waiter.resumeDeferredPrepareAfterSlotRelease()
                     }
                 }
             }

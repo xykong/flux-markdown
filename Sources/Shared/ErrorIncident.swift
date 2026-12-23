@@ -1257,6 +1257,7 @@ final class FeedbackHandoffBrokerCoordinator {
 final class DirectFeedbackIssueLauncher {
     static let shared = DirectFeedbackIssueLauncher()
     private let registrationIOQueue: DispatchQueue
+    private let openerQueue: DispatchQueue
     private let coordinator: FeedbackHandoffBrokerCoordinator
     private let pendingLock = NSLock()
     private var pendingRegistrationCount = 0
@@ -1265,10 +1266,12 @@ final class DirectFeedbackIssueLauncher {
     init(
         coordinator: FeedbackHandoffBrokerCoordinator = .shared,
         registrationIOQueue: DispatchQueue = DispatchQueue(label: "com.xykong.Markdown.DirectFeedbackRegistrationIO", qos: .utility),
+        openerQueue: DispatchQueue = .main,
         maxPendingRegistrations: Int = 64
     ) {
         self.coordinator = coordinator
         self.registrationIOQueue = registrationIOQueue
+        self.openerQueue = openerQueue
         self.maxPendingRegistrations = max(1, maxPendingRegistrations)
     }
 
@@ -1281,13 +1284,34 @@ final class DirectFeedbackIssueLauncher {
         onMarkerPersistenceFinished: ((Bool) -> Void)? = nil,
         reply: @escaping (Bool) -> Void
     ) {
+        launchWithStatus(
+            requestData: requestData,
+            opener: opener,
+            persistMarker: persistMarker,
+            onMarkerPersistenceFinished: onMarkerPersistenceFinished
+        ) { status in
+            reply(status == .confirmed)
+        }
+    }
+
+    /// Launches a direct prefilled GitHub feedback URL while preserving three-state broker
+    /// delivery confirmation (`.confirmed` / `.unconfirmed` / `.failed`) across retries (Q19-04).
+    func launchWithStatus(
+        requestData: Data,
+        opener: @escaping (URL) -> Bool,
+        persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool = { reg in
+            (try? reg.persist()) != nil
+        },
+        onMarkerPersistenceFinished: ((Bool) -> Void)? = nil,
+        reply: @escaping (BrokerLaunchStatus) -> Void
+    ) {
         guard let request = IncidentFeedbackRequest.decode(requestData),
               !request.review,
               request.materialReview != true,
               request.followUp != true,
               request.transferToken == nil,
               request.includeDocument != true else {
-            reply(false)
+            reply(.failed)
             return
         }
         let githubURL = request.incident.feedbackURL(
@@ -1297,8 +1321,8 @@ final class DirectFeedbackIssueLauncher {
         let shouldTrack = request.trackReplies != false
         let incidentID = request.incident.id
         let incidentDate = request.incident.date
-        coordinator.dispatch(operationID: request.operationID, reply: reply) { [weak self, registrationIOQueue] settle in
-            DispatchQueue.main.async {
+        coordinator.dispatchWithStatus(operationID: request.operationID, reply: reply) { [weak self, registrationIOQueue, openerQueue] settle in
+            openerQueue.async {
                 let opened = opener(githubURL)
                 if opened && shouldTrack, let self {
                     // Persist tracking registration asynchronously on a bounded I/O queue so browser

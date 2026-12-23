@@ -285,13 +285,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     private final class ReloadReadOwner {
         let version: Int
+        let isFollowTailRead: Bool
+        let followSession: UUID?
         let cancellation = ReadCancellationToken()
         private var timeoutWorkItem: DispatchWorkItem?
         private var completion: ((QuickLookReloadOutcome) -> Void)?
         private(set) var isSettled = false
 
-        init(version: Int, completion: ((QuickLookReloadOutcome) -> Void)?) {
+        init(version: Int, isFollowTailRead: Bool = false, followSession: UUID? = nil, completion: ((QuickLookReloadOutcome) -> Void)?) {
             self.version = version
+            self.isFollowTailRead = isFollowTailRead
+            self.followSession = followSession
             self.completion = completion
         }
 
@@ -555,6 +559,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private let prepareVersion = RenderVersionCounter()
 
     private func cancelPendingUnstableResample() {
+        pendingUnstableResampleToken &+= 1
         pendingUnstableResampleWorkItem?.cancel()
         pendingUnstableResampleWorkItem = nil
         let pendingCompletion = pendingUnstableResampleCompletion
@@ -1246,6 +1251,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingFollowReloadAfterPrepare = false
         retireFollowPollingState()
         followState.stop()
+        // Immediately retire any in-flight Follow tail read so stopping Follow before renderer
+        // readiness can never overwrite the head buffer with a late tail window (Q19-03).
+        if let activeTailRead = activeReloadReadOwner, activeTailRead.isFollowTailRead {
+            activeReloadReadOwner = nil
+            activeTailRead.cancellation.cancel()
+            _ = fileReadVersion.next()
+            activeTailRead.settle(.cancelled)
+        }
         if pollingTimer != nil { startPollingTimer() }
         webView?.evaluateJavaScript("window.setQuickLookFollow && window.setQuickLookFollow(false);", completionHandler: nil)
         updateFollowButton()
@@ -1254,7 +1267,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     @objc private func userStopsFollowing() {
         let wasFollowing = followState.enabled
         stopFollowing()
-        if (wasFollowing || showsTailWindow) && isWebViewLoaded { reloadFromDisk(force: true) }
+        if showsTailWindow || (wasFollowing && isWebViewLoaded) { reloadFromDisk(force: true) }
         else if previewHasUnreadableImages { updateTruncationNotice(previewIsTruncated) }
     }
     private func setupFollowButton() {
@@ -3367,6 +3380,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         limits: .default,
                         includeInlinePayload: true,
                         readableRoots: MarkdownImageDataCollector.quickLookReadableRoots,
+                        stripLeadingFrontMatter: capturedWindowStart == 0 && !capturedWindowLineUnknown,
                         shouldCancel: isObsolete
                     )
                     imageAnalysis = analysis
@@ -4011,6 +4025,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 // Synchronize Follow state queued before renderer handshake completed.
                 let followEnabled = followState.enabled ? "true" : "false"
                 webView?.evaluateJavaScript("window.setQuickLookFollow && window.setQuickLookFollow(\(followEnabled));", completionHandler: nil)
+                // If Follow was stopped while a replacement head read is already in flight to replace
+                // a buffered tail window, let that head read perform the first visible render (Q19-03).
+                if !followState.enabled && showsTailWindow && isFileReadInFlight {
+                    return
+                }
                 let queued = pendingHandshakeReloadCompletions
                 pendingHandshakeReloadCompletions.removeAll()
                 renderCurrentMode { ok in
@@ -4471,7 +4490,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
 
     private func pollFileForChanges() {
-        guard !isRenderBusy, activeFollowStatusPollToken == nil else { return }
+        // Defer routine poll ticks while an unstable resample owns the active reload (Q19-07).
+        guard !isRenderBusy, activeFollowStatusPollToken == nil, pendingUnstableResampleWorkItem == nil else { return }
         if followState.enabled {
             guard let activeWebView = webView else { return }
             followStatusPollToken &+= 1
@@ -4531,12 +4551,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         } else { reloadFromDisk(onlyIfChanged: true) }
     }
 
-    private var unstableTailResampleAttempts = 0
+    private var pendingUnstableResampleToken: UInt64 = 0
     private var pendingUnstableResampleWorkItem: DispatchWorkItem?
     private var pendingUnstableResampleCompletion: ((QuickLookReloadOutcome) -> Void)?
+    internal weak var lastScheduledUnstableResampleWorkItemForTesting: DispatchWorkItem?
     private static let maxUnstableTailResampleAttempts = 2
 
-    private func reloadFromDisk(force: Bool = false, onlyIfChanged: Bool = false, isAutomaticRecoveryRetry: Bool = false, completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
+    private func reloadFromDisk(force: Bool = false, onlyIfChanged: Bool = false, isAutomaticRecoveryRetry: Bool = false, unstableResampleAttempt: Int = 0, completion: ((QuickLookReloadOutcome) -> Void)? = nil) {
         guard let url = currentURL else { completion?(.failed); return }
         if !isAutomaticRecoveryRetry {
             cancelPendingUnstableResample()
@@ -4613,11 +4634,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         let version = fileReadVersion.next()
-        let readOwner = ReloadReadOwner(version: version, completion: completion)
-        activeReloadReadOwner = readOwner
-        let readCancel = readOwner.cancellation
         let capturedDocGen = documentGeneration
         let following = followState.enabled
+        let capturedFollowSession = following ? followState.session : nil
+        let readOwner = ReloadReadOwner(version: version, isFollowTailRead: following, followSession: capturedFollowSession, completion: completion)
+        activeReloadReadOwner = readOwner
+        let readCancel = readOwner.cancellation
         let rejectSymlink = !currentURLOriginallySymlink
         let limit = MarkdownPreviewPolicy.readLimit(for: url)
         let previousRevision = !following && showsTailWindow ? nil : previewRevision
@@ -4698,11 +4720,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
                 return snap
             }
-            if case .failure = result, openedRevision == nil, !readCancel.isCancelled {
-                openedRevision = try? PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink)
-            }
             // Release physical concurrency slot strictly AFTER the blocking filesystem call has
             // actually returned (independent of any earlier UI timeout) (Q14-04).
+            // Never synthesize `openedRevision` via a post-failure path lookup when `open` failed,
+            // so a replacement file appearing after ENOENT is never marked failed unread (Q19-01).
             slotTracker.release(pathKey: physicalKey)
             DispatchQueue.main.async {
                 guard let self else {
@@ -4749,6 +4770,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     readOwner.settle(.cancelled)
                     return
                 }
+                // Bind tail reads to their originating Follow session so stopping or restarting
+                // Follow before completion never lets a stale tail window replace compact/head state (Q19-03).
+                if following {
+                    guard self.followState.enabled, self.followState.session == capturedFollowSession else {
+                        readOwner.settle(.cancelled)
+                        return
+                    }
+                }
                 do {
                     guard let snapshot = try result.get() else {
                         self.consecutiveReloadTimeouts = 0
@@ -4783,24 +4812,26 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if let refreshedCanonicalPath {
                         self.currentDocumentCanonicalPath = refreshedCanonicalPath
                     }
-                    // If a tail read raced with truncation/replacement OR a head read raced with an
-                    // in-place save (`changedDuringRead`), preserve the last usable preview instead of
-                    // replacing it with an empty/partial snapshot and schedule a bounded resample (Q15-05, Q18-01).
-                    let isUnstableOverwriteRisk = (snapshot.tailTruncatedOrReplaced || (!following && snapshot.changedDuringRead))
+                    // If a tail or head read raced with truncation, replacement, or an in-place
+                    // same-size rewrite (`changedDuringRead` without pure append growth), preserve
+                    // the last usable preview and schedule a bounded resample (Q15-05, Q18-01, Q19-02).
+                    let isUnstableOverwriteRisk = (snapshot.tailTruncatedOrReplaced
+                        || (snapshot.changedDuringRead && (!following || (snapshot.observedPostReadSize ?? snapshot.size) <= snapshot.size)))
                         && self.hasCommittedUsableRenderForCurrentDocument
                     if isUnstableOverwriteRisk {
                         let observedSize = max(snapshot.size, snapshot.observedPostReadSize ?? snapshot.size)
                         self.previewFileSizeState = .unstable(lastObserved: observedSize)
-                        if self.unstableTailResampleAttempts < Self.maxUnstableTailResampleAttempts {
-                            self.unstableTailResampleAttempts += 1
+                        if unstableResampleAttempt < Self.maxUnstableTailResampleAttempts {
+                            let nextAttempt = unstableResampleAttempt + 1
                             let handedOffCompletion = readOwner.takeCompletionForHandoff()
                             self.cancelPendingUnstableResample()
                             self.pendingUnstableResampleCompletion = handedOffCompletion
-                            var scheduledWorkItem: DispatchWorkItem?
+                            self.pendingUnstableResampleToken &+= 1
+                            let resampleToken = self.pendingUnstableResampleToken
+                            // Use sequence token instead of self-capturing the DispatchWorkItem (Q19-08).
                             let workItem = DispatchWorkItem { [weak self] in
                                 guard let self,
-                                      let activeItem = scheduledWorkItem,
-                                      self.pendingUnstableResampleWorkItem === activeItem else {
+                                      self.pendingUnstableResampleToken == resampleToken else {
                                     return
                                 }
                                 self.pendingUnstableResampleWorkItem = nil
@@ -4808,18 +4839,24 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                 self.pendingUnstableResampleCompletion = nil
                                 guard self.documentGeneration == capturedDocGen,
                                       self.currentURL == url,
-                                      self.followState.enabled == following else {
+                                      self.followState.enabled == following,
+                                      (!following || self.followState.session == capturedFollowSession) else {
                                     cb?(.cancelled)
                                     return
                                 }
-                                self.reloadFromDisk(force: force, onlyIfChanged: false, isAutomaticRecoveryRetry: true, completion: cb)
+                                self.reloadFromDisk(
+                                    force: force,
+                                    onlyIfChanged: false,
+                                    isAutomaticRecoveryRetry: true,
+                                    unstableResampleAttempt: nextAttempt,
+                                    completion: cb
+                                )
                             }
-                            scheduledWorkItem = workItem
                             self.pendingUnstableResampleWorkItem = workItem
+                            self.lastScheduledUnstableResampleWorkItemForTesting = workItem
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05, execute: workItem)
                             return
                         }
-                        self.unstableTailResampleAttempts = 0
                         // Exhausted bounded resamples: preserve the last usable preview, stop Follow
                         // with bounded backoff, resolve any search waiting for a stable size, and surface a
                         // single persistent reload incident with recovery and reporting (Q16-03, Q18-01).
@@ -4842,7 +4879,6 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         readOwner.settle(.failed)
                         return
                     }
-                    self.unstableTailResampleAttempts = 0
                     self.consecutiveReloadTimeouts = 0
                     self.reloadStallBackoffUntil = nil
                     // Retain an unresolved Follow tail error across automatic head reads until a valid
@@ -4896,14 +4932,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.pendingMarkdown = snapshot.content
                         let handedOffCompletion = readOwner.takeCompletionForHandoff()
                         if self.isWebViewLoaded {
+                            let queuedHandshake = self.pendingHandshakeReloadCompletions
+                            self.pendingHandshakeReloadCompletions.removeAll()
+                            let combinedCompletion: ((QuickLookReloadOutcome) -> Void)? = (handedOffCompletion != nil || !queuedHandshake.isEmpty) ? { outcome in
+                                handedOffCompletion?(outcome)
+                                for cb in queuedHandshake { cb(outcome) }
+                            } : nil
                             // Only hand off a suffix after comparing the actual bytes in both windows.
                             if following, !force, !moved, let previous,
                                snapshot.content.utf8.count > previous.utf8.count,
                                snapshot.content.utf8.starts(with: previous.utf8) {
                                 let added = String(decoding: snapshot.content.utf8.dropFirst(previous.utf8.count), as: UTF8.self)
-                                self.renderPendingMarkdown(appending: added, toLength: previous.utf16.count, completion: handedOffCompletion)
+                                self.renderPendingMarkdown(appending: added, toLength: previous.utf16.count, completion: combinedCompletion)
                             } else {
-                                self.renderCurrentMode(force: force, completion: handedOffCompletion)
+                                self.renderCurrentMode(force: force, completion: combinedCompletion)
                             }
                         } else if self.rendererBundleSchemeHandler == nil {
                             handedOffCompletion?(.failed)
@@ -4972,15 +5014,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         let isSameFailedRevision = (failedRevision != nil && failedRevision == failedContentRevision && failedContentOriginatedFromTail == false)
+        let isSameFailedPathError = (failedRevision == nil && lastPresentedReloadFailureSignature == signature)
         hasUnresolvedReloadContentFailure = true
         if let failedRevision {
             failedContentRevision = failedRevision
             failedContentOriginatedFromTail = false
+        } else {
+            // Path/open failure has no opened descriptor revision: clear any stale content failure
+            // revision so a replacement file appearing later is never skipped unread (Q19-01).
+            failedContentRevision = nil
+            failedContentOriginatedFromTail = false
         }
         // Grant the single automatic recovery retry only for head reads (never switching a failed
         // Follow tail read into an automatic head retry) and never replenish on an automatic retry
-        // or an already-recorded unchanged failing revision (Q15-04, Q16-01, Q16-02).
-        if !isAutomaticRecoveryRetry && (manual || !isSameFailedRevision) {
+        // or an already-recorded unchanged failing revision/path error (Q15-04, Q16-01, Q16-02, Q19-01).
+        if !isAutomaticRecoveryRetry && (manual || (!isSameFailedRevision && !isSameFailedPathError)) {
             reloadContentRecoveryRetryRemaining = 1
         }
         guard followState.failedAttempt(manual: manual, distinctFromSuppressed: isDistinctFromSuppressed) else { return }
@@ -5196,6 +5244,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var activeImageResourceGenerationForTesting: Int { activeImageResourceGeneration }
     internal var isFollowPausedForTesting: Bool { followState.paused }
     internal var isFollowLinesWaitingForTesting: Bool { followState.linesWaiting }
+    internal var windowStartByteForTesting: UInt64 { windowStartByte }
+    internal var pendingMarkdownForTesting: String? { pendingMarkdown }
+    internal var previewIsTruncatedForTesting: Bool { previewIsTruncated }
+    internal func deliverRendererReadyHandshakeForTesting() {
+        cancelHandshakeTimeout()
+        didReceiveHandshakeForCurrentLoad = true
+        isWebViewLoaded = true
+        if !followState.enabled && showsTailWindow && isFileReadInFlight {
+            return
+        }
+        let queued = pendingHandshakeReloadCompletions
+        pendingHandshakeReloadCompletions.removeAll()
+        renderCurrentMode { ok in
+            for cb in queued { cb(ok) }
+        }
+    }
     internal func simulateImageReadFailureForTesting(generation: Int) {
         localSchemeHandler?.onReadFailureWithGeneration?(generation)
     }

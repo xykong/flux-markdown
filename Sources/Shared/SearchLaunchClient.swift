@@ -41,7 +41,7 @@ enum SearchLaunchClient {
             completion(.failed)
             return
         }
-        performWithOutcome({ $0.openPrefilledFeedbackIssue(data, reply: $1) }, timeout: 8, completion: completion)
+        performWithStatusOutcome({ $0.openPrefilledFeedbackIssue(data, reply: $1) }, timeout: 8, completion: completion)
     }
     static func open(_ url: URL, completion: @escaping (Bool) -> Void) {
         openWithOutcome(url) { completion($0 == .confirmed) }

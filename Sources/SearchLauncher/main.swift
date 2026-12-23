@@ -103,11 +103,11 @@ private final class Launcher: NSObject, SearchLaunchServing {
             self.deliverFeedbackRequest(request, cleanupTransferToken: nil, reply: settle)
         }
     }
-    func openPrefilledFeedbackIssue(_ data: Data, reply: @escaping (Bool) -> Void) {
-        DirectFeedbackIssueLauncher.shared.launch(
+    func openPrefilledFeedbackIssue(_ data: Data, reply: @escaping (Int) -> Void) {
+        DirectFeedbackIssueLauncher.shared.launchWithStatus(
             requestData: data,
             opener: { url in NSWorkspace.shared.open(url) },
-            reply: reply
+            reply: { status in reply(status.rawValue) }
         )
     }
     private func deliverFeedbackRequest(_ request: IncidentFeedbackRequest, cleanupTransferToken: UUID?, reply: @escaping (Bool) -> Void) {

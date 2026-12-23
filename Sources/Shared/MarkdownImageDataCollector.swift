@@ -180,6 +180,7 @@ enum MarkdownImageDataCollector {
         includeInlinePayload: Bool = true,
         absoluteImageFolders: [URL] = [],
         readableRoots: [URL]? = nil,
+        stripLeadingFrontMatter: Bool = true,
         shouldCancel: (() -> Bool)? = nil
     ) -> AnalysisResult {
         let rawBaseDir = markdownURL.deletingLastPathComponent().standardizedFileURL
@@ -198,7 +199,11 @@ enum MarkdownImageDataCollector {
             }
         }
 
-        let scan = scanImagePathMatches(in: content, shouldCancel: shouldCancel)
+        let scan = scanImagePathMatches(
+            in: content,
+            stripLeadingFrontMatter: stripLeadingFrontMatter,
+            shouldCancel: shouldCancel
+        )
         let matches = scan.matches
 
         let budgeted = resolveAndBudget(
@@ -537,8 +542,8 @@ enum MarkdownImageDataCollector {
     /// Replaces fenced code blocks, indented code blocks, inline code spans, and HTML comments
     /// with ASCII spaces (preserving newlines and UTF-16 length) in guaranteed O(N) time so
     /// example syntax never steals image budget or triggers false unreadable-image warnings.
-    static func maskCodeAndComments(_ content: String) -> String {
-        maskCodeAndCommentsWithStats(content, shouldCancel: nil).masked
+    static func maskCodeAndComments(_ content: String, stripLeadingFrontMatter: Bool = true) -> String {
+        maskCodeAndCommentsWithStats(content, stripLeadingFrontMatter: stripLeadingFrontMatter, shouldCancel: nil).masked
     }
 
     private struct MaskResult {
@@ -597,7 +602,63 @@ enum MarkdownImageDataCollector {
         return false
     }
 
-    private static func maskCodeAndCommentsWithStats(_ content: String, shouldCancel: (() -> Bool)?) -> MaskResult {
+    /// Computes the exact UTF-16 end offset of a leading YAML front-matter block matching
+    /// `web-renderer/src/frontmatter.ts:extractFrontMatter`: opening standalone `---[ \t]*` at byte 0
+    /// followed by a line break, closed by the first subsequent standalone `---[ \t]*` line (Q19-05).
+    private static func leadingFrontMatterEndOffset(in units: [UInt16]) -> Int {
+        let count = units.count
+        let dash: UInt16 = 0x2D
+        let space: UInt16 = 0x20
+        let tab: UInt16 = 0x09
+        let lf: UInt16 = 0x0A
+        let cr: UInt16 = 0x0D
+
+        guard count >= 4, units[0] == dash, units[1] == dash, units[2] == dash else {
+            return 0
+        }
+        var pos = 3
+        while pos < count && (units[pos] == space || units[pos] == tab) {
+            pos += 1
+        }
+        guard pos < count && (units[pos] == lf || units[pos] == cr) else {
+            return 0
+        }
+        if units[pos] == cr && pos + 1 < count && units[pos + 1] == lf {
+            pos += 2
+        } else {
+            pos += 1
+        }
+
+        while pos < count {
+            var lineEnd = pos
+            while lineEnd < count && units[lineEnd] != lf && units[lineEnd] != cr {
+                lineEnd += 1
+            }
+            let nextPos: Int
+            if lineEnd < count {
+                nextPos = (units[lineEnd] == cr && lineEnd + 1 < count && units[lineEnd + 1] == lf) ? lineEnd + 2 : lineEnd + 1
+            } else {
+                nextPos = count
+            }
+            if lineEnd - pos >= 3 && units[pos] == dash && units[pos + 1] == dash && units[pos + 2] == dash {
+                var q = pos + 3
+                while q < lineEnd && (units[q] == space || units[q] == tab) {
+                    q += 1
+                }
+                if q == lineEnd {
+                    return nextPos
+                }
+            }
+            pos = nextPos
+        }
+        return 0
+    }
+
+    private static func maskCodeAndCommentsWithStats(
+        _ content: String,
+        stripLeadingFrontMatter: Bool = true,
+        shouldCancel: (() -> Bool)?
+    ) -> MaskResult {
         var units = Array(content.utf16)
         let count = units.count
         var ops = 0
@@ -781,6 +842,13 @@ enum MarkdownImageDataCollector {
         }
 
         var lineStart = 0
+        if stripLeadingFrontMatter {
+            let frontMatterEnd = leadingFrontMatterEndOffset(in: units)
+            if frontMatterEnd > 0 {
+                maskRange(0, frontMatterEnd)
+                lineStart = frontMatterEnd
+            }
+        }
         while lineStart < count {
             if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
             var lineEnd = lineStart
@@ -1309,14 +1377,14 @@ enum MarkdownImageDataCollector {
     }
 
     /// Exposed for linear-complexity regression tests.
-    static func scanImagePathMatchesForTesting(in content: String) -> ScanStats {
-        scanImagePathMatches(in: content, shouldCancel: nil)
+    static func scanImagePathMatchesForTesting(in content: String, stripLeadingFrontMatter: Bool = true) -> ScanStats {
+        scanImagePathMatches(in: content, stripLeadingFrontMatter: stripLeadingFrontMatter, shouldCancel: nil)
     }
 
     /// Exposed for `FeedbackReproduction` so reproduction material discovery uses the exact
     /// same masked CommonMark + HTML/SVG image destination stream as preview rendering (S2-15).
-    static func extractDocumentImageDestinations(in content: String, shouldCancel: (() -> Bool)? = nil) -> [String] {
-        let stats = scanImagePathMatches(in: content, shouldCancel: shouldCancel)
+    static func extractDocumentImageDestinations(in content: String, stripLeadingFrontMatter: Bool = true, shouldCancel: (() -> Bool)? = nil) -> [String] {
+        let stats = scanImagePathMatches(in: content, stripLeadingFrontMatter: stripLeadingFrontMatter, shouldCancel: shouldCancel)
         if shouldCancel?() == true { return [] }
         return Array(Set(stats.matches.map(\.path))).sorted()
     }
@@ -1923,8 +1991,16 @@ enum MarkdownImageDataCollector {
         return (definitions, consumedRanges)
     }
 
-    private static func scanImagePathMatches(in content: String, shouldCancel: (() -> Bool)?) -> ScanStats {
-        let maskResult = maskCodeAndCommentsWithStats(content, shouldCancel: shouldCancel)
+    private static func scanImagePathMatches(
+        in content: String,
+        stripLeadingFrontMatter: Bool = true,
+        shouldCancel: (() -> Bool)?
+    ) -> ScanStats {
+        let maskResult = maskCodeAndCommentsWithStats(
+            content,
+            stripLeadingFrontMatter: stripLeadingFrontMatter,
+            shouldCancel: shouldCancel
+        )
         var ops = maskResult.operations
         var pathMatches: [(location: Int, path: String)] = []
 
