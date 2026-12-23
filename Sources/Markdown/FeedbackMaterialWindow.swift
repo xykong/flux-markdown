@@ -1215,8 +1215,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     private static func primarySpillFilename(for id: UUID) -> String { "\(id.uuidString).json" }
+    private static var lastSpillFilenameMicros: UInt64 = 0
+    private static var nextSpillFilenameSeq: UInt64 = 0
     private static func secondarySpillFilename(for id: UUID) -> String { "\(id.uuidString).new-draft.json" }
-    private static func versionedSpillFilename(for id: UUID) -> String { "\(id.uuidString).draft-\(UUID().uuidString).json" }
+    private static func versionedSpillFilename(for id: UUID) -> String {
+        spillCommitLock.lock()
+        let nowMicros = UInt64(max(0, Date().timeIntervalSince1970 * 1_000_000.0))
+        if nowMicros >= lastSpillFilenameMicros {
+            lastSpillFilenameMicros = nowMicros
+        }
+        nextSpillFilenameSeq &+= 1
+        let micros = lastSpillFilenameMicros
+        let seq = nextSpillFilenameSeq
+        spillCommitLock.unlock()
+        return String(format: "%@.draft-%016llx-%08llx-%@.json", id.uuidString, micros, seq, UUID().uuidString)
+    }
 
     private static func isSpillFilename(_ filename: String, for id: UUID) -> Bool {
         let prefix = id.uuidString
