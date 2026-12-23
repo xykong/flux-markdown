@@ -506,6 +506,30 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             }
             return false;
         };
+        const hasMatchingClosingFence = (fenceLine: number, markerChar: '`' | '~', markerLen: number): boolean => {
+            for (let probe = fenceLine + 1; probe < end; probe++) {
+                if (state.sCount[probe] < state.blkIndent) continue;
+                if (state.sCount[probe] - state.blkIndent >= 4) continue;
+                const probeLine = state.src.slice(state.bMarks[probe] + state.tShift[probe], state.eMarks[probe]).trim();
+                if (!probeLine) continue;
+                if (probeLine.length >= markerLen && [...probeLine].every(ch => ch === markerChar)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const startsIndependentFencedBlock = (lineIdx: number, candidate: string, afterBlank: boolean): boolean => {
+            if (state.sCount[lineIdx] - state.blkIndent >= 4) return false;
+            const backtickMatch = /^(`{3,})[^`]*$/.exec(candidate);
+            if (backtickMatch) {
+                return true;
+            }
+            const tildeMatch = /^(~{3,})(.*)$/.exec(candidate);
+            if (tildeMatch) {
+                return afterBlank || tildeMatch[2].trim().length > 0 || hasMatchingClosingFence(lineIdx, '~', tildeMatch[1].length);
+            }
+            return false;
+        };
         let last = start;
         let payload: string;
         const afterOpenOnFirstLine = line.slice(open.length);
@@ -518,13 +542,14 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             let sawBlankLine = false;
             let crossedMarkdownHeading = false;
             for (last = start + 1; last < end; last++) {
-                const rawLineText = state.src.slice(state.bMarks[last], state.eMarks[last]);
                 const candidate = state.src.slice(state.bMarks[last] + state.tShift[last], state.eMarks[last]).trim();
                 if (!candidate) {
                     sawBlankLine = true;
                     continue;
                 }
                 if (state.sCount[last] < state.blkIndent) return false;
+                // Stop an unmatched display opener at an independent fenced code block (W19-01).
+                if (startsIndependentFencedBlock(last, candidate, sawBlankLine)) return false;
                 // Check for a new independent display opener BEFORE accepting a trailing closer so
                 // an unclosed `\[unclosed` / `$$unclosed` cannot swallow headings and a later `\[x\]` / `$$x$$` (W9-03).
                 if (startsNewIndependentOpener(candidate)) return false;

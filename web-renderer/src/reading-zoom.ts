@@ -143,6 +143,7 @@ type DiagramTarget = NonNullable<ReturnType<typeof diagramZoomAt>>;
 interface PinchSession {
     id: number;
     diagram?: DiagramTarget;
+    blocked?: boolean;
     factor: number;
     base: number;
     x: number;
@@ -152,21 +153,54 @@ interface PinchSession {
 }
 let pinch: PinchSession | undefined;
 
-function preparePinch(base: number, delta: number, point: ZoomPoint): { level: number | null; apply: () => void } {
+export interface GestureZoomOptions {
+    /** Restrict gestures to an active Diagram Focus drawing only (block document zoom — W19-05). */
+    diagramOnly?: boolean;
+}
+
+export function clearPinchSession(): void {
+    pinch = undefined;
+}
+
+function focusedDiagramZoomAt(point: { x: number; y: number }): DiagramTarget | undefined {
+    const diagram = diagramZoomAt(point);
+    if (!diagram) return undefined;
+    return diagram.host.closest('body > section#diagram-focus[role="dialog"]') ? diagram : undefined;
+}
+
+function preparePinch(
+    base: number,
+    delta: number,
+    point: ZoomPoint,
+    options?: GestureZoomOptions
+): { level: number | null; blocked?: boolean; apply: () => void } {
     const gestureId = point.gesture ?? -1;
     const effectiveBase = Number.isFinite(base) && base > 0 ? base : appliedZoomLevel;
-    if (!pinch || pinch.id !== gestureId || (pinch.diagram && !pinch.diagram.host.isConnected)) {
-        const diagram = diagramZoomAt(point);
-        const rect = diagram && readingRect(diagram.drawing);
-        pinch = {
-            id: gestureId, diagram, base: effectiveBase, factor: diagram?.controls.factor ?? 1,
-            x: point.x, y: point.y,
-            fractionX: rect ? (point.x - rect.left) / rect.width : 0,
-            fractionY: rect ? (point.y - rect.top) / rect.height : 0
-        };
+    const diagramOnly = options?.diagramOnly === true;
+    const staleDocumentPinch = diagramOnly && pinch && !pinch.blocked && !pinch.diagram;
+    const staleDetachedDiagram = !!(pinch?.diagram && (!pinch.diagram.host.isConnected || (diagramOnly && !pinch.diagram.host.closest('body > section#diagram-focus[role="dialog"]'))));
+    if (!pinch || pinch.id !== gestureId || staleDocumentPinch || staleDetachedDiagram) {
+        const diagram = diagramOnly ? focusedDiagramZoomAt(point) : diagramZoomAt(point);
+        if (diagramOnly && !diagram) {
+            pinch = {
+                id: gestureId, blocked: true, base: effectiveBase, factor: 1,
+                x: point.x, y: point.y, fractionX: 0, fractionY: 0,
+            };
+        } else {
+            const rect = diagram && readingRect(diagram.drawing);
+            pinch = {
+                id: gestureId, diagram, base: effectiveBase, factor: diagram?.controls.factor ?? 1,
+                x: point.x, y: point.y,
+                fractionX: rect ? (point.x - rect.left) / rect.width : 0,
+                fractionY: rect ? (point.y - rect.top) / rect.height : 0
+            };
+        }
     }
     const session: PinchSession = pinch;
     if (point.finished) pinch = undefined;
+    if (session.blocked) {
+        return { level: null, blocked: true, apply: () => {} };
+    }
     const ratio = Math.max(0.01, 1 + delta);
     const level = session.diagram ? null : Math.max(0.5, Math.min(3, session.base * ratio));
     return {
@@ -186,15 +220,17 @@ function preparePinch(base: number, delta: number, point: ZoomPoint): { level: n
     };
 }
 
-export function applyPinchZoom(base: number, delta: number, point: ZoomPoint): number | null {
-    const next = preparePinch(base, delta, point);
+export function applyPinchZoom(base: number, delta: number, point: ZoomPoint, options?: GestureZoomOptions): number | null {
+    const next = preparePinch(base, delta, point, options);
+    if (next.blocked) return null;
     pending = undefined;
     next.apply();
     return next.level;
 }
 
-export function requestPinchZoom(base: number, delta: number, point: ZoomPoint): number | null {
-    const next = preparePinch(base, delta, point);
+export function requestPinchZoom(base: number, delta: number, point: ZoomPoint, options?: GestureZoomOptions): number | null {
+    const next = preparePinch(base, delta, point, options);
+    if (next.blocked) return null;
     // Advance manual zoom revision at enqueue time for document-targeting pinches so a completing
     // same-document render preserves the pending pinch frame instead of snapping back (W17-09).
     if (next.level !== null) {
@@ -207,7 +243,15 @@ export function requestPinchZoom(base: number, delta: number, point: ZoomPoint):
 }
 
 /** Smart magnify uses the same default as the diagram's percentage button. */
-export function resetZoomAt(point: ZoomPoint): number | null {
+export function resetZoomAt(point: ZoomPoint, options?: GestureZoomOptions): number | null {
+    if (options?.diagramOnly) {
+        pinch = undefined;
+        const diagram = focusedDiagramZoomAt(point);
+        if (!diagram) return null;
+        preparePinch(1, 1 / diagram.controls.factor - 1,
+            { ...point, gesture: -1, finished: true }, options).apply();
+        return null;
+    }
     // Cancelling a queued body zoom also reverts pendingZoomLevel back to committed appliedZoomLevel (W5-18).
     pending = undefined;
     pinch = undefined;

@@ -395,34 +395,87 @@ function buildCleanPreviewClone(
         let pictureGroupIndex = 0;
         const nextToken = () => `${tokenPrefix}${slotIndex++}__`;
 
+        const matchesSelectedURL = (candidateURL: string, selectedURL: string): boolean => {
+            if (!selectedURL) return false;
+            if (candidateURL === selectedURL) return true;
+            try {
+                return new URL(candidateURL, window.location.href).href === selectedURL;
+            } catch {
+                return false;
+            }
+        };
+
+        const SUPPORTED_PICTURE_SOURCE_TYPES = new Set([
+            'image/png', 'image/jpeg', 'image/jpg', 'image/gif', 'image/webp',
+            'image/svg+xml', 'image/avif', 'image/apng', 'image/bmp',
+            'image/x-icon', 'image/vnd.microsoft.icon',
+        ]);
+
+        const isUsablePictureSource = (source: HTMLSourceElement, selectedURL: string): boolean => {
+            const ss = (source.getAttribute('srcset') || '').trim();
+            if (!ss) return false;
+            const parsed = parseSrcset(ss);
+            if (parsed.length === 0) return false;
+            if (selectedURL && parsed.some(c => matchesSelectedURL(c.url, selectedURL))) {
+                return true;
+            }
+            const rawType = (source.getAttribute('type') || '').trim().split(';')[0].trim().toLowerCase();
+            if (rawType && !SUPPORTED_PICTURE_SOURCE_TYPES.has(rawType)) {
+                return false;
+            }
+            const rawMedia = (source.getAttribute('media') || '').trim();
+            if (rawMedia) {
+                if (typeof window.matchMedia !== 'function') return false;
+                try {
+                    if (!window.matchMedia(rawMedia).matches) return false;
+                } catch {
+                    return false;
+                }
+            }
+            return true;
+        };
+
         // Model responsive `<picture>` AND standalone `<img srcset="...">` alternatives as one group
         // carrying the live image's selected `currentSrc` so an unavailable unused fallback never
-        // blocks a loaded responsive image AND a responsive image whose local candidates all disappear
-        // still fails export cleanly (W14-05, W16-02).
-        const responsiveGroupByEl = new WeakMap<Element, { id: string; selectedURL: string; hasNonLocalFallback: boolean }>();
+        // blocks a loaded responsive image AND a responsive image whose only usable local candidate
+        // disappears fails export cleanly even when an inactive `<source media="...">` exists (W14-05, W16-02, W19-03).
+        const responsiveGroupByEl = new WeakMap<Element, { id: string; selectedURL: string; hasNonLocalFallback: boolean; usableSources?: WeakSet<HTMLSourceElement> }>();
         clone.querySelectorAll<HTMLPictureElement>('picture').forEach(picture => {
             const img = Array.from(picture.children).find((c): c is HTMLImageElement => c.tagName === 'IMG') ?? picture.querySelector('img');
             if (!img) return;
             const origImg = origins.get(img);
             const selectedURL = origImg instanceof HTMLImageElement ? (origImg.currentSrc || '').trim() : '';
-            let hasNonLocalFallback = false;
+            const sourceChildren = Array.from(picture.children).filter((c): c is HTMLSourceElement => c.tagName === 'SOURCE');
+            const selectedMatchesAnySource = !!selectedURL && sourceChildren.some(child => {
+                const ss = (child.getAttribute('srcset') || '').trim();
+                return !!ss && parseSrcset(ss).some(c => matchesSelectedURL(c.url, selectedURL));
+            });
             const imgAttrSrc = (img.getAttribute('src') || '').trim();
+            const imgAttrSrcset = (img.getAttribute('srcset') || '').trim();
+            const selectedMatchesImg = !!selectedURL && (
+                (!!imgAttrSrc && matchesSelectedURL(imgAttrSrc, selectedURL)) ||
+                (!!imgAttrSrcset && parseSrcset(imgAttrSrcset).some(c => matchesSelectedURL(c.url, selectedURL)))
+            );
+            const browserRejectedAllSources = selectedMatchesImg && !selectedMatchesAnySource;
+
+            const usableSources = new WeakSet<HTMLSourceElement>();
+            let hasNonLocalFallback = false;
             if (imgAttrSrc && (imgAttrSrc.startsWith('data:') || !isLocalExportURL(imgAttrSrc))) {
                 hasNonLocalFallback = true;
             }
-            const imgAttrSrcset = (img.getAttribute('srcset') || '').trim();
             if (!hasNonLocalFallback && imgAttrSrcset) {
                 if (parseSrcset(imgAttrSrcset).some(c => c.url.startsWith('data:') || !isLocalExportURL(c.url))) {
                     hasNonLocalFallback = true;
                 }
             }
-            if (!hasNonLocalFallback) {
-                for (const child of Array.from(picture.children)) {
-                    if (child.tagName !== 'SOURCE') continue;
+            for (const child of sourceChildren) {
+                if (browserRejectedAllSources) continue;
+                if (!isUsablePictureSource(child, selectedURL)) continue;
+                usableSources.add(child);
+                if (!hasNonLocalFallback) {
                     const ss = (child.getAttribute('srcset') || '').trim();
                     if (ss && parseSrcset(ss).some(c => c.url.startsWith('data:') || !isLocalExportURL(c.url))) {
                         hasNonLocalFallback = true;
-                        break;
                     }
                 }
             }
@@ -430,6 +483,7 @@ function buildCleanPreviewClone(
                 id: `pic-${pictureGroupIndex++}`,
                 selectedURL,
                 hasNonLocalFallback,
+                usableSources,
             });
         });
 
@@ -456,16 +510,6 @@ function buildCleanPreviewClone(
             });
         });
 
-        const matchesSelectedURL = (candidateURL: string, selectedURL: string): boolean => {
-            if (!selectedURL) return false;
-            if (candidateURL === selectedURL) return true;
-            try {
-                return new URL(candidateURL, window.location.href).href === selectedURL;
-            } catch {
-                return false;
-            }
-        };
-
         clone.querySelectorAll<HTMLSourceElement | HTMLImageElement>('source[srcset], img[srcset]').forEach(el => {
             const rawSrcset = el.getAttribute('srcset');
             if (!rawSrcset) return;
@@ -487,11 +531,12 @@ function buildCleanPreviewClone(
             if (!candidates.some(c => c.isLocal)) return;
             const token = nextToken();
             if (group) {
+                const isInactiveSource = el.tagName === 'SOURCE' && group.usableSources !== undefined && !group.usableSources.has(el as HTMLSourceElement);
                 slots.push({
                     token,
                     attribute: 'srcset',
                     required: false,
-                    groupId: group.hasNonLocalFallback ? undefined : group.id,
+                    groupId: (group.hasNonLocalFallback || isInactiveSource) ? undefined : group.id,
                     candidates,
                 });
             } else {

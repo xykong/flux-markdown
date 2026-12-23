@@ -1,6 +1,6 @@
 import { diagramForHost } from './diagram-zoom-controls';
 import { createStandaloneIncidentFeedbackControls, feedbackGeneration, validateFeedbackSourceRange, type ErrorKind } from './error-feedback';
-import { markRendererOwned } from './renderer-owned';
+import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramFragment } from './safe-html';
 import { resolveSVGExportDimensions } from './svg-image-layout';
@@ -234,9 +234,18 @@ function applySVGViewFragment(svg: SVGSVGElement, rawFragment: string): boolean 
     return true;
 }
 
+/** Returns true when `host` contains a renderer-owned formula failure (e.g. Mermaid KaTeX error — W19-07). */
+export function hostHasOwnedFormulaFailure(host: Element): boolean {
+    for (const node of Array.from(host.querySelectorAll('.katex-error, .math-error, .flux-math-error'))) {
+        if (isRendererOwned(node, 'error-node')) return true;
+    }
+    return false;
+}
+
 export function canExportDiagramHost(host: Element): boolean {
     const entry = diagramForHost(host);
     if (!entry) return false;
+    if (hostHasOwnedFormulaFailure(host)) return false;
     if (entry.drawing instanceof SVGSVGElement) {
         return resolveSVGExportDimensions(entry.drawing) !== null;
     }
@@ -257,6 +266,7 @@ const SEARCH_HIGHLIGHT_CLASSES = ['svg-search-highlight', 'search-highlight', 's
 export function diagramSVG(host: Element): string {
     const entry = diagramForHost(host);
     if (!entry) throw new Error('diagram unavailable');
+    if (hostHasOwnedFormulaFailure(host)) throw new Error('diagram contains formula error');
     let svg: SVGSVGElement;
     if (entry.drawing instanceof SVGSVGElement) {
         // Temporarily remove renderer-owned search highlight classes from the live SVG while
@@ -283,9 +293,14 @@ export function diagramSVG(host: Element): string {
                 el.classList.add(...removed);
             }
         }
-        // Unwrap any <mark class="search-highlight"> inside foreignObject clones without touching live DOM.
+        // Unwrap any <mark class="search-highlight"> inside foreignObject clones without touching live DOM,
+        // and strip any renderer-owned feedback chrome as defense-in-depth (W19-07).
         svg.querySelectorAll('mark.search-highlight, mark.search-highlight-active').forEach(mark => {
             mark.replaceWith(...Array.from(mark.childNodes));
+        });
+        svg.querySelectorAll('.error-feedback-controls').forEach(ctrl => ctrl.remove());
+        svg.querySelectorAll('.error-feedback-region').forEach(region => {
+            region.replaceWith(...Array.from(region.childNodes));
         });
     } else {
         const rawSource = (entry.drawing as HTMLImageElement).currentSrc || (entry.drawing as HTMLImageElement).src || (entry.drawing as HTMLImageElement).getAttribute('src') || '';

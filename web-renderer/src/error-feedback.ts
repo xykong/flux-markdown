@@ -594,13 +594,24 @@ function isErrorStillActive(element: Element, kind: ErrorKind, requireOwned: boo
 
 /**
  * Finds the outermost ancestor that must stay intact around `element`:
+ * - Never mount feedback controls inside an `<svg>` (e.g. Mermaid `<foreignObject>` formula errors),
+ *   so live recovery buttons stay outside the drawing and never contaminate exported SVGs (W19-07).
  * - Never detach an `<img>` from its `<picture>` parent (avoids WHATWG source-selection reload loop).
  * - Never insert feedback buttons inside an `<a>` link (prevents activating feedback from navigating the link).
  */
 function safeAnchorTarget(element: Element, root: HTMLElement): Element {
     let target: Element = element;
-    if (element.tagName === 'IMG') {
-        const picture = element.closest('picture');
+    const enclosingSvg = element.closest('svg');
+    if (enclosingSvg && root.contains(enclosingSvg)) {
+        const diagramHost = enclosingSvg.closest('.mermaid, .svg-image-diagram');
+        if (diagramHost && root.contains(diagramHost) && diagramHost !== root) {
+            target = diagramHost;
+        } else {
+            target = enclosingSvg;
+        }
+    }
+    if (target.tagName === 'IMG') {
+        const picture = target.closest('picture');
         if (picture && root.contains(picture) && picture !== root) {
             target = picture;
         }

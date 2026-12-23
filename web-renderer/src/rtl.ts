@@ -31,9 +31,16 @@ function extractVisibleTextFromHtmlSnippet(html: string): string {
                 return;
             }
             if (node.nodeType === Node.ELEMENT_NODE) {
-                const tag = (node as Element).tagName.toLowerCase();
+                const el = node as Element;
+                const tag = el.tagName.toLowerCase();
                 if (NON_PROSE_HTML_TAGS.has(tag)) return;
-                for (const child of Array.from(node.childNodes)) walk(child);
+                // Count raw HTML <img alt="..."> identically to Markdown ![alt] and mounted DOM (W19-08).
+                if (tag === 'img') {
+                    const alt = el.getAttribute('alt');
+                    if (alt) parts.push(alt);
+                    return;
+                }
+                for (const child of Array.from(el.childNodes)) walk(child);
             }
         };
         for (const child of Array.from(tpl.content.childNodes)) walk(child);
@@ -68,10 +75,14 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
                     break;
                 case 'html_inline': {
                     const raw = String(child.content || '').trim();
-                    const openMatch = /^<\s*(code|pre|script|style|svg|math)\b[^>]*>$/i.exec(raw);
-                    const closeMatch = /^<\s*\/\s*(code|pre|script|style|svg|math)\s*>$/i.exec(raw);
+                    const openMatch = /^<\s*(code|pre|script|style|svg|math|noscript|template)\b[^>]*>$/i.exec(raw);
+                    const closeMatch = /^<\s*\/\s*(code|pre|script|style|svg|math|noscript|template)\s*>$/i.exec(raw);
                     if (openMatch && !/\/\s*>$/.test(raw)) suppressedTagDepth++;
                     else if (closeMatch && suppressedTagDepth > 0) suppressedTagDepth--;
+                    else if (suppressedTagDepth === 0 && /^<\s*img\b/i.test(raw)) {
+                        const visible = extractVisibleTextFromHtmlSnippet(raw);
+                        if (visible.trim()) parts.push(visible);
+                    }
                     break;
                 }
                 case 'code_inline':
@@ -106,7 +117,7 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
  */
 export function extractVisibleProseFromElement(root: Element): string {
     const parts: string[] = [];
-    const skipSelector = 'pre, code, script, style, noscript, svg, math, .flux-math, .flux-math-source, .mermaid, .vega-diagram, .graphviz-diagram, .typst-math-block, .typst-placeholder, .yaml-frontmatter, .front-matter-card, .markdown-alert-title, .diagram-tools, .mermaid-tools, .block-copy-tools, .selection-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, [data-flux-owned]';
+    const skipSelector = 'pre, code, script, style, noscript, template, svg, math, .flux-math, .flux-math-source, .mermaid, .vega-diagram, .graphviz-diagram, .typst-math-block, .typst-placeholder, .yaml-frontmatter, .front-matter-card, .markdown-alert-title, .diagram-tools, .mermaid-tools, .block-copy-tools, .selection-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, [data-flux-owned]';
     const isExcludedAncestor = (el: Element | null): boolean => {
         let cur: Element | null = el;
         while (cur && cur !== root) {

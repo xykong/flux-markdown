@@ -71,13 +71,41 @@ test('export and print wait for the whole window', async () => {
 });
 
 test('a newer render cancels the remaining slices', async () => {
-    const older = window.renderMarkdown(stream(), options);
-    await new Promise(resolve => setTimeout(resolve, 0));
-    await window.renderMarkdown('# Newer\n', {...options, documentGeneration: 'newer'});
-    await older;
-    await new Promise(resolve => setTimeout(resolve, 20));
-    expect(root().textContent).toContain('Newer');
-    expect(root().textContent).not.toContain('Turn 1 ');
+    const origSetTimeout = globalThis.setTimeout;
+    const heldOldContinuations: Array<() => void> = [];
+    let holdOldSlices = true;
+    const timeoutSpy = jest.spyOn(globalThis, 'setTimeout').mockImplementation(((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+        if (holdOldSlices && (delay ?? 0) === 0 && root().querySelector('[data-source-line]') !== null && typeof fn === 'function') {
+            heldOldContinuations.push(() => fn(...args));
+            return 0 as unknown as ReturnType<typeof setTimeout>;
+        }
+        return origSetTimeout(fn, delay, ...args);
+    }) as typeof setTimeout);
+
+    try {
+        const first = firstCommit();
+        const older = window.renderMarkdown(stream(), options);
+        const committed = await first;
+        expect(committed.join('')).toContain('Session');
+        expect(committed.join('')).not.toContain('FINAL-MARKER');
+        expect(heldOldContinuations.length).toBeGreaterThan(0);
+
+        holdOldSlices = false;
+        await window.renderMarkdown('# Newer\n', {...options, documentGeneration: 'newer'});
+        while (heldOldContinuations.length > 0) {
+            heldOldContinuations.shift()!();
+            await Promise.resolve();
+        }
+        await older;
+        await new Promise(resolve => origSetTimeout(resolve, 20));
+
+        expect(Array.from(root().children).map(el => el.tagName)).toEqual(['H1']);
+        expect(root().textContent?.trim()).toBe('Newer');
+        expect(root().textContent).not.toContain('FINAL-MARKER');
+        expect(root().textContent).not.toContain('Turn 1');
+    } finally {
+        timeoutSpy.mockRestore();
+    }
 });
 
 test('contents and copy controls cover the whole window', async () => {

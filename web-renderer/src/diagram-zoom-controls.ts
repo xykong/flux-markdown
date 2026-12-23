@@ -2,21 +2,23 @@ import { showZoomFeedback, workflowButton, workflowLabels } from './reading-work
 import { markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage } from './renderer-strings';
 
-const labels: Record<string, [string, string, string, string]> = {
-    en: ['Zoom out diagram', 'Reset diagram zoom', 'Zoom in diagram', 'Export is unavailable for external SVG images'],
-    zh: ['缩小图表', '还原图表缩放', '放大图表', '外部 SVG 图片暂不支持直接复制或保存'],
-    de: ['Diagramm verkleinern', 'Diagrammzoom zurücksetzen', 'Diagramm vergrößern', 'Export ist für externe SVG-Bilder nicht verfügbar'],
-    fr: ['Réduire le diagramme', 'Réinitialiser le zoom du diagramme', 'Agrandir le diagramme', 'L’exportation n’est pas disponible pour les images SVG externes'],
-    es: ['Alejar diagrama', 'Restablecer zoom del diagrama', 'Acercar diagrama', 'La exportación no está disponible para imágenes SVG externas'],
-    ar: ['تصغير المخطط', 'إعادة تعيين تكبير المخطط', 'تكبير المخطط', 'التصدير غير متاح لصور SVG الخارجية'],
+const labels: Record<string, [string, string, string, string, string]> = {
+    en: ['Zoom out diagram', 'Reset diagram zoom', 'Zoom in diagram', 'Export is unavailable for external SVG images', 'Export is unavailable while this diagram contains a formula error'],
+    zh: ['缩小图表', '还原图表缩放', '放大图表', '外部 SVG 图片暂不支持直接复制或保存', '图表包含公式错误，暂不支持导出'],
+    de: ['Diagramm verkleinern', 'Diagrammzoom zurücksetzen', 'Diagramm vergrößern', 'Export ist für externe SVG-Bilder nicht verfügbar', 'Export ist nicht verfügbar, solange dieses Diagramm einen Formelfehler enthält'],
+    fr: ['Réduire le diagramme', 'Réinitialiser le zoom du diagramme', 'Agrandir le diagramme', 'L’exportation n’est pas disponible pour les images SVG externes', 'L’exportation n’est pas disponible tant que ce diagramme contient une erreur de formule'],
+    es: ['Alejar diagrama', 'Restablecer zoom del diagrama', 'Acercar diagrama', 'La exportación no está disponible para imágenes SVG externas', 'La exportación no está disponible mientras este diagrama contenga un error de fórmula'],
+    ar: ['تصغير المخطط', 'إعادة تعيين تكبير المخطط', 'تكبير المخطط', 'التصدير غير متاح لصور SVG الخارجية', 'التصدير غير متاح ما دام هذا المخطط يحتوي على خطأ في الصيغة'],
 };
+
+export type DiagramExportUnavailableReason = 'external-svg' | 'formula-error';
 
 /** Shared interaction, bounds and labels for rendered and referenced diagrams. */
 export function createDiagramZoomControls(className: string, changed: () => void) {
     const strings = labels[currentRendererLanguage()] || labels.en;
     const element = document.createElement('span'); element.className = `diagram-tools ${className}`;
     markRendererOwned(element, 'ui-control');
-    let factor = 1, ready = true, exportAvailable = true, disposed = false;
+    let factor = 1, ready = true, exportAvailable = true, unavailableReason: DiagramExportUnavailableReason = 'external-svg', disposed = false;
     const minimum = Math.pow(1.25, -8), maximum = Math.pow(1.25, 8);
     const buttons = strings.slice(0, 3).map((label, index) => {
         const button = document.createElement('button'); button.type = 'button';
@@ -27,7 +29,7 @@ export function createDiagramZoomControls(className: string, changed: () => void
     const exportButtons: HTMLButtonElement[] = [];
     const currentMinimum = () => element.closest('body > section#diagram-focus[role="dialog"]') ? 0.001 : minimum;
     function updateExportButtons(): void {
-        const unavailableHint = strings[3];
+        const unavailableHint = unavailableReason === 'formula-error' ? strings[4] : strings[3];
         for (const button of exportButtons) {
             button.disabled = !exportAvailable;
             if (!exportAvailable) {
@@ -62,7 +64,11 @@ export function createDiagramZoomControls(className: string, changed: () => void
         get factor(): number { return factor; },
         setFactor,
         setReady(value: boolean): void { ready = value; update(); },
-        setExportAvailable(value: boolean): void { exportAvailable = value; updateExportButtons(); },
+        setExportAvailable(value: boolean, reason: DiagramExportUnavailableReason = 'external-svg'): void {
+            exportAvailable = value;
+            if (!value) unavailableReason = reason;
+            updateExportButtons();
+        },
         registerExportButton(button: HTMLButtonElement): void {
             if (!exportButtons.includes(button)) exportButtons.push(button);
             updateExportButtons();

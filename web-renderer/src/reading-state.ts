@@ -18,6 +18,7 @@ let resyncing=false;
 let rendering=false;
 let renderAnchor: ReadingState | undefined;
 let renderAnchorZoomRev: number | undefined;
+let renderAnchorHadQueuedZoom = false;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let nativeHistory=false;
 let readingEpoch = 0;
@@ -121,7 +122,10 @@ export function captureReadingState(): ReadingState {
     const lineNode=target?.hasAttribute('data-source-line') ? target : target?.querySelector<HTMLElement>(':scope > [data-source-line]');
     const parsedLine=Number(lineNode?.getAttribute('data-source-line') || '');
     const sourceLine=Number.isInteger(parsedLine) && parsedLine>0 ? parsedLine : undefined;
-    const state: ReadingState={id:target?.id || '',hash:target?fingerprint(target):'',index:Math.max(0,list.indexOf(target)),top:(target && readingRect(target).top) || 0,scrollY:window.scrollY,zoom:parseFloat(root?.style.getPropertyValue('zoom') || '') || getCurrentReadingZoom(),mode:isSource?'source':'preview'};
+    const capturedZoom = hasQueuedDocumentZoom()
+        ? getCurrentReadingZoom()
+        : (parseFloat(root?.style.getPropertyValue('zoom') || '') || getCurrentReadingZoom());
+    const state: ReadingState={id:target?.id || '',hash:target?fingerprint(target):'',index:Math.max(0,list.indexOf(target)),top:(target && readingRect(target).top) || 0,scrollY:window.scrollY,zoom:capturedZoom,mode:isSource?'source':'preview'};
     if(sourceLine!==undefined)state.sourceLine=sourceLine;
     return state;
 }
@@ -353,10 +357,12 @@ export function beginReadingRender(
         cancelPendingReadingZoom();
         renderAnchor = undefined;
         renderAnchorZoomRev = undefined;
+        renderAnchorHadQueuedZoom = false;
     }
     else if (!rendering && !options?.preserveScroll && blocks().length) {
         renderAnchor = captureReadingState();
         renderAnchorZoomRev = getReadingZoomRevision();
+        renderAnchorHadQueuedZoom = hasQueuedDocumentZoom();
     }
     if (!sameLocalDoc) {
         history = []; cursor = -1;
@@ -380,6 +386,7 @@ export function resetReadingHistory(): void {
     cursor = -1;
     renderAnchor = undefined;
     renderAnchorZoomRev = undefined;
+    renderAnchorHadQueuedZoom = false;
     rendering = false;
     if (!nativeHistory) updateNavigation();
 }
@@ -388,17 +395,19 @@ export function abortReadingRender(): void {
 }
 export function finishReadingRender(saved?: ReadingState, preserved?: ReadingState, initialZoom?: number): void {
     const capturedZoomRev = renderAnchorZoomRev;
-    rendering=false;renderAnchor=undefined;renderAnchorZoomRev=undefined;
-    // If the user changed zoom (directly or via a queued zoom frame) while a same-document reload
-    // was deferred, keep the newer manual zoom instead of reverting to the pre-reload snapshot (W16-09).
+    const hadQueuedZoom = renderAnchorHadQueuedZoom;
+    rendering=false;renderAnchor=undefined;renderAnchorZoomRev=undefined;renderAnchorHadQueuedZoom=false;
+    // Preserve either a zoom queued right before refresh (W19-04) or a zoom changed while the
+    // same-document reload was in progress (W16-09) instead of reverting to the pre-frame CSS zoom.
     const zoomChangedDuringRender = preserved !== undefined
         && capturedZoomRev !== undefined
         && getReadingZoomRevision() !== capturedZoomRev;
+    const preserveQueuedZoom = preserved !== undefined && (zoomChangedDuringRender || hadQueuedZoom);
     const nextState = preserved
-        ? (zoomChangedDuringRender ? { ...preserved, zoom: getCurrentReadingZoom() } : preserved)
+        ? (preserveQueuedZoom ? { ...preserved, zoom: getCurrentReadingZoom() } : preserved)
         : saved;
     if(nextState) {
-        restoreReadingState(nextState, { preserveQueuedZoom: zoomChangedDuringRender });
+        restoreReadingState(nextState, { preserveQueuedZoom });
     } else if (typeof initialZoom === 'number' && Number.isFinite(initialZoom)) {
         // Apply host's initial global zoom preference on first open WITHOUT interactive center-screen
         // anchor scrolling so fresh documents always open at the top (H14-11, W15-18).

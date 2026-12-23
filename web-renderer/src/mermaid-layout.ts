@@ -1,4 +1,5 @@
 import { createDiagramZoomControls, registerDiagramZoom } from './diagram-zoom-controls';
+import { hostHasOwnedFormulaFailure } from './diagram-actions';
 /** Diagram sizing uses SVG user units, never the engine's width="100%" default. */
 export function diagramScale(width: number, available: number, bodyFont: number, labelFont: number): number {
     return Math.min(1, bodyFont / labelFont, available > 0 ? available / width : 1);
@@ -50,6 +51,7 @@ export function rebindMermaidSVG(
         entry.width = measured.width;
         entry.font = measured.font;
     }
+    entry.controls.setExportAvailable(!hostHasOwnedFormulaFailure(host), 'formula-error');
     if (!options?.deferLayout) {
         entry.relayout();
     }
@@ -113,6 +115,7 @@ export function installMermaidLayout(root: HTMLElement): () => void {
         const controls = createDiagramZoomControls('mermaid-tools', layout);
         host.prepend(controls.element);
         registerDiagramZoom(host, controls);
+        controls.setExportAvailable(!hostHasOwnedFormulaFailure(host), 'formula-error');
         const entry: MermaidEntry = { host, svg, viewport, controls, width: measured.width, font: measured.font, relayout: layout };
         entries.push(entry);
         activeEntriesByHost.set(host, entry);

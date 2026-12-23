@@ -41,9 +41,10 @@ import {
     saveReadingState,
     resetReadingHistory,
 } from './reading-state';
-import { closeDiagramFocus, diagramFocusRevision, isDiagramFocusOpen, stepFocusedDiagram, scrollReadingSurface, suspendDiagramFocusForPrint } from './diagram-focus';
+import { closeDiagramFocus, diagramFocusRevision, focusedDiagramHostForRoot, isDiagramFocusOpen, stepFocusedDiagram, scrollReadingSurface, suspendDiagramFocusForPrint } from './diagram-focus';
 import {
     cancelPendingReadingZoom,
+    clearPinchSession,
     getCurrentReadingZoom,
     setReadingZoom,
     requestReadingZoom,
@@ -909,7 +910,9 @@ function buildMd(enableTypst = true, typstSources?: Map<string, string>): Markdo
                 // explicit anchors (W18-06). Never fall back to regex when DOM parsing succeeded with 0 IDs.
                 const sanitized = sanitizeDocumentFragment(html);
                 sanitized.querySelectorAll('[id]').forEach(el => {
-                    if (el.closest('script, style, pre, code')) return;
+                    // Reserve live ID-bearing elements surviving DOMPurify (including `<pre id>` / `<code id>`),
+                    // while ignoring non-rendering containers; escaped text inside code is a Text node (W19-11).
+                    if (el.closest('script, style')) return;
                     const v = (el.getAttribute('id') || '').trim();
                     if (v) found.push(v);
                 });
@@ -1309,16 +1312,24 @@ export function computeImageSignature(options: RenderOptions): string {
 }
 
 function rootHasSchemeImages(root: HTMLElement): boolean {
-    const imgs = root.querySelectorAll('img[src], img[srcset], source[srcset], svg image');
-    for (const el of Array.from(imgs)) {
-        const src = el.getAttribute('src') || '';
-        if (/^local-md:/i.test(src)) return true;
-        const srcset = el.getAttribute('srcset') || '';
-        if (srcset && parseSrcset(srcset).some(c => /^local-md:/i.test(c.url))) return true;
-        const href = el.getAttribute('href') || '';
-        if (/^local-md:/i.test(href)) return true;
-        const xlinkHref = el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '';
-        if (/^local-md:/i.test(xlinkHref)) return true;
+    const containers: Element[] = [root];
+    // Include an active Diagram Focus host moved out of `root` during a delayed render (W19-06).
+    const focusedHost = focusedDiagramHostForRoot(root);
+    if (focusedHost && !root.contains(focusedHost)) {
+        containers.push(focusedHost);
+    }
+    for (const container of containers) {
+        const imgs = container.querySelectorAll('img[src], img[srcset], source[srcset], svg image');
+        for (const el of Array.from(imgs)) {
+            const src = el.getAttribute('src') || '';
+            if (/^local-md:/i.test(src)) return true;
+            const srcset = el.getAttribute('srcset') || '';
+            if (srcset && parseSrcset(srcset).some(c => /^local-md:/i.test(c.url))) return true;
+            const href = el.getAttribute('href') || '';
+            if (/^local-md:/i.test(href)) return true;
+            const xlinkHref = el.getAttributeNS('http://www.w3.org/1999/xlink', 'href') || '';
+            if (/^local-md:/i.test(xlinkHref)) return true;
+        }
     }
     return false;
 }
@@ -2655,9 +2666,27 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
 
         // Reconcile suppressed heading aliases against actually surviving IDs after full-document
         // sanitization (e.g. if a split tag like `<form>` caused an inner explicit `id` to be stripped) (W18-06).
+        // For incremental Follow updates, also include surviving IDs from the retained DOM prefix (W19-02).
         const suppressedSlugs = (environment as { suppressedHeadingSlugs?: Map<string, string> }).suppressedHeadingSlugs;
         if (!batches.length && suppressedSlugs && suppressedSlugs.size > 0) {
             const survivingIds = new Set<string>();
+            if (previous) {
+                const cut = blockElement(outputDiv, previous.restart.line + 1, true);
+                if (cut) {
+                    outputDiv.querySelectorAll<HTMLElement>('[id]').forEach(el => {
+                        if (el.id && el !== cut && !cut.contains(el) && (el.compareDocumentPosition(cut) & Node.DOCUMENT_POSITION_FOLLOWING)) {
+                            survivingIds.add(el.id);
+                        }
+                    });
+                } else {
+                    for (const h of previous.headings) {
+                        if (h.line < restartLine! && h.id) survivingIds.add(h.id);
+                    }
+                    for (const e of previous.explicitIds || []) {
+                        if (e.line < restartLine! && e.id) survivingIds.add(e.id);
+                    }
+                }
+            }
             documentFragment.querySelectorAll<HTMLElement>('[id]').forEach(el => {
                 if (el.id) survivingIds.add(el.id);
             });
@@ -3271,6 +3300,7 @@ async function renderMarkdownImpl(text: string, options: RenderOptions = {}, pre
         clearAuxiliaryUIOnFailure(outputDiv);
         const labels = rendererLabels();
         outputDiv.innerHTML = `<div class="render-error"><h3>${escapeHtml(labels.renderingError)}</h3><p class="render-error-guidance">${escapeHtml(labels.renderingErrorGuidance)}</p><details class="render-error-details"><summary>${escapeHtml(labels.technicalDetails)}</summary><pre>${escapeHtml(String(e))}</pre></details></div>`;
+        pruneDisconnectedDiffMarks(outputDiv);
         const errNode = outputDiv.querySelector('.render-error');
         if (errNode) markRendererOwned(errNode, 'error-node');
         publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
@@ -3464,6 +3494,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             clearAuxiliaryUIOnFailure(outputDiv);
             const labels = rendererLabels();
             outputDiv.innerHTML = `<div class="source-render-error"><h3>${escapeHtml(labels.sourceRenderingError)}</h3><p class="render-error-guidance">${escapeHtml(labels.sourceRenderingErrorGuidance)}</p><details class="render-error-details"><summary>${escapeHtml(labels.technicalDetails)}</summary><pre>${escapeHtml(String(e))}</pre></details></div>`;
+            pruneDisconnectedDiffMarks(outputDiv);
             const errNode = outputDiv.querySelector('.source-render-error');
             if (errNode) markRendererOwned(errNode, 'error-node');
             publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
@@ -3687,15 +3718,27 @@ window.requestZoomLevel = function (level: number, point?: ZoomPoint) {
 };
 
 window.resetZoomAt = point => {
-    return resetZoomAt(point);
+    if (helpOverlay?.isOpen()) {
+        clearPinchSession();
+        return null;
+    }
+    return resetZoomAt(point, isDiagramFocusOpen() ? { diagramOnly: true } : undefined);
 };
 
 window.applyPinchZoom = (base, delta, point) => {
-    return applyPinchZoom(base, delta, point);
+    if (helpOverlay?.isOpen()) {
+        clearPinchSession();
+        return null;
+    }
+    return applyPinchZoom(base, delta, point, isDiagramFocusOpen() ? { diagramOnly: true } : undefined);
 };
 window.requestPinchZoom = (base, delta, point) => {
+    if (helpOverlay?.isOpen()) {
+        clearPinchSession();
+        return null;
+    }
     const effectiveBase = Number.isFinite(base) && base > 0 ? base : getCurrentReadingZoom();
-    return requestPinchZoom(effectiveBase, delta, point);
+    return requestPinchZoom(effectiveBase, delta, point, isDiagramFocusOpen() ? { diagramOnly: true } : undefined);
 };
 
 function applyZoomLevel(level: number): void {

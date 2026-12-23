@@ -82,6 +82,27 @@ const INLINE_ELEMENTS = new Set([
     'SPAN', 'STRONG', 'SUB', 'SUP', 'TIME', 'U', 'VAR', 'WBR',
 ]);
 
+const BLOCK_BREAK_DISPLAYS = new Set([
+    'block', 'flow-root', 'flex', 'grid', 'table', 'list-item',
+    'table-caption', 'table-row-group', 'table-header-group',
+    'table-footer-group', 'table-row', 'table-cell',
+]);
+
+function isInlineSearchElement(el: Element): boolean {
+    if (!INLINE_ELEMENTS.has(el.tagName)) return false;
+    const inlineDisplay = (el as HTMLElement).style?.display?.trim().toLowerCase() || '';
+    if (inlineDisplay) {
+        return !BLOCK_BREAK_DISPLAYS.has(inlineDisplay);
+    }
+    if (typeof getComputedStyle === 'function') {
+        const computedDisplay = getComputedStyle(el).display?.trim().toLowerCase() || '';
+        if (computedDisplay && BLOCK_BREAK_DISPLAYS.has(computedDisplay)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 const UNICODE_WORD_CHAR_RE = /[\p{L}\p{N}\p{M}_]/u;
 const CJK_CHAR_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
 
@@ -280,7 +301,7 @@ function isHiddenNode(element: Element, root: HTMLElement, cache?: Map<Element, 
 
 function findInlineBlockHost(element: Element, root: HTMLElement): Element {
     let cur: Element | null = element;
-    while (cur && cur !== root && INLINE_ELEMENTS.has(cur.tagName)) {
+    while (cur && cur !== root && isInlineSearchElement(cur)) {
         cur = cur.parentElement;
     }
     return cur || root;
@@ -981,7 +1002,7 @@ function hasLineBreakBetween(a: Node, b: Node, stopAt: Element): boolean {
                 cur = walker.nextNode();
                 continue;
             }
-            if (cur.tagName === 'BR' || cur.tagName === 'HR' || cur.matches(SKIP_ANCESTOR_SELECTOR) || isRendererOwned(cur, 'ui-control') || !INLINE_ELEMENTS.has(cur.tagName)) {
+            if (cur.tagName === 'BR' || cur.tagName === 'HR' || cur.matches(SKIP_ANCESTOR_SELECTOR) || isRendererOwned(cur, 'ui-control') || !isInlineSearchElement(cur)) {
                 return true;
             }
         }

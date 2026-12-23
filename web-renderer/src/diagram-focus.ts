@@ -4,6 +4,7 @@ import { captureReadingState, restoreReadingState, saveReadingState } from './re
 import { isPlainTab } from './keyboard-shortcuts';
 let closeCurrent: ((restoreState?: boolean) => void) | undefined;
 let suspendCurrentForPrint: (() => (() => void) | undefined) | undefined;
+let activeFocusEntry: { host: HTMLElement; placeholder: Comment } | undefined;
 let focusRevision = 0;
 const FOCUS_DIALOG_SELECTOR = 'body > section#diagram-focus[role="dialog"]';
 
@@ -19,6 +20,13 @@ export function scrollReadingSurface(x:number,y:number): void {
 }
 export function diagramFocusRevision(): number { return focusRevision; }
 export function isDiagramFocusOpen(): boolean { return closeCurrent !== undefined; }
+/** Returns the currently focused diagram host when its placeholder lives inside `root` (W19-06). */
+export function focusedDiagramHostForRoot(root: HTMLElement): HTMLElement | null {
+    if (!activeFocusEntry) return null;
+    const { host, placeholder } = activeFocusEntry;
+    if (!host.isConnected || !placeholder.isConnected || !root.contains(placeholder)) return null;
+    return host;
+}
 export function closeDiagramFocus(options?: { restoreState?: boolean }): boolean {
     if (!closeCurrent) return false;
     closeCurrent(options?.restoreState !== false);
@@ -42,6 +50,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     const state=captureReadingState(), factor=entry.controls.factor;
     const previousFocus=document.activeElement as HTMLElement | null;
     const placeholder=document.createComment('diagram-focus');host.before(placeholder);
+    activeFocusEntry = { host, placeholder };
     const dialog=document.createElement('section');dialog.id='diagram-focus';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');
     const s=workflowLabels();dialog.setAttribute('aria-label',s.focus);
     const toolbar=document.createElement('div');toolbar.className='focus-toolbar';
@@ -150,7 +159,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         };
     };
     closeCurrent=(shouldRestoreState = true)=>{
-        closeCurrent=undefined;suspendCurrentForPrint=undefined;printSuspended=false;
+        closeCurrent=undefined;suspendCurrentForPrint=undefined;activeFocusEntry=undefined;printSuspended=false;
         ++focusRevision;document.removeEventListener('keydown',key,true);
         focusExportButtons.forEach(btn=>entry.controls.unregisterExportButton(btn));
         if(placeholder.isConnected){
