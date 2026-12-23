@@ -51,7 +51,11 @@ function blocks(): HTMLElement[] {
         const rows=Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line'));
         if(rows.length)return rows;
     }
-    return Array.from(root.children).filter((el): el is HTMLElement=>el instanceof HTMLElement);
+    const out: HTMLElement[] = [];
+    for (let cur = root.firstElementChild; cur; cur = cur.nextElementSibling) {
+        if (cur instanceof HTMLElement) out.push(cur);
+    }
+    return out;
 }
 const FINGERPRINT_BLOCK_SELECTOR = 'p,div,li,tr,td,th,h1,h2,h3,h4,h5,h6,blockquote,pre,dt,dd';
 

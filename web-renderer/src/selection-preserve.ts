@@ -394,7 +394,11 @@ type CapturedPreviewEndpoint =
     | { kind: 'root-direct-text'; prevElement: Element | null; charOffset: number };
 
 function stableRootElements(root: HTMLElement): Element[] {
-    return Array.from(root.children).filter(el => !isTransientRootChild(el));
+    const out: Element[] = [];
+    for (let cur = root.firstElementChild; cur; cur = cur.nextElementSibling) {
+        if (!isTransientRootChild(cur)) out.push(cur);
+    }
+    return out;
 }
 
 function capturePreviewEndpoint(
