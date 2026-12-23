@@ -837,7 +837,7 @@ enum ErrorFeedback {
     /// Test override for default browser handoffs in `report(...)` so XCTest runs never launch real browser tabs (B15-09).
     static var defaultOpenURLForTesting: ((URL) -> Bool)?
 
-    static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)? = nil, onDeliveryFailureHandled: ((IncidentDraft, Bool) -> Bool)? = nil, openURL: ((URL) -> Bool)? = nil, collectSupplement: Bool = true, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
+    static func report(_ requestDraft: IncidentDraft, review: Bool = false, failure: ((IncidentDraft) -> Void)? = nil, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)? = nil, onDeliveryFailureHandled: ((IncidentDraft, Bool) -> Bool)? = nil, onTrackingPending: ((IncidentDraft) -> Void)? = nil, onConfirmed: ((IncidentDraft) -> Void)? = nil, openURL: ((URL) -> Bool)? = nil, collectSupplement: Bool = true, bringForward: Bool = true, forceInvalidateConsent: Bool = false) {
         let resolvedOpenURL: (URL) -> Bool = openURL ?? defaultOpenURLForTesting ?? { url in
             if FeedbackPanelStyle.isRunningUnderXCTest { return false }
             return NSWorkspace.shared.open(url)
@@ -848,6 +848,8 @@ enum ErrorFeedback {
             failure: failure,
             onDeliveryFailure: onDeliveryFailure,
             onDeliveryFailureHandled: onDeliveryFailureHandled,
+            onTrackingPending: onTrackingPending,
+            onConfirmed: onConfirmed,
             openURL: resolvedOpenURL,
             collectSupplement: collectSupplement,
             bringForward: bringForward,
@@ -856,10 +858,10 @@ enum ErrorFeedback {
         )
     }
 
-    private static func reportInternal(_ requestDraft: IncidentDraft, review: Bool, failure: ((IncidentDraft) -> Void)?, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)?, onDeliveryFailureHandled: ((IncidentDraft, Bool) -> Bool)?, openURL: @escaping (URL) -> Bool, collectSupplement: Bool, bringForward: Bool, forceInvalidateConsent: Bool, frozenLaunchPayload: FrozenBrowserLaunchPayload?) {
+    private static func reportInternal(_ requestDraft: IncidentDraft, review: Bool, failure: ((IncidentDraft) -> Void)?, onDeliveryFailure: ((IncidentDraft, Bool) -> Void)?, onDeliveryFailureHandled: ((IncidentDraft, Bool) -> Bool)?, onTrackingPending: ((IncidentDraft) -> Void)?, onConfirmed: ((IncidentDraft) -> Void)?, openURL: @escaping (URL) -> Bool, collectSupplement: Bool, bringForward: Bool, forceInvalidateConsent: Bool, frozenLaunchPayload: FrozenBrowserLaunchPayload?) {
         guard Thread.isMainThread else {
             DispatchQueue.main.async {
-                reportInternal(requestDraft, review: review, failure: failure, onDeliveryFailure: onDeliveryFailure, onDeliveryFailureHandled: onDeliveryFailureHandled, openURL: openURL, collectSupplement: collectSupplement, bringForward: bringForward, forceInvalidateConsent: forceInvalidateConsent, frozenLaunchPayload: frozenLaunchPayload)
+                reportInternal(requestDraft, review: review, failure: failure, onDeliveryFailure: onDeliveryFailure, onDeliveryFailureHandled: onDeliveryFailureHandled, onTrackingPending: onTrackingPending, onConfirmed: onConfirmed, openURL: openURL, collectSupplement: collectSupplement, bringForward: bringForward, forceInvalidateConsent: forceInvalidateConsent, frozenLaunchPayload: frozenLaunchPayload)
             }
             return
         }
@@ -951,6 +953,8 @@ enum ErrorFeedback {
                     failure: failure,
                     onDeliveryFailure: onDeliveryFailure,
                     onDeliveryFailureHandled: onDeliveryFailureHandled,
+                    onTrackingPending: onTrackingPending,
+                    onConfirmed: onConfirmed,
                     openURL: openURL,
                     collectSupplement: false,
                     bringForward: bringForward,
@@ -1003,9 +1007,15 @@ enum ErrorFeedback {
                 case .confirmed:
                     draft.clearQuickLookOperationID(forSignature: opSignature)
                     windows[draft.incident.id]?.updateStatus(failed: false)
+                    onConfirmed?(draft)
                 case .confirmedTrackingPending:
-                    draft.clearQuickLookOperationID(forSignature: opSignature)
-                    windows[draft.incident.id]?.updateStatus(failed: false, trackingPending: true)
+                    // Keep the retry-stable operationID intact so retrying tracking registration
+                    // coalesces with the already-opened form instead of opening a second GitHub tab (Q23-17).
+                    if let window = windows[draft.incident.id] {
+                        window.updateStatus(failed: false, trackingPending: true)
+                    } else {
+                        onTrackingPending?(draft)
+                    }
                 case .failed:
                     draft.clearQuickLookOperationID(forSignature: opSignature)
                     notifyFailure(draft, false)

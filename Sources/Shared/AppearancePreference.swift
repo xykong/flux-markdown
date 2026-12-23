@@ -621,6 +621,12 @@ public class AppearancePreference: ObservableObject {
         sharedStore.snapshot()
     }
 
+    /// Returns the last validated in-memory preference snapshot with ZERO disk I/O so Quick Look
+    /// UI preparation and render setup never block behind a slow preference store (Q23-05).
+    func cachedSharedSnapshot() -> [String: Any] {
+        sharedStore.cachedSnapshot()
+    }
+
     static func diagnosticSettings(from snapshot: [String: Any]) -> [String: Any] {
         var values = DiagnosticSettings.defaults
         for key in values.keys {

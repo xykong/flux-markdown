@@ -356,3 +356,10 @@
 "The original document excerpt is no longer retained after many errors. The original error details were preserved." = "لم يعد مقتطف المستند الأصلي محفوظًا بعد حدوث أخطاء كثيرة، مع الاحتفاظ بتفاصيل الخطأ الأصلية.";
 "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "تم فتح GitHub، ولكن تعذّر تسجيل التتبع التلقائي للردود الآن. افتح «ملاحظاتي» في FluxMarkdown لتتبع هذا التقرير.";
 "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "لم يعد المرفق الذي تم رفعه سابقًا متاحًا على الخادم. انقر على «متابعة» لرفع نسخة جديدة، أو أزل تحديد المرفق للمتابعة بدونه.";
+
+/* Round 23 Quick Look recovery & preflight */
+"Open Containing Folder" = "فتح المجلد الحاوي";
+"Copy Document Path" = "نسخ مسار المستند";
+"Preview update paused while text is selected. Reload when ready to apply the latest changes." = "تم إيقاف تحديث المعاينة مؤقتًا أثناء تحديد النص. أعد التحميل عندما تكون جاهزًا لتطبيق أحدث التغييرات.";
+"Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder." = "تعذّر التحقق من حجم الملف في الوقت المناسب قبل فتح FluxMarkdown. حاول مرة أخرى، أو أظهر الملف في Finder.";
+"Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder." = "تعذّر التحقق من حجم الملف قبل فتح FluxMarkdown. حاول مرة أخرى، أو أظهر الملف في Finder.";

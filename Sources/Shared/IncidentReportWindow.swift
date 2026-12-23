@@ -94,6 +94,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// Retains honest host-handoff outcome (failed vs unconfirmed timeout) for Quick Look host actions (Q20-08).
     private var hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure?
     private let hostHandoffRetryButton = NSButton(title: ErrorFeedback.text("Continue in FluxMarkdown"), target: nil, action: nil)
+    private var saveReportButton: NSButton?
     internal var hostHandoffRetryButtonForTesting: NSButton { hostHandoffRetryButton }
     private final class FlippedPanelDocumentView: NSView {
         override var isFlipped: Bool { true }
@@ -350,6 +351,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var isReplacingDocumentForTesting: Bool { isReplacingDocument }
     var isUploadingOrDeletingForTesting: Bool { uploadTask != nil }
     var isFailureActionsHiddenForTesting: Bool { failureActions.isHidden }
+    var isSaveReportHiddenForTesting: Bool { saveReportButton?.isHidden ?? true }
     var shareAttachmentStateForTesting: Bool { shareFile.state == .on }
     var attachmentInfoTextForTesting: String { attachmentInfo.stringValue }
     var statusTextForTesting: String { status.stringValue }
@@ -683,14 +685,16 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         FeedbackPanelStyle.styleSecondaryButton(hostHandoffRetryButton, symbolName: "arrow.clockwise")
         hostHandoffRetryButton.isHidden = true
         failureActions.addArrangedSubview(hostHandoffRetryButton)
-        for (title, icon, fallbacks, action) in [
-            ("Copy Report", "doc.on.doc", [String](), #selector(copyReport)),
-            ("Save Report…", "square.and.arrow.down", ["arrow.down.doc"], #selector(saveReport)),
-        ] {
-            let btn = NSButton(title: ErrorFeedback.text(title), target: self, action: action)
-            FeedbackPanelStyle.styleSecondaryButton(btn, symbolName: icon, fallbacks: fallbacks)
-            failureActions.addArrangedSubview(btn)
-        }
+        let copyBtn = NSButton(title: ErrorFeedback.text("Copy Report"), target: self, action: #selector(copyReport))
+        FeedbackPanelStyle.styleSecondaryButton(copyBtn, symbolName: "doc.on.doc")
+        failureActions.addArrangedSubview(copyBtn)
+        // Sandboxed Quick Look holds read-only user-selected file access and cannot write arbitrary
+        // user folders via NSSavePanel; hide Save Report in Quick Look fallback mode (Q23-16).
+        let saveBtn = NSButton(title: ErrorFeedback.text("Save Report…"), target: self, action: #selector(saveReport))
+        FeedbackPanelStyle.styleSecondaryButton(saveBtn, symbolName: "square.and.arrow.down", fallbacks: ["arrow.down.doc"])
+        saveBtn.isHidden = isQuickLookFallback
+        saveReportButton = saveBtn
+        failureActions.addArrangedSubview(saveBtn)
         failureActions.isHidden = true
         let banner = FeedbackStatusBanner(statusLabel: status, actionsView: failureActions)
         statusBanner = banner
@@ -1502,7 +1506,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 status.stringValue = ErrorFeedback.text(
                     isUnconfirmed
                         ? "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."
-                        : "The feedback page could not be opened. Copy or save this report and try again later."
+                        : (isQuickLookFallback
+                            ? "The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."
+                            : "The feedback page could not be opened. Copy or save this report and try again later.")
                 )
             } else if let handoffNote = draft.handoffMaterialUnavailableNotice {
                 status.stringValue = handoffNote
@@ -2441,60 +2447,58 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     @objc private func revokeAttachment() {
         guard uploadTask == nil else { return }
         let incidentID = draft.incident.id
-        // Capture the exact job key displayed by this window BEFORE clearing prepared state
-        // so a stale window can never delete a replacement job created in another process (H5-09, H6-06).
-        let targetKey = displayedDeleteJobKey ?? draft.preparedAttachmentJobKey
-        if targetKey == nil {
-            switch displayedDeleteJobState {
-            case .none:
-                scheduleMetadataRefresh(forceRebindDeleteTarget: true)
-                return
-            case .transientReadFailure:
-                // Re-read metadata off-main WITHOUT deleting the folder so transient permission/I/O
-                // outages never destroy the only server deletion capability (H10-01, Q11-15).
-                setEditingEnabled(false)
-                scheduleMetadataRefresh(forceRebindDeleteTarget: true) { [weak self] _ in
-                    guard let self, !self.isClosed else { return }
-                    self.setEditingEnabled(true)
-                    self.refreshAttachmentInfoFromPersistedState()
-                    switch self.displayedDeleteJobState {
-                    case .keyed:
-                        self.setActionableStatusError(ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it."))
-                    case .transientReadFailure:
-                        self.setActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
-                    case .corruptJournal:
-                        self.setActionableStatusError(ErrorFeedback.text("Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally."))
-                    case .none:
-                        self.status.stringValue = ""
-                    }
-                    self.updateSubmitAvailability()
+        // Dispatch strictly on the displayed delete-button state (`displayedDeleteJobState`).
+        // Never fall back to `draft.preparedAttachmentJobKey` when the button is labeled as a
+        // read-only metadata retry or damaged-record discard, or a timeout could delete a restored
+        // attachment on a Retry click (H5-09, H6-06, H10-01, Q11-15, Q23-01).
+        switch displayedDeleteJobState {
+        case .none:
+            scheduleMetadataRefresh(forceRebindDeleteTarget: true)
+            return
+        case .transientReadFailure:
+            // Re-read metadata off-main WITHOUT deleting the folder so transient permission/I/O
+            // outages never destroy the only server deletion capability (H10-01, Q11-15, Q23-01).
+            setEditingEnabled(false)
+            scheduleMetadataRefresh(forceRebindDeleteTarget: true) { [weak self] _ in
+                guard let self, !self.isClosed else { return }
+                self.setEditingEnabled(true)
+                self.refreshAttachmentInfoFromPersistedState()
+                switch self.displayedDeleteJobState {
+                case .keyed:
+                    self.setActionableStatusError(ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it."))
+                case .transientReadFailure:
+                    self.setActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
+                case .corruptJournal:
+                    self.setActionableStatusError(ErrorFeedback.text("Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally."))
+                case .none:
+                    self.status.stringValue = ""
                 }
-                return
-            case .corruptJournal:
-                // Re-inspect off-main right before discarding: if readable or transiently unreadable, never delete blindly!
-                setEditingEnabled(false)
-                scheduleMetadataRefresh(forceRebindDeleteTarget: true) { [weak self] inspection in
-                    guard let self, !self.isClosed else { return }
-                    self.setEditingEnabled(true)
-                    switch inspection {
-                    case .loaded:
-                        self.refreshAttachmentInfoFromPersistedState()
-                        self.setActionableStatusError(ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing."))
-                    case .absent:
-                        self.refreshAttachmentInfoFromPersistedState()
-                    case .transientIOError:
-                        self.setActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
-                    case .corruptJournal:
-                        guard self.confirmLocalDiscardOfCorruptJournal() else { return }
-                        self.startRevokeTask(incidentID: incidentID, targetKey: nil, discardCorruptOnly: true)
-                    }
-                }
-                return
-            case .keyed:
-                break
+                self.updateSubmitAvailability()
             }
+            return
+        case .corruptJournal:
+            // Re-inspect off-main right before discarding: if readable or transiently unreadable, never delete blindly!
+            setEditingEnabled(false)
+            scheduleMetadataRefresh(forceRebindDeleteTarget: true) { [weak self] inspection in
+                guard let self, !self.isClosed else { return }
+                self.setEditingEnabled(true)
+                switch inspection {
+                case .loaded:
+                    self.refreshAttachmentInfoFromPersistedState()
+                    self.setActionableStatusError(ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing."))
+                case .absent:
+                    self.refreshAttachmentInfoFromPersistedState()
+                case .transientIOError:
+                    self.setActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
+                case .corruptJournal:
+                    guard self.confirmLocalDiscardOfCorruptJournal() else { return }
+                    self.startRevokeTask(incidentID: incidentID, targetKey: nil, discardCorruptOnly: true)
+                }
+            }
+            return
+        case .keyed(let targetKey):
+            startRevokeTask(incidentID: incidentID, targetKey: targetKey, discardCorruptOnly: false)
         }
-        startRevokeTask(incidentID: incidentID, targetKey: targetKey, discardCorruptOnly: false)
     }
 
     private func startRevokeTask(incidentID: UUID, targetKey: String?, discardCorruptOnly: Bool) {
@@ -2852,6 +2856,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             // Advance statusErrorRevision so a delayed in-flight Save Report completion cannot
             // overwrite this more recent Copy failure and its recovery guidance (Q20-13).
             statusErrorRevision &+= 1
+            if isQuickLookFallback {
+                expandTechnicalPanel()
+            }
             status.stringValue = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
             syncStatusBannerAppearance(for: status.stringValue)
         }
@@ -2871,6 +2878,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     @objc private func saveReport() {
+        // Sandboxed Quick Look cannot write arbitrary folders via NSSavePanel (Q23-16).
+        guard !isQuickLookFallback || saveReportDestinationProviderForTesting != nil else { return }
         draft.notes = notes.string
         let reportText = draft.finalReportText
         let writtenBytes = Data(reportText.utf8)

@@ -61,7 +61,11 @@ final class DestinationPublicationQueue {
     private var queuesByKey: [String: DispatchQueue] = [:]
     private var pendingCountByKey: [String: Int] = [:]
     private var highWaterByKey: [String: UInt64] = [:]
-    private var lastPublishedRevisionByKey: [String: BoundedFileReader.FileRevisionSnapshot] = [:]
+    private struct PublishedRevisionEntry {
+        let revision: BoundedFileReader.FileRevisionSnapshot
+        let validThroughSequence: UInt64
+    }
+    private var lastPublishedRevisionByKey: [String: PublishedRevisionEntry] = [:]
     private var drainWaiters: [DrainWaiter] = []
 
     /// True when one or more confirmed destination saves (reports, HTML/PDF exports, ZIPs, drafts)
@@ -296,7 +300,9 @@ final class DestinationPublicationQueue {
                     return
                 }
                 self.lock.lock()
-                let priorSelfPublished = self.lastPublishedRevisionByKey[destKey]
+                let priorSelfPublished = self.lastPublishedRevisionByKey[destKey].flatMap { entry in
+                    mySeq <= entry.validThroughSequence ? entry.revision : nil
+                }
                 self.lock.unlock()
 
                 let sem = DispatchSemaphore(value: 0)
@@ -318,7 +324,17 @@ final class DestinationPublicationQueue {
 
                 self.lock.lock()
                 if reportedOutcome == .succeeded, let rev = newlyPublishedRevision {
-                    self.lastPublishedRevisionByKey[destKey] = rev
+                    // Retain this self-published revision for every ticket already reserved at or
+                    // before this write completed so overlapping reservations still recognize it
+                    // even after highWaterByKey ages out (Q23-03).
+                    let validThrough = max(
+                        self.nextSequence,
+                        self.lastPublishedRevisionByKey[destKey]?.validThroughSequence ?? 0
+                    )
+                    self.lastPublishedRevisionByKey[destKey] = PublishedRevisionEntry(
+                        revision: rev,
+                        validThroughSequence: validThrough
+                    )
                 }
                 let remaining = (self.pendingCountByKey[destKey] ?? 1) - 1
                 if remaining <= 0 {
@@ -379,8 +395,10 @@ final class DestinationPublicationQueue {
         highWaterByKey = highWaterByKey.filter { key, highSeq in
             pendingCountByKey[key] != nil || highSeq >= oldestInFlight
         }
-        lastPublishedRevisionByKey = lastPublishedRevisionByKey.filter { key, _ in
-            highWaterByKey[key] != nil
+        // Retain self-published revisions independently of highWaterByKey until every overlapping
+        // reservation that was allocated before the write completed has resolved (Q23-03).
+        lastPublishedRevisionByKey = lastPublishedRevisionByKey.filter { key, entry in
+            pendingCountByKey[key] != nil || oldestInFlight <= entry.validThroughSequence
         }
     }
 

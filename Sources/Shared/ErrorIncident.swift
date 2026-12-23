@@ -166,6 +166,7 @@ struct ErrorIncident: Codable {
         "prepare-export", "write-html", "print-pdf", "commit-pdf", "timeout",
         "export-diagram", "export-image", "export-image-remote", "export-image-embedded", "export-timeout",
         "open-document", "open-download-page", "copy-download-link", "finder-copy-path",
+        "reveal-finder", "selection-deferred", "preflight-size",
         "external-editor", "report-copy", "report-browser"
     ]
 
@@ -1297,6 +1298,17 @@ final class DirectFeedbackIssueLauncher {
     private var trackingStateOrder: [UUID] = []
     private var failedRegistrations: [UUID: PendingDirectFeedbackRegistration] = [:]
     private var failedRegistrationOrder: [UUID] = []
+    /// Bounded wait for marker persistence before settling launch status so prompt persistence
+    /// failures report `.confirmedTrackingPending` without stalling unrelated broker launches (Q23-17).
+    var markerWaitTimeoutForTesting: TimeInterval?
+    private let defaultMarkerWaitTimeout: TimeInterval = 0.5
+    /// Bounded independent background retries for failed tracking registrations (Q23-17).
+    var maxAutoRetryAttempts: Int = 3
+    var autoRetryDelayForTesting: TimeInterval?
+    private let defaultAutoRetryDelay: TimeInterval = 2.0
+    private var autoRetryAttemptsByIncident: [UUID: Int] = [:]
+    private var autoRetryTimer: DispatchWorkItem?
+    private var autoRetryScheduled = false
 
     init(
         coordinator: FeedbackHandoffBrokerCoordinator = .shared,
@@ -1345,6 +1357,105 @@ final class DirectFeedbackIssueLauncher {
         recordTrackingStateLocked(.failed, for: reg.incidentID)
     }
 
+    private func scheduleAutoRetryLocked(persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool) {
+        guard !autoRetryScheduled else { return }
+        let eligibleAttempts = failedRegistrationOrder.compactMap { id -> Int? in
+            guard failedRegistrations[id] != nil else { return nil }
+            let count = autoRetryAttemptsByIncident[id] ?? 0
+            return count < maxAutoRetryAttempts ? count : nil
+        }
+        guard let minAttempts = eligibleAttempts.min() else { return }
+        autoRetryScheduled = true
+        let baseDelay = max(0.01, autoRetryDelayForTesting ?? defaultAutoRetryDelay)
+        let delay = min(30.0, baseDelay * pow(2.0, Double(minAttempts)))
+        let work = DispatchWorkItem { [weak self] in
+            self?.runAutoRetryPass(persistMarker: persistMarker)
+        }
+        autoRetryTimer = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func runAutoRetryPass(persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool) {
+        let eligible: [PendingDirectFeedbackRegistration] = {
+            pendingLock.lock()
+            defer { pendingLock.unlock() }
+            autoRetryScheduled = false
+            autoRetryTimer = nil
+            return failedRegistrationOrder.compactMap { id in
+                guard let reg = failedRegistrations[id],
+                      (autoRetryAttemptsByIncident[id] ?? 0) < maxAutoRetryAttempts else { return nil }
+                autoRetryAttemptsByIncident[id, default: 0] += 1
+                return reg
+            }
+        }()
+        guard !eligible.isEmpty else { return }
+        registrationIOQueue.async { [weak self] in
+            guard let self else { return }
+            for reg in eligible {
+                let ok = persistMarker(reg)
+                self.pendingLock.lock()
+                if ok {
+                    self.failedRegistrations.removeValue(forKey: reg.incidentID)
+                    self.failedRegistrationOrder.removeAll { $0 == reg.incidentID }
+                    self.autoRetryAttemptsByIncident.removeValue(forKey: reg.incidentID)
+                    self.recordTrackingStateLocked(.persisted, for: reg.incidentID)
+                } else if self.failedRegistrations[reg.incidentID] != nil {
+                    self.recordTrackingStateLocked(.failed, for: reg.incidentID)
+                }
+                self.pendingLock.unlock()
+            }
+            self.pendingLock.lock()
+            self.scheduleAutoRetryLocked(persistMarker: persistMarker)
+            self.pendingLock.unlock()
+        }
+    }
+
+    private func retrySingleRegistration(
+        incidentID: UUID,
+        persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool,
+        waitTimeout: TimeInterval,
+        completion: @escaping (Bool) -> Void
+    ) {
+        let reg: PendingDirectFeedbackRegistration? = {
+            pendingLock.lock()
+            defer { pendingLock.unlock() }
+            return failedRegistrations[incidentID]
+        }()
+        guard let reg else {
+            completion(trackingState(for: incidentID) == .persisted)
+            return
+        }
+        let finishLock = NSLock()
+        var finished = false
+        let finishOnce: (Bool) -> Void = { persisted in
+            finishLock.lock()
+            guard !finished else { finishLock.unlock(); return }
+            finished = true
+            finishLock.unlock()
+            completion(persisted)
+        }
+        let timeoutItem = DispatchWorkItem { finishOnce(false) }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + waitTimeout, execute: timeoutItem)
+        registrationIOQueue.async { [weak self] in
+            let ok = persistMarker(reg)
+            timeoutItem.cancel()
+            if let self {
+                self.pendingLock.lock()
+                if ok {
+                    self.failedRegistrations.removeValue(forKey: incidentID)
+                    self.failedRegistrationOrder.removeAll { $0 == incidentID }
+                    self.autoRetryAttemptsByIncident.removeValue(forKey: incidentID)
+                    self.recordTrackingStateLocked(.persisted, for: incidentID)
+                } else {
+                    self.recordFailedRegistrationLocked(reg)
+                    self.scheduleAutoRetryLocked(persistMarker: persistMarker)
+                }
+                self.pendingLock.unlock()
+            }
+            finishOnce(ok)
+        }
+    }
+
     /// Idempotently retries any previously failed or queue-saturated tracking registrations on
     /// `registrationIOQueue` WITHOUT opening GitHub again (Q22-38).
     func retryPendingRegistrations(
@@ -1371,6 +1482,7 @@ final class DirectFeedbackIssueLauncher {
                     self.pendingLock.lock()
                     self.failedRegistrations.removeValue(forKey: reg.incidentID)
                     self.failedRegistrationOrder.removeAll { $0 == reg.incidentID }
+                    self.autoRetryAttemptsByIncident.removeValue(forKey: reg.incidentID)
                     self.recordTrackingStateLocked(.persisted, for: reg.incidentID)
                     self.pendingLock.unlock()
                 }
@@ -1429,63 +1541,105 @@ final class DirectFeedbackIssueLauncher {
         let shouldTrack = request.trackReplies != false
         let incidentID = request.incident.id
         let incidentDate = request.incident.date
-        var saturatedAtDispatch = false
-        let statusReply: (BrokerLaunchStatus) -> Void = { status in
-            if status == .confirmed && saturatedAtDispatch {
+        let markerWaitTimeout = max(0.01, markerWaitTimeoutForTesting ?? defaultMarkerWaitTimeout)
+        let freshOpenLock = NSLock()
+        var didPerformFreshOpen = false
+        let statusReply: (BrokerLaunchStatus) -> Void = { [weak self] status in
+            guard status == .confirmed, shouldTrack, let self else {
+                reply(status)
+                return
+            }
+            let tracking = self.trackingState(for: incidentID)
+            if tracking == .failed || tracking == .pending {
+                freshOpenLock.lock()
+                let wasFresh = didPerformFreshOpen
+                freshOpenLock.unlock()
+                if !wasFresh && tracking == .failed {
+                    // Repeated request coalesced with a prior browser open whose tracking failed:
+                    // retry marker persistence without opening a second GitHub tab (Q23-17).
+                    self.retrySingleRegistration(incidentID: incidentID, persistMarker: persistMarker, waitTimeout: markerWaitTimeout) { persisted in
+                        reply(persisted ? .confirmed : .confirmedTrackingPending)
+                    }
+                    return
+                }
                 reply(.confirmedTrackingPending)
             } else {
-                reply(status)
+                reply(.confirmed)
             }
         }
         coordinator.dispatchWithStatus(operationID: request.operationID, reply: statusReply) { [weak self, registrationIOQueue, openerQueue] settle in
             openerQueue.async {
+                freshOpenLock.lock()
+                didPerformFreshOpen = true
+                freshOpenLock.unlock()
                 let opened = opener(githubURL)
-                if opened, let self {
-                    if !shouldTrack {
-                        self.pendingLock.lock()
-                        self.recordTrackingStateLocked(.notRequested, for: incidentID)
-                        self.pendingLock.unlock()
-                    } else {
-                        let registration = PendingDirectFeedbackRegistration(
-                            incidentID: incidentID,
-                            date: incidentDate,
-                            createdAt: Date()
-                        )
-                        // Persist tracking registration asynchronously on a bounded I/O queue so browser
-                        // confirmation and unrelated Search launches never wait on transfer.lock (Q17-12).
-                        let accepted: Bool = {
-                            self.pendingLock.lock()
-                            defer { self.pendingLock.unlock() }
-                            guard self.pendingRegistrationCount < self.maxPendingRegistrations else {
-                                self.recordFailedRegistrationLocked(registration)
-                                return false
-                            }
-                            self.pendingRegistrationCount += 1
-                            self.recordTrackingStateLocked(.pending, for: incidentID)
-                            return true
-                        }()
-                        if accepted {
-                            registrationIOQueue.async {
-                                let persisted = persistMarker(registration)
-                                self.pendingLock.lock()
-                                self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
-                                if persisted {
-                                    self.failedRegistrations.removeValue(forKey: incidentID)
-                                    self.failedRegistrationOrder.removeAll { $0 == incidentID }
-                                    self.recordTrackingStateLocked(.persisted, for: incidentID)
-                                } else {
-                                    self.recordFailedRegistrationLocked(registration)
-                                }
-                                self.pendingLock.unlock()
-                                onMarkerPersistenceFinished?(persisted)
-                            }
-                        } else {
-                            saturatedAtDispatch = true
-                            onMarkerPersistenceFinished?(false)
-                        }
-                    }
+                guard opened, let self else {
+                    settle(opened)
+                    return
                 }
-                settle(opened)
+                if !shouldTrack {
+                    self.pendingLock.lock()
+                    self.recordTrackingStateLocked(.notRequested, for: incidentID)
+                    self.pendingLock.unlock()
+                    settle(true)
+                    return
+                }
+                let registration = PendingDirectFeedbackRegistration(
+                    incidentID: incidentID,
+                    date: incidentDate,
+                    createdAt: Date()
+                )
+                // Persist tracking registration asynchronously on a bounded I/O queue with a
+                // short bounded wait before settling so prompt persistence failures surface as
+                // `.confirmedTrackingPending` while stalled disk locks still settle promptly (Q17-12, Q23-17).
+                let accepted: Bool = {
+                    self.pendingLock.lock()
+                    defer { self.pendingLock.unlock() }
+                    guard self.pendingRegistrationCount < self.maxPendingRegistrations else {
+                        self.recordFailedRegistrationLocked(registration)
+                        self.scheduleAutoRetryLocked(persistMarker: persistMarker)
+                        return false
+                    }
+                    self.pendingRegistrationCount += 1
+                    self.recordTrackingStateLocked(.pending, for: incidentID)
+                    return true
+                }()
+                guard accepted else {
+                    onMarkerPersistenceFinished?(false)
+                    settle(true)
+                    return
+                }
+                let settleLock = NSLock()
+                var didSettle = false
+                let settleOnce = {
+                    settleLock.lock()
+                    guard !didSettle else { settleLock.unlock(); return }
+                    didSettle = true
+                    settleLock.unlock()
+                    settle(true)
+                }
+                let waitTimeoutItem = DispatchWorkItem {
+                    settleOnce()
+                }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + markerWaitTimeout, execute: waitTimeoutItem)
+                registrationIOQueue.async {
+                    let persisted = persistMarker(registration)
+                    self.pendingLock.lock()
+                    self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                    if persisted {
+                        self.failedRegistrations.removeValue(forKey: incidentID)
+                        self.failedRegistrationOrder.removeAll { $0 == incidentID }
+                        self.autoRetryAttemptsByIncident.removeValue(forKey: incidentID)
+                        self.recordTrackingStateLocked(.persisted, for: incidentID)
+                    } else {
+                        self.recordFailedRegistrationLocked(registration)
+                        self.scheduleAutoRetryLocked(persistMarker: persistMarker)
+                    }
+                    self.pendingLock.unlock()
+                    waitTimeoutItem.cancel()
+                    settleOnce()
+                    onMarkerPersistenceFinished?(persisted)
+                }
             }
         }
     }

@@ -322,11 +322,16 @@ final class Round5SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(Double(vc.pendingZoomAfterHandshakeForTesting ?? 0), 1.6, accuracy: 0.001)
         XCTAssertEqual(Double(vc.webView?.readingZoom ?? 0), 1.6, accuracy: 0.001)
 
-        // S5-32: Explicit manual reload refreshes shared preferences written externally without losing sessionThemeOverride.
+        // S5-32 & Q23-05: Explicit manual reload refreshes shared preferences asynchronously off-main
+        // without blocking UI or losing sessionThemeOverride.
         let externalStore = SharedPreferenceStore(fileURL: plist, alwaysReload: false)
         externalStore.set("dark", forKey: "preferredAppearanceMode")
         XCTAssertTrue(externalStore.synchronize())
         vc.triggerManualReloadForTesting()
+        let prefDeadline = Date(timeIntervalSinceNow: 2.0)
+        while Date() < prefDeadline && vc.effectiveAppearanceModeForTesting != .dark {
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.01))
+        }
         XCTAssertEqual(vc.effectiveAppearanceModeForTesting, .dark)
     }
 

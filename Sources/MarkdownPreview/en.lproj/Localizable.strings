@@ -361,3 +361,10 @@
 "The original document excerpt is no longer retained after many errors. The original error details were preserved." = "The original document excerpt is no longer retained after many errors. The original error details were preserved.";
 "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report.";
 "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it.";
+
+/* Round 23 Quick Look recovery & preflight */
+"Open Containing Folder" = "Open Containing Folder";
+"Copy Document Path" = "Copy Document Path";
+"Preview update paused while text is selected. Reload when ready to apply the latest changes." = "Preview update paused while text is selected. Reload when ready to apply the latest changes.";
+"Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder." = "Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder.";
+"Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder." = "Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder.";

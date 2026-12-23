@@ -361,3 +361,10 @@
 "The original document excerpt is no longer retained after many errors. The original error details were preserved." = "El fragmento original del documento ya no se conserva tras numerosos errores. Se conservaron los detalles originales del error.";
 "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "GitHub se abrió, pero no se pudo registrar el seguimiento automático de respuestas en este momento. Abre «Mis comentarios» en FluxMarkdown para seguir este informe.";
 "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "La carga del archivo adjunto guardada anteriormente ya no está disponible en el servidor. Haz clic en Continuar para subir una nueva copia, o desmarca el adjunto para continuar sin él.";
+
+/* Round 23 Quick Look recovery & preflight */
+"Open Containing Folder" = "Abrir carpeta contenedora";
+"Copy Document Path" = "Copiar ruta del documento";
+"Preview update paused while text is selected. Reload when ready to apply the latest changes." = "La actualización de la vista previa está en pausa mientras hay texto seleccionado. Recarga cuando estés listo para aplicar los últimos cambios.";
+"Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder." = "No se pudo comprobar el tamaño del archivo a tiempo antes de abrir FluxMarkdown. Inténtalo de nuevo o muestra el archivo en Finder.";
+"Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder." = "No se pudo comprobar el tamaño del archivo antes de abrir FluxMarkdown. Inténtalo de nuevo o muestra el archivo en Finder.";

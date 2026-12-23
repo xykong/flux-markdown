@@ -61,6 +61,14 @@ public class SharedPreferenceStore {
         case corruptPlist
     }
 
+    private enum SnapshotLoadOutcome {
+        case valid([String: Any], FileFingerprint?)
+        case absent
+        case invalidFormat(FileFingerprint?)
+        case unstable
+        case transientIOError(FileFingerprint?)
+    }
+
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "SharedPreferenceStore")
     private var cache: [String: Any]
     private var dirtyValues: [String: Any] = [:]
@@ -70,6 +78,11 @@ public class SharedPreferenceStore {
     private let fileURL: URL
     private var canWrite: Bool
     private var snapshotState: SnapshotState = .uninitialized
+    /// Bounded retry backoff for repeated transient I/O read failures on the same fingerprint (Q23-14).
+    private var consecutiveTransientReadFailures = 0
+    private var transientRetryBackoffUntil: TimeInterval = 0
+    private var lastTransientFailureFingerprint: FileFingerprint?
+    var transientReadRetryBackoffForTesting: TimeInterval?
     private let queue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore")
     /// Dedicated serial I/O queue so cross-process `flock` waits never block in-memory reads
     /// or the main thread during debounced saves / relaunch persistence (H7-12).
@@ -248,10 +261,10 @@ public class SharedPreferenceStore {
         from fileURL: URL,
         diskReader: ((URL) throws -> Data)? = nil,
         afterReadHook: (() -> Void)? = nil
-    ) -> (dict: [String: Any]?, fingerprint: FileFingerprint?, fileExists: Bool) {
+    ) -> SnapshotLoadOutcome {
         for attempt in 0..<2 {
             let before = fileFingerprint(of: fileURL)
-            let dict: [String: Any]?
+            let readResult: Result<Data, Error>
             do {
                 let rawData: Data
                 if let diskReader {
@@ -259,27 +272,40 @@ public class SharedPreferenceStore {
                 } else {
                     rawData = try BoundedFileReader.read(fileURL, maxBytes: Self.maxPreferenceFileBytes, rejectSymlink: false)
                 }
+                readResult = .success(rawData)
+            } catch {
+                readResult = .failure(error)
+            }
+            afterReadHook?()
+            let after = fileFingerprint(of: fileURL)
+            if before != after {
+                if attempt == 0 {
+                    continue
+                }
+                // Two consecutive replacements during read: never pair pre-replacement bytes
+                // with a post-replacement fingerprint (Q23-13).
+                return .unstable
+            }
+            switch readResult {
+            case .success(let rawData):
                 if rawData.count <= Self.maxPreferenceFileBytes,
                    let parsed = try? PropertyListSerialization.propertyList(from: rawData, options: [], format: nil) as? [String: Any] {
-                    dict = parsed
-                } else {
-                    dict = nil
+                    return .valid(parsed, after)
                 }
-            } catch {
-                dict = nil
-            }
-            if attempt == 0 { afterReadHook?() }
-            let after = fileFingerprint(of: fileURL)
-            if before == after {
-                let exists = (after != nil) || FileManager.default.fileExists(atPath: fileURL.path)
-                return (dict, after, exists)
-            }
-            if attempt == 1 {
-                let exists = (after != nil) || FileManager.default.fileExists(atPath: fileURL.path)
-                return (dict, after, exists)
+                return .invalidFormat(after)
+            case .failure(let error):
+                if isNoSuchFileError(error) && after == nil && !FileManager.default.fileExists(atPath: fileURL.path) {
+                    return .absent
+                }
+                let ns = error as NSError
+                if ns.domain == NSCocoaErrorDomain && ns.code == CocoaError.fileReadTooLarge.rawValue {
+                    return .invalidFormat(after)
+                }
+                // Transient open/read failure where no plist bytes were parsed: keep cache and allow retry (Q23-14).
+                return .transientIOError(after)
             }
         }
-        return (nil, nil, FileManager.default.fileExists(atPath: fileURL.path))
+        return .unstable
     }
 
     /// Creates a store backed by the default shared plist location.
@@ -298,7 +324,10 @@ public class SharedPreferenceStore {
     public static func readOnlySnapshot(from fileURL: URL? = nil) -> [String: Any] {
         let targetURL = fileURL ?? defaultFileURL()
         guard FileManager.default.fileExists(atPath: targetURL.path) else { return [:] }
-        return loadValidatedSnapshot(from: targetURL).dict ?? [:]
+        if case .valid(let dict, _) = loadValidatedSnapshot(from: targetURL) {
+            return dict
+        }
+        return [:]
     }
 
     /// Creates a store backed by a specific file URL (for testing).
@@ -317,16 +346,19 @@ public class SharedPreferenceStore {
 
         // Load existing preferences from file with before/after fingerprint validation so
         // an intervening atomic replacement never pairs old values with a new fingerprint.
-        let initial = Self.loadValidatedSnapshot(from: fileURL)
-        if let dict = initial.dict {
+        switch Self.loadValidatedSnapshot(from: fileURL) {
+        case .valid(let dict, let fp):
             self.cache = dict
-            self.snapshotState = initial.fingerprint.map { .valid($0) } ?? .uninitialized
-        } else if initial.fileExists {
+            self.snapshotState = fp.map { .valid($0) } ?? .uninitialized
+        case .invalidFormat(let fp):
             self.cache = [:]
-            self.snapshotState = .invalidOnDisk(initial.fingerprint)
-        } else {
+            self.snapshotState = .invalidOnDisk(fp)
+        case .absent:
             self.cache = [:]
             self.snapshotState = .absent
+        case .unstable, .transientIOError:
+            self.cache = [:]
+            self.snapshotState = .uninitialized
         }
     }
 
@@ -554,11 +586,84 @@ public class SharedPreferenceStore {
         runNextAsyncRefresh()
     }
 
+    private func applyLoadedOutcomeLocked(_ outcome: SnapshotLoadOutcome, preCapturedFingerprint: FileFingerprint?) {
+        var loaded: [String: Any]
+        switch outcome {
+        case .valid(let dict, let fp):
+            loaded = dict
+            snapshotState = fp.map { .valid($0) } ?? .uninitialized
+            consecutiveTransientReadFailures = 0
+            transientRetryBackoffUntil = 0
+            lastTransientFailureFingerprint = nil
+        case .invalidFormat(let fp):
+            os_log("WARNING: plist at %{private}@ exists but failed to parse — keeping cached values",
+                   log: logger, type: .error, fileURL.path)
+            loaded = cache
+            snapshotState = .invalidOnDisk(fp ?? preCapturedFingerprint)
+            consecutiveTransientReadFailures = 0
+            transientRetryBackoffUntil = 0
+            lastTransientFailureFingerprint = nil
+        case .absent:
+            loaded = [:]
+            snapshotState = .absent
+            consecutiveTransientReadFailures = 0
+            transientRetryBackoffUntil = 0
+            lastTransientFailureFingerprint = nil
+        case .unstable:
+            // Keep last coherent snapshot and force a fresh read on the next refresh (Q23-13).
+            loaded = cache
+            snapshotState = .uninitialized
+            consecutiveTransientReadFailures = 0
+            transientRetryBackoffUntil = 0
+            lastTransientFailureFingerprint = nil
+        case .transientIOError(let fp):
+            // Keep last coherent snapshot without pinning as invalidOnDisk; apply bounded backoff
+            // only on repeated failures for the same fingerprint (Q23-14).
+            os_log("Transient preference read failure at %{private}@ — keeping cached values for retry",
+                   log: logger, type: .error, fileURL.path)
+            loaded = cache
+            snapshotState = .uninitialized
+            let observedFP = fp ?? preCapturedFingerprint
+            if lastTransientFailureFingerprint == observedFP {
+                consecutiveTransientReadFailures += 1
+            } else {
+                consecutiveTransientReadFailures = 1
+                lastTransientFailureFingerprint = observedFP
+            }
+            if let overrideBackoff = transientReadRetryBackoffForTesting {
+                transientRetryBackoffUntil = overrideBackoff > 0 ? (ProcessInfo.processInfo.systemUptime + overrideBackoff) : 0
+            } else if consecutiveTransientReadFailures >= 2 {
+                let backoff = min(2.0, 0.05 * pow(2.0, Double(consecutiveTransientReadFailures - 2)))
+                transientRetryBackoffUntil = ProcessInfo.processInfo.systemUptime + backoff
+            } else {
+                transientRetryBackoffUntil = 0
+            }
+        }
+        for key in dirtyRemovals {
+            loaded.removeValue(forKey: key)
+        }
+        for (key, value) in dirtyValues {
+            loaded[key] = value
+        }
+        cache = loaded
+    }
+
+    private func shouldSkipForTransientBackoffLocked(currentFingerprint: FileFingerprint?) -> Bool {
+        guard snapshotState == .uninitialized,
+              transientRetryBackoffUntil > ProcessInfo.processInfo.systemUptime else {
+            return false
+        }
+        // If the file changed on disk since the transient failure, retry immediately.
+        return currentFingerprint == lastTransientFailureFingerprint
+    }
+
     private func runNextAsyncRefresh() {
         let url = fileURL
         let reader = diskDataReaderForTesting
         let hook = afterDiskReadBeforeFingerprintCapture
-        let currentState: SnapshotState = queue.sync { snapshotState }
+        let (currentState, backoffUntil, lastTransientFP): (SnapshotState, TimeInterval, FileFingerprint?) = queue.sync {
+            (snapshotState, transientRetryBackoffUntil, lastTransientFailureFingerprint)
+        }
 
         refreshIOQueue.async { [weak self] in
             guard let self else { return }
@@ -570,43 +675,30 @@ public class SharedPreferenceStore {
                     needsRead = false
                 case .invalidOnDisk(let bad) where bad == currentFP:
                     needsRead = false
+                case .uninitialized where backoffUntil > ProcessInfo.processInfo.systemUptime && lastTransientFP == currentFP:
+                    needsRead = false
                 default:
                     needsRead = true
                 }
             } else {
-                needsRead = !(currentState == .absent && !FileManager.default.fileExists(atPath: url.path))
+                if currentState == .uninitialized && backoffUntil > ProcessInfo.processInfo.systemUptime && lastTransientFP == nil {
+                    needsRead = false
+                } else {
+                    needsRead = !(currentState == .absent && !FileManager.default.fileExists(atPath: url.path))
+                }
             }
 
-            let loadedSnapshot: (dict: [String: Any]?, fingerprint: FileFingerprint?, fileExists: Bool)? = needsRead
+            let loadedOutcome: SnapshotLoadOutcome? = needsRead
                 ? Self.loadValidatedSnapshot(from: url, diskReader: reader, afterReadHook: hook)
                 : nil
 
             let (changed, updatedSnap, waiters, runAgain): (Bool, [String: Any], [(Bool, [String: Any]) -> Void], Bool) = self.queue.sync {
                 var didChange = false
-                if let snapshot = loadedSnapshot {
+                if let outcome = loadedOutcome {
                     self._diskReloadCountForTesting += 1
                     let prevComparable = self.cache.mapValues { String(describing: $0) }
-                    var loaded: [String: Any]
-                    if let dict = snapshot.dict {
-                        loaded = dict
-                        self.snapshotState = snapshot.fingerprint.map { .valid($0) } ?? .uninitialized
-                    } else if snapshot.fileExists {
-                        os_log("WARNING: plist at %{private}@ exists but failed to parse — keeping cached values",
-                               log: self.logger, type: .error, self.fileURL.path)
-                        loaded = self.cache
-                        self.snapshotState = .invalidOnDisk(snapshot.fingerprint ?? currentFP)
-                    } else {
-                        loaded = [:]
-                        self.snapshotState = .absent
-                    }
-                    for key in self.dirtyRemovals {
-                        loaded.removeValue(forKey: key)
-                    }
-                    for (key, value) in self.dirtyValues {
-                        loaded[key] = value
-                    }
-                    self.cache = loaded
-                    let nextComparable = loaded.mapValues { String(describing: $0) }
+                    self.applyLoadedOutcomeLocked(outcome, preCapturedFingerprint: currentFP)
+                    let nextComparable = self.cache.mapValues { String(describing: $0) }
                     didChange = (prevComparable != nextComparable)
                 }
                 let callbacks = self.asyncRefreshWaiters
@@ -894,11 +986,17 @@ public class SharedPreferenceStore {
             if case .invalidOnDisk(let badFP) = snapshotState, let badFP, badFP == current {
                 return
             }
+            if shouldSkipForTransientBackoffLocked(currentFingerprint: current) {
+                return
+            }
             reloadFromDisk(preCapturedFingerprint: current)
         } else {
             // File is absent (or unstatable): only skip reload when we ALREADY verified absence.
             // If the previous state was `.valid` or `.invalidOnDisk`, reload so stale cached keys clear (S2-23).
             if snapshotState == .absent && !FileManager.default.fileExists(atPath: fileURL.path) {
+                return
+            }
+            if shouldSkipForTransientBackoffLocked(currentFingerprint: nil) {
                 return
             }
             reloadFromDisk(preCapturedFingerprint: nil)
@@ -909,31 +1007,12 @@ public class SharedPreferenceStore {
     /// newly loaded disk contents so external writes never clobber unsaved local edits.
     private func reloadFromDisk(preCapturedFingerprint: FileFingerprint? = nil) {
         _diskReloadCountForTesting += 1
-        let snapshot = Self.loadValidatedSnapshot(
+        let outcome = Self.loadValidatedSnapshot(
             from: fileURL,
             diskReader: diskDataReaderForTesting,
             afterReadHook: afterDiskReadBeforeFingerprintCapture
         )
-        var loaded: [String: Any]
-        if let dict = snapshot.dict {
-            loaded = dict
-            snapshotState = snapshot.fingerprint.map { .valid($0) } ?? .uninitialized
-        } else if snapshot.fileExists {
-            os_log("WARNING: plist at %{private}@ exists but failed to parse — keeping cached values",
-                   log: logger, type: .error, fileURL.path)
-            loaded = cache
-            snapshotState = .invalidOnDisk(snapshot.fingerprint ?? preCapturedFingerprint)
-        } else {
-            loaded = [:]
-            snapshotState = .absent
-        }
-        for key in dirtyRemovals {
-            loaded.removeValue(forKey: key)
-        }
-        for (key, value) in dirtyValues {
-            loaded[key] = value
-        }
-        cache = loaded
+        applyLoadedOutcomeLocked(outcome, preCapturedFingerprint: preCapturedFingerprint)
     }
 
     private static func fileFingerprint(of url: URL) -> FileFingerprint? {

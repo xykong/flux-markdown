@@ -560,7 +560,7 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(capturedDirectOpIDs[0], capturedDirectOpIDs[1], "Retry after unconfirmed timeout must reuse operationID")
         XCTAssertEqual(
             win.statusTextForTesting,
-            ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
+            ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown.")
         )
 
         // 3. Local validation rejection (notes > 8,000 UTF-8 bytes) also surfaces failure without launching.
@@ -570,7 +570,7 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(capturedDirectOpIDs.count, callsBeforeOversized, "Oversized notes must reject locally without XPC launch")
         XCTAssertEqual(
             win.statusTextForTesting,
-            ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
+            ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown.")
         )
         XCTAssertFalse(win.isFailureActionsHiddenForTesting)
     }

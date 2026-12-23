@@ -98,6 +98,10 @@ enum QuickLookShortcutProbeScanner {
             visited += 1
 
             let info = inspectNode(nodeID)
+            if isDeadlineExceeded() {
+                truncatedByDeadline = true
+                break
+            }
             if info.axErrorOccurred {
                 axErrorCount += 1
             }
@@ -107,6 +111,10 @@ enum QuickLookShortcutProbeScanner {
                 if let pid = info.pid {
                     if pid == finderPID { hostOwned += 1 }
                     let signature = authenticatePID(pid)
+                    if isDeadlineExceeded() {
+                        truncatedByDeadline = true
+                        break
+                    }
                     let evidence = QuickLookShortcutEvidence(
                         permissionGranted: permissionGranted,
                         finderFrontmost: true,
@@ -143,6 +151,9 @@ enum QuickLookShortcutProbeScanner {
 
         if !focusChanged && !isFocusUnchanged() {
             focusChanged = true
+        }
+        if !truncatedByDeadline && isDeadlineExceeded() {
+            truncatedByDeadline = true
         }
 
         let incomplete = truncatedByNodeCap || truncatedByDepthCap || truncatedByDeadline

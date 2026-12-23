@@ -1694,12 +1694,16 @@ enum PreviewFileReader {
         /// odd UTF-16 byte or trailing high surrogate, incomplete UTF-32 unit, or partial multi-byte
         /// legacy character) so callers record the actual decoded byte end and signal pending bytes (Q9-20, Q22-09).
         var hasIncompleteTrailingSequence: Bool = false
+        /// Number of raw bytes actually sampled for this snapshot (e.g., `prefix.count` for truncated
+        /// head reads, or `nil` when sampling extended to `revision.size`; Q23-06).
+        var sampledByteCount: UInt64? = nil
         /// Number of trailing bytes trimmed during decoding because they formed an incomplete character (Q22-09).
         var trimmedTrailingBytes: Int = 0
-        /// Byte offset of the decoded visible end of the snapshot (`revision.size - trimmedTrailingBytes`; Q22-09).
+        /// Byte offset of the decoded visible end of the snapshot (`sampledEnd - trimmedTrailingBytes`; Q22-09, Q23-06).
         var displayedEndByte: UInt64 {
+            let sampledEnd = sampledByteCount.map { startByte + $0 } ?? revision.size
             let trimmed = UInt64(max(0, trimmedTrailingBytes))
-            return revision.size >= trimmed ? revision.size - trimmed : revision.size
+            return sampledEnd >= trimmed ? sampledEnd - trimmed : sampledEnd
         }
         /// Exact raw file bytes when the entire file fit within the preview limit (non-truncated),
         /// enabling byte-faithful reload synchronization for TSV documents without a second read (H8-04).
@@ -1900,6 +1904,7 @@ enum PreviewFileReader {
             revision: revision,
             encoding: decoded.encoding,
             hasIncompleteTrailingSequence: !truncated && decoded.trimmedTrailingBytes > 0,
+            sampledByteCount: UInt64(prefix.count),
             trimmedTrailingBytes: decoded.trimmedTrailingBytes,
             rawData: truncated ? nil : prefix,
             changedDuringRead: changedDuringRead

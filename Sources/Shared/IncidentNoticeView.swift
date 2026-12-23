@@ -103,6 +103,10 @@ final class IncidentNotice: NSView {
     private var reportButtonView: NSButton?
     private var optionsPopupButton: NSPopUpButton?
     private var closeButtonView: NSButton?
+    private weak var fallbackSelectableBox: NSScrollView?
+    private weak var fallbackSelectableTextView: NSTextView?
+    private weak var fallbackActionButton: NSButton?
+    private var fallbackActionTitleKey: String?
     private var refreshAdditionalLocalization: (() -> Void)?
     private let contentStack = NSStackView()
     private let outerScrollView = NSScrollView()
@@ -354,6 +358,14 @@ final class IncidentNotice: NSView {
             }
         }
         closeButtonView?.title = ErrorFeedback.text("Close")
+        if let secondaryBtn = fallbackActionButton {
+            if applyLayoutDirection {
+                secondaryBtn.userInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+            }
+            if let key = fallbackActionTitleKey {
+                secondaryBtn.title = ErrorFeedback.text(key)
+            }
+        }
         refreshAdditionalLocalization?()
         updatePreferredScrollHeight()
         needsLayout = true
@@ -387,6 +399,16 @@ final class IncidentNotice: NSView {
 
     internal func performRecoveryForTesting() {
         recover()
+    }
+
+    internal func addSecondaryActionButton(titleKey: String, action: @escaping () -> Void) {
+        let btn = ErrorActionButton(title: ErrorFeedback.text(titleKey), action: action)
+        btn.userInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+        buttonStack?.addArrangedSubview(btn)
+        fallbackActionButton = btn
+        fallbackActionTitleKey = titleKey
+        updatePreferredScrollHeight()
+        needsLayout = true
     }
 
     private func performRecoveryAction() {
@@ -430,13 +452,26 @@ final class IncidentNotice: NSView {
         }
     }
 
+    private func makeHostBoundTrackingPendingPresenter() -> (IncidentDraft) -> Void {
+        weak let hostView = superview
+        let capturedToken = Self.documentToken(for: hostView)
+        let flag = dismissalFlag
+        return { pendingDraft in
+            guard let hostView, !flag.dismissed else { return }
+            guard Self.documentToken(for: hostView) == capturedToken else { return }
+            Self.trackingPendingWarning(in: hostView, draft: pendingDraft)
+        }
+    }
+
     @objc private func report() {
         let onFailure = makeHostBoundFailurePresenter()
-        ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailure)
+        let onTrackingPending = makeHostBoundTrackingPendingPresenter()
+        ErrorFeedback.report(draft, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending)
     }
     @objc private func review() {
         let onFailure = makeHostBoundFailurePresenter()
-        ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailure)
+        let onTrackingPending = makeHostBoundTrackingPendingPresenter()
+        ErrorFeedback.report(draft, review: true, onDeliveryFailureHandled: onFailure, onTrackingPending: onTrackingPending)
     }
     internal func triggerReportForTesting() { report() }
     internal func triggerReviewForTesting() { review() }
@@ -455,6 +490,8 @@ final class IncidentNotice: NSView {
     static var revealInspectorForTesting: ((URL) -> DocumentFinderReveal.Inspection)?
     static var revealActivateViewerForTesting: (([URL]) -> Void)?
     static var revealOpenFolderForTesting: ((URL) -> Bool)?
+    /// Optional testing hook overriding path-copy writes inside `attachDocumentHandoffFailure` (Q23-15).
+    static var revealCopyTextWriterForTesting: ((String) -> Bool)?
 
     static func presentDetachedSaveReportFailure(
         draft: IncidentDraft,
@@ -559,6 +596,60 @@ final class IncidentNotice: NSView {
         }
     }
 
+    /// Non-destructive inline notice surfaced when GitHub opened successfully from a one-click
+    /// report, yet automatic reply-tracking marker registration failed or timed out (Q23-17).
+    static func trackingPendingWarning(in view: NSView, draft: IncidentDraft) {
+        let statusKey = "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report."
+        let status = NSTextField(wrappingLabelWithString: ErrorFeedback.text(statusKey))
+        weak var mountedNotice: IncidentNotice?
+        weak var weakView = view
+        let capturedToken = Self.documentToken(for: view)
+
+        let notice = IncidentNotice(draft: draft, recoveryTitle: "Try Again", recovery: {
+            ErrorFeedback.report(
+                draft,
+                onDeliveryFailureHandled: { failedDraft, unconfirmed in
+                    guard let hostView = weakView, Self.documentToken(for: hostView) == capturedToken else { return false }
+                    Self.fallback(in: hostView, draft: failedDraft, unconfirmed: unconfirmed)
+                    return true
+                },
+                onTrackingPending: { _ in
+                    status.stringValue = ErrorFeedback.text(statusKey)
+                },
+                onConfirmed: { _ in
+                    mountedNotice?.removeFromSuperview()
+                }
+            )
+        }, dismissesOnRecovery: false, isFallbackOverlay: true)
+        mountedNotice = notice
+
+        let openFollowUpBtn = ErrorActionButton(title: ErrorFeedback.text("Open My Feedback")) {
+            ErrorFeedback.openFollowUp(draft.incident)
+        }
+        let dir: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+        status.userInterfaceLayoutDirection = dir
+        openFollowUpBtn.userInterfaceLayoutDirection = dir
+        notice.buttonStack?.addArrangedSubview(openFollowUpBtn)
+        notice.fallbackActionButton = openFollowUpBtn
+        notice.fallbackActionTitleKey = "Open My Feedback"
+        notice.refreshAdditionalLocalization = { [weak notice, weak status] in
+            let currentDir: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+            status?.userInterfaceLayoutDirection = currentDir
+            status?.stringValue = ErrorFeedback.text(statusKey)
+            if let actionBtn = notice?.fallbackActionButton {
+                actionBtn.userInterfaceLayoutDirection = currentDir
+                if let key = notice?.fallbackActionTitleKey {
+                    actionBtn.title = ErrorFeedback.text(key)
+                }
+            }
+        }
+
+        notice.contentStack.insertArrangedSubview(status, at: 0)
+        status.widthAnchor.constraint(equalTo: notice.contentStack.widthAnchor).isActive = true
+        notice.updatePreferredScrollHeight()
+        mount(notice, in: view, preserveOtherKinds: true)
+    }
+
     static func fallback(in view: NSView, draft: IncidentDraft, unconfirmed: Bool = false) {
         let initialStatusKey = unconfirmed
             ? "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."
@@ -614,6 +705,8 @@ final class IncidentNotice: NSView {
                     scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
                     selectableBox = scroll
                     selectableTextView = textView
+                    mountedNotice?.fallbackSelectableBox = scroll
+                    mountedNotice?.fallbackSelectableTextView = textView
 
                     // In the sandboxed Quick Look extension (which holds read-only user-selected
                     // file access and cannot write arbitrary folders; Q22-41), route saving through
@@ -622,8 +715,10 @@ final class IncidentNotice: NSView {
                     let canSaveDirectly = !ErrorFeedback.isQuickLookProcess || saveReportDestinationProvider != nil
                     if saveButton == nil {
                         let btn: ErrorActionButton
+                        let actionTitleKey: String
                         if canSaveDirectly {
-                            btn = ErrorActionButton(title: ErrorFeedback.text("Save Report…")) {
+                            actionTitleKey = "Save Report…"
+                            btn = ErrorActionButton(title: ErrorFeedback.text(actionTitleKey)) {
                                 // Evaluate the latest draft.finalReportText lazily at Save activation so removed notes
                                 // or excluded diagnostics are never written from a stale first copy attempt (H10, H5-11).
                                 let latestReport = draft.finalReportText
@@ -709,12 +804,15 @@ final class IncidentNotice: NSView {
                                 }
                             }
                         } else {
-                            btn = ErrorActionButton(title: ErrorFeedback.text("Review Feedback…")) {
+                            actionTitleKey = "Review Feedback…"
+                            btn = ErrorActionButton(title: ErrorFeedback.text(actionTitleKey)) {
                                 ErrorFeedback.report(draft, review: true)
                             }
                         }
                         btn.userInterfaceLayoutDirection = direction
                         mountedNotice?.buttonStack?.addArrangedSubview(btn)
+                        mountedNotice?.fallbackActionButton = btn
+                        mountedNotice?.fallbackActionTitleKey = actionTitleKey
                         saveButton = btn
                     }
                     mountedNotice?.updatePreferredScrollHeight()
@@ -724,13 +822,18 @@ final class IncidentNotice: NSView {
         }, dismissesOnRecovery: false, isFallbackOverlay: true)
         mountedNotice = notice
         status.userInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
-        notice.refreshAdditionalLocalization = { [weak status, weak selectableBox, weak saveButton] in
+        notice.refreshAdditionalLocalization = { [weak notice, weak status] in
             let dir: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
             status?.userInterfaceLayoutDirection = dir
-            selectableBox?.userInterfaceLayoutDirection = dir
-            saveButton?.userInterfaceLayoutDirection = dir
             status?.stringValue = ErrorFeedback.text(currentStatusKey)
-            saveButton?.title = ErrorFeedback.text("Save Report…")
+            notice?.fallbackSelectableBox?.userInterfaceLayoutDirection = dir
+            notice?.fallbackSelectableTextView?.userInterfaceLayoutDirection = dir
+            if let actionBtn = notice?.fallbackActionButton {
+                actionBtn.userInterfaceLayoutDirection = dir
+                if let key = notice?.fallbackActionTitleKey {
+                    actionBtn.title = ErrorFeedback.text(key)
+                }
+            }
         }
 
         notice.contentStack.insertArrangedSubview(status, at: 0)
@@ -905,6 +1008,8 @@ final class IncidentNotice: NSView {
                 let inspector = Self.revealInspectorForTesting ?? { DocumentFinderReveal.inspect($0) }
                 let activate = Self.revealActivateViewerForTesting ?? { NSWorkspace.shared.activateFileViewerSelecting($0) }
                 let openFolder = Self.revealOpenFolderForTesting ?? { NSWorkspace.shared.open($0) }
+                let copyWriter = Self.revealCopyTextWriterForTesting
+                let realPathWriter: (String) -> Bool = copyWriter ?? { SafePasteboard.write($0) }
                 DocumentFinderReveal.revealAsync(fileURL, inspector: inspector, activateFileViewer: activate) { outcome in
                     guard let hostView = weakView, Self.documentToken(for: hostView) == capturedToken else { return }
                     guard let failure = DocumentFinderReveal.failurePresentation(
@@ -914,21 +1019,56 @@ final class IncidentNotice: NSView {
                         onFolderOpenFailure: { failedURL in
                             guard let v = weakView, Self.documentToken(for: v) == capturedToken else { return }
                             let copyInc = ErrorFeedback.capture(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder")
-                            Self.attachCopyLinkFailure(to: v, incident: copyInc, text: failedURL.path)
+                            Self.attachCopyLinkFailure(
+                                to: v,
+                                incident: copyInc,
+                                text: failedURL.path,
+                                recoveryTitleKey: "Copy Document Path",
+                                failureMessageKey: "Could not copy the document path. Select it below to copy manually.",
+                                revealSelectableImmediately: false,
+                                writer: realPathWriter
+                            )
                         },
                         onCopyFailure: { failedURL in
                             guard let v = weakView, Self.documentToken(for: v) == capturedToken else { return }
                             let copyInc = ErrorFeedback.capture(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder")
-                            Self.attachCopyLinkFailure(to: v, incident: copyInc, text: failedURL.path, writer: { _ in false })
+                            Self.attachCopyLinkFailure(
+                                to: v,
+                                incident: copyInc,
+                                text: failedURL.path,
+                                recoveryTitleKey: "Copy Document Path",
+                                failureMessageKey: "Could not copy the document path. Select it below to copy manually.",
+                                revealSelectableImmediately: true,
+                                writer: realPathWriter
+                            )
                         }
                     ) else { return }
                     let revealIncident = ErrorFeedback.capture(.fileRead, error: failure.error, reason: failure.reason, stage: "reveal-finder")
+                    let action: () -> Void
+                    if failure.recoveryTitle == "Copy Document Path", let copyWriter {
+                        action = {
+                            guard let v = weakView, Self.documentToken(for: v) == capturedToken else { return }
+                            if !copyWriter(fileURL.path) {
+                                Self.attachCopyLinkFailure(
+                                    to: v,
+                                    incident: revealIncident,
+                                    text: fileURL.path,
+                                    recoveryTitleKey: "Copy Document Path",
+                                    failureMessageKey: "Could not copy the document path. Select it below to copy manually.",
+                                    revealSelectableImmediately: true,
+                                    writer: copyWriter
+                                )
+                            }
+                        }
+                    } else {
+                        action = failure.recoveryAction
+                    }
                     Self.attach(
                         to: hostView,
                         incident: revealIncident,
                         guidance: failure.guidance,
                         recoveryTitle: failure.recoveryTitle,
-                        recovery: failure.recoveryAction,
+                        recovery: action,
                         dismissesOnRecovery: false,
                         preserveOtherKinds: true
                     )
@@ -950,30 +1090,32 @@ final class IncidentNotice: NSView {
         )
     }
 
-    /// Attaches an inline destination-failure notice whose "Copy Link" recovery checks pasteboard
-    /// success and reveals a selectable link/path without removing the notice if copying fails.
+    /// Attaches an inline destination-failure notice whose copy recovery checks pasteboard
+    /// success and reveals a selectable link/path without removing the notice if copying fails (Q23-15).
     static func attachCopyLinkFailure(
         to view: NSView,
         incident: ErrorIncident,
         text: String,
+        recoveryTitleKey: String = "Copy Link",
+        failureMessageKey: String = "Could not copy the link. Select it below to copy manually.",
+        revealSelectableImmediately: Bool = false,
         writer: @escaping (String) -> Bool = { SafePasteboard.write($0) }
     ) {
         weak var mountedNotice: IncidentNotice?
         var selectableField: NSTextField?
         var failureLabel: NSTextField?
 
-        let notice = IncidentNotice(draft: IncidentDraft(incident), recoveryTitle: "Copy Link", recovery: {
-            if writer(text) {
-                mountedNotice?.removeFromSuperview()
-                return
-            }
+        let revealSelectable: () -> Void = {
             guard let stack = mountedNotice?.contentStack, selectableField == nil else { return }
-            let label = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Could not copy the link. Select it below to copy manually."))
+            let dir: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+            let label = NSTextField(wrappingLabelWithString: ErrorFeedback.text(failureMessageKey))
             label.font = .systemFont(ofSize: 11)
             label.textColor = .secondaryLabelColor
+            label.userInterfaceLayoutDirection = dir
             let field = NSTextField(wrappingLabelWithString: text)
             field.isSelectable = true
             field.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+            field.userInterfaceLayoutDirection = dir
             stack.addArrangedSubview(label)
             stack.addArrangedSubview(field)
             label.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
@@ -982,10 +1124,24 @@ final class IncidentNotice: NSView {
             mountedNotice?.needsLayout = true
             failureLabel = label
             selectableField = field
+        }
+
+        let notice = IncidentNotice(draft: IncidentDraft(incident), recoveryTitle: recoveryTitleKey, recovery: {
+            if writer(text) {
+                mountedNotice?.removeFromSuperview()
+                return
+            }
+            revealSelectable()
         }, dismissesOnRecovery: false)
         mountedNotice = notice
+        if revealSelectableImmediately {
+            revealSelectable()
+        }
         notice.refreshAdditionalLocalization = {
-            failureLabel?.stringValue = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
+            let dir: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+            failureLabel?.userInterfaceLayoutDirection = dir
+            failureLabel?.stringValue = ErrorFeedback.text(failureMessageKey)
+            selectableField?.userInterfaceLayoutDirection = dir
         }
 
         mount(notice, in: view, preserveOtherKinds: true)

@@ -361,3 +361,10 @@
 "The original document excerpt is no longer retained after many errors. The original error details were preserved." = "发生较多错误后已不再保留原始文档片段，但原始错误详情已完整保留。";
 "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "已打开 GitHub，但暂时无法自动登记回复追踪。请在 FluxMarkdown 中打开“我的反馈”来追踪此报告。";
 "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "此前保存的附件上传记录在服务器上已不可用。请点击“继续”重新上传一份副本，或取消勾选附件以继续。";
+
+/* Round 23 Quick Look recovery & preflight */
+"Open Containing Folder" = "打开所在文件夹";
+"Copy Document Path" = "拷贝文档路径";
+"Preview update paused while text is selected. Reload when ready to apply the latest changes." = "选中文本期间已暂停更新预览。准备好后请点击“重新加载”以应用最新更改。";
+"Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder." = "在打开 FluxMarkdown 前未能及时检查文件大小。请重试，或在访达中显示该文件。";
+"Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder." = "在打开 FluxMarkdown 前无法检查文件大小。请重试，或在访达中显示该文件。";
