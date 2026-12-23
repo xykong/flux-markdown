@@ -172,7 +172,9 @@ final class Round19SharedAndQuickLookTests: XCTestCase {
         )
         XCTAssertTrue(didRewrite)
         XCTAssertTrue(unstableSnap.changedDuringRead)
-        XCTAssertFalse(unstableSnap.tailTruncatedOrReplaced)
+        // Q21-02 byte-level scan verification detects the in-place byte overwrite directly,
+        // flagging tailTruncatedOrReplaced = true even when file size and inode stay unchanged.
+        XCTAssertTrue(unstableSnap.tailTruncatedOrReplaced)
         XCTAssertEqual(unstableSnap.content, "zz")
 
         // Stable read after rewrite starts at byte 16 and returns full W-byte window.

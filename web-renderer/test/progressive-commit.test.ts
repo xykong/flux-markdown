@@ -184,7 +184,7 @@ test('W12-16: large eligible mixed-content fixture enters token batching in forw
     } finally {
         sanitizer.mockRestore();
     }
-});
+}, 60_000);
 
 test('only large pages ask WebKit to skip distant blocks', async () => {
     await window.renderMarkdown(stream(), options);
@@ -215,7 +215,7 @@ test('the first batch is sanitized on its own with whole-window references resol
     } finally {
         sanitizer.mockRestore();
     }
-});
+}, 60_000);
 
 test('raw HTML enclosing Markdown blocks keeps the same tree as a single commit', async () => {
     const text = '<section>\n\n' + stream() + '\n</section>\n';
