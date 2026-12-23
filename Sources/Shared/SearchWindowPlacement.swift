@@ -52,6 +52,10 @@ final class DocumentWindowPlacementStore {
     private var standardizedToCanonical: [String: String] = [:]
     private var order: [String] = []
     private var nextSequence: UInt64 = 0
+    /// Per-canonical-document arrival high-water marks retained across consumption/discard so a
+    /// late-resolving URL alias can never undo a newer placement request (H22-06).
+    private var highWaterByPath: [String: UInt64] = [:]
+    private var highWaterOrder: [String] = []
     /// Test hook invoked whenever synchronous filesystem `resolvingSymlinksInPath()` runs (H12-23).
     var onBlockingSymlinkResolveForTesting: ((Bool) -> Void)?
 
@@ -75,7 +79,19 @@ final class DocumentWindowPlacementStore {
         lock.lock(); defer { lock.unlock() }
         return !items.isEmpty
     }
-    @discardableResult func set(_ placement: SearchWindowPlacement, for url: URL, canonicalPath: String? = nil) -> UUID {
+    @discardableResult func set(
+        _ placement: SearchWindowPlacement,
+        for url: URL,
+        canonicalPath: String? = nil
+    ) -> UUID {
+        setIfNewer(placement, for: url, canonicalPath: canonicalPath, arrivalSequence: nil) ?? UUID()
+    }
+    @discardableResult func setIfNewer(
+        _ placement: SearchWindowPlacement,
+        for url: URL,
+        canonicalPath: String? = nil,
+        arrivalSequence: UInt64?
+    ) -> UUID? {
         // Resolve symlinks outside the lock so slow volumes never stall lock holders (H9-14).
         let std = url.standardizedFileURL.path
         let path: String
@@ -86,6 +102,20 @@ final class DocumentWindowPlacementStore {
             path = url.standardizedFileURL.resolvingSymlinksInPath().path
         }
         lock.lock(); defer { lock.unlock() }
+        if let arrivalSequence {
+            if let existingHigh = highWaterByPath[path], arrivalSequence < existingHigh {
+                return nil
+            }
+            highWaterByPath[path] = arrivalSequence
+            highWaterOrder.removeAll { $0 == path }
+            highWaterOrder.append(path)
+            while highWaterOrder.count > 256 {
+                let evicted = highWaterOrder.removeFirst()
+                if items[evicted] == nil {
+                    highWaterByPath.removeValue(forKey: evicted)
+                }
+            }
+        }
         let id = UUID()
         nextSequence &+= 1
         items[path] = (id: id, placement: placement, sequence: nextSequence)
@@ -103,6 +133,11 @@ final class DocumentWindowPlacementStore {
             standardizedToCanonical = standardizedToCanonical.filter { $0.value != evicted }
         }
         return id
+    }
+    func resetHighWaterForTesting() {
+        lock.lock(); defer { lock.unlock() }
+        highWaterByPath.removeAll()
+        highWaterOrder.removeAll()
     }
     func peekID(for url: URL, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) -> UUID? {
         guard hasPendingPlacements else { return nil }

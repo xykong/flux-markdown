@@ -790,3 +790,12 @@
 "The original document excerpt is no longer retained after many errors. The original error details were preserved." = "L’extrait original du document n’est plus conservé après de nombreuses erreurs. Les détails d’origine de l’erreur ont été préservés.";
 "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "GitHub s’est ouvert, mais le suivi automatique des réponses n’a pas pu être enregistré pour le moment. Ouvrez « Mes commentaires » dans FluxMarkdown pour suivre ce rapport.";
 "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "L’envoi de pièce jointe enregistré précédemment n’est plus disponible sur le serveur. Cliquez sur Continuer pour envoyer une nouvelle copie, ou décochez la pièce jointe pour continuer sans elle.";
+
+/* Round 22 host app & CLI */
+"✅ PDF exported to: %@" = "✅ PDF exporté vers : %@";
+"Loading renderer…" = "Chargement du moteur de rendu…";
+"Capturing PDF…" = "Capture du PDF…";
+"Related earlier errors: %@" = "Erreurs antérieures associées : %@";
+"Quick Look settings were updated, but FluxMarkdown could not record repair completion on disk. Check disk space and permissions, then retry `FluxMarkdown --repair-quicklook` so settings are not reverted on next launch." = "Les réglages Coup d’œil ont été mis à jour, mais FluxMarkdown n’a pas pu enregistrer la fin de la réparation sur le disque. Vérifiez l’espace disque et les autorisations, puis relancez `FluxMarkdown --repair-quicklook` afin que les réglages ne soient pas annulés au prochain lancement.";
+"Saved text-only copy of the oldest draft. Alternate diagnostic edits were retained until you review or explicitly discard the draft." = "Copie texte uniquement du brouillon le plus ancien enregistrée. Les modifications de diagnostic alternatives ont été conservées jusqu’à ce que vous vérifiiez ou supprimiez explicitement le brouillon.";
+"Show %d Dismissed Cleanup Issues" = "Afficher %d problèmes de nettoyage ignorés";

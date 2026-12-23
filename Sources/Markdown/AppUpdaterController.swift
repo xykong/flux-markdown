@@ -109,11 +109,18 @@ final class UpdateErrorUserDriver: SPUStandardUserDriver {
 
 /// Native update recovery UI. The direct report and optional details share the frozen draft.
 final class UpdateRecoveryPanel: NSObject {
+    private final class FlippedDetailsContainerView: NSView {
+        override var isFlipped: Bool { true }
+    }
+
     static let materialsResponse = NSApplication.ModalResponse(rawValue: 1003)
     let heading = NSTextField(labelWithString: ErrorFeedback.text("Update could not be completed"))
     let guidance = NSTextField(wrappingLabelWithString: ErrorFeedback.text(FailureKind.update.guidance))
     let disclosure = NSButton()
     let details = NSStackView()
+    private let detailsScrollView = NSScrollView()
+    private let detailsDocumentView = FlippedDetailsContainerView()
+    private var detailsScrollHeightConstraint: NSLayoutConstraint?
     private let footerNote = NSTextField(wrappingLabelWithString: ErrorFeedback.text(
         "Feedback opens GitHub with this error and optional diagnostics. You review it before posting."
     ))
@@ -122,14 +129,42 @@ final class UpdateRecoveryPanel: NSObject {
                                 styleMask: [.titled, .fullSizeContentView], backing: .buffered, defer: false)
     private let content = NSStackView()
     private var width: CGFloat = 520
+    private var headerWidthConstraint: NSLayoutConstraint?
+    private var guidanceWidthConstraint: NSLayoutConstraint?
+    private var instructionsWidthConstraint: NSLayoutConstraint?
+    private var detailsScrollWidthConstraint: NSLayoutConstraint?
+    private var detailsContentWidthConstraint: NSLayoutConstraint?
+    private var footerWidthConstraint: NSLayoutConstraint?
+    private var lineWidthConstraint: NSLayoutConstraint?
+    private var actionsWidthConstraint: NSLayoutConstraint?
     /// Test-accessible draft reference and non-modal response hook so tests can drive the real
     /// embedded controls without launching modal UI (H17-39).
     let draftForTesting: IncidentDraft
     var onFinishForTesting: ((NSApplication.ModalResponse) -> Void)?
+    /// Optional test override supplying compact visible screen bounds for H22-63 clamping verification.
+    var visibleScreenFrameProviderForTesting: (() -> CGRect?)?
+    var panelFrameForTesting: CGRect { panel.frame }
+    var contentLayoutDirectionForTesting: NSUserInterfaceLayoutDirection {
+        panel.contentView?.userInterfaceLayoutDirection ?? .leftToRight
+    }
+    var detailsScrollViewForTesting: NSScrollView { detailsScrollView }
 
-    init(draft: IncidentDraft) {
+    private static func applyLayoutDirection(_ direction: NSUserInterfaceLayoutDirection, to root: NSView) {
+        root.userInterfaceLayoutDirection = direction
+        for sub in root.subviews {
+            applyLayoutDirection(direction, to: sub)
+        }
+    }
+
+    init(
+        draft: IncidentDraft,
+        languagePreference: String = ErrorFeedback.preferenceProvider().uiLanguage,
+        visibleScreenFrameProvider: (() -> CGRect?)? = nil
+    ) {
         self.draftForTesting = draft
+        self.visibleScreenFrameProviderForTesting = visibleScreenFrameProvider
         super.init()
+        let activeDirection = InterfaceLayoutDirection.appKit(for: languagePreference)
         panel.title = heading.stringValue
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
@@ -168,7 +203,14 @@ final class UpdateRecoveryPanel: NSObject {
         download.bezelColor = .controlAccentColor
         panel.defaultButtonCell = download.cell as? NSButtonCell
         actionButtons = [close, report, download]
-        width = max(520, actionButtons.reduce(82) { $0 + $1.fittingSize.width })
+        let preferredWidth = max(520, actionButtons.reduce(82) { $0 + $1.fittingSize.width })
+        let initialVisible = visibleScreenFrameProvider?() ?? panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+        if let initialVisible {
+            let maxAllowedWidth = max(320, initialVisible.width - 24)
+            width = min(preferredWidth, maxAllowedWidth)
+        } else {
+            width = preferredWidth
+        }
         let spacer = NSView()
         let actions = NSStackView(views: [close, spacer, report, download])
         actions.orientation = .horizontal
@@ -201,6 +243,20 @@ final class UpdateRecoveryPanel: NSObject {
         details.addArrangedSubview(IncidentFeedbackControls(draft: draft, prepareMaterials: { [weak self] in
             self?.finish(Self.materialsResponse)
         }))
+
+        // Wrap expandable details in a bounded NSScrollView so expanding on compact displays
+        // keeps primary actions, reporting, and Escape strictly inside the visible frame (H22-63).
+        detailsScrollView.drawsBackground = false
+        detailsScrollView.borderType = .noBorder
+        detailsScrollView.hasVerticalScroller = true
+        detailsScrollView.hasHorizontalScroller = false
+        detailsScrollView.autohidesScrollers = true
+        detailsScrollView.translatesAutoresizingMaskIntoConstraints = false
+        detailsDocumentView.translatesAutoresizingMaskIntoConstraints = false
+        details.translatesAutoresizingMaskIntoConstraints = false
+        detailsDocumentView.addSubview(details)
+        detailsScrollView.documentView = detailsDocumentView
+        detailsScrollView.isHidden = true
         details.isHidden = true
 
         footerNote.font = .systemFont(ofSize: 11)
@@ -212,25 +268,43 @@ final class UpdateRecoveryPanel: NSObject {
         content.alignment = .leading
         content.spacing = 12
         content.detachesHiddenViews = true
-        [header, disclosure, details, line, footerNote, actions].forEach(content.addArrangedSubview)
+        [header, disclosure, detailsScrollView, line, footerNote, actions].forEach(content.addArrangedSubview)
         content.setCustomSpacing(18, after: header)
         content.edgeInsets = NSEdgeInsets(top: 24, left: 24, bottom: 19, right: 24)
         let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 232))
         panel.contentView = container
         container.addSubview(content)
         content.translatesAutoresizingMaskIntoConstraints = false
-        let innerWidth = width - 48
+        let innerWidth = max(272, width - 48)
+        let hW = header.widthAnchor.constraint(equalToConstant: innerWidth)
+        let gW = guidance.widthAnchor.constraint(equalToConstant: max(180, innerWidth - 53))
+        let iW = instructions.widthAnchor.constraint(equalToConstant: max(220, innerWidth - 12))
+        let sW = detailsScrollView.widthAnchor.constraint(equalToConstant: innerWidth)
+        let dW = details.widthAnchor.constraint(equalToConstant: max(220, innerWidth - 12))
+        let sH = detailsScrollView.heightAnchor.constraint(equalToConstant: 0)
+        let fW = footerNote.widthAnchor.constraint(equalToConstant: innerWidth)
+        let lW = line.widthAnchor.constraint(equalToConstant: innerWidth)
+        let aW = actions.widthAnchor.constraint(equalToConstant: innerWidth)
+        headerWidthConstraint = hW
+        guidanceWidthConstraint = gW
+        instructionsWidthConstraint = iW
+        detailsScrollWidthConstraint = sW
+        detailsContentWidthConstraint = dW
+        detailsScrollHeightConstraint = sH
+        footerWidthConstraint = fW
+        lineWidthConstraint = lW
+        actionsWidthConstraint = aW
         NSLayoutConstraint.activate([
             content.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             content.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             content.topAnchor.constraint(equalTo: container.topAnchor),
-            header.widthAnchor.constraint(equalToConstant: innerWidth),
-            guidance.widthAnchor.constraint(equalToConstant: innerWidth - 53),
-            instructions.widthAnchor.constraint(equalToConstant: innerWidth),
-            footerNote.widthAnchor.constraint(equalToConstant: innerWidth),
-            line.widthAnchor.constraint(equalToConstant: innerWidth),
-            actions.widthAnchor.constraint(equalToConstant: innerWidth)
+            details.leadingAnchor.constraint(equalTo: detailsDocumentView.leadingAnchor),
+            details.trailingAnchor.constraint(equalTo: detailsDocumentView.trailingAnchor),
+            details.topAnchor.constraint(equalTo: detailsDocumentView.topAnchor),
+            details.bottomAnchor.constraint(equalTo: detailsDocumentView.bottomAnchor),
+            hW, gW, iW, sW, dW, sH, fW, lW, aW
         ])
+        Self.applyLayoutDirection(activeDirection, to: container)
         panel.initialFirstResponder = download
         resize(animated: false)
     }
@@ -244,24 +318,80 @@ final class UpdateRecoveryPanel: NSObject {
     }
 
     private func updateDisclosureIcon() {
-        let name = disclosure.state == .on ? "chevron.down" : "chevron.forward"
+        let isRTL = (panel.contentView?.userInterfaceLayoutDirection == .rightToLeft)
+        let collapsed = isRTL ? "chevron.backward" : "chevron.forward"
+        let name = disclosure.state == .on ? "chevron.down" : collapsed
         disclosure.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)
     }
 
+    func toggleDetailsForTesting() {
+        disclosure.state = (disclosure.state == .on) ? .off : .on
+        toggleDetails()
+    }
+
     @objc private func toggleDetails() {
-        details.isHidden = disclosure.state != .on
-        footerNote.isHidden = !details.isHidden
+        let expanded = disclosure.state == .on
+        details.isHidden = !expanded
+        detailsScrollView.isHidden = !expanded
+        footerNote.isHidden = expanded
         updateDisclosureIcon()
         resize(animated: panel.isVisible)
     }
 
     private func resize(animated: Bool) {
+        let visible = visibleScreenFrameProviderForTesting?() ?? panel.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+        let targetWidth: CGFloat
+        if let visible {
+            targetWidth = min(width, max(320, visible.width - 24))
+        } else {
+            targetWidth = width
+        }
+        let innerWidth = max(272, targetWidth - 48)
+        headerWidthConstraint?.constant = innerWidth
+        guidanceWidthConstraint?.constant = max(180, innerWidth - 53)
+        instructionsWidthConstraint?.constant = max(220, innerWidth - 12)
+        detailsScrollWidthConstraint?.constant = innerWidth
+        detailsContentWidthConstraint?.constant = max(220, innerWidth - 12)
+        footerWidthConstraint?.constant = innerWidth
+        lineWidthConstraint?.constant = innerWidth
+        actionsWidthConstraint?.constant = innerWidth
+
+        if !detailsScrollView.isHidden {
+            details.layoutSubtreeIfNeeded()
+            let naturalDetailsHeight = ceil(details.fittingSize.height)
+            detailsDocumentView.frame = NSRect(x: 0, y: 0, width: innerWidth, height: naturalDetailsHeight)
+            detailsScrollHeightConstraint?.constant = 0
+            content.layoutSubtreeIfNeeded()
+            let chromeHeight = ceil(content.fittingSize.height)
+            let maxContentHeight: CGFloat
+            if let visible {
+                let frameOverhead = panel.frameRect(forContentRect: NSRect(x: 0, y: 0, width: targetWidth, height: 200)).height - 200
+                maxContentHeight = max(180, visible.height - 24 - max(0, frameOverhead))
+            } else {
+                maxContentHeight = chromeHeight + naturalDetailsHeight
+            }
+            let availableForDetails = max(80, maxContentHeight - chromeHeight)
+            detailsScrollHeightConstraint?.constant = min(naturalDetailsHeight, availableForDetails)
+        } else {
+            detailsScrollHeightConstraint?.constant = 0
+        }
+
         content.layoutSubtreeIfNeeded()
-        let height = ceil(content.fittingSize.height)
-        var frame = panel.frameRect(forContentRect: NSRect(x: 0, y: 0, width: width, height: height))
+        var height = ceil(content.fittingSize.height)
+        if let visible {
+            let frameOverhead = panel.frameRect(forContentRect: NSRect(x: 0, y: 0, width: targetWidth, height: 200)).height - 200
+            let maxContentHeight = max(160, visible.height - 24 - max(0, frameOverhead))
+            height = min(height, maxContentHeight)
+        }
+        var frame = panel.frameRect(forContentRect: NSRect(x: 0, y: 0, width: targetWidth, height: height))
         frame.origin = NSPoint(x: panel.frame.minX, y: panel.frame.maxY - frame.height)
-        if let visible = panel.screen?.visibleFrame, frame.minY < visible.minY {
-            frame.origin.y = visible.minY
+        if let visible {
+            if frame.width > visible.width { frame.size.width = visible.width }
+            if frame.height > visible.height { frame.size.height = visible.height }
+            if frame.minY < visible.minY { frame.origin.y = visible.minY }
+            if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
+            if frame.minX < visible.minX { frame.origin.x = visible.minX }
+            if frame.maxX > visible.maxX { frame.origin.x = visible.maxX - frame.width }
         }
         panel.setFrame(frame, display: panel.isVisible, animate: animated)
         panel.recalculateKeyViewLoop()

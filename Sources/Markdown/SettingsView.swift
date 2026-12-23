@@ -798,6 +798,134 @@ private struct PreferenceSaveFailureBanner: View {
     }
 }
 
+/// Versioned state coordinator for `UsageTelemetrySetting` so out-of-order availability reads
+/// can never revert a newer write or clear a current unavailable incident, and the control stays
+/// busy through the confirming post-write readback (H22-62).
+@MainActor
+final class UsageTelemetrySettingController: ObservableObject {
+    @Published private(set) var loadState: UsageTelemetrySetting.LoadState
+    @Published private(set) var isUpdating = false
+    @Published private(set) var unavailableDraft: IncidentDraft?
+    @Published var includeUnavailableDiagnostics = true {
+        didSet {
+            unavailableDraft?.includeDiagnostics = includeUnavailableDiagnostics
+        }
+    }
+
+    private let readAvailability: (@escaping (UsageTelemetry.AvailabilityState) -> Void) -> Void
+    private let writeEnabled: (Bool, @escaping (Bool) -> Void) -> Void
+    private let presentFailure: (Bool, @escaping () -> Void) -> Void
+    private let onRenderedStateChanged: ((UsageTelemetrySetting.RenderedControlState) -> Void)?
+    private var readSequence: UInt64 = 0
+    private var minAcceptedReadSequence: UInt64 = 0
+    private var lastAppliedReadSequence: UInt64 = 0
+    private var confirmingWriteReadSequence: UInt64?
+
+    init(
+        telemetry: UsageTelemetry = .shared,
+        initialLoadState: UsageTelemetrySetting.LoadState = .loading,
+        readAvailability: ((@escaping (UsageTelemetry.AvailabilityState) -> Void) -> Void)? = nil,
+        writeEnabled: ((Bool, @escaping (Bool) -> Void) -> Void)? = nil,
+        presentFailure: ((Bool, @escaping () -> Void) -> Void)? = nil,
+        onRenderedStateChanged: ((UsageTelemetrySetting.RenderedControlState) -> Void)? = nil
+    ) {
+        self.loadState = initialLoadState
+        self.readAvailability = readAvailability ?? { cb in telemetry.readAvailabilityStateAsync(completion: cb) }
+        self.writeEnabled = writeEnabled ?? { val, cb in telemetry.setEnabledAsync(val, completion: cb) }
+        self.presentFailure = presentFailure ?? { requested, onSuccess in
+            UsageTelemetry.showPreferenceFailure(requestedEnabled: requested, telemetry: telemetry, onSuccess: { _ in
+                onSuccess()
+            })
+        }
+        self.onRenderedStateChanged = onRenderedStateChanged
+        if case .resolved(.unavailable) = initialLoadState {
+            let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+            self.unavailableDraft = IncidentDraft(incident)
+        }
+    }
+
+    var renderedState: UsageTelemetrySetting.RenderedControlState {
+        UsageTelemetrySetting.renderedControlState(for: loadState, isUpdating: isUpdating)
+    }
+
+    func refreshAvailability(completingWrite: Bool = false) {
+        // While a write + confirming readback is already in progress, ignore unrelated background
+        // triggers so no pre-write or overlapping read can clear `isUpdating` prematurely (H22-62).
+        if isUpdating && !completingWrite {
+            return
+        }
+        readSequence &+= 1
+        let seq = readSequence
+        if completingWrite {
+            confirmingWriteReadSequence = seq
+        }
+        readAvailability { [weak self] state in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard seq >= self.minAcceptedReadSequence, seq >= self.lastAppliedReadSequence else {
+                    return
+                }
+                self.lastAppliedReadSequence = seq
+                if self.confirmingWriteReadSequence == seq {
+                    self.confirmingWriteReadSequence = nil
+                    self.isUpdating = false
+                }
+                self.loadState = .resolved(state)
+                if case .unavailable = state {
+                    if self.unavailableDraft == nil {
+                        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+                        let draft = IncidentDraft(incident)
+                        draft.includeDiagnostics = self.includeUnavailableDiagnostics
+                        self.unavailableDraft = draft
+                    }
+                } else {
+                    self.unavailableDraft = nil
+                }
+                self.onRenderedStateChanged?(self.renderedState)
+            }
+        }
+    }
+
+    func ensureUnavailableDraft() -> IncidentDraft {
+        if let existing = unavailableDraft {
+            existing.includeDiagnostics = includeUnavailableDiagnostics
+            return existing
+        }
+        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
+        let draft = IncidentDraft(incident)
+        draft.includeDiagnostics = includeUnavailableDiagnostics
+        unavailableDraft = draft
+        return draft
+    }
+
+    func applyEnabled(_ newValue: Bool) {
+        guard !isUpdating else { return }
+        isUpdating = true
+        // Invalidate ALL in-flight pre-write reads before starting the write so a late earlier
+        // observation can never overwrite the newly persisted choice (H22-62).
+        readSequence &+= 1
+        minAcceptedReadSequence = readSequence + 1
+        confirmingWriteReadSequence = nil
+        onRenderedStateChanged?(renderedState)
+        writeEnabled(newValue) { [weak self] saved in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if saved {
+                    // Keep `isUpdating == true` through the authoritative confirming readback so
+                    // the switch cannot accept repeated changes against stale UI state (H22-62).
+                    self.refreshAvailability(completingWrite: true)
+                } else {
+                    self.isUpdating = false
+                    self.onRenderedStateChanged?(self.renderedState)
+                    self.presentFailure(newValue) { [weak self] in
+                        self?.refreshAvailability()
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct UsageTelemetrySetting: View {
     /// Distinguishes initial async loading from a confirmed `.unavailable` read error (H10-55).
     enum LoadState: Equatable {
@@ -814,14 +942,8 @@ struct UsageTelemetrySetting: View {
     }
 
     let telemetry: UsageTelemetry
-    let onRenderedStateChangedForTesting: ((RenderedControlState) -> Void)?
-    @State private var loadState: LoadState = .loading
-    @State private var isUpdating = false
+    @StateObject private var controller: UsageTelemetrySettingController
     @State private var showDetails = false
-    /// Frozen draft captured right when `.unavailable` is observed so disclosure, diagnostic opt-out,
-    /// and Review Feedback all bind to that exact failure snapshot (H11-33).
-    @State private var unavailableDraft: IncidentDraft?
-    @State private var includeUnavailableDiagnostics = true
 
     init(
         telemetry: UsageTelemetry = .shared,
@@ -829,12 +951,11 @@ struct UsageTelemetrySetting: View {
         onRenderedStateChangedForTesting: ((RenderedControlState) -> Void)? = nil
     ) {
         self.telemetry = telemetry
-        self.onRenderedStateChangedForTesting = onRenderedStateChangedForTesting
-        self._loadState = State(initialValue: initialLoadState)
-        if case .resolved(.unavailable) = initialLoadState {
-            let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
-            self._unavailableDraft = State(initialValue: IncidentDraft(incident))
-        }
+        self._controller = StateObject(wrappedValue: UsageTelemetrySettingController(
+            telemetry: telemetry,
+            initialLoadState: initialLoadState,
+            onRenderedStateChanged: onRenderedStateChangedForTesting
+        ))
     }
 
     static func renderedControlState(for loadState: LoadState, isUpdating: Bool) -> RenderedControlState {
@@ -856,61 +977,24 @@ struct UsageTelemetrySetting: View {
         }
     }
 
-    var currentLoadStateForTesting: LoadState { loadState }
-    var showsLoadingIndicatorForTesting: Bool { loadState == .loading }
-    var unavailableDraftForTesting: IncidentDraft? { unavailableDraft }
-
-    private var isEnabled: Bool {
-        if case .resolved(.enabled) = loadState { return true }
-        return false
-    }
+    var currentLoadStateForTesting: LoadState { controller.loadState }
+    var showsLoadingIndicatorForTesting: Bool { controller.loadState == .loading }
+    var unavailableDraftForTesting: IncidentDraft? { controller.unavailableDraft }
 
     private func refreshAvailability() {
-        telemetry.readAvailabilityStateAsync { state in
-            loadState = .resolved(state)
-            if case .unavailable = state {
-                if unavailableDraft == nil {
-                    let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
-                    let draft = IncidentDraft(incident)
-                    draft.includeDiagnostics = includeUnavailableDiagnostics
-                    unavailableDraft = draft
-                }
-            } else {
-                unavailableDraft = nil
-            }
-            onRenderedStateChangedForTesting?(Self.renderedControlState(for: loadState, isUpdating: isUpdating))
-        }
+        controller.refreshAvailability()
     }
 
     private func ensureUnavailableDraft() -> IncidentDraft {
-        if let existing = unavailableDraft {
-            existing.includeDiagnostics = includeUnavailableDiagnostics
-            return existing
-        }
-        let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
-        let draft = IncidentDraft(incident)
-        draft.includeDiagnostics = includeUnavailableDiagnostics
-        unavailableDraft = draft
-        return draft
+        controller.ensureUnavailableDraft()
     }
 
     private func applyEnabled(_ newValue: Bool) {
-        guard !isUpdating else { return }
-        isUpdating = true
-        telemetry.setEnabledAsync(newValue) { saved in
-            isUpdating = false
-            if saved {
-                refreshAvailability()
-            } else {
-                UsageTelemetry.showPreferenceFailure(requestedEnabled: newValue, telemetry: telemetry, onSuccess: { _ in
-                    refreshAvailability()
-                })
-            }
-        }
+        controller.applyEnabled(newValue)
     }
 
     var body: some View {
-        let rendered = Self.renderedControlState(for: loadState, isUpdating: isUpdating)
+        let rendered = controller.renderedState
         VStack(alignment: .leading, spacing: 6) {
             switch rendered {
             case .loading(let indicatorID, let rowID, let label, let statusText):
@@ -944,10 +1028,9 @@ struct UsageTelemetrySetting: View {
                     .foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                 Toggle(ErrorFeedback.text("Include diagnostics"), isOn: Binding(
-                    get: { includeUnavailableDiagnostics },
+                    get: { controller.includeUnavailableDiagnostics },
                     set: { newValue in
-                        includeUnavailableDiagnostics = newValue
-                        unavailableDraft?.includeDiagnostics = newValue
+                        controller.includeUnavailableDiagnostics = newValue
                     }
                 ))
                 .font(.caption)
@@ -1016,6 +1099,9 @@ final class AppRelaunchCoordinator: ObservableObject {
     /// Active relaunch request identifier invalidated on cancellation so late flush callbacks
     /// from a cancelled Restart Now can never recreate `pendingConfirmedBundleURL` or terminate (H11-04).
     private var activeRequestID: UUID?
+    /// Tracks which active relaunch request is explicitly awaiting confirmation from a diagnostic
+    /// history warning so a cancelled or superseded warning closure can never reactivate relaunch (H22-61).
+    private var awaitingHistoryWarningRequestID: UUID?
     var hasPendingConfirmedRelaunch: Bool { pendingConfirmedBundleURL != nil }
     func setPendingConfirmedBundleURLForTesting(_ url: URL?) { pendingConfirmedBundleURL = url }
 
@@ -1110,11 +1196,13 @@ final class AppRelaunchCoordinator: ObservableObject {
         isRelaunching = true
         let requestID = UUID()
         activeRequestID = requestID
+        awaitingHistoryWarningRequestID = nil
         flushPreferencesDetailed { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self, self.activeRequestID == requestID else { return }
                 guard result.preferencesSaved else {
                     self.activeRequestID = nil
+                    self.awaitingHistoryWarningRequestID = nil
                     self.isRelaunching = false
                     self.pendingConfirmedBundleURL = nil
                     let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "preference-save")
@@ -1126,18 +1214,18 @@ final class AppRelaunchCoordinator: ObservableObject {
                 if !result.historySaved {
                     // Preferences saved, while diagnostic history (e.g. preserved future-schema file) could not update.
                     // Identify diagnostic history explicitly and offer to proceed with Restart Now (Q11-07).
+                    // Require the exact active request AND awaiting-confirmation state so a cancelled
+                    // or superseded warning closure can never bypass a fresh preference flush (H22-61).
                     self.isRelaunching = false
                     self.pendingConfirmedBundleURL = nil
+                    self.awaitingHistoryWarningRequestID = requestID
                     let incident = ErrorFeedback.capture(.relaunch, reason: .operationFailed, stage: "diagnostic-history-save")
                     self.presentHistoryWarning(incident, result.historyUnreadableOnDisk) { [weak self] in
-                        guard let self else { return }
-                        if self.activeRequestID == nil {
-                            let proceedID = UUID()
-                            self.activeRequestID = proceedID
-                            self.continueRelaunchAfterPreferencesSaved(requestID: proceedID)
-                        } else if self.activeRequestID == requestID {
-                            self.continueRelaunchAfterPreferencesSaved(requestID: requestID)
-                        }
+                        guard let self,
+                              self.activeRequestID == requestID,
+                              self.awaitingHistoryWarningRequestID == requestID else { return }
+                        self.awaitingHistoryWarningRequestID = nil
+                        self.continueRelaunchAfterPreferencesSaved(requestID: requestID)
                     }
                     return
                 }
@@ -1147,9 +1235,10 @@ final class AppRelaunchCoordinator: ObservableObject {
     }
 
     /// Cancels a deferred relaunch and retires any in-flight preference flush so a late callback
-    /// cannot re-arm relaunch or trigger a second quit (H10-21, H11-04).
+    /// cannot re-arm relaunch or trigger a second quit (H10-21, H11-04, H22-61).
     func cancelPendingRelaunch() {
         activeRequestID = nil
+        awaitingHistoryWarningRequestID = nil
         pendingConfirmedBundleURL = nil
         isRelaunching = false
     }

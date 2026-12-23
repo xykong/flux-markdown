@@ -267,13 +267,18 @@ struct WindowAccessor: NSViewRepresentable {
         }
         let nextGen = (pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value ?? 0) &+ 1
         pendingCanonicalResolveGenByWindow.setObject(NSNumber(value: nextGen), forKey: window)
+        let capturedAttachmentEpoch = coordinator.attachmentEpoch
         let capturedInteractionGen = userInteractionStates.object(forKey: window)?.interactionGeneration ?? 0
         let stdPath = url.standardizedFileURL.path
         let resolver = canonicalPathResolverForTesting ?? { $0.standardizedFileURL.resolvingSymlinksInPath().path }
         canonicalPathResolutionQueue.async { [weak window, weak coordinator] in
             let resolved = resolver(url)
             DispatchQueue.main.async {
+                // Require the coordinator to still own this exact window and attachment epoch so a
+                // detached or stopped window never consumes a pending placement for another owner (H22-09).
                 guard let window, let coordinator,
+                      coordinator.window === window,
+                      coordinator.attachmentEpoch == capturedAttachmentEpoch,
                       coordinator.currentFileURL == url,
                       pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value == nextGen else {
                     completion?(nil)
@@ -313,14 +318,22 @@ struct WindowAccessor: NSViewRepresentable {
 
     func makeNSView(context: Context) -> WindowObservingView {
         let view = WindowObservingView()
-        view.onWindowAttach = { window in
-            onWindowAttached?(window)
+        let coordinator = context.coordinator
+        coordinator.currentFileURL = fileURL
+        coordinator.onWindowAttachedCallback = onWindowAttached
+        view.onWindowDetach = { [weak coordinator] in
+            coordinator?.stopMonitoring()
+        }
+        view.onWindowAttach = { [weak coordinator] window in
+            guard let coordinator else { return }
+            let latestURL = coordinator.currentFileURL
+            coordinator.onWindowAttachedCallback?(window)
             window.minSize = Self.minimumRestorableWindowSize
             let preAttachFrame = Self.takePreAttachSearchFrame(for: window)
 
             let startupPhase: Coordinator.StartupPhase
-            let cachedCanon = fileURL.flatMap { Self.cachedCanonicalPath(for: window, url: $0) }
-            if let fileURL, let frame = Self.applyPendingSearchPlacement(to: window, for: fileURL, canonicalPath: cachedCanon, allowBlockingSymlinkResolution: false, ownerID: context.coordinator.attachmentID) {
+            let cachedCanon = latestURL.flatMap { Self.cachedCanonicalPath(for: window, url: $0) }
+            if let latestURL, let frame = Self.applyPendingSearchPlacement(to: window, for: latestURL, canonicalPath: cachedCanon, allowBlockingSymlinkResolution: false, ownerID: coordinator.attachmentID) {
                 startupPhase = .restoring(targetFrame: frame)
             } else if let preAttachFrame, !Self.isInFullScreenContext(window) {
                 Self.applyFrameApplications(to: window, targetFrame: preAttachFrame, visibleFrames: Self.currentVisibleFrames())
@@ -348,11 +361,9 @@ struct WindowAccessor: NSViewRepresentable {
             // Capture the active frame version owned by this attachment so close/dismantle cancels
             // only this coordinator's delayed reapplications without breaking a newer owner (H11-34).
             let attachedFrameVersion = Self.frameVersions.object(forKey: window)
-            // Start observing changes
-            context.coordinator.currentFileURL = fileURL
-            context.coordinator.monitor(window: window, startupPhase: startupPhase, ownedFrameVersion: attachedFrameVersion)
-            if let fileURL, cachedCanon == nil {
-                Self.scheduleAsyncPlacementLookupIfNeeded(for: window, url: fileURL, coordinator: context.coordinator)
+            coordinator.monitor(window: window, startupPhase: startupPhase, ownedFrameVersion: attachedFrameVersion)
+            if let latestURL, cachedCanon == nil {
+                Self.scheduleAsyncPlacementLookupIfNeeded(for: window, url: latestURL, coordinator: coordinator)
             }
         }
         return view
@@ -361,7 +372,12 @@ struct WindowAccessor: NSViewRepresentable {
     func updateNSView(_ nsView: WindowObservingView, context: Context) {
         let previousURL = context.coordinator.currentFileURL
         context.coordinator.currentFileURL = fileURL
+        context.coordinator.onWindowAttachedCallback = onWindowAttached
         if let window = nsView.window {
+            if context.coordinator.window !== window {
+                nsView.rebindToCurrentWindowIfNeeded()
+                return
+            }
             if previousURL != fileURL,
                let binding = Self.deferredSearchPlacements.object(forKey: window),
                binding.url != fileURL {
@@ -383,6 +399,7 @@ struct WindowAccessor: NSViewRepresentable {
 
     static func dismantleNSView(_ nsView: WindowObservingView, coordinator: Coordinator) {
         nsView.onWindowAttach = nil
+        nsView.onWindowDetach = nil
         coordinator.stopMonitoring()
     }
 
@@ -606,16 +623,28 @@ struct WindowAccessor: NSViewRepresentable {
         NSScreen.screens.map(\.visibleFrame)
     }
     
-    /// Custom NSView that reliably detects when it's added to a window.
+    /// Custom NSView that tracks window detachment and reparenting across windows (H22-10).
     class WindowObservingView: NSView {
         var onWindowAttach: ((NSWindow) -> Void)?
-        private var didAttach = false
+        var onWindowDetach: (() -> Void)?
+        private weak var attachedWindow: NSWindow?
 
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
-            guard !didAttach, let window = self.window else { return }
-            didAttach = true
-            onWindowAttach?(window)
+            rebindToCurrentWindowIfNeeded()
+        }
+
+        func rebindToCurrentWindowIfNeeded() {
+            let current = self.window
+            if current === attachedWindow { return }
+            if attachedWindow != nil {
+                attachedWindow = nil
+                onWindowDetach?()
+            }
+            if let current {
+                attachedWindow = current
+                onWindowAttach?(current)
+            }
         }
     }
     
@@ -627,8 +656,12 @@ struct WindowAccessor: NSViewRepresentable {
         }
 
         let attachmentID = UUID()
+        /// Monotonic attachment epoch incremented on every monitor bind and stop so pending
+        /// off-main canonical lookups can never mutate a detached or replaced window (H22-09).
+        private(set) var attachmentEpoch: UInt64 = 0
         weak var window: NSWindow?
         var currentFileURL: URL?
+        var onWindowAttachedCallback: ((NSWindow) -> Void)?
         var observers: [NSObjectProtocol] = []
         private var ownedFrameVersion: NSUUID?
         private var startupPhase: StartupPhase = .settled
@@ -647,6 +680,7 @@ struct WindowAccessor: NSViewRepresentable {
         }
 
         func stopMonitoring() {
+            attachmentEpoch &+= 1
             observers.forEach { NotificationCenter.default.removeObserver($0) }
             observers.removeAll()
             if let window {
@@ -663,6 +697,7 @@ struct WindowAccessor: NSViewRepresentable {
         
         func monitor(window: NSWindow, startupPhase: StartupPhase, ownedFrameVersion: NSUUID? = nil) {
             stopMonitoring()
+            attachmentEpoch &+= 1
             self.window = window
             self.ownedFrameVersion = ownedFrameVersion ?? WindowAccessor.frameVersions.object(forKey: window)
             self.startupPhase = startupPhase

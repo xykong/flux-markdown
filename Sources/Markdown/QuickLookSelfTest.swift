@@ -22,6 +22,9 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
     private var runID = UUID()
     private var runStartDate = Date()
     private var generation = UUID()
+    private let pollStateLock = NSLock()
+    private var activeGeneration = UUID()
+    private var pendingPollWorkItem: DispatchWorkItem?
     private var completion: ((Outcome) -> Void)?
     private var attempts = 0
     private var completedQueryCount = 0
@@ -68,7 +71,13 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         }
         isRunning = true
         self.completion = completion
-        generation = UUID()
+        let newGen = UUID()
+        generation = newGen
+        pollStateLock.lock()
+        pendingPollWorkItem?.cancel()
+        pendingPollWorkItem = nil
+        activeGeneration = newGen
+        pollStateLock.unlock()
         runID = UUID()
         runStartDate = Date()
         token = probeToken.uuidString
@@ -120,11 +129,28 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         cancelFromUserClose()
     }
 
+    private func isGenerationActive(_ candidate: UUID) -> Bool {
+        pollStateLock.lock()
+        defer { pollStateLock.unlock() }
+        return activeGeneration == candidate
+    }
+
+    private func invalidateActiveGenerationAndCancelScheduledPoll() {
+        let nextGen = UUID()
+        generation = nextGen
+        pollStateLock.lock()
+        activeGeneration = nextGen
+        let pending = pendingPollWorkItem
+        pendingPollWorkItem = nil
+        pollStateLock.unlock()
+        pending?.cancel()
+    }
+
     private func cancelFromUserClose() {
         let completion = self.completion
         self.completion = nil
         isRunning = false
-        generation = UUID()
+        invalidateActiveGenerationAndCancelScheduledPoll()
         preview?.close()
         preview = nil
         if let activeWindow = window {
@@ -186,9 +212,13 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         let delay = pollDelayForTesting ?? 2.0
         let args = ["show", "--start", startArg, "--style", "json", "--predicate",
                     "subsystem == 'com.markdownquicklook.app' AND eventMessage CONTAINS '\(token)' AND eventMessage CONTAINS '\(nonce)'"]
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) {
+        // Retain and cancel scheduled poll work items and check a thread-safe generation token
+        // BEFORE launching `log show` so closing/cancelling skips redundant subprocess work (H22-31).
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, self.isGenerationActive(generation) else { return }
             let result = queryRunner(args)
-            let parseResult: QuickLookProbeEvidence.LogParseResult = (result.status == 0)
+            guard self.isGenerationActive(generation) else { return }
+            let parseResult: QuickLookProbeEvidence.LogParseResult = (result.status == 0 && result.isOutputComplete)
                 ? QuickLookProbeEvidence.inspectRendered(
                     in: result.output,
                     token: token,
@@ -199,8 +229,8 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                     nonce: nonce
                 )
                 : .invalidJSON
-            // Count ONLY a zero-exit response whose stdout decoded as a valid JSON log array (H10-28).
-            let queryCompleted = (result.status == 0 && parseResult != .invalidJSON)
+            // Count ONLY a zero-exit complete response whose stdout decoded as a valid JSON log array (H10-28, H22-21).
+            let queryCompleted = (result.status == 0 && result.isOutputComplete && parseResult != .invalidJSON)
             let success = (parseResult == .matched)
             DispatchQueue.main.async {
                 guard generation == self.generation, self.completion != nil else { return }
@@ -221,12 +251,18 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
                 }
             }
         }
+        pollStateLock.lock()
+        let previous = pendingPollWorkItem
+        pendingPollWorkItem = workItem
+        pollStateLock.unlock()
+        previous?.cancel()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: workItem)
     }
 
     private func finish(_ outcome: Outcome) {
         let completion = self.completion; self.completion = nil
         isRunning = false
-        generation = UUID()
+        invalidateActiveGenerationAndCancelScheduledPoll()
         preview?.close(); preview = nil
         if let activeWindow = window {
             activeWindow.delegate = nil
@@ -260,7 +296,13 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
             defaultsStore.set("evidence-unavailable", forKey: "quickLookLastProbeResult")
             defaultsStore.set(now, forKey: "quickLookLastProbeDate")
             defaultsStore.set(currentVersion, forKey: "quickLookLastProbeVersion")
-        case .alreadyRunning, .cancelled, .setupFailed:
+        case .setupFailed:
+            // Record setup failure as the latest explicit preview attempt while separately
+            // preserving the last verified outcome (H22-23).
+            defaultsStore.set("setup-failed", forKey: "quickLookLastProbeResult")
+            defaultsStore.set(now, forKey: "quickLookLastProbeDate")
+            defaultsStore.set(currentVersion, forKey: "quickLookLastProbeVersion")
+        case .alreadyRunning, .cancelled:
             break
         }
         completion?(outcome)

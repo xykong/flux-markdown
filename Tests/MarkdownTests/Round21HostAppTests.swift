@@ -650,9 +650,17 @@ final class Round21HostAppTests: XCTestCase {
         }
         wait(for: [saveDone], timeout: 5.0)
 
-        // Now Quit WITHOUT editing further -> MUST NOT resubmit doomed oversized spill or re-trigger failure!
+        // Now Quit WITHOUT editing further -> off-main survival check verifies the rescued file
+        // exists on disk without triggering a doomed oversized spill or quit warning (H21-07, H22-01)!
         let quitBatch = FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination()
-        XCTAssertNil(quitBatch, "Fully rescued unchanged oversized draft must not trigger another failed spill on quit")
+        if let quitBatch {
+            var rescuedQuitOK: Bool?
+            FeedbackMaterialWindow.waitForPendingSpillSavesAsync(forBatchID: quitBatch, timeout: 4.0) { ok in
+                rescuedQuitOK = ok
+            }
+            XCTAssertTrue(waitUntil(timeout: 5.0) { rescuedQuitOK != nil })
+            XCTAssertEqual(rescuedQuitOK, true, "Fully rescued unchanged oversized draft with surviving file must approve clean quit")
+        }
         XCTAssertFalse(FeedbackMaterialWindow.hasUnresolvedSpillFailures)
 
         // Any subsequent 1-byte edit invalidates rescue coverage -> Quit MUST attempt spill & flag failure again!
@@ -938,9 +946,15 @@ final class Round21HostAppTests: XCTestCase {
             "transactionID": "tx-missing-flag",
             "transactionState": "active",
             "preEditors": ["public.markdown": "com.example.Editor"],
+            "hasPreDisplayOrder": false,
+            "hasPreUserHasOrdered": false,
             "wroteDisplayOrder": false,
+            "displayOrderIntent": false,
             "wroteUserHasOrdered": false,
+            "userHasOrderedIntent": false,
             "wrotePluginElection": false,
+            "priorPluginElection": "enabled",
+            "pluginElectionRollbackState": "not-needed",
         ]
         try JSONSerialization.data(withJSONObject: missingPayload, options: [.sortedKeys]).write(to: missingFlagURL)
 

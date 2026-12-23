@@ -790,3 +790,12 @@
 "The original document excerpt is no longer retained after many errors. The original error details were preserved." = "The original document excerpt is no longer retained after many errors. The original error details were preserved.";
 "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report.";
 "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it.";
+
+/* Round 22 host app & CLI */
+"✅ PDF exported to: %@" = "✅ PDF exported to: %@";
+"Loading renderer…" = "Loading renderer…";
+"Capturing PDF…" = "Capturing PDF…";
+"Related earlier errors: %@" = "Related earlier errors: %@";
+"Quick Look settings were updated, but FluxMarkdown could not record repair completion on disk. Check disk space and permissions, then retry `FluxMarkdown --repair-quicklook` so settings are not reverted on next launch." = "Quick Look settings were updated, but FluxMarkdown could not record repair completion on disk. Check disk space and permissions, then retry `FluxMarkdown --repair-quicklook` so settings are not reverted on next launch.";
+"Saved text-only copy of the oldest draft. Alternate diagnostic edits were retained until you review or explicitly discard the draft." = "Saved text-only copy of the oldest draft. Alternate diagnostic edits were retained until you review or explicitly discard the draft.";
+"Show %d Dismissed Cleanup Issues" = "Show %d Dismissed Cleanup Issues";

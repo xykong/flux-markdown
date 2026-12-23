@@ -952,9 +952,15 @@ final class Round20HostAppTests: XCTestCase {
                 "transactionID": txID,
                 "transactionState": "active",
                 "editorsRestored": true,
-                "displayOrderChanged": false,
-                "userHasOrderedChanged": false,
-                "pluginElectionChanged": false
+                "hasPreDisplayOrder": false,
+                "hasPreUserHasOrdered": false,
+                "wroteDisplayOrder": false,
+                "displayOrderIntent": false,
+                "wroteUserHasOrdered": false,
+                "userHasOrderedIntent": false,
+                "wrotePluginElection": false,
+                "priorPluginElection": "enabled",
+                "pluginElectionRollbackState": "not-needed"
             ]
             try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]).write(to: url)
         }

@@ -790,3 +790,12 @@
 "The original document excerpt is no longer retained after many errors. The original error details were preserved." = "Der ursprüngliche Dokumentausschnitt wird nach vielen Fehlern nicht mehr vorgehalten. Die ursprünglichen Fehlerdetails wurden bewahrt.";
 "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "GitHub wurde geöffnet, aber die automatische Antwortverfolgung konnte derzeit nicht registriert werden. Öffnen Sie „Mein Feedback“ in FluxMarkdown, um diesen Bericht zu verfolgen.";
 "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "Der zuvor gespeicherte Anhang-Upload ist auf dem Server nicht mehr verfügbar. Klicken Sie auf „Fortfahren“, um eine neue Kopie hochzuladen, oder deaktivieren Sie den Anhang, um ohne ihn fortzufahren.";
+
+/* Round 22 host app & CLI */
+"✅ PDF exported to: %@" = "✅ PDF exportiert nach: %@";
+"Loading renderer…" = "Renderer wird geladen…";
+"Capturing PDF…" = "PDF wird erstellt…";
+"Related earlier errors: %@" = "Zugehörige frühere Fehler: %@";
+"Quick Look settings were updated, but FluxMarkdown could not record repair completion on disk. Check disk space and permissions, then retry `FluxMarkdown --repair-quicklook` so settings are not reverted on next launch." = "Die Quick-Look-Einstellungen wurden aktualisiert, aber FluxMarkdown konnte den Abschluss der Reparatur nicht auf dem Datenträger speichern. Prüfen Sie Speicherplatz und Berechtigungen und führen Sie `FluxMarkdown --repair-quicklook` erneut aus, damit die Einstellungen beim nächsten Start nicht zurückgesetzt werden.";
+"Saved text-only copy of the oldest draft. Alternate diagnostic edits were retained until you review or explicitly discard the draft." = "Nur-Text-Kopie des ältesten Entwurfs gespeichert. Abweichende Diagnosebearbeitungen wurden behalten, bis Sie den Entwurf prüfen oder ausdrücklich verwerfen.";
+"Show %d Dismissed Cleanup Issues" = "%d ausgeblendete Bereinigungsprobleme anzeigen";

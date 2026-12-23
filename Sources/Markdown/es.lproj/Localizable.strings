@@ -790,3 +790,12 @@
 "The original document excerpt is no longer retained after many errors. The original error details were preserved." = "El fragmento original del documento ya no se conserva tras numerosos errores. Se conservaron los detalles originales del error.";
 "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "GitHub se abrió, pero no se pudo registrar el seguimiento automático de respuestas en este momento. Abre «Mis comentarios» en FluxMarkdown para seguir este informe.";
 "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "La carga del archivo adjunto guardada anteriormente ya no está disponible en el servidor. Haz clic en Continuar para subir una nueva copia, o desmarca el adjunto para continuar sin él.";
+
+/* Round 22 host app & CLI */
+"✅ PDF exported to: %@" = "✅ PDF exportado a: %@";
+"Loading renderer…" = "Cargando renderizador…";
+"Capturing PDF…" = "Generando PDF…";
+"Related earlier errors: %@" = "Errores anteriores relacionados: %@";
+"Quick Look settings were updated, but FluxMarkdown could not record repair completion on disk. Check disk space and permissions, then retry `FluxMarkdown --repair-quicklook` so settings are not reverted on next launch." = "Se actualizaron los ajustes de Vista rápida, pero FluxMarkdown no pudo registrar la finalización de la reparación en disco. Comprueba el espacio en disco y los permisos, y vuelve a ejecutar `FluxMarkdown --repair-quicklook` para que los ajustes no se reviertan en el próximo inicio.";
+"Saved text-only copy of the oldest draft. Alternate diagnostic edits were retained until you review or explicitly discard the draft." = "Se guardó una copia de solo texto del borrador más antiguo. Se conservaron las ediciones de diagnóstico alternativas hasta que revises o descartes explícitamente el borrador.";
+"Show %d Dismissed Cleanup Issues" = "Mostrar %d problemas de limpieza descartados";

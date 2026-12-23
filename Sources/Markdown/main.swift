@@ -2,29 +2,35 @@ import AppKit
 
 private final class RegisterOnlyAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // B14-14: Emit per-run completion acknowledgment on stdout once AppKit launch succeeds so
-        // scripts/install.sh (`open -W -n -g -o ... --env FLUX_REGISTER_ONLY_ACK_TOKEN=...`)
-        // confirms real host startup in a sandbox-safe way instead of trusting launcher dispatch alone.
+        // B14-14, H22-24: Emit per-run completion acknowledgment on stdout through the bounded
+        // SIGPIPE-safe terminal writer once AppKit launch succeeds, failing with a defined nonzero
+        // exit code if a mandatory machine acknowledgment cannot be delivered.
         let env = ProcessInfo.processInfo.environment
         if let token = env["FLUX_REGISTER_ONLY_ACK_TOKEN"], !token.isEmpty {
-            FileHandle.standardOutput.write(Data("flux_register_only_ack=\(token)\n".utf8))
-            fflush(stdout)
+            let delivered = CLITerminalIO.emitRegisterOnlyAcknowledgment(token: token)
+            if !delivered {
+                exit(1)
+            }
         }
         NSApplication.shared.terminate(nil)
     }
 }
 
+// H22-24: Establish SIGPIPE policy BEFORE any CLI mode parses arguments or writes stdout/stderr.
+CLITerminalIO.installPipePolicy()
+
 // Strictly route mutually exclusive CLI modes before any side effects occur.
 switch CLIArgumentRouter.parse(CommandLine.arguments) {
 case .invalid(let message, let mode):
     let lang = AppearancePreference.readOnlyUILanguage()
-    fputs(CLIErrorGuidance.formatInvalidInvocation(message: message, mode: mode, languagePreference: lang), stderr)
+    let text = CLIErrorGuidance.formatInvalidInvocation(message: message, mode: mode, languagePreference: lang)
+    _ = CLITerminalIO.writeBounded(Data(text.utf8), to: STDERR_FILENO)
     exit(2)
 
 case .defaultMDState:
     let data = try JSONSerialization.data(withJSONObject: QuickLookRegistration.editorState(), options: [.sortedKeys])
-    FileHandle.standardOutput.write(data)
-    exit(0)
+    let delivered = CLITerminalIO.writeBounded(data, to: STDOUT_FILENO)
+    exit(delivered ? 0 : 1)
 
 case .repairQuickLook(let editorStateJSON):
     let lang = AppearancePreference.readOnlyUILanguage()
@@ -35,26 +41,33 @@ case .repairQuickLook(let editorStateJSON):
               let state = try? JSONSerialization.jsonObject(with: data) as? [String: String],
               QuickLookRegistration.validEditorState(state) else {
             // Use localized validation-stage Quick Look incident guidance without echoing supplied JSON (H10-29).
-            fputs(CLIErrorGuidance.formatInvalidEditorState(languagePreference: lang), stderr)
+            let errText = CLIErrorGuidance.formatInvalidEditorState(languagePreference: lang)
+            _ = CLITerminalIO.writeBounded(Data(errText.utf8), to: STDERR_FILENO)
             exit(2)
         }
         editors = state
     }
     let result = QuickLookRegistration.repairCurrentApp(editors: editors)
-    FileHandle.standardOutput.write(Data("editor_verification=\(result.editorVerificationStatus.rawValue)\n".utf8))
-    for error in result.errors { FileHandle.standardError.write(Data((error + "\n").utf8)) }
-    for warning in result.warnings { FileHandle.standardError.write(Data((warning + "\n").utf8)) }
+    let stdoutPayload = Data("editor_verification=\(result.editorVerificationStatus.rawValue)\n".utf8)
+    var stderrString = ""
+    for error in result.errors { stderrString += error + "\n" }
+    for warning in result.warnings { stderrString += warning + "\n" }
     if !result.succeeded {
-        FileHandle.standardError.write(Data(CLIErrorGuidance.formatQuickLookRepairFailure(result: result, languagePreference: lang).utf8))
+        stderrString += CLIErrorGuidance.formatQuickLookRepairFailure(result: result, languagePreference: lang)
     } else if !result.warnings.isEmpty {
         // Keep exit 0 and machine-readable warning tokens while providing actionable warning guidance and report link (H9-41).
-        FileHandle.standardError.write(Data(CLIErrorGuidance.formatQuickLookRepairWarnings(result: result, languagePreference: lang).utf8))
+        stderrString += CLIErrorGuidance.formatQuickLookRepairWarnings(result: result, languagePreference: lang)
     }
+    _ = CLITerminalIO.writeOutputs(
+        stdout: stdoutPayload,
+        stderr: stderrString.isEmpty ? nil : Data(stderrString.utf8)
+    )
     exit(result.succeeded ? 0 : 1)
 
 case .quickLookDiagnostics:
-    print(QuickLookRegistration.diagnosticSummary())
-    exit(0)
+    let summary = QuickLookRegistration.diagnosticSummary() + "\n"
+    let delivered = CLITerminalIO.writeBounded(Data(summary.utf8), to: STDOUT_FILENO)
+    exit(delivered ? 0 : 1)
 
 case .quickLookSelfTest(let probeToken):
     let lang = AppearancePreference.readOnlyUILanguage()
@@ -64,10 +77,10 @@ case .quickLookSelfTest(let probeToken):
     DispatchQueue.main.async {
         QuickLookSelfTest.shared.startWithOutcome(probeToken: probeToken) { outcome in
             let formatted = CLIErrorGuidance.formatQuickLookSelfTestResult(outcome: outcome, languagePreference: lang)
-            FileHandle.standardOutput.write(Data(formatted.stdout.utf8))
-            if !formatted.stderr.isEmpty {
-                FileHandle.standardError.write(Data(formatted.stderr.utf8))
-            }
+            _ = CLITerminalIO.writeOutputs(
+                stdout: Data(formatted.stdout.utf8),
+                stderr: formatted.stderr.isEmpty ? nil : Data(formatted.stderr.utf8)
+            )
             exit(formatted.exitCode)
         }
     }

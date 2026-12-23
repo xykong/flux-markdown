@@ -65,6 +65,10 @@ final class DocumentPositionStore {
     private var requests: [String: (UUID, DocumentPosition)] = [:]
     private var standardizedToCanonical: [String: String] = [:]
     private var order: [String] = []
+    /// Per-canonical-document arrival high-water marks retained across consumption/discard so a
+    /// late-resolving URL alias can never overtake a newer document handoff (H22-06).
+    private var highWaterByPath: [String: UInt64] = [:]
+    private var highWaterOrder: [String] = []
     private let lock = NSLock()
     /// Test hook invoked whenever synchronous filesystem `resolvingSymlinksInPath()` runs (H12-23).
     var onBlockingSymlinkResolveForTesting: ((Bool) -> Void)?
@@ -84,7 +88,22 @@ final class DocumentPositionStore {
         lock.lock(); defer { lock.unlock() }
         return !requests.isEmpty
     }
-    @discardableResult func set(_ position: DocumentPosition, for url: URL, canonicalPath: String? = nil) -> UUID {
+    /// Sets a pending position/search request (unconditional API for direct callers).
+    @discardableResult func set(
+        _ position: DocumentPosition,
+        for url: URL,
+        canonicalPath: String? = nil
+    ) -> UUID {
+        setIfNewer(position, for: url, canonicalPath: canonicalPath, arrivalSequence: nil) ?? UUID()
+    }
+    /// Sets a pending position/search request, returning `nil` if `arrivalSequence` is older than
+    /// a newer arrival already recorded for the same canonical path (even if already consumed) (H22-06).
+    @discardableResult func setIfNewer(
+        _ position: DocumentPosition,
+        for url: URL,
+        canonicalPath: String? = nil,
+        arrivalSequence: UInt64?
+    ) -> UUID? {
         // Resolve symlinks OUTSIDE the lock so a slow volume never stalls unrelated callers (H9-14).
         let std = url.standardizedFileURL.path
         let path: String
@@ -95,6 +114,20 @@ final class DocumentPositionStore {
             path = url.standardizedFileURL.resolvingSymlinksInPath().path
         }
         lock.lock(); defer { lock.unlock() }
+        if let arrivalSequence {
+            if let existingHigh = highWaterByPath[path], arrivalSequence < existingHigh {
+                return nil
+            }
+            highWaterByPath[path] = arrivalSequence
+            highWaterOrder.removeAll { $0 == path }
+            highWaterOrder.append(path)
+            while highWaterOrder.count > 256 {
+                let evicted = highWaterOrder.removeFirst()
+                if requests[evicted] == nil {
+                    highWaterByPath.removeValue(forKey: evicted)
+                }
+            }
+        }
         let id = UUID()
         requests[path] = (id, position)
         if std != path {
@@ -111,6 +144,11 @@ final class DocumentPositionStore {
             standardizedToCanonical = standardizedToCanonical.filter { $0.value != evicted }
         }
         return id
+    }
+    func resetHighWaterForTesting() {
+        lock.lock(); defer { lock.unlock() }
+        highWaterByPath.removeAll()
+        highWaterOrder.removeAll()
     }
     func peek(for url: URL, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) -> (id: UUID, position: DocumentPosition)? {
         guard hasPendingRequests else { return nil }

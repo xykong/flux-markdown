@@ -166,20 +166,29 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc func handleURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
-        guard let urlString = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
-              let url = URL(string: urlString) else {
-            os_log("Invalid URL event received", log: AppDelegate.logger, type: .error)
-            return
+    /// Monotonic arrival sequence assigned on URL-event receipt BEFORE async path resolution
+    /// so a slow symlink alias never overtakes a newer document handoff (H22-06).
+    private var nextURLEventArrivalSequence: UInt64 = 0
+
+    internal func handleDocumentOpenRequest(
+        _ request: DocumentOpenRequest,
+        positionStore: DocumentPositionStore = .shared,
+        searchStore: DocumentPositionStore = .searchRequests,
+        placementStore: DocumentWindowPlacementStore = .shared,
+        resolveCanonical: (@escaping (URL, @escaping (Result<(url: URL, canonicalPath: String), Error>) -> Void) -> Void) = { url, cb in
+            DocumentOpenSupport.resolveForOpeningWithCanonicalPathAsync(url, completion: cb)
+        },
+        openDocument: ((URL, @escaping (NSDocument?, Bool, Error?) -> Void) -> Void)? = nil,
+        onSuperseded: (() -> Void)? = nil
+    ) {
+        nextURLEventArrivalSequence &+= 1
+        let arrivalSeq = nextURLEventArrivalSequence
+        os_log("Document URL request received; seq=%llu position=%{public}@ placement=%{public}d", type: .info,
+               arrivalSeq, request.position == nil ? "none" : "explicit", request.windowPlacement == nil ? 0 : 1)
+        let performOpen: (URL, @escaping (NSDocument?, Bool, Error?) -> Void) -> Void = openDocument ?? { url, cb in
+            NSDocumentController.shared.openDocument(withContentsOf: url, display: true, completionHandler: cb)
         }
-
-        if PromotionAttributionController.shared.receive(url) { return }
-        if ErrorFeedback.receive(url) { return }
-
-        guard let request = DocumentOpenRequest(url: url) else { return }
-        os_log("Document URL request received; position=%{public}@ placement=%{public}d", type: .info,
-               request.position == nil ? "none" : "explicit", request.windowPlacement == nil ? 0 : 1)
-        DocumentOpenSupport.resolveForOpeningWithCanonicalPathAsync(request.fileURL) { result in
+        resolveCanonical(request.fileURL) { result in
             switch result {
             case .failure(let error):
                 DocumentOpenSupport.captureOpenFailureAsync(error, for: request.fileURL) { incident in
@@ -191,17 +200,24 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             case .success(let resolved):
                 let resolvedURL = resolved.url
                 // Use the worker-resolved physical canonical path consistently across position,
-                // search, window placement, and notification delivery (H10-05).
+                // search, window placement, and notification delivery, gated by arrival sequence (H10-05, H22-06).
                 let canonicalPath = resolved.canonicalPath
-                let id = request.position.map { DocumentPositionStore.shared.set($0, for: resolvedURL, canonicalPath: canonicalPath) }
-                let searchID = request.wantsSearch ? DocumentPositionStore.searchRequests.set(.search, for: resolvedURL, canonicalPath: canonicalPath) : nil
-                let placementID = request.windowPlacement.map { DocumentWindowPlacementStore.shared.set($0, for: resolvedURL, canonicalPath: canonicalPath) }
-                NSDocumentController.shared.openDocument(withContentsOf: resolvedURL, display: true) { document, alreadyOpen, error in
+                let hadIntent = request.position != nil || request.wantsSearch || request.windowPlacement != nil
+                let id = request.position.flatMap { positionStore.setIfNewer($0, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) }
+                let searchID = request.wantsSearch ? searchStore.setIfNewer(.search, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) : nil
+                let placementID = request.windowPlacement.flatMap { placementStore.setIfNewer($0, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) }
+                let acceptedAnyIntent = (id != nil) || (searchID != nil) || (placementID != nil)
+                if hadIntent && !acceptedAnyIntent {
+                    // Every requested intent was superseded by a newer arrival for the same canonical document (H22-06).
+                    onSuperseded?()
+                    return
+                }
+                performOpen(resolvedURL) { document, alreadyOpen, error in
                     DispatchQueue.main.async {
                         if let error {
-                            if let id { DocumentPositionStore.shared.discard(for: resolvedURL, id: id, canonicalPath: canonicalPath) }
-                            if let searchID { DocumentPositionStore.searchRequests.discard(for: resolvedURL, id: searchID, canonicalPath: canonicalPath) }
-                            if let placementID { DocumentWindowPlacementStore.shared.discard(for: resolvedURL, id: placementID, canonicalPath: canonicalPath) }
+                            if let id { positionStore.discard(for: resolvedURL, id: id, canonicalPath: canonicalPath) }
+                            if let searchID { searchStore.discard(for: resolvedURL, id: searchID, canonicalPath: canonicalPath) }
+                            if let placementID { placementStore.discard(for: resolvedURL, id: placementID, canonicalPath: canonicalPath) }
                             DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
                                 let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) {
                                     NSDocumentController.shared.openDocument(nil)
@@ -211,17 +227,31 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             return
                         }
                         if alreadyOpen, let window = document?.windowControllers.first?.window {
-                            WindowAccessor.applyPendingSearchPlacement(to: window, for: resolvedURL, canonicalPath: canonicalPath)
+                            WindowAccessor.applyPendingSearchPlacement(to: window, for: resolvedURL, canonicalPath: canonicalPath, store: placementStore)
                         }
                         NotificationCenter.default.post(
                             name: DocumentPositionStore.notification,
                             object: resolvedURL,
-                            userInfo: ["canonicalPath": canonicalPath]
+                            userInfo: ["canonicalPath": canonicalPath, "arrivalSequence": arrivalSeq]
                         )
                     }
                 }
             }
         }
+    }
+
+    @objc func handleURLEvent(_ event: NSAppleEventDescriptor, withReplyEvent replyEvent: NSAppleEventDescriptor) {
+        guard let urlString = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
+              let url = URL(string: urlString) else {
+            os_log("Invalid URL event received", log: AppDelegate.logger, type: .error)
+            return
+        }
+
+        if PromotionAttributionController.shared.receive(url) { return }
+        if ErrorFeedback.receive(url) { return }
+
+        guard let request = DocumentOpenRequest(url: url) else { return }
+        handleDocumentOpenRequest(request)
     }
 
     func application(_ application: NSApplication, openFile filename: String) -> Bool {
@@ -746,14 +776,16 @@ struct MarkdownApp: App {
             RecentDocumentCommands()
             CommandGroup(after: .saveItem) {
                 Button(action: {
-                    NotificationCenter.default.post(name: .reloadFile, object: nil)
+                    guard let target = DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                    NotificationCenter.default.post(name: .reloadFile, object: target)
                 }) {
                     Text(NSLocalizedString("Reload File", comment: "Reload file menu item"))
                 }
                 .keyboardShortcut("r", modifiers: [.command])
                 .disabled(documentPathSelection.url?.isFileURL != true)
                 Button(action: {
-                    NotificationCenter.default.post(name: .openInExternalEditor, object: nil)
+                    guard let target = DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                    NotificationCenter.default.post(name: .openInExternalEditor, object: target)
                 }) {
                     Text(NSLocalizedString("Open in External Editor", comment: "Open in external editor menu item"))
                 }
@@ -761,18 +793,22 @@ struct MarkdownApp: App {
                 .disabled(documentPathSelection.url?.isFileURL != true)
                 Divider()
                 Button(action: {
-                    NotificationCenter.default.post(name: .exportHTML, object: nil)
+                    guard let target = DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                    NotificationCenter.default.post(name: .exportHTML, object: target)
                 }) {
                     Text(NSLocalizedString("Export as HTML…", comment: "Export HTML menu item"))
                 }
                 .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(!documentPathSelection.hasActiveDocumentWindow)
                 
                 Button(action: {
-                    NotificationCenter.default.post(name: .exportPDF, object: nil)
+                    guard let target = DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                    NotificationCenter.default.post(name: .exportPDF, object: target)
                 }) {
                     Text(NSLocalizedString("Export as PDF…", comment: "Export PDF menu item"))
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(!documentPathSelection.hasActiveDocumentWindow)
             }
             
             CommandGroup(after: .appInfo) {
@@ -784,11 +820,13 @@ struct MarkdownApp: App {
             CommandGroup(after: .textEditing) {
                 Divider()
                 Button(action: {
-                    NotificationCenter.default.post(name: .toggleSearch, object: nil)
+                    guard let target = DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                    NotificationCenter.default.post(name: .toggleSearch, object: target)
                 }) {
                     Text(NSLocalizedString("Find...", comment: "Search menu item"))
                 }
                 .keyboardShortcut("f", modifiers: [.command])
+                .disabled(!documentPathSelection.hasActiveDocumentWindow)
             }
 
             CommandGroup(replacing: .help) {
@@ -1027,7 +1065,8 @@ private struct DocumentPreviewScene: View {
                         helpText: NSLocalizedString("Reload File (⌘R)", comment: "Reload file tooltip"),
                         appearance: preference.currentMode.nsAppearance
                     ) {
-                        NotificationCenter.default.post(name: .reloadFile, object: nil)
+                        guard let target = hostWindowBox.window ?? DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                        NotificationCenter.default.post(name: .reloadFile, object: target)
                     }
                 }
 
@@ -1064,7 +1103,8 @@ private struct DocumentPreviewScene: View {
                     helpText: NSLocalizedString("Show Help", comment: "Show help tooltip"),
                     appearance: preference.currentMode.nsAppearance
                 ) {
-                    NotificationCenter.default.post(name: .toggleHelp, object: nil)
+                    guard let target = hostWindowBox.window ?? DocumentPathSelection.shared.resolveUniqueCommandTargetWindow() else { return }
+                    NotificationCenter.default.post(name: .toggleHelp, object: target)
                 }
 
                 CircularToolbarIconButton(

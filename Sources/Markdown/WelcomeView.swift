@@ -343,11 +343,18 @@ struct WelcomeView: View {
             }
 
             let timeoutWork = DispatchWorkItem {
+                // Settle the timed-out item and leave the DispatchGroup FIRST before cancelling the
+                // provider's `Progress` off the critical path so a slow or reentrant cancellation
+                // handler can neither stall the batch past its deadline nor overwrite the timeout (H22-12).
+                finishOnce(url: nil, error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
                 itemLock.lock()
                 let activeProgress = progress
                 itemLock.unlock()
-                activeProgress?.cancel()
-                finishOnce(url: nil, error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+                if let activeProgress {
+                    DispatchQueue.global(qos: .utility).async {
+                        activeProgress.cancel()
+                    }
+                }
             }
             itemLock.lock()
             timer = timeoutWork

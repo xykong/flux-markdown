@@ -785,3 +785,12 @@
 "The original document excerpt is no longer retained after many errors. The original error details were preserved." = "لم يعد مقتطف المستند الأصلي محفوظًا بعد حدوث أخطاء كثيرة، مع الاحتفاظ بتفاصيل الخطأ الأصلية.";
 "GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report." = "تم فتح GitHub، ولكن تعذّر تسجيل التتبع التلقائي للردود الآن. افتح «ملاحظاتي» في FluxMarkdown لتتبع هذا التقرير.";
 "The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it." = "لم يعد المرفق الذي تم رفعه سابقًا متاحًا على الخادم. انقر على «متابعة» لرفع نسخة جديدة، أو أزل تحديد المرفق للمتابعة بدونه.";
+
+/* Round 22 host app & CLI */
+"✅ PDF exported to: %@" = "✅ تم تصدير PDF إلى: %@";
+"Loading renderer…" = "جارٍ تحميل محرك العرض…";
+"Capturing PDF…" = "جارٍ إنشاء ملف PDF…";
+"Related earlier errors: %@" = "الأخطاء السابقة ذات الصلة: %@";
+"Quick Look settings were updated, but FluxMarkdown could not record repair completion on disk. Check disk space and permissions, then retry `FluxMarkdown --repair-quicklook` so settings are not reverted on next launch." = "تم تحديث إعدادات المعاينة السريعة، لكن تعذّر على FluxMarkdown حفظ اكتمال الإصلاح على القرص. تحقق من مساحة القرص والأذونات ثم أعد تشغيل `FluxMarkdown --repair-quicklook` حتى لا يتم التراجع عن الإعدادات عند التشغيل التالي.";
+"Saved text-only copy of the oldest draft. Alternate diagnostic edits were retained until you review or explicitly discard the draft." = "تم حفظ نسخة نصية فقط من أقدم مسودة. تم الاحتفاظ بتعديلات التشخيص البديلة حتى تقوم بمراجعة المسودة أو التخلص منها صراحةً.";
+"Show %d Dismissed Cleanup Issues" = "إظهار %d من مشكلات التنظيف المتجاهلة";

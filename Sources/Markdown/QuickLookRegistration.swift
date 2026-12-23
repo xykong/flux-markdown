@@ -5,6 +5,19 @@ import AppKit
 struct RegistrationCommandResult {
     let status: Int32
     let output: String
+    let outputTruncated: Bool
+    let readError: Bool
+
+    init(status: Int32, output: String, outputTruncated: Bool = false, readError: Bool = false) {
+        self.status = status
+        self.output = output
+        self.outputTruncated = outputTruncated
+        self.readError = readError
+    }
+
+    var isOutputComplete: Bool {
+        !outputTruncated && !readError
+    }
 }
 
 /// Strictly parses mutually exclusive CLI operating modes before any side effects occur,
@@ -524,6 +537,8 @@ enum QuickLookRegistration {
         let lock = NSLock()
         var buffer = Data()
         var timedOut = false
+        var outputTruncated = false
+        var readError = false
         var readerFinished = false
         let readHandle = pipe.fileHandleForReading
         let readFD = readHandle.fileDescriptor
@@ -551,15 +566,20 @@ enum QuickLookRegistration {
             while true {
                 let n = Darwin.read(readFD, &temp, temp.count)
                 if n > 0 {
-                    var saturated = false
+                    var overflowed = false
                     lock.lock()
                     let remaining = max(0, maxOutputBytes - buffer.count)
                     if remaining > 0 {
                         buffer.append(temp, count: min(n, remaining))
                     }
-                    saturated = buffer.count >= maxOutputBytes
+                    // Mark truncation ONLY when bytes arrive strictly beyond `maxOutputBytes` (H22-21),
+                    // keeping exact-boundary complete output clean while rejecting discarded tails.
+                    if n > remaining {
+                        outputTruncated = true
+                        overflowed = true
+                    }
                     lock.unlock()
-                    if saturated {
+                    if overflowed {
                         readSource.cancel()
                         return
                     }
@@ -569,6 +589,9 @@ enum QuickLookRegistration {
                 } else {
                     if errno == EAGAIN || errno == EWOULDBLOCK { return }
                     if errno == EINTR { continue }
+                    lock.lock()
+                    readError = true
+                    lock.unlock()
                     readSource.cancel()
                     return
                 }
@@ -628,10 +651,39 @@ enum QuickLookRegistration {
         lock.lock()
         let finalData = buffer
         let wasTimedOut = timedOut
+        let wasTruncated = outputTruncated
+        let hadReadError = readError
         lock.unlock()
 
         let status: Int32 = wasTimedOut ? -15 : process.terminationStatus
-        return RegistrationCommandResult(status: status, output: String(decoding: finalData, as: UTF8.self))
+        return RegistrationCommandResult(
+            status: status,
+            output: String(decoding: finalData, as: UTF8.self),
+            outputTruncated: wasTruncated,
+            readError: hadReadError
+        )
+    }
+
+    /// Strict CFBoolean check rejecting integer `0`/`1` `NSNumber` values that Swift would
+    /// otherwise bridge to `Bool` via `as? Bool` (H22-25).
+    internal static func strictBool(_ raw: Any?) -> Bool? {
+        guard let raw else { return nil }
+        if let num = raw as? NSNumber {
+            return CFGetTypeID(num) == CFBooleanGetTypeID() ? num.boolValue : nil
+        }
+        return raw as? Bool
+    }
+
+    /// Strict integer check rejecting bridged `CFBoolean` values (H22-20).
+    internal static func strictInt(_ raw: Any?) -> Int? {
+        guard let raw else { return nil }
+        if let num = raw as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return nil }
+            let doubleVal = num.doubleValue
+            guard doubleVal.isFinite, floor(doubleVal) == doubleVal else { return nil }
+            return num.intValue
+        }
+        return raw as? Int
     }
 
     enum SavedOrderState: Equatable {
@@ -652,25 +704,60 @@ enum QuickLookRegistration {
     }
 
     static func isBenignSpotlightScanWarning(_ command: RegistrationCommandResult) -> Bool {
-        // Never downgrade a timeout (-15) or launch failure (-1) to a warning (H5-14).
-        guard command.status > 0 else { return false }
+        // Never downgrade a timeout (-15), launch failure (-1), or truncated/errored output to a warning (H5-14, H22-21).
+        guard command.status > 0, command.isOutputComplete else { return false }
         let nonEmptyLines = command.output
             .split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         guard !nonEmptyLines.isEmpty else { return false }
         let exactCodePattern = #"(?<![0-9])-10822(?![0-9])"#
-        let fatalTokens = ["permission denied", "operation not permitted", "access denied", "not permitted", "cannot open", "corrupt"]
+        let anyNegativeCodeRegex = try? NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])-[0-9]+(?![0-9])"#)
+        let fatalTokens = [
+            "permission denied", "operation not permitted", "access denied", "not permitted",
+            "cannot open", "corrupt", "registration failed", "failed to register",
+            "cannot register", "unable to register", "invalid"
+        ]
         let saw10822 = nonEmptyLines.contains {
             $0.range(of: exactCodePattern, options: .regularExpression) != nil
         }
         guard saw10822 else { return false }
-        // Reject mixed failure output where an unrelated error line accompanied -10822 (H9-22).
+        // Reject mixed failure output where an unrelated error line, second error code, or
+        // separate failure clause accompanied -10822 (H9-22, H22-28).
         return nonEmptyLines.allSatisfy { line in
             let lower = line.lowercased()
             if fatalTokens.contains(where: { lower.contains($0) }) { return false }
+            // Reject ANY negative numeric code other than -10822 on any line (e.g. "(-50)", "-108220").
+            if let regex = anyNegativeCodeRegex {
+                let nsLine = line as NSString
+                let matches = regex.matches(in: line, range: NSRange(location: 0, length: nsLine.length))
+                for match in matches {
+                    if nsLine.substring(with: match.range) != "-10822" {
+                        return false
+                    }
+                }
+            }
             if line.range(of: exactCodePattern, options: .regularExpression) != nil {
-                return true
+                // Reject multi-clause lines carrying an unrelated failure clause alongside -10822 (H22-28).
+                let clauses = line.split(whereSeparator: { $0 == ";" || $0 == "|" })
+                for clause in clauses {
+                    let clauseStr = String(clause)
+                    let clauseLower = clauseStr.lowercased()
+                    if clauseStr.range(of: exactCodePattern, options: .regularExpression) == nil {
+                        let hasOtherFailure = clauseLower.contains("error")
+                            || clauseLower.contains("failed")
+                            || clauseLower.contains("denied")
+                            || clauseLower.contains("unable")
+                        if hasOtherFailure { return false }
+                    }
+                }
+                let recognizedContext = lower.contains("scan")
+                    || lower.contains("throttl")
+                    || lower.contains("spotlight")
+                    || lower.contains("lsregister")
+                    || lower.contains("server")
+                    || lower.contains("klsservercommunicationerr")
+                return recognizedContext
             }
             // Only pure informational Spotlight throttle lines without error/failure keywords may accompany -10822.
             return lower.contains("throttl")
@@ -738,6 +825,114 @@ enum QuickLookRegistration {
 
     /// Test override for the monotonic lock acquisition budget in seconds (defaults to 15s) (H17-10).
     static var lockAcquireTimeoutForTesting: TimeInterval? = nil
+
+    /// Maximum permitted serialized Quick Look repair ledger size in bytes (H22-27).
+    static let maxLedgerBytes = 256 * 1024
+
+    /// Default monotonic wall-clock deadline for bounded ledger reads (H22-27).
+    static let defaultLedgerReadTimeoutSeconds: TimeInterval = 5.0
+
+    /// Test override for the bounded ledger read deadline (H22-27).
+    static var ledgerReadTimeoutForTesting: TimeInterval? = nil
+
+    /// Test override for bounded regular-file ledger reads (`(url, maxBytes) -> LedgerReadResult`) (H22-27).
+    static var ledgerFileReaderForTesting: ((URL, Int) -> LedgerReadResult)? = nil
+
+    enum LedgerReadResult: Equatable {
+        case missing
+        case data(Data)
+        case unreadable
+    }
+
+    /// Reads a Quick Look repair ledger through a single bounded regular-file reader capped at
+    /// `maxLedgerBytes` and bounded by a monotonic wall-clock deadline, distinguishing missing
+    /// (`ENOENT`) from symlinks, oversized files, stalled reads, or I/O errors without allocating
+    /// unbounded memory or mutating the file (H22-27).
+    internal static func readBoundedLedgerFile(at url: URL) -> LedgerReadResult {
+        let budget = max(0.02, ledgerReadTimeoutForTesting ?? defaultLedgerReadTimeoutSeconds)
+        let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(budget * 1_000_000_000.0)
+        let customReader = ledgerFileReaderForTesting
+
+        let done = DispatchSemaphore(value: 0)
+        let resultLock = NSLock()
+        var outcome: LedgerReadResult = .unreadable
+        DispatchQueue.global(qos: .utility).async {
+            let value: LedgerReadResult
+            if let customReader {
+                value = customReader(url, maxLedgerBytes)
+            } else {
+                value = performBoundedRegularFileRead(at: url, maxBytes: maxLedgerBytes, deadlineUptimeNs: deadlineNs)
+            }
+            resultLock.lock()
+            outcome = value
+            resultLock.unlock()
+            done.signal()
+        }
+        if done.wait(timeout: .now() + budget) == .timedOut {
+            return .unreadable
+        }
+        resultLock.lock()
+        let finalOutcome = outcome
+        resultLock.unlock()
+        return finalOutcome
+    }
+
+    private static func performBoundedRegularFileRead(
+        at url: URL,
+        maxBytes: Int,
+        deadlineUptimeNs: UInt64
+    ) -> LedgerReadResult {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 {
+            return (errno == ENOENT) ? .missing : .unreadable
+        }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            return .unreadable
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            return .unreadable
+        }
+        guard st.st_size >= 0 && st.st_size <= Int64(maxBytes) else {
+            return .unreadable
+        }
+
+        var data = Data()
+        data.reserveCapacity(min(Int(st.st_size), maxBytes))
+        var chunk = [UInt8](repeating: 0, count: 8192)
+        while true {
+            if DispatchTime.now().uptimeNanoseconds >= deadlineUptimeNs {
+                return .unreadable
+            }
+            let n = Darwin.read(fd, &chunk, chunk.count)
+            if n > 0 {
+                if data.count + n > maxBytes {
+                    return .unreadable
+                }
+                data.append(chunk, count: n)
+            } else if n == 0 {
+                return .data(data)
+            } else if errno == EINTR {
+                continue
+            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= deadlineUptimeNs { return .unreadable }
+                usleep(2_000)
+                continue
+            } else {
+                return .unreadable
+            }
+        }
+    }
+
+    private static func ledgerPathNeedsInspection(at url: URL) -> Bool {
+        if ledgerFileReaderForTesting != nil { return true }
+        var st = stat()
+        if Darwin.lstat(url.path, &st) == 0 { return true }
+        return errno != ENOENT
+    }
 
     static func resolvedDefaultGUILedgerURL() -> URL {
         if let testURL = defaultLedgerURLForTesting {
@@ -1032,7 +1227,7 @@ enum QuickLookRegistration {
             return state == priorElection
         }
         let query = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-        guard query.status == 0 else { return false }
+        guard query.status == 0, query.isOutputComplete else { return false }
         let liveState = classifyPluginElection(query.output, expectedExtension: expectedExtension)
         if matchesPrior(liveState) {
             return true
@@ -1041,19 +1236,30 @@ enum QuickLookRegistration {
             let targetMode = (priorElection == "disabled") ? "ignore" : "default"
             let rollbackCmd = runner("/usr/bin/pluginkit", ["-e", targetMode, "-i", identifier])
             let verifyCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-            let postState = verifyCmd.status == 0 ? classifyPluginElection(verifyCmd.output, expectedExtension: expectedExtension) : "read-failed"
-            return rollbackCmd.status == 0 && verifyCmd.status == 0 && matchesPrior(postState)
+            let postState = (verifyCmd.status == 0 && verifyCmd.isOutputComplete)
+                ? classifyPluginElection(verifyCmd.output, expectedExtension: expectedExtension)
+                : "read-failed"
+            return rollbackCmd.status == 0 && verifyCmd.status == 0 && verifyCmd.isOutputComplete && matchesPrior(postState)
         }
         // Empty query for prior disabled election, unmatched copy, or ambiguous copies: keep pending.
         return false
     }
 
+    /// Parses optional leading `+`/`-` election prefix and compares the full identifier token
+    /// exactly so another identifier ending with the expected suffix (e.g. `other.<id>(1)`) or
+    /// commentary/path substrings are never counted (H22-32).
     private static func matchesExpectedPluginIdentifier(_ line: Substring) -> Bool {
-        guard let range = line.range(of: identifier) else { return false }
-        let after = range.upperBound
-        if after == line.endIndex { return true }
-        let ch = line[after]
-        return ch == "(" || ch == "\t" || ch == " "
+        let trimmed = line.drop(while: { $0 == " " || $0 == "\t" })
+        guard !trimmed.isEmpty else { return false }
+        let afterPrefix: Substring
+        if let first = trimmed.first, first == "+" || first == "-" {
+            afterPrefix = trimmed.dropFirst().drop(while: { $0 == " " || $0 == "\t" })
+        } else {
+            afterPrefix = trimmed
+        }
+        guard !afterPrefix.isEmpty else { return false }
+        let tokenEnd = afterPrefix.firstIndex(where: { $0 == "(" || $0 == " " || $0 == "\t" }) ?? afterPrefix.endIndex
+        return afterPrefix[..<tokenEnd] == identifier[...]
     }
 
     /// Classifies the exact-path `pluginkit -m -A -D -v -i` election state for `expectedExtension`.
@@ -1094,7 +1300,7 @@ enum QuickLookRegistration {
     }
 
     private static func readTransactionState(at ledgerURL: URL) -> String? {
-        guard let data = try? Data(contentsOf: ledgerURL),
+        guard case .data(let data) = readBoundedLedgerFile(at: ledgerURL),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
@@ -1102,7 +1308,7 @@ enum QuickLookRegistration {
     }
 
     private static func readTransactionID(at ledgerURL: URL) -> String? {
-        guard let data = try? Data(contentsOf: ledgerURL),
+        guard case .data(let data) = readBoundedLedgerFile(at: ledgerURL),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
@@ -1116,31 +1322,26 @@ enum QuickLookRegistration {
     }
 
     private static func readTransactionIDStatus(at ledgerURL: URL) -> TransactionIDReadStatus {
-        let data: Data
-        do {
-            data = try Data(contentsOf: ledgerURL)
-        } catch let err as NSError {
-            if err.domain == NSCocoaErrorDomain && err.code == NSFileReadNoSuchFileError {
-                return .absent
-            }
-            if err.domain == NSPOSIXErrorDomain && err.code == Int(ENOENT) {
-                return .absent
-            }
+        switch readBoundedLedgerFile(at: ledgerURL) {
+        case .missing:
+            return .absent
+        case .unreadable:
             return .unreadable
+        case .data(let data):
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let txID = json["transactionID"] as? String,
+                  !txID.isEmpty else {
+                return .unreadable
+            }
+            return .present(txID)
         }
-        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let txID = json["transactionID"] as? String,
-              !txID.isEmpty else {
-            return .unreadable
-        }
-        return .present(txID)
     }
 
     /// Reconciles a durable GUI Quick Look repair ledger left behind by an interrupted or force-quit
     /// repair. Serializes across threads and processes, skips committed records without replaying
     /// rollback, preserves distinct per-role viewer/editor handlers, reconciles displayOrder and
     /// userHasOrdered independently, classifies exact extension paths, and requires unambiguous
-    /// post-action readback before retiring the ledger (H14-03, H15-01, H15-02, H15-09, H15-10, H15-11, H20-13).
+    /// post-action readback before retiring the ledger (H14-03, H15-01, H15-02, H15-09, H15-10, H15-11, H20-13, H22-20, H22-27).
     @discardableResult
     static func reconcileInterruptedGUILedger(
         at ledgerURL: URL? = nil,
@@ -1155,9 +1356,10 @@ enum QuickLookRegistration {
         transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
     ) -> Bool {
         let targetURL = ledgerURL ?? resolvedDefaultGUILedgerURL()
-        // Early no-work return when no interrupted ledger exists so startup recovery does not
-        // require creating a lock file on a clean launch (H16-08).
-        guard FileManager.default.fileExists(atPath: targetURL.path) else {
+        // Early no-work return ONLY when `lstat` confirms ENOENT (so a clean launch creates no
+        // lock file, H16-08, while a dangling symlink, unreadable, or oversized file still enters
+        // bounded inspection and reports unresolved, H22-27).
+        guard ledgerPathNeedsInspection(at: targetURL) else {
             return true
         }
         switch withCoordinatedLedgerLock(for: targetURL, createParentDirectory: false, body: {
@@ -1191,6 +1393,82 @@ enum QuickLookRegistration {
         )
     }
 
+    /// Validates an active schemaVersion == 2 ledger strictly before ANY system mutation occurs,
+    /// requiring identity, state, all ownership/intent booleans (strict CFBoolean), election state,
+    /// and dependent field consistency so incomplete/corrupted active v2 records remain untouched (H22-20, H22-25).
+    private static func validateCompleteActiveV2Ledger(_ json: [String: Any]) -> Bool {
+        guard let txID = json["transactionID"] as? String, !txID.isEmpty else { return false }
+        guard let txState = json["transactionState"] as? String, txState == "active" else { return false }
+
+        guard let editorsRestored = strictBool(json["editorsRestored"]),
+              let hasPreDisplayOrder = strictBool(json["hasPreDisplayOrder"]),
+              let hasPreUserHasOrdered = strictBool(json["hasPreUserHasOrdered"]),
+              let wroteDisplayOrder = strictBool(json["wroteDisplayOrder"]),
+              let displayOrderIntent = strictBool(json["displayOrderIntent"]),
+              let wroteUserHasOrdered = strictBool(json["wroteUserHasOrdered"]),
+              let userHasOrderedIntent = strictBool(json["userHasOrderedIntent"]),
+              let wrotePluginElection = strictBool(json["wrotePluginElection"]) else {
+            return false
+        }
+
+        let validRollbackStates: Set<String> = [
+            "unknown", "pending", "committed", "retired", "retired-ledger-failed", "not-needed"
+        ]
+        guard let rollbackState = json["pluginElectionRollbackState"] as? String,
+              validRollbackStates.contains(rollbackState) else {
+            return false
+        }
+
+        let validPriorElections: Set<String> = [
+            "unknown", "enabled", "disabled", "default", "absent", "unmatched", "ambiguous"
+        ]
+        if let rawPrior = json["priorPluginElection"] {
+            guard let prior = rawPrior as? String, validPriorElections.contains(prior) else {
+                return false
+            }
+        } else if wrotePluginElection || rollbackState == "pending" {
+            return false
+        }
+
+        // Dependent consistency checks for pre-images and written payloads.
+        let rawPreOrder = json["preDisplayOrder"]
+        if hasPreDisplayOrder {
+            guard rawPreOrder is [String] else { return false }
+        } else if let rawPreOrder, !(rawPreOrder is NSNull) {
+            return false
+        }
+
+        let rawPreFlag = json["preUserHasOrdered"]
+        if hasPreUserHasOrdered {
+            guard strictBool(rawPreFlag) != nil else { return false }
+        } else if let rawPreFlag, !(rawPreFlag is NSNull) {
+            return false
+        }
+
+        if wroteDisplayOrder || displayOrderIntent {
+            guard let written = json["writtenDisplayOrder"] as? [String], !written.isEmpty else {
+                return false
+            }
+        }
+
+        if wrotePluginElection || rollbackState == "pending" {
+            guard let prior = json["priorPluginElection"] as? String,
+                  prior == "disabled" || prior == "default" || prior == "absent" else {
+                return false
+            }
+        }
+
+        if !editorsRestored {
+            let hasPreRoles = json["preEditorRoles"] != nil && !(json["preEditorRoles"] is NSNull)
+            let hasPreEditors = json["preEditors"] != nil && !(json["preEditors"] is NSNull)
+            guard hasPreRoles || hasPreEditors else { return false }
+            if hasPreRoles && !(json["preEditorRoles"] is [String: [String: String]]) { return false }
+            if hasPreEditors && !(json["preEditors"] is [String: String]) { return false }
+        }
+
+        return true
+    }
+
     private static func reconcileInterruptedGUILedgerLocked(
         at targetURL: URL,
         runner: Runner,
@@ -1203,28 +1481,51 @@ enum QuickLookRegistration {
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
         transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
     ) -> Bool {
-        guard FileManager.default.fileExists(atPath: targetURL.path) else {
+        let rawData: Data
+        switch readBoundedLedgerFile(at: targetURL) {
+        case .missing:
             return true
+        case .unreadable:
+            return false
+        case .data(let data):
+            rawData = data
         }
-        guard let data = try? Data(contentsOf: targetURL),
-              var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard var json = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
             // Unreadable or malformed existing ledger cannot be safely assumed reconciled (H15-10).
             return false
         }
-        let expectedTxID = json["transactionID"] as? String
 
-        // H17-29: Reject unknown schema versions or unrecognized transaction states so an
+        // H17-29, H22-20: Reject unknown schema versions or unrecognized transaction states so an
         // incomplete/future active record is never silently committed and deleted.
         let schemaVersion: Int?
         if let rawSchema = json["schemaVersion"] {
-            guard let versionNum = rawSchema as? Int, versionNum == 1 || versionNum == 2 else {
+            guard let versionNum = strictInt(rawSchema), versionNum == 1 || versionNum == 2 else {
                 return false
             }
             schemaVersion = versionNum
         } else {
             schemaVersion = nil
         }
-        if let rawTxState = json["transactionState"] {
+
+        if schemaVersion == 2 {
+            guard let txID = json["transactionID"] as? String, !txID.isEmpty else {
+                return false
+            }
+            guard let txState = json["transactionState"] as? String,
+                  txState == "committed" || txState == "active" else {
+                return false
+            }
+            if txState == "committed" {
+                if readTransactionID(at: targetURL) == txID {
+                    try? FileManager.default.removeItem(at: targetURL)
+                }
+                return true
+            }
+            guard validateCompleteActiveV2Ledger(json) else {
+                // Leave incomplete active v2 record intact without mutating system state (H22-20).
+                return false
+            }
+        } else if let rawTxState = json["transactionState"] {
             guard let txState = rawTxState as? String,
                   txState == "committed" || txState == "active" else {
                 return false
@@ -1232,12 +1533,14 @@ enum QuickLookRegistration {
             // H15-01: A terminal committed app-owned transaction succeeded completely — remove the
             // ledger record cleanly without replaying ANY rollback commands.
             if txState == "committed" {
+                let expectedTxID = json["transactionID"] as? String
                 if expectedTxID == nil || readTransactionID(at: targetURL) == expectedTxID {
                     try? FileManager.default.removeItem(at: targetURL)
                 }
                 return true
             }
         }
+        let expectedTxID = json["transactionID"] as? String
 
         let appIdentifier = "com.xykong.Markdown"
         @inline(__always) func sameApp(_ lhs: String?, _ rhs: String?) -> Bool {
@@ -1254,14 +1557,11 @@ enum QuickLookRegistration {
         var allReconciled = true
         var ledgerMutated = false
 
-        // 1. Interrupted after `lsregister -f` before editor restore completed (H15-02, H15-11, H17-29, H19-17, H21-12):
-        //    validate required fields for active v2 records (`editorsRestored` MUST be present and Bool)
-        //    and validate baseline maps before retiring; fall back to safe legacy restoration when unambiguous.
-        if schemaVersion == 2 && json["editorsRestored"] == nil {
+        // 1. Interrupted after `lsregister -f` before editor restore completed (H15-02, H15-11, H17-29, H19-17, H21-12, H22-25):
+        //    use strict CFBoolean validation so numeric 0/1 never passes as Bool.
+        if let rawEditorsRestored = json["editorsRestored"], strictBool(rawEditorsRestored) == nil {
             allReconciled = false
-        } else if let rawEditorsRestored = json["editorsRestored"], !(rawEditorsRestored is Bool) {
-            allReconciled = false
-        } else if (json["editorsRestored"] as? Bool) == false {
+        } else if strictBool(json["editorsRestored"]) == false {
             var editorsAllOK = true
             let hasPreRoles = json["preEditorRoles"] != nil && !(json["preEditorRoles"] is NSNull)
             let hasPreEditors = json["preEditors"] != nil && !(json["preEditors"] is NSNull)
@@ -1361,15 +1661,15 @@ enum QuickLookRegistration {
         }
 
         // 2. Reconcile `userHasOrdered` and `displayOrder` INDEPENDENTLY against live, intended,
-        //    and prior values on interrupted attempts, with readback verification (H15-09, H15-11, H17-29).
+        //    and prior values on interrupted attempts, with readback verification (H15-09, H15-11, H17-29, H22-25).
         let preferences = "com.apple.preferences.extensions.QuickLook"
-        let flagIntentBad = json["userHasOrderedIntent"] != nil && !(json["userHasOrderedIntent"] is Bool)
-        let flagWroteBad = json["wroteUserHasOrdered"] != nil && !(json["wroteUserHasOrdered"] is Bool)
-        let flagOwned = (json["userHasOrderedIntent"] as? Bool == true) || (json["wroteUserHasOrdered"] as? Bool == true)
+        let flagIntentBad = json["userHasOrderedIntent"] != nil && strictBool(json["userHasOrderedIntent"]) == nil
+        let flagWroteBad = json["wroteUserHasOrdered"] != nil && strictBool(json["wroteUserHasOrdered"]) == nil
+        let flagOwned = (strictBool(json["userHasOrderedIntent"]) == true) || (strictBool(json["wroteUserHasOrdered"]) == true)
         if flagIntentBad || flagWroteBad {
             allReconciled = false
         } else if flagOwned {
-            guard let hasPreFlag = json["hasPreUserHasOrdered"] as? Bool else {
+            guard let hasPreFlag = strictBool(json["hasPreUserHasOrdered"]) else {
                 allReconciled = false
                 // Missing required `hasPreUserHasOrdered` boolean prevents safe rollback.
                 // Skip mutating Quick Look preferences.
@@ -1380,7 +1680,7 @@ enum QuickLookRegistration {
             if !hasPreFlag && rawPreFlag != nil && !(rawPreFlag is NSNull) {
                 allReconciled = false
             } else {
-                let preFlag: Bool? = hasPreFlag ? (rawPreFlag as? Bool) : nil
+                let preFlag: Bool? = hasPreFlag ? strictBool(rawPreFlag) : nil
                 if hasPreFlag && preFlag == nil {
                     allReconciled = false
                 } else {
@@ -1418,13 +1718,13 @@ enum QuickLookRegistration {
             }
         }
 
-        let orderIntentBad = json["displayOrderIntent"] != nil && !(json["displayOrderIntent"] is Bool)
-        let orderWroteBad = json["wroteDisplayOrder"] != nil && !(json["wroteDisplayOrder"] is Bool)
-        let orderOwned = (json["displayOrderIntent"] as? Bool == true) || (json["wroteDisplayOrder"] as? Bool == true)
+        let orderIntentBad = json["displayOrderIntent"] != nil && strictBool(json["displayOrderIntent"]) == nil
+        let orderWroteBad = json["wroteDisplayOrder"] != nil && strictBool(json["wroteDisplayOrder"]) == nil
+        let orderOwned = (strictBool(json["displayOrderIntent"]) == true) || (strictBool(json["wroteDisplayOrder"]) == true)
         if orderIntentBad || orderWroteBad {
             allReconciled = false
         } else if orderOwned {
-            guard let hasPreOrder = json["hasPreDisplayOrder"] as? Bool else {
+            guard let hasPreOrder = strictBool(json["hasPreDisplayOrder"]) else {
                 allReconciled = false
                 return false
             }
@@ -1467,10 +1767,10 @@ enum QuickLookRegistration {
             }
         }
 
-        // 3. Pending plugin election rollback from an interrupted run (H15-11, H16-07, H17-29):
+        // 3. Pending plugin election rollback from an interrupted run (H15-11, H16-07, H17-29, H22-25):
         //    validate required `priorPluginElection` and rollback state whenever election mutation is claimed.
-        let electionWroteBad = json["wrotePluginElection"] != nil && !(json["wrotePluginElection"] is Bool)
-        let wroteElection = (json["wrotePluginElection"] as? Bool) == true
+        let electionWroteBad = json["wrotePluginElection"] != nil && strictBool(json["wrotePluginElection"]) == nil
+        let wroteElection = (strictBool(json["wrotePluginElection"]) == true)
         let rollbackState = json["pluginElectionRollbackState"] as? String
         if electionWroteBad {
             allReconciled = false
@@ -1652,6 +1952,7 @@ enum QuickLookRegistration {
                 roleHandlersProvider: roleHandlersProvider,
                 setRoleHandlerProvider: setRoleHandlerProvider,
                 verifyAmbiguousLSReadback: verifyAmbiguousLSReadback,
+                defaultGUILedgerURL: defaultGUILedgerURL,
                 effectiveLedgerPath: effectiveLedgerPath,
                 ownsDefaultGUILedger: ownsDefaultGUILedger,
                 initialResult: result
@@ -1683,6 +1984,7 @@ enum QuickLookRegistration {
         roleHandlersProvider: ((String) -> EditorRoleHandlers)?,
         setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)?,
         verifyAmbiguousLSReadback: Bool,
+        defaultGUILedgerURL: URL,
         effectiveLedgerPath: String?,
         ownsDefaultGUILedger: Bool,
         initialResult: QuickLookRepairResult
@@ -1699,25 +2001,36 @@ enum QuickLookRegistration {
             value?.caseInsensitiveCompare(appIdentifier) == .orderedSame
         }
 
-        // Step 2 (inside lock): Resolve any prior unresolved app-owned ledger BEFORE capturing the
-        // new editor baseline so prior rollback restoring editor A is reflected in the fresh baseline (H15-10, H16-05).
+        // Step 2 (inside global lock): ALWAYS inspect and reconcile any prior unresolved default
+        // app-owned ledger BEFORE capturing baselines or mutating shared Quick Look settings,
+        // regardless of whether this invocation writes `FLUX_QL_CHANGE_LEDGER` (installer) or the
+        // default ledger, so an abandoned app repair can never later replay rollback over a newer
+        // installer repair (H15-10, H16-05, H22-26).
+        var ledgersToReconcile: [URL] = []
+        if ledgerPathNeedsInspection(at: defaultGUILedgerURL) {
+            ledgersToReconcile.append(defaultGUILedgerURL)
+        }
         if ownsDefaultGUILedger, let effectiveLedgerPath {
-            let existingURL = URL(fileURLWithPath: effectiveLedgerPath)
-            if FileManager.default.fileExists(atPath: existingURL.path) {
-                let reconciledPrior = reconcileInterruptedGUILedgerLocked(
-                    at: existingURL,
-                    runner: runner,
-                    currentEditorProvider: currentEditorProvider,
-                    setEditorProvider: setEditorProvider,
-                    roleHandlersProvider: roleHandlersProvider,
-                    setRoleHandlerProvider: setRoleHandlerProvider,
-                    orderSnapshotProvider: orderSnapshotProvider,
-                    expectedExtensionURL: nil
-                )
-                if !reconciledPrior {
-                    result.errors.append("repair-startup-recovery-unresolved")
-                    return result
-                }
+            let effectiveURL = URL(fileURLWithPath: effectiveLedgerPath).standardizedFileURL
+            if effectiveURL.path != defaultGUILedgerURL.standardizedFileURL.path,
+               ledgerPathNeedsInspection(at: effectiveURL) {
+                ledgersToReconcile.append(effectiveURL)
+            }
+        }
+        for existingURL in ledgersToReconcile {
+            let reconciledPrior = reconcileInterruptedGUILedgerLocked(
+                at: existingURL,
+                runner: runner,
+                currentEditorProvider: currentEditorProvider,
+                setEditorProvider: setEditorProvider,
+                roleHandlersProvider: roleHandlersProvider,
+                setRoleHandlerProvider: setRoleHandlerProvider,
+                orderSnapshotProvider: orderSnapshotProvider,
+                expectedExtensionURL: nil
+            )
+            if !reconciledPrior {
+                result.errors.append("repair-startup-recovery-unresolved")
+                return result
             }
         }
 
@@ -2046,7 +2359,9 @@ enum QuickLookRegistration {
             }
             result.errors += performRoleAwareRestore(targets: hijackedToRestore)
         }
-        ledgerEditorsRestored = !result.errors.contains { $0.hasPrefix("editor-restore") }
+        // Keep `ledgerEditorsRestored` provisional (`false`) until the final post-registration role
+        // verification confirms no delayed LaunchServices/PluginKit self-takeover occurred (H22-05).
+        ledgerEditorsRestored = false
         if ownsDefaultGUILedger {
             _ = writeUnifiedChangeLedger()
         }
@@ -2060,27 +2375,26 @@ enum QuickLookRegistration {
             if addCmd.status != 0 {
                 result.errors.append("extension-add:\(addCmd.status)")
             } else {
-                // Require a reliable pre-election read BEFORE changing election so a timed-out/unreadable
-                // query can never enable a disabled extension with rollback disabled (H11-28).
-                // Perform bounded re-queries when `-m` briefly returns `absent` after `-a` (registration lag),
-                // and record a reversible pending transition if it remains `absent` so rollback never skips it (H13-21).
+                // Require a reliable, complete pre-election read BEFORE changing election so a
+                // timed-out, truncated, or unreadable query never mutates election (H11-28, H22-21).
                 var priorCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-                if priorCmd.status == 0 {
+                if priorCmd.status == 0 && priorCmd.isOutputComplete {
                     priorPluginElection = parsePluginElection(priorCmd.output)
                     if priorPluginElection == "absent" {
                         for _ in 0..<2 {
                             let retryCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
                             priorCmd = retryCmd
-                            guard retryCmd.status == 0 else { break }
+                            guard retryCmd.status == 0 && retryCmd.isOutputComplete else { break }
                             priorPluginElection = parsePluginElection(retryCmd.output)
                             if priorPluginElection != "absent" { break }
                         }
                     }
                 }
-                if priorCmd.status != 0 {
+                if priorCmd.status != 0 || !priorCmd.isOutputComplete {
                     priorPluginElection = "unknown"
                     pluginElectionRollbackState = "unknown"
-                    result.errors.append("extension-election-read:\(priorCmd.status)")
+                    let codeSuffix = priorCmd.isOutputComplete ? "\(priorCmd.status)" : "incomplete"
+                    result.errors.append("extension-election-read:\(codeSuffix)")
                 } else {
                     if priorPluginElection == "unmatched" || priorPluginElection == "ambiguous" {
                         // Refuse to mutate election when pluginkit returned unrelated or conflicting records (H12-15).
@@ -2106,22 +2420,24 @@ enum QuickLookRegistration {
                             if enableCmd.status != 0 {
                                 result.errors.append("extension-enable:\(enableCmd.status)")
                             } else {
-                                // Require bounded exact-path post-enable readback confirming a unique
-                                // `enabled` (+) election before claiming success (H14-04).
+                                // Require bounded exact-path complete post-enable readback confirming a unique
+                                // `enabled` (+) election before claiming success (H14-04, H22-21).
                                 var postState = "absent"
                                 var postStatus: Int32 = 0
+                                var postComplete = true
                                 for _ in 0..<3 {
                                     let postCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
                                     postStatus = postCmd.status
-                                    guard postCmd.status == 0 else {
-                                        postState = "read-failed"
+                                    postComplete = postCmd.isOutputComplete
+                                    guard postCmd.status == 0 && postCmd.isOutputComplete else {
+                                        postState = postCmd.isOutputComplete ? "read-failed" : "incomplete"
                                         break
                                     }
                                     postState = parsePluginElection(postCmd.output)
                                     if postState == "enabled" { break }
                                     if postState != "absent" { break }
                                 }
-                                if postStatus != 0 || postState != "enabled" {
+                                if postStatus != 0 || !postComplete || postState != "enabled" {
                                     result.errors.append("extension-enable-unconfirmed:\(postState)")
                                 }
                             }
@@ -2130,10 +2446,10 @@ enum QuickLookRegistration {
                 }
             }
             // When `lsregister` exited non-zero with an ambiguous Spotlight warning, require positive
-            // `pluginkit` unique exact-path `enabled` readback before declaring registration succeeded (H9-22, H14-04).
+            // complete `pluginkit` unique exact-path `enabled` readback before declaring registration succeeded (H9-22, H14-04, H22-21).
             if result.errors.isEmpty && hadAmbiguousLSWarning && verifyAmbiguousLSReadback {
                 let verifyCmd = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
-                if verifyCmd.status != 0 || parsePluginElection(verifyCmd.output) != "enabled" {
+                if verifyCmd.status != 0 || !verifyCmd.isOutputComplete || parsePluginElection(verifyCmd.output) != "enabled" {
                     result.errors.append("launchservices:\(lsCmd.status)")
                 }
             }
@@ -2308,37 +2624,44 @@ enum QuickLookRegistration {
 
                     if flagStepSucceeded {
                         let verifiedAfter = orderSnapshotProvider()
+                        // H12-17, H22-19: Immediately retire ownership of EVERY readable diverged
+                        // field from this first verification snapshot (even when the sibling field
+                        // is unreadable) and persist retirement BEFORE any subsequent rollback read.
+                        var retiredDivergedOwnership = false
+                        if verifiedAfter.userHasOrdered != .unreadable && verifiedAfter.userHasOrdered != .valid(true),
+                           (ledgerFlagWritten || ledgerFlagIntent) {
+                            ledgerFlagWritten = false
+                            ledgerFlagIntent = false
+                            ledgerFlagObservedComplete = false
+                            retiredDivergedOwnership = true
+                        }
+                        if verifiedAfter.displayOrder != .unreadable && verifiedAfter.displayOrder != .valid(targetOrder),
+                           (ledgerOrderWritten || ledgerOrderIntent) {
+                            ledgerOrderWritten = false
+                            ledgerOrderIntent = false
+                            ledgerOrderObservedComplete = false
+                            retiredDivergedOwnership = true
+                        }
+                        if retiredDivergedOwnership && !writeChangeLedger() {
+                            result.errors.append("preview-order-ledger-failed")
+                        }
+
                         if verifiedAfter.displayOrder == .unreadable || verifiedAfter.userHasOrdered == .unreadable {
                             result.errors.append("preview-order-readback-failed")
-                            if let flagRbError = rollbackUserHasOrderedIfStillWritten(),
-                               flagRbError != "preview-order-readback-failed" {
-                                result.errors.append(flagRbError)
+                            if ledgerFlagWritten || ledgerFlagIntent {
+                                if let flagRbError = rollbackUserHasOrderedIfStillWritten(),
+                                   flagRbError != "preview-order-readback-failed" {
+                                    result.errors.append(flagRbError)
+                                }
                             }
-                            if let orderRbError = rollbackDisplayOrderIfStillWritten(),
-                               orderRbError != "preview-order-readback-failed" {
-                                result.errors.append(orderRbError)
+                            if ledgerOrderWritten || ledgerOrderIntent {
+                                if let orderRbError = rollbackDisplayOrderIfStillWritten(),
+                                   orderRbError != "preview-order-readback-failed" {
+                                    result.errors.append(orderRbError)
+                                }
                             }
                         } else if verifiedAfter.displayOrder != .valid(targetOrder) || verifiedAfter.userHasOrdered != .valid(true) {
                             result.errors.append("preview-order-unconfirmed")
-                            // Immediately retire ownership of any field that already diverged externally on
-                            // readable verification and persist the corrected ledger so a later edit back to
-                            // targetOrder / true can never trigger an unintended installer rollback (H12-17).
-                            var retiredDivergedOwnership = false
-                            if verifiedAfter.userHasOrdered != .valid(true), (ledgerFlagWritten || ledgerFlagIntent) {
-                                ledgerFlagWritten = false
-                                ledgerFlagIntent = false
-                                ledgerFlagObservedComplete = false
-                                retiredDivergedOwnership = true
-                            }
-                            if verifiedAfter.displayOrder != .valid(targetOrder), (ledgerOrderWritten || ledgerOrderIntent) {
-                                ledgerOrderWritten = false
-                                ledgerOrderIntent = false
-                                ledgerOrderObservedComplete = false
-                                retiredDivergedOwnership = true
-                            }
-                            if retiredDivergedOwnership && !writeChangeLedger() {
-                                result.errors.append("preview-order-ledger-failed")
-                            }
                             // Re-read and roll back ONLY fields still owned by this repair attempt.
                             if ledgerFlagWritten || ledgerFlagIntent {
                                 if let flagRbError = rollbackUserHasOrderedIfStillWritten() {
@@ -2359,31 +2682,42 @@ enum QuickLookRegistration {
             }
         }
 
-        // If repair failed AFTER we transitioned an implicit default, absent, or disabled Quick Look
-        // extension to an explicit `+` election, use the shared rollback decision requiring exact-path
-        // verified readback so an empty listing never retires a pending disabled rollback (B10-16, H13-21, H16-07).
-        if !result.errors.isEmpty && ledgerPluginElectionWritten && (priorPluginElection == "disabled" || priorPluginElection == "default" || priorPluginElection == "absent") {
-            func retireElectionLedgerOrReportFailure() {
-                ledgerPluginElectionWritten = false
-                pluginElectionRollbackState = "retired"
-                if !writeUnifiedChangeLedger() {
-                    pluginElectionRollbackState = "retired-ledger-failed"
-                    result.errors.append("extension-election-ledger-retire-failed")
+        // H22-05: Always perform final post-registration editor verification (even if downstream
+        // steps failed), distinguishing POSITIVE self-takeover (live handler became FluxMarkdown
+        // while prior was third-party A/B) from unavailable evidence (`nil`) or a new third-party
+        // choice C. Conditionally restore any still-hijacked roles, verify, and keep the ledger
+        // active with `editorsRestored = false` if restoration fails or self-takeover persists!
+        var hadRemainingSelfTakeover = false
+        do {
+            func delayedTakeoverTargets() -> [String: String] {
+                var hijacked: [String: String] = [:]
+                for type in types {
+                    let effective = effectiveVerificationRoles[type]
+                    let expectedAll = effective?.all ?? preRegisterBaseline[type] ?? explicitEditors?[type]
+                    if let roleHandlersProvider, let expectedRole = effective ?? preRegisterRoles[type] {
+                        let liveRole = roleHandlersProvider(type)
+                        let viewerHijacked = expectedRole.viewer.map { !isSelfApp($0) } == true && isSelfApp(liveRole.viewer)
+                        let editorHijacked = expectedRole.editor.map { !isSelfApp($0) } == true && isSelfApp(liveRole.editor)
+                        let hasDistinctPrior = (expectedRole.viewer != nil && expectedRole.editor != nil && !sameApp(expectedRole.viewer, expectedRole.editor))
+                        let allHijacked = !hasDistinctPrior && expectedAll.map { !isSelfApp($0) } == true && isSelfApp(liveRole.all ?? currentEditorProvider(type))
+                        if viewerHijacked || editorHijacked || allHijacked {
+                            if let prior = expectedAll ?? expectedRole.editor ?? expectedRole.viewer {
+                                hijacked[type] = prior
+                            }
+                        }
+                    } else if let expectedAll, !isSelfApp(expectedAll), isSelfApp(currentEditorProvider(type)) {
+                        hijacked[type] = expectedAll
+                    }
                 }
+                return hijacked
             }
-            if reconcilePluginElectionRollback(priorElection: priorPluginElection, expectedExtension: extensionURL, runner: runner) {
-                retireElectionLedgerOrReportFailure()
-            } else {
-                pluginElectionRollbackState = "pending"
-                _ = writeUnifiedChangeLedger()
-                result.errors.append("extension-election-rollback-failed")
-            }
-        }
 
-        // Verify post-registration editor preservation honestly across EVERY known expected role
-        // INCLUDING explicit/split self roles so a changed self viewer or absent self handler never
-        // reports `.preserved` or `.noPriorEditor` (H8-12, H9-02, H10-24, H10-27, H12-16).
-        if result.succeeded {
+            let delayedHijacks = delayedTakeoverTargets()
+            if !delayedHijacks.isEmpty {
+                let lateRestoreErrors = performRoleAwareRestore(targets: delayedHijacks)
+                result.errors += lateRestoreErrors
+            }
+
             var checkedPriorRoles = 0
             var unconfirmed = false
             var thirdPartyChanged = false
@@ -2398,7 +2732,10 @@ enum QuickLookRegistration {
                         thirdPartyChanged = true
                     }
                 } else {
-                    if actual == nil || isSelfApp(actual) {
+                    if isSelfApp(actual) {
+                        hadRemainingSelfTakeover = true
+                        unconfirmed = true
+                    } else if actual == nil {
                         unconfirmed = true
                     } else if !sameApp(actual, expected) {
                         // If a distinct role changed to an identifier WE wrote for another role (e.g. B -> A),
@@ -2434,31 +2771,70 @@ enum QuickLookRegistration {
                     verifyHandler(expected: priorAll, actual: postAll, forType: type)
                 }
             }
-            if unconfirmed {
-                result.editorVerificationStatus = .unconfirmed
-                if !result.warnings.contains("editor-preservation-unconfirmed") {
-                    result.warnings.append("editor-preservation-unconfirmed")
+
+            if hadRemainingSelfTakeover {
+                if !result.errors.contains(where: { $0.hasPrefix("editor-restore") }) {
+                    result.errors.append("editor-restore-unconfirmed")
                 }
-            } else if thirdPartyChanged {
-                result.editorVerificationStatus = .thirdPartyChanged
-            } else if checkedPriorRoles > 0 {
-                result.editorVerificationStatus = .preserved
-            } else {
-                result.editorVerificationStatus = .noPriorEditor
+                result.editorVerificationStatus = .unconfirmed
+            } else if result.succeeded {
+                if unconfirmed {
+                    result.editorVerificationStatus = .unconfirmed
+                    if !result.warnings.contains("editor-preservation-unconfirmed") {
+                        result.warnings.append("editor-preservation-unconfirmed")
+                    }
+                } else if thirdPartyChanged {
+                    result.editorVerificationStatus = .thirdPartyChanged
+                } else if checkedPriorRoles > 0 {
+                    result.editorVerificationStatus = .preserved
+                } else {
+                    result.editorVerificationStatus = .noPriorEditor
+                }
+            }
+
+            ledgerEditorsRestored = !hadRemainingSelfTakeover && !result.errors.contains { $0.hasPrefix("editor-restore") }
+            if ownsDefaultGUILedger && !result.errors.isEmpty {
+                _ = writeUnifiedChangeLedger()
             }
         }
-        // H15-01: For an app-owned repair that verified cleanly, durably persist terminal
-        // `transactionState = "committed"` BEFORE removing the ledger or returning success, so
-        // next launch NEVER replays rollback even if removal fails or the process exits right here!
+
+        // If repair failed AFTER we transitioned an implicit default, absent, or disabled Quick Look
+        // extension to an explicit `+` election, use the shared rollback decision requiring exact-path
+        // verified readback so an empty listing never retires a pending disabled rollback (B10-16, H13-21, H16-07).
+        if !result.errors.isEmpty && ledgerPluginElectionWritten && (priorPluginElection == "disabled" || priorPluginElection == "default" || priorPluginElection == "absent") {
+            func retireElectionLedgerOrReportFailure() {
+                ledgerPluginElectionWritten = false
+                pluginElectionRollbackState = "retired"
+                if !writeUnifiedChangeLedger() {
+                    pluginElectionRollbackState = "retired-ledger-failed"
+                    result.errors.append("extension-election-ledger-retire-failed")
+                }
+            }
+            if reconcilePluginElectionRollback(priorElection: priorPluginElection, expectedExtension: extensionURL, runner: runner) {
+                retireElectionLedgerOrReportFailure()
+            } else {
+                pluginElectionRollbackState = "pending"
+                _ = writeUnifiedChangeLedger()
+                result.errors.append("extension-election-rollback-failed")
+            }
+        }
+
+        // H15-01, H22-22: For an app-owned repair that verified cleanly, durably persist terminal
+        // `transactionState = "committed"` BEFORE removing the ledger or returning success, and
+        // only expose `pluginElectionRollbackState == "committed"` AFTER durable persistence succeeds!
         // Installer-owned `FLUX_QL_CHANGE_LEDGER` keeps its separate pending-rollback contract.
         if ownsDefaultGUILedger, let effectiveLedgerPath {
             let targetURL = URL(fileURLWithPath: effectiveLedgerPath)
             if result.errors.isEmpty {
+                let previousTxState = transactionState
+                let previousElectionState = pluginElectionRollbackState
                 transactionState = "committed"
                 if pluginElectionRollbackState == "pending" {
                     pluginElectionRollbackState = "committed"
                 }
                 if !writeUnifiedChangeLedger() {
+                    transactionState = previousTxState
+                    pluginElectionRollbackState = previousElectionState
                     result.errors.append("repair-commit-ledger-failed")
                 } else if readTransactionID(at: targetURL) == transactionID {
                     try? FileManager.default.removeItem(at: targetURL)
@@ -2524,12 +2900,12 @@ enum QuickLookRegistration {
         let ext = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
         let registration = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
         var fields: [String: String]
-        if registration.status == 0 {
+        if registration.status == 0 && registration.isOutputComplete {
             fields = registrationSummary(registration.output, expectedExtension: ext)
         } else {
-            // Keep failed pluginkit queries inconclusive rather than parsing partial output as positive (H17-30).
+            // Keep failed or truncated pluginkit queries inconclusive rather than parsing partial output as positive (H17-30, H22-21).
             fields = [
-                "registrationQuery": "failed",
+                "registrationQuery": registration.isOutputComplete ? "failed" : "incomplete",
                 "registeredCopies": "unknown",
                 "installedCopyRegistered": "unknown",
                 "installedCopyEnabled": "unknown",
@@ -2563,7 +2939,7 @@ enum QuickLookRegistration {
         if let date = defaultsStore.object(forKey: "quickLookLastProbeDate") as? Date {
             fields["lastExplicitPreviewTestAt"] = ISO8601DateFormatter().string(from: date)
         }
-        if latestProbe == "evidence-unavailable",
+        if (latestProbe == "evidence-unavailable" || latestProbe == "setup-failed"),
            let verifiedResult = defaultsStore.string(forKey: "quickLookLastVerifiedProbeResult"),
            ["rendered", "unconfirmed"].contains(verifiedResult) {
             fields["lastVerifiedPreviewTest"] = verifiedResult
@@ -2602,9 +2978,7 @@ enum QuickLookRegistration {
 
         let flagState: SavedBoolState
         if let rawFlag = domain["userHasOrdered"] {
-            if let num = rawFlag as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
-                flagState = .valid(num.boolValue)
-            } else if let boolVal = rawFlag as? Bool {
+            if let boolVal = strictBool(rawFlag) {
                 flagState = .valid(boolVal)
             } else {
                 flagState = .unreadable

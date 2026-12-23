@@ -143,7 +143,8 @@ struct MarkdownDocument: FileDocument {
             effectiveOriginalData = originalData
             effectiveSourceText = text
         }
-        if effectiveTruncated && effectiveOriginalData == nil {
+        if effectiveTruncated {
+            // Never serialize a truncated preview even if a partial byte prefix was retained.
             throw CocoaError(.fileWriteNoPermission)
         }
         return effectiveOriginalData ?? Data(effectiveSourceText.utf8)

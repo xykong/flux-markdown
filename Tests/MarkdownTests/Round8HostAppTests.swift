@@ -777,9 +777,10 @@ final class Round8HostAppTests: XCTestCase {
         XCTAssertEqual(nilPres.warningIncident?.stage, "editor-preservation-unconfirmed")
         XCTAssertFalse(nilPres.message.contains("Your default editor was preserved"))
 
-        // 2. Split viewer vs editor roles: .all stays EditorA, but .viewer gets hijacked to FluxMarkdown -> unconfirmed!
+        // 2. Split viewer vs editor roles: .all stays EditorA, but .viewer gets positively hijacked to FluxMarkdown -> H22-05 fails closed with editor-restore-unconfirmed and keeps active ledger!
         var postSplit = false
         orderSnap = .init(displayOrder: .absent, userHasOrdered: .absent)
+        let splitLedger = iso.rootDirectory.appendingPathComponent("h8-12-split-ledger.json")
         let splitResult = QuickLookRegistration.repair(
             appURL: appURL,
             captureEditors: { ["public.markdown": "com.example.editorA"] },
@@ -801,12 +802,16 @@ final class Round8HostAppTests: XCTestCase {
                     viewer: postSplit ? "com.xykong.Markdown" : "com.example.viewerB",
                     editor: "com.example.editorA"
                 )
-            }
+            },
+            ledgerURL: splitLedger
         )
-        XCTAssertTrue(splitResult.warnings.contains("editor-preservation-unconfirmed"))
+        XCTAssertEqual(splitResult.editorVerificationStatus, .unconfirmed)
+        XCTAssertTrue(splitResult.errors.contains("editor-restore-unconfirmed"))
+        XCTAssertFalse(splitResult.succeeded)
 
         // 3. H8-14: Real qlmanage -r failure surfaces non-fatal warning + contextual incident!
         orderSnap = .init(displayOrder: .absent, userHasOrdered: .absent)
+        let cacheLedger = iso.rootDirectory.appendingPathComponent("h8-14-cache-ledger.json")
         let cacheWarnResult = QuickLookRegistration.repair(
             appURL: appURL,
             captureEditors: { [:] },
@@ -820,7 +825,8 @@ final class Round8HostAppTests: XCTestCase {
                 }
                 if exec == "/usr/bin/qlmanage" { return RegistrationCommandResult(status: 2, output: "failed") }
                 return ok
-            }
+            },
+            ledgerURL: cacheLedger
         )
         XCTAssertTrue(cacheWarnResult.succeeded)
         XCTAssertTrue(cacheWarnResult.warnings.contains("cache-reset:2"))

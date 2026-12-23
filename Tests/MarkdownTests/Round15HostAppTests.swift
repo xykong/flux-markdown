@@ -251,9 +251,14 @@ final class Round15HostAppTests: XCTestCase {
                     "editor": "com.example.AppB",
                 ],
             ],
+            "hasPreDisplayOrder": false,
+            "hasPreUserHasOrdered": false,
             "wroteDisplayOrder": false,
+            "displayOrderIntent": false,
             "wroteUserHasOrdered": false,
+            "userHasOrderedIntent": false,
             "wrotePluginElection": false,
+            "priorPluginElection": "enabled",
             "pluginElectionRollbackState": "not-needed",
         ]
         try JSONSerialization.data(withJSONObject: payload).write(to: ledger)
@@ -588,8 +593,13 @@ final class Round15HostAppTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 3.0) { !win2.isSpillRestoreInFlightForTesting && win2.hasAlternateSnapshotForTesting })
 
         // Close and reopen -> verify EVERY slot (new fallback + restored sample + restored previousDocument) survives!
-        XCTAssertFalse(win2.windowShouldClose(win2.window!))
-        XCTAssertTrue(waitUntil(timeout: 3.0) { !win2.isSpillSaveInFlightForTesting && win2.isClosedForTesting })
+        // H22-02: Oversized Keep Both already adopted the durable merged file on disk, so an
+        // unchanged close can close immediately via `.alreadyPreserved` without re-spilling!
+        if win2.windowShouldClose(win2.window!) {
+            win2.window?.close()
+        } else {
+            XCTAssertTrue(waitUntil(timeout: 3.0) { !win2.isSpillSaveInFlightForTesting && win2.isClosedForTesting })
+        }
 
         let win3 = FeedbackMaterialWindow(draft)
         XCTAssertTrue(waitUntil(timeout: 3.0) { !win3.isSpillRestoreInFlightForTesting })
@@ -727,8 +737,12 @@ final class Round15HostAppTests: XCTestCase {
             "transactionState": "active",
             "expectedExtensionPath": ext.path,
             "editorsRestored": true,
+            "hasPreDisplayOrder": false,
+            "hasPreUserHasOrdered": false,
             "wroteDisplayOrder": false,
+            "displayOrderIntent": false,
             "wroteUserHasOrdered": false,
+            "userHasOrderedIntent": false,
             "wrotePluginElection": true,
             "priorPluginElection": "disabled",
             "pluginElectionRollbackState": "pending",
@@ -864,8 +878,12 @@ final class Round15HostAppTests: XCTestCase {
             "transactionState": "active",
             "expectedExtensionPath": ext.path,
             "editorsRestored": true,
+            "hasPreDisplayOrder": false,
+            "hasPreUserHasOrdered": false,
             "wroteDisplayOrder": false,
+            "displayOrderIntent": false,
             "wroteUserHasOrdered": false,
+            "userHasOrderedIntent": false,
             "wrotePluginElection": true,
             "priorPluginElection": "disabled",
             "pluginElectionRollbackState": "pending",

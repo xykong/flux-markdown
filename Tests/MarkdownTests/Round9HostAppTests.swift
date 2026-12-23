@@ -1409,9 +1409,12 @@ final class Round9HostAppTests: XCTestCase {
         XCTAssertTrue(zhWarn.contains("下一步：") || zhWarn.contains("Next step:"))
         XCTAssertTrue(zhWarn.contains("Stage:"))
 
-        // H9-42: QuickLookSelfTest distinguishes all-failed log queries (.evidenceUnavailable) from completed empty queries (.unconfirmed)!
+        // H9-42, H22-23: QuickLookSelfTest distinguishes all-failed log queries (.evidenceUnavailable)
+        // and setup failures (.setupFailed) from completed empty queries (.unconfirmed), recording
+        // latest attempt accurately while preserving the last verified "rendered" outcome separately!
         let probeDefaults = makeIsolatedDefaults()
         probeDefaults.set("rendered", forKey: "quickLookLastProbeResult")
+        probeDefaults.set("rendered", forKey: "quickLookLastVerifiedProbeResult")
         let selfTest = QuickLookSelfTest()
         selfTest.defaultsStoreForTesting = probeDefaults
         selfTest.pollDelayForTesting = 0.005
@@ -1419,10 +1422,13 @@ final class Round9HostAppTests: XCTestCase {
         let outcome = await withCheckedContinuation { cont in
             selfTest.startWithOutcome { cont.resume(returning: $0) }
         }
-        // In test runner bundle, extension bundle may be absent -> setupFailed OR evidenceUnavailable; neither may overwrite "rendered"!
+        // In test runner bundle, extension bundle may be absent -> setupFailed OR evidenceUnavailable; neither may record "unconfirmed" or overwrite verified "rendered"!
         XCTAssertTrue(outcome == .evidenceUnavailable || outcome == .setupFailed)
-        XCTAssertEqual(probeDefaults.string(forKey: "quickLookLastProbeResult"), "rendered",
-                       "H9-42: Failed log query or setup failure must NOT overwrite previous rendered result with unconfirmed")
+        let recordedLatest = probeDefaults.string(forKey: "quickLookLastProbeResult")
+        XCTAssertTrue(recordedLatest == "evidence-unavailable" || recordedLatest == "setup-failed",
+                      "H22-23: Latest attempt must accurately reflect setup-failed / evidence-unavailable, got \(String(describing: recordedLatest))")
+        XCTAssertEqual(probeDefaults.string(forKey: "quickLookLastVerifiedProbeResult"), "rendered",
+                       "H9-42/H22-23: Failed log query or setup failure must preserve last verified rendered result")
 
         // H9-46 & H9-48: All 6 host locales have neutral H9-48 mismatch key and Open With H9-46 key!
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
