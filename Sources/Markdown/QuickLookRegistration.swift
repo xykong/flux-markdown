@@ -1220,72 +1220,101 @@ enum QuickLookRegistration {
         var allReconciled = true
         var ledgerMutated = false
 
-        // 1. Interrupted after `lsregister -f` before editor restore completed (H15-02, H15-11, H17-29):
-        //    validate required baseline maps before restoring; preserve incomplete active records.
+        // 1. Interrupted after `lsregister -f` before editor restore completed (H15-02, H15-11, H17-29, H19-17):
+        //    validate required baseline maps AND per-UTI coverage across both `preEditorRoles` and
+        //    `preEditors` before retiring; fall back to safe legacy restoration when unambiguous.
         if let rawEditorsRestored = json["editorsRestored"], !(rawEditorsRestored is Bool) {
             allReconciled = false
         } else if (json["editorsRestored"] as? Bool) == false {
             var editorsAllOK = true
             let hasPreRoles = json["preEditorRoles"] != nil && !(json["preEditorRoles"] is NSNull)
             let hasPreEditors = json["preEditors"] != nil && !(json["preEditors"] is NSNull)
-            if let rawRoles = json["preEditorRoles"] as? [String: [String: String]] {
-                for (uti, roleDict) in rawRoles where types.contains(uti) {
-                    let preAll = roleDict["all"]
-                    let preViewer = roleDict["viewer"]
-                    let preEditor = roleDict["editor"]
-                    if let roleHandlersProvider, let setRoleHandlerProvider {
-                        let roleErrors = restoreSingleUTIRoles(
-                            uti: uti,
-                            targetAll: preAll,
-                            targetViewer: preViewer,
-                            targetEditor: preEditor,
-                            roleHandlersProvider: roleHandlersProvider,
-                            setRoleHandlerProvider: setRoleHandlerProvider
-                        )
-                        if !roleErrors.isEmpty {
-                            editorsAllOK = false
-                        }
-                    } else if let preAll, !isSelfApp(preAll) {
-                        let hasDistinctSaved = (preViewer != nil && preEditor != nil && !sameApp(preViewer, preEditor))
-                            || (preViewer != nil && !sameApp(preViewer, preAll))
-                            || (preEditor != nil && !sameApp(preEditor, preAll))
-                        if hasDistinctSaved {
-                            // Cannot safely restore split roles without a role-specific setter (H15-02).
-                            editorsAllOK = false
-                        } else if isSelfApp(currentEditorProvider(uti)) {
-                            let st = setEditorProvider(uti, preAll)
-                            if st != noErr || !sameApp(currentEditorProvider(uti), preAll) {
-                                editorsAllOK = false
-                            }
-                        }
-                    }
-                }
-            } else if let preEditors = json["preEditors"] as? [String: String] {
-                // Legacy flattened snapshot: treat conservatively if live roles are observably split (H15-02).
-                for (uti, priorHandler) in preEditors where types.contains(uti) && !isSelfApp(priorHandler) {
-                    if let roleHandlersProvider {
-                        let live = roleHandlersProvider(uti)
-                        let hasLiveSplit = (live.viewer != nil && live.editor != nil && !sameApp(live.viewer, live.editor))
-                            || (live.editor != nil && !isSelfApp(live.editor) && !sameApp(live.editor, priorHandler))
-                            || (live.viewer != nil && !isSelfApp(live.viewer) && !sameApp(live.viewer, priorHandler))
-                        if hasLiveSplit {
-                            editorsAllOK = false
-                            continue
-                        }
-                    }
-                    let live = currentEditorProvider(uti)
-                    guard isSelfApp(live) else { continue }
-                    let st = setEditorProvider(uti, priorHandler)
-                    if st != noErr || !sameApp(currentEditorProvider(uti), priorHandler) {
-                        editorsAllOK = false
-                    }
-                }
-            } else if !hasPreRoles && !hasPreEditors {
+            let decodedRoles = json["preEditorRoles"] as? [String: [String: String]]
+            let decodedLegacy = json["preEditors"] as? [String: String]
+
+            if !hasPreRoles && !hasPreEditors {
                 // H17-29: `editorsRestored == false` with BOTH baseline maps absent is incomplete.
                 editorsAllOK = false
-            } else {
+            } else if (hasPreRoles && decodedRoles == nil) || (hasPreEditors && decodedLegacy == nil) {
                 // Present but malformed baseline map type.
                 editorsAllOK = false
+            } else {
+                let roleUTIs: Set<String> = decodedRoles.map { Set($0.keys.filter { types.contains($0) }) } ?? []
+                let legacyUTIs: Set<String> = decodedLegacy.map { Set($0.keys.filter { types.contains($0) }) } ?? []
+                let coveredUTIs = roleUTIs.union(legacyUTIs)
+
+                if coveredUTIs.isEmpty && !hasPreEditors {
+                    // Empty `preEditorRoles` with no `preEditors` baseline cannot prove no UTI needed restoration
+                    // if FluxMarkdown still owns a Markdown UTI (H19-17).
+                    if types.contains(where: { isSelfApp(currentEditorProvider($0)) }) {
+                        editorsAllOK = false
+                    }
+                } else {
+                    for uti in coveredUTIs.sorted() {
+                        if let roleDict = decodedRoles?[uti] {
+                            let preAll = roleDict["all"]
+                            let preViewer = roleDict["viewer"]
+                            let preEditor = roleDict["editor"]
+                            let hasAnyRoleValue = [preAll, preViewer, preEditor].contains { val in
+                                if let val, !val.isEmpty { return true }
+                                return false
+                            }
+                            if hasAnyRoleValue {
+                                if let roleHandlersProvider, let setRoleHandlerProvider {
+                                    let roleErrors = restoreSingleUTIRoles(
+                                        uti: uti,
+                                        targetAll: preAll,
+                                        targetViewer: preViewer,
+                                        targetEditor: preEditor,
+                                        roleHandlersProvider: roleHandlersProvider,
+                                        setRoleHandlerProvider: setRoleHandlerProvider
+                                    )
+                                    if !roleErrors.isEmpty {
+                                        editorsAllOK = false
+                                    }
+                                } else if let preAll, !isSelfApp(preAll) {
+                                    let hasDistinctSaved = (preViewer != nil && preEditor != nil && !sameApp(preViewer, preEditor))
+                                        || (preViewer != nil && !sameApp(preViewer, preAll))
+                                        || (preEditor != nil && !sameApp(preEditor, preAll))
+                                    if hasDistinctSaved {
+                                        // Cannot safely restore split roles without a role-specific setter (H15-02).
+                                        editorsAllOK = false
+                                    } else if isSelfApp(currentEditorProvider(uti)) {
+                                        let st = setEditorProvider(uti, preAll)
+                                        if st != noErr || !sameApp(currentEditorProvider(uti), preAll) {
+                                            editorsAllOK = false
+                                        }
+                                    }
+                                }
+                                continue
+                            }
+                            // Empty role dict for this UTI: fall through to unambiguous legacy `preEditors` if present,
+                            // otherwise treat as incomplete whenever FluxMarkdown still owns the UTI (H19-17).
+                        }
+
+                        if let priorHandler = decodedLegacy?[uti], !priorHandler.isEmpty {
+                            guard !isSelfApp(priorHandler) else { continue }
+                            if let roleHandlersProvider {
+                                let live = roleHandlersProvider(uti)
+                                let hasLiveSplit = (live.viewer != nil && live.editor != nil && !sameApp(live.viewer, live.editor))
+                                    || (live.editor != nil && !isSelfApp(live.editor) && !sameApp(live.editor, priorHandler))
+                                    || (live.viewer != nil && !isSelfApp(live.viewer) && !sameApp(live.viewer, priorHandler))
+                                if hasLiveSplit {
+                                    editorsAllOK = false
+                                    continue
+                                }
+                            }
+                            let live = currentEditorProvider(uti)
+                            guard isSelfApp(live) else { continue }
+                            let st = setEditorProvider(uti, priorHandler)
+                            if st != noErr || !sameApp(currentEditorProvider(uti), priorHandler) {
+                                editorsAllOK = false
+                            }
+                        } else if isSelfApp(currentEditorProvider(uti)) {
+                            editorsAllOK = false
+                        }
+                    }
+                }
             }
             if editorsAllOK {
                 json["editorsRestored"] = true

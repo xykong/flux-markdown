@@ -318,6 +318,8 @@ struct MarkdownWebView: NSViewRepresentable {
             activeThemeTimeoutWorkItem = nil
             activeHTMLPrepareTimeoutWorkItem?.cancel()
             activeHTMLPrepareTimeoutWorkItem = nil
+            activeHTMLPrepareAttemptToken?.cancel()
+            activeHTMLPrepareAttemptToken = nil
             currentHTMLPrepareID &+= 1
             _ = renderVersion.next()
             navigationRenderVersion += 1
@@ -612,8 +614,38 @@ struct MarkdownWebView: NSViewRepresentable {
         private var activeOverlayWaitCanonicalPath: String?
         private var latestSearchAttemptID: UUID?
         private var latestPositionNavigationSequence: UInt64 = 0
+        /// Thread-safe per-attempt cancellation token for HTML export preparation and assembly (H19-15).
+        final class ExportAttemptCancellationToken: @unchecked Sendable {
+            private let lock = NSLock()
+            private var cancelled = false
+
+            var isCancelled: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return cancelled
+            }
+
+            func cancel() {
+                lock.lock()
+                cancelled = true
+                lock.unlock()
+            }
+        }
+
+        private static let htmlAssemblyQueue: OperationQueue = {
+            let queue = OperationQueue()
+            queue.name = "com.xykong.Markdown.HTMLExportAssembly"
+            queue.qualityOfService = .userInitiated
+            queue.maxConcurrentOperationCount = 2
+            return queue
+        }()
+
+        var htmlPackageScriptRunnerForTesting: ((@escaping (Result<Any, Error>) -> Void) -> Void)?
+        var htmlResourceReaderForTesting: ((AuthorizedLocalResource, Int, (() -> Bool)?) throws -> Data)?
+
         private var currentHTMLPrepareID: UInt64 = 0
         private var activeHTMLPrepareTimeoutWorkItem: DispatchWorkItem?
+        private var activeHTMLPrepareAttemptToken: ExportAttemptCancellationToken?
         private var canonicalLookupGeneration: UInt64 = 0
         private let positionResolutionIOQueue = DispatchQueue(label: "com.xykong.Markdown.PositionResolveIO", qos: .userInitiated)
 
@@ -1485,6 +1517,9 @@ struct MarkdownWebView: NSViewRepresentable {
             clearPendingHTMLSavePresentation()
             activeHTMLPrepareTimeoutWorkItem?.cancel()
             activeHTMLPrepareTimeoutWorkItem = nil
+            activeHTMLPrepareAttemptToken?.cancel()
+            let attemptToken = ExportAttemptCancellationToken()
+            activeHTMLPrepareAttemptToken = attemptToken
             currentHTMLPrepareID &+= 1
             let prepareID = currentHTMLPrepareID
             nextExportAttemptSequence &+= 1
@@ -1510,12 +1545,16 @@ struct MarkdownWebView: NSViewRepresentable {
                 return true
             }
             // Arm a native host deadline for HTML export preparation so a stalled WebKit callback
-            // surfaces `export-timeout` with recovery and ignores any late completion (H12-19).
+            // surfaces `export-timeout` with recovery, cancels obsolete assembly, and ignores any late completion (H12-19, H19-15).
             let htmlTimeoutSeconds = htmlPrepareTimeoutForTesting ?? 25.0
             let timeoutItem = DispatchWorkItem { [weak self, weak webView] in
                 guard claimHTMLSettlement() else { return }
+                attemptToken.cancel()
                 guard let self else { return }
                 self.activeHTMLPrepareTimeoutWorkItem = nil
+                if self.activeHTMLPrepareAttemptToken === attemptToken {
+                    self.activeHTMLPrepareAttemptToken = nil
+                }
                 guard let webView, self.currentWebView === webView,
                       self.currentFileURL == exportFileURL,
                       self.currentHTMLPrepareID == prepareID else { return }
@@ -1529,7 +1568,7 @@ struct MarkdownWebView: NSViewRepresentable {
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, htmlTimeoutSeconds), execute: timeoutItem)
 
             let runExport: (@escaping (Result<String, RendererExportFailure>) -> Void) -> Void = htmlExportProviderForTesting ?? { cb in
-                self.exportHTML(webView: webView, expectedScope: exportScope, completion: cb)
+                self.exportHTML(webView: webView, expectedScope: exportScope, attemptToken: attemptToken, completion: cb)
             }
             runExport { [weak self, weak win, weak webView] result in
                 guard claimHTMLSettlement() else { return }
@@ -2033,6 +2072,8 @@ struct MarkdownWebView: NSViewRepresentable {
             if let cancelPrint = activePDFPrintCancel {
                 cancelPrint.cancel(true)
             }
+            activeHTMLPrepareAttemptToken?.cancel()
+            activeHTMLPrepareAttemptToken = nil
             currentHTMLPrepareID &+= 1
             clearPendingHTMLSavePresentation()
             exportInvalidationVersion.next()
@@ -2089,6 +2130,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 clearTrackedPendingPosition(discardPendingRequest: true)
                 activeHTMLPrepareTimeoutWorkItem?.cancel()
                 activeHTMLPrepareTimeoutWorkItem = nil
+                activeHTMLPrepareAttemptToken?.cancel()
+                activeHTMLPrepareAttemptToken = nil
                 currentHTMLPrepareID &+= 1
                 if let cancelPrepare = activePDFPrepareCancel {
                     activePDFPrepareCancel = nil
@@ -3118,7 +3161,16 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
         
-        func exportHTML(webView: WKWebView, expectedScope: UUID? = nil, completion: @escaping (Result<String, RendererExportFailure>) -> Void) {
+        func exportHTML(
+            webView: WKWebView,
+            expectedScope: UUID? = nil,
+            attemptToken: ExportAttemptCancellationToken? = nil,
+            completion: @escaping (Result<String, RendererExportFailure>) -> Void
+        ) {
+            if attemptToken?.isCancelled == true {
+                completion(.failure(.documentChanged))
+                return
+            }
             if themeSyncFailed && !hasInFlightThemeUpdate {
                 completion(.failure(.themeSyncFailed))
                 return
@@ -3148,7 +3200,12 @@ struct MarkdownWebView: NSViewRepresentable {
             let capturedThemeSeq = themeUpdateSequence
             let capturedExportInvalidation = exportInvalidationVersion.current
             let invalidationCounter = exportInvalidationVersion
-            webView.callAsyncJavaScript(RendererExportPreparation.htmlPackageScript, arguments: [:], in: nil, in: .page) { [weak self, weak webView] outcome in
+            let customResourceReader = htmlResourceReaderForTesting
+            let handlePackageOutcome: (Result<Any, Error>) -> Void = { [weak self, weak webView] outcome in
+                guard attemptToken?.isCancelled != true else {
+                    completion(.failure(.documentChanged))
+                    return
+                }
                 guard let self, let webView, self.currentWebView === webView else {
                     completion(.failure(.documentChanged))
                     return
@@ -3203,17 +3260,33 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                         return
                     }
-                    DispatchQueue.global(qos: .userInitiated).async { [weak self, weak webView] in
+                    guard attemptToken?.isCancelled != true else {
+                        completion(.failure(.documentChanged))
+                        return
+                    }
+                    // Run HTML export resource assembly on a bounded OperationQueue and honor
+                    // per-attempt timeout/replacement cancellation before and during file reads (H19-15).
+                    Self.htmlAssemblyQueue.addOperation { [weak self, weak webView] in
+                        if attemptToken?.isCancelled == true {
+                            DispatchQueue.main.async { completion(.failure(.documentChanged)) }
+                            return
+                        }
                         let assembled = HTMLExportAssembler.assemble(
                             package: package,
                             snapshot: frozenSnapshot,
                             shouldCancel: {
+                                if attemptToken?.isCancelled == true { return true }
                                 if !invalidationCounter.isCurrent(capturedExportInvalidation) { return true }
                                 return handler?.currentAuthorizedResourcesSnapshot().generation != frozenSnapshot.generation
-                            }
+                            },
+                            readResource: customResourceReader
                         )
                         // Recheck view, URL, scope, native generation, and read generation on MainActor after assembly (H11).
                         DispatchQueue.main.async {
+                            guard attemptToken?.isCancelled != true else {
+                                completion(.failure(.documentChanged))
+                                return
+                            }
                             guard let self, let webView,
                                   self.currentWebView === webView,
                                   self.currentFileURL == capturedURL,
@@ -3234,6 +3307,11 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                     }
                 }
+            }
+            if let runner = htmlPackageScriptRunnerForTesting {
+                runner(handlePackageOutcome)
+            } else {
+                webView.callAsyncJavaScript(RendererExportPreparation.htmlPackageScript, arguments: [:], in: nil, in: .page, completionHandler: handlePackageOutcome)
             }
         }
         

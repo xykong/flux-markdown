@@ -33,24 +33,45 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Owner-bound Discard Draft failure record so switching/restoring to another draft B
-    /// hides A's failure and refuses retrying A's discard against B (H18-01).
+    /// hides A's failure and retrying A preserves edits made after the original failure (H18-01, H19-06).
     struct ScopedDiscardFailure {
         let ownerIncidentID: UUID
         let capturedNotesRevision: UInt64
         let capturedDiagnosticsRevision: UInt64
         let capturedUserDiagnosticsRevision: UInt64
+        let capturedMaterialRevision: UInt64
         let failureDraft: IncidentDraft
     }
 
     /// Per-attempt frozen report save failure so switching drafts, concurrent saves, or
-    /// oldest-draft save failures never vanish or copy the wrong active draft (H18-14).
+    /// oldest-draft save failures never vanish, misattribute status, or lose material reassembly (H18-14, H19-04, H19-12).
     struct FailedReportSave: Identifiable {
         let id: UUID
         let originIncidentID: UUID
+        let originNotesRevision: UInt64
+        let originDiagnosticsRevision: UInt64
+        let originDiagnosticsContentRevision: UInt64
+        let originSaveRequestID: UInt64
         let snapshot: String
         let defaultFilename: String
         let isArchivedOldestDraft: Bool
+        let needsMaterialReassembly: Bool
+        var lastRetryErrorKey: String?
         let error: Error?
+
+        var ownerDisplayLabel: String {
+            let shortID = String(originIncidentID.uuidString.prefix(8))
+            return "\(defaultFilename) (\(shortID))"
+        }
+    }
+
+    /// Reachable retry/report record for failed disk cleanup of an evicted/archived oldest draft
+    /// so cleanup failures are never silently dropped and retry never repeats an already-completed export (H19-07).
+    struct PendingArchivedCleanupFailure: Identifiable {
+        let id: UUID
+        let label: String
+        let failureDraft: IncidentDraft
+        var includeDiagnostics: Bool
     }
 
     enum DraftEvictionChoice: Equatable {
@@ -122,6 +143,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
     /// Non-recursive per-attempt failed save notices holding frozen report snapshots (H18-14).
     @Published private(set) var failedReportSaves: [FailedReportSave] = []
+    /// Incident-bound disk cleanup failures from archived/evicted oldest drafts (H19-07).
+    @Published var archivedMaterialCleanupFailures: [PendingArchivedCleanupFailure] = []
     @Published private(set) var hasInitializedDiagnostics = false
     @Published private(set) var previousDrafts: [ArchivedDraft] = []
     private var userEditedDiagnostics = false
@@ -194,7 +217,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Retries a failed Discard Draft ONLY when the currently active draft still matches the
-    /// failure's captured owner incident ID so switching to B can never discard B (H18-01).
+    /// failure's captured owner incident ID, comparing against the ORIGINAL failure revisions
+    /// (notes, diagnostics, AND materials) so post-failure edits are never silently wiped (H18-01, H19-06).
     func retryDiscardMaterialsFailure(
         expectedOwnerID: UUID? = nil,
         followUp: FeedbackFollowUpController? = nil,
@@ -208,7 +232,128 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             onFinished(false)
             return
         }
-        discardCurrentDraft(followUp: followUp, onFinished: onFinished)
+        let currentMaterialRev = FeedbackMaterialWindow.currentMaterialEditRevision(for: targetOwnerID)
+        if currentMaterialRev != scoped.capturedMaterialRevision {
+            // Materials themselves changed after the first cleanup failed: require explicit fresh
+            // confirmation before discarding the newer material edits (H19-06).
+            let confirmed: Bool
+            if let hook = confirmDiscardPostFailureEditsForTesting {
+                confirmed = hook(targetOwnerID)
+            } else if FeedbackPanelStyle.isRunningUnderXCTest {
+                confirmed = false
+            } else {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = ErrorFeedback.text("Discard saved reproduction drafts?")
+                alert.informativeText = ErrorFeedback.text("This report has newer edits made after the previous cleanup failed. Discarding the draft will permanently remove those local files.")
+                alert.addButton(withTitle: ErrorFeedback.text("Discard Draft"))
+                alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
+                confirmed = (alert.runModal() == .alertFirstButtonReturn)
+            }
+            guard confirmed else {
+                onFinished(false)
+                return
+            }
+        }
+        discardCurrentDraft(
+            followUp: followUp,
+            originalBaseline: (
+                notesRev: scoped.capturedNotesRevision,
+                diagRev: scoped.capturedDiagnosticsRevision,
+                userDiagRev: scoped.capturedUserDiagnosticsRevision,
+                materialRev: scoped.capturedMaterialRevision
+            ),
+            onFinished: onFinished
+        )
+    }
+
+    private func scheduleEvictedMaterialCleanup(for evictedID: UUID, label: String) {
+        FeedbackMaterialWindow.discardArchivedMaterials(for: evictedID) { [weak self] removed, error in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if removed {
+                    self.archivedMaterialCleanupFailures.removeAll { $0.id == evictedID }
+                } else {
+                    let incident = ErrorFeedback.capture(.fileRead, error: error, reason: .operationFailed, stage: "material-evict-cleanup")
+                    let failureDraft = IncidentDraft(incident)
+                    failureDraft.includeDocument = false
+                    failureDraft.materialContext = nil
+                    failureDraft.includeDiagnostics = true
+                    let record = PendingArchivedCleanupFailure(
+                        id: evictedID,
+                        label: label,
+                        failureDraft: failureDraft,
+                        includeDiagnostics: true
+                    )
+                    if let idx = self.archivedMaterialCleanupFailures.firstIndex(where: { $0.id == evictedID }) {
+                        self.archivedMaterialCleanupFailures[idx] = record
+                    } else {
+                        self.archivedMaterialCleanupFailures.append(record)
+                    }
+                    self.setManagedStatusKey("Could not remove saved reproduction drafts from disk. Keep this report and try again.")
+                    if let error { self.onDiscardMaterialsFailedForTesting?(error) }
+                }
+            }
+        }
+    }
+
+    /// Retries ONLY disk cleanup for a previously evicted/archived incident without repeating
+    /// any already-completed export (H19-07).
+    func retryArchivedMaterialCleanup(_ evictedID: UUID, onFinished: ((Bool) -> Void)? = nil) {
+        guard let existing = archivedMaterialCleanupFailures.first(where: { $0.id == evictedID }) else {
+            onFinished?(false)
+            return
+        }
+        let label = existing.label
+        FeedbackMaterialWindow.discardArchivedMaterials(for: evictedID) { [weak self] removed, error in
+            MainActor.assumeIsolated {
+                guard let self else { onFinished?(false); return }
+                if removed {
+                    self.archivedMaterialCleanupFailures.removeAll { $0.id == evictedID }
+                    if self.statusKey == "Could not remove saved reproduction drafts from disk. Keep this report and try again." {
+                        self.setManagedStatusKey(nil)
+                    }
+                    onFinished?(true)
+                } else {
+                    let incident = ErrorFeedback.capture(.fileRead, error: error, reason: .operationFailed, stage: "material-evict-cleanup")
+                    let failureDraft = IncidentDraft(incident)
+                    failureDraft.includeDocument = false
+                    failureDraft.materialContext = nil
+                    failureDraft.includeDiagnostics = existing.includeDiagnostics
+                    let updated = PendingArchivedCleanupFailure(
+                        id: evictedID,
+                        label: label,
+                        failureDraft: failureDraft,
+                        includeDiagnostics: existing.includeDiagnostics
+                    )
+                    if let idx = self.archivedMaterialCleanupFailures.firstIndex(where: { $0.id == evictedID }) {
+                        self.archivedMaterialCleanupFailures[idx] = updated
+                    }
+                    self.setManagedStatusKey("Could not remove saved reproduction drafts from disk. Keep this report and try again.")
+                    if let error { self.onDiscardMaterialsFailedForTesting?(error) }
+                    onFinished?(false)
+                }
+            }
+        }
+    }
+
+    func reportArchivedMaterialCleanupFailure(_ evictedID: UUID, review: Bool) {
+        guard let existing = archivedMaterialCleanupFailures.first(where: { $0.id == evictedID }) else { return }
+        existing.failureDraft.includeDiagnostics = existing.includeDiagnostics
+        if let handler = discardFailureReportHandlerForTesting {
+            handler(existing.failureDraft, review)
+            return
+        }
+        ErrorFeedback.report(existing.failureDraft, review: review, failure: { failedDraft in
+            ErrorFeedback.showDraft(failedDraft, failed: true)
+        })
+    }
+
+    func dismissArchivedMaterialCleanupFailure(_ evictedID: UUID) {
+        archivedMaterialCleanupFailures.removeAll { $0.id == evictedID }
+        if archivedMaterialCleanupFailures.isEmpty && statusKey == "Could not remove saved reproduction drafts from disk. Keep this report and try again." {
+            setManagedStatusKey(nil)
+        }
     }
 
     /// Reports the frozen Discard Draft failure draft honoring the user's current diagnostic
@@ -237,27 +382,70 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Copies the exact frozen snapshot of a failed save attempt rather than the currently active
-    /// draft (H18-14).
+    /// draft; when the failure occurred while reading materials, performs a fresh material assembly
+    /// first so the sample is never silently omitted (H18-14, H19-04).
     @discardableResult
     func copyFailedReportSnapshot(
         _ id: UUID,
-        using writer: (String) -> Bool = { text in
+        using writer: @escaping (String) -> Bool = { text in
             NSPasteboard.general.clearContents()
             return NSPasteboard.general.setString(text, forType: .string)
-        }
+        },
+        completion: ((Bool) -> Void)? = nil
     ) -> Bool {
-        guard let entry = failedReportSaves.first(where: { $0.id == id }) else { return false }
+        guard let entry = failedReportSaves.first(where: { $0.id == id }) else {
+            completion?(false)
+            return false
+        }
+        if entry.needsMaterialReassembly {
+            let baseBody = entry.snapshot
+            let originID = entry.originIncidentID
+            FeedbackMaterialWindow.readMaterialExportSupplementAsync(for: originID) { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self else { completion?(false); return }
+                    switch result {
+                    case .success(let supplement):
+                        let combined = baseBody + (supplement.markdown ?? "")
+                        if writer(combined) {
+                            if self.trackingIncident.id == originID {
+                                self.setManagedStatusKey("Report copied.")
+                            }
+                            completion?(true)
+                        } else {
+                            if let idx = self.failedReportSaves.firstIndex(where: { $0.id == id }) {
+                                self.failedReportSaves[idx].lastRetryErrorKey = "Could not copy the report. Select the text or save it instead."
+                            }
+                            completion?(false)
+                        }
+                    case .failure:
+                        if let idx = self.failedReportSaves.firstIndex(where: { $0.id == id }) {
+                            self.failedReportSaves[idx].lastRetryErrorKey = "Could not read reproduction materials for the oldest draft. The draft was kept recoverable."
+                        }
+                        completion?(false)
+                    }
+                }
+            }
+            return true
+        }
         if writer(entry.snapshot) {
-            setManagedStatusKey("Report copied.")
+            if trackingIncident.id == entry.originIncidentID && !entry.isArchivedOldestDraft {
+                setManagedStatusKey("Report copied.")
+            }
+            completion?(true)
             return true
         } else {
-            setManagedStatusKey("Could not copy the report. Select the text or save it instead.")
+            if let idx = failedReportSaves.firstIndex(where: { $0.id == id }) {
+                failedReportSaves[idx].lastRetryErrorKey = "Could not copy the report. Select the text or save it instead."
+            }
+            completion?(false)
             return false
         }
     }
 
-    /// Retries writing a failed save's exact frozen snapshot to a new destination without touching
-    /// the active draft or overwriting newer success notices (H18-14).
+    /// Retries writing a failed save's exact frozen snapshot (or freshly reassembled material
+    /// supplement when the original failure occurred during material reading) to a new destination.
+    /// Scopes retry status to that attempt and updates active draft status ONLY when owner,
+    /// revisions, and request sequence still match (H18-14, H19-04, H19-12).
     func retrySaveFailedReportSnapshot(
         _ id: UUID,
         to url: URL,
@@ -270,31 +458,71 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             completion?(false)
             return
         }
-        let snapshot = entry.snapshot
-        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, releaseQueue in
-            if isSuperseded() {
-                releaseQueue(.superseded)
-                Task { @MainActor in completion?(false) }
-                return
-            }
-            let ok: Bool
-            do {
-                try writer(snapshot, url)
-                ok = true
-            } catch {
-                ok = false
-            }
-            releaseQueue(ok ? .succeeded : .failed)
-            Task { @MainActor [weak self] in
-                guard let self else { completion?(false); return }
-                if ok {
-                    self.failedReportSaves.removeAll { $0.id == id }
-                    self.setManagedStatusKey("Report saved.")
-                } else {
-                    self.setManagedStatusKey("Could not save the report. You can copy it instead.")
+        let ticket = DestinationPublicationQueue.shared.reserveTicket()
+        let performWrite: (String) -> Void = { [weak self] finalSnapshot in
+            DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(ticket: ticket, to: url) { [weak self] isSuperseded, releaseQueue in
+                if isSuperseded() {
+                    releaseQueue(.superseded)
+                    Task { @MainActor in completion?(false) }
+                    return
                 }
-                completion?(ok)
+                let ok: Bool
+                do {
+                    try writer(finalSnapshot, url)
+                    ok = true
+                } catch {
+                    ok = false
+                }
+                releaseQueue(ok ? .succeeded : .failed)
+                Task { @MainActor [weak self] in
+                    guard let self else { completion?(false); return }
+                    let matchesActiveDraft = (
+                        !entry.isArchivedOldestDraft
+                            && self.trackingIncident.id == entry.originIncidentID
+                            && self.notesEditRevision == entry.originNotesRevision
+                            && self.diagnosticsEditRevision == entry.originDiagnosticsRevision
+                            && self.diagnosticsContentRevision == entry.originDiagnosticsContentRevision
+                            && self.latestSaveRequestID == entry.originSaveRequestID
+                    )
+                    if ok {
+                        self.failedReportSaves.removeAll { $0.id == id }
+                        if matchesActiveDraft {
+                            self.setManagedStatusKey("Report saved.")
+                        }
+                    } else {
+                        if let idx = self.failedReportSaves.firstIndex(where: { $0.id == id }) {
+                            self.failedReportSaves[idx].lastRetryErrorKey = "Could not save the report. You can copy it instead."
+                        }
+                        if matchesActiveDraft {
+                            self.setManagedStatusKey("Could not save the report. You can copy it instead.")
+                        }
+                    }
+                    completion?(ok)
+                }
             }
+        }
+        if entry.needsMaterialReassembly {
+            FeedbackMaterialWindow.readMaterialExportSupplementAsync(for: entry.originIncidentID) { [weak self] result in
+                Task { @MainActor [weak self] in
+                    guard let self else {
+                        DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .cancelled)
+                        completion?(false)
+                        return
+                    }
+                    switch result {
+                    case .success(let supplement):
+                        performWrite(entry.snapshot + (supplement.markdown ?? ""))
+                    case .failure:
+                        DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .failed)
+                        if let idx = self.failedReportSaves.firstIndex(where: { $0.id == id }) {
+                            self.failedReportSaves[idx].lastRetryErrorKey = "Could not read reproduction materials for the oldest draft. The draft was kept recoverable."
+                        }
+                        completion?(false)
+                    }
+                }
+            }
+        } else {
+            performWrite(entry.snapshot)
         }
     }
 
@@ -311,6 +539,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     /// Injectable hooks for testing coordinated parent Discard Draft, failure reporting, and
     /// 11th-draft eviction prompts (H16-18, H17-03, H17-17, H17-44).
     var confirmDiscardUnresolvedMaterialsForTesting: ((UUID) -> Bool)?
+    var confirmDiscardPostFailureEditsForTesting: ((UUID) -> Bool)?
     var onDiscardMaterialsFailedForTesting: ((Error) -> Void)?
     var discardFailureReportHandlerForTesting: ((IncidentDraft, Bool) -> Void)?
     var confirmOldestDraftEvictionForTesting: ((ArchivedDraft) -> DraftEvictionChoice)?
@@ -319,10 +548,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     /// Discards the active draft together with any open or archived local reproduction materials
     /// for its incident UUID, locking edits and binding completion to the confirmed revisions so
-    /// post-click edits can never be wiped, and capturing a frozen contextual failure draft with
-    /// Retry / Report / Review / Dismiss when removal fails (H16-18, H17-03, H17-44).
+    /// post-click or post-failure edits can never be wiped, tracking removal + follow-up untrack
+    /// through Quit, and capturing a frozen contextual failure draft with Retry / Report / Review /
+    /// Dismiss when removal fails (H16-18, H17-03, H17-44, H19-06, H19-08).
     func discardCurrentDraft(
         followUp: FeedbackFollowUpController? = nil,
+        originalBaseline: (notesRev: UInt64, diagRev: UInt64, userDiagRev: UInt64, materialRev: UInt64)? = nil,
         onFinished: @escaping (Bool) -> Void
     ) {
         guard !isDiscardingDraft else {
@@ -331,9 +562,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
         let resolvedFollowUp = followUp ?? .shared
         let oldID = trackingIncident.id
-        let capturedNotesRev = notesEditRevision
-        let capturedDiagRev = diagnosticsEditRevision
-        let capturedUserDiagRev = userDiagnosticsEditRevision
+        let capturedNotesRev = originalBaseline?.notesRev ?? notesEditRevision
+        let capturedDiagRev = originalBaseline?.diagRev ?? diagnosticsEditRevision
+        let capturedUserDiagRev = originalBaseline?.userDiagRev ?? userDiagnosticsEditRevision
+        let capturedMaterialRev = originalBaseline?.materialRev ?? FeedbackMaterialWindow.currentMaterialEditRevision(for: oldID)
         if FeedbackMaterialWindow.hasUnresolvedAlternateOrProtectedMaterials(for: oldID) {
             let confirmed: Bool
             if let hook = confirmDiscardUnresolvedMaterialsForTesting {
@@ -360,8 +592,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         diagnosticRequestGeneration &+= 1
         archiveMutationGeneration &+= 1
         discardFailuresByIncidentID.removeValue(forKey: oldID)
+        // Execute cleanup completion synchronously on MainActor BEFORE FeedbackMaterialWindow
+        // finishes its tracked cleanup token so `resolvedFollowUp.untrack(oldID)` is visible to
+        // Quit's follow-up persistence recheck with zero race gap (H19-08).
         FeedbackMaterialWindow.discardArchivedMaterials(for: oldID) { [weak self] removed, error in
-            Task { @MainActor [weak self] in
+            MainActor.assumeIsolated {
                 guard let self else {
                     onFinished(false)
                     return
@@ -378,6 +613,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         capturedNotesRevision: capturedNotesRev,
                         capturedDiagnosticsRevision: capturedDiagRev,
                         capturedUserDiagnosticsRevision: capturedUserDiagRev,
+                        capturedMaterialRevision: capturedMaterialRev,
                         failureDraft: failureDraft
                     )
                     if self.trackingIncident.id == oldID {
@@ -390,18 +626,18 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 }
                 self.discardFailuresByIncidentID.removeValue(forKey: oldID)
                 if self.trackingIncident.id == oldID {
-                    let unchangedSinceClick = (
+                    let unchangedSinceOriginal = (
                         self.notesEditRevision == capturedNotesRev
                             && self.diagnosticsEditRevision == capturedDiagRev
                             && self.userDiagnosticsEditRevision == capturedUserDiagRev
                     )
                     resolvedFollowUp.untrack(oldID)
-                    if unchangedSinceClick {
+                    if unchangedSinceOriginal {
                         self.reset()
                         onFinished(true)
                     } else {
-                        // Defense-in-depth (H17-03): if manual user edits arrived while cleanup waited, preserve
-                        // them under a fresh incident UUID instead of wiping newer user input!
+                        // Preserve newer user notes/diagnostics under a fresh incident UUID instead
+                        // of wiping edits made while cleanup waited or after a prior failure (H17-03, H19-06).
                         self.isRestoringOrResetting = true
                         self.trackingIncident = ErrorIncident(
                             kind: .general,
@@ -598,9 +834,15 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         self.appendFailedReportSave(FailedReportSave(
                             id: UUID(),
                             originIncidentID: capturedIncidentID,
+                            originNotesRevision: capturedNotesRev,
+                            originDiagnosticsRevision: capturedDiagRev,
+                            originDiagnosticsContentRevision: capturedDiagContentRev,
+                            originSaveRequestID: saveReqID,
                             snapshot: snapshot,
                             defaultFilename: defaultFilename,
                             isArchivedOldestDraft: false,
+                            needsMaterialReassembly: false,
+                            lastRetryErrorKey: nil,
                             error: writeError
                         ))
                     }
@@ -737,6 +979,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             return
         }
         let oldestHasMaterials = FeedbackMaterialWindow.hasUserEditedMaterials(for: oldest.id)
+        let oldestHasSelectedResources = FeedbackMaterialWindow.hasSelectedResources(for: oldest.id)
         let choice: DraftEvictionChoice
         if let hook = confirmOldestDraftEvictionForTesting {
             choice = hook(oldest)
@@ -746,9 +989,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = feedbackText("Archive limit reached")
-            alert.informativeText = oldestHasMaterials
-                ? feedbackText("Up to 10 previous unsaved drafts are kept in memory. The oldest draft includes attached reproduction materials. Save a complete local copy (including its reproduction materials) or discard it before starting a new report.")
-                : feedbackText("Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report.")
+            if oldestHasSelectedResources {
+                alert.informativeText = feedbackText("Up to 10 previous unsaved drafts are kept in memory. The oldest draft references selected local resource files. Save Oldest Draft exports a text-only copy (report and Markdown text, listing resource names) and keeps the selected resources until you save a Reproduction ZIP or explicitly discard the draft.")
+            } else if oldestHasMaterials {
+                alert.informativeText = feedbackText("Up to 10 previous unsaved drafts are kept in memory. The oldest draft includes attached reproduction materials. Save a complete local copy (including its reproduction materials) or discard it before starting a new report.")
+            } else {
+                alert.informativeText = feedbackText("Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report.")
+            }
             alert.addButton(withTitle: feedbackText("Save Oldest Draft…"))
             alert.addButton(withTitle: feedbackText("Discard Oldest Draft"))
             alert.addButton(withTitle: feedbackText("Cancel"))
@@ -763,9 +1010,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             completion(false)
         case .discardOldest:
             let evictedID = oldest.id
+            let evictedLabel = String(evictedID.uuidString.prefix(8))
             startNewReport(preserveCurrent: true, allowEvictingOldest: true, evictingDraftID: evictedID)
             if oldestHasMaterials {
-                FeedbackMaterialWindow.discardArchivedMaterials(for: evictedID) { _, _ in }
+                scheduleEvictedMaterialCleanup(for: evictedID, label: evictedLabel)
             }
             completion(true)
         case .saveAndDiscardOldest:
@@ -782,10 +1030,16 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 completion(false)
                 return
             }
+            // H19-03: Reserve publication ticket immediately at destination confirmation BEFORE
+            // any asynchronous material reading so Quit waits AND a newer confirmed save to the
+            // same destination supersedes this earlier delayed archive save!
+            let pubTicket = DestinationPublicationQueue.shared.reserveTicket()
             let oldestID = oldest.id
+            let oldestLabel = String(oldestID.uuidString.prefix(8))
             let oldestNotesRev = oldest.notesEditRevision
             let oldestDiagRev = oldest.diagnosticsEditRevision
             let oldestDiagContentRev = oldest.diagnosticsContentRevision
+            let initialMaterialEditRev = FeedbackMaterialWindow.currentMaterialEditRevision(for: oldestID)
             let activeID = trackingIncident.id
             let activeNotesRev = notesEditRevision
             let activeDiagRev = diagnosticsEditRevision
@@ -797,11 +1051,30 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 try content.write(to: target, atomically: true, encoding: .utf8)
             }
 
-            let writeExportBody: (String, Bool) -> Void = { [weak self] reportBody, hadIncludedMaterials in
-                DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, releaseQueue in
+            let writeExportBody: (String, Bool, UInt64, Bool) -> Void = { [weak self] reportBody, hadIncludedMaterials, capturedMaterialEditRev, hadSelectedResources in
+                DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(ticket: pubTicket, to: url) { [weak self] isSuperseded, releaseQueue in
                     if isSuperseded() {
                         releaseQueue(.superseded)
-                        Task { @MainActor in completion(false) }
+                        Task { @MainActor [weak self] in
+                            if let self {
+                                // Keep the superseded archive draft recoverable without overwriting the newer save (H19-03).
+                                self.appendFailedReportSave(FailedReportSave(
+                                    id: UUID(),
+                                    originIncidentID: oldestID,
+                                    originNotesRevision: oldestNotesRev,
+                                    originDiagnosticsRevision: oldestDiagRev,
+                                    originDiagnosticsContentRevision: oldestDiagContentRev,
+                                    originSaveRequestID: 0,
+                                    snapshot: reportBody,
+                                    defaultFilename: defaultFilename,
+                                    isArchivedOldestDraft: true,
+                                    needsMaterialReassembly: false,
+                                    lastRetryErrorKey: nil,
+                                    error: nil
+                                ))
+                            }
+                            completion(false)
+                        }
                         return
                     }
                     let writeError: Error?
@@ -816,12 +1089,28 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     Task { @MainActor [weak self] in
                         guard let self else { completion(false); return }
                         if ok {
-                            // Remove ONLY the saved oldest draft if it is still archived and unchanged (H18-02).
+                            // H19-02: Verify BOTH parent revisions AND per-incident material edit
+                            // revision before either eviction branch so concurrent material edits
+                            // during a slow write are NEVER discarded!
+                            let oldestMaterialsStillUnchanged = FeedbackMaterialWindow.currentMaterialEditRevision(for: oldestID) == capturedMaterialEditRev
                             let oldestStillUnchangedInArchive = self.previousDrafts.contains { entry in
                                 entry.id == oldestID
                                     && entry.notesEditRevision == oldestNotesRev
                                     && entry.diagnosticsEditRevision == oldestDiagRev
                                     && entry.diagnosticsContentRevision == oldestDiagContentRev
+                            }
+                            if !oldestMaterialsStillUnchanged {
+                                self.setManagedStatusKey("Saved an earlier snapshot of the oldest draft. Newer material edits were kept.")
+                                completion(false)
+                                return
+                            }
+                            // H19-10: When selected local resource files exist, this Markdown export
+                            // is text-only; keep the draft and selected resources intact until the
+                            // user saves a reviewed ZIP or explicitly discards the draft!
+                            if hadSelectedResources {
+                                self.setManagedStatusKey("Saved text-only copy of the oldest draft. Selected local resources were retained until you save a ZIP or explicitly discard the draft.")
+                                completion(false)
+                                return
                             }
                             let requestStillCurrent = (
                                 self.archiveMutationGeneration == capturedArchiveGen
@@ -833,7 +1122,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             if requestStillCurrent && oldestStillUnchangedInArchive {
                                 self.startNewReport(preserveCurrent: true, allowEvictingOldest: true, evictingDraftID: oldestID)
                                 if hadIncludedMaterials {
-                                    FeedbackMaterialWindow.discardArchivedMaterials(for: oldestID) { _, _ in }
+                                    self.scheduleEvictedMaterialCleanup(for: oldestID, label: oldestLabel)
                                 }
                                 self.setManagedStatusKey("Oldest draft saved. Started a new report.")
                                 completion(true)
@@ -841,7 +1130,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 if oldestStillUnchangedInArchive {
                                     self.previousDrafts.removeAll { $0.id == oldestID }
                                     if hadIncludedMaterials {
-                                        FeedbackMaterialWindow.discardArchivedMaterials(for: oldestID) { _, _ in }
+                                        self.scheduleEvictedMaterialCleanup(for: oldestID, label: oldestLabel)
                                     }
                                 }
                                 // Active draft or archive changed during slow save: keep user's newer
@@ -854,9 +1143,15 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             self.appendFailedReportSave(FailedReportSave(
                                 id: UUID(),
                                 originIncidentID: oldestID,
+                                originNotesRevision: oldestNotesRev,
+                                originDiagnosticsRevision: oldestDiagRev,
+                                originDiagnosticsContentRevision: oldestDiagContentRev,
+                                originSaveRequestID: 0,
                                 snapshot: reportBody,
                                 defaultFilename: defaultFilename,
                                 isArchivedOldestDraft: true,
+                                needsMaterialReassembly: false,
+                                lastRetryErrorKey: nil,
                                 error: writeError
                             ))
                             self.setManagedStatusKey("Could not save the report. You can copy it instead.")
@@ -867,23 +1162,39 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
 
             if oldestHasMaterials {
-                // H18-03: Include independent local reproduction materials in the private export
-                // (strictly respecting `oldest.includeDiagnostics`) and abort eviction if reading
-                // those materials fails so the sole reproduction sample is never stranded!
-                FeedbackMaterialWindow.readMaterialMarkdownSupplementAsync(for: oldestID) { [weak self] materialResult in
+                // H18-03, H19-02, H19-03, H19-04, H19-10: Read bounded reproduction materials,
+                // capture the exact material edit revision & selected resource status, and cancel
+                // the reserved publication ticket on every early exit/read failure!
+                FeedbackMaterialWindow.readMaterialExportSupplementAsync(for: oldestID) { [weak self] materialResult in
                     Task { @MainActor [weak self] in
-                        guard let self else { completion(false); return }
+                        guard let self else {
+                            DestinationPublicationQueue.shared.cancelTicket(pubTicket, outcome: .cancelled)
+                            completion(false)
+                            return
+                        }
                         switch materialResult {
                         case .success(let supplement):
-                            let combinedBody = baseReportBody + (supplement ?? "")
-                            writeExportBody(combinedBody, supplement != nil)
+                            let combinedBody = baseReportBody + (supplement.markdown ?? "")
+                            writeExportBody(
+                                combinedBody,
+                                supplement.markdown != nil,
+                                supplement.capturedMaterialEditRevision,
+                                supplement.hasSelectedResources || oldestHasSelectedResources
+                            )
                         case .failure(let readErr):
+                            DestinationPublicationQueue.shared.cancelTicket(pubTicket, outcome: .failed)
                             self.appendFailedReportSave(FailedReportSave(
                                 id: UUID(),
                                 originIncidentID: oldestID,
+                                originNotesRevision: oldestNotesRev,
+                                originDiagnosticsRevision: oldestDiagRev,
+                                originDiagnosticsContentRevision: oldestDiagContentRev,
+                                originSaveRequestID: 0,
                                 snapshot: baseReportBody,
                                 defaultFilename: defaultFilename,
                                 isArchivedOldestDraft: true,
+                                needsMaterialReassembly: true,
+                                lastRetryErrorKey: nil,
                                 error: readErr
                             ))
                             self.setManagedStatusKey("Could not read reproduction materials for the oldest draft. The draft was kept recoverable.")
@@ -892,7 +1203,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     }
                 }
             } else {
-                writeExportBody(baseReportBody, false)
+                writeExportBody(baseReportBody, false, initialMaterialEditRev, oldestHasSelectedResources)
             }
         }
     }
@@ -1192,6 +1503,40 @@ struct FeedbackView: View {
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
+                    ForEach($draft.archivedMaterialCleanupFailures) { $cleanupFailure in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(feedbackText("Could not remove saved reproduction drafts from disk. Keep this report and try again."))
+                                .font(.caption)
+                                .foregroundColor(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Text(cleanupFailure.label)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            Text(ErrorFeedback.disclosure)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Toggle(ErrorFeedback.text("Include diagnostics"), isOn: $cleanupFailure.includeDiagnostics)
+                                .font(.caption)
+                            HStack(spacing: 8) {
+                                Button(feedbackText("Try Again")) {
+                                    draft.retryArchivedMaterialCleanup(cleanupFailure.id)
+                                }
+                                Button(ErrorFeedback.text("Report This Problem")) {
+                                    draft.reportArchivedMaterialCleanupFailure(cleanupFailure.id, review: false)
+                                }
+                                Button(ErrorFeedback.text("Review Feedback…")) {
+                                    draft.reportArchivedMaterialCleanupFailure(cleanupFailure.id, review: true)
+                                }
+                                Button(feedbackText("Dismiss")) {
+                                    draft.dismissArchivedMaterialCleanupFailure(cleanupFailure.id)
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
+                    }
                     ForEach(draft.failedReportSaves) { failedSave in
                         VStack(alignment: .leading, spacing: 6) {
                             Text(failedSave.isArchivedOldestDraft
@@ -1200,6 +1545,15 @@ struct FeedbackView: View {
                                 .font(.caption)
                                 .foregroundColor(.primary)
                                 .fixedSize(horizontal: false, vertical: true)
+                            Text(failedSave.ownerDisplayLabel)
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                            if let retryErrKey = failedSave.lastRetryErrorKey {
+                                Text(feedbackText(retryErrKey))
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                             HStack(spacing: 8) {
                                 Button(feedbackText("Save Elsewhere…")) {
                                     let panel = NSSavePanel()

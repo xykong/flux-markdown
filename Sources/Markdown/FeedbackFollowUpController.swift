@@ -409,6 +409,8 @@ struct FollowUpFailure: Identifiable {
         case defaultForKey
         case openLinkedIssue(incident: UUID, url: URL)
         case openGitHubIssuesPage
+        case refreshAttachments
+        case retryDeleteAttachment
     }
 
     let key: FollowUpOperationKey
@@ -502,7 +504,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var nextLinkedReportCursorID: UUID? = nil
     private var prioritizeCommentPollingNext = false
     @Published private(set) var focusedReplyID: String? = nil
-    private var linkingIncidents = Set<UUID>()
+    private var activeLinkAttemptByIncident: [UUID: (generation: UInt64, number: Int, task: Task<Void, Never>)] = [:]
+    private var linkAttemptSequence: UInt64 = 0
+    @Published private(set) var verifyingLinkIncidents = Set<UUID>()
     private var deferredManualLinksDuringFreeze: [(incident: UUID, input: String)] = []
     @Published private(set) var historyUnavailable = false
     @Published private(set) var hasUnsavedSessionChanges = false
@@ -1970,13 +1974,32 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             }
             return
         }
-        // Coalesce concurrent link requests per incident.
-        guard linkingIncidents.insert(incident).inserted else { return }
-        Task { @MainActor [weak self] in
+        // Track requested Issue number + per-incident generation so submitting a corrected Issue
+        // URL while an older verification is in flight cancels/supersedes the old attempt (H19-13).
+        if let existing = activeLinkAttemptByIncident[incident] {
+            if existing.number == number {
+                return
+            }
+            existing.task.cancel()
+            activeLinkAttemptByIncident.removeValue(forKey: incident)
+        }
+        linkAttemptSequence &+= 1
+        let attemptGen = linkAttemptSequence
+        verifyingLinkIncidents.insert(incident)
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { self.linkingIncidents.remove(incident) }
+            defer {
+                if self.activeLinkAttemptByIncident[incident]?.generation == attemptGen {
+                    self.activeLinkAttemptByIncident.removeValue(forKey: incident)
+                    self.verifyingLinkIncidents.remove(incident)
+                }
+            }
             do {
                 let data = try await self.github.fetch("issues/\(number)")
+                guard !Task.isCancelled,
+                      self.activeLinkAttemptByIncident[incident]?.generation == attemptGen else {
+                    return
+                }
                 if self.freezingMergesForTermination {
                     if !self.deferredManualLinksDuringFreeze.contains(where: { $0.incident == incident }) {
                         self.deferredManualLinksDuringFreeze.append((incident: incident, input: input))
@@ -1986,6 +2009,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 guard let raw = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                       raw["pull_request"] == nil,
                       let issue = Self.issue(raw) else { throw FeedbackStateError.association }
+                guard !Task.isCancelled,
+                      self.activeLinkAttemptByIncident[incident]?.generation == attemptGen else {
+                    return
+                }
                 _ = try self.associateIssueForIncident(incident, candidates: [issue], manual: true)
                 self.clearFailure(for: .manualLink(incident))
                 self.persistAsync { [weak self] saved in
@@ -1999,7 +2026,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     }
                 }
                 self.refresh(force: true)
+            } catch is CancellationError {
+                return
             } catch let error as FeedbackGitHubError {
+                guard !Task.isCancelled,
+                      self.activeLinkAttemptByIncident[incident]?.generation == attemptGen else {
+                    return
+                }
                 // Recheck current association before presenting a late manual-link failure (H15-18).
                 if self.state.reports.first(where: { $0.incident == incident })?.issue != nil {
                     self.clearFailure(for: .manualLink(incident))
@@ -2022,6 +2055,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     recoveryTitle: "Link Issue"
                 )
             } catch {
+                guard !Task.isCancelled,
+                      self.activeLinkAttemptByIncident[incident]?.generation == attemptGen else {
+                    return
+                }
                 if self.state.reports.first(where: { $0.incident == incident })?.issue != nil {
                     self.clearFailure(for: .manualLink(incident))
                     self.clearStatus(for: .manualLink(incident))
@@ -2038,6 +2075,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 )
             }
         }
+        activeLinkAttemptByIncident[incident] = (generation: attemptGen, number: number, task: task)
     }
 
     /// Hydrates a large sidecar document draft off `@MainActor` from the FRESHLY loaded metadata
@@ -2161,7 +2199,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     self.setStatusKey("Local attachment draft discarded.", for: opKey)
                 case .notFound:
                     // Missing local record proves only local absence; never claim local draft
-                    // discarded or erase the warning across rescans (H18-11).
+                    // discarded or erase the warning across rescans (H18-11). Bind the recovery
+                    // action explicitly to `.refreshAttachments` so Refresh NEVER invokes revoke (H19-01).
                     let key = "Local attachment record was already missing. Remote upload status could not be confirmed."
                     self.setStatusKey(key, for: opKey)
                     self.recordFailure(
@@ -2169,7 +2208,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         stage: "attachment-delete",
                         error: nil,
                         messageKey: key,
-                        recoveryTitle: "Refresh Attachments"
+                        recoveryTitle: "Refresh Attachments",
+                        primaryAction: .refreshAttachments
                     )
                 case .keyMismatch:
                     // Distinct from absent/read-error without blocking `@MainActor` on extra disk I/O (H9-32).
@@ -2185,14 +2225,27 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 case .pendingConfirmation:
                     let key = "Deletion pending confirmation. Keep this entry and retry Delete shortly."
                     self.setStatusKey(key, for: opKey)
-                    self.recordFailure(key: opKey, stage: "attachment-delete", error: nil, messageKey: key, recoveryTitle: "Delete")
+                    self.recordFailure(key: opKey, stage: "attachment-delete", error: nil, messageKey: key, recoveryTitle: "Delete", primaryAction: .retryDeleteAttachment)
                 }
                 self.reloadAttachmentJobs()
             } catch {
                 let key = "Could not delete attachment. Keep this window and retry."
                 self.setStatusKey(key, for: opKey)
-                self.recordFailure(key: opKey, stage: "attachment-delete", error: error, messageKey: key, recoveryTitle: "Delete")
+                self.recordFailure(key: opKey, stage: "attachment-delete", error: error, messageKey: key, recoveryTitle: "Delete", primaryAction: .retryDeleteAttachment)
             }
+        }
+    }
+
+    /// Unified typed dispatcher for row-level attachment delete failures so "Refresh Attachments"
+    /// rescans without ever calling `revoke` (H19-01).
+    func performAttachmentDeleteFailureAction(_ failure: FollowUpFailure, job: FeedbackAttachmentJob) {
+        switch failure.primaryAction {
+        case .refreshAttachments:
+            reloadAttachmentJobs()
+        case .retryDeleteAttachment, .defaultForKey:
+            deleteAttachmentJob(job)
+        case .openLinkedIssue, .openGitHubIssuesPage:
+            performBannerPrimaryAction(for: failure)
         }
     }
 
@@ -2208,6 +2261,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             failedCopyLinks.removeValue(forKey: key)
             clearFailure(for: opKey)
             clearStatus(for: opKey)
+            if key == Self.githubIssuesListLinkKey {
+                // Retire the Issues-list browser guidance banner once the user copied the link so
+                // instructions never point at a removed selectable link field (H19-18).
+                clearFailure(for: .githubIssuesListOpen)
+                clearStatus(for: .githubIssuesListOpen)
+            }
             if failedCopyLinks.isEmpty {
                 clearStatus(for: .copyReplyLink)
             }
@@ -2282,7 +2341,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
             }
             guard await self.github.canStartRefresh(force: force) else {
+                guard self.effectiveEnabled, self.syncGeneration == generation, !self.freezingMergesForTermination, !Task.isCancelled else { return }
                 if let until = await self.github.activeRateLimitUntil(), until > self.now() {
+                    guard self.effectiveEnabled, self.syncGeneration == generation, !self.freezingMergesForTermination, !Task.isCancelled else { return }
                     self.rateLimitedUntil = until
                     self.presentRateLimitedSyncStatus(until: until)
                 }
@@ -3510,10 +3571,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             }
             if hadError {
                 await self.github.markRefreshBackoff()
+                guard await canContinue() else { return }
                 if rateLimited, let until = await self.github.activeRateLimitUntil(), until > self.now() {
+                    guard await canContinue() else { return }
                     self.rateLimitedUntil = until
                     self.presentRateLimitedSyncStatus(until: until, error: capturedSyncError)
                 } else {
+                    guard await canContinue() else { return }
                     self.rateLimitedUntil = nil
                     let key = "Could not check replies. Existing reminders are preserved; checking will resume later."
                     if saved || !hadSuccess {
@@ -3539,6 +3603,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 self.rateLimitedUntil = nil
                 self.clearFailure(for: .replySync)
                 await self.github.markRefreshSucceeded()
+                guard await canContinue() else { return }
                 // Avoid reporting "Replies checked." prematurely when a follow-up forced check for a newly switched Issue is queued (H8-17).
                 if saved && !self.pendingForcedRefresh {
                     let statusKey: String
@@ -3850,7 +3915,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 )
             }
             return
-        case .defaultForKey:
+        case .refreshAttachments:
+            reloadAttachmentJobs()
+            return
+        case .retryDeleteAttachment, .defaultForKey:
             break
         }
         switch failure.key {
@@ -4354,7 +4422,7 @@ private struct FeedbackFollowUpView: View {
                             if let deleteFailure = controller.scopedFailures[.attachmentDelete(job.incident.id, job.key)] {
                                 FollowUpFailureBannerView(
                                     failure: deleteFailure,
-                                    primaryAction: { controller.deleteAttachmentJob(job) },
+                                    primaryAction: { controller.performAttachmentDeleteFailureAction(deleteFailure, job: job) },
                                     reportAction: { controller.reportFailure(deleteFailure) },
                                     reviewAction: { controller.reviewFailure(deleteFailure) },
                                     dismissAction: { controller.dismissFailure(for: deleteFailure.key) }

@@ -761,3 +761,10 @@
 "Could not save a report snapshot. Save it elsewhere or copy that exact snapshot." = "Could not save a report snapshot. Save it elsewhere or copy that exact snapshot.";
 "Save Elsewhere…" = "Save Elsewhere…";
 "Copy This Snapshot" = "Copy This Snapshot";
+
+/* Round 19 host app & CLI guidance */
+"Could not open GitHub in your browser. Copy the link below to open it manually." = "Could not open GitHub in your browser. Copy the link below to open it manually.";
+"Saved an earlier snapshot of the oldest draft. Newer material edits were kept." = "Saved an earlier snapshot of the oldest draft. Newer material edits were kept.";
+"This report has newer edits made after the previous cleanup failed. Discarding the draft will permanently remove those local files." = "This report has newer edits made after the previous cleanup failed. Discarding the draft will permanently remove those local files.";
+"Up to 10 previous unsaved drafts are kept in memory. The oldest draft references selected local resource files. Save Oldest Draft exports a text-only copy (report and Markdown text, listing resource names) and keeps the selected resources until you save a Reproduction ZIP or explicitly discard the draft." = "Up to 10 previous unsaved drafts are kept in memory. The oldest draft references selected local resource files. Save Oldest Draft exports a text-only copy (report and Markdown text, listing resource names) and keeps the selected resources until you save a Reproduction ZIP or explicitly discard the draft.";
+"Saved text-only copy of the oldest draft. Selected local resources were retained until you save a ZIP or explicitly discard the draft." = "Saved text-only copy of the oldest draft. Selected local resources were retained until you save a ZIP or explicitly discard the draft.";

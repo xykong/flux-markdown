@@ -761,3 +761,10 @@
 "Could not save a report snapshot. Save it elsewhere or copy that exact snapshot." = "No se pudo guardar una instantánea del informe. Guárdala en otra ubicación o copia esa instantánea exacta.";
 "Save Elsewhere…" = "Guardar en otro lugar…";
 "Copy This Snapshot" = "Copiar esta instantánea";
+
+/* Round 19 host app & CLI guidance */
+"Could not open GitHub in your browser. Copy the link below to open it manually." = "No se pudo abrir GitHub en el navegador. Copia el enlace de abajo para abrirlo manualmente.";
+"Saved an earlier snapshot of the oldest draft. Newer material edits were kept." = "Se guardó una instantánea anterior del borrador más antiguo. Se conservaron las ediciones más recientes de los materiales.";
+"This report has newer edits made after the previous cleanup failed. Discarding the draft will permanently remove those local files." = "Este informe contiene ediciones más recientes realizadas después de que fallara la limpieza anterior. Descartar el borrador eliminará permanentemente esos archivos locales.";
+"Up to 10 previous unsaved drafts are kept in memory. The oldest draft references selected local resource files. Save Oldest Draft exports a text-only copy (report and Markdown text, listing resource names) and keeps the selected resources until you save a Reproduction ZIP or explicitly discard the draft." = "Se conservan hasta 10 borradores anteriores sin guardar en memoria. El borrador más antiguo hace referencia a archivos de recursos locales seleccionados. «Guardar borrador más antiguo» exporta solo una copia de texto (informe, texto Markdown y nombres de recursos) y conserva los recursos seleccionados hasta que guardes un ZIP de reproducción o descartes el borrador explícitamente.";
+"Saved text-only copy of the oldest draft. Selected local resources were retained until you save a ZIP or explicitly discard the draft." = "Se guardó una copia de solo texto del borrador más antiguo. Los recursos locales seleccionados se conservaron hasta que guardes un ZIP o descartes el borrador explícitamente.";

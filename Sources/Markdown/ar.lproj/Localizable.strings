@@ -756,3 +756,10 @@
 "Could not save a report snapshot. Save it elsewhere or copy that exact snapshot." = "تعذّر حفظ لقطة من البلاغ. احفظها في مكان آخر أو انسخ هذه اللقطة تحديداً.";
 "Save Elsewhere…" = "حفظ في مكان آخر…";
 "Copy This Snapshot" = "نسخ هذه اللقطة";
+
+/* Round 19 host app & CLI guidance */
+"Could not open GitHub in your browser. Copy the link below to open it manually." = "تعذّر فتح GitHub في متصفحك. انسخ الرابط أدناه لفتحه يدويًا.";
+"Saved an earlier snapshot of the oldest draft. Newer material edits were kept." = "تم حفظ لقطة سابقة من أقدم مسودة، وتم الاحتفاظ بالتعديلات الأحدث على مواد إعادة الإنتاج.";
+"This report has newer edits made after the previous cleanup failed. Discarding the draft will permanently remove those local files." = "يحتوي هذا البلاغ على تعديلات أحدث أُجريت بعد فشل التنظيف السابق. سيؤدي تجاهل المسودة إلى إزالة هذه الملفات المحلية نهائيًا.";
+"Up to 10 previous unsaved drafts are kept in memory. The oldest draft references selected local resource files. Save Oldest Draft exports a text-only copy (report and Markdown text, listing resource names) and keeps the selected resources until you save a Reproduction ZIP or explicitly discard the draft." = "يتم الاحتفاظ بما يصل إلى 10 مسودات سابقة غير محفوظة في الذاكرة. تشير أقدم مسودة إلى ملفات موارد محلية محددة. يصدر خيار «حفظ أقدم مسودة» نسخة نصية فقط (التقرير ونص Markdown وقائمة أسماء الموارد) ويحتفظ بالموارد المحددة حتى تحفظ ملف ZIP لإعادة الإنتاج أو تتجاهل المسودة صراحةً.";
+"Saved text-only copy of the oldest draft. Selected local resources were retained until you save a ZIP or explicitly discard the draft." = "تم حفظ نسخة نصية فقط من أقدم مسودة. تم الاحتفاظ بالموارد المحلية المحددة حتى تحفظ ملف ZIP أو تتجاهل المسودة صراحةً.";

@@ -761,3 +761,10 @@
 "Could not save a report snapshot. Save it elsewhere or copy that exact snapshot." = "Ein Berichtsstand konnte nicht gespeichert werden. Speichern Sie ihn an einem anderen Ort oder kopieren Sie genau diesen Stand.";
 "Save Elsewhere…" = "Woanders speichern …";
 "Copy This Snapshot" = "Diesen Stand kopieren";
+
+/* Round 19 host app & CLI guidance */
+"Could not open GitHub in your browser. Copy the link below to open it manually." = "GitHub konnte nicht im Browser geöffnet werden. Kopieren Sie den Link unten, um ihn manuell zu öffnen.";
+"Saved an earlier snapshot of the oldest draft. Newer material edits were kept." = "Ein früherer Stand des ältesten Entwurfs wurde gespeichert. Neuere Materialänderungen wurden beibehalten.";
+"This report has newer edits made after the previous cleanup failed. Discarding the draft will permanently remove those local files." = "Dieser Bericht enthält neuere Änderungen nach dem fehlgeschlagenen Bereinigungsversuch. Durch das Verwerfen des Entwurfs werden diese lokalen Dateien dauerhaft entfernt.";
+"Up to 10 previous unsaved drafts are kept in memory. The oldest draft references selected local resource files. Save Oldest Draft exports a text-only copy (report and Markdown text, listing resource names) and keeps the selected resources until you save a Reproduction ZIP or explicitly discard the draft." = "Bis zu 10 frühere ungespeicherte Entwürfe werden im Speicher behalten. Der älteste Entwurf verweist auf ausgewählte lokale Ressourcendateien. „Ältesten Entwurf sichern“ exportiert nur eine Textkopie (Bericht, Markdown-Text und Ressourcennamen) und behält die ausgewählten Ressourcen bei, bis Sie ein Reproduktions-ZIP speichern oder den Entwurf ausdrücklich verwerfen.";
+"Saved text-only copy of the oldest draft. Selected local resources were retained until you save a ZIP or explicitly discard the draft." = "Reine Textkopie des ältesten Entwurfs gespeichert. Ausgewählte lokale Ressourcen wurden beibehalten, bis Sie ein ZIP speichern oder den Entwurf ausdrücklich verwerfen.";

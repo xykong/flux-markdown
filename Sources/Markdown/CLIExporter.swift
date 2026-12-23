@@ -933,6 +933,60 @@ final class CLIExporter: NSObject {
         offscreenWindow = window
     }
 
+    private static let ignoreSigpipeOnce: Void = {
+        _ = Darwin.signal(SIGPIPE, SIG_IGN)
+    }()
+    private let progressOutputLock = NSLock()
+    private var progressWriteInFlight = false
+    private let progressOutputQueue = DispatchQueue(label: "com.xykong.Markdown.CLIProgressStderr", qos: .utility)
+    internal var progressStderrFDForTesting: Int32?
+    internal func drainProgressOutputForTesting() {
+        progressOutputQueue.sync {}
+    }
+
+    /// Writes CLI progress lines to stderr off the main thread without ever blocking WebKit,
+    /// terminating on SIGPIPE if stderr is closed, or accumulating unbounded queues if stderr
+    /// is an unread full pipe (H19-16).
+    internal func writeProgressToStderrBestEffort(_ text: String) {
+        if let hook = terminalOutputWriterForTesting {
+            hook(text, false)
+            return
+        }
+        _ = Self.ignoreSigpipeOnce
+        progressOutputLock.lock()
+        guard !progressWriteInFlight else {
+            progressOutputLock.unlock()
+            return
+        }
+        progressWriteInFlight = true
+        progressOutputLock.unlock()
+        let targetFD = progressStderrFDForTesting ?? STDERR_FILENO
+        progressOutputQueue.async { [weak self] in
+            defer {
+                if let self {
+                    self.progressOutputLock.lock()
+                    self.progressWriteInFlight = false
+                    self.progressOutputLock.unlock()
+                }
+            }
+            let bytes = Array(text.utf8)
+            var offset = 0
+            while offset < bytes.count {
+                let written = bytes.withUnsafeBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return 0 }
+                    return Darwin.write(targetFD, base.advanced(by: offset), bytes.count - offset)
+                }
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    break
+                }
+            }
+        }
+    }
+
     private func loadRenderer() {
         guard rendererBundleSchemeHandler != nil, let webView else {
             finishOnce(
@@ -944,7 +998,7 @@ final class CLIExporter: NSObject {
             return
         }
         let url = RendererBundleSchemeHandler.rendererURL()
-        fputs("Loading renderer from: \(url.absoluteString)\n", stderr)
+        writeProgressToStderrBestEffort("Loading renderer from: \(url.absoluteString)\n")
         webView.load(URLRequest(url: url))
     }
 
@@ -1028,15 +1082,15 @@ final class CLIExporter: NSObject {
                                 byteTruncated: self.loadedTruncated,
                                 languagePreference: pref.uiLanguage
                             ) {
-                                fputs(warning, stderr)
+                                self.writeProgressToStderrBestEffort(warning)
                             }
-                            fputs("Capturing PDF via NSPrintOperation…\n", stderr)
+                            self.writeProgressToStderrBestEffort("Capturing PDF via NSPrintOperation…\n")
                             DispatchQueue.main.async {
                                 self.runPrintOperation()
                             }
                         }
                     } else {
-                        fputs("Capturing PDF via NSPrintOperation…\n", stderr)
+                        self.writeProgressToStderrBestEffort("Capturing PDF via NSPrintOperation…\n")
                         DispatchQueue.main.async {
                             self.runPrintOperation()
                         }
@@ -1193,7 +1247,7 @@ extension CLIExporter: WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        fputs("CLIExporter: webView didFinish navigation\n", stderr)
+        writeProgressToStderrBestEffort("CLIExporter: webView didFinish navigation\n")
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
