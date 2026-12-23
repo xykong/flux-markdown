@@ -382,13 +382,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
 
                 func evaluateAndReply(finalFollowUpSaved: Bool) {
+                    let hasUnresolvedSpillFailure = (Self.terminationMaterialSpillFlusherForTesting == nil && Self.terminationNeedsFlushOverrideForTesting == nil && Self.terminationNeedsMaterialSpillFlushOverrideForTesting == nil)
+                        ? MainActor.assumeIsolated { FeedbackMaterialWindow.hasUnresolvedSpillFailures }
+                        : false
+                    let effectiveSpillDone = spillDone && !hasUnresolvedSpillFailure
                     let pSaved = pResult.preferencesSaved
                     let hSaved = pResult.historySaved
-                    if pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && spillDone {
+                    if pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && effectiveSpillDone {
                         finishReply(true)
                         return
                     }
-                    let allAuxSaved = tSaved && pubSaved && repairDone && clearDone && spillDone
+                    let allAuxSaved = tSaved && pubSaved && repairDone && clearDone && effectiveSpillDone
                     if let fullDecider = Self.terminationFailureDeciderFullForTesting {
                         finishReply(fullDecider(pResult, finalFollowUpSaved, allAuxSaved))
                         return
@@ -435,7 +439,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         failedNames.append(NSLocalizedString("error history clear", comment: "Failed quit subsystem: error history clear"))
                         failedTags.append("history-clear")
                     }
-                    if !spillDone {
+                    if !effectiveSpillDone {
                         failedNames.append(NSLocalizedString("reproduction materials", comment: "Failed quit subsystem: reproduction materials"))
                         failedTags.append("material-spill")
                     }
@@ -458,7 +462,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     let affirmativeTitle: String
                     // Require ALL non-history subsystems (including pubSaved, repairDone, clearDone, spillDone) to succeed
                     // before showing the history-only message, and pick quit vs restart wording from actual relaunch state (H14-06, H16-26).
-                    if pSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && spillDone && !hSaved && pResult.historyUnreadableOnDisk {
+                    if pSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && effectiveSpillDone && !hSaved && pResult.historyUnreadableOnDisk {
                         alert.messageText = NSLocalizedString("Preferences saved, but diagnostic history could not be updated", comment: "Termination warning when only unreadable history failed")
                         if willRelaunch {
                             alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.", comment: "Termination detail when unreadable history preserved with pending relaunch")

@@ -351,3 +351,4 @@
 "Include captured preview excerpt (beginning)" = "附带已捕获的预览片段（开头）";
 "Include captured preview excerpt (end)" = "附带已捕获的预览片段（结尾）";
 "Include captured file content" = "附带已捕获的文件内容";
+"Usage statistics status could not be read" = "无法读取使用统计状态";

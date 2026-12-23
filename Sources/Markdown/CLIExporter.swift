@@ -196,7 +196,7 @@ final class CLIExporter: NSObject {
     private var finished = false
     private var deadlineTimer: DispatchSourceTimer?
     private var activePrintArbiter: PDFPublicationArbiter?
-    private var cancelActivePrint: (() -> Void)?
+    private var cancelActivePrint: ((@escaping () -> Void) -> Void)?
     private var loadedRenderingPreferences: WebRendererHost.RenderingPreferences?
     /// Injectable read-only rendering preferences snapshot provider (defaults to non-migrating `readOnly()`, H8-08/H8-09).
     var renderingPreferencesProvider: () -> WebRendererHost.RenderingPreferences = {
@@ -264,6 +264,19 @@ final class CLIExporter: NSObject {
     private var precomputedTimeoutStrings: CLIErrorGuidance.PrecomputedStrings?
 
     internal func installActivePrintForTesting(arbiter: PDFPublicationArbiter, cancelPrint: @escaping () -> Void) {
+        stateLock.lock()
+        activePrintArbiter = arbiter
+        cancelActivePrint = { done in
+            cancelPrint()
+            done()
+        }
+        stateLock.unlock()
+    }
+
+    internal func installActivePrintWithAsyncCleanupForTesting(
+        arbiter: PDFPublicationArbiter,
+        cancelPrint: @escaping (@escaping () -> Void) -> Void
+    ) {
         stateLock.lock()
         activePrintArbiter = arbiter
         cancelActivePrint = cancelPrint
@@ -376,11 +389,20 @@ final class CLIExporter: NSObject {
         for src in signals { src.cancel() }
         if shouldRunCancelCleanup, let cancelPrint {
             // Bound pre-commit cleanup on EVERY failure path (timeout, signal, WebContent crash,
-            // navigation error) so a blocked destination volume can never stall error output or exit (H9-18, H11-15).
+            // navigation error) and wait for the ACTUAL staging-PDF removal completion within the
+            // grace budget rather than merely returning when cleanup was queued (H9-18, H11-15, H18-15).
             let done = DispatchSemaphore(value: 0)
+            let signalOnceLock = NSLock()
+            var signaled = false
+            let signalCompletion: () -> Void = {
+                signalOnceLock.lock()
+                let shouldSignal = !signaled
+                signaled = true
+                signalOnceLock.unlock()
+                if shouldSignal { done.signal() }
+            }
             DispatchQueue.global(qos: .utility).async {
-                cancelPrint()
-                done.signal()
+                cancelPrint(signalCompletion)
             }
             _ = done.wait(timeout: .now() + graceSeconds)
         }
@@ -1107,9 +1129,9 @@ final class CLIExporter: NSObject {
             protectedInputURLs: protectedURLs,
             protectedInputIdentity: inputIdentity,
             arbiter: sharedArbiter,
-            onRunnerCreated: { [weak self] cancelPrint in
+            onRunnerCreatedWithCleanupCompletion: { [weak self] cancelPrint in
                 guard let self else {
-                    cancelPrint()
+                    cancelPrint {}
                     return
                 }
                 self.stateLock.lock()
@@ -1120,7 +1142,7 @@ final class CLIExporter: NSObject {
                 }
                 self.stateLock.unlock()
                 if alreadyFinished {
-                    cancelPrint()
+                    cancelPrint {}
                 }
             },
             onCommitSettledOffMain: settlePrintOutcome,
@@ -1132,7 +1154,10 @@ final class CLIExporter: NSObject {
     func attachPrintArbiterForTesting(_ arbiter: PDFPublicationArbiter, cancelCleanup: @escaping () -> Void) {
         stateLock.lock()
         activePrintArbiter = arbiter
-        cancelActivePrint = cancelCleanup
+        cancelActivePrint = { done in
+            cancelCleanup()
+            done()
+        }
         stateLock.unlock()
     }
 

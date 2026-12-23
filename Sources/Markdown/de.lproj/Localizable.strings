@@ -747,3 +747,17 @@
 "Save Oldest Draft…" = "Ältesten Entwurf sichern…";
 "Discard Oldest Draft" = "Ältesten Entwurf verwerfen";
 "Oldest draft saved. Started a new report." = "Ältester Entwurf gespeichert. Neuer Bericht gestartet.";
+"Usage statistics status could not be read" = "Status der Nutzungsstatistiken konnte nicht gelesen werden";
+"Theme update failed before export. Reload the preview, then export again." = "Das Themen-Update ist vor dem Export fehlgeschlagen. Laden Sie die Vorschau neu und exportieren Sie dann erneut.";
+"Reload Preview" = "Vorschau neu laden";
+"Automatic reply checks are off. Turn on \"Check my submitted Issues for replies\" above to check now." = "Automatische Antwortprüfungen sind deaktiviert. Aktivieren Sie oben „Meine gemeldeten Issues auf Antworten prüfen“, um jetzt zu prüfen.";
+"Choose Saved Version to Restore" = "Gespeicherte Version zum Wiederherstellen wählen";
+"Multiple saved versions exist on disk. Choose which version to restore; unchosen versions will stay protected on disk until restored or discarded." = "Auf der Festplatte sind mehrere gespeicherte Versionen vorhanden. Wählen Sie die wiederherzustellende Version; nicht gewählte Versionen bleiben geschützt auf der Festplatte, bis sie wiederhergestellt oder verworfen werden.";
+"Restored selected draft. Other saved versions remain protected on disk until resolved or discarded." = "Ausgewählter Entwurf wurde wiederhergestellt. Weitere gespeicherte Versionen bleiben geschützt auf der Festplatte, bis sie geklärt oder verworfen werden.";
+"Up to 10 previous unsaved drafts are kept in memory. The oldest draft includes attached reproduction materials. Save a complete local copy (including its reproduction materials) or discard it before starting a new report." = "Es werden bis zu 10 frühere ungespeicherte Entwürfe im Speicher behalten. Der älteste Entwurf enthält angehängte Reproduktionsmaterialien. Speichern Sie eine vollständige lokale Kopie (einschließlich der Materialien) oder verwerfen Sie ihn, bevor Sie einen neuen Bericht starten.";
+"Oldest draft saved." = "Ältester Entwurf gespeichert.";
+"Could not read reproduction materials for the oldest draft. The draft was kept recoverable." = "Die Reproduktionsmaterialien des ältesten Entwurfs konnten nicht gelesen werden. Der Entwurf bleibt wiederherstellbar.";
+"Could not save the oldest draft. Save this snapshot elsewhere or copy it." = "Der älteste Entwurf konnte nicht gespeichert werden. Speichern Sie diesen Stand an einem anderen Ort oder kopieren Sie ihn.";
+"Could not save a report snapshot. Save it elsewhere or copy that exact snapshot." = "Ein Berichtsstand konnte nicht gespeichert werden. Speichern Sie ihn an einem anderen Ort oder kopieren Sie genau diesen Stand.";
+"Save Elsewhere…" = "Woanders speichern …";
+"Copy This Snapshot" = "Diesen Stand kopieren";

@@ -19,13 +19,38 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let notesEditRevision: UInt64
         let diagnosticsEditRevision: UInt64
         let diagnosticsContentRevision: UInt64
+        let userDiagnosticsEditRevision: UInt64
         let explicitDiagnosticsChoice: Bool
         let userEditedDiagnostics: Bool
+        /// Monotonic archive creation order tracked independently from restore cycling so
+        /// oldest-draft eviction never selects a newer displaced draft (H18-02).
+        let archivedAtOrder: UInt64
 
         var fullReport: String {
             let header = "Incident: \(incident.id.uuidString)\n"
             return header + notes + (includeDiagnostics ? "\n\n" + diagnostics : "")
         }
+    }
+
+    /// Owner-bound Discard Draft failure record so switching/restoring to another draft B
+    /// hides A's failure and refuses retrying A's discard against B (H18-01).
+    struct ScopedDiscardFailure {
+        let ownerIncidentID: UUID
+        let capturedNotesRevision: UInt64
+        let capturedDiagnosticsRevision: UInt64
+        let capturedUserDiagnosticsRevision: UInt64
+        let failureDraft: IncidentDraft
+    }
+
+    /// Per-attempt frozen report save failure so switching drafts, concurrent saves, or
+    /// oldest-draft save failures never vanish or copy the wrong active draft (H18-14).
+    struct FailedReportSave: Identifiable {
+        let id: UUID
+        let originIncidentID: UUID
+        let snapshot: String
+        let defaultFilename: String
+        let isArchivedOldestDraft: Bool
+        let error: Error?
     }
 
     enum DraftEvictionChoice: Equatable {
@@ -63,7 +88,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             if !isRestoringOrResetting && oldValue != diagnostics {
                 if !isApplyingGeneratedDiagnostics && hasInitializedDiagnostics {
                     userEditedDiagnostics = true
-                    diagnosticsContentRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
+                    userDiagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
+                    diagnosticsContentRevision = userDiagnosticsEditRevision
                     notifyOpenMaterialsWindow()
                 }
             }
@@ -78,15 +104,24 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
     /// Tracks active asynchronous `Discard Draft` cleanup so editors/actions cannot mutate or
-    /// archive the outgoing draft while spill removal is in flight (H17-03), and retains a frozen
-    /// contextual failure draft with Retry / Report / Review / Dismiss when removal fails (H17-44).
+    /// archive the outgoing draft while spill removal is in flight (H17-03), and retains owner-bound
+    /// contextual failure records keyed by incident UUID so switching drafts never exposes or
+    /// retries A's failure against B (H17-44, H18-01).
     @Published private(set) var isDiscardingDraft = false
-    @Published private(set) var discardMaterialsFailure: IncidentDraft? = nil
+    @Published private var discardFailuresByIncidentID: [UUID: ScopedDiscardFailure] = [:]
+    var discardMaterialsFailure: IncidentDraft? {
+        discardFailuresByIncidentID[trackingIncident.id]?.failureDraft
+    }
+    var activeDiscardMaterialsFailureOwnerID: UUID? {
+        discardFailuresByIncidentID[trackingIncident.id]?.ownerIncidentID
+    }
     @Published var includeDiscardFailureDiagnostics = true {
         didSet {
-            discardMaterialsFailure?.includeDiagnostics = includeDiscardFailureDiagnostics
+            discardFailuresByIncidentID[trackingIncident.id]?.failureDraft.includeDiagnostics = includeDiscardFailureDiagnostics
         }
     }
+    /// Non-recursive per-attempt failed save notices holding frozen report snapshots (H18-14).
+    @Published private(set) var failedReportSaves: [FailedReportSave] = []
     @Published private(set) var hasInitializedDiagnostics = false
     @Published private(set) var previousDrafts: [ArchivedDraft] = []
     private var userEditedDiagnostics = false
@@ -95,8 +130,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     var notesEditRevision: UInt64 = 0
     var diagnosticsEditRevision: UInt64 = 0
     var diagnosticsContentRevision: UInt64 = 0
+    /// Separate monotonic revision for manual user diagnostic edits so late auto-generated
+    /// diagnostics can never masquerade as user input and defeat Discard Draft (H18-17).
+    var userDiagnosticsEditRevision: UInt64 = 0
     var explicitDiagnosticsChoice = false
     private var latestSaveRequestID: UInt64 = 0
+    private var nextArchiveOrder: UInt64 = 0
+    private var currentDraftArchiveOrder: UInt64? = nil
+    private var archiveMutationGeneration: UInt64 = 0
     private(set) var diagnosticRequestGeneration: UInt64 = 0
     /// Tracks the last auto-generated diagnostic snapshot so Clear Settings History and late async
     /// Quick Look checks never overwrite manual edits—including deleting all text to `""` (H7-15, H8-26).
@@ -146,10 +187,28 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     func dismissDiscardMaterialsFailure() {
-        discardMaterialsFailure = nil
+        discardFailuresByIncidentID.removeValue(forKey: trackingIncident.id)
         if statusKey == "Could not remove saved reproduction drafts from disk. Keep this report and try again." {
             setManagedStatusKey(nil)
         }
+    }
+
+    /// Retries a failed Discard Draft ONLY when the currently active draft still matches the
+    /// failure's captured owner incident ID so switching to B can never discard B (H18-01).
+    func retryDiscardMaterialsFailure(
+        expectedOwnerID: UUID? = nil,
+        followUp: FeedbackFollowUpController? = nil,
+        onFinished: @escaping (Bool) -> Void
+    ) {
+        let targetOwnerID = expectedOwnerID ?? activeDiscardMaterialsFailureOwnerID
+        guard let targetOwnerID,
+              trackingIncident.id == targetOwnerID,
+              let scoped = discardFailuresByIncidentID[targetOwnerID],
+              scoped.ownerIncidentID == trackingIncident.id else {
+            onFinished(false)
+            return
+        }
+        discardCurrentDraft(followUp: followUp, onFinished: onFinished)
     }
 
     /// Reports the frozen Discard Draft failure draft honoring the user's current diagnostic
@@ -164,6 +223,79 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         ErrorFeedback.report(failureDraft, review: review, failure: { failedDraft in
             ErrorFeedback.showDraft(failedDraft, failed: true)
         })
+    }
+
+    private func appendFailedReportSave(_ entry: FailedReportSave) {
+        failedReportSaves.append(entry)
+        if failedReportSaves.count > 8 {
+            failedReportSaves.removeFirst(failedReportSaves.count - 8)
+        }
+    }
+
+    func dismissFailedReportSave(_ id: UUID) {
+        failedReportSaves.removeAll { $0.id == id }
+    }
+
+    /// Copies the exact frozen snapshot of a failed save attempt rather than the currently active
+    /// draft (H18-14).
+    @discardableResult
+    func copyFailedReportSnapshot(
+        _ id: UUID,
+        using writer: (String) -> Bool = { text in
+            NSPasteboard.general.clearContents()
+            return NSPasteboard.general.setString(text, forType: .string)
+        }
+    ) -> Bool {
+        guard let entry = failedReportSaves.first(where: { $0.id == id }) else { return false }
+        if writer(entry.snapshot) {
+            setManagedStatusKey("Report copied.")
+            return true
+        } else {
+            setManagedStatusKey("Could not copy the report. Select the text or save it instead.")
+            return false
+        }
+    }
+
+    /// Retries writing a failed save's exact frozen snapshot to a new destination without touching
+    /// the active draft or overwriting newer success notices (H18-14).
+    func retrySaveFailedReportSnapshot(
+        _ id: UUID,
+        to url: URL,
+        writer: @escaping (String, URL) throws -> Void = { content, dest in
+            try content.write(to: dest, atomically: true, encoding: .utf8)
+        },
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        guard let entry = failedReportSaves.first(where: { $0.id == id }) else {
+            completion?(false)
+            return
+        }
+        let snapshot = entry.snapshot
+        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, releaseQueue in
+            if isSuperseded() {
+                releaseQueue(.superseded)
+                Task { @MainActor in completion?(false) }
+                return
+            }
+            let ok: Bool
+            do {
+                try writer(snapshot, url)
+                ok = true
+            } catch {
+                ok = false
+            }
+            releaseQueue(ok ? .succeeded : .failed)
+            Task { @MainActor [weak self] in
+                guard let self else { completion?(false); return }
+                if ok {
+                    self.failedReportSaves.removeAll { $0.id == id }
+                    self.setManagedStatusKey("Report saved.")
+                } else {
+                    self.setManagedStatusKey("Could not save the report. You can copy it instead.")
+                }
+                completion?(ok)
+            }
+        }
     }
 
     var hasUserEditedDiagnostics: Bool {
@@ -201,7 +333,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let oldID = trackingIncident.id
         let capturedNotesRev = notesEditRevision
         let capturedDiagRev = diagnosticsEditRevision
-        let capturedDiagContentRev = diagnosticsContentRevision
+        let capturedUserDiagRev = userDiagnosticsEditRevision
         if FeedbackMaterialWindow.hasUnresolvedAlternateOrProtectedMaterials(for: oldID) {
             let confirmed: Bool
             if let hook = confirmDiscardUnresolvedMaterialsForTesting {
@@ -223,7 +355,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
         }
         isDiscardingDraft = true
-        discardMaterialsFailure = nil
+        // Invalidate outstanding automatic diagnostic generation tokens immediately at discard
+        // start so a late Quick Look summary can never defeat a confirmed discard (H18-17).
+        diagnosticRequestGeneration &+= 1
+        archiveMutationGeneration &+= 1
+        discardFailuresByIncidentID.removeValue(forKey: oldID)
         FeedbackMaterialWindow.discardArchivedMaterials(for: oldID) { [weak self] removed, error in
             Task { @MainActor [weak self] in
                 guard let self else {
@@ -237,26 +373,34 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     failureDraft.includeDocument = false
                     failureDraft.materialContext = nil
                     failureDraft.includeDiagnostics = self.includeDiscardFailureDiagnostics
-                    self.discardMaterialsFailure = failureDraft
-                    let key = "Could not remove saved reproduction drafts from disk. Keep this report and try again."
-                    self.setManagedStatusKey(key)
+                    self.discardFailuresByIncidentID[oldID] = ScopedDiscardFailure(
+                        ownerIncidentID: oldID,
+                        capturedNotesRevision: capturedNotesRev,
+                        capturedDiagnosticsRevision: capturedDiagRev,
+                        capturedUserDiagnosticsRevision: capturedUserDiagRev,
+                        failureDraft: failureDraft
+                    )
+                    if self.trackingIncident.id == oldID {
+                        let key = "Could not remove saved reproduction drafts from disk. Keep this report and try again."
+                        self.setManagedStatusKey(key)
+                    }
                     if let error { self.onDiscardMaterialsFailedForTesting?(error) }
                     onFinished(false)
                     return
                 }
-                self.discardMaterialsFailure = nil
+                self.discardFailuresByIncidentID.removeValue(forKey: oldID)
                 if self.trackingIncident.id == oldID {
                     let unchangedSinceClick = (
                         self.notesEditRevision == capturedNotesRev
                             && self.diagnosticsEditRevision == capturedDiagRev
-                            && self.diagnosticsContentRevision == capturedDiagContentRev
+                            && self.userDiagnosticsEditRevision == capturedUserDiagRev
                     )
                     resolvedFollowUp.untrack(oldID)
                     if unchangedSinceClick {
                         self.reset()
                         onFinished(true)
                     } else {
-                        // Defense-in-depth (H17-03): if edits arrived while cleanup waited, preserve
+                        // Defense-in-depth (H17-03): if manual user edits arrived while cleanup waited, preserve
                         // them under a fresh incident UUID instead of wiping newer user input!
                         self.isRestoringOrResetting = true
                         self.trackingIncident = ErrorIncident(
@@ -265,6 +409,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             phase: .started,
                             environment: DiagnosticEnvironment.current(languagePreference: self.languagePreferenceProvider())
                         )
+                        self.currentDraftArchiveOrder = nil
                         self.isRestoringOrResetting = false
                         onFinished(false)
                     }
@@ -302,6 +447,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         incidentID: UUID? = nil,
         generation: UInt64? = nil
     ) {
+        guard !isDiscardingDraft else { return }
         if let incidentID, trackingIncident.id != incidentID { return }
         if let generation, diagnosticRequestGeneration != generation { return }
         guard !userEditedDiagnostics, hasInitializedDiagnostics, diagnostics == expectedBase else { return }
@@ -421,6 +567,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let capturedNotesRev = notesEditRevision
         let capturedDiagRev = diagnosticsEditRevision
         let capturedDiagContentRev = diagnosticsContentRevision
+        let defaultFilename = url.lastPathComponent.isEmpty ? "FluxMarkdown-report.md" : url.lastPathComponent
         latestSaveRequestID &+= 1
         let saveReqID = latestSaveRequestID
         // Serialize report saves per destination in confirmation order so an earlier slow save A
@@ -433,31 +580,46 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 }
                 return
             }
-            let ok: Bool
+            let writeError: Error?
             do {
                 try writer(snapshot, url)
-                ok = true
+                writeError = nil
             } catch {
-                ok = false
+                writeError = error
             }
+            let ok = (writeError == nil)
             releaseQueue(ok ? .succeeded : .failed)
             Task { @MainActor [weak self] in
                 var draftUnchanged = false
-                if let self, self.trackingIncident.id == capturedIncidentID {
-                    draftUnchanged = (
-                        self.notesEditRevision == capturedNotesRev &&
-                        self.diagnosticsEditRevision == capturedDiagRev &&
-                        self.diagnosticsContentRevision == capturedDiagContentRev
-                    )
-                    if self.latestSaveRequestID == saveReqID {
-                        if ok {
-                            self.setManagedStatusKey(
-                                draftUnchanged
-                                    ? "Report saved."
-                                    : "Saved an earlier snapshot of your report. Save again to include your latest edits."
-                            )
-                        } else {
-                            self.setManagedStatusKey("Could not save the report. You can copy it instead.")
+                if let self {
+                    if !ok {
+                        // Preserve per-attempt failure with frozen snapshot even after switching
+                        // drafts or starting another save to a different destination (H18-14).
+                        self.appendFailedReportSave(FailedReportSave(
+                            id: UUID(),
+                            originIncidentID: capturedIncidentID,
+                            snapshot: snapshot,
+                            defaultFilename: defaultFilename,
+                            isArchivedOldestDraft: false,
+                            error: writeError
+                        ))
+                    }
+                    if self.trackingIncident.id == capturedIncidentID {
+                        draftUnchanged = (
+                            self.notesEditRevision == capturedNotesRev &&
+                            self.diagnosticsEditRevision == capturedDiagRev &&
+                            self.diagnosticsContentRevision == capturedDiagContentRev
+                        )
+                        if self.latestSaveRequestID == saveReqID {
+                            if ok {
+                                self.setManagedStatusKey(
+                                    draftUnchanged
+                                        ? "Report saved."
+                                        : "Saved an earlier snapshot of your report. Save again to include your latest edits."
+                                )
+                            } else {
+                                self.setManagedStatusKey("Could not save the report. You can copy it instead.")
+                            }
                         }
                     }
                 }
@@ -467,9 +629,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     func reset() {
+        let oldID = trackingIncident.id
         isRestoringOrResetting = true
         isApplyingGeneratedDiagnostics = true
         diagnosticRequestGeneration &+= 1
+        archiveMutationGeneration &+= 1
         includeDiagnostics = true
         trackingIncident = ErrorIncident(
             kind: .general,
@@ -482,32 +646,50 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         lastGeneratedDiagnostics = ""
         setManagedStatusKey(nil)
         settingsHistoryClearFailure = nil
-        discardMaterialsFailure = nil
+        discardFailuresByIncidentID.removeValue(forKey: oldID)
         hasInitializedDiagnostics = false
         userEditedDiagnostics = false
         notesEditRevision = 0
         diagnosticsEditRevision = 0
         diagnosticsContentRevision = 0
+        userDiagnosticsEditRevision = 0
         explicitDiagnosticsChoice = false
+        currentDraftArchiveOrder = nil
         isApplyingGeneratedDiagnostics = false
         isRestoringOrResetting = false
     }
 
-    /// Returns the oldest archived draft that would exceed the 10-draft archive cap if the
-    /// current unsaved draft is archived (H17-17).
+    private func allocateArchiveOrder(preserving existing: UInt64? = nil) -> UInt64 {
+        if let existing {
+            return existing
+        }
+        nextArchiveOrder &+= 1
+        return nextArchiveOrder
+    }
+
+    /// Returns the oldest archived draft by true monotonic archive age (independent of restore
+    /// cycling order) that would exceed the 10-draft archive cap if the current unsaved draft is archived (H17-17, H18-02).
     var oldestEvictableDraftIfStartingNewReport: ArchivedDraft? {
         guard hasUnsavedEditableContent else { return nil }
         let remainingAfterDedup = previousDrafts.filter { $0.id != trackingIncident.id }
         guard remainingAfterDedup.count >= Self.maxPreviousDraftCount else { return nil }
-        return remainingAfterDedup.last
+        return remainingAfterDedup.min { lhs, rhs in
+            lhs.archivedAtOrder < rhs.archivedAtOrder
+        }
     }
 
     /// Starts a fresh independent general report with a new incident UUID without untracking
     /// a previously opened pending report in `My Feedback` (H8-19). Never silently drops the oldest
-    /// unsaved draft at the 10-draft boundary unless eviction was explicitly confirmed (H9-53, H17-17).
-    func startNewReport(preserveCurrent: Bool = true, allowEvictingOldest: Bool = false) {
+    /// unsaved draft at the 10-draft boundary unless eviction was explicitly confirmed (H9-53, H17-17, H18-02).
+    func startNewReport(
+        preserveCurrent: Bool = true,
+        allowEvictingOldest: Bool = false,
+        evictingDraftID: UUID? = nil
+    ) {
         guard !isDiscardingDraft else { return }
+        archiveMutationGeneration &+= 1
         if preserveCurrent && hasUnsavedEditableContent {
+            let order = allocateArchiveOrder(preserving: currentDraftArchiveOrder)
             let archived = ArchivedDraft(
                 incident: trackingIncident,
                 notes: notes,
@@ -516,21 +698,34 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 notesEditRevision: notesEditRevision,
                 diagnosticsEditRevision: diagnosticsEditRevision,
                 diagnosticsContentRevision: diagnosticsContentRevision,
+                userDiagnosticsEditRevision: userDiagnosticsEditRevision,
                 explicitDiagnosticsChoice: explicitDiagnosticsChoice,
-                userEditedDiagnostics: userEditedDiagnostics
+                userEditedDiagnostics: userEditedDiagnostics,
+                archivedAtOrder: order
             )
             previousDrafts.removeAll { $0.id == archived.id }
             previousDrafts.insert(archived, at: 0)
             if allowEvictingOldest && previousDrafts.count > Self.maxPreviousDraftCount {
-                previousDrafts.removeLast(previousDrafts.count - Self.maxPreviousDraftCount)
+                if let evictingDraftID {
+                    previousDrafts.removeAll { $0.id == evictingDraftID }
+                }
+                while previousDrafts.count > Self.maxPreviousDraftCount {
+                    if let oldest = previousDrafts.min(by: { $0.archivedAtOrder < $1.archivedAtOrder }) {
+                        previousDrafts.removeAll { $0.id == oldest.id }
+                    } else {
+                        previousDrafts.removeLast()
+                    }
+                }
             }
         }
         reset()
     }
 
     /// Starts a new report while checking the 10-draft archive cap: if archiving the current
-    /// unsaved draft would exceed 10 entries, offers to save a copy of or explicitly discard the
-    /// oldest unsaved draft before rotating (keeping all 10 + current intact on Cancel) (H17-17).
+    /// unsaved draft would exceed 10 entries, offers to save a copy (including independent local
+    /// reproduction materials while respecting excluded diagnostics) or explicitly discard the
+    /// oldest unsaved draft before rotating. Captures archive generation, oldest draft identity,
+    /// and active revisions across async I/O so interleaved restores never evict a newer draft (H17-17, H18-02, H18-03, H18-14).
     func startNewReportWithEvictionCheck(preserveCurrent: Bool = true, completion: @escaping (Bool) -> Void) {
         guard !isDiscardingDraft else {
             completion(false)
@@ -541,6 +736,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             completion(true)
             return
         }
+        let oldestHasMaterials = FeedbackMaterialWindow.hasUserEditedMaterials(for: oldest.id)
         let choice: DraftEvictionChoice
         if let hook = confirmOldestDraftEvictionForTesting {
             choice = hook(oldest)
@@ -550,7 +746,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = feedbackText("Archive limit reached")
-            alert.informativeText = feedbackText("Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report.")
+            alert.informativeText = oldestHasMaterials
+                ? feedbackText("Up to 10 previous unsaved drafts are kept in memory. The oldest draft includes attached reproduction materials. Save a complete local copy (including its reproduction materials) or discard it before starting a new report.")
+                : feedbackText("Up to 10 previous unsaved drafts are kept in memory. Save a copy of the oldest unsaved draft or discard it before starting a new report.")
             alert.addButton(withTitle: feedbackText("Save Oldest Draft…"))
             alert.addButton(withTitle: feedbackText("Discard Oldest Draft"))
             alert.addButton(withTitle: feedbackText("Cancel"))
@@ -564,7 +762,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         case .cancel:
             completion(false)
         case .discardOldest:
-            startNewReport(preserveCurrent: true, allowEvictingOldest: true)
+            let evictedID = oldest.id
+            startNewReport(preserveCurrent: true, allowEvictingOldest: true, evictingDraftID: evictedID)
+            if oldestHasMaterials {
+                FeedbackMaterialWindow.discardArchivedMaterials(for: evictedID) { _, _ in }
+            }
             completion(true)
         case .saveAndDiscardOldest:
             let dest: URL?
@@ -580,35 +782,117 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 completion(false)
                 return
             }
-            let reportBody = oldest.fullReport
+            let oldestID = oldest.id
+            let oldestNotesRev = oldest.notesEditRevision
+            let oldestDiagRev = oldest.diagnosticsEditRevision
+            let oldestDiagContentRev = oldest.diagnosticsContentRevision
+            let activeID = trackingIncident.id
+            let activeNotesRev = notesEditRevision
+            let activeDiagRev = diagnosticsEditRevision
+            let activeUserDiagRev = userDiagnosticsEditRevision
+            let capturedArchiveGen = archiveMutationGeneration
+            let baseReportBody = oldest.fullReport
+            let defaultFilename = url.lastPathComponent.isEmpty ? "FluxMarkdown-oldest-draft.md" : url.lastPathComponent
             let writer = archivedDraftWriterForTesting ?? { content, target in
                 try content.write(to: target, atomically: true, encoding: .utf8)
             }
-            DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, releaseQueue in
-                if isSuperseded() {
-                    releaseQueue(.superseded)
-                    Task { @MainActor in completion(false) }
-                    return
-                }
-                let ok: Bool
-                do {
-                    try writer(reportBody, url)
-                    ok = true
-                } catch {
-                    ok = false
-                }
-                releaseQueue(ok ? .succeeded : .failed)
-                Task { @MainActor [weak self] in
-                    guard let self else { completion(false); return }
-                    if ok {
-                        self.startNewReport(preserveCurrent: true, allowEvictingOldest: true)
-                        self.setManagedStatusKey("Oldest draft saved. Started a new report.")
-                        completion(true)
-                    } else {
-                        self.setManagedStatusKey("Could not save the report. You can copy it instead.")
-                        completion(false)
+
+            let writeExportBody: (String, Bool) -> Void = { [weak self] reportBody, hadIncludedMaterials in
+                DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, releaseQueue in
+                    if isSuperseded() {
+                        releaseQueue(.superseded)
+                        Task { @MainActor in completion(false) }
+                        return
+                    }
+                    let writeError: Error?
+                    do {
+                        try writer(reportBody, url)
+                        writeError = nil
+                    } catch {
+                        writeError = error
+                    }
+                    let ok = (writeError == nil)
+                    releaseQueue(ok ? .succeeded : .failed)
+                    Task { @MainActor [weak self] in
+                        guard let self else { completion(false); return }
+                        if ok {
+                            // Remove ONLY the saved oldest draft if it is still archived and unchanged (H18-02).
+                            let oldestStillUnchangedInArchive = self.previousDrafts.contains { entry in
+                                entry.id == oldestID
+                                    && entry.notesEditRevision == oldestNotesRev
+                                    && entry.diagnosticsEditRevision == oldestDiagRev
+                                    && entry.diagnosticsContentRevision == oldestDiagContentRev
+                            }
+                            let requestStillCurrent = (
+                                self.archiveMutationGeneration == capturedArchiveGen
+                                    && self.trackingIncident.id == activeID
+                                    && self.notesEditRevision == activeNotesRev
+                                    && self.diagnosticsEditRevision == activeDiagRev
+                                    && self.userDiagnosticsEditRevision == activeUserDiagRev
+                            )
+                            if requestStillCurrent && oldestStillUnchangedInArchive {
+                                self.startNewReport(preserveCurrent: true, allowEvictingOldest: true, evictingDraftID: oldestID)
+                                if hadIncludedMaterials {
+                                    FeedbackMaterialWindow.discardArchivedMaterials(for: oldestID) { _, _ in }
+                                }
+                                self.setManagedStatusKey("Oldest draft saved. Started a new report.")
+                                completion(true)
+                            } else {
+                                if oldestStillUnchangedInArchive {
+                                    self.previousDrafts.removeAll { $0.id == oldestID }
+                                    if hadIncludedMaterials {
+                                        FeedbackMaterialWindow.discardArchivedMaterials(for: oldestID) { _, _ in }
+                                    }
+                                }
+                                // Active draft or archive changed during slow save: keep user's newer
+                                // draft/restored selection completely untouched! (H18-02)
+                                self.setManagedStatusKey("Oldest draft saved.")
+                                completion(false)
+                            }
+                        } else {
+                            // Keep frozen oldest-draft snapshot recoverable with Save Elsewhere / Copy This Snapshot (H18-14).
+                            self.appendFailedReportSave(FailedReportSave(
+                                id: UUID(),
+                                originIncidentID: oldestID,
+                                snapshot: reportBody,
+                                defaultFilename: defaultFilename,
+                                isArchivedOldestDraft: true,
+                                error: writeError
+                            ))
+                            self.setManagedStatusKey("Could not save the report. You can copy it instead.")
+                            completion(false)
+                        }
                     }
                 }
+            }
+
+            if oldestHasMaterials {
+                // H18-03: Include independent local reproduction materials in the private export
+                // (strictly respecting `oldest.includeDiagnostics`) and abort eviction if reading
+                // those materials fails so the sole reproduction sample is never stranded!
+                FeedbackMaterialWindow.readMaterialMarkdownSupplementAsync(for: oldestID) { [weak self] materialResult in
+                    Task { @MainActor [weak self] in
+                        guard let self else { completion(false); return }
+                        switch materialResult {
+                        case .success(let supplement):
+                            let combinedBody = baseReportBody + (supplement ?? "")
+                            writeExportBody(combinedBody, supplement != nil)
+                        case .failure(let readErr):
+                            self.appendFailedReportSave(FailedReportSave(
+                                id: UUID(),
+                                originIncidentID: oldestID,
+                                snapshot: baseReportBody,
+                                defaultFilename: defaultFilename,
+                                isArchivedOldestDraft: true,
+                                error: readErr
+                            ))
+                            self.setManagedStatusKey("Could not read reproduction materials for the oldest draft. The draft was kept recoverable.")
+                            completion(false)
+                        }
+                    }
+                }
+            } else {
+                writeExportBody(baseReportBody, false)
             }
         }
     }
@@ -619,7 +903,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         guard !isDiscardingDraft else { return false }
         guard let idx = previousDrafts.firstIndex(where: { $0.id == id }) else { return false }
         let target = previousDrafts.remove(at: idx)
+        archiveMutationGeneration &+= 1
         if hasUnsavedEditableContent {
+            let outgoingOrder = allocateArchiveOrder(preserving: currentDraftArchiveOrder)
             let outgoing = ArchivedDraft(
                 incident: trackingIncident,
                 notes: notes,
@@ -628,11 +914,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 notesEditRevision: notesEditRevision,
                 diagnosticsEditRevision: diagnosticsEditRevision,
                 diagnosticsContentRevision: diagnosticsContentRevision,
+                userDiagnosticsEditRevision: userDiagnosticsEditRevision,
                 explicitDiagnosticsChoice: explicitDiagnosticsChoice,
-                userEditedDiagnostics: userEditedDiagnostics
+                userEditedDiagnostics: userEditedDiagnostics,
+                archivedAtOrder: outgoingOrder
             )
             // Append outgoing draft to the tail so repeated Restore clicks cycle through EVERY
-            // archived draft instead of alternating forever between only the top two (H10-45).
+            // archived draft while true archive age remains preserved in `archivedAtOrder` (H10-45, H18-02).
             previousDrafts.append(outgoing)
         }
         isRestoringOrResetting = true
@@ -645,10 +933,15 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         notesEditRevision = target.notesEditRevision
         diagnosticsEditRevision = target.diagnosticsEditRevision
         diagnosticsContentRevision = target.diagnosticsContentRevision
+        userDiagnosticsEditRevision = target.userDiagnosticsEditRevision
         explicitDiagnosticsChoice = target.explicitDiagnosticsChoice
         userEditedDiagnostics = target.userEditedDiagnostics
+        currentDraftArchiveOrder = target.archivedAtOrder
         hasInitializedDiagnostics = !target.diagnostics.isEmpty || target.userEditedDiagnostics
         lastGeneratedDiagnostics = target.userEditedDiagnostics ? "" : target.diagnostics
+        if let scopedFailure = discardFailuresByIncidentID[target.id] {
+            includeDiscardFailureDiagnostics = scopedFailure.failureDraft.includeDiagnostics
+        }
         setManagedStatusKey("Previous draft restored.")
         isApplyingGeneratedDiagnostics = false
         isRestoringOrResetting = false
@@ -865,7 +1158,7 @@ struct FeedbackView: View {
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
-                    if draft.discardMaterialsFailure != nil {
+                    if let failureOwnerID = draft.activeDiscardMaterialsFailureOwnerID {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(feedbackText("Could not remove saved reproduction drafts from disk. Keep this report and try again."))
                                 .font(.caption)
@@ -879,7 +1172,7 @@ struct FeedbackView: View {
                                 .font(.caption)
                             HStack(spacing: 8) {
                                 Button(feedbackText("Try Again")) {
-                                    draft.discardCurrentDraft(followUp: followUp) { discarded in
+                                    draft.retryDiscardMaterialsFailure(expectedOwnerID: failureOwnerID, followUp: followUp) { discarded in
                                         if discarded { refresh() }
                                     }
                                 }
@@ -892,6 +1185,34 @@ struct FeedbackView: View {
                                 }
                                 Button(feedbackText("Dismiss")) {
                                     draft.dismissDiscardMaterialsFailure()
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
+                    }
+                    ForEach(draft.failedReportSaves) { failedSave in
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(failedSave.isArchivedOldestDraft
+                                 ? feedbackText("Could not save the oldest draft. Save this snapshot elsewhere or copy it.")
+                                 : feedbackText("Could not save a report snapshot. Save it elsewhere or copy that exact snapshot."))
+                                .font(.caption)
+                                .foregroundColor(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 8) {
+                                Button(feedbackText("Save Elsewhere…")) {
+                                    let panel = NSSavePanel()
+                                    panel.nameFieldStringValue = failedSave.defaultFilename
+                                    panel.allowedFileTypes = ["md"]
+                                    guard panel.runModal() == .OK, let url = panel.url else { return }
+                                    draft.retrySaveFailedReportSnapshot(failedSave.id, to: url)
+                                }
+                                Button(feedbackText("Copy This Snapshot")) {
+                                    _ = draft.copyFailedReportSnapshot(failedSave.id)
+                                }
+                                Button(feedbackText("Dismiss")) {
+                                    draft.dismissFailedReportSave(failedSave.id)
                                 }
                             }
                         }

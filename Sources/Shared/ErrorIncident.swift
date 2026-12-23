@@ -263,6 +263,9 @@ struct ErrorIncident: Codable {
         if kind == .renderer && stage == "follow-status" {
             return "Live updates stopped"
         }
+        if kind == .usageSettings && stage == "usage-read" {
+            return "Usage statistics status could not be read"
+        }
         return kind.title
     }
 
@@ -272,6 +275,9 @@ struct ErrorIncident: Codable {
         }
         if kind == .renderer && stage == "follow-status" {
             return "FluxMarkdown could not confirm live update status, so Follow Changes was paused. Your current preview is still visible. Restart Follow Changes or reload the document."
+        }
+        if kind == .usageSettings && stage == "usage-read" {
+            return "Usage statistics status could not be read. Try again or turn statistics off explicitly."
         }
         if kind == .usageSettings && stage == "usage-enable" {
             return "FluxMarkdown could not save your usage statistics preference. Try turning usage statistics on again."
@@ -303,7 +309,7 @@ struct ErrorIncident: Codable {
         (stage == nil || Self.allowedStages.contains(stage!)) &&
         schema == 1 && (-62135596800...253402300799).contains(date.timeIntervalSince1970) && codes.count <= 8 && steps.count <= 12 &&
         (quickLookCheck?.isValid ?? true) && (updateSession?.isValid ?? true) && settingChanges.count <= 5 && settingChanges.allSatisfy(\.isValid) &&
-        (previewTest == nil || ["rendered", "unconfirmed", "not-run"].contains(previewTest!)) &&
+        (previewTest == nil || ["rendered", "unconfirmed", "evidence-unavailable", "not-run"].contains(previewTest!)) &&
         codes.allSatisfy { IncidentCode.domains.contains($0.domain) } &&
         steps.allSatisfy { (-62135596800...253402300799).contains($0.date.timeIntervalSince1970) } &&
         environment == Self.cleanEnvironment(environment) && settings == Self.cleanSettings(settings)
@@ -1058,6 +1064,12 @@ struct IncidentFeedbackRequest: Codable {
     }
 }
 
+enum BrokerLaunchStatus: Int {
+    case failed = 0
+    case confirmed = 1
+    case unconfirmed = 2
+}
+
 /// Coalesces in-flight and recently succeeded broker handoffs keyed by `operationID` so an XPC
 /// client timeout followed by a retry never launches duplicate host editors or GitHub tabs (Q14-06).
 final class FeedbackHandoffBrokerCoordinator {
@@ -1328,12 +1340,14 @@ struct IncidentQuickLookCheck: Codable {
         fields.filter { key, value in
             switch key {
             case "registeredCopies", "otherRegisteredCopies": return Int(value).map { (0...10000).contains($0) } ?? false
-            case "installedCopyRegistered", "installedCopyEnabled", "firstInSavedOrder": return ["true", "false"].contains(value)
+            case "installedCopyRegistered", "installedCopyEnabled": return ["true", "false"].contains(value)
+            case "firstInSavedOrder": return ["true", "false", "absent", "unreadable"].contains(value)
             case "signature": return ["valid", "invalid", "timeout", "launch-failed"].contains(value)
             case "registrationQuery": return value == "failed"
-            case "extensionVersion", "lastExplicitPreviewTestVersion": return value == "unknown" || ErrorIncident.cleanEnvironment(["appVersion": value])["appVersion"] != nil
-            case "lastExplicitPreviewTest": return ["rendered", "unconfirmed", "not-run"].contains(value)
-            case "lastExplicitPreviewTestAt": return value.utf8.count <= 40 && ISO8601DateFormatter().date(from: value) != nil
+            case "extensionVersion", "lastExplicitPreviewTestVersion", "lastVerifiedPreviewTestVersion": return value == "unknown" || ErrorIncident.cleanEnvironment(["appVersion": value])["appVersion"] != nil
+            case "lastExplicitPreviewTest": return ["rendered", "unconfirmed", "evidence-unavailable", "not-run"].contains(value)
+            case "lastVerifiedPreviewTest": return ["rendered", "unconfirmed"].contains(value)
+            case "lastExplicitPreviewTestAt", "lastVerifiedPreviewTestAt": return value.utf8.count <= 40 && ISO8601DateFormatter().date(from: value) != nil
             case "actualFinderProvider": return value == "unknown-registration-is-not-runtime-proof"
             default: return false
             }

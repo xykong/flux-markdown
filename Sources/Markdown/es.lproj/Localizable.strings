@@ -747,3 +747,17 @@
 "Save Oldest Draft…" = "Guardar borrador más antiguo…";
 "Discard Oldest Draft" = "Descartar borrador más antiguo";
 "Oldest draft saved. Started a new report." = "Se guardó el borrador más antiguo y se inició un nuevo informe.";
+"Usage statistics status could not be read" = "No se pudo leer el estado de las estadísticas de uso";
+"Theme update failed before export. Reload the preview, then export again." = "La actualización del tema falló antes de exportar. Recarga la vista previa y vuelve a exportar.";
+"Reload Preview" = "Recargar vista previa";
+"Automatic reply checks are off. Turn on \"Check my submitted Issues for replies\" above to check now." = "La comprobación automática de respuestas está desactivada. Activa «Buscar respuestas a mis informes» arriba para comprobar ahora.";
+"Choose Saved Version to Restore" = "Elegir versión guardada para restaurar";
+"Multiple saved versions exist on disk. Choose which version to restore; unchosen versions will stay protected on disk until restored or discarded." = "Existen varias versiones guardadas en el disco. Elige cuál restaurar; las demás permanecerán protegidas en el disco hasta que se restauren o descarten.";
+"Restored selected draft. Other saved versions remain protected on disk until resolved or discarded." = "Se restauró el borrador seleccionado. Las demás versiones guardadas siguen protegidas en el disco hasta que se resuelvan o descarten.";
+"Up to 10 previous unsaved drafts are kept in memory. The oldest draft includes attached reproduction materials. Save a complete local copy (including its reproduction materials) or discard it before starting a new report." = "Se conservan hasta 10 borradores anteriores sin guardar en memoria. El borrador más antiguo incluye materiales de reproducción adjuntos. Guarda una copia local completa (con sus materiales) o descártalo antes de iniciar un nuevo informe.";
+"Oldest draft saved." = "Se guardó el borrador más antiguo.";
+"Could not read reproduction materials for the oldest draft. The draft was kept recoverable." = "No se pudieron leer los materiales de reproducción del borrador más antiguo. El borrador sigue siendo recuperable.";
+"Could not save the oldest draft. Save this snapshot elsewhere or copy it." = "No se pudo guardar el borrador más antiguo. Guarda esta instantánea en otra ubicación o cópiala.";
+"Could not save a report snapshot. Save it elsewhere or copy that exact snapshot." = "No se pudo guardar una instantánea del informe. Guárdala en otra ubicación o copia esa instantánea exacta.";
+"Save Elsewhere…" = "Guardar en otro lugar…";
+"Copy This Snapshot" = "Copiar esta instantánea";

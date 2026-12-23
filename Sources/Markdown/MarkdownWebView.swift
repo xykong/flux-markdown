@@ -532,14 +532,61 @@ struct MarkdownWebView: NSViewRepresentable {
         private var lastAppliedThemeTarget: ResolvedThemeTarget?
         private var requestedThemeTarget: ResolvedThemeTarget?
         private var inFlightThemeTarget: ResolvedThemeTarget?
+        /// Thread-safe concurrency cap for native host I/O workers (image/SVG analysis & disk reads)
+        /// so stalled network volumes never spawn unbounded background threads (H18-13).
+        private final class BoundedHostIOLimiter {
+            private let lock = NSLock()
+            private let maxConcurrent: Int
+            private var activeCount = 0
+
+            init(maxConcurrent: Int) {
+                self.maxConcurrent = max(1, maxConcurrent)
+            }
+
+            func tryAcquire() -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                guard activeCount < maxConcurrent else { return false }
+                activeCount += 1
+                return true
+            }
+
+            func release() {
+                lock.lock()
+                activeCount = max(0, activeCount - 1)
+                lock.unlock()
+            }
+
+            var activeCountForTesting: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return activeCount
+            }
+        }
+
+        private let analysisWorkerLimiter = BoundedHostIOLimiter(maxConcurrent: 2)
+        private let diskReadWorkerLimiter = BoundedHostIOLimiter(maxConcurrent: 2)
+        private var activeDiskReadTimeoutWorkItem: DispatchWorkItem?
+        /// Test hook intercepting native image/SVG analysis & canonical path resolution before JS render (H18-13).
+        var renderAnalysisProviderForTesting: ((URL, String, [URL], @escaping () -> Bool) -> MarkdownImageDataCollector.AnalysisResult?)?
+        /// Test hook overriding the native deadline for disk reloads (H18-13).
+        var diskReadTimeoutForTesting: TimeInterval?
+        /// Test hook intercepting native disk reads during `reloadFromDisk` (H18-13).
+        var fileReadProviderForTesting: ((URL) throws -> (String, BoundedFileReader.FileRevisionSnapshot?, Bool, Bool, Data?))?
+        internal var activeAnalysisWorkerCountForTesting: Int { analysisWorkerLimiter.activeCountForTesting }
+        internal var activeDiskReadWorkerCountForTesting: Int { diskReadWorkerLimiter.activeCountForTesting }
+
         /// True whenever a fast-path theme update failed or timed out without committing, keeping
         /// HTML/PDF export blocked until a subsequent full render or theme update succeeds (H13-07).
         private var themeSyncFailed = false
-        private var hasPendingThemeUpdate: Bool {
-            themeSyncFailed
-                || inFlightThemeTarget != nil
+        private var hasInFlightThemeUpdate: Bool {
+            inFlightThemeTarget != nil
                 || (requestedThemeTarget != nil && requestedThemeTarget != lastAppliedThemeTarget)
         }
+        private var hasPendingThemeUpdate: Bool {
+            themeSyncFailed || hasInFlightThemeUpdate
+        }
+        internal var isThemeSyncFailedForTesting: Bool { themeSyncFailed && !hasInFlightThemeUpdate }
         /// Tracks the document URL that actually owns the currently mounted DOM so clicks arriving
         /// during an A -> B rebind gap (before B's DOM commits) never resolve against B's folder (H13-05).
         private var committedDOMFileURL: URL?
@@ -1423,6 +1470,17 @@ struct MarkdownWebView: NSViewRepresentable {
             if requireKeyWindow {
                 guard win.isKeyWindow || win.windowController?.document === NSDocumentController.shared.currentDocument else { return }
             }
+            // Distinguish terminal theme sync failure from transient in-flight work so users get
+            // an executable Reload Preview recovery instead of a dead Export Again loop (H18-16).
+            if themeSyncFailed && !hasInFlightThemeUpdate {
+                showFailure(
+                    .exportHTML,
+                    guidance: "Theme update failed before export. Reload the preview, then export again.",
+                    recoveryTitle: "Reload Preview",
+                    recovery: { [weak self] in self?.retryPreview() }
+                )
+                return
+            }
             starReminder?.cancelOpportunity()
             clearPendingHTMLSavePresentation()
             activeHTMLPrepareTimeoutWorkItem?.cancel()
@@ -1510,6 +1568,15 @@ struct MarkdownWebView: NSViewRepresentable {
                         return
                     case .failure(.timeout):
                         self.showExportBlockerFailure(.exportHTML, blocker: .renderer, stage: "export-timeout", scope: exportScope, attemptSequence: exportAttemptSeq)
+                        return
+                    case .failure(.themeSyncFailed):
+                        self.showFailure(
+                            .exportHTML,
+                            guidance: "Theme update failed before export. Reload the preview, then export again.",
+                            recoveryTitle: "Reload Preview",
+                            recovery: { [weak self] in self?.retryPreview() },
+                            attemptSequence: exportAttemptSeq
+                        )
                         return
                     case .failure(.documentChanged):
                         self.showFailure(.exportHTML, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportHTML() }, attemptSequence: exportAttemptSeq)
@@ -1864,6 +1931,17 @@ struct MarkdownWebView: NSViewRepresentable {
                   let win = webView.window else { return }
             if requireKeyWindow {
                 guard win.isKeyWindow || win.windowController?.document === NSDocumentController.shared.currentDocument else { return }
+            }
+            // Reject export before opening Save Panel when a terminal theme update failed so the
+            // user gets Reload Preview instead of looping through destination selection (H18-16).
+            if themeSyncFailed && !hasInFlightThemeUpdate {
+                showFailure(
+                    .exportPDF,
+                    guidance: "Theme update failed before export. Reload the preview, then export again.",
+                    recoveryTitle: "Reload Preview",
+                    recovery: { [weak self] in self?.retryPreview() }
+                )
+                return
             }
 
             starReminder?.cancelOpportunity()
@@ -2286,7 +2364,85 @@ struct MarkdownWebView: NSViewRepresentable {
             starReminder?.rendering()
             usage.rendering()
 
+            // Arm ONE generation-bound native deadline BEFORE canonical-path resolution and image/SVG
+            // analysis so a stalled mount cannot wedge rendering or exports past the render timeout (H11-12, H18-13).
+            let renderSettleLock = NSLock()
+            var renderSettled = false
+            var stagedFeedbackGenerationForTimeout: String? = nil
+            func claimRenderSettlement() -> Bool {
+                renderSettleLock.lock()
+                defer { renderSettleLock.unlock() }
+                guard !renderSettled else { return false }
+                renderSettled = true
+                return true
+            }
+            self.activeRenderTimeoutWorkItem?.cancel()
+            let renderDeadlineSeconds = self.renderTimeoutForTesting ?? 25.0
+            let timeoutWork = DispatchWorkItem { [weak self, weak webView] in
+                guard claimRenderSettlement() else { return }
+                guard let self else { return }
+                self.activeRenderTimeoutWorkItem = nil
+                guard let webView,
+                      self.currentWebView === webView,
+                      generation == self.navigationRenderVersion,
+                      self.renderVersion.isCurrent(capturedRenderVersion),
+                      self.currentFileURL == fileURL else {
+                    if let stagedGen = stagedFeedbackGenerationForTimeout {
+                        self.discardStagedGeneration(stagedGen)
+                    }
+                    for cb in takeOwnedCompletions() { cb(nil) }
+                    return
+                }
+                _ = self.renderVersion.next()
+                self.activeRenderAnalysisTask?.cancel()
+                self.activeRenderAnalysisTask = nil
+                self.renderingPositionContent = false
+                self.lastRenderedFeatures = nil
+                self.starReminder?.pauseForRendererLoss()
+                self.usage.pauseForRendererLoss()
+                if let stagedGen = stagedFeedbackGenerationForTimeout {
+                    self.discardStagedGeneration(stagedGen)
+                }
+                self.showFailure(
+                    viewMode == .source ? .source : .renderer,
+                    reason: .operationFailed,
+                    stage: "timeout",
+                    recoveryTitle: "Reload",
+                    recovery: { [weak self] in self?.retryPreview() }
+                )
+                for cb in takeOwnedCompletions() { cb(false) }
+            }
+            self.activeRenderTimeoutWorkItem = timeoutWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, renderDeadlineSeconds), execute: timeoutWork)
+
+            let analysisLimiter = self.analysisWorkerLimiter
+            guard analysisLimiter.tryAcquire() else {
+                if claimRenderSettlement() {
+                    timeoutWork.cancel()
+                    if self.activeRenderTimeoutWorkItem === timeoutWork {
+                        self.activeRenderTimeoutWorkItem = nil
+                    }
+                    _ = self.renderVersion.next()
+                    self.renderingPositionContent = false
+                    self.lastRenderedFeatures = nil
+                    self.starReminder?.pauseForRendererLoss()
+                    self.usage.pauseForRendererLoss()
+                    self.showFailure(
+                        viewMode == .source ? .source : .renderer,
+                        error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)),
+                        reason: .operationFailed,
+                        stage: "timeout",
+                        recoveryTitle: "Reload",
+                        recovery: { [weak self] in self?.retryPreview() }
+                    )
+                    for cb in takeOwnedCompletions() { cb(false) }
+                }
+                return
+            }
+            let customAnalysisProvider = self.renderAnalysisProviderForTesting
+
             activeRenderAnalysisTask = Task.detached(priority: .userInitiated) { [weak self, weak webView] in
+                defer { analysisLimiter.release() }
                 // Capture `renderVersionCounter` independently of `self` so teardown cancels
                 // the scan at its next checkpoint without retaining the coordinator (H7-09).
                 let isObsolete: () -> Bool = {
@@ -2294,19 +2450,28 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
 
                 // Resolve canonical path off the main thread so slow volumes never stall UI locks/renders (H9-14).
-                let resolvedCanonicalPath = fileURL.map { ReadingJourneyStore.path($0) }
+                let resolvedCanonicalPath: String?
+                if customAnalysisProvider != nil {
+                    resolvedCanonicalPath = fileURL?.standardizedFileURL.path
+                } else {
+                    resolvedCanonicalPath = fileURL.map { ReadingJourneyStore.path($0) }
+                }
 
                 let imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
                 if shouldScanImages, let url = fileURL {
-                    imageAnalysis = MarkdownImageDataCollector.analyze(
-                        from: url,
-                        content: preparedContent,
-                        limits: .hostApp,
-                        inlineFileExtensions: ["svg"],
-                        includeInlinePayload: true,
-                        absoluteImageFolders: capturedImageFolders,
-                        shouldCancel: isObsolete
-                    )
+                    if let customAnalysisProvider {
+                        imageAnalysis = customAnalysisProvider(url, preparedContent, capturedImageFolders, isObsolete)
+                    } else {
+                        imageAnalysis = MarkdownImageDataCollector.analyze(
+                            from: url,
+                            content: preparedContent,
+                            limits: .hostApp,
+                            inlineFileExtensions: ["svg"],
+                            includeInlinePayload: true,
+                            absoluteImageFolders: capturedImageFolders,
+                            shouldCancel: isObsolete
+                        )
+                    }
                 } else {
                     imageAnalysis = nil
                 }
@@ -2362,6 +2527,12 @@ struct MarkdownWebView: NSViewRepresentable {
                           generation == self.navigationRenderVersion,
                           self.renderVersion.isCurrent(capturedRenderVersion),
                           self.currentFileURL == fileURL else {
+                        if claimRenderSettlement() {
+                            timeoutWork.cancel()
+                            if self.activeRenderTimeoutWorkItem === timeoutWork {
+                                self.activeRenderTimeoutWorkItem = nil
+                            }
+                        }
                         for cb in takeOwnedCompletions() { cb(nil) }
                         return
                     }
@@ -2370,6 +2541,12 @@ struct MarkdownWebView: NSViewRepresentable {
 
                     // Do not mutate the live WebView DOM if PDF printing began while image analysis was running.
                     if self.isExportingPDF {
+                        if claimRenderSettlement() {
+                            timeoutWork.cancel()
+                            if self.activeRenderTimeoutWorkItem === timeoutWork {
+                                self.activeRenderTimeoutWorkItem = nil
+                            }
+                        }
                         self.renderingPositionContent = false
                         let deferredCallbacks = takeOwnedCompletions()
                         self.deferRenderDuringPDFExport(PendingRenderRequest(
@@ -2432,11 +2609,18 @@ struct MarkdownWebView: NSViewRepresentable {
                         self.diagramExportBridge.retireNotices(forScopeChangedTo: feedbackGeneration)
                     }
                     self.stagedDOMFileURLByGeneration[feedbackGeneration] = fileURL
+                    stagedFeedbackGenerationForTimeout = feedbackGeneration
                     options["documentGeneration"] = feedbackGeneration
 
                     guard let optionsData = try? JSONSerialization.data(withJSONObject: options, options: []),
                           let optionsJson = String(data: optionsData, encoding: .utf8) else {
                         os_log("Failed to encode options", log: self.logger, type: .error)
+                        if claimRenderSettlement() {
+                            timeoutWork.cancel()
+                            if self.activeRenderTimeoutWorkItem === timeoutWork {
+                                self.activeRenderTimeoutWorkItem = nil
+                            }
+                        }
                         self.discardStagedGeneration(feedbackGeneration)
                         self.renderingPositionContent = false
                         for cb in takeOwnedCompletions() { cb(false) }
@@ -2499,42 +2683,6 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
 
                     webView.evaluateJavaScript("window.clearDiffMarks && window.clearDiffMarks();", completionHandler: nil)
-                    // Native render deadline so an unresponsive renderer event loop cannot hold
-                    // `renderingPositionContent` true and withhold reload completion indefinitely (H11-12).
-                    let renderSettleLock = NSLock()
-                    var renderSettled = false
-                    func claimRenderSettlement() -> Bool {
-                        renderSettleLock.lock()
-                        defer { renderSettleLock.unlock() }
-                        guard !renderSettled else { return false }
-                        renderSettled = true
-                        return true
-                    }
-                    self.activeRenderTimeoutWorkItem?.cancel()
-                    let renderDeadlineSeconds = self.renderTimeoutForTesting ?? 25.0
-                    let timeoutWork = DispatchWorkItem { [weak self, weak webView] in
-                        guard claimRenderSettlement() else { return }
-                        guard let self else { return }
-                        self.activeRenderTimeoutWorkItem = nil
-                        guard let webView,
-                              self.currentWebView === webView,
-                              generation == self.navigationRenderVersion,
-                              self.renderVersion.isCurrent(capturedRenderVersion),
-                              self.currentFileURL == fileURL else {
-                            self.discardStagedGeneration(feedbackGeneration)
-                            for cb in takeOwnedCompletions() { cb(nil) }
-                            return
-                        }
-                        self.renderingPositionContent = false
-                        self.lastRenderedFeatures = nil
-                        self.starReminder?.pauseForRendererLoss()
-                        self.usage.pauseForRendererLoss()
-                        self.discardStagedGeneration(feedbackGeneration)
-                        self.showFailure(viewMode == .source ? .source : .renderer, reason: .operationFailed, stage: "timeout")
-                        for cb in takeOwnedCompletions() { cb(false) }
-                    }
-                    self.activeRenderTimeoutWorkItem = timeoutWork
-                    DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, renderDeadlineSeconds), execute: timeoutWork)
 
                     let runRenderJS: (@escaping (Result<Any, Error>) -> Void) -> Void = self.renderJavaScriptEvaluatorForTesting.map { hook in
                         { cb in hook(callJs, cb) }
@@ -2971,6 +3119,10 @@ struct MarkdownWebView: NSViewRepresentable {
         }
         
         func exportHTML(webView: WKWebView, expectedScope: UUID? = nil, completion: @escaping (Result<String, RendererExportFailure>) -> Void) {
+            if themeSyncFailed && !hasInFlightThemeUpdate {
+                completion(.failure(.themeSyncFailed))
+                return
+            }
             // Gate export on the latest requested native render having cleanly committed so an
             // in-flight native image analysis / reload read / deferred render never exports the previous render (H11).
             guard RenderExecutionPolicy.canExportCommittedRender(
@@ -3113,6 +3265,15 @@ struct MarkdownWebView: NSViewRepresentable {
                     showFailure(.exportPDF, recoveryTitle: "Export Again", recovery: { [weak self] in self?.handleExportPDF() })
                     return
                 }
+            }
+            if themeSyncFailed && !hasInFlightThemeUpdate {
+                showFailure(
+                    .exportPDF,
+                    guidance: "Theme update failed before export. Reload the preview, then export again.",
+                    recoveryTitle: "Reload Preview",
+                    recovery: { [weak self] in self?.retryPreview() }
+                )
+                return
             }
             // Do not export an older committed render while a newer native analysis/render, deferred render, or disk reload is pending.
             guard RenderExecutionPolicy.canExportCommittedRender(
@@ -3797,6 +3958,8 @@ struct MarkdownWebView: NSViewRepresentable {
 
         private func stopFileMonitoring() {
             hostFileMonitor.stop()
+            activeDiskReadTimeoutWorkItem?.cancel()
+            activeDiskReadTimeoutWorkItem = nil
             fileReadVersion.next()
             activeReadToken = nil
             pendingReloadWhileReading = false
@@ -3816,10 +3979,29 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
                 return
             }
+            let readLimiter = diskReadWorkerLimiter
+            guard readLimiter.tryAcquire() else {
+                if force {
+                    showFailure(
+                        .reload,
+                        error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)),
+                        reason: .operationFailed,
+                        stage: "timeout",
+                        recoveryTitle: "Try Again",
+                        recovery: { [weak self] in self?.reloadFromDisk(url: url, force: true) }
+                    )
+                    completion?(false)
+                } else {
+                    completion?(nil)
+                }
+                return
+            }
             if force {
                 lastFailedFileRevision = nil
                 accessFailureTracker.reset()
             }
+            activeDiskReadTimeoutWorkItem?.cancel()
+            activeDiskReadTimeoutWorkItem = nil
             exportInvalidationVersion.next()
             requestedReadGeneration += 1
             let capturedReadGen = requestedReadGeneration
@@ -3828,9 +4010,61 @@ struct MarkdownWebView: NSViewRepresentable {
             pendingReloadWhileReading = false
             pendingUnverifiedWriteWhileReading = false
             let customTSVReader = tsvReaderForTesting
+            let customFileReader = fileReadProviderForTesting
+
+            let settleLock = NSLock()
+            var readSettled = false
+            func settleCompletionOnce(_ value: Bool?) {
+                settleLock.lock()
+                let shouldInvoke = !readSettled
+                readSettled = true
+                settleLock.unlock()
+                if shouldInvoke {
+                    completion?(value)
+                }
+            }
+
+            // Arm a generation-bound deadline BEFORE native disk I/O so an unresponsive mount
+            // cannot hold `activeReadToken` open or block reloads/exports indefinitely (H18-13).
+            let diskDeadline = diskReadTimeoutForTesting ?? renderTimeoutForTesting ?? 25.0
+            let readTimeoutWork = DispatchWorkItem { [weak self] in
+                guard let self else {
+                    settleCompletionOnce(nil)
+                    return
+                }
+                guard self.activeReadToken == generation,
+                      self.fileReadVersion.isCurrent(generation),
+                      self.currentFileURL == url else {
+                    settleCompletionOnce(nil)
+                    return
+                }
+                self.activeDiskReadTimeoutWorkItem = nil
+                self.activeReadToken = nil
+                _ = self.fileReadVersion.next()
+                self.pendingReloadWhileReading = false
+                self.pendingUnverifiedWriteWhileReading = false
+                self.showFailure(
+                    .reload,
+                    error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)),
+                    reason: .operationFailed,
+                    stage: "timeout",
+                    recoveryTitle: "Try Again",
+                    recovery: { [weak self] in self?.reloadFromDisk(url: url, force: true) }
+                )
+                settleCompletionOnce(false)
+            }
+            activeDiskReadTimeoutWorkItem = readTimeoutWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, diskDeadline), execute: readTimeoutWork)
+
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                defer { readLimiter.release() }
                 var capturedReadRevision: BoundedFileReader.FileRevisionSnapshot? = nil
                 let result = Result { () -> (String, BoundedFileReader.FileRevisionSnapshot?, Bool, Bool, Data?) in
+                    if let customFileReader {
+                        let out = try customFileReader(url)
+                        capturedReadRevision = out.1
+                        return out
+                    }
                     if url.pathExtension.lowercased() == "tsv" {
                         // Use PreviewFileReader.readWithRevision directly so a disappearing or replaced
                         // TSV path preserves `changedDuringRead == true` instead of publishing stale bytes (H11-09).
@@ -3865,10 +4099,14 @@ struct MarkdownWebView: NSViewRepresentable {
                     return nil
                 }()
                 DispatchQueue.main.async {
-                    guard let self else { completion?(nil); return }
+                    readTimeoutWork.cancel()
+                    guard let self else { settleCompletionOnce(nil); return }
+                    if self.activeDiskReadTimeoutWorkItem === readTimeoutWork {
+                        self.activeDiskReadTimeoutWorkItem = nil
+                    }
                     if self.activeReadToken == generation { self.activeReadToken = nil }
                     guard self.fileReadVersion.isCurrent(generation), self.currentFileURL == url else {
-                        completion?(nil)
+                        settleCompletionOnce(nil)
                         return
                     }
                     do {
@@ -3887,13 +4125,13 @@ struct MarkdownWebView: NSViewRepresentable {
                         case .retry(let nextAttempt):
                             self.pendingReloadWhileReading = false
                             self.pendingUnverifiedWriteWhileReading = false
-                            self.reloadFromDisk(url: url, force: false, isReconciliation: isReconciliation, internalRetryCount: nextAttempt, completion: completion)
+                            self.reloadFromDisk(url: url, force: false, isReconciliation: isReconciliation, internalRetryCount: nextAttempt, completion: { settleCompletionOnce($0) })
                             return
                         case .failBudgetExhausted:
                             self.pendingReloadWhileReading = false
                             self.pendingUnverifiedWriteWhileReading = false
                             self.showFailure(.reload, recoveryTitle: "Try Again", recovery: { [weak self] in self?.reloadFromDisk(url: url, force: true) })
-                            completion?(false)
+                            settleCompletionOnce(false)
                             return
                         case .commit:
                             break
@@ -3923,11 +4161,11 @@ struct MarkdownWebView: NSViewRepresentable {
                         let matchesPending = self.pendingRenderRequest.map { $0.content.utf8.elementsEqual(newContent.utf8) } ?? false
                         let alreadyDisplayedWithSameTruncation = (matchesLastRendered && self.pendingRenderRequest == nil && displayedOrInFlightTruncated == truncated)
                         if isReconciliation && !recoveredFromAccessFailure && (alreadyDisplayedWithSameTruncation || matchesPending) {
-                            completion?(true)
+                            settleCompletionOnce(true)
                             return
                         }
                         self.contentState.receivedDiskText(newContent, for: url)
-                        guard let webView = self.currentWebView else { completion?(false); return }
+                        guard let webView = self.currentWebView else { settleCompletionOnce(false); return }
                         // Preserve the latest requested presentation (e.g. Source mode queued before handshake
                         // or during PDF export) rather than reverting to `lastViewMode`.
                         let request = PendingRenderRequest(
@@ -3949,7 +4187,7 @@ struct MarkdownWebView: NSViewRepresentable {
                             forceFullRender: RenderExecutionPolicy.diskReloadForcesFullRender,
                             isDiskReload: true,
                             readGeneration: capturedReadGen,
-                            reloadCompletions: completion.map { [$0] } ?? []
+                            reloadCompletions: completion != nil ? [{ settleCompletionOnce($0) }] : []
                         )
                         self.enqueuePendingRender(request)
                         if self.isWebViewLoaded {
@@ -3966,7 +4204,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         self.lastFailedFileRevision = decision.pinnedFailedRevision
                         self.pendingReloadWhileReading = false
                         if decision.shouldRetry {
-                            self.reloadFromDisk(url: url, force: false, isReconciliation: isReconciliation, internalRetryCount: decision.nextAttempt, completion: completion)
+                            self.reloadFromDisk(url: url, force: false, isReconciliation: isReconciliation, internalRetryCount: decision.nextAttempt, completion: { settleCompletionOnce($0) })
                             return
                         }
                         os_log("Reload failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
@@ -3990,7 +4228,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         } else {
                             self.showFailure(.reload, error: error, recoveryTitle: "Try Again", recovery: { [weak self] in self?.reloadFromDisk(url: url, force: true) })
                         }
-                        completion?(false)
+                        settleCompletionOnce(false)
                     }
                 }
             }

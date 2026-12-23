@@ -1664,9 +1664,10 @@ enum QuickLookRegistration {
         var ledgerFlagObservedComplete = false
         var ledgerEditorsRestored = false
 
-        // Compute effective restoration targets BEFORE persisting the pre-registration baseline so
-        // an explicit `--editor-state` snapshot is faithfully recorded in the default journal for
-        // crash recovery while still respecting concurrent non-self third-party switches (H17-08).
+        // Compute ONE unified effective role triple `(all, viewer, editor)` BEFORE persisting the
+        // pre-registration baseline ledger and reuse it across restoration, verification, and
+        // crash recovery so interrupted repair and uninterrupted repair always converge identically (H17-08, H18-08).
+        var explicitSelfTypes: Set<String> = []
         var effectiveLedgerEditors = preRegisterBaseline
         if let explicitEditors {
             if preserveConcurrentExplicitEditors {
@@ -1676,6 +1677,7 @@ enum QuickLookRegistration {
                         r.viewer != nil && r.editor != nil && !sameApp(r.viewer, r.editor)
                     } ?? false
                     if isSelfApp(savedEditor) && !hasDistinctPreSplit {
+                        explicitSelfTypes.insert(type)
                         effectiveLedgerEditors[type] = appIdentifier
                     } else if let preReg = preRegisterBaseline[type],
                               !isSelfApp(preReg),
@@ -1692,22 +1694,50 @@ enum QuickLookRegistration {
             }
         }
 
-        var serializedPreEditorRoles: [String: [String: String]] = [:]
-        for (uti, roles) in preRegisterRoles {
+        func computeUnifiedRoleTargets(for uti: String, targets: [String: String]) -> EditorRoleHandlers {
+            if explicitSelfTypes.contains(uti) {
+                return EditorRoleHandlers(all: appIdentifier, viewer: appIdentifier, editor: appIdentifier)
+            }
+            let pre = preRegisterRoles[uti] ?? EditorRoleHandlers(all: targets[uti], viewer: nil, editor: nil)
             let hasExplicitUpgradeSnapshot = (explicitEditors != nil)
-            let hasPreSplitChoice = (roles.viewer != nil && roles.editor != nil && !sameApp(roles.viewer, roles.editor))
-            let effTarget = effectiveLedgerEditors[uti]
-            let effAll = hasExplicitUpgradeSnapshot ? (effTarget ?? roles.all) : (roles.all ?? effTarget)
-            let effViewer: String? = roles.viewer.map { v in
-                (isSelfApp(v) && hasExplicitUpgradeSnapshot && !hasPreSplitChoice) ? effAll : v
-            } ?? effAll
-            let effEditor: String? = roles.editor.map { e in
-                (isSelfApp(e) && hasExplicitUpgradeSnapshot && !hasPreSplitChoice) ? effAll : e
-            } ?? effAll
+            // For ordinary GUI repair (`explicitEditors == nil`), prefer the latest coherent `pre.all`
+            // snapshot over any earlier baseline dictionary so `.all` agrees with viewer/editor (H13-19).
+            let targetAll = hasExplicitUpgradeSnapshot ? (targets[uti] ?? pre.all) : (pre.all ?? targets[uti])
+            // For ordinary GUI repairs (`explicitEditors == nil`), preserve EVERY pre-registration
+            // per-role handler verbatim—including a deliberate self viewer in a split triple (H11-27).
+            // Only substitute `targetAll` over a self role during an explicit upgrade snapshot without
+            // a distinct split role choice (H10-27).
+            let hasPreSplitChoice = (pre.viewer != nil && pre.editor != nil && !sameApp(pre.viewer, pre.editor))
+            let targetViewer: String?
+            if let v = pre.viewer {
+                if isSelfApp(v) && hasExplicitUpgradeSnapshot && !hasPreSplitChoice {
+                    targetViewer = targetAll
+                } else {
+                    targetViewer = v
+                }
+            } else {
+                targetViewer = targetAll
+            }
+            let targetEditor: String?
+            if let e = pre.editor {
+                if isSelfApp(e) && hasExplicitUpgradeSnapshot && !hasPreSplitChoice {
+                    targetEditor = targetAll
+                } else {
+                    targetEditor = e
+                }
+            } else {
+                targetEditor = targetAll
+            }
+            return EditorRoleHandlers(all: targetAll, viewer: targetViewer, editor: targetEditor)
+        }
+
+        var serializedPreEditorRoles: [String: [String: String]] = [:]
+        for uti in types where preRegisterRoles[uti] != nil || explicitSelfTypes.contains(uti) {
+            let unified = computeUnifiedRoleTargets(for: uti, targets: effectiveLedgerEditors)
             var dict: [String: String] = [:]
-            if let a = effAll { dict["all"] = a }
-            if let v = effViewer { dict["viewer"] = v }
-            if let e = effEditor { dict["editor"] = e }
+            if let a = unified.all { dict["all"] = a }
+            if let v = unified.viewer { dict["viewer"] = v }
+            if let e = unified.editor { dict["editor"] = e }
             if !dict.isEmpty { serializedPreEditorRoles[uti] = dict }
         }
 
@@ -1781,44 +1811,10 @@ enum QuickLookRegistration {
         // explicit self selections are never replaced by a temporary upgrade-gap fallback (H10-24), and
         // effective per-role targets are retained for honest post-registration verification (H10-27).
         var wroteHandlersByType: [String: Set<String>] = [:]
-        var explicitSelfTypes: Set<String> = []
         var effectiveVerificationRoles: [String: EditorRoleHandlers] = [:]
 
         func resolvedRoleTargets(for type: String, targets: [String: String]) -> EditorRoleHandlers {
-            if explicitSelfTypes.contains(type) {
-                return EditorRoleHandlers(all: appIdentifier, viewer: appIdentifier, editor: appIdentifier)
-            }
-            let pre = preRegisterRoles[type] ?? EditorRoleHandlers(all: targets[type], viewer: nil, editor: nil)
-            // For ordinary GUI repair (`explicitEditors == nil`), prefer the latest coherent `pre.all`
-            // snapshot over any earlier baseline dictionary so `.all` agrees with viewer/editor (H13-19).
-            let targetAll = (explicitEditors == nil) ? (pre.all ?? targets[type]) : (targets[type] ?? pre.all)
-            // For ordinary GUI repairs (`explicitEditors == nil`), preserve EVERY pre-registration
-            // per-role handler verbatim—including a deliberate self viewer in a split triple (H11-27).
-            // Only substitute `targetAll` over a self role during an explicit upgrade snapshot without
-            // a distinct split role choice (H10-27).
-            let hasExplicitUpgradeSnapshot = (explicitEditors != nil)
-            let hasPreSplitChoice = (pre.viewer != nil && pre.editor != nil && !sameApp(pre.viewer, pre.editor))
-            let targetViewer: String?
-            if let v = pre.viewer {
-                if isSelfApp(v) && hasExplicitUpgradeSnapshot && !hasPreSplitChoice {
-                    targetViewer = targetAll
-                } else {
-                    targetViewer = v
-                }
-            } else {
-                targetViewer = targetAll
-            }
-            let targetEditor: String?
-            if let e = pre.editor {
-                if isSelfApp(e) && hasExplicitUpgradeSnapshot && !hasPreSplitChoice {
-                    targetEditor = targetAll
-                } else {
-                    targetEditor = e
-                }
-            } else {
-                targetEditor = targetAll
-            }
-            return EditorRoleHandlers(all: targetAll, viewer: targetViewer, editor: targetEditor)
+            computeUnifiedRoleTargets(for: type, targets: targets)
         }
 
         func performConditionalAllRestore(_ targets: [String: String]) -> [String] {
@@ -2421,7 +2417,8 @@ enum QuickLookRegistration {
         appURL: URL = Bundle.main.bundleURL,
         fileURL: URL? = nil,
         runner: Runner = run,
-        orderProvider: () -> [String] = { currentOrder() },
+        orderProvider: (() -> [String])? = nil,
+        orderStateProvider: () -> SavedOrderState = { currentOrderState() },
         editorProvider: (String) -> String? = currentEditor,
         defaultsStore: UserDefaults = .standard
     ) -> String {
@@ -2446,14 +2443,35 @@ enum QuickLookRegistration {
         )
         fields["signature"] = sigStatus.rawValue
         fields["extensionVersion"] = Bundle(url: ext)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
-        fields["firstInSavedOrder"] = String(orderProvider().first == identifier)
+        if let orderProvider {
+            fields["firstInSavedOrder"] = String(orderProvider().first == identifier)
+        } else {
+            switch orderStateProvider() {
+            case .valid(let items):
+                fields["firstInSavedOrder"] = String(items.first == identifier)
+            case .absent:
+                fields["firstInSavedOrder"] = "absent"
+            case .unreadable:
+                fields["firstInSavedOrder"] = "unreadable"
+            }
+        }
         fields["defaultMarkdownEditor"] = editorProvider("net.daringfireball.markdown") ?? "unknown"
         fields["diagnosticSessionSchema"] = "2"
         fields["actualFinderProvider"] = "unknown-registration-is-not-runtime-proof"
-        fields["lastExplicitPreviewTest"] = defaultsStore.string(forKey: "quickLookLastProbeResult") ?? "not-run"
+        let latestProbe = defaultsStore.string(forKey: "quickLookLastProbeResult") ?? "not-run"
+        fields["lastExplicitPreviewTest"] = latestProbe
         fields["lastExplicitPreviewTestVersion"] = defaultsStore.string(forKey: "quickLookLastProbeVersion") ?? "unknown"
         if let date = defaultsStore.object(forKey: "quickLookLastProbeDate") as? Date {
             fields["lastExplicitPreviewTestAt"] = ISO8601DateFormatter().string(from: date)
+        }
+        if latestProbe == "evidence-unavailable",
+           let verifiedResult = defaultsStore.string(forKey: "quickLookLastVerifiedProbeResult"),
+           ["rendered", "unconfirmed"].contains(verifiedResult) {
+            fields["lastVerifiedPreviewTest"] = verifiedResult
+            fields["lastVerifiedPreviewTestVersion"] = defaultsStore.string(forKey: "quickLookLastVerifiedProbeVersion") ?? "unknown"
+            if let verifiedDate = defaultsStore.object(forKey: "quickLookLastVerifiedProbeDate") as? Date {
+                fields["lastVerifiedPreviewTestAt"] = ISO8601DateFormatter().string(from: verifiedDate)
+            }
         }
         if let fileURL {
             fields["documentUTI"] = (try? fileURL.resourceValues(forKeys: [.typeIdentifierKey]))?.typeIdentifier ?? "unknown"

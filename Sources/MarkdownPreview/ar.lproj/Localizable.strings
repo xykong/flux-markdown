@@ -346,3 +346,4 @@
 "Include captured preview excerpt (beginning)" = "تضمين مقتطف المعاينة الملتقط (البداية)";
 "Include captured preview excerpt (end)" = "تضمين مقتطف المعاينة الملتقط (النهاية)";
 "Include captured file content" = "تضمين محتوى الملف الملتقط";
+"Usage statistics status could not be read" = "تعذّرت قراءة حالة إحصائيات الاستخدام";

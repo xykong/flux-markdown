@@ -351,3 +351,4 @@
 "Include captured preview excerpt (beginning)" = "Incluir extracto de vista previa capturado (inicio)";
 "Include captured preview excerpt (end)" = "Incluir extracto de vista previa capturado (final)";
 "Include captured file content" = "Incluir contenido de archivo capturado";
+"Usage statistics status could not be read" = "No se pudo leer el estado de las estadísticas de uso";

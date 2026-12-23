@@ -280,6 +280,7 @@ enum WebRendererHost {
                           beginCommit: (() -> Bool)? = nil,
                           onRunnerCreated: ((@escaping () -> Void) -> Void)? = nil,
                           onRunnerCreatedWithOutcome: ((@escaping (DestinationPublicationQueue.PublicationOutcome) -> Void) -> Void)? = nil,
+                          onRunnerCreatedWithCleanupCompletion: ((@escaping (@escaping () -> Void) -> Void) -> Void)? = nil,
                           onPrintCaptureCompleted: (() -> Void)? = nil,
                           onCommitSettledOffMain: ((Bool) -> Void)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
@@ -304,9 +305,13 @@ enum WebRendererHost {
         let cancelWithOutcome: (DestinationPublicationQueue.PublicationOutcome) -> Void = { outcome in
             runner.cancelAndCleanup(ticketOutcome: outcome)
         }
+        let cancelWithCompletion: (@escaping () -> Void) -> Void = { done in
+            runner.cancelAndCleanup(ticketOutcome: .cancelled, completion: done)
+        }
         let cancel: () -> Void = { cancelWithOutcome(.cancelled) }
         // Register cancellation BEFORE starting async preflight/print so an immediate timeout
-        // cannot miss cleanup ownership (H14, H16-10).
+        // cannot miss cleanup ownership (H14, H16-10, H18-15).
+        onRunnerCreatedWithCleanupCompletion?(cancelWithCompletion)
         onRunnerCreatedWithOutcome?(cancelWithOutcome)
         onRunnerCreated?(cancel)
         guard !arbiter.isCancelled else {
@@ -605,12 +610,18 @@ final class PDFPrintOperationRunner: NSObject {
     /// Test hook for verifying asynchronous off-main staging removal during PDF cancellation (Q13-12).
     static var removeStagingItemForTesting: ((URL) -> Void)?
 
-    func cancelAndCleanup(ticketOutcome: DestinationPublicationQueue.PublicationOutcome = .cancelled) {
+    func cancelAndCleanup(
+        ticketOutcome: DestinationPublicationQueue.PublicationOutcome = .cancelled,
+        completion: (() -> Void)? = nil
+    ) {
         // Claim cancellation and release the unused destination ticket synchronously with the
         // exact caller outcome (`.failed` on timeout vs `.cancelled` on ordinary cancel), then
-        // dispatch staging file deletion off main (H14, H9-18, Q13-12, H13-09, H16-10).
+        // dispatch staging file deletion off main and signal `completion` AFTER removal finishes (H14, H9-18, Q13-12, H13-09, H16-10, H18-15).
         releaseDestinationTicketIfUnused(outcome: ticketOutcome)
-        guard arbiter.tryCancelBeforeCommit() || arbiter.isCancelled else { return }
+        guard arbiter.tryCancelBeforeCommit() || arbiter.isCancelled else {
+            completion?()
+            return
+        }
         identityLock.lock()
         let hadStaging = stagingStarted
         identityLock.unlock()
@@ -623,7 +634,10 @@ final class PDFPrintOperationRunner: NSObject {
                 } else {
                     try? FileManager.default.removeItem(at: staging)
                 }
+                completion?()
             }
+        } else {
+            completion?()
         }
     }
 

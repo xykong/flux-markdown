@@ -1122,8 +1122,6 @@ enum MarkdownImageDataCollector {
         let sQuoteUnit: UInt16 = 0x27
         let eqUnit: UInt16 = 0x3D
         let slashUnit: UInt16 = 0x2F
-        var noMoreInlineCommentClose = false
-        var lastKnownCommentClose = -1
 
         func isHTMLTagNameStart(_ u: UInt16) -> Bool {
             (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A)

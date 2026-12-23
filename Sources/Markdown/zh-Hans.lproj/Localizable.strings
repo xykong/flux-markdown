@@ -747,3 +747,17 @@
 "Save Oldest Draft…" = "保存最早草稿…";
 "Discard Oldest Draft" = "舍弃最早草稿";
 "Oldest draft saved. Started a new report." = "已保存最早草稿并开始新反馈。";
+"Usage statistics status could not be read" = "无法读取使用统计状态";
+"Theme update failed before export. Reload the preview, then export again." = "导出前主题更新失败。请先重新加载预览，然后再次导出。";
+"Reload Preview" = "重新加载预览";
+"Automatic reply checks are off. Turn on \"Check my submitted Issues for replies\" above to check now." = "自动回复检查已关闭。请先开启上方的“检查我提交的问题是否有新回复”，再立即检查。";
+"Choose Saved Version to Restore" = "选择要恢复的已保存版本";
+"Multiple saved versions exist on disk. Choose which version to restore; unchosen versions will stay protected on disk until restored or discarded." = "磁盘上存在多个已保存版本。请选择要恢复的版本；未选择的版本将继续保留在磁盘上并受保护，直到恢复或丢弃。";
+"Restored selected draft. Other saved versions remain protected on disk until resolved or discarded." = "已恢复所选草稿。其他已保存版本仍受保护地保留在磁盘上，直到处理或丢弃。";
+"Up to 10 previous unsaved drafts are kept in memory. The oldest draft includes attached reproduction materials. Save a complete local copy (including its reproduction materials) or discard it before starting a new report." = "内存中最多保留 10 份未保存的旧草稿。最早的草稿包含附加的复现材料。请在新建报告前保存完整的本地副本（含复现材料）或将其丢弃。";
+"Oldest draft saved." = "已保存最早的草稿。";
+"Could not read reproduction materials for the oldest draft. The draft was kept recoverable." = "无法读取最早草稿的复现材料。该草稿已保留且仍可恢复。";
+"Could not save the oldest draft. Save this snapshot elsewhere or copy it." = "无法保存最早的草稿。请将此快照另存到其他位置或复制它。";
+"Could not save a report snapshot. Save it elsewhere or copy that exact snapshot." = "无法保存某份报告快照。请将其另存到其他位置或复制该快照。";
+"Save Elsewhere…" = "另存到其他位置…";
+"Copy This Snapshot" = "复制此快照";

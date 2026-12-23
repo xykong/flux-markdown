@@ -237,10 +237,31 @@ final class QuickLookSelfTest: NSObject, ObservableObject, NSWindowDelegate {
         window = nil
         if let directory { try? FileManager.default.removeItem(at: directory) }
         directory = nil
-        if outcome == .passed || outcome == .unconfirmed {
-            defaultsStore.set(outcome == .passed ? "rendered" : "unconfirmed", forKey: "quickLookLastProbeResult")
-            defaultsStore.set(Date(), forKey: "quickLookLastProbeDate")
-            defaultsStore.set(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString"), forKey: "quickLookLastProbeVersion")
+        let now = Date()
+        let currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString")
+        switch outcome {
+        case .passed:
+            defaultsStore.set("rendered", forKey: "quickLookLastProbeResult")
+            defaultsStore.set(now, forKey: "quickLookLastProbeDate")
+            defaultsStore.set(currentVersion, forKey: "quickLookLastProbeVersion")
+            defaultsStore.set("rendered", forKey: "quickLookLastVerifiedProbeResult")
+            defaultsStore.set(now, forKey: "quickLookLastVerifiedProbeDate")
+            defaultsStore.set(currentVersion, forKey: "quickLookLastVerifiedProbeVersion")
+        case .unconfirmed:
+            defaultsStore.set("unconfirmed", forKey: "quickLookLastProbeResult")
+            defaultsStore.set(now, forKey: "quickLookLastProbeDate")
+            defaultsStore.set(currentVersion, forKey: "quickLookLastProbeVersion")
+            defaultsStore.set("unconfirmed", forKey: "quickLookLastVerifiedProbeResult")
+            defaultsStore.set(now, forKey: "quickLookLastVerifiedProbeDate")
+            defaultsStore.set(currentVersion, forKey: "quickLookLastVerifiedProbeVersion")
+        case .evidenceUnavailable:
+            // Record the latest completed attempt's missing-evidence status so an earlier
+            // rendered result never masquerades as the latest explicit preview test (H18-20).
+            defaultsStore.set("evidence-unavailable", forKey: "quickLookLastProbeResult")
+            defaultsStore.set(now, forKey: "quickLookLastProbeDate")
+            defaultsStore.set(currentVersion, forKey: "quickLookLastProbeVersion")
+        case .alreadyRunning, .cancelled, .setupFailed:
+            break
         }
         completion?(outcome)
     }

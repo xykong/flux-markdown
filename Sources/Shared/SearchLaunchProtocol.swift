@@ -1,11 +1,5 @@
 import Foundation
 
-enum BrokerLaunchStatus: Int {
-    case failed = 0
-    case confirmed = 1
-    case unconfirmed = 2
-}
-
 @objc(FluxMarkdownSearchLaunchServing)
 protocol SearchLaunchServing {
     func flushUsage(reply: @escaping (Bool) -> Void)

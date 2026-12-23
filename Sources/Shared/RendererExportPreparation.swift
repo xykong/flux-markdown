@@ -25,6 +25,7 @@ enum RendererExportFailure: Error {
     case image(ImageBlockerDetails? = nil)
     case timeout
     case renderFailed
+    case themeSyncFailed
     case documentChanged
     case budgetExceeded
     case resourceModified

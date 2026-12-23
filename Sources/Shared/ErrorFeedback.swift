@@ -755,7 +755,7 @@ enum ErrorFeedback {
         } ?? []
         if source == .app, [.quickLook, .images, .previewLimit, .previewLimitBeyondApp].contains(kind) {
             let result = UserDefaults.standard.string(forKey: "quickLookLastProbeResult") ?? "not-run"
-            incident.previewTest = ["rendered", "unconfirmed", "not-run"].contains(result) ? result : "not-run"
+            incident.previewTest = ["rendered", "unconfirmed", "evidence-unavailable", "not-run"].contains(result) ? result : "not-run"
         }
         if let scope {
             incident.steps = store.incidents.filter { $0.scope == scope }.suffix(12).map { IncidentStep(kind: $0.kind, phase: $0.phase, date: $0.date) }

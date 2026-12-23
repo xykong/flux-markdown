@@ -742,3 +742,17 @@
 "Save Oldest Draft…" = "حفظ أقدم مسودة…";
 "Discard Oldest Draft" = "تجاهل أقدم مسودة";
 "Oldest draft saved. Started a new report." = "تم حفظ أقدم مسودة وبدء بلاغ جديد.";
+"Usage statistics status could not be read" = "تعذّرت قراءة حالة إحصائيات الاستخدام";
+"Theme update failed before export. Reload the preview, then export again." = "فشل تحديث السمة قبل التصدير. أعد تحميل المعاينة ثم حاول التصدير مرة أخرى.";
+"Reload Preview" = "إعادة تحميل المعاينة";
+"Automatic reply checks are off. Turn on \"Check my submitted Issues for replies\" above to check now." = "التحقق التلقائي من الردود متوقف. فعّل «التحقق من الردود على بلاغاتي» أعلاه للتحقق الآن.";
+"Choose Saved Version to Restore" = "اختر النسخة المحفوظة للاستعادة";
+"Multiple saved versions exist on disk. Choose which version to restore; unchosen versions will stay protected on disk until restored or discarded." = "توجد عدة نسخ محفوظة على القرص. اختر النسخة التي تريد استعادتها؛ وستبقى النسخ الأخرى محمية على القرص حتى تتم استعادتها أو تجاهلها.";
+"Restored selected draft. Other saved versions remain protected on disk until resolved or discarded." = "تمت استعادة المسودة المحددة. تبقى النسخ المحفوظة الأخرى محمية على القرص حتى يتم التعامل معها أو تجاهلها.";
+"Up to 10 previous unsaved drafts are kept in memory. The oldest draft includes attached reproduction materials. Save a complete local copy (including its reproduction materials) or discard it before starting a new report." = "يتم الاحتفاظ بما يصل إلى 10 مسودات سابقة غير محفوظة في الذاكرة. تحتوي أقدم مسودة على مواد إعادة إنتاج مرفقة. احفظ نسخة محلية كاملة (بما فيها مواد إعادة الإنتاج) أو تجاهلها قبل بدء بلاغ جديد.";
+"Oldest draft saved." = "تم حفظ أقدم مسودة.";
+"Could not read reproduction materials for the oldest draft. The draft was kept recoverable." = "تعذّرت قراءة مواد إعادة الإنتاج الخاصة بأقدم مسودة. تم الاحتفاظ بالمسودة بحيث تبقى قابلة للاستعادة.";
+"Could not save the oldest draft. Save this snapshot elsewhere or copy it." = "تعذّر حفظ أقدم مسودة. احفظ هذه اللقطة في مكان آخر أو انسخها.";
+"Could not save a report snapshot. Save it elsewhere or copy that exact snapshot." = "تعذّر حفظ لقطة من البلاغ. احفظها في مكان آخر أو انسخ هذه اللقطة تحديداً.";
+"Save Elsewhere…" = "حفظ في مكان آخر…";
+"Copy This Snapshot" = "نسخ هذه اللقطة";

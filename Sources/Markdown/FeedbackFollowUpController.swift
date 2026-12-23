@@ -387,6 +387,7 @@ enum FollowUpOperationKey: Hashable {
     case attachmentDiscard(UUID)
     case commentSyncLimit(UUID)
     case issueOpen(UUID)
+    case githubIssuesListOpen
     case replyOpen(String)
     case manualLink(UUID)
     case conflictResolve(UUID)
@@ -862,11 +863,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         scopedFailures.removeValue(forKey: key)
     }
 
+    func setScopedFailureForTesting(_ failure: FollowUpFailure) {
+        scopedFailures[failure.key] = failure
+    }
+
     func dismissFailure(for key: FollowUpOperationKey) {
         scopedFailures.removeValue(forKey: key)
         clearStatus(for: key)
         if key == .notificationDelivery {
             failedNotificationAttemptByIssue.removeAll()
+        } else if key == .githubIssuesListOpen {
+            failedCopyLinks.removeValue(forKey: Self.githubIssuesListLinkKey)
+            scopedFailures.removeValue(forKey: .copyLink(Self.githubIssuesListLinkKey))
+            clearStatus(for: .copyLink(Self.githubIssuesListLinkKey))
         }
     }
 
@@ -897,6 +906,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             .historyLoad,
             .historySave,
             .replySync,
+            .githubIssuesListOpen,
             .notificationAuthorization,
             .notificationSettings,
             .notificationDelivery,
@@ -1365,7 +1375,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             failedNotificationAttemptByIssue.removeAll()
             clearFailure(for: .notificationDelivery)
             clearStatus(for: .notificationDelivery)
+            // Retire stale automatic reply-sync failures when reply tracking is turned off so a
+            // dead "Check Now" banner button never stays clickable while disabled (H18-18).
+            clearFailure(for: .replySync)
+            clearStatus(for: .replySync)
         }
+    }
+
+    /// True when manual "Check Now" is available (disabled when automatic reply tracking is off, H18-18).
+    var isCheckNowActionEnabled: Bool {
+        followRepliesEnabled
     }
 
     private static let notificationsDeniedMessageKey = "System notifications are disabled. Enable them in System Settings to receive reply alerts."
@@ -2137,9 +2156,21 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 )
                 self.clearFailure(for: opKey)
                 switch outcome {
-                case .localDiscarded, .notFound:
+                case .localDiscarded:
                     self.deletedAttachmentKeys[incidentID] = expectedKey
                     self.setStatusKey("Local attachment draft discarded.", for: opKey)
+                case .notFound:
+                    // Missing local record proves only local absence; never claim local draft
+                    // discarded or erase the warning across rescans (H18-11).
+                    let key = "Local attachment record was already missing. Remote upload status could not be confirmed."
+                    self.setStatusKey(key, for: opKey)
+                    self.recordFailure(
+                        key: opKey,
+                        stage: "attachment-delete",
+                        error: nil,
+                        messageKey: key,
+                        recoveryTitle: "Refresh Attachments"
+                    )
                 case .keyMismatch:
                     // Distinct from absent/read-error without blocking `@MainActor` on extra disk I/O (H9-32).
                     self.setStatusKey("Attachment changed since review. Review the updated attachment before deleting.")
@@ -2202,6 +2233,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         failedCopyLinks.removeValue(forKey: key)
         clearFailure(for: opKey)
         clearStatus(for: opKey)
+        if key == Self.githubIssuesListLinkKey {
+            clearFailure(for: .githubIssuesListOpen)
+            clearStatus(for: .githubIssuesListOpen)
+        }
         if failedCopyLinks.isEmpty {
             clearStatus(for: .copyReplyLink)
         }
@@ -3743,6 +3778,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     private static let rateLimitStatusMessageKey = "GitHub rate limit reached. Checking will resume after %@."
     static let githubIssuesListURL = URL(string: "https://github.com/xykong/flux-markdown/issues")!
+    static let githubIssuesListLinkKey = "github-issues-list"
 
     private static func formattedRateLimitTime(_ date: Date) -> String {
         let formatter = DateFormatter()
@@ -3792,10 +3828,26 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             return
         case .openGitHubIssuesPage:
             let issuesURL = Self.githubIssuesListURL
-            if !openURL(issuesURL) {
-                let copyKey = "github-issues-list"
+            let copyKey = Self.githubIssuesListLinkKey
+            if openURL(issuesURL) {
+                failedCopyLinks.removeValue(forKey: copyKey)
+                clearFailure(for: .copyLink(copyKey))
+                clearFailure(for: .githubIssuesListOpen)
+                clearStatus(for: .githubIssuesListOpen)
+                clearStatus(for: .copyLink(copyKey))
+            } else {
+                let msgKey = "Could not open GitHub in your browser. Copy the link below to open it manually."
                 failedCopyLinks[copyKey] = issuesURL
-                setStatusKey("Could not open GitHub in your browser. Copy the link below to open it manually.", for: .replySync)
+                setStatusKey(msgKey, for: .githubIssuesListOpen)
+                recordFailure(
+                    key: .githubIssuesListOpen,
+                    kind: .browser,
+                    stage: "follow-up-open-issue",
+                    error: nil,
+                    messageKey: msgKey,
+                    recoveryTitle: "Open GitHub Issues",
+                    primaryAction: .openGitHubIssuesPage
+                )
             }
             return
         case .defaultForKey:
@@ -3807,7 +3859,20 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         case .historySave:
             retrySaveAsync()
         case .replySync:
-            refresh(force: true)
+            if effectiveEnabled {
+                refresh(force: true)
+            } else {
+                clearFailure(for: .replySync)
+                setStatusKey("Automatic reply checks are off. Turn on \"Check my submitted Issues for replies\" above to check now.")
+            }
+        case .githubIssuesListOpen:
+            performBannerPrimaryAction(for: FollowUpFailure(
+                key: .githubIssuesListOpen,
+                incident: failure.incident,
+                messageKey: failure.messageKey,
+                recoveryTitle: failure.recoveryTitle,
+                primaryAction: .openGitHubIssuesPage
+            ))
         case .notificationAuthorization:
             askNotifications()
         case .notificationSettings:
@@ -3907,6 +3972,7 @@ private struct FeedbackFollowUpView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Button(ErrorFeedback.text("Check Now")) { controller.refresh(force: true) }
+                            .disabled(!controller.isCheckNowActionEnabled)
                         if controller.historyUnavailable {
                             Button(ErrorFeedback.text("Reload Feedback History")) {
                                 controller.retryLoadHistoryAndMergeAsync()
@@ -3916,6 +3982,12 @@ private struct FeedbackFollowUpView: View {
                                 controller.retrySaveAsync()
                             }
                         }
+                    }
+                    if !controller.isCheckNowActionEnabled {
+                        Text(ErrorFeedback.text("Automatic reply checks are off. Turn on \"Check my submitted Issues for replies\" above to check now."))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     HStack(spacing: 8) {
                         Button(ErrorFeedback.text("Enable System Notifications…")) { controller.askNotifications() }
@@ -3939,6 +4011,40 @@ private struct FeedbackFollowUpView: View {
                         reviewAction: { controller.reviewFailure(failure) },
                         dismissAction: { controller.dismissFailure(for: failure.key) }
                     )
+                }
+                if let failedIssuesListURL = controller.failedCopyLinks[FeedbackFollowUpController.githubIssuesListLinkKey] {
+                    VStack(alignment: .leading, spacing: 4) {
+                        SelectableFollowUpLinkField(text: failedIssuesListURL.absoluteString)
+                            .frame(height: 20)
+                        HStack(spacing: 8) {
+                            Button(ErrorFeedback.text("Copy Link")) {
+                                _ = controller.copyReplyLink(
+                                    failedIssuesListURL,
+                                    forItemID: FeedbackFollowUpController.githubIssuesListLinkKey
+                                )
+                            }
+                            Button(ErrorFeedback.text("Dismiss")) {
+                                controller.dismissFailedCopyLink(forItemID: FeedbackFollowUpController.githubIssuesListLinkKey)
+                            }
+                        }
+                        if let copyFailure = controller.scopedFailures[.copyLink(FeedbackFollowUpController.githubIssuesListLinkKey)] {
+                            FollowUpFailureBannerView(
+                                failure: copyFailure,
+                                primaryAction: {
+                                    _ = controller.copyReplyLink(
+                                        failedIssuesListURL,
+                                        forItemID: FeedbackFollowUpController.githubIssuesListLinkKey
+                                    )
+                                },
+                                reportAction: { controller.reportFailure(copyFailure) },
+                                reviewAction: { controller.reviewFailure(copyFailure) },
+                                dismissAction: { controller.dismissFailedCopyLink(forItemID: FeedbackFollowUpController.githubIssuesListLinkKey) }
+                            )
+                        }
+                    }
+                    .padding(8)
+                    .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                 }
 
                 if controller.isLoadingInitialHistory {
