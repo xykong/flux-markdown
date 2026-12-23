@@ -1166,8 +1166,14 @@ final class Round15HostAppTests: XCTestCase {
         XCTAssertEqual(fail1.incident.kind, .copy)
         XCTAssertEqual(fail1.incident.stage, "follow-up-copy-link")
         XCTAssertEqual(fail2.incident.kind, .copy)
-        XCTAssertFalse(fail1.incident.report.contains("901"))
-        XCTAssertFalse(fail2.incident.report.contains("902"))
+        let report1WithoutID = fail1.incident.report.replacingOccurrences(of: fail1.incident.id.uuidString, with: "")
+        let report2WithoutID = fail2.incident.report.replacingOccurrences(of: fail2.incident.id.uuidString, with: "")
+        XCTAssertFalse(report1WithoutID.contains("issues/901"))
+        XCTAssertFalse(report1WithoutID.contains("issuecomment-111"))
+        XCTAssertFalse(report1WithoutID.contains("github.com"))
+        XCTAssertFalse(report2WithoutID.contains("issues/902"))
+        XCTAssertFalse(report2WithoutID.contains("issuecomment-222"))
+        XCTAssertFalse(report2WithoutID.contains("github.com"))
 
         // Recovering row 1 clears ONLY row 1, keeping row 2's copy incident & fallback link available!
         XCTAssertTrue(ctrl.copyReplyLink(url1, forItemID: "reply-1", writer: { _ in true }))
