@@ -848,10 +848,15 @@ final class UsageTelemetrySettingController: ObservableObject {
         UsageTelemetrySetting.renderedControlState(for: loadState, isUpdating: isUpdating)
     }
 
+    /// Coalesces incoming refresh notifications that arrive while a write or its confirming
+    /// readback is in flight so one final authoritative reread runs before enabling the control (H23-10).
+    private var refreshPendingAfterUpdate = false
+
     func refreshAvailability(completingWrite: Bool = false) {
-        // While a write + confirming readback is already in progress, ignore unrelated background
-        // triggers so no pre-write or overlapping read can clear `isUpdating` prematurely (H22-62).
+        // While a write + confirming readback is already in progress, coalesce background triggers
+        // instead of dropping them so a concurrent change is never left stale (H22-62, H23-10).
         if isUpdating && !completingWrite {
+            refreshPendingAfterUpdate = true
             return
         }
         readSequence &+= 1
@@ -868,6 +873,12 @@ final class UsageTelemetrySettingController: ObservableObject {
                 self.lastAppliedReadSequence = seq
                 if self.confirmingWriteReadSequence == seq {
                     self.confirmingWriteReadSequence = nil
+                    if self.refreshPendingAfterUpdate {
+                        self.refreshPendingAfterUpdate = false
+                        self.loadState = .resolved(state)
+                        self.refreshAvailability(completingWrite: true)
+                        return
+                    }
                     self.isUpdating = false
                 }
                 self.loadState = .resolved(state)
@@ -901,6 +912,7 @@ final class UsageTelemetrySettingController: ObservableObject {
     func applyEnabled(_ newValue: Bool) {
         guard !isUpdating else { return }
         isUpdating = true
+        refreshPendingAfterUpdate = false
         // Invalidate ALL in-flight pre-write reads before starting the write so a late earlier
         // observation can never overwrite the newly persisted choice (H22-62).
         readSequence &+= 1
@@ -915,8 +927,13 @@ final class UsageTelemetrySettingController: ObservableObject {
                     // the switch cannot accept repeated changes against stale UI state (H22-62).
                     self.refreshAvailability(completingWrite: true)
                 } else {
+                    let hadPendingRefresh = self.refreshPendingAfterUpdate
+                    self.refreshPendingAfterUpdate = false
                     self.isUpdating = false
                     self.onRenderedStateChanged?(self.renderedState)
+                    if hadPendingRefresh {
+                        self.refreshAvailability()
+                    }
                     self.presentFailure(newValue) { [weak self] in
                         self?.refreshAvailability()
                     }

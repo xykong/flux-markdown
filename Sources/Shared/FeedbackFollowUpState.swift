@@ -85,6 +85,11 @@ struct FeedbackDiscoveryProgress: Codable, Equatable {
     var lastPageLastIssueUpdatedAt: String? = nil
     var scanGeneration: Int? = nil
     var perPage: Int? = nil
+    /// Deferred pre-throttle boundary check persisted across cooldown so a throttled resumed
+    /// Issue search checkpoints fetched pages without sacrificing drift detection (H23-21).
+    var pendingBoundaryPage: Int? = nil
+    var pendingBoundaryLastIssueNumber: Int? = nil
+    var pendingBoundaryLastIssueUpdatedAt: String? = nil
 
     var effectiveScanGeneration: Int { scanGeneration ?? 1 }
     var effectivePerPage: Int {
@@ -108,6 +113,10 @@ struct FeedbackCommentCursor: Codable, Equatable {
     var scanGeneration: Int? = nil
     var overLimit: Bool? = nil
     var perPage: Int? = nil
+    /// Deferred boundary check persisted across rate-limit cooldown so a throttled resumed
+    /// comment scan verifies `pendingBoundaryCheckPage` before trusting tentative progress (H23-20).
+    var pendingBoundaryCheckPage: Int? = nil
+    var pendingBoundaryCheckExpectedID: Int64? = nil
 
     var effectiveScanGeneration: Int { scanGeneration ?? 1 }
     var isOverLimit: Bool { overLimit ?? false }

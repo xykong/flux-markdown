@@ -302,11 +302,14 @@ final class Round22HostAppTests: XCTestCase {
         XCTAssertFalse(winSeed1.windowShouldClose(winSeed1.window!))
         XCTAssertTrue(waitUntil { winSeed1.isClosedForTesting })
 
-        // Stash v1 outside spillDir, spill v2 cleanly into primary, then move v1 back as secondary to seed a 2-file conflict!
-        let primaryURL = spillDir.appendingPathComponent("\(inc.id.uuidString).json")
+        // Stash v1 outside spillDir, spill v2 cleanly, then move v1 back as secondary to seed a 2-file conflict!
+        let seededV1URL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(inc.id.uuidString) && $0.pathExtension == "json" })
+        )
         let secondaryURL = spillDir.appendingPathComponent("\(inc.id.uuidString).new-draft.json")
         let stashURL = dir.appendingPathComponent("v1-stash.json")
-        try FileManager.default.moveItem(at: primaryURL, to: stashURL)
+        try FileManager.default.moveItem(at: seededV1URL, to: stashURL)
         FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
 
         let winSeed2 = FeedbackMaterialWindow(draft)
@@ -314,6 +317,10 @@ final class Round22HostAppTests: XCTestCase {
         winSeed2.setEditorTextForTesting(textV2)
         XCTAssertFalse(winSeed2.windowShouldClose(winSeed2.window!))
         XCTAssertTrue(waitUntil { winSeed2.isClosedForTesting })
+        let primaryURL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(inc.id.uuidString) && $0.pathExtension == "json" })
+        )
         try FileManager.default.moveItem(at: stashURL, to: secondaryURL)
         FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
         XCTAssertTrue(FileManager.default.fileExists(atPath: primaryURL.path))
@@ -371,9 +378,12 @@ final class Round22HostAppTests: XCTestCase {
         winSeed.setEditorTextForTesting(originalSecondaryText)
         XCTAssertFalse(winSeed.windowShouldClose(winSeed.window!))
         XCTAssertTrue(waitUntil { winSeed.isClosedForTesting })
-        let primaryURL = spillDir.appendingPathComponent("\(inc.id.uuidString).json")
+        let seededPrimaryURL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(inc.id.uuidString) && $0.pathExtension == "json" })
+        )
         let secondaryURL = spillDir.appendingPathComponent("\(inc.id.uuidString).new-draft.json")
-        try FileManager.default.moveItem(at: primaryURL, to: secondaryURL)
+        try FileManager.default.moveItem(at: seededPrimaryURL, to: secondaryURL)
         let originalSecondaryBytes = try Data(contentsOf: secondaryURL)
 
         // Fail ONLY the first directory enumeration transiently, then let subsequent listings succeed!

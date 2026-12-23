@@ -132,10 +132,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Contextual failure record captured at the exact moment clipboard copy or browser launch
-    /// fails in FeedbackView, preserving the frozen report & incident across later edits or draft switches (H22-45).
+    /// fails in FeedbackView, scoped to the originating report and revision so discarded or
+    /// redacted reports never expose stale links or save the wrong draft (H22-45, H23-17).
     struct OperationActionFailure: Identifiable {
         let id = UUID()
         let originIncidentID: UUID
+        let originNotesRevision: UInt64
+        let originDiagnosticsRevision: UInt64
+        let originDiagnosticsContentRevision: UInt64
         let kind: FailureKind
         let stage: String
         let messageKey: String
@@ -171,6 +175,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             if !isRestoringOrResetting && oldValue != includeDiagnostics {
                 diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
                 explicitDiagnosticsChoice = true
+                retireStaleBrowserActionFailureIfNeeded()
                 notifyOpenMaterialsWindow()
             }
         }
@@ -181,6 +186,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             // H22-37: Compare exact UTF-8 bytes so NFC/NFD edits advance revision cleanly.
             if !isRestoringOrResetting && !oldValue.utf8.elementsEqual(notes.utf8) {
                 notesEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
+                retireStaleBrowserActionFailureIfNeeded()
                 notifyOpenMaterialsWindow()
             }
         }
@@ -193,6 +199,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     userEditedDiagnostics = true
                     userDiagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
                     diagnosticsContentRevision = userDiagnosticsEditRevision
+                    retireStaleBrowserActionFailureIfNeeded()
                     notifyOpenMaterialsWindow()
                 }
             }
@@ -545,6 +552,116 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         operationActionFailure = nil
     }
 
+    /// Returns the active report's scoped `operationActionFailure` ONLY when it belongs to the
+    /// currently visible report so switching drafts or discarding report A never exposes A's
+    /// banner or prefilled GitHub link on report B (H23-17).
+    var visibleOperationActionFailure: OperationActionFailure? {
+        guard let failure = operationActionFailure,
+              failure.originIncidentID == trackingIncident.id else {
+            return nil
+        }
+        return failure
+    }
+
+    /// Retires a `.browser` action failure whenever the active draft's notes or diagnostic content/
+    /// inclusion changes so Copy Link can never place redacted notes or diagnostics on the clipboard (H23-17).
+    private func retireStaleBrowserActionFailureIfNeeded() {
+        if operationActionFailure?.kind == .browser {
+            operationActionFailure = nil
+        }
+    }
+
+    /// Copies the prefilled GitHub URL from the active `.browser` failure banner ONLY if the
+    /// failure still belongs to the active report and revision, visibly reporting clipboard failure (H23-17).
+    @discardableResult
+    func copyOperationActionFailureLink(
+        using writer: (String) -> Bool = { SafePasteboard.write($0) }
+    ) -> Bool {
+        guard let failure = visibleOperationActionFailure,
+              failure.kind == .browser,
+              let url = failure.fallbackURL,
+              failure.originNotesRevision == notesEditRevision,
+              failure.originDiagnosticsRevision == diagnosticsEditRevision,
+              failure.originDiagnosticsContentRevision == diagnosticsContentRevision else {
+            return false
+        }
+        if writer(url.absoluteString) {
+            setManagedStatusKey("Report copied.")
+            return true
+        } else {
+            setManagedStatusKey("Could not copy the report. Select the text or save it instead.")
+            return false
+        }
+    }
+
+    /// Saves the exact frozen snapshot captured by `operationActionFailure` (rather than live
+    /// `fullReport`) so a copy-failure recovery save always writes the captured snapshot bytes (H23-17).
+    func saveOperationActionFailureSnapshot(
+        to url: URL,
+        writer: @escaping (String, URL) throws -> Void = { content, dest in
+            try content.write(to: dest, atomically: true, encoding: .utf8)
+        },
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        guard let failure = visibleOperationActionFailure else {
+            completion?(false)
+            return
+        }
+        let snapshot = failure.frozenReportSnapshot
+        let capturedFailureID = failure.id
+        let capturedIncidentID = failure.originIncidentID
+        let capturedNotesRev = failure.originNotesRevision
+        let capturedDiagRev = failure.originDiagnosticsRevision
+        let capturedDiagContentRev = failure.originDiagnosticsContentRevision
+        let defaultFilename = url.lastPathComponent.isEmpty ? "FluxMarkdown-report.md" : url.lastPathComponent
+        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, releaseQueue in
+            if isSuperseded() {
+                releaseQueue(.superseded)
+                Task { @MainActor in completion?(false) }
+                return
+            }
+            let writeError: Error?
+            do {
+                try writer(snapshot, url)
+                writeError = nil
+            } catch {
+                writeError = error
+            }
+            let ok = (writeError == nil)
+            releaseQueue(ok ? .succeeded : .failed)
+            Task { @MainActor [weak self] in
+                guard let self else { completion?(ok); return }
+                if ok {
+                    if self.operationActionFailure?.id == capturedFailureID {
+                        self.operationActionFailure = nil
+                    }
+                    if self.trackingIncident.id == capturedIncidentID {
+                        self.setManagedStatusKey("Report saved.")
+                    }
+                } else {
+                    self.appendFailedReportSave(FailedReportSave(
+                        id: UUID(),
+                        originIncidentID: capturedIncidentID,
+                        originNotesRevision: capturedNotesRev,
+                        originDiagnosticsRevision: capturedDiagRev,
+                        originDiagnosticsContentRevision: capturedDiagContentRev,
+                        originSaveRequestID: 0,
+                        snapshot: snapshot,
+                        defaultFilename: defaultFilename,
+                        isArchivedOldestDraft: false,
+                        needsMaterialReassembly: false,
+                        lastRetryErrorKey: nil,
+                        error: writeError
+                    ))
+                    if self.trackingIncident.id == capturedIncidentID {
+                        self.setManagedStatusKey("Could not save the report. You can copy it instead.")
+                    }
+                }
+                completion?(ok)
+            }
+        }
+    }
+
     private func cleanupSpilledSnapshotFile(for entry: FailedReportSave) {
         guard let url = entry.spilledSnapshotURL else { return }
         try? FileManager.default.removeItem(at: url)
@@ -589,13 +706,21 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     private func readSnapshotPayload(for entry: FailedReportSave) -> String? {
         if let spillURL = entry.spilledSnapshotURL {
             do {
+                // H23-18: Support reading back any snapshot size the app itself spilled (even >32 MiB)
+                // AND verify exact byte length and SHA-256 digest before accepting as the exact snapshot!
+                let maxAllowedBytes = max(32 * 1024 * 1024, entry.snapshotByteSize)
                 let data: Data
                 if let reader = Self.failedSaveSpillReaderForTesting {
                     data = try reader(spillURL)
                 } else {
-                    data = try BoundedFileReader.read(spillURL, maxBytes: 32 * 1024 * 1024, rejectSymlink: true)
+                    data = try BoundedFileReader.read(spillURL, maxBytes: maxAllowedBytes, rejectSymlink: true)
                 }
-                return String(data: data, encoding: .utf8)
+                guard data.count == entry.snapshotByteSize,
+                      FeedbackAttachmentClient.digest(data) == entry.snapshotDigestSHA256,
+                      let text = String(data: data, encoding: .utf8) else {
+                    return nil
+                }
+                return text
             } catch {
                 return nil
             }
@@ -690,8 +815,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         latestCopyRequestID &+= 1
         let capturedCopyReqID = latestCopyRequestID
         guard let baseBody = readSnapshotPayload(for: entry) else {
+            // H23-18: Never give circular "save it instead" advice when local spill reading itself failed.
             mutateFailedReportSave(id) { item in
-                item.lastRetryErrorKey = "Could not copy the report. Select the text or save it instead."
+                item.lastRetryErrorKey = "Could not read the saved report snapshot from local storage."
             }
             completion?(false)
             return false
@@ -779,8 +905,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             return
         }
         guard let baseSnapshot = readSnapshotPayload(for: entry) else {
+            // H23-18: Never give circular "copy it instead" advice when local spill reading itself failed.
             mutateFailedReportSave(id) { item in
-                item.lastRetryErrorKey = "Could not save the report. You can copy it instead."
+                item.lastRetryErrorKey = "Could not read the saved report snapshot from local storage."
             }
             completion?(false)
             return
@@ -1160,6 +1287,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             failureDraft.includeDiagnostics = true
             operationActionFailure = OperationActionFailure(
                 originIncidentID: trackingIncident.id,
+                originNotesRevision: notesEditRevision,
+                originDiagnosticsRevision: diagnosticsEditRevision,
+                originDiagnosticsContentRevision: diagnosticsContentRevision,
                 kind: .copy,
                 stage: "report-copy",
                 messageKey: "Could not copy the report. Select the text or save it instead.",
@@ -1205,6 +1335,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             failureDraft.includeDiagnostics = true
             operationActionFailure = OperationActionFailure(
                 originIncidentID: trackingIncident.id,
+                originNotesRevision: notesEditRevision,
+                originDiagnosticsRevision: diagnosticsEditRevision,
+                originDiagnosticsContentRevision: diagnosticsContentRevision,
                 kind: .browser,
                 stage: "report-browser",
                 messageKey: "Could not open the browser. Copy the report or save it and try again.",
@@ -1337,6 +1470,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         lastGeneratedDiagnostics = ""
         setManagedStatusKey(nil)
         discardFailuresByIncidentID.removeValue(forKey: oldID)
+        // H23-17: Clear scoped copy/browser recovery banner on reset/discard/new report so a
+        // discarded report's prefilled GitHub URL or snapshot never survives onto another report!
+        operationActionFailure = nil
         hasInitializedDiagnostics = false
         userEditedDiagnostics = false
         notesEditRevision = 0
@@ -1722,6 +1858,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         if let scopedFailure = discardFailuresByIncidentID[target.id] {
             includeDiscardFailureDiagnostics = scopedFailure.failureDraft.includeDiagnostics
         }
+        // H23-17: Clear stale copy/browser recovery banner from the outgoing draft when restoring another draft!
+        if operationActionFailure?.originIncidentID != target.id {
+            operationActionFailure = nil
+        }
         setManagedStatusKey("Previous draft restored.")
         isApplyingGeneratedDiagnostics = false
         isRestoringOrResetting = false
@@ -2012,7 +2152,7 @@ struct FeedbackView: View {
                         }
                         .controlSize(.small)
                     }
-                    if let actionFailure = draft.operationActionFailure {
+                    if let actionFailure = draft.visibleOperationActionFailure {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(feedbackText(actionFailure.messageKey))
                                 .font(.caption)
@@ -2025,18 +2165,24 @@ struct FeedbackView: View {
                             Toggle(
                                 ErrorFeedback.text("Include diagnostics"),
                                 isOn: Binding(
-                                    get: { draft.operationActionFailure?.includeDiagnostics ?? true },
+                                    get: { draft.visibleOperationActionFailure?.includeDiagnostics ?? true },
                                     set: { draft.operationActionFailure?.includeDiagnostics = $0 }
                                 )
                             )
                             .font(.caption)
                             HStack(spacing: 8) {
-                                if actionFailure.kind == .browser, let url = actionFailure.fallbackURL {
+                                if actionFailure.kind == .browser, actionFailure.fallbackURL != nil {
                                     Button(feedbackText("Copy Link")) {
-                                        _ = SafePasteboard.write(url.absoluteString)
+                                        _ = draft.copyOperationActionFailureLink()
                                     }
                                 } else {
-                                    Button(feedbackText("Save Report…"), action: save)
+                                    Button(feedbackText("Save Report…")) {
+                                        let panel = NSSavePanel()
+                                        panel.nameFieldStringValue = "FluxMarkdown-report.md"
+                                        panel.allowedFileTypes = ["md"]
+                                        guard panel.runModal() == .OK, let url = panel.url else { return }
+                                        draft.saveOperationActionFailureSnapshot(to: url)
+                                    }
                                 }
                                 Button(ErrorFeedback.text("Report This Problem")) {
                                     draft.reportOperationActionFailure(review: false)

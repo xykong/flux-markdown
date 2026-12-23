@@ -826,8 +826,12 @@ enum QuickLookRegistration {
     /// Test override for the monotonic lock acquisition budget in seconds (defaults to 15s) (H17-10).
     static var lockAcquireTimeoutForTesting: TimeInterval? = nil
 
-    /// Maximum permitted serialized Quick Look repair ledger size in bytes (H22-27).
+    /// Maximum permitted serialized Quick Look repair ledger size in bytes (H22-27, H23-16).
     static let maxLedgerBytes = 256 * 1024
+
+    /// Bounded upper cap used ONLY when recovering a valid schema v2 ledger already produced above
+    /// `maxLedgerBytes` by an earlier version; garbage/corrupted oversized files still fail closed (H23-16).
+    private static let maxLegacyOversizedLedgerRecoveryBytes = 2 * 1024 * 1024
 
     /// Default monotonic wall-clock deadline for bounded ledger reads (H22-27).
     static let defaultLedgerReadTimeoutSeconds: TimeInterval = 5.0
@@ -848,7 +852,7 @@ enum QuickLookRegistration {
     /// `maxLedgerBytes` and bounded by a monotonic wall-clock deadline, distinguishing missing
     /// (`ENOENT`) from symlinks, oversized files, stalled reads, or I/O errors without allocating
     /// unbounded memory or mutating the file (H22-27).
-    internal static func readBoundedLedgerFile(at url: URL) -> LedgerReadResult {
+    private static func readBoundedLedgerFile(at url: URL, maxBytes: Int) -> LedgerReadResult {
         let budget = max(0.02, ledgerReadTimeoutForTesting ?? defaultLedgerReadTimeoutSeconds)
         let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ UInt64(budget * 1_000_000_000.0)
         let customReader = ledgerFileReaderForTesting
@@ -859,9 +863,9 @@ enum QuickLookRegistration {
         DispatchQueue.global(qos: .utility).async {
             let value: LedgerReadResult
             if let customReader {
-                value = customReader(url, maxLedgerBytes)
+                value = customReader(url, maxBytes)
             } else {
-                value = performBoundedRegularFileRead(at: url, maxBytes: maxLedgerBytes, deadlineUptimeNs: deadlineNs)
+                value = performBoundedRegularFileRead(at: url, maxBytes: maxBytes, deadlineUptimeNs: deadlineNs)
             }
             resultLock.lock()
             outcome = value
@@ -875,6 +879,10 @@ enum QuickLookRegistration {
         let finalOutcome = outcome
         resultLock.unlock()
         return finalOutcome
+    }
+
+    internal static func readBoundedLedgerFile(at url: URL) -> LedgerReadResult {
+        readBoundedLedgerFile(at: url, maxBytes: maxLedgerBytes)
     }
 
     private static func performBoundedRegularFileRead(
@@ -1321,8 +1329,8 @@ enum QuickLookRegistration {
         case unreadable
     }
 
-    private static func readTransactionIDStatus(at ledgerURL: URL) -> TransactionIDReadStatus {
-        switch readBoundedLedgerFile(at: ledgerURL) {
+    private static func readTransactionIDStatus(at ledgerURL: URL, maxBytes: Int = maxLedgerBytes) -> TransactionIDReadStatus {
+        switch readBoundedLedgerFile(at: ledgerURL, maxBytes: maxBytes) {
         case .missing:
             return .absent
         case .unreadable:
@@ -1482,11 +1490,24 @@ enum QuickLookRegistration {
         transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
     ) -> Bool {
         let rawData: Data
+        var recoveredLegacyOversized = false
         switch readBoundedLedgerFile(at: targetURL) {
         case .missing:
             return true
         case .unreadable:
-            return false
+            // H23-16: Allow bounded recovery ONLY of a valid schemaVersion == 2 ledger already
+            // produced above `maxLedgerBytes` by an earlier version; keep corrupt/unparseable
+            // oversized files (and custom test readers) strictly failing closed (H22-27).
+            guard ledgerFileReaderForTesting == nil,
+                  case .data(let legacyData) = readBoundedLedgerFile(at: targetURL, maxBytes: maxLegacyOversizedLedgerRecoveryBytes),
+                  let legacyJSON = try? JSONSerialization.jsonObject(with: legacyData) as? [String: Any],
+                  strictInt(legacyJSON["schemaVersion"]) == 2,
+                  let legacyTxID = legacyJSON["transactionID"] as? String, !legacyTxID.isEmpty,
+                  ((legacyJSON["transactionState"] as? String) == "committed" || validateCompleteActiveV2Ledger(legacyJSON)) else {
+                return false
+            }
+            rawData = legacyData
+            recoveredLegacyOversized = true
         case .data(let data):
             rawData = data
         }
@@ -1818,7 +1839,10 @@ enum QuickLookRegistration {
                     return .unreadable
                 }
             }
-            return readTransactionIDStatus(at: targetURL)
+            return readTransactionIDStatus(
+                at: targetURL,
+                maxBytes: recoveredLegacyOversized ? maxLegacyOversizedLedgerRecoveryBytes : maxLedgerBytes
+            )
         }
         if allReconciled {
             if let expectedTxID {
@@ -2153,36 +2177,59 @@ enum QuickLookRegistration {
             if !dict.isEmpty { serializedPreEditorRoles[uti] = dict }
         }
 
-        func writeUnifiedChangeLedger() -> Bool {
-            guard let effectiveLedgerPath, !effectiveLedgerPath.isEmpty else { return true }
-            let targetURL = URL(fileURLWithPath: effectiveLedgerPath)
+        func serializedUnifiedChangeLedgerData(
+            txState: String = transactionState,
+            orderWritten: Bool = ledgerOrderWritten,
+            orderIntent: Bool = ledgerOrderIntent,
+            orderObservedComplete: Bool = ledgerOrderObservedComplete,
+            flagWritten: Bool = ledgerFlagWritten,
+            flagIntent: Bool = ledgerFlagIntent,
+            flagObservedComplete: Bool = ledgerFlagObservedComplete,
+            priorOrder: [String]? = ledgerPriorOrder,
+            targetOrder: [String] = ledgerTargetOrder,
+            priorFlag: Bool? = ledgerPriorFlag,
+            pluginElectionWritten: Bool = ledgerPluginElectionWritten,
+            rollbackState: String = pluginElectionRollbackState
+        ) -> Data? {
             var payload: [String: Any] = [
                 "schemaVersion": 2,
                 "transactionID": transactionID,
-                "transactionState": transactionState,
+                "transactionState": txState,
                 "expectedExtensionPath": extensionURL.path,
                 "editorsRestored": ledgerEditorsRestored,
                 "preEditors": effectiveLedgerEditors,
-                "hasPreDisplayOrder": ledgerPriorOrder != nil,
-                "hasPreUserHasOrdered": ledgerPriorFlag != nil,
-                "wroteDisplayOrder": ledgerOrderWritten,
-                "displayOrderIntent": ledgerOrderIntent,
-                "displayOrderObservedComplete": ledgerOrderObservedComplete,
-                "wroteUserHasOrdered": ledgerFlagWritten,
-                "userHasOrderedIntent": ledgerFlagIntent,
-                "userHasOrderedObservedComplete": ledgerFlagObservedComplete,
+                "hasPreDisplayOrder": priorOrder != nil,
+                "hasPreUserHasOrdered": priorFlag != nil,
+                "wroteDisplayOrder": orderWritten,
+                "displayOrderIntent": orderIntent,
+                "displayOrderObservedComplete": orderObservedComplete,
+                "wroteUserHasOrdered": flagWritten,
+                "userHasOrderedIntent": flagIntent,
+                "userHasOrderedObservedComplete": flagObservedComplete,
                 "priorPluginElection": priorPluginElection,
-                "wrotePluginElection": ledgerPluginElectionWritten,
-                "pluginElectionRollbackState": pluginElectionRollbackState,
+                "wrotePluginElection": pluginElectionWritten,
+                "pluginElectionRollbackState": rollbackState,
             ]
             if !serializedPreEditorRoles.isEmpty {
                 payload["preEditorRoles"] = serializedPreEditorRoles
             }
-            if let ledgerPriorOrder { payload["preDisplayOrder"] = ledgerPriorOrder }
-            if let ledgerPriorFlag { payload["preUserHasOrdered"] = ledgerPriorFlag }
-            if ledgerOrderWritten || ledgerOrderIntent { payload["writtenDisplayOrder"] = ledgerTargetOrder }
-            if ledgerFlagWritten || ledgerFlagIntent { payload["writtenUserHasOrdered"] = true }
-            guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else {
+            if let priorOrder { payload["preDisplayOrder"] = priorOrder }
+            if let priorFlag { payload["preUserHasOrdered"] = priorFlag }
+            if orderWritten || orderIntent { payload["writtenDisplayOrder"] = targetOrder }
+            if flagWritten || flagIntent { payload["writtenUserHasOrdered"] = true }
+            guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
+                  data.count <= Self.maxLedgerBytes else {
+                return nil
+            }
+            return data
+        }
+
+        func writeUnifiedChangeLedger() -> Bool {
+            guard let effectiveLedgerPath, !effectiveLedgerPath.isEmpty else { return true }
+            let targetURL = URL(fileURLWithPath: effectiveLedgerPath)
+            // H23-16: Enforce `maxLedgerBytes` BEFORE writing or replacing the last readable
+            // record so repair can never publish an unreadable oversized ledger!
+            guard let data = serializedUnifiedChangeLedgerData() else {
                 return false
             }
             if ownsDefaultGUILedger {
@@ -2229,10 +2276,12 @@ enum QuickLookRegistration {
             computeUnifiedRoleTargets(for: type, targets: targets)
         }
 
-        func performConditionalAllRestore(_ targets: [String: String]) -> [String] {
-            for type in types {
-                let targetAll = explicitSelfTypes.contains(type) ? appIdentifier : (targets[type] ?? preRegisterBaseline[type])
-                effectiveVerificationRoles[type] = EditorRoleHandlers(all: targetAll, viewer: nil, editor: nil)
+        func performConditionalAllRestore(_ targets: [String: String], subsetOnly: Bool = false) -> [String] {
+            if !subsetOnly {
+                for type in types {
+                    let targetAll = explicitSelfTypes.contains(type) ? appIdentifier : (targets[type] ?? preRegisterBaseline[type])
+                    effectiveVerificationRoles[type] = EditorRoleHandlers(all: targetAll, viewer: nil, editor: nil)
+                }
             }
             guard !targets.isEmpty else { return [] }
             if let restore {
@@ -2253,18 +2302,26 @@ enum QuickLookRegistration {
             )
         }
 
-        func performRoleAwareRestore(targets: [String: String]) -> [String] {
+        func performRoleAwareRestore(targets: [String: String], subsetOnly: Bool = false) -> [String] {
             guard let roleHandlersProvider else {
-                return performConditionalAllRestore(targets)
+                return performConditionalAllRestore(targets, subsetOnly: subsetOnly)
             }
+            let targetTypes = subsetOnly ? types.filter { targets[$0] != nil } : types
             guard let setRoleHandlerProvider else {
                 // Without an injected role setter (e.g. unit tests mocking `roleHandlersProvider`),
                 // NEVER call the real system LaunchServices setter; only restore `.all` when no
                 // distinct roles would be clobbered, otherwise let verification report unconfirmed.
                 var errors: [String] = []
-                for type in types {
-                    let effective = resolvedRoleTargets(for: type, targets: targets)
-                    effectiveVerificationRoles[type] = effective
+                for type in targetTypes {
+                    let effective: EditorRoleHandlers
+                    if subsetOnly, let frozen = effectiveVerificationRoles[type] {
+                        effective = frozen
+                    } else {
+                        effective = resolvedRoleTargets(for: type, targets: targets)
+                        if !subsetOnly {
+                            effectiveVerificationRoles[type] = effective
+                        }
+                    }
                     let targetAll = effective.all
                     let targetViewer = effective.viewer
                     let targetEditor = effective.editor
@@ -2290,9 +2347,16 @@ enum QuickLookRegistration {
                 return errors
             }
             var errors: [String] = []
-            for type in types {
-                let effective = resolvedRoleTargets(for: type, targets: targets)
-                effectiveVerificationRoles[type] = effective
+            for type in targetTypes {
+                let effective: EditorRoleHandlers
+                if subsetOnly, let frozen = effectiveVerificationRoles[type] {
+                    effective = frozen
+                } else {
+                    effective = resolvedRoleTargets(for: type, targets: targets)
+                    if !subsetOnly {
+                        effectiveVerificationRoles[type] = effective
+                    }
+                }
                 errors += restoreSingleUTIRoles(
                     uti: type,
                     targetAll: effective.all,
@@ -2455,10 +2519,90 @@ enum QuickLookRegistration {
             }
         }
 
+        // H23-14: Hoist verified, ownership-checked preference rollback helpers above preference
+        // writes so late post-registration editor failures also reverse `displayOrder` and
+        // `userHasOrdered` immediately while preserving any intervening user edits!
+        let preferences = "com.apple.preferences.extensions.QuickLook"
+
+        func rollbackDisplayOrderIfStillWritten() -> String? {
+            guard ledgerOrderWritten || ledgerOrderIntent else { return nil }
+            let live = orderSnapshotProvider().displayOrder
+            switch live {
+            case .unreadable:
+                return "preview-order-readback-failed"
+            case .valid(let current) where current == ledgerTargetOrder:
+                let rb: RegistrationCommandResult
+                if let prior = ledgerPriorOrder {
+                    rb = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array"] + prior)
+                } else {
+                    rb = runner("/usr/bin/defaults", ["delete", preferences, "displayOrder"])
+                }
+                guard rb.status == 0 else {
+                    return "preview-order-rollback:\(rb.status)"
+                }
+                let verified = orderSnapshotProvider().displayOrder
+                let expected: SavedOrderState = ledgerPriorOrder.map { .valid($0) } ?? .absent
+                guard verified == expected else { return "preview-order-readback-failed" }
+                // Atomically retire `wroteDisplayOrder` after verified rollback so the installer
+                // never rolls back displayOrder a second time over a later user change (H10-26).
+                ledgerOrderWritten = false
+                ledgerOrderIntent = false
+                ledgerOrderObservedComplete = false
+                return writeUnifiedChangeLedger() ? nil : "preview-order-ledger-failed"
+            default:
+                // Key was never written or already changed by user: retire our write intent cleanly (H10-26).
+                if ledgerOrderWritten || ledgerOrderIntent {
+                    ledgerOrderWritten = false
+                    ledgerOrderIntent = false
+                    ledgerOrderObservedComplete = false
+                    if !writeUnifiedChangeLedger() { return "preview-order-ledger-failed" }
+                }
+                return nil
+            }
+        }
+
+        func rollbackUserHasOrderedIfStillWritten() -> String? {
+            guard ledgerFlagWritten || ledgerFlagIntent else { return nil }
+            let live = orderSnapshotProvider().userHasOrdered
+            switch live {
+            case .unreadable:
+                return "preview-order-readback-failed"
+            case .valid(true):
+                if ledgerPriorFlag == true {
+                    ledgerFlagWritten = false
+                    ledgerFlagIntent = false
+                    ledgerFlagObservedComplete = false
+                    return writeUnifiedChangeLedger() ? nil : "preview-order-ledger-failed"
+                }
+                let rb: RegistrationCommandResult
+                if let prior = ledgerPriorFlag {
+                    rb = runner("/usr/bin/defaults", ["write", preferences, "userHasOrdered", "-bool", prior ? "true" : "false"])
+                } else {
+                    rb = runner("/usr/bin/defaults", ["delete", preferences, "userHasOrdered"])
+                }
+                guard rb.status == 0 else {
+                    return "preview-order-rollback:\(rb.status)"
+                }
+                let verified = orderSnapshotProvider().userHasOrdered
+                let expected: SavedBoolState = ledgerPriorFlag.map { .valid($0) } ?? .absent
+                guard verified == expected else { return "preview-order-readback-failed" }
+                // Atomically retire `wroteUserHasOrdered` after verified rollback so the installer
+                // never rolls back a subsequent user choice to set userHasOrdered=true (H10-26).
+                ledgerFlagWritten = false
+                ledgerFlagIntent = false
+                ledgerFlagObservedComplete = false
+                return writeUnifiedChangeLedger() ? nil : "preview-order-ledger-failed"
+            default:
+                ledgerFlagWritten = false
+                ledgerFlagIntent = false
+                ledgerFlagObservedComplete = false
+                return writeUnifiedChangeLedger() ? nil : "preview-order-ledger-failed"
+            }
+        }
+
         if result.errors.isEmpty {
             // Re-read LIVE Quick Look preferences right before writing so concurrent user edits
             // made during codesign/lsregister/pluginkit are preserved (H6-02, H6-03).
-            let preferences = "com.apple.preferences.extensions.QuickLook"
             let beforeOrder = orderSnapshotProvider().displayOrder
             switch beforeOrder {
             case .unreadable:
@@ -2468,90 +2612,38 @@ enum QuickLookRegistration {
                     if case .valid(let items) = beforeOrder { return items }
                     return nil
                 }()
-                ledgerPriorOrder = priorOrder
                 // Freeze `priorFlag` ONLY immediately before writing `userHasOrdered` so concurrent
                 // updates made during the `displayOrder` write are never overwritten on rollback (B9-22).
                 var priorFlag: Bool? = nil
                 let targetOrder = [identifier] + (priorOrder ?? []).filter { $0 != identifier }
+                // H23-16: Preflight worst-case serialized ledger size (including both `priorOrder`
+                // and `targetOrder` + `userHasOrdered` + terminal committed state) BEFORE mutating
+                // Quick Look preferences or replacing the last readable baseline ledger on disk!
+                if let effectiveLedgerPath, !effectiveLedgerPath.isEmpty {
+                    let worstCaseFits = serializedUnifiedChangeLedgerData(
+                        txState: "committed",
+                        orderWritten: true,
+                        orderIntent: true,
+                        orderObservedComplete: true,
+                        flagWritten: true,
+                        flagIntent: true,
+                        flagObservedComplete: true,
+                        priorOrder: priorOrder,
+                        targetOrder: targetOrder,
+                        priorFlag: false,
+                        pluginElectionWritten: ledgerPluginElectionWritten,
+                        rollbackState: "retired-ledger-failed"
+                    ) != nil
+                    guard worstCaseFits else {
+                        result.errors.append("preview-order-ledger-failed")
+                        break
+                    }
+                }
+                ledgerPriorOrder = priorOrder
                 ledgerTargetOrder = targetOrder
                 func writeChangeLedger() -> Bool {
                     ledgerPriorFlag = priorFlag
                     return writeUnifiedChangeLedger()
-                }
-
-                func rollbackDisplayOrderIfStillWritten() -> String? {
-                    let live = orderSnapshotProvider().displayOrder
-                    switch live {
-                    case .unreadable:
-                        return "preview-order-readback-failed"
-                    case .valid(let current) where current == targetOrder:
-                        let rb: RegistrationCommandResult
-                        if let prior = priorOrder {
-                            rb = runner("/usr/bin/defaults", ["write", preferences, "displayOrder", "-array"] + prior)
-                        } else {
-                            rb = runner("/usr/bin/defaults", ["delete", preferences, "displayOrder"])
-                        }
-                        guard rb.status == 0 else {
-                            return "preview-order-rollback:\(rb.status)"
-                        }
-                        let verified = orderSnapshotProvider().displayOrder
-                        let expected: SavedOrderState = priorOrder.map { .valid($0) } ?? .absent
-                        guard verified == expected else { return "preview-order-readback-failed" }
-                        // Atomically retire `wroteDisplayOrder` after verified rollback so the installer
-                        // never rolls back displayOrder a second time over a later user change (H10-26).
-                        ledgerOrderWritten = false
-                        ledgerOrderIntent = false
-                        ledgerOrderObservedComplete = false
-                        return writeChangeLedger() ? nil : "preview-order-ledger-failed"
-                    default:
-                        // Key was never written or already changed by user: retire our write intent cleanly (H10-26).
-                        if ledgerOrderWritten || ledgerOrderIntent {
-                            ledgerOrderWritten = false
-                            ledgerOrderIntent = false
-                            ledgerOrderObservedComplete = false
-                            if !writeChangeLedger() { return "preview-order-ledger-failed" }
-                        }
-                        return nil
-                    }
-                }
-
-                func rollbackUserHasOrderedIfStillWritten() -> String? {
-                    guard ledgerFlagWritten || ledgerFlagIntent else { return nil }
-                    let live = orderSnapshotProvider().userHasOrdered
-                    switch live {
-                    case .unreadable:
-                        return "preview-order-readback-failed"
-                    case .valid(true):
-                        if priorFlag == true {
-                            ledgerFlagWritten = false
-                            ledgerFlagIntent = false
-                            ledgerFlagObservedComplete = false
-                            return writeChangeLedger() ? nil : "preview-order-ledger-failed"
-                        }
-                        let rb: RegistrationCommandResult
-                        if let prior = priorFlag {
-                            rb = runner("/usr/bin/defaults", ["write", preferences, "userHasOrdered", "-bool", prior ? "true" : "false"])
-                        } else {
-                            rb = runner("/usr/bin/defaults", ["delete", preferences, "userHasOrdered"])
-                        }
-                        guard rb.status == 0 else {
-                            return "preview-order-rollback:\(rb.status)"
-                        }
-                        let verified = orderSnapshotProvider().userHasOrdered
-                        let expected: SavedBoolState = priorFlag.map { .valid($0) } ?? .absent
-                        guard verified == expected else { return "preview-order-readback-failed" }
-                        // Atomically retire `wroteUserHasOrdered` after verified rollback so the installer
-                        // never rolls back a subsequent user choice to set userHasOrdered=true (H10-26).
-                        ledgerFlagWritten = false
-                        ledgerFlagIntent = false
-                        ledgerFlagObservedComplete = false
-                        return writeChangeLedger() ? nil : "preview-order-ledger-failed"
-                    default:
-                        ledgerFlagWritten = false
-                        ledgerFlagIntent = false
-                        ledgerFlagObservedComplete = false
-                        return writeChangeLedger() ? nil : "preview-order-ledger-failed"
-                    }
                 }
 
                 ledgerOrderWritten = true
@@ -2562,6 +2654,8 @@ enum QuickLookRegistration {
                     // ledger rewrites (e.g. election rollback) never claim a write we never performed (H13-20).
                     ledgerOrderWritten = false
                     ledgerOrderIntent = false
+                    ledgerPriorOrder = nil
+                    ledgerTargetOrder = []
                     result.errors.append("preview-order-ledger-failed")
                     break
                 }
@@ -2586,12 +2680,14 @@ enum QuickLookRegistration {
                     case .valid(true):
                         // Already `true` on disk (including a concurrent user update): skip writing and keep ledgerFlagWritten = false (B9-22).
                         priorFlag = true
+                        ledgerPriorFlag = true
                         ledgerFlagWritten = false
                         ledgerFlagIntent = false
                         ledgerFlagObservedComplete = true
                         _ = writeChangeLedger()
                     case .absent, .valid(false):
                         if case .valid(let f) = liveFlagBeforeWrite { priorFlag = f } else { priorFlag = nil }
+                        ledgerPriorFlag = priorFlag
                         ledgerFlagWritten = true
                         ledgerFlagIntent = true
                         ledgerFlagObservedComplete = false
@@ -2689,10 +2785,15 @@ enum QuickLookRegistration {
         // active with `editorsRestored = false` if restoration fails or self-takeover persists!
         var hadRemainingSelfTakeover = false
         do {
+            // H23-15: Freeze the complete verification target map ONCE from the initial pass and
+            // restrict any late restoration strictly to identified hijacked UTIs so repairing one
+            // late change never overwrites verification targets for other file types!
+            let frozenVerificationRoles = effectiveVerificationRoles
+
             func delayedTakeoverTargets() -> [String: String] {
                 var hijacked: [String: String] = [:]
                 for type in types {
-                    let effective = effectiveVerificationRoles[type]
+                    let effective = frozenVerificationRoles[type]
                     let expectedAll = effective?.all ?? preRegisterBaseline[type] ?? explicitEditors?[type]
                     if let roleHandlersProvider, let expectedRole = effective ?? preRegisterRoles[type] {
                         let liveRole = roleHandlersProvider(type)
@@ -2714,7 +2815,7 @@ enum QuickLookRegistration {
 
             let delayedHijacks = delayedTakeoverTargets()
             if !delayedHijacks.isEmpty {
-                let lateRestoreErrors = performRoleAwareRestore(targets: delayedHijacks)
+                let lateRestoreErrors = performRoleAwareRestore(targets: delayedHijacks, subsetOnly: true)
                 result.errors += lateRestoreErrors
             }
 
@@ -2751,7 +2852,7 @@ enum QuickLookRegistration {
             }
 
             for type in types {
-                let effective = effectiveVerificationRoles[type]
+                let effective = frozenVerificationRoles[type]
                 let priorAll = effective?.all ?? preRegisterBaseline[type] ?? explicitEditors?[type]
                 let postAll = currentEditorProvider(type)
                 if let roleHandlersProvider, let expectedRole = effective ?? preRegisterRoles[type] {
@@ -2795,6 +2896,24 @@ enum QuickLookRegistration {
             ledgerEditorsRestored = !hadRemainingSelfTakeover && !result.errors.contains { $0.hasPrefix("editor-restore") }
             if ownsDefaultGUILedger && !result.errors.isEmpty {
                 _ = writeUnifiedChangeLedger()
+            }
+        }
+
+        // H23-14: On ANY terminal failure (including late post-registration editor restoration or
+        // verification failures after preferences were written), immediately perform ownership-checked
+        // verified rollbacks of `userHasOrdered` and `displayOrder` while preserving intervening user edits!
+        if !result.errors.isEmpty {
+            if ledgerFlagWritten || ledgerFlagIntent {
+                if let flagRbError = rollbackUserHasOrderedIfStillWritten(),
+                   !result.errors.contains(flagRbError) {
+                    result.errors.append(flagRbError)
+                }
+            }
+            if ledgerOrderWritten || ledgerOrderIntent {
+                if let orderRbError = rollbackDisplayOrderIfStillWritten(),
+                   !result.errors.contains(orderRbError) {
+                    result.errors.append(orderRbError)
+                }
             }
         }
 

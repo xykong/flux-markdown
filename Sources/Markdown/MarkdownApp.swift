@@ -394,9 +394,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         MainActor.assumeIsolated {
                             if AppRelaunchCoordinator.shared.hasPendingConfirmedRelaunch {
                                 AppRelaunchCoordinator.shared.launchPendingReplacementAfterConfirmedTermination { launched in
-                                    if !launched && frozeFollowUp {
+                                    if !launched {
                                         MainActor.assumeIsolated {
-                                            FeedbackFollowUpController.shared.thawAfterCancelledTermination()
+                                            if frozeFollowUp {
+                                                FeedbackFollowUpController.shared.thawAfterCancelledTermination()
+                                            }
+                                            FeedbackMaterialWindow.thawAfterCancelledTermination()
                                         }
                                     }
                                     sender.reply(toApplicationShouldTerminate: launched)
@@ -411,6 +414,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             if frozeFollowUp {
                                 FeedbackFollowUpController.shared.thawAfterCancelledTermination()
                             }
+                            FeedbackMaterialWindow.thawAfterCancelledTermination()
                         }
                         sender.reply(toApplicationShouldTerminate: false)
                     }

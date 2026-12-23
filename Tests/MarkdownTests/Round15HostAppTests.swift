@@ -409,7 +409,10 @@ final class Round15HostAppTests: XCTestCase {
         XCTAssertFalse(win1.windowShouldClose(win1.window!))
         XCTAssertTrue(waitUntil(timeout: 3.0) { !win1.isSpillSaveInFlightForTesting && win1.isClosedForTesting })
 
-        let primarySpill = spillDir.appendingPathComponent("\(incident.id.uuidString).json")
+        let primarySpill = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" })
+        )
         let originalBytes = try Data(contentsOf: primarySpill)
 
         // Inject ONE transient read failure -> type small fallback B and close into RAM!
@@ -462,7 +465,12 @@ final class Round15HostAppTests: XCTestCase {
         XCTAssertFalse(w1.windowShouldClose(w1.window!))
         XCTAssertTrue(waitUntil(timeout: 3.0) { !w1.isSpillSaveInFlightForTesting && w1.isClosedForTesting })
 
-        // Fail read once, write oversized fallback B -> creates .new-draft.json
+        let primaryURL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" })
+        )
+
+        // Fail read once, write oversized fallback B -> creates a distinct second spill file
         FeedbackMaterialWindow.spillFileReaderForTesting = { _ in throw CocoaError(.fileReadUnknown) }
         let w2 = FeedbackMaterialWindow(draft)
         XCTAssertTrue(waitUntil(timeout: 3.0) { !w2.isSpillRestoreInFlightForTesting })
@@ -470,8 +478,14 @@ final class Round15HostAppTests: XCTestCase {
         XCTAssertFalse(w2.windowShouldClose(w2.window!))
         XCTAssertTrue(waitUntil(timeout: 3.0) { !w2.isSpillSaveInFlightForTesting && w2.isClosedForTesting })
 
-        let primaryURL = spillDir.appendingPathComponent("\(incident.id.uuidString).json")
-        let secondaryURL = spillDir.appendingPathComponent("\(incident.id.uuidString).new-draft.json")
+        let secondaryURL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: {
+                    $0.lastPathComponent.hasPrefix(incident.id.uuidString)
+                        && $0.pathExtension == "json"
+                        && $0.lastPathComponent != primaryURL.lastPathComponent
+                })
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: primaryURL.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: secondaryURL.path))
 
@@ -509,7 +523,10 @@ final class Round15HostAppTests: XCTestCase {
         winA1.setSourceTextForTesting(String(repeating: "A", count: 10_000))
         XCTAssertFalse(winA1.windowShouldClose(winA1.window!))
         XCTAssertTrue(waitUntil(timeout: 3.0) { !winA1.isSpillSaveInFlightForTesting && winA1.isClosedForTesting })
-        let spillA = spillDir.appendingPathComponent("\(incA.id.uuidString).json")
+        let spillA = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(incA.id.uuidString) && $0.pathExtension == "json" })
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillA.path))
 
         // Keep incident A OPEN on fallback text after a read failure on spillA!

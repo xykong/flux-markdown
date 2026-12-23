@@ -699,9 +699,15 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         deletingAttachmentKeys.contains(Self.attachmentDeletingKey(incidentID: job.incident.id, key: job.key))
     }
 
+    /// Tracks which reply/attempt currently owns the shared `issue-<number>` notification
+    /// identifier so a late obsolete callback or foreground suppression never removes a newer
+    /// accepted alert for the same Issue (H23-22).
+    private var activeNotificationOwnerByIssue: [Int: (replyID: String, attemptSeq: UInt64)] = [:]
+
     /// Retires both pending and delivered macOS notifications for `issueNumber` whenever ownership
     /// changes (unlink, untrack, conflict switch, reply checks disabled, or last unread reply opened) (H22-57).
     private func retireIssueNotification(issueNumber: Int) {
+        activeNotificationOwnerByIssue.removeValue(forKey: issueNumber)
         let identifier = "issue-\(issueNumber)"
         if let remover = notificationRemover {
             remover([identifier])
@@ -3378,6 +3384,32 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             } else {
                                 tailProbeOversized = true
                             }
+                            // H23-21: Also verify any deferred pre-throttle boundary check carried
+                            // across cooldown BEFORE fetching additional resumed pages!
+                            if tailMatches, let pendingBoundaryPage = progress.pendingBoundaryPage {
+                                let boundaryCheck: (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?)?
+                                if pendingBoundaryPage == 1 {
+                                    boundaryCheck = headCheck
+                                } else if pendingBoundaryPage == lastScannedPage {
+                                    boundaryCheck = tailCheck
+                                } else {
+                                    boundaryCheck = try await probeSingleDiscoveryPage(page: pendingBoundaryPage, perPage: effectivePerPage)
+                                    guard await canContinue() else { break }
+                                }
+                                if let boundaryCheck {
+                                    let bNum = boundaryCheck.lastPageLastRow?["number"] as? Int
+                                    let bUpd = boundaryCheck.lastPageLastRow?["updated_at"] as? String
+                                    if bNum != progress.pendingBoundaryLastIssueNumber || bUpd != progress.pendingBoundaryLastIssueUpdatedAt {
+                                        tailMatches = false
+                                    } else {
+                                        effectiveProgress.pendingBoundaryPage = nil
+                                        effectiveProgress.pendingBoundaryLastIssueNumber = nil
+                                        effectiveProgress.pendingBoundaryLastIssueUpdatedAt = nil
+                                    }
+                                } else {
+                                    tailProbeOversized = true
+                                }
+                            }
                         }
 
                         if tailProbeOversized {
@@ -3396,7 +3428,6 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             effectivePerPage = resumed.effectivePerPage
                             if resumed.hitRateLimitPartial {
                                 didRateLimitResume = true
-                                rateLimitedResumeWithProgress = true
                                 rateLimited = true
                                 anyError = true
                             }
@@ -3418,6 +3449,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                     perPage: effectivePerPage
                                 )
                                 pageResult = (resumed.items, resumed.hasMore, resumed.nextPage, resumed.lastPageLastRow)
+                            } else if resumed.hitRateLimitPartial {
+                                // H23-21: Client is already rate-limited right now, so calling
+                                // `probeSingleDiscoveryPage` immediately would throw and discard
+                                // `resumed.items`. Persist the deferred boundary check across cooldown
+                                // so fetched progress is saved and verified on the next window!
+                                let lastScannedPage = progress.nextPage - 1
+                                effectiveProgress.pendingBoundaryPage = lastScannedPage
+                                effectiveProgress.pendingBoundaryLastIssueNumber = progress.lastPageLastIssueNumber ?? progress.firstIssueNumber
+                                effectiveProgress.pendingBoundaryLastIssueUpdatedAt = progress.lastPageLastIssueUpdatedAt ?? progress.firstIssueUpdatedAt
+                                pageResult = (resumed.items, true, resumed.nextPage, resumed.lastPageLastRow)
                             } else {
                                 // Also re-verify the boundary page (`progress.nextPage - 1`) AFTER fetching
                                 // the resumed page(s) in case a row shifted between the pre-check and fetch (H12-03, H13-15).
@@ -3591,12 +3632,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 lastPageLastIssueNumber: resolvedLastNum,
                                 lastPageLastIssueUpdatedAt: resolvedLastUpd,
                                 scanGeneration: effectiveProgress.effectiveScanGeneration,
-                                perPage: effectivePerPage
+                                perPage: effectivePerPage,
+                                pendingBoundaryPage: effectiveProgress.pendingBoundaryPage,
+                                pendingBoundaryLastIssueNumber: effectiveProgress.pendingBoundaryLastIssueNumber,
+                                pendingBoundaryLastIssueUpdatedAt: effectiveProgress.pendingBoundaryLastIssueUpdatedAt
                             )
                         )
                         self.persistRevision &+= 1
                         acceptedLocalMutations = true
                         self.hasUnsavedSessionChanges = true
+                        // H23-21: Mark resume progress ONLY after durable checkpoint commit!
+                        if didRateLimitResume {
+                            rateLimitedResumeWithProgress = true
+                        }
                         if hitLimit {
                             skippedOverLimitDiscoveryCount += 1
                         } else {
@@ -3739,6 +3787,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     var baseMaxDate: Date?
                     var baseMaxID: Int64?
                     var expectedPrevLastID: Int64?
+                    var pendingBoundaryCheckPage: Int?
+                    var pendingBoundaryCheckExpectedID: Int64?
                     if let cursor {
                         sinceISO = cursor.sinceISO
                         if cursor.nextPage > 1 && cursor.lastPageLastCommentID == nil {
@@ -3751,6 +3801,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             baseMaxDate = nil
                             baseMaxID = nil
                             expectedPrevLastID = nil
+                            pendingBoundaryCheckPage = nil
+                            pendingBoundaryCheckExpectedID = nil
                         } else {
                             startPage = max(1, cursor.nextPage)
                             currentScanGen = cursor.effectiveScanGeneration
@@ -3758,6 +3810,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             baseMaxDate = cursor.maxScannedDate
                             baseMaxID = cursor.maxScannedID
                             expectedPrevLastID = cursor.lastPageLastCommentID
+                            pendingBoundaryCheckPage = cursor.pendingBoundaryCheckPage
+                            pendingBoundaryCheckExpectedID = cursor.pendingBoundaryCheckExpectedID
                         }
                     } else {
                         let liveCursor = liveReport.effectiveLastReplyDate ?? liveIssue.createdAt
@@ -3768,6 +3822,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         baseMaxDate = nil
                         baseMaxID = nil
                         expectedPrevLastID = nil
+                        pendingBoundaryCheckPage = nil
+                        pendingBoundaryCheckExpectedID = nil
                     }
                     let decodeRepliesOffMain: ([[String: Any]]) async -> (replies: [FeedbackReply], hasMalformed: Bool) = { items in
                         await withCheckedContinuation { cont in
@@ -3786,6 +3842,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             }
                         }
                     }
+                    var pendingPrefixItemsBeforeRest: [[String: Any]] = []
+                    var unverifiedBoundaryForRateLimit: (page: Int, expectedID: Int64)? = nil
                     do {
                         var driftRetries = 0
                         let maxDriftRetries = 2
@@ -3794,7 +3852,34 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         var exhaustedOversizedPage = false
 
                         commentFetchLoop: while true {
+                            pendingPrefixItemsBeforeRest = []
+                            unverifiedBoundaryForRateLimit = nil
                             do {
+                                // H23-20: Verify any deferred pre-throttle boundary check carried
+                                // across cooldown BEFORE trusting resumed progress or advancing watermarks!
+                                if let checkPage = pendingBoundaryCheckPage,
+                                   let checkExpectedID = pendingBoundaryCheckExpectedID {
+                                    let deferredCheck = try await self.github.pages(
+                                        "issues/\(targetIssueNumber)/comments?since=\(sinceISO)",
+                                        startPage: checkPage,
+                                        maxPages: 1,
+                                        perPage: currentPerPage,
+                                        shouldContinue: canContinue
+                                    )
+                                    guard await canContinue() else { break commentFetchLoop }
+                                    let deferredDecoded = await decodeRepliesOffMain(deferredCheck.items)
+                                    guard await canContinue() else { break commentFetchLoop }
+                                    if deferredDecoded.hasMalformed {
+                                        hitMalformedDuringProbe = true
+                                        break commentFetchLoop
+                                    }
+                                    guard deferredDecoded.replies.last?.id == checkExpectedID else {
+                                        throw FeedbackGitHubError.pageBoundaryDrifted
+                                    }
+                                    pendingBoundaryCheckPage = nil
+                                    pendingBoundaryCheckExpectedID = nil
+                                }
+
                                 if startPage > 1, let expectedLastID = expectedPrevLastID {
                                     // Verify the preceding page's boundary comment ID BEFORE applying a resumed page
                                     // so earlier comment deletions shifting unread replies leftward trigger a clean
@@ -3814,6 +3899,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                         break commentFetchLoop
                                     }
                                     if prevDecoded.replies.last?.id == expectedLastID {
+                                        unverifiedBoundaryForRateLimit = (page: startPage - 1, expectedID: expectedLastID)
                                         let fetched = try await self.github.pages(
                                             "issues/\(targetIssueNumber)/comments?since=\(sinceISO)",
                                             startPage: startPage,
@@ -3825,17 +3911,29 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                         )
                                         // Re-verify `startPage - 1` right after fetching `startPage` in case
                                         // a deletion occurred between the pre-check and the resumed page fetch (H12-02).
-                                        let postPrev = try await self.github.pages(
-                                            "issues/\(targetIssueNumber)/comments?since=\(sinceISO)",
-                                            startPage: startPage - 1,
-                                            maxPages: 1,
-                                            perPage: currentPerPage,
-                                            shouldContinue: canContinue
-                                        )
+                                        let postPrev: (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?)
+                                        do {
+                                            postPrev = try await self.github.pages(
+                                                "issues/\(targetIssueNumber)/comments?since=\(sinceISO)",
+                                                startPage: startPage - 1,
+                                                maxPages: 1,
+                                                perPage: currentPerPage,
+                                                shouldContinue: canContinue
+                                            )
+                                        } catch FeedbackGitHubError.rateLimited {
+                                            // H23-20: Rate limit hit right on post-check: treat the
+                                            // fetched pages as tentative with pending boundary check!
+                                            throw FeedbackGitHubClient.RateLimitedWithVerifiedPrefix(
+                                                items: fetched.items,
+                                                nextPage: fetched.nextPage,
+                                                lastPageLastRow: fetched.lastPageLastRow
+                                            )
+                                        }
                                         let postPrevLastID = (postPrev.lastPageLastRow?["id"] as? Int64) ?? (postPrev.lastPageLastRow?["id"] as? NSNumber)?.int64Value
                                         guard postPrevLastID == expectedLastID else {
                                             throw FeedbackGitHubError.pageBoundaryDrifted
                                         }
+                                        unverifiedBoundaryForRateLimit = nil
                                         pageResult = fetched
                                     } else {
                                         // Shift detected at resumed boundary: bump scanGeneration, reset tentative watermark, and rescan from page 1.
@@ -3847,6 +3945,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                             if effectiveCommentMaxPages <= 1 || !prevPage.hasMore {
                                                 pageResult = prevPage
                                             } else {
+                                                // H23-20: Retain reloaded page 1 items and boundary check
+                                                // so a rate limit during `rest` never drops page 1!
+                                                pendingPrefixItemsBeforeRest = prevPage.items
+                                                if let p1Last = prevDecoded.replies.last?.id {
+                                                    unverifiedBoundaryForRateLimit = (page: 1, expectedID: p1Last)
+                                                }
                                                 let rest = try await self.github.pages(
                                                     "issues/\(targetIssueNumber)/comments?since=\(sinceISO)",
                                                     startPage: 2,
@@ -3857,17 +3961,28 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                                     shouldContinue: canContinue
                                                 )
                                                 // Verify page 1 boundary after fetching page 2+!
-                                                let recheckP1 = try await self.github.pages(
-                                                    "issues/\(targetIssueNumber)/comments?since=\(sinceISO)",
-                                                    startPage: 1,
-                                                    maxPages: 1,
-                                                    perPage: currentPerPage,
-                                                    shouldContinue: canContinue
-                                                )
+                                                let recheckP1: (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?)
+                                                do {
+                                                    recheckP1 = try await self.github.pages(
+                                                        "issues/\(targetIssueNumber)/comments?since=\(sinceISO)",
+                                                        startPage: 1,
+                                                        maxPages: 1,
+                                                        perPage: currentPerPage,
+                                                        shouldContinue: canContinue
+                                                    )
+                                                } catch FeedbackGitHubError.rateLimited {
+                                                    throw FeedbackGitHubClient.RateLimitedWithVerifiedPrefix(
+                                                        items: rest.items,
+                                                        nextPage: rest.nextPage,
+                                                        lastPageLastRow: rest.lastPageLastRow
+                                                    )
+                                                }
                                                 let recheckP1Last = (recheckP1.lastPageLastRow?["id"] as? Int64) ?? (recheckP1.lastPageLastRow?["id"] as? NSNumber)?.int64Value
                                                 guard recheckP1Last == prevDecoded.replies.last?.id else {
                                                     throw FeedbackGitHubError.pageBoundaryDrifted
                                                 }
+                                                pendingPrefixItemsBeforeRest = []
+                                                unverifiedBoundaryForRateLimit = nil
                                                 pageResult = (prevPage.items + rest.items, rest.hasMore, rest.nextPage, rest.lastPageLastRow)
                                             }
                                         } else {
@@ -3897,7 +4012,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 break commentFetchLoop
                             } catch FeedbackGitHubError.pageBoundaryDrifted {
                                 // Intra-batch or cross-batch deletion drifted a page boundary: discard unverified batch
-                                // and restart cleanly from page 1 of the ORIGINAL `sinceISO` with bounded retries (H12-02).
+                                // and restart cleanly from page 1 of the ORIGINAL `sinceISO` with bounded retries (H12-02, H23-20).
                                 driftRetries += 1
                                 guard driftRetries <= maxDriftRetries else {
                                     throw FeedbackGitHubError.pageBoundaryDrifted
@@ -3907,6 +4022,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 baseMaxDate = nil
                                 baseMaxID = nil
                                 expectedPrevLastID = nil
+                                pendingBoundaryCheckPage = nil
+                                pendingBoundaryCheckExpectedID = nil
                             } catch FeedbackGitHubError.responseTooLarge {
                                 // Oversized >4 MiB comment page: step down `per_page` and ALWAYS restart from
                                 // page 1 of the SAME `sinceISO` (never reusing a page number across page sizes, H12-20).
@@ -3917,6 +4034,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                     baseMaxDate = nil
                                     baseMaxID = nil
                                     expectedPrevLastID = nil
+                                    pendingBoundaryCheckPage = nil
+                                    pendingBoundaryCheckExpectedID = nil
                                 } else {
                                     exhaustedOversizedPage = true
                                     break commentFetchLoop
@@ -4049,12 +4168,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.persistRevision &+= 1
                         anySuccess = true
                     } catch let partial as FeedbackGitHubClient.RateLimitedWithVerifiedPrefix {
-                        // H22-56: Checkpoint verified prefix pages collected before throttling, lower
-                        // the next batch cap, and rotate to the next report so multi-page Issues
-                        // advance monotonically AND smaller sibling reports are never starved!
+                        // H22-56 / H23-20: Include any reloaded page-1 restart prefix, persist any
+                        // unverified pre-throttle boundary check across cooldown so a shifted reply
+                        // is never skipped permanently, lower the next batch cap, and rotate fairly!
                         if await canContinue(),
                            self.state.reports.first(where: { $0.incident == incidentID })?.issue?.number == targetIssueNumber {
-                            let decodedPartial = await decodeRepliesOffMain(partial.items)
+                            let combinedPartialItems = pendingPrefixItemsBeforeRest + partial.items
+                            let decodedPartial = await decodeRepliesOffMain(combinedPartialItems)
                             if await canContinue(),
                                !decodedPartial.hasMalformed,
                                self.state.reports.first(where: { $0.incident == incidentID })?.issue?.number == targetIssueNumber {
@@ -4088,7 +4208,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                         lastPageLastCommentID: decodedPartial.replies.last?.id ?? cursor?.lastPageLastCommentID,
                                         scanGeneration: currentScanGen,
                                         overLimit: hitLimit,
-                                        perPage: currentPerPage
+                                        perPage: currentPerPage,
+                                        pendingBoundaryCheckPage: unverifiedBoundaryForRateLimit?.page ?? pendingBoundaryCheckPage,
+                                        pendingBoundaryCheckExpectedID: unverifiedBoundaryForRateLimit?.expectedID ?? pendingBoundaryCheckExpectedID
                                     )
                                 )
                                 let pagesCollected = max(1, partial.nextPage - startPage)
@@ -4433,19 +4555,28 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             )
                         }
                     } else {
-                        // H22-57: Recheck eligibility before recording in `notifiedLog`; if the
-                        // Issue was unlinked/untracked/disabled while queued, retire the stale
-                        // notification and do NOT pollute `notifiedLog`!
+                        // H22-57 / H23-22: Recheck eligibility before recording in `notifiedLog`;
+                        // track current notification owner per Issue so a late obsolete callback
+                        // NEVER retires a newer accepted alert for the same Issue!
                         let stillEligible = self.effectiveEnabled
                             && self.state.unread.contains(where: { $0.id == targetID && $0.issue.number == issueNumber })
                         if stillEligible {
                             self.notifiedLog = Self.appendNotifiedID(targetID, to: self.notifiedLog, limit: 1000)
+                            if (self.latestAcceptedAttemptSeqByIssue[issueNumber] ?? 0) <= attemptSeq {
+                                self.activeNotificationOwnerByIssue[issueNumber] = (replyID: targetID, attemptSeq: attemptSeq)
+                            }
                             self.latestAcceptedAttemptSeqByIssue[issueNumber] = max(
                                 self.latestAcceptedAttemptSeqByIssue[issueNumber] ?? 0,
                                 attemptSeq
                             )
                         } else {
-                            self.retireIssueNotification(issueNumber: issueNumber)
+                            let issueHasEligibleUnread = self.effectiveEnabled
+                                && self.state.unread.contains(where: { $0.issue.number == issueNumber })
+                            let ownedByNewerAttempt = (self.latestNotificationAttemptSeqByIssue[issueNumber] ?? 0) > attemptSeq
+                                || (self.activeNotificationOwnerByIssue[issueNumber].map { $0.attemptSeq > attemptSeq } ?? false)
+                            if !ownedByNewerAttempt || !issueHasEligibleUnread {
+                                self.retireIssueNotification(issueNumber: issueNumber)
+                            }
                         }
                         if let existingFailure = self.failedNotificationAttemptByIssue[issueNumber],
                            existingFailure.attemptSeq <= attemptSeq {
@@ -4468,12 +4599,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     /// Evaluates foreground notification presentation eligibility on `@MainActor` so unlinked,
-    /// untracked, or disabled replies are suppressed and retired instead of shown (H22-57).
+    /// untracked, or disabled replies are suppressed without retiring a newer accepted alert for
+    /// another eligible unread reply on the same Issue (H22-57, H23-22).
     func presentationOptionsForNotificationForTesting(replyID: String, issueNumber: Int? = nil) -> UNNotificationPresentationOptions {
         guard effectiveEnabled,
               state.unread.contains(where: { $0.id == replyID }) else {
             if let issueNumber {
-                retireIssueNotification(issueNumber: issueNumber)
+                let issueHasEligibleUnread = effectiveEnabled
+                    && state.unread.contains(where: { $0.issue.number == issueNumber })
+                let ownedByAnotherReply = activeNotificationOwnerByIssue[issueNumber].map { $0.replyID != replyID } ?? false
+                if !ownedByAnotherReply || !issueHasEligibleUnread {
+                    retireIssueNotification(issueNumber: issueNumber)
+                }
             }
             return []
         }

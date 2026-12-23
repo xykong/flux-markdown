@@ -25,13 +25,23 @@ enum InterfaceLayoutDirection {
     }
 }
 
+private struct InterfaceLayoutDirectionModifier: ViewModifier {
+    let preference: String
+    @Environment(\.layoutDirection) private var inheritedDirection
+
+    func body(content: Content) -> some View {
+        content.environment(
+            \.layoutDirection,
+            InterfaceLayoutDirection.override(for: preference) ?? inheritedDirection
+        )
+    }
+}
+
 extension View {
-    @ViewBuilder
+    /// Applies any explicit UI language layout-direction override through a single invariant
+    /// modifier structure so switching between `"system"` and an explicit language never alters
+    /// SwiftUI view identity or dismantles hosted representables such as `MarkdownWebView` (H23-09).
     func interfaceLayoutDirection(for preference: String) -> some View {
-        if let direction = InterfaceLayoutDirection.override(for: preference) {
-            environment(\.layoutDirection, direction)
-        } else {
-            self
-        }
+        modifier(InterfaceLayoutDirectionModifier(preference: preference))
     }
 }

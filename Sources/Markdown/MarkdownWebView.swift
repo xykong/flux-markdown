@@ -854,6 +854,10 @@ struct MarkdownWebView: NSViewRepresentable {
                 flushPendingRender()
             }
         }
+        internal func simulateRendererReadyForTesting() {
+            isWebViewLoaded = true
+            flushPendingRender()
+        }
         private let pollingInterval: TimeInterval = 2.0
         private var hasAppliedInitialZoomReset: Bool = false
         private let renderVersion = RenderVersionCounter()
@@ -1017,7 +1021,11 @@ struct MarkdownWebView: NSViewRepresentable {
             if let pendingSearch = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: canonicalPath, allowBlockingResolve: false) {
                 trackPendingSearch(id: pendingSearch.id, url: fileURL, canonicalPath: canonicalPath)
             }
-            guard isWebViewLoaded, !renderingPositionContent, let webView = currentWebView else { return }
+            guard isWebViewLoaded,
+                  isDOMMountedForCurrentURL,
+                  committedDOMFileURL == fileURL,
+                  !renderingPositionContent,
+                  let webView = currentWebView else { return }
             applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
         }
 
@@ -1095,7 +1103,8 @@ struct MarkdownWebView: NSViewRepresentable {
                       self.errorRegistry.scope == capturedScope else {
                     return
                 }
-                if let pendingID {
+                let domMounted = self.isDOMMountedForCurrentURL && self.committedDOMFileURL == fileURL
+                if let pendingID, domMounted {
                     DocumentPositionStore.shared.discard(for: fileURL, id: pendingID, canonicalPath: canonicalPath)
                     if self.trackedPendingPositionID == pendingID {
                         self.clearTrackedPendingPosition(discardPendingRequest: false)
@@ -1105,7 +1114,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 case .failure(let error):
                     let nsError = error as NSError
                     os_log("Position navigation failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
-                    // Retain/retry this explicit position handoff on transport error or native timeout (H11-35, H22-17).
+                    // Retain/retry this explicit position handoff on transport error or native timeout (H11-35, H22-17, H23-08).
                     self.showFailure(
                         .search,
                         guidance: "Could not jump to the requested position in this document. Try again.",
@@ -1114,10 +1123,13 @@ struct MarkdownWebView: NSViewRepresentable {
                         recovery: { [weak self, weak webView] in
                             guard let self, let webView,
                                   self.currentWebView === webView,
-                                  self.currentFileURL == fileURL,
-                                  self.isDOMMountedForCurrentURL else { return }
+                                  self.currentFileURL == fileURL else { return }
                             for n in webView.subviews.compactMap({ $0 as? IncidentNotice }) where !n.isFallbackOverlay && n.failureKind == .search {
                                 n.removeFromSuperview()
+                            }
+                            if !self.isDOMMountedForCurrentURL {
+                                self.retryPreview()
+                                return
                             }
                             self.navigateToExplicitPosition(position, in: webView, for: fileURL, canonicalPath: canonicalPath, pendingID: nil)
                         },
@@ -1129,7 +1141,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     if !found {
                         // Surface missing heading/line target with Find bound to the mounted file
                         // so same-file rerenders keep Find working; retain the notice until Find
-                        // actually confirms opening (`true`) (H11-35, H14-12, H16-13).
+                        // actually confirms opening (`true`) (H11-35, H14-12, H16-13, H23-08).
                         self.showFailure(
                             .search,
                             guidance: "The linked heading or line could not be found in this document.",
@@ -1137,8 +1149,11 @@ struct MarkdownWebView: NSViewRepresentable {
                             recovery: { [weak self, weak webView] in
                                 guard let self, let webView,
                                       self.currentWebView === webView,
-                                      self.currentFileURL == fileURL,
-                                      self.isDOMMountedForCurrentURL else { return }
+                                      self.currentFileURL == fileURL else { return }
+                                if !self.isDOMMountedForCurrentURL {
+                                    self.retryPreview()
+                                    return
+                                }
                                 self.showSearchExplicitly(in: webView)
                             },
                             dismissesOnRecovery: false
@@ -2825,6 +2840,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 self.activeRenderAnalysisTask = nil
                 self.renderingPositionContent = false
                 self.lastRenderedFeatures = nil
+                self.pendingDeferredPDFExportRequest = nil
                 self.starReminder?.pauseForRendererLoss()
                 self.usage.pauseForRendererLoss()
                 if let stagedGen = stagedFeedbackGenerationForTimeout {
@@ -2852,6 +2868,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     _ = self.renderVersion.next()
                     self.renderingPositionContent = false
                     self.lastRenderedFeatures = nil
+                    self.pendingDeferredPDFExportRequest = nil
                     self.starReminder?.pauseForRendererLoss()
                     self.usage.pauseForRendererLoss()
                     self.showFailure(
@@ -3306,6 +3323,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 self.lastAppliedThemeTarget = nil
                 self.lastRenderedFeatures = nil
                 self.themeSyncFailed = true
+                self.pendingDeferredPDFExportRequest = nil
                 let completions = self.pendingThemeReloadCompletions
                 self.pendingThemeReloadCompletions.removeAll()
                 if webView != nil {
@@ -3342,6 +3360,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     self.lastAppliedThemeTarget = nil
                     self.lastRenderedFeatures = nil
                     self.themeSyncFailed = true
+                    self.pendingDeferredPDFExportRequest = nil
                     let completions = self.pendingThemeReloadCompletions
                     self.pendingThemeReloadCompletions.removeAll()
                     self.showFailure(.renderer, error: error, recoveryTitle: "Reload", recovery: { [weak self] in self?.retryPreview() })
@@ -3491,6 +3510,7 @@ struct MarkdownWebView: NSViewRepresentable {
             let nsError = error as NSError
             activeRendererNavigation = nil
             hasExplicitNavigationObject = false
+            pendingDeferredPDFExportRequest = nil
             starReminder?.pauseForRendererLoss()
             usage.pauseForRendererLoss()
             cancelRendererTimeout()
@@ -3503,6 +3523,7 @@ struct MarkdownWebView: NSViewRepresentable {
             let nsError = error as NSError
             activeRendererNavigation = nil
             hasExplicitNavigationObject = false
+            pendingDeferredPDFExportRequest = nil
             starReminder?.pauseForRendererLoss()
             usage.pauseForRendererLoss()
             cancelRendererTimeout()
@@ -3520,7 +3541,17 @@ struct MarkdownWebView: NSViewRepresentable {
             // cancel analysis, retire staged scope, and settle owned reload callbacks so a late result
             // or stale action cannot bind to a dead renderer (H11-08, H22-08).
             invalidateInFlightRendererWork(retireStagedScope: true, invalidateMountedDOM: true)
-            if pendingRenderRequest == nil && !lastRenderedContent.isEmpty {
+            // H23-06: Preserve any PDF-deferred or queued render request (with its original sequence,
+            // view mode, content, and reload callbacks) and force a full render on recovery instead of
+            // stamping stale `lastRenderedContent` with a higher sequence that would displace it!
+            if var deferred = deferredRenderAfterPDFExport {
+                deferred.forceFullRender = true
+                deferredRenderAfterPDFExport = deferred
+            }
+            if var pending = pendingRenderRequest {
+                pending.forceFullRender = true
+                pendingRenderRequest = pending
+            } else if deferredRenderAfterPDFExport == nil && !lastRenderedContent.isEmpty {
                 let retained = lastRenderedContent
                 enqueuePendingRender(PendingRenderRequest(
                     webView: webView,
@@ -4572,6 +4603,7 @@ struct MarkdownWebView: NSViewRepresentable {
             }
             let readLimiter = diskReadWorkerLimiter
             guard readLimiter.tryAcquire() else {
+                pendingDeferredPDFExportRequest = nil
                 if force {
                     showFailure(
                         .reload,
@@ -4634,6 +4666,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 _ = self.fileReadVersion.next()
                 self.pendingReloadWhileReading = false
                 self.pendingUnverifiedWriteWhileReading = false
+                self.pendingDeferredPDFExportRequest = nil
                 self.showFailure(
                     .reload,
                     error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)),
@@ -4721,6 +4754,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         case .failBudgetExhausted:
                             self.pendingReloadWhileReading = false
                             self.pendingUnverifiedWriteWhileReading = false
+                            self.pendingDeferredPDFExportRequest = nil
                             self.showFailure(.reload, recoveryTitle: "Try Again", recovery: { [weak self] in self?.reloadFromDisk(url: url, force: true) })
                             settleCompletionOnce(false)
                             return
@@ -4757,7 +4791,11 @@ struct MarkdownWebView: NSViewRepresentable {
                             return
                         }
                         self.contentState.receivedDiskText(newContent, for: url)
-                        guard let webView = self.currentWebView else { settleCompletionOnce(false); return }
+                        guard let webView = self.currentWebView else {
+                            self.pendingDeferredPDFExportRequest = nil
+                            settleCompletionOnce(false)
+                            return
+                        }
                         // Preserve the latest requested presentation (e.g. Source mode queued before handshake
                         // or during PDF export) rather than reverting to `lastViewMode`.
                         let request = PendingRenderRequest(
@@ -4799,6 +4837,7 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.reloadFromDisk(url: url, force: false, isReconciliation: isReconciliation, internalRetryCount: decision.nextAttempt, completion: { settleCompletionOnce($0) })
                             return
                         }
+                        self.pendingDeferredPDFExportRequest = nil
                         os_log("Reload failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
                         // Deduplicate repeated pre-fstat access failures (`capturedReadRevision == nil`) so 2s polling
                         // does not replace or re-mount a dismissed notice while still allowing permission recovery (H16).

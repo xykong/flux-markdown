@@ -191,7 +191,10 @@ final class Round16HostAppTests: XCTestCase {
         XCTAssertTrue(waitUntil(timeout: 3.0) { win1.isClosedForTesting })
 
         // Verify spill file exists on disk.
-        let spillURL = spillDir.appendingPathComponent("\(incident.id.uuidString).json")
+        let spillURL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" })
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillURL.path))
         let originalBytes = try Data(contentsOf: spillURL)
 
@@ -252,10 +255,13 @@ final class Round16HostAppTests: XCTestCase {
         win1.setSourceTextForTesting(textA)
         win1.window?.performClose(nil)
         XCTAssertTrue(waitUntil(timeout: 3.0) { win1.isClosedForTesting })
-        let primaryURL = spillDir.appendingPathComponent("\(incident.id.uuidString).json")
+        let primaryURL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" })
+        )
         let bytesA = try Data(contentsOf: primaryURL)
 
-        // 2. Reopen while A is temporarily unreadable -> save fallback B to secondary file.
+        // 2. Reopen while A is temporarily unreadable -> save fallback B to a distinct second file.
         FeedbackMaterialWindow.spillFileReaderForTesting = { _ in throw CocoaError(.fileReadNoPermission) }
         let win2 = FeedbackMaterialWindow(IncidentDraft(incident))
         FeedbackMaterialWindow.registerRetainedForTesting(win2)
@@ -263,7 +269,14 @@ final class Round16HostAppTests: XCTestCase {
         win2.setSourceTextForTesting(textB)
         win2.window?.performClose(nil)
         XCTAssertTrue(waitUntil(timeout: 3.0) { win2.isClosedForTesting })
-        let secondaryURL = spillDir.appendingPathComponent("\(incident.id.uuidString).new-draft.json")
+        let secondaryURL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: {
+                    $0.lastPathComponent.hasPrefix(incident.id.uuidString)
+                        && $0.pathExtension == "json"
+                        && $0.lastPathComponent != primaryURL.lastPathComponent
+                })
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: secondaryURL.path))
         let bytesB = try Data(contentsOf: secondaryURL)
         XCTAssertEqual(try Data(contentsOf: primaryURL), bytesA)
@@ -1073,7 +1086,10 @@ final class Round16HostAppTests: XCTestCase {
         w1.setSourceTextForTesting("H16_18_ABANDONED_" + String(repeating: "Q", count: 1600))
         w1.window?.performClose(nil)
         XCTAssertTrue(waitUntil(timeout: 3.0) { w1.isClosedForTesting })
-        let spillURL = spillDir.appendingPathComponent("\(origID.uuidString).json")
+        let spillURL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(origID.uuidString) && $0.pathExtension == "json" })
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillURL.path))
 
         // First test deletion failure: MUST preserve trackingIncident.id and surface error!

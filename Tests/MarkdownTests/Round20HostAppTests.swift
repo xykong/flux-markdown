@@ -304,7 +304,10 @@ final class Round20HostAppTests: XCTestCase {
         win1.setSourceTextForTesting(initialOversized)
         XCTAssertFalse(win1.windowShouldClose(win1.window!))
         XCTAssertTrue(waitUntil(timeout: 5.0) { !win1.isSpillSaveInFlightForTesting && win1.isClosedForTesting })
-        let spillURL = spillDir.appendingPathComponent("\(incident.id.uuidString).json")
+        let spillURL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" })
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillURL.path))
 
         // 2. Reopen same incident, wait for probe + I/O drain, and check disk copy STILL exists!
@@ -330,8 +333,11 @@ final class Round20HostAppTests: XCTestCase {
         FeedbackMaterialWindow.waitForPendingSpillSavesAsync(forBatchID: batchID, timeout: 5.0) { flushedOK = $0 }
         XCTAssertTrue(waitUntil(timeout: 5.0) { flushedOK == true })
 
-        // Verify the durable disk spill now contains the NEW edited bytes!
-        let rawOnDisk = try Data(contentsOf: spillURL)
+        // Verify the sole durable disk spill now contains the NEW edited bytes!
+        let remainingSpills = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" }
+        XCTAssertEqual(remainingSpills.count, 1)
+        let rawOnDisk = try Data(contentsOf: try XCTUnwrap(remainingSpills.first))
         let rawStr = String(decoding: rawOnDisk, as: UTF8.self)
         XCTAssertTrue(rawStr.contains(String(repeating: "B", count: 64)), "Termination flush must persist newer dirty edits to disk")
         XCTAssertFalse(rawStr.contains(String(repeating: "A", count: 64)))
@@ -1275,7 +1281,10 @@ final class Round20HostAppTests: XCTestCase {
         try FileManager.default.createDirectory(at: spillDir3, withIntermediateDirectories: true)
         FeedbackMaterialWindow.spillDirectoryForTesting = spillDir3
         let incident3 = ErrorIncident(kind: .renderer, source: .app, stage: "display")
-        let seedURL = spillDir.appendingPathComponent("\(incident1.id.uuidString).json")
+        let seedURL = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(incident1.id.uuidString) && $0.pathExtension == "json" })
+        )
         let templateBytes = try Data(contentsOf: seedURL)
         for suffix in ["", ".new-draft", ".draft-2"] {
             let target = spillDir3.appendingPathComponent("\(incident3.id.uuidString)\(suffix).json")

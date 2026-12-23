@@ -58,11 +58,16 @@ case .repairQuickLook(let editorStateJSON):
         // Keep exit 0 and machine-readable warning tokens while providing actionable warning guidance and report link (H9-41).
         stderrString += CLIErrorGuidance.formatQuickLookRepairWarnings(result: result, languagePreference: lang)
     }
-    _ = CLITerminalIO.writeOutputs(
+    let exitCode = CLITerminalIO.deliverMandatoryStdoutResult(
+        operationExitCode: result.succeeded ? 0 : 1,
         stdout: stdoutPayload,
-        stderr: stderrString.isEmpty ? nil : Data(stderrString.utf8)
+        stderr: stderrString.isEmpty ? nil : Data(stderrString.utf8),
+        stdoutDeliveryFailureNotice: CLIErrorGuidance.localized(
+            "Quick Look repair completed, but its stdout result could not be written.",
+            languagePreference: lang
+        )
     )
-    exit(result.succeeded ? 0 : 1)
+    exit(exitCode)
 
 case .quickLookDiagnostics:
     let summary = QuickLookRegistration.diagnosticSummary() + "\n"
@@ -77,11 +82,16 @@ case .quickLookSelfTest(let probeToken):
     DispatchQueue.main.async {
         QuickLookSelfTest.shared.startWithOutcome(probeToken: probeToken) { outcome in
             let formatted = CLIErrorGuidance.formatQuickLookSelfTestResult(outcome: outcome, languagePreference: lang)
-            _ = CLITerminalIO.writeOutputs(
+            let exitCode = CLITerminalIO.deliverMandatoryStdoutResult(
+                operationExitCode: formatted.exitCode,
                 stdout: Data(formatted.stdout.utf8),
-                stderr: formatted.stderr.isEmpty ? nil : Data(formatted.stderr.utf8)
+                stderr: formatted.stderr.isEmpty ? nil : Data(formatted.stderr.utf8),
+                stdoutDeliveryFailureNotice: CLIErrorGuidance.localized(
+                    "Quick Look self-test finished, but its stdout result could not be written.",
+                    languagePreference: lang
+                )
             )
-            exit(formatted.exitCode)
+            exit(exitCode)
         }
     }
     app.run()

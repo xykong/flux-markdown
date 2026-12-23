@@ -177,7 +177,10 @@ final class Round13HostAppTests: XCTestCase {
         XCTAssertFalse(win1.windowShouldClose(dummyWindow))
         XCTAssertTrue(waitUntil(timeout: 3.0) { !win1.isSpillSaveInFlightForTesting && win1.isClosedForTesting })
 
-        let spillFile = spillDir.appendingPathComponent("\(incident.id.uuidString).json")
+        let spillFile = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" })
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillFile.path))
 
         // Simulate transient I/O read failure on reopen -> MUST NOT delete spill file!

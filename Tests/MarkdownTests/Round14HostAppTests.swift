@@ -186,8 +186,10 @@ final class Round14HostAppTests: XCTestCase {
         XCTAssertFalse(win1.windowShouldClose(win1.window!))
         XCTAssertTrue(waitUntil(timeout: 3.0) { !win1.isSpillSaveInFlightForTesting && win1.isClosedForTesting })
 
-        let primarySpill = spillDir.appendingPathComponent("\(incident.id.uuidString).json")
-        let secondarySpill = spillDir.appendingPathComponent("\(incident.id.uuidString).new-draft.json")
+        let primarySpill = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" })
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: primarySpill.path))
         let originalBytes = try Data(contentsOf: primarySpill)
 
@@ -200,9 +202,11 @@ final class Round14HostAppTests: XCTestCase {
         XCTAssertFalse(win2.windowShouldClose(win2.window!))
         XCTAssertTrue(waitUntil(timeout: 3.0) { !win2.isSpillSaveInFlightForTesting && win2.isClosedForTesting })
 
-        // Primary spill MUST still have exact `originalBytes`, while new edits wrote to secondary spill!
+        // Primary spill MUST still have exact `originalBytes`, while new edits wrote to a distinct second file!
         XCTAssertEqual(try Data(contentsOf: primarySpill), originalBytes, "Oversized close must never overwrite protected unreadable primary spill")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: secondarySpill.path), "New oversized edits should spill to secondary file")
+        let allSpillsAfterStep2 = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(incident.id.uuidString) && $0.pathExtension == "json" }
+        XCTAssertEqual(allSpillsAfterStep2.count, 2, "New oversized edits should spill to a distinct second file")
 
         // Step 3: Reopen while primary still fails -> edit -> restore readability -> Retry -> Keep Both!
         let win3 = FeedbackMaterialWindow(draft)
@@ -242,7 +246,10 @@ final class Round14HostAppTests: XCTestCase {
         XCTAssertFalse(winA.windowShouldClose(winA.window!))
         XCTAssertTrue(waitUntil(timeout: 3.0) { !winA.isSpillSaveInFlightForTesting && winA.isClosedForTesting })
 
-        let spillA = spillDir.appendingPathComponent("\(incA.id.uuidString).json")
+        let spillA = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(incA.id.uuidString) && $0.pathExtension == "json" })
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillA.path))
         let spillABytes = try Data(contentsOf: spillA)
 

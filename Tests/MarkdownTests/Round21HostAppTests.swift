@@ -401,7 +401,10 @@ final class Round21HostAppTests: XCTestCase {
         XCTAssertEqual(waitOutcome, true, "Once probe completes, dirty oversized edits must spill durably before quit resolves")
 
         // Verify durable readback on disk!
-        let spillFile = spillDir.appendingPathComponent("\(inc.id.uuidString).json")
+        let spillFile = try XCTUnwrap(
+            try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+                .first(where: { $0.lastPathComponent.hasPrefix(inc.id.uuidString) && $0.pathExtension == "json" })
+        )
         XCTAssertTrue(FileManager.default.fileExists(atPath: spillFile.path))
         let persistedText = try String(contentsOf: spillFile, encoding: .utf8)
         XCTAssertTrue(persistedText.contains("RAM-ONLY-EDIT-"))
@@ -507,7 +510,9 @@ final class Round21HostAppTests: XCTestCase {
         store.discardCurrentDraft { discardResult = $0 }
         XCTAssertTrue(confirmationPrompted, "Parent Discard Draft must prompt for disk-only alternates")
         XCTAssertEqual(discardResult, false)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: spillDir.appendingPathComponent("\(draftID.uuidString).json").path))
+        let survivingSpills = try FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(draftID.uuidString) && $0.pathExtension == "json" }
+        XCTAssertFalse(survivingSpills.isEmpty)
     }
 
     // MARK: - H21-06: Delayed background diagnostics must not invalidate ZIP when diagnostics are excluded

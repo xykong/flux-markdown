@@ -799,3 +799,10 @@
 "Quick Look settings were updated, but FluxMarkdown could not record repair completion on disk. Check disk space and permissions, then retry `FluxMarkdown --repair-quicklook` so settings are not reverted on next launch." = "Se actualizaron los ajustes de Vista rápida, pero FluxMarkdown no pudo registrar la finalización de la reparación en disco. Comprueba el espacio en disco y los permisos, y vuelve a ejecutar `FluxMarkdown --repair-quicklook` para que los ajustes no se reviertan en el próximo inicio.";
 "Saved text-only copy of the oldest draft. Alternate diagnostic edits were retained until you review or explicitly discard the draft." = "Se guardó una copia de solo texto del borrador más antiguo. Se conservaron las ediciones de diagnóstico alternativas hasta que revises o descartes explícitamente el borrador.";
 "Show %d Dismissed Cleanup Issues" = "Mostrar %d problemas de limpieza descartados";
+
+/* Round 23 host app & CLI */
+"Could not open this document in an external editor. Reveal it in Finder to choose an editor manually." = "No se pudo abrir este documento en un editor externo. Muéstralo en Finder para elegir un editor manualmente.";
+"The preview is not ready to export yet. Reload the preview, then try exporting again." = "La vista previa aún no está lista para exportar. Recarga la vista previa y vuelve a intentarlo.";
+"Quick Look repair completed, but its stdout result could not be written." = "La reparación de Vista rápida finalizó, pero no se pudo escribir su resultado en stdout.";
+"Quick Look self-test finished, but its stdout result could not be written." = "La autocomprobación de Vista rápida finalizó, pero no se pudo escribir su resultado en stdout.";
+"Could not read the saved report snapshot from local storage." = "No se pudo leer la instantánea del informe guardada en el almacenamiento local.";

@@ -451,11 +451,29 @@ final class CLIExporter: NSObject {
         } else {
             finalReportText = reportText
         }
+        // H23-13: Carry the completeness state into the stdout success record itself when a
+        // limited TSV PDF succeeds, AND require mandatory stderr warning delivery (exiting with
+        // distinct EX_IOERR = 74 if stderr fails while preserving the published PDF file).
+        let finalMessage: String?
+        let requireCompletenessDelivery: Bool
+        if effectiveExitCode == 0, effectiveToStdout, let completenessWarning {
+            if let effectiveMessage {
+                let prefix = effectiveMessage.hasSuffix("\n") ? effectiveMessage : (effectiveMessage + "\n")
+                finalMessage = prefix + completenessWarning
+            } else {
+                finalMessage = completenessWarning
+            }
+            requireCompletenessDelivery = true
+        } else {
+            finalMessage = effectiveMessage
+            requireCompletenessDelivery = false
+        }
         emitTerminalOutputAndExit(
             exitCode: effectiveExitCode,
-            message: effectiveMessage,
+            message: finalMessage,
             messageToStdout: effectiveToStdout,
             report: finalReportText,
+            requireCompletenessDelivery: requireCompletenessDelivery,
             budgetSeconds: outputGrace
         )
     }
@@ -488,16 +506,18 @@ final class CLIExporter: NSObject {
     }
 
     /// Bounds terminal stdout/stderr writes behind an independent monotonic deadline so an unread
-    /// full pipe can NEVER hang CLI exit after PDF publication or timeout has settled (H17-11).
+    /// full pipe can NEVER hang CLI exit after PDF publication or timeout has settled (H17-11, H23-13).
     private func emitTerminalOutputAndExit(
         exitCode: Int32,
         message: String?,
         messageToStdout: Bool,
         report: String?,
+        requireCompletenessDelivery: Bool = false,
         budgetSeconds: TimeInterval
     ) {
         let exitLock = NSLock()
         var didExit = false
+        var stderrDelivered = !requireCompletenessDelivery
         let exitCompleted = DispatchSemaphore(value: 0)
         let invokeExitOnce: (Bool) -> Void = { [exitHandler] _ in
             exitLock.lock()
@@ -506,29 +526,36 @@ final class CLIExporter: NSObject {
                 return
             }
             didExit = true
+            let resolvedCode: Int32 = (exitCode == 0 && requireCompletenessDelivery && !stderrDelivered) ? 74 : exitCode
             exitLock.unlock()
-            exitHandler(exitCode)
+            exitHandler(resolvedCode)
             exitCompleted.signal()
         }
 
-        let writeFD: (String, Bool) -> Void = { [weak self] text, toStdout in
+        let writeFD: (String, Bool) -> Bool = { [weak self] text, toStdout in
             if let hook = self?.terminalOutputWriterForTesting {
                 hook(text, toStdout)
-                return
+                return true
             }
             let fd = toStdout
                 ? (self?.terminalStdoutFDForTesting ?? STDOUT_FILENO)
                 : (self?.terminalStderrFDForTesting ?? STDERR_FILENO)
-            _ = CLITerminalIO.writeBounded(Data(text.utf8), to: fd, budgetSeconds: max(0.05, budgetSeconds))
+            return CLITerminalIO.writeBounded(Data(text.utf8), to: fd, budgetSeconds: max(0.05, budgetSeconds))
         }
 
         // Fast synchronous path ONLY when unit test hooks replace stdio without a blocking writer override.
         if terminalOutputWriterForTesting == nil && (messageOutputHandlerForTesting != nil || reportOutputHandlerForTesting != nil) {
             if let message {
-                if let hook = messageOutputHandlerForTesting { hook(message) } else { writeFD(message, messageToStdout) }
+                if let hook = messageOutputHandlerForTesting { hook(message) } else { _ = writeFD(message, messageToStdout) }
             }
             if let report {
-                if let hook = reportOutputHandlerForTesting { hook(report) } else { writeFD(report, false) }
+                if let hook = reportOutputHandlerForTesting {
+                    hook(report)
+                    exitLock.lock(); stderrDelivered = true; exitLock.unlock()
+                } else {
+                    let ok = writeFD(report, false)
+                    exitLock.lock(); stderrDelivered = ok; exitLock.unlock()
+                }
             }
             invokeExitOnce(false)
             return
@@ -549,6 +576,9 @@ final class CLIExporter: NSObject {
             case (nil, nil): stderrPayload = nil
             }
         }
+        if stderrPayload == nil {
+            exitLock.lock(); stderrDelivered = true; exitLock.unlock()
+        }
 
         let outputGroup = DispatchGroup()
         let boundedBudget = max(0.05, budgetSeconds)
@@ -563,14 +593,17 @@ final class CLIExporter: NSObject {
             outputGroup.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { outputGroup.leave() }
-                writeFD(stderrPayload, false)
+                let ok = writeFD(stderrPayload, false)
+                exitLock.lock()
+                stderrDelivered = ok
+                exitLock.unlock()
             }
         }
         if let stdoutPayload {
             outputGroup.enter()
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { outputGroup.leave() }
-                writeFD(stdoutPayload, true)
+                _ = writeFD(stdoutPayload, true)
             }
         }
         let waitResult = outputGroup.wait(timeout: .now() + boundedBudget)
@@ -1902,60 +1935,127 @@ enum CLITerminalIO {
         _ = Darwin.signal(SIGPIPE, SIG_IGN)
     }()
 
+    /// Injectable readiness/write hooks for deterministic tests covering a descriptor that
+    /// reports writable then blocks in `write` (H23-11, H23-12).
+    static var pollReadinessForTesting: ((Int32, Int32) -> Int32)?
+    static var writeChunkForTesting: ((Int32, UnsafeRawPointer, Int) -> Int)?
+
     static func installPipePolicy() {
         _ = installSigpipeOnce
     }
 
-    /// Writes `data` to `fd` bounded by `budgetSeconds` without mutating the shared file
-    /// description's `O_NONBLOCK` flags. Uses `poll(POLLOUT)` + atomic `PIPE_BUF` (512-byte)
-    /// chunks so an unread full pipe times out cleanly and a closed reader fails immediately.
+    /// Writes `data` to `fd` bounded by an independent monotonic wall-clock deadline (`budgetSeconds`)
+    /// without mutating the shared file description's `O_NONBLOCK` flags. Runs `poll(POLLOUT)` +
+    /// atomic `PIPE_BUF` (512-byte) chunks on a supervised worker so even a blocking `Darwin.write`
+    /// between `poll` and `write` (or on a stalled regular file) returns `false` within `budgetSeconds` (H23-11).
     @discardableResult
     static func writeBounded(_ data: Data, to fd: Int32, budgetSeconds: TimeInterval = 2.0) -> Bool {
         installPipePolicy()
         guard !data.isEmpty else { return true }
+        let boundedBudget = max(0.02, budgetSeconds)
         let bytes = Array(data)
-        let budgetNs = UInt64(max(0.02, budgetSeconds) * 1_000_000_000.0)
+        let budgetNs = UInt64(boundedBudget * 1_000_000_000.0)
         let deadlineNs = DispatchTime.now().uptimeNanoseconds &+ budgetNs
         let maxChunk = 512 // POSIX PIPE_BUF atomic non-blocking chunk after POLLOUT
-        var offset = 0
+        let customPoll = pollReadinessForTesting
+        let customWrite = writeChunkForTesting
 
-        while offset < bytes.count {
-            let now = DispatchTime.now().uptimeNanoseconds
-            if now >= deadlineNs { return false }
-            let remainingMs = Int32(min(Int64(Int32.max), max(1, Int64((deadlineNs - now) / 1_000_000))))
-            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            let pr = Darwin.poll(&pfd, 1, remainingMs)
-            if pr == 0 {
-                return false
+        let stateLock = NSLock()
+        var timedOut = false
+        var succeeded = false
+        let done = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var offset = 0
+            var completedOK = true
+            while offset < bytes.count {
+                stateLock.lock()
+                let abandoned = timedOut
+                stateLock.unlock()
+                if abandoned {
+                    completedOK = false
+                    break
+                }
+                let now = DispatchTime.now().uptimeNanoseconds
+                if now >= deadlineNs {
+                    completedOK = false
+                    break
+                }
+                let remainingMs = Int32(min(Int64(Int32.max), max(1, Int64((deadlineNs - now) / 1_000_000))))
+                if let customPoll {
+                    let revents = customPoll(fd, remainingMs)
+                    if revents <= 0 || (revents & Int32(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        completedOK = false
+                        break
+                    }
+                    guard (revents & Int32(POLLOUT)) != 0 else { continue }
+                } else {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    let pr = Darwin.poll(&pfd, 1, remainingMs)
+                    if pr == 0 {
+                        completedOK = false
+                        break
+                    }
+                    if pr < 0 {
+                        if errno == EINTR { continue }
+                        completedOK = false
+                        break
+                    }
+                    if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                        completedOK = false
+                        break
+                    }
+                    guard (pfd.revents & Int16(POLLOUT)) != 0 else {
+                        continue
+                    }
+                }
+                stateLock.lock()
+                let abandonedBeforeWrite = timedOut
+                stateLock.unlock()
+                if abandonedBeforeWrite {
+                    completedOK = false
+                    break
+                }
+                let chunkLen = min(maxChunk, bytes.count - offset)
+                let written = bytes.withUnsafeBytes { raw -> Int in
+                    guard let base = raw.baseAddress else { return 0 }
+                    let ptr = base.advanced(by: offset)
+                    if let customWrite {
+                        return customWrite(fd, ptr, chunkLen)
+                    }
+                    return Darwin.write(fd, ptr, chunkLen)
+                }
+                if written > 0 {
+                    offset += written
+                } else if written < 0 && errno == EINTR {
+                    continue
+                } else {
+                    completedOK = false
+                    break
+                }
             }
-            if pr < 0 {
-                if errno == EINTR { continue }
-                return false
+            stateLock.lock()
+            if !timedOut {
+                succeeded = completedOK && (offset == bytes.count)
             }
-            if (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
-                return false
-            }
-            guard (pfd.revents & Int16(POLLOUT)) != 0 else {
-                continue
-            }
-            let chunkLen = min(maxChunk, bytes.count - offset)
-            let written = bytes.withUnsafeBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return 0 }
-                return Darwin.write(fd, base.advanced(by: offset), chunkLen)
-            }
-            if written > 0 {
-                offset += written
-            } else if written < 0 && errno == EINTR {
-                continue
-            } else {
-                return false
-            }
+            stateLock.unlock()
+            done.signal()
         }
-        return true
+
+        let waitResult = done.wait(timeout: .now() + boundedBudget)
+        stateLock.lock()
+        if waitResult == .timedOut {
+            timedOut = true
+            succeeded = false
+        }
+        let result = succeeded
+        stateLock.unlock()
+        return result
     }
 
     /// Services stdout and stderr independently under one shared wall-clock budget so a full
-    /// stdout pipe never blocks stderr delivery or vice versa (H22-24).
+    /// stdout pipe never blocks stderr delivery or vice versa. Every requested non-empty stream
+    /// starts marked unsuccessful (`false`) until its write actually finishes (H22-24, H23-12).
     @discardableResult
     static func writeOutputs(
         stdout stdoutData: Data?,
@@ -1965,9 +2065,11 @@ enum CLITerminalIO {
         budgetSeconds: TimeInterval = 2.0
     ) -> (stdoutOK: Bool, stderrOK: Bool) {
         installPipePolicy()
+        let needsStdout = (stdoutData != nil && !(stdoutData!.isEmpty))
+        let needsStderr = (stderrData != nil && !(stderrData!.isEmpty))
         let lock = NSLock()
-        var outOK = true
-        var errOK = true
+        var outOK = !needsStdout
+        var errOK = !needsStderr
         let group = DispatchGroup()
         if let stdoutData, !stdoutData.isEmpty {
             group.enter()
@@ -1985,11 +2087,47 @@ enum CLITerminalIO {
                 group.leave()
             }
         }
-        _ = group.wait(timeout: .now() + max(0.05, budgetSeconds) + 0.25)
+        let waitResult = group.wait(timeout: .now() + max(0.05, budgetSeconds) + 0.25)
         lock.lock()
-        let res = (outOK, errOK)
+        let res = (
+            stdoutOK: waitResult == .timedOut ? (needsStdout ? outOK : true) : outOK,
+            stderrOK: waitResult == .timedOut ? (needsStderr ? errOK : true) : errOK
+        )
         lock.unlock()
         return res
+    }
+
+    /// Delivers mandatory machine-readable stdout and optional stderr for CLI commands such as
+    /// `--repair-quicklook` and `--quicklook-self-test`. When mandatory stdout delivery fails
+    /// after an otherwise successful operation, emits a brief bounded stderr notice if possible
+    /// and returns a nonzero delivery failure exit code without repeating the operation (H23-12).
+    @discardableResult
+    static func deliverMandatoryStdoutResult(
+        operationExitCode: Int32,
+        stdout: Data,
+        stderr: Data?,
+        stdoutDeliveryFailureNotice: String,
+        stdoutFD: Int32 = STDOUT_FILENO,
+        stderrFD: Int32 = STDERR_FILENO,
+        budgetSeconds: TimeInterval = 2.0
+    ) -> Int32 {
+        let io = writeOutputs(
+            stdout: stdout,
+            stderr: stderr,
+            stdoutFD: stdoutFD,
+            stderrFD: stderrFD,
+            budgetSeconds: budgetSeconds
+        )
+        guard io.stdoutOK else {
+            if io.stderrOK, !stdoutDeliveryFailureNotice.isEmpty {
+                let notice = stdoutDeliveryFailureNotice.hasSuffix("\n")
+                    ? stdoutDeliveryFailureNotice
+                    : (stdoutDeliveryFailureNotice + "\n")
+                _ = writeBounded(Data(notice.utf8), to: stderrFD, budgetSeconds: min(0.5, max(0.05, budgetSeconds)))
+            }
+            return operationExitCode != 0 ? operationExitCode : 1
+        }
+        return operationExitCode
     }
 
     /// Emits the mandatory `--register-only` acknowledgment token and returns whether delivery succeeded (H22-24).
