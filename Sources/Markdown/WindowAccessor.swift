@@ -468,6 +468,8 @@ struct WindowAccessor: NSViewRepresentable {
                     ),
                     forKey: window
                 )
+            } else {
+                clearDeferredSearchPlacement(for: window, matchingOwner: ownerID)
             }
             return nil
         }

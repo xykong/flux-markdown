@@ -445,8 +445,28 @@ enum QuickLookRegistration {
     }
 
     static func isValidBundleIdentifier(_ value: String) -> Bool {
-        value.utf8.count <= 128 &&
-            value.range(of: "^[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)+$", options: .regularExpression) != nil
+        // H27-15: Validate exact full-string ASCII bytes matching `[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)+`
+        // without regex `$`, rejecting trailing `\n`, `\r\n`, Unicode line separators, and non-ASCII.
+        let bytes = Array(value.utf8)
+        guard !bytes.isEmpty, bytes.count <= 128 else { return false }
+        var segmentCount = 1
+        var currentSegmentLength = 0
+        for byte in bytes {
+            if byte == 0x2E { // '.'
+                guard currentSegmentLength > 0 else { return false }
+                segmentCount += 1
+                currentSegmentLength = 0
+            } else if (byte >= 0x41 && byte <= 0x5A) // A-Z
+                || (byte >= 0x61 && byte <= 0x7A) // a-z
+                || (byte >= 0x30 && byte <= 0x39) // 0-9
+                || byte == 0x5F // '_'
+                || byte == 0x2D { // '-'
+                currentSegmentLength += 1
+            } else {
+                return false
+            }
+        }
+        return currentSegmentLength > 0 && segmentCount >= 2
     }
 
     static func validEditorState(_ state: [String: String]) -> Bool {
@@ -2895,6 +2915,7 @@ enum QuickLookRegistration {
 
             var checkedPriorRoles = 0
             var unconfirmed = false
+            var hasUnresolvedNonSelfPriorRole = false
             var thirdPartyChanged = false
 
             func verifyHandler(expected: String?, actual: String?, forType type: String) {
@@ -2912,12 +2933,14 @@ enum QuickLookRegistration {
                         unconfirmed = true
                     } else if actual == nil {
                         unconfirmed = true
+                        hasUnresolvedNonSelfPriorRole = true
                     } else if !sameApp(actual, expected) {
                         // If a distinct role changed to an identifier WE wrote for another role (e.g. B -> A),
-                        // treat that as unconfirmed/clobbered rather than preserved (H9-02).
+                        // treat that as unconfirmed/clobbered rather than preserved (H9-02, H27-14).
                         if let afterLower = actual?.lowercased(),
                            wroteHandlersByType[type]?.contains(afterLower) == true {
                             unconfirmed = true
+                            hasUnresolvedNonSelfPriorRole = true
                         } else {
                             thirdPartyChanged = true
                         }
@@ -2967,7 +2990,12 @@ enum QuickLookRegistration {
                 }
             }
 
-            ledgerEditorsRestored = !hadRemainingSelfTakeover && !result.errors.contains { $0.hasPrefix("editor-restore") }
+            // H27-14: Never erase the owned pending baseline ledger when any non-self prior role
+            // could not be confirmed (`actual == nil` or clobbered by a self-written handler) on a
+            // failed repair, so startup reconciliation still restores a later FluxMarkdown takeover!
+            ledgerEditorsRestored = !hadRemainingSelfTakeover
+                && !hasUnresolvedNonSelfPriorRole
+                && !result.errors.contains { $0.hasPrefix("editor-restore") }
             if ownsDefaultGUILedger && !result.errors.isEmpty {
                 _ = writeUnifiedChangeLedger()
             }

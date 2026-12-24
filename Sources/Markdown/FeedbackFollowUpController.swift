@@ -713,13 +713,99 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     /// Tracks which reply/attempt currently owns the shared `issue-<number>` notification
     /// identifier so a late obsolete callback or foreground suppression never removes a newer
-    /// accepted alert for the same Issue (H23-22).
+    /// accepted alert for the same Issue (H23-22) and persists across relaunch (H27-17).
     private var activeNotificationOwnerByIssue: [Int: (replyID: String, attemptSeq: UInt64)] = [:]
+    private static let activeNotificationOwnersDefaultsKey = "feedback.activeNotificationOwners"
+    /// Optional test seam supplying delivered/pending notification owners `(issueNumber -> replyID)`
+    /// for reconciliation across relaunch without touching `UNUserNotificationCenter` (H27-17).
+    var deliveredNotificationOwnersProviderForTesting: (() -> [Int: String])? = nil
+
+    private var persistedNotificationOwners: [String: String] {
+        get { (defaults.dictionary(forKey: Self.activeNotificationOwnersDefaultsKey) as? [String: String]) ?? [:] }
+        set {
+            if newValue.isEmpty {
+                defaults.removeObject(forKey: Self.activeNotificationOwnersDefaultsKey)
+            } else {
+                defaults.set(newValue, forKey: Self.activeNotificationOwnersDefaultsKey)
+            }
+        }
+    }
+
+    private func recordActiveNotificationOwner(replyID: String, attemptSeq: UInt64, forIssue issueNumber: Int) {
+        activeNotificationOwnerByIssue[issueNumber] = (replyID: replyID, attemptSeq: attemptSeq)
+        var persisted = persistedNotificationOwners
+        persisted[String(issueNumber)] = replyID
+        persistedNotificationOwners = persisted
+    }
+
+    private func clearActiveNotificationOwner(forIssue issueNumber: Int) {
+        activeNotificationOwnerByIssue.removeValue(forKey: issueNumber)
+        var persisted = persistedNotificationOwners
+        if persisted.removeValue(forKey: String(issueNumber)) != nil {
+            persistedNotificationOwners = persisted
+        }
+    }
+
+    private func restorePersistedNotificationOwners() {
+        for (key, replyID) in persistedNotificationOwners {
+            if let issueNumber = Int(key), !replyID.isEmpty, activeNotificationOwnerByIssue[issueNumber] == nil {
+                activeNotificationOwnerByIssue[issueNumber] = (replyID: replyID, attemptSeq: 0)
+            }
+        }
+        reconcileSystemNotificationOwners()
+    }
+
+    /// Reconciles live delivered/pending notification owners into `activeNotificationOwnerByIssue`
+    /// without overriding a newer in-session accepted attempt (`attemptSeq > 0`) (H27-17).
+    func reconcileSystemNotificationOwners() {
+        if let provider = deliveredNotificationOwnersProviderForTesting {
+            let liveOwners = provider()
+            for (issueNumber, replyID) in liveOwners where !replyID.isEmpty {
+                if let existing = activeNotificationOwnerByIssue[issueNumber], existing.attemptSeq > 0 {
+                    continue
+                }
+                activeNotificationOwnerByIssue[issueNumber] = (replyID: replyID, attemptSeq: 0)
+            }
+            return
+        }
+        guard systemNotificationsAvailable else { return }
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { [weak self] delivered in
+            var parsed: [Int: String] = [:]
+            for notif in delivered {
+                let id = notif.request.identifier
+                guard id.hasPrefix("issue-"),
+                      let num = Int(id.dropFirst("issue-".count)),
+                      let replyID = notif.request.content.userInfo["reply"] as? String,
+                      !replyID.isEmpty else { continue }
+                parsed[num] = replyID
+            }
+            center.getPendingNotificationRequests { [weak self] pending in
+                for req in pending {
+                    let id = req.identifier
+                    guard id.hasPrefix("issue-"),
+                          let num = Int(id.dropFirst("issue-".count)),
+                          let replyID = req.content.userInfo["reply"] as? String,
+                          !replyID.isEmpty else { continue }
+                    parsed[num] = replyID
+                }
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    for (issueNumber, replyID) in parsed {
+                        if let existing = self.activeNotificationOwnerByIssue[issueNumber], existing.attemptSeq > 0 {
+                            continue
+                        }
+                        self.recordActiveNotificationOwner(replyID: replyID, attemptSeq: 0, forIssue: issueNumber)
+                    }
+                }
+            }
+        }
+    }
 
     /// Retires both pending and delivered macOS notifications for `issueNumber` whenever ownership
     /// changes (unlink, untrack, conflict switch, reply checks disabled, or last unread reply opened) (H22-57).
     private func retireIssueNotification(issueNumber: Int) {
-        activeNotificationOwnerByIssue.removeValue(forKey: issueNumber)
+        clearActiveNotificationOwner(forIssue: issueNumber)
         let identifier = "issue-\(issueNumber)"
         if let remover = notificationRemover {
             remover([identifier])
@@ -995,6 +1081,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         super.init()
         defaults.register(defaults: ["feedback.followReplies": true])
         followRepliesEnabled = defaults.bool(forKey: "feedback.followReplies")
+        restorePersistedNotificationOwners()
         if deferInitialLoad {
             loadInitialStateAsync()
         } else {
@@ -2389,9 +2476,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             persistRevision &+= 1
             persistAsync()
             // Only this activated comment is acknowledged. Dismissing a banner never calls this path.
-            // Retire the notification when its recorded owner is acknowledged (preserving a newer
-            // owner) or when no unread replies remain for this Issue (H6-20, H22-57, H24-40).
-            if activeNotificationOwnerByIssue[item.issue.number]?.replyID == item.id {
+            // Retire the notification when its recorded or live delivered owner is acknowledged
+            // (preserving a newer owner across relaunches) or when no unread replies remain for
+            // this Issue (H6-20, H22-57, H24-40, H27-17).
+            let currentOwnerReplyID = activeNotificationOwnerByIssue[item.issue.number]?.replyID
+                ?? deliveredNotificationOwnersProviderForTesting?()[item.issue.number]
+            if currentOwnerReplyID == item.id {
                 retireIssueNotification(issueNumber: item.issue.number)
             } else {
                 retireIssueNotificationIfNoUnread(issueNumber: item.issue.number)
@@ -4766,7 +4856,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         if stillEligible {
                             self.notifiedLog = Self.appendNotifiedID(targetID, to: self.notifiedLog, limit: 1000)
                             if (self.latestAcceptedAttemptSeqByIssue[issueNumber] ?? 0) <= attemptSeq {
-                                self.activeNotificationOwnerByIssue[issueNumber] = (replyID: targetID, attemptSeq: attemptSeq)
+                                self.recordActiveNotificationOwner(replyID: targetID, attemptSeq: attemptSeq, forIssue: issueNumber)
                             }
                             self.latestAcceptedAttemptSeqByIssue[issueNumber] = max(
                                 self.latestAcceptedAttemptSeqByIssue[issueNumber] ?? 0,

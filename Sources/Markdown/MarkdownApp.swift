@@ -208,38 +208,25 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let resolvedURL = resolved.url
                 // Sequence every request ONCE per canonical document across position, search, and
                 // window-placement stores, clearing omitted older intents whenever a newer arrival
-                // supersedes them so delayed aliases never apply stale Find or frame state (H10-05, H22-06, H26-10).
+                // supersedes them so delayed aliases never apply stale Find or frame state (H10-05, H22-06, H26-10, H27-12).
                 let canonicalPath = resolved.canonicalPath
-                var id: UUID? = nil
-                var searchID: UUID? = nil
-                var placementID: UUID? = nil
-                let accepted: Bool = Self.openRequestSequenceLock.withLock {
-                    guard positionStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath),
-                          searchStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath),
-                          placementStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath) else {
-                        return false
-                    }
-                    if let position = request.position {
-                        id = positionStore.setIfNewer(position, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
-                    } else {
-                        _ = positionStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
-                    }
-                    if request.wantsSearch {
-                        searchID = searchStore.setIfNewer(.search, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
-                    } else {
-                        _ = searchStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
-                    }
-                    if let placement = request.windowPlacement {
-                        placementID = placementStore.setIfNewer(placement, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
-                    } else {
-                        _ = placementStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
-                    }
-                    return true
-                }
-                guard accepted else {
+                guard let accepted = Self.acceptDocumentOpenIntents(
+                    for: resolvedURL,
+                    canonicalPath: canonicalPath,
+                    arrivalSequence: arrivalSeq,
+                    position: request.position,
+                    wantsSearch: request.wantsSearch,
+                    windowPlacement: request.windowPlacement,
+                    positionStore: positionStore,
+                    searchStore: searchStore,
+                    placementStore: placementStore
+                ) else {
                     onSuperseded?()
                     return
                 }
+                let id = accepted.positionID
+                let searchID = accepted.searchID
+                let placementID = accepted.placementID
                 performOpen(resolvedURL) { document, alreadyOpen, error in
                     DispatchQueue.main.async {
                         if let error {
@@ -254,11 +241,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             }
                             return
                         }
-                        let stillCurrent = Self.openRequestSequenceLock.withLock {
-                            positionStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath)
-                                && searchStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath)
-                                && placementStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath)
-                        }
+                        let stillCurrent = Self.isDocumentOpenArrivalCurrent(
+                            arrivalSeq,
+                            forCanonicalPath: canonicalPath,
+                            positionStore: positionStore,
+                            searchStore: searchStore,
+                            placementStore: placementStore
+                        )
                         guard stillCurrent else {
                             if let id { positionStore.discard(for: resolvedURL, id: id, canonicalPath: canonicalPath) }
                             if let searchID { searchStore.discard(for: resolvedURL, id: searchID, canonicalPath: canonicalPath) }
@@ -277,6 +266,71 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
             }
+        }
+    }
+
+    struct AcceptedDocumentOpenIntents {
+        let positionID: UUID?
+        let searchID: UUID?
+        let placementID: UUID?
+    }
+
+    /// Atomically sequences a document open arrival across position, search, and window-placement
+    /// stores under `openRequestSequenceLock`, advancing all three and clearing omitted older
+    /// intents whenever `arrivalSequence` is still current for `canonicalPath` (H26-10, H27-12).
+    static func acceptDocumentOpenIntents(
+        for resolvedURL: URL,
+        canonicalPath: String,
+        arrivalSequence: UInt64,
+        position: DocumentPosition?,
+        wantsSearch: Bool,
+        windowPlacement: SearchWindowPlacement?,
+        positionStore: DocumentPositionStore = .shared,
+        searchStore: DocumentPositionStore = DocumentPositionStore.searchRequests,
+        placementStore: DocumentWindowPlacementStore = .shared
+    ) -> AcceptedDocumentOpenIntents? {
+        openRequestSequenceLock.withLock {
+            guard positionStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath),
+                  searchStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath),
+                  placementStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath) else {
+                return nil
+            }
+            let posID: UUID?
+            if let position {
+                posID = positionStore.setIfNewer(position, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSequence)
+            } else {
+                _ = positionStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSequence)
+                posID = nil
+            }
+            let searchID: UUID?
+            if wantsSearch {
+                searchID = searchStore.setIfNewer(.search, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSequence)
+            } else {
+                _ = searchStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSequence)
+                searchID = nil
+            }
+            let placementID: UUID?
+            if let windowPlacement {
+                placementID = placementStore.setIfNewer(windowPlacement, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSequence)
+            } else {
+                _ = placementStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSequence)
+                placementID = nil
+            }
+            return AcceptedDocumentOpenIntents(positionID: posID, searchID: searchID, placementID: placementID)
+        }
+    }
+
+    static func isDocumentOpenArrivalCurrent(
+        _ arrivalSequence: UInt64,
+        forCanonicalPath canonicalPath: String,
+        positionStore: DocumentPositionStore = .shared,
+        searchStore: DocumentPositionStore = DocumentPositionStore.searchRequests,
+        placementStore: DocumentWindowPlacementStore = .shared
+    ) -> Bool {
+        openRequestSequenceLock.withLock {
+            positionStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath)
+                && searchStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath)
+                && placementStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath)
         }
     }
 
