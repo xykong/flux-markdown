@@ -129,7 +129,15 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             view.evaluateJavaScript("window.__issue64FeedbackMessages.push(\(json))")
             return
         }
-        fputs("JS: \(message.body)\n",stderr)
+        // B25-48: Encode line terminators so arbitrary multiline JavaScript diagnostics stay on ONE
+        // physical `JS: ...` line and can NEVER spoof a bare column-0 `PROBE_WEB_CONTENT_PID` line!
+        let escapedBody = String(describing: message.body)
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        fputs("JS: \(escapedBody)\n",stderr)
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         if ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_REPORT_PROCESS"] == "1" {

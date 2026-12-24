@@ -73,10 +73,28 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           RESOURCES_DIR="${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}"
+          if [ -L "$RESOURCES_DIR" ] || [ ! -d "$RESOURCES_DIR" ]; then
+            echo "error: QuickLook Resources directory is missing or symlinked: $RESOURCES_DIR" >&2
+            exit 1
+          fi
           FOUND_ROOTS=()
-          for candidate in "$RESOURCES_DIR/dist/assets" "$RESOURCES_DIR/WebRenderer/assets"; do
-            if [ -d "$candidate" ]; then
-              FOUND_ROOTS+=("$candidate")
+          for root_name in dist WebRenderer; do
+            root_path="$RESOURCES_DIR/$root_name"
+            if [ -L "$root_path" ]; then
+              echo "error: Symlinked QuickLook WebRenderer root is forbidden: $root_path" >&2
+              exit 1
+            fi
+            if [ -e "$root_path" ]; then
+              if [ ! -d "$root_path" ]; then
+                echo "error: QuickLook WebRenderer root is not a directory: $root_path" >&2
+                exit 1
+              fi
+              assets_path="$root_path/assets"
+              if [ -L "$assets_path" ] || [ ! -d "$assets_path" ]; then
+                echo "error: QuickLook WebRenderer assets directory is missing or symlinked: $assets_path" >&2
+                exit 1
+              fi
+              FOUND_ROOTS+=("$assets_path")
             fi
           done
           if [ "${#FOUND_ROOTS[@]}" -eq 0 ]; then

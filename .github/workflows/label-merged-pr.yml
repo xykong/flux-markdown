@@ -758,8 +758,14 @@ jobs:
             // and comma-separated parallel negative closing lists (`does not fix #10, resolve #11, or close #12`)
             // while keeping comma-separated affirmative clauses (`Does not fix #99, closes #46`),
             // contrast clauses (`but`, `yet`, `however`), and new sentences labeled (B11-22, B12-23, B13-25, B14-23, B18-20).
-            const adv = '(?:currently|presently|still|now|yet|fully|completely|entirely|actually|really|directly|necessarily|alone|automatically|quite|even|properly|reliably|consistently|strictly|truly|intentionally|ever|always|immediately|merely|simply|only|here|itself|likely|obviously|clearly|really|actually)';
-            const listAdv = '(?:currently|presently|now|fully|completely|entirely|actually|really|directly|necessarily|alone|automatically|quite|even|properly|reliably|consistently|strictly|truly|intentionally|ever|always|immediately|merely|simply|only|here|itself|likely|obviously|clearly)';
+            // B25-27: Handle coordinated adverbs (`directly or indirectly`, `fully or partially`)
+            // and shared negative auxiliaries across `and`-coordinated verbs (`Does not yet fix #10
+            // and resolve #11`, `Does not fix #10, resolve #11, and close #12`) while preserving
+            // positive contrast clauses (`but fixes #42`) and affirmative comma clauses (`Does not fix #99, closes #46`).
+            const adv = '(?:currently|presently|still|now|yet|fully|partially|completely|entirely|actually|really|directly|indirectly|necessarily|alone|automatically|quite|even|properly|reliably|consistently|strictly|truly|intentionally|ever|always|immediately|merely|simply|only|here|itself|likely|obviously|clearly)';
+            const listAdv = '(?:currently|presently|now|fully|partially|completely|entirely|actually|really|directly|indirectly|necessarily|alone|automatically|quite|even|properly|reliably|consistently|strictly|truly|intentionally|ever|always|immediately|merely|simply|only|here|itself|likely|obviously|clearly)';
+            const advPhrase = `(?:${adv}(?:\\s+(?:or|nor|and)\\s+${adv})*)`;
+            const listAdvPhrase = `(?:${listAdv}(?:\\s+(?:or|nor|and)\\s+${listAdv})*)`;
             // B22-78 & B24-24: Support chained epistemic/hedging predicates (`appear likely to`,
             // `seem unable to`, `prove sufficient to`) and bounded parenthetical discourse qualifiers
             // (`does not, however, fix #41`) at the clause level while keeping contrast clauses
@@ -767,31 +773,42 @@ jobs:
             const hedgeVerb = '(?:appear(?:s|ed|ing)?|seem(?:s|ed|ing)?|look(?:s|ed)?|sound(?:s|ed)?|prove(?:s|d|n)?|turn(?:s|ed|ing)?\\s+out)';
             const predAdj = '(?:intended|meant|designed|supposed|expected|planned|planning|attempting|trying|aiming|going|able|likely|known|ready|proven|confirmed|verified|guaranteed|sure|certain|believed|thought|sufficient)';
             const intentVerb = '(?:plan(?:s|ned|ning)?|intend(?:s|ed)?|aim(?:s|ed)?|try(?:ing)?|tri(?:es|ed)|attempt(?:s|ed|ing)?|mean(?:s|t)?|seek(?:s|ing)?|claim(?:s|ed|ing)?|promise(?:s|d)?|purport(?:s|ed)?|appear(?:s|ed|ing)?|seem(?:s|ed|ing)?|help(?:s|ed|ing)?|tend(?:s|ed)?|manage(?:s|d)?|happen(?:s|ed)?|look(?:s|ed)?)';
-            const intent = `(?:(?:${hedgeVerb}\\s+(?:(?:to\\s+be|${adv})\\s+){0,2})?${predAdj}|${intentVerb})\\s+to`;
+            const intent = `(?:(?:${hedgeVerb}\\s+(?:(?:to\\s+be|${advPhrase})\\s+){0,2})?${predAdj}|${intentVerb})\\s+to`;
             const parentheticalQual = '(?:,\\s*(?:however|though|of\\s+course|in\\s+fact|in\\s+practice|actually|unfortunately|necessarily|really|alone|yet|still|currently|presently|apparently|evidently)\\s*,\\s*)';
-            const standaloneNegQualifier = `(?:\\b(?:unlikely|unable|insufficient|fail(?:s|ed|ing)?|refus(?:es|ed|ing)|declin(?:es|ed|ing)|hesitat(?:es|ed|ing))\\s+(?:${adv}\\s+){0,2}to\\s+(?:${adv}\\s+){0,2})`;
+            const standaloneNegQualifier = `(?:\\b(?:unlikely|unable|insufficient|fail(?:s|ed|ing)?|refus(?:es|ed|ing)|declin(?:es|ed|ing)|hesitat(?:es|ed|ing))\\s+(?:${advPhrase}\\s+){0,2}to\\s+(?:${advPhrase}\\s+){0,2})`;
             const issueRefTok = '(?:(?:https:\\/\\/github\\.com\\/xykong\\/flux-markdown\\/issues\\/|xykong\\/flux-markdown#)|#)\\d+';
-            const negHead = `(?:(?:\\b(?:neither|nor|not|no\\s+longer|no|never|without|doesn['’]t|does\\s+not|don['’]t|do\\s+not|didn['’]t|did\\s+not|won['’]t|will\\s+not|cannot|can\\s+not|can['’]t|couldn['’]t|could\\s+not|wouldn['’]t|would\\s+not|shouldn['’]t|should\\s+not|mightn['’]t|might\\s+not|mustn['’]t|must\\s+not|hasn['’]t|has\\s+not|haven['’]t|have\\s+not|hadn['’]t|had\\s+not|isn['’]t|is\\s+not|aren['’]t|are\\s+not|wasn['’]t|was\\s+not|weren['’]t|were\\s+not)(?:\\s+|(?=,\\s*))(?:${parentheticalQual})?(?:${adv}\\s+){0,3}(?:${intent}\\s+(?:${adv}\\s+){0,2}){0,2})|${standaloneNegQualifier})`;
-            const commaIssueItem = `(?:[a-z][a-z'’-]*\\s+(?:(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${listAdv})\\s+){0,2}${issueRefTok}\\s*,\\s*(?:${listAdv}\\s+){0,2}(?:to\\s+(?:${listAdv}\\s+){0,2})?)`;
-            const coordOrPhrase = `(?:[a-z][a-z'’-]*\\s+(?:${issueRefTok}(?:\\s+|(?=,))|(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${adv})\\s+){0,4}(?:,\\s*)?(?:or|nor)\\s+(?:${adv}\\s+){0,2}(?:to\\s+(?:${adv}\\s+){0,2})?)`;
+            const negHead = `(?:(?:\\b(?:neither|nor|not|no\\s+longer|no|never|without|doesn['’]t|does\\s+not|don['’]t|do\\s+not|didn['’]t|did\\s+not|won['’]t|will\\s+not|cannot|can\\s+not|can['’]t|couldn['’]t|could\\s+not|wouldn['’]t|would\\s+not|shouldn['’]t|should\\s+not|mightn['’]t|might\\s+not|mustn['’]t|must\\s+not|hasn['’]t|has\\s+not|haven['’]t|have\\s+not|hadn['’]t|had\\s+not|isn['’]t|is\\s+not|aren['’]t|are\\s+not|wasn['’]t|was\\s+not|weren['’]t|were\\s+not)(?:\\s+|(?=,\\s*))(?:${parentheticalQual})?(?:${advPhrase}\\s+){0,3}(?:${intent}\\s+(?:${advPhrase}\\s+){0,2}){0,2})|${standaloneNegQualifier})`;
+            const commaIssueItem = `(?:[a-z][a-z'’-]*\\s+(?:(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${listAdvPhrase})\\s+){0,2}${issueRefTok}\\s*,\\s*(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+(?:${listAdvPhrase}\\s+){0,2})?)`;
+            const coordOrPhrase = `(?:[a-z][a-z'’-]*\\s+(?:${issueRefTok}(?:\\s+|(?=,))|(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${advPhrase})\\s+){0,4}(?:,\\s*)?(?:or|nor)\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?)`;
+            const coordAndPhrase = `(?:[a-z][a-z'’-]*\\s+(?:${issueRefTok}(?:\\s+|(?=,))|(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${advPhrase})\\s+){0,4}(?:,\\s*)?and\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?)`;
             const negationRe = new RegExp(
               `${negHead}(?:(?:${commaIssueItem}){0,5}${coordOrPhrase}){0,3}$`,
               'i'
             );
+            const sharedNegAndRe = new RegExp(
+              `${negHead}(?:(?:${commaIssueItem}){0,5}(?:${coordOrPhrase}|${coordAndPhrase})){1,3}$`,
+              'i'
+            );
+            const bareInfAuxRe = /\b(?:doesn['’]t|does\s+not|don['’]t|do\s+not|didn['’]t|did\s+not|won['’]t|will\s+not|cannot|can\s+not|can['’]t|couldn['’]t|could\s+not|wouldn['’]t|would\s+not|shouldn['’]t|should\s+not|mightn['’]t|might\s+not|mustn['’]t|must\s+not)\b|\b(?:unlikely|unable|insufficient|fail(?:s|ed|ing)?|refus(?:es|ed|ing)|declin(?:es|ed|ing)|hesitat(?:es|ed|ing)|intended|meant|designed|supposed|expected|planned|attempting|trying|aiming|going|able|likely|plan(?:s|ned|ning)?|intend(?:s|ed)?|aim(?:s|ed)?|try(?:ing)?|tri(?:es|ed)|attempt(?:s|ed|ing)?)\s+(?:[a-z]+\s+){0,2}to\b/i;
+            const baseInfVerbRe = /^(?:close|fix|resolve|ref|track)\b/i;
             const commaSeriesNegationRe = new RegExp(
               `${negHead}(?:${commaIssueItem}){1,5}$`,
               'i'
             );
-            const trailingItemNoFinalComma = `(?:[a-z][a-z'’-]*\\s+(?:(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${listAdv})\\s+){0,2}${issueRefTok}\\s*,?\\s*(?:${listAdv}\\s+){0,2}(?:to\\s+(?:${listAdv}\\s+){0,2})?)`;
-            // B19-27: Accept coordinated negative lists both WITH and WITHOUT an Oxford comma
-            // before final `or`/`nor` (e.g. `does not fix #10, resolve #11 or close #12` and
-            // `neither fixes #10, resolves #11, close #12 nor tracks #13`), while keeping
-            // affirmative comma clauses (`Does not fix #99, closes #46`) labeled!
+            const trailingItemNoFinalComma = `(?:[a-z][a-z'’-]*\\s+(?:(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${listAdvPhrase})\\s+){0,2}${issueRefTok}\\s*,?\\s*(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+(?:${listAdvPhrase}\\s+){0,2})?)`;
+            // B19-27 & B25-27: Accept coordinated negative lists WITH or WITHOUT an Oxford comma
+            // before final `or`/`nor` (and `and` when sharing a negative auxiliary with a base verb),
+            // while keeping affirmative comma clauses (`Does not fix #99, closes #46`) and finite
+            // second predicates (`This no longer closes #47 and fixes #48`) labeled!
             const trailingOrSeriesRe = new RegExp(
-              `^(?:\\s*,?\\s*|\\s*,\\s*(?:(?:${listAdv}\\s+){0,2}(?:to\\s+)?${commaIssueItem}){0,3}(?:${listAdv}\\s+){0,2}(?:to\\s+)?${trailingItemNoFinalComma})(?:or|nor)\\s+(?:${adv}\\s+){0,2}(?:to\\s+(?:${adv}\\s+){0,2})?(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\\s+${issueRefTok}\\b`,
+              `^(?:\\s*,?\\s*|\\s*,\\s*(?:(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${commaIssueItem}){0,3}(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${trailingItemNoFinalComma})(?:or|nor)\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\\s+${issueRefTok}\\b`,
               'i'
             );
-            const advNoOnly = '(?:currently|presently|still|now|yet|fully|completely|entirely|actually|really|directly|necessarily|alone|automatically|quite|even|properly|reliably|consistently|strictly|truly|intentionally|ever|always|immediately|merely|simply|here|itself)';
+            const trailingAndBaseSeriesRe = new RegExp(
+              `^(?:\\s*,?\\s*|\\s*,\\s*(?:(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${commaIssueItem}){0,3}(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${trailingItemNoFinalComma})and\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?(?:close|fix|resolve|ref|track)\\s+${issueRefTok}\\b`,
+              'i'
+            );
+            const advNoOnly = '(?:currently|presently|still|now|yet|fully|partially|completely|entirely|actually|really|directly|indirectly|necessarily|alone|automatically|quite|even|properly|reliably|consistently|strictly|truly|intentionally|ever|always|immediately|merely|simply|here|itself)';
             const pairedAdditivePrefixRe = new RegExp(`\\bnot\\s+only\\s+(?:${advNoOnly}\\s+){0,2}$`, 'i');
             const pairedAdditiveSuffixRe = /(?:,?\s*\bbut\b(?:\s+[^.;!?]{0,80})?\balso\b|,\s*[^.;!?]{0,40}\balso\b)/i;
             const pattern = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\s+(?:(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#)|#)(\d+)\b/gi;
@@ -810,7 +827,9 @@ jobs:
                 // Restrict negation check to the current sentence/clause (splitting on `.`, `;`, `!`, `?`).
                 // Comma-separated medial items (`does not fix #10, resolve #11, or close #12`) inherit
                 // negation ONLY when the same sentence continues into an explicit `, or/nor <verb> #<num>`
-                // series, preserving affirmative comma clauses (`Does not fix #99, closes #46`) (B9-33, B12-23, B18-20).
+                // series (or `, and <base-verb> #<num>` under a shared negative auxiliary), preserving
+                // affirmative comma clauses (`Does not fix #99, closes #46`) and finite predicates
+                // (`This no longer closes #47 and fixes #48`) (B9-33, B12-23, B18-20, B25-27).
                 const clauseSep = Math.max(
                   tokenizedPrefix.lastIndexOf('.'),
                   tokenizedPrefix.lastIndexOf(';'),
@@ -830,7 +849,15 @@ jobs:
                 const isPairedAdditive = pairedAdditivePrefixRe.test(prefix) && pairedAdditiveSuffixRe.test(sentenceSuffix);
                 if (!isPairedAdditive) {
                   if (negationRe.test(prefix)) continue;
-                  if (commaSeriesNegationRe.test(prefix) && trailingOrSeriesRe.test(sentenceSuffix)) continue;
+                  if (sharedNegAndRe.test(prefix) && bareInfAuxRe.test(prefix) && baseInfVerbRe.test(match[0])) {
+                    continue;
+                  }
+                  if (commaSeriesNegationRe.test(prefix)) {
+                    if (trailingOrSeriesRe.test(sentenceSuffix)) continue;
+                    if (bareInfAuxRe.test(prefix) && baseInfVerbRe.test(match[0]) && trailingAndBaseSeriesRe.test(sentenceSuffix)) {
+                      continue;
+                    }
+                  }
                 }
                 const num = parseInt(match[1], 10);
                 if (num > 0) issueSet.add(num);

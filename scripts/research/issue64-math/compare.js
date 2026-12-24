@@ -4,6 +4,11 @@ const cases=JSON.parse(source),root=document.getElementById('root'),engine=MathJ
 function normalizeFontFamily(raw) {
   return String(raw || '').trim().replace(/^["']+|["']+$/g, '').toLowerCase();
 }
+function isExpectedMathFontFamily(normFamily) {
+  if (!normFamily) return false;
+  return /^(?:mjx|mathjax|katex|stix|newcm|computer\s*modern)/.test(normFamily)
+    || /mjx|mathjax|newcm/.test(normFamily);
+}
 function collectUsedFontFamilies(container) {
   const used = new Set();
   for (const el of container.querySelectorAll('mjx-container, mjx-container *')) {
@@ -47,11 +52,26 @@ function inspectFonts(container) {
   }
   const usedFamilyList = [...usedFamilies].sort();
   if (engine === 'chtml') {
-    // B24-37: CHTML comparison MUST verify at least one registered math font face is actually used
-    // AND loaded (never accepting fallback rendering when face registration is empty or unused)!
-    const hasLoadedUsedFace = records.some(r => r.used && r.status === 'loaded');
-    if (!hasLoadedUsedFace) {
-      throw new Error(`CHTML render loaded zero used font faces (usedFamilies=${JSON.stringify(usedFamilyList)}, faces=${records.length})`);
+    // B24-37 & B25-39: CHTML comparison MUST verify at least one expected math font family
+    // (e.g. MJX/MathJax/NewCM) is BOTH referenced in visible glyph runs AND loaded in document.fonts,
+    // rejecting fallback-only font evidence!
+    const usedMathFamilies = usedFamilyList.filter(isExpectedMathFontFamily);
+    if (usedMathFamilies.length === 0) {
+      throw new Error(`CHTML render referenced zero expected math font families (usedFamilies=${JSON.stringify(usedFamilyList)})`);
+    }
+    const loadedMathFamilies = new Set(
+      records
+        .filter(r => r.used && r.status === 'loaded')
+        .map(r => normalizeFontFamily(r.family))
+        .filter(isExpectedMathFontFamily)
+    );
+    if (loadedMathFamilies.size === 0) {
+      throw new Error(`CHTML render loaded zero expected math font faces (usedMathFamilies=${JSON.stringify(usedMathFamilies)}, faces=${JSON.stringify(records)})`);
+    }
+    for (const fam of usedMathFamilies) {
+      if (!loadedMathFamilies.has(fam)) {
+        throw new Error(`Expected CHTML math font family did not load: ${fam}`);
+      }
     }
   }
   return { fontStatus: records, usedFontFamilies: usedFamilyList };

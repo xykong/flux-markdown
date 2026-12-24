@@ -547,14 +547,32 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
             # Checkout already bumped to 2.0.0 while v1.0.1 manual tap handoff is pending!
             (repo / '.version').write_text('2.0.0\n', encoding='utf-8')
 
-            env = _clean_git_env({'FLUX_ALLOW_LOCAL_TAP_ORIGIN': '1'})
+            # B25-05: Formal finalization requires canonical https://github.com/xykong/homebrew-tap.git
+            # (with NO FLUX_ALLOW_LOCAL_TAP_ORIGIN=1). Route only network transport (fetch/push/ls-remote)
+            # to the local bare repo via a test git shim while keeping `remote get-url` canonical!
+            fake_bin = tmp / 'bin'
+            fake_bin.mkdir()
+            (fake_bin / 'git').write_text(textwrap.dedent(f"""\
+                #!/bin/sh
+                REAL_GIT=/usr/bin/git
+                for a in "$@"; do
+                    case "$a" in
+                        fetch|push|ls-remote)
+                            exec "$REAL_GIT" -c "url.{bare}.insteadOf=https://github.com/xykong/homebrew-tap.git" "$@"
+                            ;;
+                    esac
+                done
+                exec "$REAL_GIT" "$@"
+            """), encoding='utf-8')
+            (fake_bin / 'git').chmod(0o755)
+            env = _clean_git_env({'PATH': f'{fake_bin}:/usr/bin:/bin:/usr/sbin:/sbin'})
             subprocess.run(['git', 'init', '--bare', '-q', str(bare)], env=env, check=True)
             (tap / 'Casks').mkdir(parents=True)
             (tap / 'Drafts').mkdir(parents=True)
             (tap / 'Casks/flux-markdown.rb').write_text('cask "flux-markdown" do\n  version "1.0.0"\n  sha256 "0"*64\nend\n', encoding='utf-8')
             (tap / 'Drafts/flux-markdown-official.rb').write_text('cask "flux-markdown" do\n  version "1.0.0"\n  sha256 "0"*64\nend\n', encoding='utf-8')
             _init_repo(tap, env)
-            subprocess.run(['git', 'remote', 'add', 'origin', str(bare)], cwd=tap, env=env, check=True)
+            subprocess.run(['git', 'remote', 'add', 'origin', 'https://github.com/xykong/homebrew-tap.git'], cwd=tap, env=env, check=True)
             subprocess.run(['git', 'push', '-q', '-u', 'origin', 'master'], cwd=tap, env=env, check=True)
             base_oid = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=tap, env=env, text=True).strip()
 
@@ -588,6 +606,9 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
                 'rendered_tap_sha256': tap_sha,
                 'rendered_official_sha256': off_sha,
                 'dmg_sha256': dmg_sha,
+                'tap_repo': 'xykong/homebrew-tap',
+                'manifest_sha256': mf_sha,
+                'local_test_origin': False,
                 'commit_msg': 'Update flux-markdown to 1.0.1',
                 'tap_has_origin': True,
                 'changed_files': ['Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb'],
@@ -825,17 +846,20 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
         )
         self.assertEqual(rc, 125)
 
-        # B24-32: Empty `{}` / missing case / recovered=False rejected; complete 3-case result passes!
+        # B24-32 & B25-47: Empty `{}` / missing case / recovered=False rejected; complete 3-distinct-case result passes!
         with self.assertRaises(ValueError):
             http_mod.validate_probe_outputs('{}', '{}')
-        valid_case = {'sourcePreserved': True, 'followingFormulaRendered': True, 'exportRejected': True, 'feedbackTriggerPresent': True}
+        valid_cases = [
+            {'caseId': cid, 'sourcePreserved': True, 'followingFormulaRendered': True, 'exportRejected': True, 'feedbackTriggerPresent': True}
+            for cid in ('mglyph', 'svg-image', 'html-image')
+        ]
         with self.assertRaises(ValueError):
-            http_mod.validate_probe_outputs('{"loaded":true}', json.dumps({'cases': [valid_case, valid_case], 'recovered': True}))
+            http_mod.validate_probe_outputs('{"loaded":true}', json.dumps({'cases': valid_cases[:2], 'recovered': True}))
         with self.assertRaises(ValueError):
-            http_mod.validate_probe_outputs('{"loaded":true}', json.dumps({'cases': [valid_case] * 3, 'recovered': False}))
+            http_mod.validate_probe_outputs('{"loaded":true}', json.dumps({'cases': valid_cases, 'recovered': False}))
         ctrl, math_obj = http_mod.validate_probe_outputs(
             '{"loaded":true}',
-            json.dumps({'cases': [valid_case] * 3, 'recovered': True}),
+            json.dumps({'cases': valid_cases, 'recovered': True}),
         )
         self.assertTrue(ctrl['loaded'])
         self.assertEqual(len(math_obj['cases']), 3)

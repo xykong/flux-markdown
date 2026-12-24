@@ -172,6 +172,28 @@ def restore_prior_generation_metadata() -> None:
 cur_priv_sha = sha256_or_none(priv_target)
 cur_pub_sha = sha256_or_none(pub_target)
 
+# B25-04: Classify BOTH live targets against the recorded old and new generation digests BEFORE
+# performing any unlink or overwrite! If either path is a symlink, non-regular file, or holds an
+# independently restored / unknown generation, refuse immediately and preserve all artifacts!
+def is_unknown_live_occupant(p: Path, cur_sha: str | None, allowed_shas: set[str | None]) -> bool:
+    if os.path.lexists(p):
+        if p.is_symlink() or not p.is_file():
+            return True
+    return cur_sha not in allowed_shas
+
+allowed_priv_shas: set[str | None] = {None, new_priv_sha}
+allowed_pub_shas: set[str | None] = {None, new_pub_sha}
+if had_existing:
+    allowed_priv_shas.add(old_priv_sha)
+    allowed_pub_shas.add(old_pub_sha)
+
+if is_unknown_live_occupant(priv_target, cur_priv_sha, allowed_priv_shas) or is_unknown_live_occupant(pub_target, cur_pub_sha, allowed_pub_shas):
+    sys.exit(
+        f"❌ Refusing automatic Sparkle activation recovery ({intent_path}): live key path(s) contain an "
+        f"independently restored or unknown generation (priv={cur_priv_sha or '<absent-or-invalid>'}, "
+        f"pub={cur_pub_sha or '<absent-or-invalid>'}). Preserving live keys, intent, and backup {backup_dir or '<none>'} untouched."
+    )
+
 # Case 1: Both active files ALREADY equal the complete new generation -> finish active-generation.json & retire intent!
 if cur_priv_sha == new_priv_sha and cur_pub_sha == new_pub_sha:
     gen_meta = json.dumps({
@@ -198,13 +220,16 @@ if (not had_existing and cur_priv_sha is None and cur_pub_sha is None) or (
     sys.stderr.write("ℹ️  Cleaned incomplete Sparkle activation intent; previous key generation remained intact.\n")
     raise SystemExit(0)
 
-# Case 3: Interrupted mid-activation (mixed pair or single key on initial setup).
+# Case 3: Interrupted mid-activation (mixed pair or single key on initial setup; BOTH live paths
+# are already verified to belong strictly to the recorded old/new generation!).
 # Prefer rolling back to the verified pre-activation generation so previous backups stay untouched
 # and active files are guaranteed 100% old (or absent on initial setup); if backup is unavailable
 # but staged new files are intact, roll forward to the complete verified new generation.
 if not had_existing:
-    for p in (priv_target, pub_target):
+    for p, expected_new_sha in ((priv_target, new_priv_sha), (pub_target, new_pub_sha)):
         if os.path.lexists(p):
+            if sha256_or_none(p) != expected_new_sha:
+                sys.exit(f"❌ Live Sparkle key {p} changed away from interrupted generation {gen_id}; refusing rollback deletion.")
             p.unlink()
     if os.path.lexists(priv_target) or os.path.lexists(pub_target):
         sys.exit(f"❌ Failed to roll back partial initial Sparkle key pair from {intent_path}.")
@@ -219,6 +244,8 @@ if backup_dir is not None and backup_dir.is_dir():
     bak_priv = backup_dir / priv_target.name
     bak_pub = backup_dir / pub_target.name
     if sha256_or_none(bak_priv) == old_priv_sha and sha256_or_none(bak_pub) == old_pub_sha:
+        if is_unknown_live_occupant(priv_target, sha256_or_none(priv_target), allowed_priv_shas) or is_unknown_live_occupant(pub_target, sha256_or_none(pub_target), allowed_pub_shas):
+            sys.exit(f"❌ Live Sparkle key(s) changed during rollback preparation ({intent_path}); refusing overwrite.")
         if old_priv_sha is not None:
             atomic_write(priv_target, bak_priv.read_bytes(), 0o600)
         elif os.path.lexists(priv_target):

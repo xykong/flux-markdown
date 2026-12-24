@@ -202,11 +202,18 @@ sys.exit(0)
     temp_script.write_text(script_text, encoding="utf-8")
     temp_script.chmod(0o755)
 
-    env = dict(
-        os.environ,
+    # B25-49: Strip inherited Quick Look coordination & installer vars and supply a matched private
+    # lock + commit-state pair so an ambient FLUX_QL_USER_COMMIT_STATE_FILE is NEVER mutated!
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("FLUX_QL_USER_", "FLUX_INSTALL_", "FLUX_TEST_"))
+    }
+    env.update(
         PATH=f"{shims}:/usr/bin:/bin:/usr/sbin:/sbin",
         FLUX_INSTALL_APPDIR=str(apps),
         FLUX_QL_USER_LOCK_FILE=str(base / "ql-user.flock"),
+        FLUX_QL_USER_COMMIT_STATE_FILE=str(base / "ql-user-commit-state.json"),
         FLUX_DEFAULTS_BIN=str(defaults_shim),
         FLUX_LSREGISTER_BIN=str(noop),
         FLUX_PLUGINKIT_BIN=str(pluginkit_shim),

@@ -578,10 +578,12 @@ extension FeedbackFollowUpTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let zip = try draft.prepareDocumentAttachment(in: root)
         XCTAssertTrue(FileManager.default.fileExists(atPath: zip.path))
-        let unzip = Process(); unzip.executableURL = URL(fileURLWithPath:"/usr/bin/unzip"); unzip.arguments = ["-p",zip.path,"document.md"]
-        let pipe=Pipe(); unzip.standardOutput=pipe; try unzip.run()
-        let content=pipe.fileHandleForReading.readDataToEndOfFile(); unzip.waitUntilExit()
-        XCTAssertEqual(String(data:content,encoding:.utf8),"# Public sample\n$x$")
+        let unzipRes = try runBoundedSubprocess(executable: "/usr/bin/unzip", arguments: ["-p", zip.path, "document.md"], timeout: 15.0)
+        XCTAssertFalse(unzipRes.unresolvedOwnership, "unzip -p left unresolved process group")
+        XCTAssertFalse(unzipRes.timedOut, "unzip -p timed out")
+        XCTAssertFalse(unzipRes.killedSurvivingDescendants, "unzip -p left surviving descendants")
+        XCTAssertEqual(unzipRes.terminationStatus, 0, "unzip -p failed: \(unzipRes.stderrString)")
+        XCTAssertEqual(unzipRes.stdoutString, "# Public sample\n$x$")
         draft.notes="My edited report"; draft.prepareDefaultContent()
         XCTAssertEqual(draft.notes,"My edited report")
         draft.includeDocument=false

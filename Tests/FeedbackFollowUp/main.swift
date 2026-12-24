@@ -84,12 +84,25 @@ func runBoundedUnzipVerify(zipPath: String, timeout: TimeInterval = 15.0) -> (st
     var pid: pid_t = 0
     check(posix_spawn(&pid, "/usr/bin/unzip", &fa, &attr, &argv, &envp) == 0 && pid > 0, "posix_spawn unzip failed")
     var reaped = false
+    var reapedStatusValid = false
     var rawStatus: Int32 = 0
     func poll() -> Bool {
         if reaped { return true }
-        let wp = waitpid(pid, &rawStatus, WNOHANG)
-        if wp == pid || (wp == -1 && errno == ECHILD) { reaped = true; return true }
-        return false
+        while true {
+            errno = 0
+            let wp = waitpid(pid, &rawStatus, WNOHANG)
+            if wp == pid {
+                reaped = true
+                reapedStatusValid = true
+                return true
+            }
+            if wp == 0 { return false }
+            if wp == -1 && errno == EINTR { continue }
+            // B25-45: ECHILD or waitpid error marks wait status unavailable; NEVER decode as exit 0!
+            reaped = true
+            reapedStatusValid = false
+            return true
+        }
     }
     let mainDl = deadlineNanos(timeout)
     while !poll() && DispatchTime.now().uptimeNanoseconds < mainDl {
@@ -115,6 +128,9 @@ func runBoundedUnzipVerify(zipPath: String, timeout: TimeInterval = 15.0) -> (st
     }
     if timedOut {
         return (124, true, false)
+    }
+    if !reapedStatusValid {
+        return (125, false, false)
     }
     let low7 = rawStatus & 0x7f
     let exitCode: Int32 = (low7 == 0) ? ((rawStatus >> 8) & 0xff) : (128 + low7)

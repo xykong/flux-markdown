@@ -591,12 +591,13 @@ stop_tree() {
 # child with positional arguments so supervised `/bin/sh -c 'exec "$@"'` execution actually launches it
 # (never failing with rc=127 trying to exec a Bash shell function name) while failing closed if ps fails!
 process_snapshot() {
-  /bin/bash -o pipefail -c '"$1" -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$2/Contents/" -v cache="$3" '\''index($0,app) || index($0,cache)'\''' _ \
+  /bin/bash -o pipefail -c '"$1" -axo pid=,ppid=,etime=,comm= 2>/dev/null | /usr/bin/awk -v app="$2/Contents/" -v cache="$3" '\''index($0,app) || index($0,cache)'\''' _ \
     "${PS_BIN:-/bin/ps}" "$app" "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/"
 }
 capture_process_snapshot() {
   local label=$1
-  capture "$label" /bin/bash -o pipefail -c '"$1" -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$2/Contents/" -v cache="$3" '\''index($0,app) || index($0,cache)'\''' _ \
+  # B25-29: Use capture_stdout_only so ps stderr is separated and never reaches the process extractor!
+  capture_stdout_only "$label" /bin/bash -o pipefail -c '"$1" -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$2/Contents/" -v cache="$3" '\''index($0,app) || index($0,cache)'\''' _ \
     "${PS_BIN:-/bin/ps}" "$app" "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/"
 }
 # B15-21: Parent-owned supervisor for open-ended background collectors (e.g. `log stream`) with an
@@ -609,10 +610,10 @@ start_supervised_stream() {
     my ($stop_file, $max_life, $out_file, @cmd) = @ARGV;
     $max_life = 120 unless defined $max_life && $max_life =~ /^\d+$/ && $max_life > 0;
     my $orig_ppid = getppid();
-    my $stop_req = 0;
-    $SIG{TERM} = sub { $stop_req = 1; };
-    $SIG{INT}  = sub { $stop_req = 1; };
-    $SIG{HUP}  = sub { $stop_req = 1; };
+    my $stop_sig = 0;
+    $SIG{HUP}  = sub { $stop_sig ||= 1; };
+    $SIG{INT}  = sub { $stop_sig ||= 2; };
+    $SIG{TERM} = sub { $stop_sig ||= 15; };
     my $cpid = fork();
     exit 1 unless defined $cpid;
     if ($cpid == 0) {
@@ -637,7 +638,7 @@ start_supervised_stream() {
       if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
       if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
       if (-e $stop_file) { $stop_trigger = "stop-file"; last; }
-      if ($stop_req) { $stop_trigger = "signal"; last; }
+      if ($stop_sig) { $stop_trigger = "signal"; last; }
       if (getppid() != $orig_ppid) { $stop_trigger = "parent-lost"; last; }
       if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $stop_trigger = "timeout"; last; }
       sleep 0.05;
@@ -670,9 +671,8 @@ start_supervised_stream() {
       }
       exit 125 if !$reaped || kill(0, -$cpid);
       $write_quiesced->();
-      # B23-29: On stop-file shutdown, inspect the worker actual wait status! Accept ONLY
-      # clean exit 0 or the exact shutdown signal actually sent; propagate nonzero exits (e.g.
-      # I/O flush failure exit 7) or crash signals so a crashing collector is NEVER hidden!
+      # B23-29 & B25-33: On stop-file shutdown, inspect worker actual wait status; on direct
+      # supervisor interruption, report exact 128 + first latched signal (129 HUP / 130 INT / 143 TERM)!
       if ($stop_trigger eq "stop-file") {
         my $sig = $st & 127;
         if ($sig == 0) {
@@ -684,6 +684,7 @@ start_supervised_stream() {
         exit(128 + $sig);
       }
       exit 124 if $stop_trigger eq "timeout";
+      exit(128 + ($stop_sig || 15)) if $stop_trigger eq "signal";
       exit 143;
     }
     # B21-19: Always check same-group descendants after leader exits early, draining with bounded
@@ -707,15 +708,17 @@ start_supervised_stream() {
     exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
   ' -- "$stop_file" "$max_life_sec" "$out_file" "$@" &
 }
-# B15-26 & B20-15: Run a packaging/verification step under ONE shared monotonic deadline, killing
-# its entire owned process group on expiry AND verifying group quiescence on every leader exit!
+# B15-26, B20-15, B25-32: Run a packaging/verification step under ONE shared ABSOLUTE monotonic
+# deadline (`dl_ms`), rechecking the exact deadline before launch, after launch, and after reaping,
+# and exiting 125 whenever the child process group survives KILL escalation!
 run_packaging_step_bounded_out() {
   local dl_ms=$1 out_file=$2
   shift 2
-  local rem_ms=$(( dl_ms - $(mono_now_ms) ))
-  [ "$rem_ms" -gt 0 ] || return 124
+  [ "$(mono_now_ms)" -lt "$dl_ms" ] || return 124
   /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
-    my ($budget_ms, $out_file, @cmd) = @ARGV;
+    my ($deadline_ms, $out_file, @cmd) = @ARGV;
+    my $dl = $deadline_ms / 1000.0;
+    exit 124 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
     my $cpid = fork();
     exit 1 unless defined $cpid;
     if ($cpid == 0) {
@@ -730,13 +733,18 @@ run_packaging_step_bounded_out() {
       exit 127;
     }
     POSIX::setpgid($cpid, $cpid);
-    my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
-    my ($reaped, $st) = (0, 0);
+    my ($reaped, $st, $timed_out) = (0, 0, 0);
     while (1) {
+      if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+        my $wp = waitpid($cpid, WNOHANG);
+        if ($wp == $cpid) { $st = $?; $reaped = 1; }
+        elsif ($wp < 0) { $st = 1 << 8; $reaped = 1; }
+        $timed_out = 1;
+        last;
+      }
       my $wp = waitpid($cpid, WNOHANG);
       if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
       if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
-      last if clock_gettime(CLOCK_MONOTONIC) >= $dl;
       sleep 0.02;
     }
     if (!$reaped) {
@@ -762,6 +770,7 @@ run_packaging_step_bounded_out() {
           sleep 0.02;
         }
       }
+      exit 125 if !$reaped || kill(0, -$cpid);
       exit 124;
     }
     if (kill(0, -$cpid)) {
@@ -786,8 +795,9 @@ run_packaging_step_bounded_out() {
         exit 125;
       }
     }
+    exit 124 if $timed_out || clock_gettime(CLOCK_MONOTONIC) > $dl;
     exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
-  ' -- "$rem_ms" "$out_file" "$@"
+  ' -- "$dl_ms" "$out_file" "$@"
 }
 run_packaging_step_bounded() {
   local dl_ms=$1
@@ -836,10 +846,10 @@ _start_supervised_capture() {
   shift 5
   /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
     my ($deadline_ms, $fsize_blocks, $out_file, $err_file, $timeout_marker, @cmd) = @ARGV;
-    my $stop_req = 0;
-    $SIG{TERM} = sub { $stop_req = 1; };
-    $SIG{INT}  = sub { $stop_req = 1; };
-    $SIG{HUP}  = sub { $stop_req = 1; };
+    my $stop_sig = 0;
+    $SIG{HUP}  = sub { $stop_sig ||= 1; };
+    $SIG{INT}  = sub { $stop_sig ||= 2; };
+    $SIG{TERM} = sub { $stop_sig ||= 15; };
     my $cpid = fork();
     exit 1 unless defined $cpid;
     if ($cpid == 0) {
@@ -860,7 +870,7 @@ _start_supervised_capture() {
       my $wp = waitpid($cpid, WNOHANG);
       if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
       if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
-      if ($stop_req) { last; }
+      if ($stop_sig) { last; }
       if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $timed_out = 1; last; }
       sleep 0.02;
     }
@@ -891,7 +901,8 @@ _start_supervised_capture() {
         }
       }
       exit 125 if !$reaped || kill(0, -$cpid);
-      exit($timed_out ? 124 : 143);
+      exit 124 if $timed_out;
+      exit(128 + ($stop_sig || 15));
     }
     if (kill(0, -$cpid)) {
       my $now = clock_gettime(CLOCK_MONOTONIC);
@@ -1567,12 +1578,15 @@ NOTE
     close($fh) or exit 1;
   ' -- "$safe" "$zip_stage_dir" "$expected_list"; then
     pkg_stage="freeze-expected"
-  elif ! run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_DITTO_BIN:-/usr/bin/ditto}" --norsrc --noextattr -c -k --keepParent "$zip_stage_dir" "$zip_tmp"; then
+  elif ! { pkg_step_rc=0; run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_DITTO_BIN:-/usr/bin/ditto}" --norsrc --noextattr -c -k --keepParent "$zip_stage_dir" "$zip_tmp" || pkg_step_rc=$?; [ "$pkg_step_rc" -eq 0 ]; }; then
     pkg_stage="create-zip"
-  elif ! run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -tq "$zip_tmp"; then
+    [ "$pkg_step_rc" -eq 125 ] && printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
+  elif ! { pkg_step_rc=0; run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -tq "$zip_tmp" || pkg_step_rc=$?; [ "$pkg_step_rc" -eq 0 ]; }; then
     pkg_stage="verify-zip"
-  elif ! run_packaging_step_bounded_out "$pkg_dl_ms" "$members_raw" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -Z1 "$zip_tmp"; then
+    [ "$pkg_step_rc" -eq 125 ] && printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
+  elif ! { pkg_step_rc=0; run_packaging_step_bounded_out "$pkg_dl_ms" "$members_raw" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -Z1 "$zip_tmp" || pkg_step_rc=$?; [ "$pkg_step_rc" -eq 0 ]; }; then
     pkg_stage="list-zip"
+    [ "$pkg_step_rc" -eq 125 ] && printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
   elif ! /usr/bin/perl -e '
     my ($exp_file, $raw_file) = @ARGV;
     open(my $efh, "<", $exp_file) or exit 1;
@@ -1602,20 +1616,29 @@ NOTE
   ' -- "$expected_list" "$members_raw"; then
     pkg_stage="verify-zip-members"
   else
-    local rel_entry=""
+    local rel_entry="" pkg_step_rc=0
     while IFS= read -r rel_entry; do
       [ -n "$rel_entry" ] || continue
-      if ! run_packaging_step_bounded_out "$pkg_dl_ms" "$extracted_tmp" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -p "$zip_tmp" "shareable/$rel_entry"; then
+      pkg_step_rc=0
+      run_packaging_step_bounded_out "$pkg_dl_ms" "$extracted_tmp" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -p "$zip_tmp" "shareable/$rel_entry" || pkg_step_rc=$?
+      if [ "$pkg_step_rc" -ne 0 ]; then
         pkg_stage="extract-zip-member"
+        [ "$pkg_step_rc" -eq 125 ] && printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
         break
       fi
-      if ! run_packaging_step_bounded "$pkg_dl_ms" /usr/bin/cmp -s "$extracted_tmp" "$zip_stage_dir/$rel_entry"; then
+      pkg_step_rc=0
+      run_packaging_step_bounded "$pkg_dl_ms" /usr/bin/cmp -s "$extracted_tmp" "$zip_stage_dir/$rel_entry" || pkg_step_rc=$?
+      if [ "$pkg_step_rc" -ne 0 ]; then
         pkg_stage="verify-zip-bytes"
+        [ "$pkg_step_rc" -eq 125 ] && printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
         break
       fi
     done < "$expected_list"
     if [ -z "$pkg_stage" ]; then
-      if ! /bin/mv -f "$zip_tmp" "$output/shareable.zip"; then
+      # B25-32: Recheck shared monotonic packaging deadline immediately BEFORE publishing shareable.zip!
+      if [ "$(mono_now_ms)" -gt "$pkg_dl_ms" ]; then
+        pkg_stage="packaging-deadline"
+      elif ! /bin/mv -f "$zip_tmp" "$output/shareable.zip"; then
         pkg_stage="publish-zip"
       fi
     fi
@@ -1694,14 +1717,31 @@ while true; do
   CAPTURE_BUDGET_SEC="$rem_sec" capture_process_snapshot "sample-$sample-processes" || snap_rc=$?
   # B15-24: Only feed verified exit=0 process snapshots into pids.txt and safe/processes.txt!
   if [ "$snap_rc" -eq 0 ]; then
-    # Match exact executable locations; unrelated Sparkle processes stay private.
+    # B25-29: Enforce strict PID, PPID, and ps etime grammar before copying any field into
+    # safe/processes.txt, escape literal Updater\.app dot, and emit a fixed marker on malformed rows!
     /usr/bin/awk -v sample="$sample" -v app="$app" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" '
-      { line=$0; sub(/^[ ]*[0-9]+[ ]+[0-9]+[ ]+[^ ]+[ ]+/,"",line)
+      /^[[:space:]]*$/ { next }
+      {
+        if (NF < 4 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^([0-9]+-)?([0-9]{1,2}:)?[0-9]{1,2}:[0-9]{2}$/) {
+          malformed = 1
+          next
+        }
+        line = $0
+        if (sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+([0-9]+-)?([0-9]{1,2}:)?[0-9]{1,2}:[0-9]{2}[[:space:]]+/, "", line) != 1) {
+          malformed = 1
+          next
+        }
         if (line == app "/Contents/MacOS/FluxMarkdown" ||
             line == app "/Contents/Frameworks/Sparkle.framework/Versions/B/Autoupdate" ||
-            line == app "/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater" || (index(line,cache)==1 && line ~ /\/Updater.app\/Contents\/MacOS\/Updater$/)) {
+            line == app "/Contents/Frameworks/Sparkle.framework/Versions/B/Updater.app/Contents/MacOS/Updater" ||
+            (index(line, cache) == 1 && line ~ /\/Updater\.app\/Contents\/MacOS\/Updater$/)) {
           print $1 >> pids
           print "sample=" sample " pid=" $1 " ppid=" $2 " elapsed=" $3 " component=" (line ~ /Autoupdate$/ ? "installer" : line ~ /Updater$/ ? "agent" : "host")
+        }
+      }
+      END {
+        if (malformed) {
+          print "sample=" sample " processRowMalformed=true"
         }
       }' pids="$raw/pids.txt" "$raw/sample-$sample-processes.txt" >> "$safe/processes.txt"
   else
@@ -1716,13 +1756,23 @@ while true; do
       job_rc=0
       CAPTURE_BUDGET_SEC="$rem_sec" capture_stdout_only "sample-$sample-$domain-$job" "${FLUX_LAUNCHCTL_BIN:-/bin/launchctl}" print "$domain/$uid/com.xykong.Markdown-sparkle-$job" || job_rc=$?
       if [ "$job_rc" -eq 0 ] && [ "$(/usr/bin/stat -f %z "$raw/sample-$sample-$domain-$job.txt")" -lt 32768 ]; then
-        # B24-21: Parse ONLY direct top-level fields of the launchd job block (brace depth == 1
-        # for standard braced launchctl output, or top-level scalars when no braces appear at all)
-        # so nested `{ state = active; pid = 456 }` sub-objects can NEVER attribute foreign states
-        # or PIDs to the Sparkle updater job; mark conflicting, malformed, or truncated records ambiguous!
+        # B24-21 & B25-30: Parse ONLY direct top-level fields of the launchd job block by recognizing
+        # structural block openers (`= {$` / `^{$`, excluding `=>` arrow scalars and scalar-map blocks
+        # like `environment = {`) and structural closers (`^}$`) separately from scalar values so
+        # literal `{` or `}` in environment values can NEVER promote nested fields or break depth!
         /usr/bin/awk -v sample="$sample" -v domain="$domain" -v job="$job" '
-          function count_open(s,   t) { t = s; return gsub(/[{]/, "", t) }
-          function count_close(s,   t) { t = s; return gsub(/[}]/, "", t) }
+          function is_struct_close(s) {
+            return (s ~ /^[[:space:]]*\}[[:space:]]*$/)
+          }
+          function is_struct_empty(s) {
+            return (s !~ /=>/ && (s ~ /^[[:space:]]*\{\}[[:space:]]*$/ || s ~ /^[[:space:]]*[^={}]*[^=[:space:]][[:space:]]*=[[:space:]]*\{\}[[:space:]]*$/))
+          }
+          function is_struct_open(s) {
+            return (s !~ /=>/ && (s ~ /^[[:space:]]*\{[[:space:]]*$/ || s ~ /^[[:space:]]*[^={}]*[^=[:space:]][[:space:]]*=[[:space:]]*\{[[:space:]]*$/))
+          }
+          function is_scalar_map_open(s) {
+            return (s ~ /^[[:space:]]*((inherited|default)[[:space:]]+)?(environment|arguments)[[:space:]]*=[[:space:]]*\{[[:space:]]*$/)
+          }
           function record_scalar(line, prefix) {
             if ($1 == "state" && $2 == "=") {
               raw = line
@@ -1771,7 +1821,7 @@ while true; do
             }
           }
           BEGIN {
-            depth = 0; saw_brace = 0; seen_root = 0; root_closed = 0; malformed = 0
+            depth = 0; saw_brace = 0; seen_root = 0; root_closed = 0; malformed = 0; scalar_map_depth = 0
             b_state_count = 0; b_state_val = ""; b_state_conflict = 0
             b_pid_count = 0; b_pid_val = ""; b_pid_conflict = 0
             b_exit_count = 0; b_exit_val = ""; b_exit_conflict = 0
@@ -1781,24 +1831,52 @@ while true; do
           }
           {
             line = $0
-            opens = count_open(line)
-            closes = count_close(line)
-            if (opens > 0 || closes > 0) {
+            if (is_struct_close(line)) {
+              saw_brace = 1
+              if (!seen_root || root_closed || depth <= 0) {
+                malformed = 1
+              } else {
+                if (scalar_map_depth > 0 && depth == scalar_map_depth) {
+                  scalar_map_depth = 0
+                }
+                depth--
+                if (depth == 0) root_closed = 1
+              }
+              next
+            }
+            if (scalar_map_depth > 0) {
+              next
+            }
+            if (is_struct_empty(line)) {
               saw_brace = 1
               if (!seen_root) {
-                if (opens > 0 && closes <= opens && (f_state_count + f_pid_count + f_exit_count) == 0) {
+                if ((f_state_count + f_pid_count + f_exit_count) == 0) {
                   seen_root = 1
-                  depth = opens - closes
-                  if (depth == 0) root_closed = 1
+                  root_closed = 1
+                } else {
+                  malformed = 1
+                }
+              } else if (root_closed) {
+                malformed = 1
+              }
+              next
+            }
+            if (is_struct_open(line)) {
+              saw_brace = 1
+              if (!seen_root) {
+                if ((f_state_count + f_pid_count + f_exit_count) == 0) {
+                  seen_root = 1
+                  depth = 1
                 } else {
                   malformed = 1
                 }
               } else if (root_closed) {
                 malformed = 1
               } else {
-                depth += opens - closes
-                if (depth < 0) malformed = 1
-                else if (depth == 0) root_closed = 1
+                depth++
+                if (is_scalar_map_open(line)) {
+                  scalar_map_depth = depth
+                }
               }
               next
             }

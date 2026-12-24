@@ -853,14 +853,12 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
         controller.openPage()
         XCTAssertEqual(handedOff?.materialContext?.mode, "sample")
         let zip = try XCTUnwrap(handedOff).prepareDocumentAttachment(in: dir.appendingPathComponent("pkg"))
-        let unzip = Process()
-        let out = Pipe()
-        unzip.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        unzip.arguments = ["-Z1", zip.path]
-        unzip.standardOutput = out
-        try unzip.run()
-        let list = String(data: out.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        unzip.waitUntilExit()
+        let listRes = try runBoundedSubprocess(executable: "/usr/bin/unzip", arguments: ["-Z1", zip.path], timeout: 15.0)
+        XCTAssertFalse(listRes.unresolvedOwnership, "unzip -Z1 left unresolved process group")
+        XCTAssertFalse(listRes.timedOut, "unzip -Z1 timed out")
+        XCTAssertFalse(listRes.killedSurvivingDescendants, "unzip -Z1 left surviving descendants")
+        XCTAssertEqual(listRes.terminationStatus, 0, "unzip -Z1 failed: \(listRes.stderrString)")
+        let list = listRes.stdoutString
         XCTAssertTrue(list.contains("sample.md"))
         XCTAssertFalse(list.contains("document.md"))
     }

@@ -859,17 +859,12 @@ final class Round7SharedAndQuickLookTests: XCTestCase {
         let newZipSHA = try XCTUnwrap(draft2.attachmentZipSHA256, "Prepared ZIP SHA-256 must be non-nil after removing resources")
         XCTAssertNotEqual(newZipSHA, job1.zipSHA256, "Removing resources must never silently reuse the previous ZIP containing removed images")
 
-        let listProc = Process()
-        listProc.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
-        listProc.arguments = ["-Z1", newZipURL.path]
-        let listPipe = Pipe()
-        listProc.standardOutput = listPipe
-        listProc.standardError = listPipe
-        try listProc.run()
-        let listData = listPipe.fileHandleForReading.readDataToEndOfFile()
-        listProc.waitUntilExit()
-        XCTAssertEqual(listProc.terminationStatus, 0, "Generated ZIP must be readable")
-        let entries = String(decoding: listData, as: UTF8.self)
+        let listRes = try runBoundedSubprocess(executable: "/usr/bin/unzip", arguments: ["-Z1", newZipURL.path], timeout: 15.0)
+        XCTAssertFalse(listRes.unresolvedOwnership, "unzip -Z1 left unresolved process group")
+        XCTAssertFalse(listRes.timedOut, "unzip -Z1 timed out")
+        XCTAssertFalse(listRes.killedSurvivingDescendants, "unzip -Z1 left surviving descendants")
+        XCTAssertEqual(listRes.terminationStatus, 0, "Generated ZIP must be readable: \(listRes.stderrString)")
+        let entries = listRes.stdoutString
             .split(separator: "\n")
             .map(String.init)
         XCTAssertFalse(entries.isEmpty, "Generated ZIP must contain the Markdown document")

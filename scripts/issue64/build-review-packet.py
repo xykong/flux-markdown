@@ -79,17 +79,28 @@ def scope_covers_required_cases(raw_scope: object) -> bool:
 
 
 def validate_pdf_structure_contract(struct: object, expected_pdf_sha: str | None, label: str) -> dict:
-    """B24-36: Shared structural PDF contract matching inspect-product-pdf.swift and
-    test-issue64-product-export.sh: exactly 2 pages, exactly 1 page-2 -> page-2 link with
-    strict boolean destinationVerified=True, and exact pdfSha256 match when supplied."""
+    """B24-36 & B25-46: Shared structural PDF contract matching inspect-product-pdf.swift and
+    test-issue64-product-export.sh: strictly requires a valid 64-hex expected_pdf_sha AND a
+    matching non-null inspector `pdfSha256`, exactly 2 pages, and exactly 1 page-2 -> page-2 link
+    with strict boolean destinationVerified=True."""
     if not isinstance(struct, dict):
         raise ValueError(f'{label} structure must be a JSON object (got {struct!r})')
-    if expected_pdf_sha is not None and struct.get('pdfSha256') is not None:
-        struct_sha = str(struct.get('pdfSha256') or '').strip().lower()
-        if struct_sha != expected_pdf_sha:
-            raise ValueError(
-                f'{label} structure.pdfSha256 mismatch (inspected={struct_sha!r}, actual={expected_pdf_sha!r})'
-            )
+    if not isinstance(expected_pdf_sha, str) or not _SHA256_HEX_RE.fullmatch(expected_pdf_sha.strip().lower()):
+        raise ValueError(
+            f'{label} structure requires a valid 64-hex expected PDF SHA-256 to bind inspection evidence (got {expected_pdf_sha!r})'
+        )
+    raw_struct_sha = struct.get('pdfSha256')
+    if not isinstance(raw_struct_sha, str) or not _SHA256_HEX_RE.fullmatch(raw_struct_sha.strip().lower()):
+        raise ValueError(
+            f'{label} structure is missing a valid 64-hex inspector pdfSha256 (got {raw_struct_sha!r}); '
+            'unbound PDF structure evidence cannot mark structureComplete'
+        )
+    expected_norm = expected_pdf_sha.strip().lower()
+    struct_sha = raw_struct_sha.strip().lower()
+    if struct_sha != expected_norm:
+        raise ValueError(
+            f'{label} structure.pdfSha256 mismatch (inspected={struct_sha!r}, actual={expected_norm!r})'
+        )
     pages = struct.get('pages')
     if type(pages) is not int or pages != 2:
         raise ValueError(f'{label} structure failed page-count contract (expected exactly 2 pages, got {pages!r})')
@@ -200,9 +211,13 @@ def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -
                     f"recoveryExport.pdfSha256 mismatch (recovery={rec_sha_raw.strip()!r}, structure={rec_struct_sha_raw.strip()!r})"
                 )
         if rec_struct is not None:
+            if not isinstance(rec_sha_raw, str) or not _SHA256_HEX_RE.fullmatch(rec_sha_raw.strip()):
+                raise ValueError(
+                    f'recoveryExport.structure requires a valid 64-hex recoveryExport.pdfSha256 (got {rec_sha_raw!r})'
+                )
             validate_pdf_structure_contract(
                 rec_struct,
-                rec_sha_raw.strip() if isinstance(rec_sha_raw, str) else None,
+                rec_sha_raw.strip(),
                 'recovery',
             )
 

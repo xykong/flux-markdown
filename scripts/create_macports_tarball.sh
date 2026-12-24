@@ -101,15 +101,18 @@ fi
 TARBALL_NAME="FluxMarkdown-${VERSION}-macports-source.tar.gz"
 OUTPUT_DIR="build/artifacts"
 
-# B23-17: Reject colliding receipt/intent output paths against macports/Portfile, final tarball,
-# or each other BEFORE staging (resolving canonical realpaths including relative aliases/symlinks)!
-python3 - "$OUTPUT_DIR/$TARBALL_NAME" "macports/Portfile" "${FLUX_PORTFILE_DIGEST_OUT:-}" "${FLUX_PORTFILE_INTENT_OUT:-}" "$VERSION" <<'PY_PREFLIGHT_COLLIDE'
-import os, sys
+# B23-17, B24-10, B25-13: Reject colliding receipt/intent output paths against macports/Portfile,
+# final tarball, each other, AND ALL reserved release evidence files (prep records, manifests,
+# publication checkpoints/status, Homebrew receipts) BEFORE staging, and validate any pre-existing
+# auxiliary target is a recognized record of that kind!
+python3 - "$OUTPUT_DIR/$TARBALL_NAME" "macports/Portfile" "${FLUX_PORTFILE_DIGEST_OUT:-}" "${FLUX_PORTFILE_INTENT_OUT:-}" "$VERSION" "$OUTPUT_DIR" <<'PY_PREFLIGHT_COLLIDE'
+import json, os, re, sys
 from pathlib import Path
 
-tarball_raw, portfile_raw, digest_raw, intent_raw, ver = sys.argv[1:6]
+tarball_raw, portfile_raw, digest_raw, intent_raw, ver, out_dir_raw = sys.argv[1:7]
 tarball_p = Path(tarball_raw)
 portfile_p = Path(portfile_raw)
+out_dir = Path(out_dir_raw)
 intent_p = Path(intent_raw.strip()) if intent_raw.strip() else (tarball_p.parent / f".portfile-export-intent-v{ver}.json")
 digest_p = Path(digest_raw.strip()) if digest_raw.strip() else None
 
@@ -117,6 +120,12 @@ def canon(p: Path) -> str:
     parent_real = os.path.realpath(str(p.parent if str(p.parent) else "."))
     cand = os.path.join(parent_real, p.name)
     return os.path.realpath(cand) if os.path.lexists(cand) else os.path.normpath(cand)
+
+def collides(c1: str, c2: str) -> bool:
+    return c1 == c2 or (
+        os.path.dirname(c1) == os.path.dirname(c2)
+        and os.path.basename(c1).casefold() == os.path.basename(c2).casefold()
+    )
 
 named = [
     ("final_tarball", canon(tarball_p), str(tarball_p)),
@@ -130,17 +139,63 @@ for idx in range(len(named)):
     for jdx in range(idx + 1, len(named)):
         k1, c1, r1 = named[idx]
         k2, c2, r2 = named[jdx]
-        # B24-10: Conservatively reject BOTH exact canonical equality AND same-parent case-only
-        # collisions (e.g. Receipt.json vs receipt.json on case-insensitive macOS APFS/HFS+)!
-        same_parent_case_collision = (
-            os.path.dirname(c1) == os.path.dirname(c2)
-            and os.path.basename(c1).casefold() == os.path.basename(c2).casefold()
-        )
-        if c1 == c2 or same_parent_case_collision:
+        if collides(c1, c2):
             sys.exit(
                 f"❌ Refusing MacPorts export: {k1} ({r1}) collides with {k2} ({r2}) "
                 f"(canonical path: {c1} vs {c2}). Supply distinct output paths."
             )
+
+# B25-13: Reserve prep records, manifests, checkpoints, and status files against auxiliary outputs!
+reserved_paths: list[tuple[str, Path]] = [
+    (f"prep-v{ver}.json", out_dir / f"prep-v{ver}.json"),
+    (f"prep-intent-v{ver}.json", out_dir / f"prep-intent-v{ver}.json"),
+    (f"release-manifest-v{ver}.json", out_dir / f"release-manifest-v{ver}.json"),
+    ("release-manifest.json", out_dir / "release-manifest.json"),
+    (f"publication-checkpoint-v{ver}.json", out_dir / f"publication-checkpoint-v{ver}.json"),
+    (f"publication-status-v{ver}.txt", out_dir / f"publication-status-v{ver}.txt"),
+    ("publication-status.txt", out_dir / "publication-status.txt"),
+    (f"homebrew-verified-v{ver}.json", out_dir / f"homebrew-verified-v{ver}.json"),
+]
+if out_dir.is_dir():
+    for pattern in ("prep-v*.json", "prep-intent-v*.json", "release-manifest*.json", "publication-checkpoint-v*.json", "publication-status*.txt", "homebrew-verified-*.json"):
+        for ep in out_dir.glob(pattern):
+            reserved_paths.append((ep.name, ep))
+
+aux_targets: list[tuple[str, Path, str]] = [("FLUX_PORTFILE_INTENT_OUT", intent_p, canon(intent_p))]
+if digest_p is not None:
+    aux_targets.append(("FLUX_PORTFILE_DIGEST_OUT", digest_p, canon(digest_p)))
+
+for aux_name, aux_p, aux_c in aux_targets:
+    for r_label, r_p in reserved_paths:
+        if collides(aux_c, canon(r_p)):
+            sys.exit(
+                f"❌ Refusing MacPorts export: {aux_name} ({aux_p}) collides with reserved release evidence "
+                f"{r_label} ({r_p}). Supply a distinct auxiliary path."
+            )
+    if os.path.islink(aux_p) or os.path.isdir(aux_p):
+        sys.exit(f"❌ Refusing MacPorts export: {aux_name} ({aux_p}) is a symlink or directory.")
+    if aux_p.is_file():
+        raw_existing = aux_p.read_text(encoding="utf-8", errors="replace").strip()
+        if aux_name == "FLUX_PORTFILE_DIGEST_OUT":
+            if raw_existing and not re.fullmatch(r"[0-9a-f]{64}", raw_existing):
+                sys.exit(
+                    f"❌ Refusing MacPorts export: pre-existing {aux_name} ({aux_p}) is not a recognized "
+                    "64-hex Portfile digest receipt; preserving file untouched."
+                )
+        else:
+            try:
+                parsed = json.loads(raw_existing) if raw_existing else {}
+            except Exception:
+                parsed = None
+            if raw_existing and (
+                not isinstance(parsed, dict)
+                or not isinstance(parsed.get("rendered_portfile_sha256"), str)
+                or not isinstance(parsed.get("staged_tarball_sha256"), str)
+            ):
+                sys.exit(
+                    f"❌ Refusing MacPorts export: pre-existing {aux_name} ({aux_p}) is not a recognized "
+                    "MacPorts export intent record; preserving file untouched."
+                )
 PY_PREFLIGHT_COLLIDE
 
 echo "📦 Creating MacPorts source tarball for v${VERSION}..."
@@ -605,11 +660,23 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 pass
             raise
 
-        # B15-06: Stage ALL large tarball copies FIRST, then recheck git status/index and perform
-        # an atomic RENAME_SWAP on macports/Portfile comparing the displaced live bytes against
-        # pre_write_worktree_bytes so a concurrent Portfile edit saved during copying is NEVER lost!
+        # B15-06, B25-14, B25-15: Snapshot initial destination tarball existence, (dev:ino), and
+        # SHA-256 BEFORE staging so a concurrent tarball created or replaced during staging/barrier
+        # is NEVER overwritten or lost!
+        if os.path.islink(final_tarball) or os.path.isdir(final_tarball):
+            sys.exit(f"❌ Refusing MacPorts export: final tarball destination {final_tarball} is a symlink or directory.")
         had_existing_tar = final_tarball.is_file()
-        tar_mode = stat.S_IMODE(final_tarball.stat().st_mode) if had_existing_tar else 0o644
+        orig_tar_dev_ino = None
+        orig_tar_sha256 = None
+        orig_tar_bytes = None
+        if had_existing_tar:
+            orig_tar_stat = os.lstat(final_tarball)
+            orig_tar_dev_ino = f"{orig_tar_stat.st_dev}:{orig_tar_stat.st_ino}"
+            orig_tar_bytes = final_tarball.read_bytes()
+            orig_tar_sha256 = hashlib.sha256(orig_tar_bytes).hexdigest()
+            tar_mode = stat.S_IMODE(orig_tar_stat.st_mode)
+        else:
+            tar_mode = 0o644
         fd, tmp_tar = tempfile.mkstemp(prefix=f".{final_tarball.name}.", suffix=".tmp", dir=str(final_tarball.parent))
         os.fchmod(fd, tar_mode)
         os.close(fd)
@@ -617,6 +684,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         preserve_tar_backup = False
         preserve_tmp_tar = False
         tar_replaced = False
+        placed_tar_dev_ino = None
         portfile_swapped = False
         retain_export_intent = False
         deferred_sig = []
@@ -634,6 +702,9 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         def _rename_swap(a: str, b: str) -> bool:
             return _libc.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), 0x00000002) == 0
 
+        def _rename_excl(src: str, dst: str) -> bool:
+            return _libc.renameatx_np(-2, os.fsencode(src), -2, os.fsencode(dst), 0x00000004) == 0
+
         def _verify_tarball_matches_digests(path_obj: Path, stage_desc: str) -> None:
             """B21-12: Re-verify staged/final tarball size and sha256 against the exact digests
             written into macports/Portfile so a modified or truncated copy can never be published."""
@@ -646,6 +717,50 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     f"size={size} sha256={sha256}, observed size={actual_size} sha256={actual_sha}"
                 )
 
+        def _validate_aux_output_path(aux_p: Path, aux_label: str) -> None:
+            def _canon(p: Path) -> str:
+                pr = os.path.realpath(str(p.parent if str(p.parent) else "."))
+                c = os.path.join(pr, p.name)
+                return os.path.realpath(c) if os.path.lexists(c) else os.path.normpath(c)
+            def _coll(c1: str, c2: str) -> bool:
+                return c1 == c2 or (os.path.dirname(c1) == os.path.dirname(c2) and os.path.basename(c1).casefold() == os.path.basename(c2).casefold())
+            ac = _canon(aux_p)
+            art_dir = final_tarball.parent
+            res_candidates = [
+                art_dir / f"prep-v{version}.json",
+                art_dir / f"prep-intent-v{version}.json",
+                art_dir / f"release-manifest-v{version}.json",
+                art_dir / "release-manifest.json",
+                art_dir / f"publication-checkpoint-v{version}.json",
+                art_dir / f"publication-status-v{version}.txt",
+                art_dir / "publication-status.txt",
+                art_dir / f"homebrew-verified-v{version}.json",
+            ]
+            if art_dir.is_dir():
+                for pat in ("prep-v*.json", "prep-intent-v*.json", "release-manifest*.json", "publication-checkpoint-v*.json", "publication-status*.txt", "homebrew-verified-*.json"):
+                    res_candidates.extend(art_dir.glob(pat))
+            for rp in res_candidates:
+                if _coll(ac, _canon(rp)):
+                    raise ValueError(f"{aux_label} ({aux_p}) collides with reserved release evidence {rp}")
+            if os.path.islink(aux_p) or os.path.isdir(aux_p):
+                raise ValueError(f"{aux_label} ({aux_p}) is a symlink or directory")
+            if aux_p.is_file():
+                txt = aux_p.read_text(encoding="utf-8", errors="replace").strip()
+                if aux_label == "FLUX_PORTFILE_DIGEST_OUT":
+                    if txt and not re.fullmatch(r"[0-9a-f]{64}", txt):
+                        raise ValueError(f"Pre-existing {aux_label} ({aux_p}) is not a recognized 64-hex digest receipt")
+                else:
+                    try:
+                        parsed = json.loads(txt) if txt else {}
+                    except Exception:
+                        parsed = None
+                    if txt and (
+                        not isinstance(parsed, dict)
+                        or not isinstance(parsed.get("rendered_portfile_sha256"), str)
+                        or not isinstance(parsed.get("staged_tarball_sha256"), str)
+                    ):
+                        raise ValueError(f"Pre-existing {aux_label} ({aux_p}) is not a recognized MacPorts export intent")
+
         try:
             for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
                 prev_handlers[sig] = signal.getsignal(sig)
@@ -657,11 +772,13 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 tf.write(data)
                 tf.flush()
                 os.fsync(tf.fileno())
-            if had_existing_tar:
+            if had_existing_tar and orig_tar_bytes is not None:
                 bfd, tar_backup = tempfile.mkstemp(prefix=f".{final_tarball.name}.bak.", dir=str(final_tarball.parent))
                 os.fchmod(bfd, tar_mode)
-                os.close(bfd)
-                shutil.copyfile(final_tarball, tar_backup)
+                with os.fdopen(bfd, "wb") as bfh:
+                    bfh.write(orig_tar_bytes)
+                    bfh.flush()
+                    os.fsync(bfh.fileno())
             # Optional deterministic test sync hook right after large tarball staging completes (B15-06).
             ready_hook = os.environ.get("FLUX_TEST_MACPORTS_READY_FILE")
             release_hook = os.environ.get("FLUX_TEST_MACPORTS_RELEASE_FILE")
@@ -690,10 +807,8 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     "aborting before replacing tarball or Portfile so your edits are preserved."
                 )
 
-            # B17-10 & B18-14: Persist & fsync export intent with original + rendered digests,
-            # original dev:ino identity, and recovery paths BEFORE swapping macports/Portfile so a
-            # hard stop after Portfile swap or tarball replace can be reconciled safely without
-            # ever discarding concurrent edits!
+            # B17-10, B18-14, B25-13, B25-14, B25-15: Recheck auxiliary output reservations and
+            # persist & fsync export intent with full prior/new identities and digests BEFORE swap!
             rendered_pf_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
             orig_pf_sha = hashlib.sha256(pre_write_worktree_bytes).hexdigest()
             orig_pf_dev_ino = f"{pre_write_stat.st_dev}:{pre_write_stat.st_ino}"
@@ -704,6 +819,9 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 if intent_out_raw
                 else (final_tarball.parent / f".portfile-export-intent-v{version}.json")
             )
+            _validate_aux_output_path(export_intent_path, "FLUX_PORTFILE_INTENT_OUT")
+            if digest_out:
+                _validate_aux_output_path(Path(digest_out), "FLUX_PORTFILE_DIGEST_OUT")
             export_intent_path.parent.mkdir(parents=True, exist_ok=True)
             ifd, itmp = tempfile.mkstemp(prefix=".pf-intent.", suffix=".tmp", dir=str(export_intent_path.parent))
             try:
@@ -719,6 +837,9 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     "staged_tarball_rmd160": rmd160,
                     "staged_tarball_size": size,
                     "tarball_backup_path": tar_backup,
+                    "tarball_backup_sha256": orig_tar_sha256,
+                    "original_tarball_dev_ino": orig_tar_dev_ino,
+                    "original_tarball_sha256": orig_tar_sha256,
                     "had_existing_tar": had_existing_tar,
                     "digest_out_path": digest_out or None,
                 }, indent=2, sort_keys=True) + "\n"
@@ -759,16 +880,51 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             if deferred_sig:
                 raise SystemExit(128 + deferred_sig[0])
 
-            # B21-12 & B22-36: Preserve staged_tar_path across replacement so if a post-replace
-            # receipt write fails AND Portfile rollback fails, we can preserve the validated new
-            # tarball at the exact staged_tarball_path recorded in the retained export intent!
+            # B21-12, B22-36, B25-14: Place final tarball using exclusive RENAME_EXCL when absent
+            # or atomic RENAME_SWAP with displaced-occupant verification when pre-existing so a
+            # tarball created or modified after staging began is NEVER silently overwritten!
             staged_tar_recorded_path = tmp_tar
             _verify_tarball_matches_digests(Path(tmp_tar), "pre-replace")
             if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_REPLACE") == "1":
                 raise OSError("injected tarball replace failure")
-            os.replace(tmp_tar, final_tarball)
-            tmp_tar = None
-            tar_replaced = True
+            if not had_existing_tar:
+                if not _rename_excl(tmp_tar, str(final_tarball)):
+                    raise ValueError(
+                        f"Refusing to overwrite unexpected tarball created at {final_tarball} after staging began; "
+                        "preserving existing destination untouched."
+                    )
+                tmp_tar = None
+                tar_replaced = True
+                pst = os.lstat(final_tarball)
+                placed_tar_dev_ino = f"{pst.st_dev}:{pst.st_ino}"
+            else:
+                if not _rename_swap(tmp_tar, str(final_tarball)):
+                    raise OSError(f"Atomic RENAME_SWAP failed for {final_tarball} (destination may have been removed concurrently)")
+                displaced_tar_st = os.lstat(tmp_tar)
+                displaced_tar_id = f"{displaced_tar_st.st_dev}:{displaced_tar_st.st_ino}"
+                displaced_tar_bytes = Path(tmp_tar).read_bytes()
+                if displaced_tar_id != orig_tar_dev_ino or displaced_tar_bytes != orig_tar_bytes:
+                    # Concurrent tarball replacement detected! Restore the concurrent occupant immediately!
+                    if not _rename_swap(tmp_tar, str(final_tarball)):
+                        preserve_tmp_tar = True
+                        sys.stderr.write(
+                            f"⚠️  Concurrent tarball edit detected at {final_tarball} and reverse-swap failed; "
+                            f"preserved displaced concurrent tarball untouched at {tmp_tar}\n"
+                        )
+                    raise ValueError(
+                        f"Concurrent replacement detected at {final_tarball} during atomic exchange "
+                        f"(id={displaced_tar_id} expected {orig_tar_dev_ino}); preserved concurrent file."
+                    )
+                # Displaced file verified as exact recorded original; unlink the duplicate displaced swap temp
+                # (tar_backup still holds our verified backup until commit!).
+                try:
+                    os.unlink(tmp_tar)
+                except OSError:
+                    pass
+                tmp_tar = None
+                tar_replaced = True
+                pst = os.lstat(final_tarball)
+                placed_tar_dev_ino = f"{pst.st_dev}:{pst.st_ino}"
 
             # B21-12: Verify published final tarball bytes on disk agree with Portfile checksums
             # before writing digest_out or retiring the export intent!
@@ -777,10 +933,11 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             if os.environ.get("FLUX_TEST_MACPORTS_KILL_AFTER_TARBALL_REPLACE") == "1":
                 os._exit(137)
 
-            # B12-14: Freeze exact verified rendered Portfile digest when requested by scripts/release.sh
+            # B12-14 & B25-13: Freeze exact verified rendered Portfile digest when requested by scripts/release.sh
             # inside the rollback transaction so digest write failure rolls back both tarball and Portfile.
             if digest_out:
                 dp = Path(digest_out)
+                _validate_aux_output_path(dp, "FLUX_PORTFILE_DIGEST_OUT")
                 dp.parent.mkdir(parents=True, exist_ok=True)
                 dfd, dtmp = tempfile.mkstemp(prefix=".pf-sha.", suffix=".tmp", dir=str(dp.parent))
                 try:
@@ -788,6 +945,8 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                         dh.write(rendered_pf_sha + "\n")
                         dh.flush()
                         os.fsync(dh.fileno())
+                    if os.environ.get("FLUX_TEST_FAIL_MACPORTS_DIGEST_RENAME") == "1":
+                        raise OSError("injected digest rename failure")
                     os.replace(dtmp, dp)
                 except BaseException:
                     try:
@@ -861,17 +1020,16 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 if portfile_swapped or retain_export_intent:
                     # B22-36 (P1): Portfile rollback FAILED while the export intent remains active!
                     # NEVER destroy the validated new tarball required by the retained intent!
-                    # Move the validated new tarball back to staged_tar_recorded_path (recorded in
-                    # export_intent_path) BEFORE touching final_tarball, and keep tar_backup intact
-                    # too (restoring previous tarball to final_tarball via copy if it existed).
                     preserve_tmp_tar = True
                     preserve_tar_backup = True
                     preserved_new_ok = False
                     if "staged_tar_recorded_path" in locals() and staged_tar_recorded_path and final_tarball.is_file():
                         try:
-                            os.replace(final_tarball, staged_tar_recorded_path)
-                            tmp_tar = staged_tar_recorded_path
-                            preserved_new_ok = True
+                            cur_st = os.lstat(final_tarball)
+                            if f"{cur_st.st_dev}:{cur_st.st_ino}" == placed_tar_dev_ino:
+                                os.replace(final_tarball, staged_tar_recorded_path)
+                                tmp_tar = staged_tar_recorded_path
+                                preserved_new_ok = True
                         except OSError as pres_err:
                             sys.stderr.write(
                                 f"⚠️  Could not move validated new tarball to {staged_tar_recorded_path} ({pres_err}); "
@@ -887,18 +1045,41 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                             )
                 elif had_existing_tar:
                     if tar_backup is not None and os.path.exists(tar_backup):
-                        try:
-                            os.replace(tar_backup, final_tarball)
-                            tar_backup = None
-                        except OSError as rb_err:
+                        # B25-14: Restore via atomic RENAME_SWAP and verify displaced bytes match
+                        # our newly placed tarball BEFORE unlinking tar_backup!
+                        if (
+                            os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") != "1"
+                            and _rename_swap(tar_backup, str(final_tarball))
+                        ):
+                            try:
+                                if hashlib.sha256(Path(tar_backup).read_bytes()).hexdigest() != sha256:
+                                    preserve_tar_backup = True
+                                    sys.stderr.write(
+                                        f"⚠️  Concurrent tarball edit displaced from {final_tarball} during rollback; "
+                                        f"preserved untouched at {tar_backup}\n"
+                                    )
+                            except OSError:
+                                preserve_tar_backup = True
+                        else:
                             preserve_tar_backup = True
                             sys.stderr.write(
-                                f"❌ Failed to restore previous tarball {final_tarball} after Portfile update failure "
-                                f"({rb_err}); backup preserved at: {tar_backup}\n"
+                                f"❌ Failed to restore previous tarball {final_tarball} after failure; "
+                                f"backup preserved at: {tar_backup}\n"
                             )
                 else:
+                    # B25-14: Only unlink newly created tarball if it STILL matches our placed (dev:ino) and sha256!
                     try:
-                        os.unlink(final_tarball)
+                        if final_tarball.is_file() and not final_tarball.is_symlink():
+                            cur_st = os.lstat(final_tarball)
+                            if (
+                                f"{cur_st.st_dev}:{cur_st.st_ino}" == placed_tar_dev_ino
+                                and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == sha256
+                            ):
+                                os.unlink(final_tarball)
+                            else:
+                                sys.stderr.write(
+                                    f"⚠️  {final_tarball} changed after placement; preserving concurrent occupant untouched.\n"
+                                )
                     except OSError as rm_err:
                         sys.stderr.write(
                             f"⚠️  Failed to remove newly created tarball {final_tarball} after Portfile failure: {rm_err}\n"

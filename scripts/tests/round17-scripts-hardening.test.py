@@ -448,9 +448,10 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
 
             # 2. B17-02: Stalled `hdiutil imageinfo` in update-homebrew-cask.sh times out cleanly & reaps stub!
             proj2 = tmp / 'proj2'
-            (proj2 / 'scripts').mkdir(parents=True)
+            (proj2 / 'scripts/homebrew').mkdir(parents=True)
             shutil.copy2(ROOT / 'scripts/update-homebrew-cask.sh', proj2 / 'scripts/update-homebrew-cask.sh')
             shutil.copy2(ROOT / 'scripts/release-repo-guard.sh', proj2 / 'scripts/release-repo-guard.sh')
+            shutil.copy2(ROOT / 'scripts/homebrew/flux-markdown-installer.rb.in', proj2 / 'scripts/homebrew/flux-markdown-installer.rb.in')
             (proj2 / '.version').write_text('1.2.3\n', encoding='utf-8')
             tap = tmp / 'tap'
             tap.mkdir()

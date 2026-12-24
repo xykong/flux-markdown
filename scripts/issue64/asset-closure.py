@@ -96,12 +96,13 @@ def _normalize_rel(ref: str, *, base_url: str = _SYNTHETIC_BASE) -> str:
 
 
 def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
-    """B24-29: Evaluate CSS media query lists for the target screen renderer environment
-    (desktop WebKit screen >= 320px width, color). Returns (matches_screen, unsupported_reason)."""
+    """B24-29 & B25-37: Evaluate CSS media query lists against the target screen renderer
+    environment space (screen, width in [320px, 1280px], prefers-color-scheme in {light, dark},
+    color, hover: hover, pointer: fine) by intersecting all constraints within each clause BEFORE
+    applying `not` or taking the union across comma-separated alternatives."""
     cleaned = ' '.join(media_raw.strip().lower().split())
     if not cleaned:
         return True, None
-    # Reject unbalanced parentheses up front.
     depth = 0
     for ch in cleaned:
         if ch == '(':
@@ -117,26 +118,33 @@ def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
     if not parts:
         return True, None
 
-    def eval_feature(expr: str) -> bool | None:
+    screen_min_w = 320.0
+    screen_max_w = 1280.0
+
+    def parse_feature(expr: str):
         inner = expr.strip()
         if inner.startswith('(') and inner.endswith(')'):
             inner = inner[1:-1].strip()
         if inner in ('color', 'hover: hover', 'pointer: fine'):
-            return True
-        if inner in ('monochrome', 'prefers-color-scheme: light', 'prefers-color-scheme: dark'):
-            return inner != 'monochrome'
+            return ('bool', True)
+        if inner == 'monochrome':
+            return ('bool', False)
+        if inner == 'prefers-color-scheme: light':
+            return ('scheme', {'light'})
+        if inner == 'prefers-color-scheme: dark':
+            return ('scheme', {'dark'})
         m_min_w = re.fullmatch(r'min-width\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(px|em|rem)?', inner)
         if m_min_w:
             val = float(m_min_w.group(1))
             unit = m_min_w.group(2) or 'px'
             px = val * (16.0 if unit in ('em', 'rem') else 1.0)
-            return px <= 1280.0
+            return ('min_w', px)
         m_max_w = re.fullmatch(r'max-width\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(px|em|rem)?', inner)
         if m_max_w:
             val = float(m_max_w.group(1))
             unit = m_max_w.group(2) or 'px'
             px = val * (16.0 if unit in ('em', 'rem') else 1.0)
-            return px >= 320.0
+            return ('max_w', px)
         return None
 
     unsupported: list[str] = []
@@ -148,7 +156,6 @@ def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
             q = q[4:].strip()
         elif q.startswith('only '):
             q = q[5:].strip()
-        # Split top-level `and` clauses outside parentheses.
         tokens: list[str] = []
         buf: list[str] = []
         pdepth = 0
@@ -176,32 +183,59 @@ def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
             unsupported.append(part)
             continue
 
-        clause_vals: list[bool] = []
+        type_ok = True
+        other_ok = True
+        req_min_w = 0.0
+        req_max_w = float('inf')
+        req_schemes = {'light', 'dark'}
         clause_unknown = False
         for idx, tok in enumerate(tokens):
             if idx == 0 and not tok.startswith('('):
                 if tok in ('all', 'screen'):
-                    clause_vals.append(True)
+                    type_ok = True
                 elif tok in ('print', 'speech', 'tty', 'tv', 'projection', 'handheld', 'braille', 'embossed', 'aural'):
-                    clause_vals.append(False)
+                    type_ok = False
                 else:
                     clause_unknown = True
                     break
             elif tok.startswith('(') and tok.endswith(')'):
-                fv = eval_feature(tok)
-                if fv is None:
+                parsed = parse_feature(tok)
+                if parsed is None:
                     clause_unknown = True
                     break
-                clause_vals.append(fv)
+                kind, val = parsed
+                if kind == 'bool':
+                    other_ok = other_ok and val
+                elif kind == 'scheme':
+                    req_schemes = req_schemes & val
+                elif kind == 'min_w':
+                    req_min_w = max(req_min_w, val)
+                elif kind == 'max_w':
+                    req_max_w = min(req_max_w, val)
             else:
                 clause_unknown = True
                 break
         if clause_unknown:
             unsupported.append(part)
             continue
-        matched = all(clause_vals)
-        if negated:
-            matched = not matched
+
+        if not negated:
+            # Does there exist at least one screen environment (w in [320, 1280], scheme in {light, dark})
+            # satisfying ALL intersected constraints in this clause?
+            lo = max(screen_min_w, req_min_w)
+            hi = min(screen_max_w, req_max_w)
+            matched = type_ok and other_ok and (lo <= hi) and bool(req_schemes)
+        else:
+            # `not C` matches at least one screen environment iff C does NOT cover the ENTIRE screen
+            # environment space [320, 1280] x {light, dark}!
+            covers_all_screen = (
+                type_ok
+                and other_ok
+                and (req_min_w <= screen_min_w)
+                and (req_max_w >= screen_max_w)
+                and (req_schemes == {'light', 'dark'})
+            )
+            matched = not covers_all_screen
         if matched:
             return True, None
     if unsupported:
@@ -209,42 +243,41 @@ def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
     return False, None
 
 
-def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]]:
-    """B24-28: Tokenize emitted CSS (skipping comments and honoring quotes/escapes) and return
-    (local_imports, local_resource_urls) while ignoring data:/http:/https:///#fragment URLs."""
-    # Strip CSS block comments while preserving line structure.
-    out_chars: list[str] = []
+def _decode_css_escapes(text: str) -> str:
+    """Decode CSS backslash escapes inside strings or unquoted URLs."""
+    out: list[str] = []
     i = 0
-    n = len(css_text)
-    in_quote: str | None = None
+    n = len(text)
     while i < n:
-        ch = css_text[i]
-        if in_quote is not None:
-            out_chars.append(ch)
-            if ch == '\\' and i + 1 < n:
-                out_chars.append(css_text[i + 1])
+        if text[i] == '\\' and i + 1 < n:
+            if text[i + 1] == '\n':
                 i += 2
                 continue
-            if ch == in_quote:
-                in_quote = None
-            i += 1
+            if text[i + 1] == '\r':
+                i += 3 if (i + 2 < n and text[i + 2] == '\n') else 2
+                continue
+            m_hex = re.match(r'[0-9a-fA-F]{1,6}[ \t\r\n\f]?', text[i + 1:])
+            if m_hex:
+                code = int(m_hex.group(0).strip(), 16)
+                out.append(chr(code) if 0 < code <= 0x10FFFF else '\ufffd')
+                i += 1 + len(m_hex.group(0))
+                continue
+            out.append(text[i + 1])
+            i += 2
             continue
-        if ch in ('"', "'"):
-            in_quote = ch
-            out_chars.append(ch)
-            i += 1
-            continue
-        if ch == '/' and i + 1 < n and css_text[i + 1] == '*':
-            end = css_text.find('*/', i + 2)
-            i = n if end < 0 else (end + 2)
-            out_chars.append(' ')
-            continue
-        out_chars.append(ch)
+        out.append(text[i])
         i += 1
-    clean = ''.join(out_chars)
+    return ''.join(out)
+
+
+def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]]:
+    """B24-28 & B25-36: Tokenize emitted CSS outside comments and string literals so compact
+    `@import"foo.css";` is scanned recursively while `content:"url(ghost.svg)"` inside strings
+    is NEVER mistaken for an asset URL."""
+    n = len(css_text)
 
     def _is_local_ref(raw: str) -> str | None:
-        ref = raw.strip()
+        ref = _decode_css_escapes(raw).strip()
         if not ref or ref.startswith('#') or ref.startswith('//'):
             return None
         parsed = urlsplit(ref)
@@ -252,40 +285,133 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
             return None
         return ref
 
+    def _skip_ws_and_comments(pos: int) -> int:
+        while pos < n:
+            if css_text[pos] in ' \t\r\n\f':
+                pos += 1
+            elif pos + 1 < n and css_text[pos] == '/' and css_text[pos + 1] == '*':
+                end = css_text.find('*/', pos + 2)
+                pos = n if end < 0 else end + 2
+            else:
+                break
+        return pos
+
+    def _read_string(pos: int) -> tuple[str, int]:
+        quote = css_text[pos]
+        pos += 1
+        start = pos
+        while pos < n:
+            ch = css_text[pos]
+            if ch == '\\' and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == quote:
+                return css_text[start:pos], pos + 1
+            if ch == '\n':
+                return css_text[start:pos], pos
+            pos += 1
+        return css_text[start:pos], pos
+
+    def _read_url_arg(pos: int) -> tuple[str | None, int]:
+        # pos points just after `url(`
+        pos = _skip_ws_and_comments(pos)
+        if pos >= n:
+            return None, pos
+        if css_text[pos] in ('"', "'"):
+            raw, pos = _read_string(pos)
+            pos = _skip_ws_and_comments(pos)
+            if pos < n and css_text[pos] == ')':
+                pos += 1
+            return raw, pos
+        start = pos
+        while pos < n:
+            ch = css_text[pos]
+            if ch == '\\' and pos + 1 < n:
+                pos += 2
+                continue
+            if ch == ')':
+                return css_text[start:pos].strip(), pos + 1
+            if ch in ' \t\r\n\f':
+                val = css_text[start:pos]
+                pos = _skip_ws_and_comments(pos)
+                if pos < n and css_text[pos] == ')':
+                    pos += 1
+                return val, pos
+            pos += 1
+        return css_text[start:pos].strip(), pos
+
+    def _is_ident_char(ch: str) -> bool:
+        return ch.isalnum() or ch in ('_', '-') or ord(ch) >= 0x80
+
     imports: list[str] = []
     urls: list[str] = []
-    # @import "foo.css"; or @import url("foo.css") screen;
-    for m in re.finditer(
-        r'@import\s+(?:url\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s)\'"]+))\s*\)|"([^"]*)"|\'([^\']*)\')',
-        clean,
-        flags=re.IGNORECASE,
-    ):
-        raw_ref = next((g for g in m.groups() if g is not None), '')
-        local_ref = _is_local_ref(raw_ref)
-        if local_ref:
-            imports.append(local_ref)
-    for m in re.finditer(
-        r'url\(\s*(?:"([^"]*)"|\'([^\']*)\'|([^\s)\'"]+))\s*\)',
-        clean,
-        flags=re.IGNORECASE,
-    ):
-        raw_ref = next((g for g in m.groups() if g is not None), '')
-        local_ref = _is_local_ref(raw_ref)
-        if local_ref:
-            urls.append(local_ref)
+    i = 0
+    while i < n:
+        ch = css_text[i]
+        # Skip comments
+        if ch == '/' and i + 1 < n and css_text[i + 1] == '*':
+            end = css_text.find('*/', i + 2)
+            i = n if end < 0 else end + 2
+            continue
+        # Skip standalone CSS string literals (e.g. content: "url(ghost.svg)") completely!
+        if ch in ('"', "'"):
+            _, i = _read_string(i)
+            continue
+        # At-rule `@import` (with optional zero or more whitespace before quote or url())
+        if ch == '@' and css_text[i:i + 7].lower() == '@import':
+            after_kw = i + 7
+            if after_kw < n and _is_ident_char(css_text[after_kw]):
+                i += 1
+                continue
+            pos = _skip_ws_and_comments(after_kw)
+            if pos < n and css_text[pos] in ('"', "'"):
+                raw_imp, i = _read_string(pos)
+                local_ref = _is_local_ref(raw_imp)
+                if local_ref:
+                    imports.append(local_ref)
+                continue
+            if css_text[pos:pos + 4].lower() == 'url(':
+                raw_imp, i = _read_url_arg(pos + 4)
+                if raw_imp is not None:
+                    local_ref = _is_local_ref(raw_imp)
+                    if local_ref:
+                        imports.append(local_ref)
+                continue
+            i = after_kw
+            continue
+        # Function token `url(...)` outside strings/comments and not preceded by ident char
+        if ch in ('u', 'U') and css_text[i:i + 4].lower() == 'url(':
+            if i == 0 or not _is_ident_char(css_text[i - 1]):
+                raw_url, i = _read_url_arg(i + 4)
+                if raw_url is not None:
+                    local_ref = _is_local_ref(raw_url)
+                    if local_ref:
+                        urls.append(local_ref)
+                continue
+        i += 1
     return imports, urls
 
 
 class EntryAssetParser(HTMLParser):
+    _RESOURCE_ATTRS = frozenset({'type', 'src', 'href', 'rel', 'media', 'disabled', 'nomodule'})
+
     def __init__(self):
         super().__init__()
         self.refs = []
         self.module_scripts = []
         self.stylesheets = []
         self.base_href = None
-        # B21-27 & B22-51: Track BOTH `<template>` AND `<noscript>` as inert in a scripting-enabled
-        # WebKit context so non-executing markup can NEVER satisfy active module/stylesheet requirements!
+        # B21-27, B22-51, B25-35: Track `<template>` and `<noscript>` as inert in a scripting-enabled
+        # WebKit context, keeping them open even on `<template/>` / `<noscript/>` parse errors!
         self._inert_stack = []
+
+    def handle_startendtag(self, tag, attrs):
+        tag_l = tag.lower()
+        self.handle_starttag(tag, attrs)
+        # B25-35: In HTML5 outside foreign content, trailing `/` on non-void elements does NOT
+        # close `<template/>`, `<noscript/>`, `<script/>`, `<textarea/>`, `<title/>`, etc.
+        if tag_l not in ('template', 'noscript', 'script', 'textarea', 'title', 'style', 'iframe', 'xmp', 'noembed', 'noframes'):
+            self.handle_endtag(tag)
 
     def handle_starttag(self, tag, attrs):
         tag_l = tag.lower()
@@ -294,12 +420,26 @@ class EntryAssetParser(HTMLParser):
             return
         if self._inert_stack:
             return
-        attr_map = {k.lower(): v for k, v in attrs}
+        # B25-35: Apply HTML5 first-attribute precedence (never last-wins!) AND reject duplicate
+        # resource-relevant attributes on `<script>`, `<link>`, `<base>` so checker and browser
+        # can never disagree on which script executes or which asset is loaded!
+        attr_map: dict[str, str | None] = {}
+        for k, v in attrs:
+            kl = k.lower()
+            if kl in attr_map:
+                if tag_l in ('script', 'link', 'base') and kl in self._RESOURCE_ATTRS:
+                    raise ValueError(
+                        f'Duplicate resource-relevant attribute {kl!r} on <{tag_l}> in index.html'
+                    )
+                continue
+            attr_map[kl] = v
         if tag_l == 'base' and 'href' in attr_map and attr_map['href'] is not None:
             if self.base_href is None:
                 self.base_href = attr_map['href']
             return
         if tag_l == 'script' and attr_map.get('src'):
+            if 'nomodule' in attr_map:
+                return
             src = attr_map['src']
             self.refs.append(src)
             if (attr_map.get('type') or '').strip().lower() == 'module':
@@ -349,13 +489,22 @@ def is_host_only_typst_asset(rel_path: str) -> bool:
 
 
 def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False):
+    if bundle.is_symlink():
+        raise ValueError(f'Renderer bundle root must not be a symlink: {bundle}')
     bundle = bundle.resolve()
     if not bundle.is_dir():
         raise ValueError(f'Bundle directory not found: {bundle}')
 
     def bundled_file(name: str) -> Path:
         clean = _normalize_rel(name)
-        path = (bundle / clean).resolve()
+        raw_path = bundle / clean
+        # B25-34: Reject symlinks anywhere along the relative path inside the bundle root!
+        cur = bundle
+        for part in Path(clean).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError(f'Bundled resource traverses symlink: {name} ({cur})')
+        path = raw_path.resolve()
         if not path.is_relative_to(bundle) or not path.is_file():
             raise ValueError(f'Missing or escaping bundled resource: {name}')
         return path
@@ -612,22 +761,31 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
 
 
 def resolve_renderer_root(candidate: Path) -> Path:
-    """B23-36 & B24-27: Resolve exactly ONE renderer root (`dist` or `WebRenderer`) from an
-    `.app`/`.appex` bundle, a `Contents/Resources` directory, or an explicit root path.
-    Recognize the Resources contract BEFORE the flat-root convenience case and reject ambiguous
-    layouts combining flat entry files with named roots or dual named roots!"""
-    cand = candidate.resolve()
-    if not cand.is_dir():
+    """B23-36, B24-27, B25-34: Resolve exactly ONE real (non-symlink) renderer root (`dist` or
+    `WebRenderer`) from an `.app`/`.appex` bundle, a `Contents/Resources` directory, or an explicit
+    root path. For packaged bundle/Resources inputs, forbid symlinked `Contents`, `Resources`,
+    `dist`, or `WebRenderer` entries (including broken sibling symlinks) and require strict
+    containment inside the original `Resources` directory!"""
+    if candidate.is_symlink():
+        raise ValueError(f'Renderer bundle or Resources path must not be a symlink: {candidate}')
+    if not candidate.is_dir():
         raise ValueError(f'Renderer bundle or Resources directory not found: {candidate}')
+    cand = candidate.resolve()
 
     def _has_flat_files(d: Path) -> bool:
-        return (d / 'index.html').exists() or (d / '.vite/manifest.json').exists()
+        return (
+            (d / 'index.html').exists() or (d / 'index.html').is_symlink()
+            or (d / '.vite/manifest.json').exists() or (d / '.vite/manifest.json').is_symlink()
+        )
 
     def _resolve_from_resources(res_dir: Path) -> Path:
+        if res_dir.is_symlink() or not res_dir.is_dir():
+            raise ValueError(f'Packaged Resources directory must be a real directory (not a symlink): {res_dir}')
+        res_real = res_dir.resolve()
         dist_dir = res_dir / 'dist'
         web_dir = res_dir / 'WebRenderer'
-        has_dist = dist_dir.exists()
-        has_web = web_dir.exists()
+        has_dist = dist_dir.exists() or dist_dir.is_symlink()
+        has_web = web_dir.exists() or web_dir.is_symlink()
         has_flat = _has_flat_files(res_dir)
         if has_dist and has_web:
             raise ValueError(
@@ -639,10 +797,21 @@ def resolve_renderer_root(candidate: Path) -> Path:
                 f'Ambiguous renderer layout under {res_dir}: flat index.html/.vite/manifest.json '
                 f'coexists with named root {named!r}'
             )
-        if has_dist and dist_dir.is_dir():
-            return dist_dir.resolve()
-        if has_web and web_dir.is_dir():
-            return web_dir.resolve()
+        for label, root_p, present in (('dist', dist_dir, has_dist), ('WebRenderer', web_dir, has_web)):
+            if not present:
+                continue
+            if root_p.is_symlink():
+                raise ValueError(
+                    f'Packaged renderer root {root_p} must be a real directory inside {res_dir}, not a symlink'
+                )
+            if not root_p.is_dir():
+                raise ValueError(f'Packaged renderer root {root_p} is not a directory')
+            resolved_root = root_p.resolve()
+            if not resolved_root.is_relative_to(res_real):
+                raise ValueError(
+                    f'Packaged renderer root {root_p} escapes Resources directory {res_dir} (-> {resolved_root})'
+                )
+            return resolved_root
         if has_flat:
             raise ValueError(
                 f'Unexpected flat renderer files directly under Resources directory {res_dir}; '
@@ -652,33 +821,37 @@ def resolve_renderer_root(candidate: Path) -> Path:
             f'Missing renderer root under {res_dir}: neither \'dist\' nor \'WebRenderer\' exists'
         )
 
-    if (cand / 'Contents/Resources').is_dir():
-        return _resolve_from_resources((cand / 'Contents/Resources').resolve())
-    if cand.name == 'Resources':
-        return _resolve_from_resources(cand)
-    if cand.name in ('dist', 'WebRenderer'):
-        sibling_name = 'WebRenderer' if cand.name == 'dist' else 'dist'
-        sibling = cand.parent / sibling_name
-        if sibling.exists():
+    contents_dir = candidate / 'Contents'
+    if contents_dir.is_symlink():
+        raise ValueError(f'Packaged bundle Contents path must not be a symlink: {contents_dir}')
+    contents_res = contents_dir / 'Resources'
+    if contents_res.is_symlink():
+        raise ValueError(f'Packaged bundle Contents/Resources must not be a symlink: {contents_res}')
+    if contents_res.is_dir():
+        return _resolve_from_resources(contents_res)
+    if candidate.name == 'Resources':
+        return _resolve_from_resources(candidate)
+    if candidate.name in ('dist', 'WebRenderer'):
+        parent = candidate.parent
+        sibling_name = 'WebRenderer' if candidate.name == 'dist' else 'dist'
+        sibling = parent / sibling_name
+        if sibling.exists() or sibling.is_symlink():
             raise ValueError(
-                f'Conflicting renderer roots found under {cand.parent}: '
-                f'both {cand.name!r} and {sibling_name!r} exist'
+                f'Conflicting renderer roots found under {parent}: '
+                f'both {candidate.name!r} and {sibling_name!r} exist'
             )
-        if cand.parent.name == 'Resources' and _has_flat_files(cand.parent):
-            raise ValueError(
-                f'Ambiguous renderer layout under {cand.parent}: flat index.html/.vite/manifest.json '
-                f'coexists with named root {cand.name!r}'
-            )
+        if parent.name == 'Resources':
+            return _resolve_from_resources(parent)
         return cand
     # Non-Resources container directory: check named child roots BEFORE flat convenience fallback!
-    has_child_dist = (cand / 'dist').exists()
-    has_child_web = (cand / 'WebRenderer').exists()
+    has_child_dist = (candidate / 'dist').exists() or (candidate / 'dist').is_symlink()
+    has_child_web = (candidate / 'WebRenderer').exists() or (candidate / 'WebRenderer').is_symlink()
     has_flat = (cand / 'index.html').is_file() and (cand / '.vite/manifest.json').is_file()
     if has_child_dist or has_child_web:
-        return _resolve_from_resources(cand)
+        return _resolve_from_resources(candidate)
     if has_flat:
         return cand
-    return _resolve_from_resources(cand)
+    return _resolve_from_resources(candidate)
 
 
 def main(argv=None):

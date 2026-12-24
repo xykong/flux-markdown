@@ -132,12 +132,15 @@ function parseActiveScriptTags(html, htmlPath) {
       }
     }
 
-    if (tagName === 'template' && !selfClosing) {
+    // B25-28: In HTML5 (outside foreign SVG/MathML content), a trailing `/` on non-void HTML
+    // elements (`template`, `noscript`, `textarea`, `title`, `style`, `xmp`, `iframe`, `noembed`,
+    // `noframes`, `script`) does NOT self-close the element; ignore `selfClosing` for all of them!
+    if (tagName === 'template') {
       templateDepth++;
       i = j;
       continue;
     }
-    if (tagName === 'noscript' && !selfClosing) {
+    if (tagName === 'noscript') {
       noscriptDepth++;
       i = j;
       continue;
@@ -158,10 +161,10 @@ function parseActiveScriptTags(html, htmlPath) {
       continue;
     }
 
-    // B24-25: Skip HTML5 raw-text and escapable raw-text element bodies (textarea, title, style,
-    // xmp, iframe, noembed, noframes) so example `<script>` markup inside text-only elements can
-    // never be mistaken for an executable script tag!
-    if (!selfClosing && (tagName === 'textarea' || tagName === 'title' || tagName === 'style' || tagName === 'xmp' || tagName === 'iframe' || tagName === 'noembed' || tagName === 'noframes')) {
+    // B24-25 & B25-28: Skip HTML5 raw-text and escapable raw-text element bodies (textarea, title,
+    // style, xmp, iframe, noembed, noframes) regardless of any trailing `/` parse error on the
+    // start tag, so `<textarea/><script ...></script></textarea>` remains strictly inert!
+    if (tagName === 'textarea' || tagName === 'title' || tagName === 'style' || tagName === 'xmp' || tagName === 'iframe' || tagName === 'noembed' || tagName === 'noframes') {
       const rest = html.slice(j);
       const closeRe = new RegExp(`</${tagName}(?:\\s[^>]*)?>`, 'i');
       const closeMatch = rest.match(closeRe);

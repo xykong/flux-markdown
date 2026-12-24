@@ -38,16 +38,24 @@ _write_incomplete_stage_record() {
     [ -n "$run_dir" ] || return 0
     [ -d "$run_dir" ] || return 0
     python3 - "$run_dir/incomplete-stage.json" "$stage_name" "$status_label" "$exit_code" "$timeout_sec" "$stdout_path" "$stderr_path" <<'PY_INC'
-import json, os, sys
+import json, math, os, sys
 from pathlib import Path
 
 out_path = Path(sys.argv[1])
+raw_timeout = sys.argv[5]
+parsed_timeout = None
+try:
+    t_val = float(raw_timeout)
+    if math.isfinite(t_val) and t_val > 0:
+        parsed_timeout = t_val
+except ValueError:
+    parsed_timeout = None
 rec = {
     'complete': False,
     'stage': sys.argv[2],
     'status': sys.argv[3],
     'exitCode': int(sys.argv[4]),
-    'timeoutSeconds': float(sys.argv[5]),
+    'timeoutSeconds': parsed_timeout,
     'stdoutLog': sys.argv[6],
     'stderrLog': sys.argv[7],
 }
@@ -61,9 +69,10 @@ PY_INC
 # Runs CMD inside an allowlisted clean environment and its own POSIX process group under an
 # independent monotonic deadline. Returns:
 #   child exit code on clean completion with empty group before deadline
+#   2 on invalid/non-finite/out-of-range timeout (before spawning!)
 #   124 on timeout (after bounded TERM -> KILL -> reap)
-#   125 on unresolved group ownership or forced descendant cleanup after 0-exit leader
-# Writes RUN_DIR/incomplete-stage.json on timeout (124) or unresolved ownership (125).
+#   125 on unresolved group ownership, irretrievable wait status (ECHILD), or forced descendant cleanup
+#   128+sig on cleanly quiesced signal interruption
 run_supervised_stage_rc() {
     local stage_name="$1"
     local timeout_sec="$2"
@@ -94,16 +103,53 @@ run_supervised_stage_rc() {
         shift
     fi
 
+    # B25-42: Validate finite positive bounded stage timeout BEFORE spawning any child!
+    if ! /usr/bin/perl -e '
+        use strict; use warnings;
+        my ($raw) = @ARGV;
+        exit 2 unless defined($raw) && $raw =~ /\A[0-9]+(?:\.[0-9]+)?\z/;
+        my $v = $raw + 0.0;
+        my $inf = 9**9**9;
+        exit 2 unless $v == $v && $v != $inf && $v != -$inf && $v > 0 && $v <= 86400;
+        exit 0;
+    ' -- "$timeout_sec"; then
+        printf 'Invalid or non-finite Issue 64 stage timeout for %s: %s (expected finite positive number <= 86400)\n' "$stage_name" "$timeout_sec" >&2
+        _write_incomplete_stage_record "$run_dir" "$stage_name" "invalid-timeout" 2 "" "$stdout_path" "$stderr_path"
+        return 2
+    fi
+
     local rc=0
     /usr/bin/perl -e '
         use strict;
         use warnings;
-        use POSIX qw(:sys_wait_h setpgid WIFEXITED WEXITSTATUS WIFSIGNALED WTERMSIG);
+        use Cwd qw(abs_path);
+        use File::Basename qw(dirname basename);
+        use POSIX qw(:sys_wait_h :errno_h setpgid WIFEXITED WEXITSTATUS WIFSIGNALED WTERMSIG);
         use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 
         my ($timeout_sec, $stdout_path, $stderr_path, @cmd) = @ARGV;
+        if (!defined($timeout_sec) || $timeout_sec !~ /\A[0-9]+(?:\.[0-9]+)?\z/) {
+            warn "Invalid stage timeout: $timeout_sec\n";
+            exit(2);
+        }
         my $timeout = $timeout_sec + 0.0;
+        my $inf = 9**9**9;
+        if (!($timeout == $timeout) || $timeout == $inf || $timeout == -$inf || $timeout <= 0 || $timeout > 86400) {
+            warn "Out-of-range or non-finite stage timeout: $timeout_sec\n";
+            exit(2);
+        }
         $timeout = 0.05 if $timeout < 0.05;
+
+        my $canonical_path = sub {
+            my ($p) = @_;
+            return "" if !defined($p) || $p eq "-";
+            my $dir = dirname($p);
+            my $base = basename($p);
+            my $rdir = abs_path($dir);
+            return defined($rdir) ? "$rdir/$base" : $p;
+        };
+        my $same_log_path = ($stdout_path ne "-" && $stderr_path ne "-"
+            && ($stdout_path eq $stderr_path || $canonical_path->($stdout_path) eq $canonical_path->($stderr_path)));
 
         # B24-33: Handle INT/TERM/HUP across fork & startup handoff so interrupting the supervisor
         # ALWAYS tears down the child process group with bounded quiescence, and require the
@@ -126,11 +172,18 @@ run_supervised_stage_rc() {
             if (!defined($nread) || $nread != 1 || $go ne "1") {
                 POSIX::_exit(125);
             }
-            if ($stdout_path ne "-") {
-                open(STDOUT, ">", $stdout_path) or do { warn "open stdout failed: $!\n"; POSIX::_exit(126); };
-            }
-            if ($stderr_path ne "-") {
-                open(STDERR, ">", $stderr_path) or do { warn "open stderr failed: $!\n"; POSIX::_exit(126); };
+            # B25-43: When stdout and stderr target the same pathname, open ONCE and dup FD so
+            # stderr and stdout share one file offset instead of clobbering each other!
+            if ($same_log_path) {
+                open(STDOUT, ">", $stdout_path) or do { warn "open shared log failed: $!\n"; POSIX::_exit(126); };
+                open(STDERR, ">&STDOUT") or do { warn "dup stderr to stdout failed: $!\n"; POSIX::_exit(126); };
+            } else {
+                if ($stdout_path ne "-") {
+                    open(STDOUT, ">", $stdout_path) or do { warn "open stdout failed: $!\n"; POSIX::_exit(126); };
+                }
+                if ($stderr_path ne "-") {
+                    open(STDERR, ">", $stderr_path) or do { warn "open stderr failed: $!\n"; POSIX::_exit(126); };
+                }
             }
             exec { $cmd[0] } @cmd;
             warn "exec $cmd[0] failed: $!\n";
@@ -147,20 +200,29 @@ run_supervised_stage_rc() {
         }
 
         my $reaped = 0;
+        my $reaped_status_valid = 0;
         my $status = 0;
         my $timed_out = 0;
         my $forced_cleanup = 0;
 
+        # B25-45: Retry EINTR on waitpid and track whether a real exit status was obtained so
+        # ECHILD / missing wait status NEVER decodes as a successful exit 0!
         my $poll_leader = sub {
             return 1 if $reaped;
-            my $w = waitpid($pid, WNOHANG);
+            my $w;
+            do {
+                $! = 0;
+                $w = waitpid($pid, WNOHANG);
+            } while ($w == -1 && $!{EINTR});
             if ($w == $pid) {
                 $status = $?;
                 $reaped = 1;
+                $reaped_status_valid = 1;
                 return 1;
             }
             if ($w == -1) {
                 $reaped = 1;
+                $reaped_status_valid = 0;
                 return 1;
             }
             return 0;
@@ -215,7 +277,7 @@ run_supervised_stage_rc() {
         if ($timed_out) {
             exit(124);
         }
-        if ($forced_cleanup) {
+        if ($forced_cleanup || !$reaped_status_valid) {
             exit(125);
         }
         if (WIFEXITED($status)) {
@@ -232,7 +294,7 @@ run_supervised_stage_rc() {
         printf 'Issue 64 stage %s timed out after %ss\n' "$stage_name" "$timeout_sec" >&2
     elif [ "$rc" -eq 125 ]; then
         _write_incomplete_stage_record "$run_dir" "$stage_name" "unresolved-group" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
-        printf 'Issue 64 stage %s left unresolved or forced-cleanup process group\n' "$stage_name" >&2
+        printf 'Issue 64 stage %s left unresolved process group or lost wait status\n' "$stage_name" >&2
     elif [ "$rc" -gt 128 ]; then
         _write_incomplete_stage_record "$run_dir" "$stage_name" "interrupted" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
         printf 'Issue 64 stage %s interrupted (rc=%s)\n' "$stage_name" "$rc" >&2
@@ -250,7 +312,9 @@ run_supervised_stage() {
     local rc=0
     run_supervised_stage_rc "$stage_name" "$timeout_sec" "$stdout_path" "$stderr_path" "$run_dir" "$@" || rc=$?
     if [ "$rc" -ne 0 ]; then
-        if [ "$rc" -ne 124 ] && [ "$rc" -ne 125 ]; then
+        # B25-44: Preserve `timed-out` (124), `unresolved-group` (125), `interrupted` (>128), and
+        # `invalid-timeout` (already recorded by run_supervised_stage_rc) without overwriting them as `failed`!
+        if [ "$rc" -ne 124 ] && [ "$rc" -ne 125 ] && [ "$rc" -le 128 ] && [ ! -f "$run_dir/incomplete-stage.json" ]; then
             _write_incomplete_stage_record "$run_dir" "$stage_name" "failed" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
         fi
         return "$rc"

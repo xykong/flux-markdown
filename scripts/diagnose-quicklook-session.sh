@@ -625,10 +625,10 @@ capture(){
  cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
   my ($deadline_ms, $out_file, $err_file, $timeout_marker, @cmd) = @ARGV;
-  my $stop_req = 0;
-  $SIG{TERM} = sub { $stop_req = 1; };
-  $SIG{INT}  = sub { $stop_req = 1; };
-  $SIG{HUP}  = sub { $stop_req = 1; };
+  my $stop_sig = 0;
+  $SIG{HUP}  = sub { $stop_sig ||= 1; };
+  $SIG{INT}  = sub { $stop_sig ||= 2; };
+  $SIG{TERM} = sub { $stop_sig ||= 15; };
   my $cpid = fork();
   exit 1 unless defined $cpid;
   if ($cpid == 0) {
@@ -645,7 +645,7 @@ capture(){
    my $wp = waitpid($cpid, WNOHANG);
    if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
    if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
-   if ($stop_req) { last; }
+   if ($stop_sig) { last; }
    if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $timed_out = 1; last; }
    sleep 0.02;
   }
@@ -676,7 +676,8 @@ capture(){
     }
    }
    exit 125 if !$reaped || kill(0, -$cpid);
-   exit($timed_out ? 124 : 143);
+   exit 124 if $timed_out;
+   exit(128 + ($stop_sig || 15));
   }
   if (kill(0, -$cpid)) {
    my $now = clock_gettime(CLOCK_MONOTONIC);
@@ -823,10 +824,10 @@ start_supervised_bg(){
   my ($stop_file, $max_life, $out_file, $err_file, @cmd) = @ARGV;
   $max_life = 180 unless defined $max_life && $max_life =~ /^\d+$/ && $max_life > 0;
   my $orig_ppid = getppid();
-  my $stop_req = 0;
-  $SIG{TERM} = sub { $stop_req = 1; };
-  $SIG{INT}  = sub { $stop_req = 1; };
-  $SIG{HUP}  = sub { $stop_req = 1; };
+  my $stop_sig = 0;
+  $SIG{HUP}  = sub { $stop_sig ||= 1; };
+  $SIG{INT}  = sub { $stop_sig ||= 2; };
+  $SIG{TERM} = sub { $stop_sig ||= 15; };
   my $cpid = fork();
   exit 1 unless defined $cpid;
   if ($cpid == 0) {
@@ -845,7 +846,7 @@ start_supervised_bg(){
    if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
    if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
    if (-e $stop_file) { $stop_trigger = "stop-file"; last; }
-   if ($stop_req) { $stop_trigger = "signal"; last; }
+   if ($stop_sig) { $stop_trigger = "signal"; last; }
    if (getppid() != $orig_ppid) { $stop_trigger = "parent-lost"; last; }
    if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $stop_trigger = "timeout"; last; }
    sleep 0.05;
@@ -884,9 +885,8 @@ start_supervised_bg(){
    }
    exit 125 if !$reaped || kill(0, -$cpid);
    $write_quiesced->();
-   # B23-29: Inspect actual wait status on stop-file shutdown! Accept ONLY clean exit 0 or the
-   # exact shutdown signal actually sent; propagate nonzero exits (e.g. flush I/O failure exit 7)
-   # or crash signals so a crashing log collector NEVER yields false positive correlation!
+   # B23-29 & B25-33: Inspect actual wait status on stop-file shutdown; on direct signal
+   # interruption report exact 128 + first latched signal (129 HUP / 130 INT / 143 TERM)!
    if ($stop_trigger eq "stop-file") {
     my $sig = $st & 127;
     if ($sig == 0) {
@@ -898,6 +898,7 @@ start_supervised_bg(){
     exit(128 + $sig);
    }
    exit 124 if $stop_trigger eq "timeout";
+   exit(128 + ($stop_sig || 15)) if $stop_trigger eq "signal";
    exit 143;
   }
   # B21-19: Always check same-group descendants after leader exits early, draining with bounded
@@ -921,14 +922,17 @@ start_supervised_bg(){
   exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
  ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "$@" &
 }
-# B15-26: Bounded process-group packaging/verification step under ONE shared monotonic deadline.
+# B15-26, B20-15, B25-32: Bounded process-group packaging/verification step under ONE shared
+# ABSOLUTE monotonic deadline (`dl_ms`), rechecking before fork, after launch, and after reaping,
+# and preserving exit 125 when the process group survives KILL escalation!
 run_packaging_step_bounded(){
  local dl_ms=$1 out_file=$2
  shift 2
- local rem_ms=$(( dl_ms - $(mono_now_ms) ))
- [ "$rem_ms" -gt 0 ] || return 124
+ [ "$(mono_now_ms)" -lt "$dl_ms" ] || return 124
  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
-  my ($budget_ms, $out_file, @cmd) = @ARGV;
+  my ($deadline_ms, $out_file, @cmd) = @ARGV;
+  my $dl = $deadline_ms / 1000.0;
+  exit 124 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
   my $cpid = fork();
   exit 1 unless defined $cpid;
   if ($cpid == 0) {
@@ -943,13 +947,18 @@ run_packaging_step_bounded(){
    exit 127;
   }
   POSIX::setpgid($cpid, $cpid);
-  my $dl = clock_gettime(CLOCK_MONOTONIC) + ($budget_ms / 1000.0);
-  my ($reaped, $st) = (0, 0);
+  my ($reaped, $st, $timed_out) = (0, 0, 0);
   while (1) {
+   if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+    my $wp = waitpid($cpid, WNOHANG);
+    if ($wp == $cpid) { $st = $?; $reaped = 1; }
+    elsif ($wp < 0) { $st = 1 << 8; $reaped = 1; }
+    $timed_out = 1;
+    last;
+   }
    my $wp = waitpid($cpid, WNOHANG);
    if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
    if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
-   last if clock_gettime(CLOCK_MONOTONIC) >= $dl;
    sleep 0.02;
   }
   if (!$reaped) {
@@ -975,10 +984,9 @@ run_packaging_step_bounded(){
      sleep 0.02;
     }
    }
+   exit 125 if !$reaped || kill(0, -$cpid);
    exit 124;
   }
-  # B20-15: Check owned process-group liveness on EVERY leader exit (0 or nonzero), waiting briefly
-  # within remaining budget and escalating TERM -> KILL ONLY against -$cpid before returning!
   if (kill(0, -$cpid)) {
    my $now = clock_gettime(CLOCK_MONOTONIC);
    my $rem = $dl - $now;
@@ -1001,8 +1009,9 @@ run_packaging_step_bounded(){
     exit 125;
    }
   }
+  exit 124 if $timed_out || clock_gettime(CLOCK_MONOTONIC) > $dl;
   exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
- ' -- "$rem_ms" "$out_file" "$@"
+ ' -- "$dl_ms" "$out_file" "$@"
 }
 drain_unresolved_captures(){
  local health_out="${1:-$safe/collection-health.txt}"
@@ -1033,19 +1042,29 @@ drain_unresolved_captures(){
  unresolved_captures=()
 }
 verify_shareable_zip(){
- local z=$1 dl_ms=${2:-0} members name
+ local z=$1 dl_ms=${2:-0} members name step_rc=0
  [ "$dl_ms" -gt 0 ] 2>/dev/null || dl_ms=$(( $(mono_now_ms) + ${FLUX_PACKAGING_TIMEOUT_MS:-12000} ))
  local members_raw="$raw/zip-members.raw" members_sorted="$raw/zip-members.sorted" extracted="$raw/zip-member.tmp"
- run_packaging_step_bounded "$dl_ms" "" "${FLUX_ZIP_BIN:-/usr/bin/zip}" -T "$z" || { printf 'archive-failed-stage=zip-test\n' >> "$raw/archive-health.txt"; return 1; }
- run_packaging_step_bounded "$dl_ms" "$members_raw" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -Z1 "$z" || { printf 'archive-failed-stage=unzip-list\n' >> "$raw/archive-health.txt"; return 1; }
- run_packaging_step_bounded "$dl_ms" "$members_sorted" /usr/bin/sort "$members_raw" || { printf 'archive-failed-stage=sort-members\n' >> "$raw/archive-health.txt"; return 1; }
+ step_rc=0; run_packaging_step_bounded "$dl_ms" "" "${FLUX_ZIP_BIN:-/usr/bin/zip}" -T "$z" || step_rc=$?
+ if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=zip-test exit=%s\n' "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
+ step_rc=0; run_packaging_step_bounded "$dl_ms" "$members_raw" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -Z1 "$z" || step_rc=$?
+ if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=unzip-list exit=%s\n' "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
+ step_rc=0; run_packaging_step_bounded "$dl_ms" "$members_sorted" /usr/bin/sort "$members_raw" || step_rc=$?
+ if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=sort-members exit=%s\n' "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
  members=$(cat "$members_sorted" 2>/dev/null || true)
  [ "$members" = "$(printf 'README.txt\ncollection-health.txt\nreport.json')" ] || { printf 'archive-failed-stage=member-set\n' >> "$raw/archive-health.txt"; return 1; }
  for name in README.txt collection-health.txt report.json; do
-  run_packaging_step_bounded "$dl_ms" "$extracted" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -p "$z" "$name" || { printf 'archive-failed-stage=extract-%s\n' "$name" >> "$raw/archive-health.txt"; return 1; }
-  run_packaging_step_bounded "$dl_ms" "" /usr/bin/cmp -s "$extracted" "$safe/$name" || { printf 'archive-failed-stage=compare-%s\n' "$name" >> "$raw/archive-health.txt"; return 1; }
+  step_rc=0; run_packaging_step_bounded "$dl_ms" "$extracted" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -p "$z" "$name" || step_rc=$?
+  if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=extract-%s exit=%s\n' "$name" "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
+  step_rc=0; run_packaging_step_bounded "$dl_ms" "" /usr/bin/cmp -s "$extracted" "$safe/$name" || step_rc=$?
+  if [ "$step_rc" -ne 0 ]; then printf 'archive-failed-stage=compare-%s exit=%s\n' "$name" "$step_rc" >> "$raw/archive-health.txt"; [ "$step_rc" -eq 125 ] && printf 'archive-unresolved-owner=yes\n' >> "$raw/archive-health.txt"; return "$step_rc"; fi
  done
  /bin/rm -f "$members_raw" "$members_sorted" "$extracted"
+ # B25-32: Recheck shared monotonic deadline immediately before declaring verification passed!
+ if [ "$(mono_now_ms)" -gt "$dl_ms" ]; then
+  printf 'archive-failed-stage=deadline exit=124\n' >> "$raw/archive-health.txt"
+  return 124
+ fi
  return 0
 }
 finish(){
@@ -1155,11 +1174,17 @@ TXT
  local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
  local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
  /bin/rm -f "$zip_tmp"
- # B9-55, B15-20, B15-26: Supervise BOTH zip creation and full verification under ONE shared monotonic deadline,
- # routing archive health & post-packaging survivor cleanup outside already-frozen shareable/.
- if run_packaging_step_bounded "$pkg_dl_ms" "" "${FLUX_ZIP_BIN:-/usr/bin/zip}" -q -X -j "$zip_tmp" "$safe/report.json" "$safe/collection-health.txt" "$safe/README.txt" \
-    && verify_shareable_zip "$zip_tmp" "$pkg_dl_ms" \
-    && /bin/mv -f "$zip_tmp" "$output/shareable.zip";then
+ # B9-55, B15-20, B15-26, B25-32: Supervise BOTH zip creation and full verification under ONE shared
+ # absolute monotonic deadline, rechecking immediately before promoting shareable.zip!
+ local zip_create_rc=0 zip_verify_rc=0
+ run_packaging_step_bounded "$pkg_dl_ms" "" "${FLUX_ZIP_BIN:-/usr/bin/zip}" -q -X -j "$zip_tmp" "$safe/report.json" "$safe/collection-health.txt" "$safe/README.txt" || zip_create_rc=$?
+ if [ "$zip_create_rc" -eq 125 ]; then
+  printf 'archive-unresolved-owner=yes stage=zip-create\n' >> "$raw/archive-health.txt"
+ fi
+ if [ "$zip_create_rc" -eq 0 ]; then
+  verify_shareable_zip "$zip_tmp" "$pkg_dl_ms" || zip_verify_rc=$?
+ fi
+ if [ "$zip_create_rc" -eq 0 ] && [ "$zip_verify_rc" -eq 0 ] && [ "$(mono_now_ms)" -le "$pkg_dl_ms" ] && /bin/mv -f "$zip_tmp" "$output/shareable.zip";then
   drain_unresolved_captures "$raw/archive-health.txt"
   printf '\nPrepared, not sent: %s/shareable.zip\nInspect %s/shareable before attaching it. Do not upload raw/.\n' "$output" "$output"
  else
@@ -1202,13 +1227,20 @@ start_supervised_bg "$raw/samples.stop" "$((duration + 120))" "$raw/processes.tx
 ' _ "$raw/samples.stop"
 samples_pid=$!
 read_pid_lstart_retry "$samples_pid" 800; samples_lstart="$PID_LSTART"
+# B25-31: Preserve status 125 (unresolved owner) with priority over timeout/failed in both
+# collection-health.txt and config.txt/report.json!
 if capture baseline 8 "$exe" --quicklook-diagnostics; then
  baseline_state=ok
  baseline_exit=0
 else
  baseline_exit=$?
- baseline_state=failed
- [ ! -f "$raw/baseline.timeout" ] || baseline_state=timed-out
+ if [ "$baseline_exit" -eq 125 ]; then
+  baseline_state=unresolved
+ elif [ -f "$raw/baseline.timeout" ] || [ "$baseline_exit" -eq 124 ]; then
+  baseline_state=timed-out
+ else
+  baseline_state=failed
+ fi
 fi
 if [ "$baseline_state" != ok ] || ! /usr/bin/grep -qx -- '- diagnosticSessionSchema: 2' "$raw/baseline.txt";then
  echo 'This app does not advertise stage tracing. Missing stages will remain unconfirmed; no repair is needed just to collect.'

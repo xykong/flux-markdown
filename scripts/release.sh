@@ -118,15 +118,85 @@ if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', cur_ver):
 
 head = git_out('rev-parse', '--verify', 'HEAD').strip()
 
-def check_index_matches_worktree(path_s: str, expected_bytes: bytes) -> None:
-    p_staged = subprocess.run(['git', 'diff', '--cached', '--quiet', '--', path_s])
-    if p_staged.returncode != 0:
-        staged_bytes = git_bytes('show', f':{path_s}')
+def check_index_matches_worktree(path_s: str, expected_bytes: bytes) -> tuple[str, str, str]:
+    """B25-16: Verify full stage-0 entry (mode + stage uniqueness + blob) against HEAD and expected bytes."""
+    tree_lines = [l for l in git_out('ls-tree', 'HEAD', '--', path_s).splitlines() if l.strip()]
+    if len(tree_lines) != 1:
+        sys.exit(f'❌ Unexpected HEAD tree entry for {path_s}: {tree_lines!r}')
+    head_meta = tree_lines[0].split('\t', 1)[0].split()
+    head_mode, head_oid = head_meta[0], head_meta[2]
+    stage_lines = [l for l in git_out('ls-files', '--stage', '--', path_s).splitlines() if l.strip()]
+    if len(stage_lines) != 1:
+        sys.exit(f'❌ Unmerged or unexpected git index state for {path_s}: {stage_lines!r}')
+    idx_meta = stage_lines[0].split('\t', 1)[0].split()
+    if len(idx_meta) < 3 or idx_meta[2] != '0':
+        sys.exit(f'❌ Non-stage-0 git index entry for {path_s}: {stage_lines[0]!r}')
+    idx_mode, idx_oid = idx_meta[0], idx_meta[1]
+    if idx_mode != head_mode:
+        sys.exit(
+            f'❌ Staged index mode of {path_s} ({idx_mode}) differs from HEAD mode ({head_mode}); '
+            'preserving your index-only mode edit and refusing automatic --resume commit.'
+        )
+    if idx_oid != head_oid:
+        staged_bytes = git_bytes('show', f':0:{path_s}')
         if staged_bytes != expected_bytes:
             sys.exit(
                 f'❌ Staged index contents of {path_s} differ from verified release bytes; '
                 'preserving your changes and refusing automatic --resume commit.'
             )
+    return head_mode, idx_mode, idx_oid
+
+
+def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg: str) -> str:
+    """B25-16: Verify stage-0 mode+blob at commit time, commit verified bytes via an isolated
+    GIT_INDEX_FILE, atomically advance HEAD via update-ref CAS, and reconcile the real index
+    ONLY if its stage-0 entry still matches the captured pre-commit entry!"""
+    import tempfile as _tf
+    old_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+    head_mode, orig_idx_mode, orig_idx_oid = check_index_matches_worktree(path_s, expected_bytes)
+    other_staged = [
+        p for p in git_out('diff', '--cached', '--name-only').splitlines()
+        if p.strip() and p.strip() != path_s
+    ]
+    if other_staged:
+        sys.exit(f'❌ Unrelated staged files detected before committing {path_s}: {other_staged!r}')
+    if Path(path_s).read_bytes() != expected_bytes:
+        sys.exit(f'❌ Working {path_s} changed before commit; preserving edits untouched.')
+    blob_oid = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=expected_bytes).decode('utf-8').strip()
+    git_dir = Path(git_out('rev-parse', '--git-dir').strip())
+    tfd, tmp_idx = _tf.mkstemp(prefix='flux-isolated-idx-', dir=str(git_dir))
+    os.close(tfd)
+    try:
+        os.unlink(tmp_idx)
+        iso_env = os.environ.copy()
+        iso_env['GIT_INDEX_FILE'] = tmp_idx
+        subprocess.run(['git', 'read-tree', old_head], env=iso_env, check=True)
+        subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{blob_oid},{path_s}'], env=iso_env, check=True)
+        tree_oid = subprocess.check_output(['git', 'write-tree'], env=iso_env, text=True).strip()
+        new_commit = subprocess.check_output(
+            ['git', 'commit-tree', tree_oid, '-p', old_head, '-m', commit_msg],
+            env=iso_env, text=True,
+        ).strip()
+        # Re-check real index stage-0 entry immediately before advancing HEAD!
+        _, pre_ref_mode, pre_ref_oid = check_index_matches_worktree(path_s, expected_bytes)
+        if (pre_ref_mode, pre_ref_oid) != (orig_idx_mode, orig_idx_oid):
+            sys.exit(f'❌ Concurrent staged index edit detected on {path_s} right before commit; leaving HEAD and index untouched.')
+        subprocess.run(['git', 'update-ref', '-m', f'commit: {commit_msg}', 'HEAD', new_commit, old_head], check=True)
+    finally:
+        try:
+            os.unlink(tmp_idx)
+        except OSError:
+            pass
+    # Reconcile real index ONLY if its stage-0 entry still matches our captured pre-commit entry!
+    cur_stage = [l for l in git_out('ls-files', '--stage', '--', path_s).splitlines() if l.strip()]
+    if len(cur_stage) == 1:
+        cm = cur_stage[0].split('\t', 1)[0].split()
+        if len(cm) >= 3 and cm[2] == '0' and cm[0] == orig_idx_mode and cm[1] == orig_idx_oid:
+            subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{blob_oid},{path_s}'], check=True)
+            subprocess.run(['git', 'update-index', '--refresh', '--', path_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            sys.stderr.write(f'⚠️  Real index for {path_s} changed concurrently after commit {new_commit[:12]}; preserved real index untouched.\n')
+    return new_commit
 
 # Case 1: Verified pre-commit version bump (.version + CHANGELOG.md matching prep-intent,
 # including a provable mixed pair after a hard stop between .version and CHANGELOG.md swaps — B17-09).
@@ -467,10 +537,24 @@ if dirty_paths == {'macports/Portfile'}:
                 while _t_res.monotonic() < _dl_res and not Path(os.environ['FLUX_TEST_MACPORTS_RESUME_RELEASE_FILE']).exists():
                     _t_res.sleep(0.02)
             if need_install_tar:
-                # Verify staged file on disk STILL matches staged_tar_sha (reject concurrent swap!),
-                # then install immutable bytes atomically and verify final tarball SHA-256!
+                # B25-14: Verify staged file on disk STILL matches staged_tar_sha, then install
+                # using exclusive RENAME_EXCL (when originally absent) or atomic RENAME_SWAP with
+                # displaced-occupant verification (when pre-existing) so a concurrent tarball
+                # created or modified during the barrier is NEVER overwritten!
                 if not staged_tar_p.is_file() or staged_tar_p.is_symlink() or hashlib.sha256(staged_tar_p.read_bytes()).hexdigest() != staged_tar_sha:
                     sys.exit('❌ Staged MacPorts tarball changed between derivation and installation; preserving intent and recovery copies untouched.')
+                import ctypes as _ct_mp
+                _libc_mp = _ct_mp.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+                _libc_mp.renameatx_np.argtypes = [_ct_mp.c_int, _ct_mp.c_char_p, _ct_mp.c_int, _ct_mp.c_char_p, _ct_mp.c_uint]
+                _libc_mp.renameatx_np.restype = _ct_mp.c_int
+                def _mp_swap(a: str, b: str) -> bool:
+                    return _libc_mp.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), 0x00000002) == 0
+                def _mp_excl(a: str, b: str) -> bool:
+                    return _libc_mp.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), 0x00000004) == 0
+
+                had_existing_rec = exp_intent.get('had_existing_tar')
+                orig_tar_sha_rec = str(exp_intent.get('original_tarball_sha256') or '')
+                orig_tar_id_rec = str(exp_intent.get('original_tarball_dev_ino') or '')
                 tarball_path.parent.mkdir(parents=True, exist_ok=True)
                 tfd, ttmp = tempfile.mkstemp(prefix='.mp-resume-tar.', suffix='.tmp', dir=str(tarball_path.parent))
                 try:
@@ -478,28 +562,174 @@ if dirty_paths == {'macports/Portfile'}:
                         tfh.write(tar_bytes)
                         tfh.flush()
                         os.fsync(tfh.fileno())
-                    os.replace(ttmp, tarball_path)
+                    if had_existing_rec is False or not os.path.lexists(tarball_path):
+                        if not _mp_excl(ttmp, str(tarball_path)):
+                            sys.exit(
+                                f'❌ Unexpected tarball occupant exists at {tarball_path} during --resume '
+                                '(expected absent destination); preserving occupant and export intent untouched.'
+                            )
+                    else:
+                        if os.path.islink(tarball_path) or os.path.isdir(tarball_path):
+                            sys.exit(f'❌ Refusing --resume tarball replace over symlink/directory {tarball_path}.')
+                        if not re.fullmatch(r'[0-9a-f]{64}', orig_tar_sha_rec):
+                            sys.exit(
+                                f'❌ Existing destination {tarball_path} cannot be verified because export intent lacks '
+                                'original_tarball_sha256; preserving destination and intent untouched.'
+                            )
+                        if not _mp_swap(ttmp, str(tarball_path)):
+                            sys.exit(f'❌ Atomic RENAME_SWAP failed for {tarball_path} during --resume.')
+                        disp_st = os.lstat(ttmp)
+                        disp_id = f'{disp_st.st_dev}:{disp_st.st_ino}'
+                        disp_sha = hashlib.sha256(Path(ttmp).read_bytes()).hexdigest()
+                        if disp_sha != orig_tar_sha_rec or (orig_tar_id_rec and disp_id != orig_tar_id_rec):
+                            if not _mp_swap(ttmp, str(tarball_path)):
+                                ttmp_keep = ttmp
+                                ttmp = None
+                                sys.exit(
+                                    f'❌ Concurrent tarball detected at {tarball_path} during --resume and reverse-swap failed; '
+                                    f'preserved concurrent tarball untouched at {ttmp_keep} and kept intent.'
+                                )
+                            sys.exit(
+                                f'❌ Concurrent tarball replacement detected at {tarball_path} during --resume '
+                                f'(sha={disp_sha[:12]} expected {orig_tar_sha_rec[:12]}); restored concurrent file and kept intent.'
+                            )
+                        try:
+                            os.unlink(ttmp)
+                        except OSError:
+                            pass
+                        ttmp = None
                 except BaseException:
-                    try:
-                        os.unlink(ttmp)
-                    except OSError:
-                        pass
+                    if ttmp is not None:
+                        try:
+                            os.unlink(ttmp)
+                        except OSError:
+                            pass
                     raise
             if not tarball_path.is_file() or tarball_path.is_symlink() or hashlib.sha256(tarball_path.read_bytes()).hexdigest() != staged_tar_sha:
                 sys.exit('❌ Final installed MacPorts tarball failed post-install SHA-256 verification; preserving intent and recovery copies untouched.')
             write_receipt_atomic(receipt_path, actual_sha)
-            # B19-09: Retire export_intent_path BEFORE unlinking displaced_portfile_path so a
+            # B25-15: Quarantine and verify EVERY recovery cleanup candidate by expected SHA-256
+            # (and dev:ino where recorded) BEFORE retiring intent or unlinking any recovery file!
+            # Any replaced/unrecognized file is restored from quarantine and recorded in an
+            # ambiguous cleanup record without deleting it!
+            import ctypes as _ct_q
+            _libc_q = _ct_q.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            _libc_q.renameatx_np.argtypes = [_ct_q.c_int, _ct_q.c_char_p, _ct_q.c_int, _ct_q.c_char_p, _ct_q.c_uint]
+            _libc_q.renameatx_np.restype = _ct_q.c_int
+            def _q_excl(src: str, dst: str) -> bool:
+                return _libc_q.renameatx_np(-2, os.fsencode(src), -2, os.fsencode(dst), 0x00000004) == 0
+
+            cleanup_specs = [
+                ('displaced_portfile_path', str(exp_intent.get('original_portfile_sha256') or ''), str(exp_intent.get('original_portfile_dev_ino') or '')),
+                ('tarball_backup_path', str(exp_intent.get('tarball_backup_sha256') or exp_intent.get('original_tarball_sha256') or ''), ''),
+                ('staged_tarball_path', str(exp_intent.get('staged_tarball_sha256') or ''), ''),
+            ]
+            quarantined_verified: list[tuple[str, Path, Path, Path]] = []
+            ambiguous_entries: list[dict[str, str]] = []
+            for cleanup_key, exp_c_sha, exp_c_id in cleanup_specs:
+                cp_raw = str(exp_intent.get(cleanup_key) or '')
+                if not cp_raw:
+                    continue
+                cp_path = Path(cp_raw)
+                if not os.path.lexists(cp_path):
+                    continue
+                try:
+                    if cp_path.resolve() == tarball_path.resolve():
+                        continue
+                except OSError:
+                    pass
+                if os.path.islink(cp_path) or os.path.isdir(cp_path):
+                    ambiguous_entries.append({'key': cleanup_key, 'path': str(cp_path), 'reason': 'symlink-or-directory'})
+                    continue
+                q_dir = Path(tempfile.mkdtemp(prefix='.mp-quarantine.', dir=str(cp_path.parent)))
+                q_file = q_dir / cp_path.name
+                if not _q_excl(str(cp_path), str(q_file)):
+                    try:
+                        q_dir.rmdir()
+                    except OSError:
+                        pass
+                    if os.path.lexists(cp_path):
+                        ambiguous_entries.append({'key': cleanup_key, 'path': str(cp_path), 'reason': 'quarantine-move-failed'})
+                    continue
+                try:
+                    q_st = os.lstat(q_file)
+                    q_id = f'{q_st.st_dev}:{q_st.st_ino}'
+                    q_sha = hashlib.sha256(q_file.read_bytes()).hexdigest()
+                except OSError as q_err:
+                    _q_excl(str(q_file), str(cp_path))
+                    try:
+                        q_dir.rmdir()
+                    except OSError:
+                        pass
+                    ambiguous_entries.append({'key': cleanup_key, 'path': str(cp_path), 'reason': f'unreadable:{q_err}'})
+                    continue
+                id_ok = (not exp_c_id) or (q_id == exp_c_id)
+                sha_ok = bool(re.fullmatch(r'[0-9a-f]{64}', exp_c_sha)) and (q_sha == exp_c_sha)
+                if not (sha_ok and id_ok):
+                    restored_to = str(cp_path)
+                    if _q_excl(str(q_file), str(cp_path)):
+                        try:
+                            q_dir.rmdir()
+                        except OSError:
+                            pass
+                    else:
+                        restored_to = str(q_file)
+                    ambiguous_entries.append({
+                        'key': cleanup_key,
+                        'path': str(cp_path),
+                        'preserved_at': restored_to,
+                        'observed_sha256': q_sha,
+                        'expected_sha256': exp_c_sha,
+                    })
+                else:
+                    quarantined_verified.append((cleanup_key, cp_path, q_dir, q_file))
+
+            if ambiguous_entries:
+                # Restore any verified quarantined files back before failing closed so intent stays resumable!
+                for _ck, orig_p, q_dir, q_file in quarantined_verified:
+                    if _q_excl(str(q_file), str(orig_p)):
+                        try:
+                            q_dir.rmdir()
+                        except OSError:
+                            pass
+                amb_path = Path(f'build/artifacts/.portfile-cleanup-ambiguous-v{cur_ver}.json')
+                amb_path.parent.mkdir(parents=True, exist_ok=True)
+                afd, atmp = tempfile.mkstemp(prefix='.mp-amb-clean.', suffix='.tmp', dir=str(amb_path.parent))
+                try:
+                    with os.fdopen(afd, 'w', encoding='utf-8') as afh:
+                        afh.write(json.dumps({
+                            'version': cur_ver,
+                            'intent_path': str(export_intent_path),
+                            'mismatches': ambiguous_entries,
+                        }, indent=2, sort_keys=True) + '\n')
+                        afh.flush()
+                        os.fsync(afh.fileno())
+                    os.replace(atmp, amb_path)
+                except BaseException:
+                    try:
+                        os.unlink(atmp)
+                    except OSError:
+                        pass
+                    raise
+                sys.exit(
+                    f'❌ Ambiguous MacPorts recovery cleanup: replaced/unrecognized file(s) preserved untouched '
+                    f'(details: {amb_path}, mismatches={ambiguous_entries!r}); retaining export intent {export_intent_path}.'
+                )
+
+            # B19-09: Retire export_intent_path BEFORE unlinking verified quarantined files so a
             # second crash after deleting the displaced proof never strands --resume on the
             # intent branch when receipt + tarball are already durable!
             export_intent_path.unlink(missing_ok=True)
             if os.environ.get('FLUX_TEST_MACPORTS_RESUME_EXIT_AFTER_INTENT_UNLINK') == '1':
                 os._exit(137)
-            for cleanup_key in ('displaced_portfile_path', 'tarball_backup_path', 'staged_tarball_path'):
-                cp = str(exp_intent.get(cleanup_key) or '')
-                if cp and Path(cp).resolve() != tarball_path.resolve():
-                    Path(cp).unlink(missing_ok=True)
-                    if cleanup_key == 'displaced_portfile_path' and os.environ.get('FLUX_TEST_MACPORTS_RESUME_EXIT_AFTER_DISPLACED_UNLINK') == '1':
-                        os._exit(137)
+            for cleanup_key, _orig_p, q_dir, q_file in quarantined_verified:
+                q_file.unlink(missing_ok=True)
+                try:
+                    q_dir.rmdir()
+                except OSError:
+                    pass
+                if cleanup_key == 'displaced_portfile_path' and os.environ.get('FLUX_TEST_MACPORTS_RESUME_EXIT_AFTER_DISPLACED_UNLINK') == '1':
+                    os._exit(137)
             expected_sha = actual_sha
             sys.stderr.write(f'ℹ️  Reconciled interrupted MacPorts export state for {tag}.\n')
         else:
@@ -514,9 +744,9 @@ if dirty_paths == {'macports/Portfile'}:
             if derived_bytes != pf_bytes:
                 sys.exit('❌ Working macports/Portfile does not match independently derived Portfile bytes from tag + tarball; preserving edits and aborting --resume.')
 
-        subprocess.run(['git', 'add', '--', 'macports/Portfile'], check=True)
-        subprocess.run(['git', 'commit', '--only', '-m', f'chore(macports): update Portfile checksums for {tag}', '--', 'macports/Portfile'], check=True)
-        new_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+        # B25-16: Verify full stage-0 entry immediately at commit time and commit verified bytes
+        # through an isolated index, reconciling the real index only if unchanged!
+        new_head = commit_verified_file_isolated('macports/Portfile', pf_bytes, f'chore(macports): update Portfile checksums for {tag}')
         subprocess.run(['python3', 'scripts/release-manifest.py', 'verify-history', '--prep-only', tag_commit, new_head], check=True)
         subprocess.run(['python3', 'scripts/release-manifest.py', 'verify-portfile-blob', new_head, cur_ver, expected_sha, tag_commit], check=True)
         sys.stderr.write(f'ℹ️  Reconciled verified pre-commit macports/Portfile update for {tag}.\n')
@@ -1498,9 +1728,77 @@ if RELEASE_HOLDING_LOCK=1 FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" FLUX_
             exit 1
         fi
         if ! git diff --quiet -- macports/Portfile || ! git diff --cached --quiet -- macports/Portfile; then
-            git add -- macports/Portfile
-            git commit --only -m "chore(macports): update Portfile checksums for $TAG" -- macports/Portfile
-            PORTFILE_PUSH_COMMIT=$(git rev-parse --verify HEAD)
+            # B25-16: Verify full stage-0 entry (mode + blob) immediately at commit time and
+            # commit verified Portfile bytes through an isolated index, leaving any concurrent
+            # staged edit untouched!
+            PORTFILE_PUSH_COMMIT=$(python3 - "$TAG" "$EXPECTED_PORTFILE_SHA" <<'PY_COMMIT_PF'
+import hashlib, os, re, subprocess, sys, tempfile
+from pathlib import Path
+
+tag, expected_sha = sys.argv[1:3]
+path_s = 'macports/Portfile'
+pf_bytes = Path(path_s).read_bytes()
+actual_sha = hashlib.sha256(pf_bytes).hexdigest()
+if expected_sha and (not re.fullmatch(r'[0-9a-f]{64}', expected_sha) or actual_sha != expected_sha):
+    sys.exit(f'❌ Working {path_s} ({actual_sha[:12]}) differs from verified digest ({expected_sha[:12]}); refusing commit.')
+
+def git_out(*args: str) -> str:
+    return subprocess.check_output(['git', *args], text=True)
+
+def verify_stage0() -> tuple[str, str, str]:
+    tree_lines = [l for l in git_out('ls-tree', 'HEAD', '--', path_s).splitlines() if l.strip()]
+    if len(tree_lines) != 1:
+        sys.exit(f'❌ Unexpected HEAD tree entry for {path_s}: {tree_lines!r}')
+    head_meta = tree_lines[0].split('\t', 1)[0].split()
+    head_mode, head_oid = head_meta[0], head_meta[2]
+    stage_lines = [l for l in git_out('ls-files', '--stage', '--', path_s).splitlines() if l.strip()]
+    if len(stage_lines) != 1:
+        sys.exit(f'❌ Unmerged or unexpected git index state for {path_s}: {stage_lines!r}')
+    idx_meta = stage_lines[0].split('\t', 1)[0].split()
+    if len(idx_meta) < 3 or idx_meta[2] != '0':
+        sys.exit(f'❌ Non-stage-0 git index entry for {path_s}: {stage_lines[0]!r}')
+    idx_mode, idx_oid = idx_meta[0], idx_meta[1]
+    if idx_mode != head_mode:
+        sys.exit(f'❌ Staged index mode of {path_s} ({idx_mode}) differs from HEAD mode ({head_mode}); preserving staged edit.')
+    if idx_oid != head_oid:
+        staged_bytes = subprocess.check_output(['git', 'show', f':0:{path_s}'])
+        if staged_bytes != pf_bytes:
+            sys.exit(f'❌ Staged index contents of {path_s} differ from verified release bytes; preserving staged edit.')
+    return head_mode, idx_mode, idx_oid
+
+old_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+head_mode, orig_idx_mode, orig_idx_oid = verify_stage0()
+blob_oid = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=pf_bytes).decode('utf-8').strip()
+git_dir = Path(git_out('rev-parse', '--git-dir').strip())
+tfd, tmp_idx = tempfile.mkstemp(prefix='flux-isolated-idx-', dir=str(git_dir))
+os.close(tfd)
+msg = f'chore(macports): update Portfile checksums for {tag}'
+try:
+    os.unlink(tmp_idx)
+    iso_env = os.environ.copy()
+    iso_env['GIT_INDEX_FILE'] = tmp_idx
+    subprocess.run(['git', 'read-tree', old_head], env=iso_env, check=True)
+    subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{blob_oid},{path_s}'], env=iso_env, check=True)
+    tree_oid = subprocess.check_output(['git', 'write-tree'], env=iso_env, text=True).strip()
+    new_commit = subprocess.check_output(['git', 'commit-tree', tree_oid, '-p', old_head, '-m', msg], env=iso_env, text=True).strip()
+    _, pre_m, pre_o = verify_stage0()
+    if (pre_m, pre_o) != (orig_idx_mode, orig_idx_oid):
+        sys.exit(f'❌ Concurrent staged index edit on {path_s} right before commit; leaving HEAD and index untouched.')
+    subprocess.run(['git', 'update-ref', '-m', f'commit: {msg}', 'HEAD', new_commit, old_head], check=True)
+finally:
+    try:
+        os.unlink(tmp_idx)
+    except OSError:
+        pass
+cur_stage = [l for l in git_out('ls-files', '--stage', '--', path_s).splitlines() if l.strip()]
+if len(cur_stage) == 1:
+    cm = cur_stage[0].split('\t', 1)[0].split()
+    if len(cm) >= 3 and cm[2] == '0' and cm[0] == orig_idx_mode and cm[1] == orig_idx_oid:
+        subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{blob_oid},{path_s}'], check=True)
+        subprocess.run(['git', 'update-index', '--refresh', '--', path_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(new_commit)
+PY_COMMIT_PF
+            )
             # B12-05, B12-14, B14-02: Verify prep-only post-tag history AND validate the exact committed
             # Portfile Git blob against independent tag derivation, frozen exporter digest, and final tarball!
             python3 scripts/release-manifest.py verify-history --prep-only "$TAG_COMMIT" "$PORTFILE_PUSH_COMMIT"

@@ -6,6 +6,20 @@ import re
 import subprocess
 
 
+def format_js_diagnostic(body: str) -> str:
+    """B25-48: Mirror main.swift single-line JS diagnostic escaping so multiline JS payloads
+    can never inject a bare column-0 PROBE_WEB_CONTENT_PID line."""
+    escaped = (
+        str(body)
+        .replace('\\', '\\\\')
+        .replace('\r', '\\r')
+        .replace('\n', '\\n')
+        .replace('\u2028', '\\u2028')
+        .replace('\u2029', '\\u2029')
+    )
+    return f'JS: {escaped}\n'
+
+
 def web_content_pid(trace: str) -> int | None:
     values = set()
     for line in trace.splitlines():

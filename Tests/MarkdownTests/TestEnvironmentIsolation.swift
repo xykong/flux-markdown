@@ -176,16 +176,37 @@ private func monotonicDeadlineNanos(after seconds: TimeInterval, from startNanos
     return overflow ? UInt64.max : deadline
 }
 
-/// B24-43: Testable monotonic deadline & group-quiescence coordinator shared by `runBoundedSubprocess`.
-/// Computes ONE absolute deadline BEFORE launch, timestamps every observed completion against that
-/// deadline (treating post-expiry completions as timedOut -> 124), and always enforces bounded
-/// descendant teardown even after expiry.
+/// B24-43 & B25-45: Testable monotonic deadline, wait-status integrity, and group-quiescence
+/// coordinator shared by `runBoundedSubprocess`.
+internal enum LeaderPollResult: Equatable {
+    case running
+    case exited(Int32)
+    case statusUnavailable
+}
+
 internal struct BoundedWaitOutcome {
     let terminationStatus: Int32
     let timedOut: Bool
     let killedSurvivingDescendants: Bool
     let unresolvedOwnership: Bool
     let leaderReaped: Bool
+    let statusUnavailable: Bool
+
+    init(
+        terminationStatus: Int32,
+        timedOut: Bool,
+        killedSurvivingDescendants: Bool,
+        unresolvedOwnership: Bool,
+        leaderReaped: Bool,
+        statusUnavailable: Bool = false
+    ) {
+        self.terminationStatus = terminationStatus
+        self.timedOut = timedOut
+        self.killedSurvivingDescendants = killedSurvivingDescendants
+        self.unresolvedOwnership = unresolvedOwnership
+        self.leaderReaped = leaderReaped
+        self.statusUnavailable = statusUnavailable
+    }
 }
 
 internal func evaluateBoundedSubprocessWait(
@@ -199,7 +220,38 @@ internal func evaluateBoundedSubprocessWait(
     sendTerm: () -> Void,
     sendKill: () -> Void
 ) -> BoundedWaitOutcome {
+    evaluateBoundedSubprocessWaitDetailed(
+        mainDeadline: mainDeadline,
+        termGrace: termGrace,
+        killGrace: killGrace,
+        nowNanos: nowNanos,
+        sleepSeconds: sleepSeconds,
+        pollLeader: {
+            if let st = pollLeader() {
+                return .exited(st)
+            }
+            return .running
+        },
+        isGroupAlive: isGroupAlive,
+        sendTerm: sendTerm,
+        sendKill: sendKill
+    )
+}
+
+internal func evaluateBoundedSubprocessWaitDetailed(
+    mainDeadline: UInt64,
+    termGrace: TimeInterval,
+    killGrace: TimeInterval,
+    nowNanos: () -> UInt64,
+    sleepSeconds: (TimeInterval) -> Void,
+    pollLeader: () -> LeaderPollResult,
+    isGroupAlive: () -> Bool,
+    sendTerm: () -> Void,
+    sendKill: () -> Void
+) -> BoundedWaitOutcome {
     var leaderReaped = false
+    var statusObtained = false
+    var statusUnavailable = false
     var rawStatus: Int32 = 0
     var timedOut = false
     var killedSurvivingDescendants = false
@@ -207,12 +259,20 @@ internal func evaluateBoundedSubprocessWait(
 
     func checkLeader() -> Bool {
         if leaderReaped { return true }
-        if let st = pollLeader() {
+        switch pollLeader() {
+        case .running:
+            return false
+        case .exited(let st):
             rawStatus = st
             leaderReaped = true
+            statusObtained = true
+            return true
+        case .statusUnavailable:
+            leaderReaped = true
+            statusObtained = false
+            statusUnavailable = true
             return true
         }
-        return false
     }
 
     while true {
@@ -266,16 +326,39 @@ internal func evaluateBoundedSubprocessWait(
             timedOut: timedOut,
             killedSurvivingDescendants: killedSurvivingDescendants,
             unresolvedOwnership: true,
-            leaderReaped: leaderReaped
+            leaderReaped: leaderReaped,
+            statusUnavailable: statusUnavailable
         )
     }
-    let exitCode: Int32 = timedOut ? 124 : decodeWaitStatus(rawStatus)
+    if timedOut {
+        return BoundedWaitOutcome(
+            terminationStatus: 124,
+            timedOut: true,
+            killedSurvivingDescendants: killedSurvivingDescendants,
+            unresolvedOwnership: false,
+            leaderReaped: leaderReaped,
+            statusUnavailable: statusUnavailable
+        )
+    }
+    // B25-45: If the child's wait status was lost (e.g., ECHILD), NEVER decode default 0 as exit 0!
+    if statusUnavailable || !statusObtained {
+        return BoundedWaitOutcome(
+            terminationStatus: 125,
+            timedOut: false,
+            killedSurvivingDescendants: killedSurvivingDescendants,
+            unresolvedOwnership: false,
+            leaderReaped: leaderReaped,
+            statusUnavailable: true
+        )
+    }
+    let exitCode: Int32 = decodeWaitStatus(rawStatus)
     return BoundedWaitOutcome(
         terminationStatus: exitCode,
-        timedOut: timedOut,
+        timedOut: false,
         killedSurvivingDescendants: killedSurvivingDescendants,
         unresolvedOwnership: false,
-        leaderReaped: leaderReaped
+        leaderReaped: leaderReaped,
+        statusUnavailable: false
     )
 }
 
@@ -285,18 +368,33 @@ private func processGroupIsAlive(_ pgid: pid_t) -> Bool {
     return errno == EPERM
 }
 
-private func pollLeaderReaped(_ pid: pid_t, reaped: inout Bool, rawStatus: inout Int32) -> Bool {
-    if reaped { return true }
-    let wp = waitpid(pid, &rawStatus, WNOHANG)
-    if wp == pid {
-        reaped = true
-        return true
+/// B25-45: Poll waitpid retrying EINTR and distinguishing real obtained status from ECHILD/error.
+internal func pollLeaderWithWaitCall(
+    expectedPid: pid_t,
+    waitCall: () -> (pid_t, Int32, Int32)
+) -> LeaderPollResult {
+    while true {
+        let (wp, status, err) = waitCall()
+        if wp == expectedPid {
+            return .exited(status)
+        }
+        if wp == 0 {
+            return .running
+        }
+        if wp == -1 && err == EINTR {
+            continue
+        }
+        return .statusUnavailable
     }
-    if wp == -1 && errno == ECHILD {
-        reaped = true
-        return true
+}
+
+private func pollLeaderReaped(_ pid: pid_t) -> LeaderPollResult {
+    pollLeaderWithWaitCall(expectedPid: pid) {
+        var st: Int32 = 0
+        errno = 0
+        let wp = waitpid(pid, &st, WNOHANG)
+        return (wp, st, errno)
     }
-    return false
 }
 
 private func decodeWaitStatus(_ rawStatus: Int32) -> Int32 {
@@ -392,20 +490,13 @@ func runBoundedSubprocess(
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(spawnRc))
     }
 
-    var rawReaped = false
-    var rawStatus: Int32 = 0
-    let outcome = evaluateBoundedSubprocessWait(
+    let outcome = evaluateBoundedSubprocessWaitDetailed(
         mainDeadline: mainDeadline,
         termGrace: termGrace,
         killGrace: killGrace,
         nowNanos: { DispatchTime.now().uptimeNanoseconds },
         sleepSeconds: { Thread.sleep(forTimeInterval: $0) },
-        pollLeader: {
-            if pollLeaderReaped(childPid, reaped: &rawReaped, rawStatus: &rawStatus) {
-                return rawStatus
-            }
-            return nil
-        },
+        pollLeader: { pollLeaderReaped(childPid) },
         isGroupAlive: { processGroupIsAlive(childPid) },
         sendTerm: { _ = kill(-childPid, SIGTERM) },
         sendKill: { _ = kill(-childPid, SIGKILL) }

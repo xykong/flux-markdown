@@ -378,20 +378,24 @@ run_supervised_stage_rc "native-interactive-suite" "${ISSUE64_NATIVE_SUITE_TIMEO
     "$ISSUE64_RUN/native-suite.log" "$ISSUE64_RUN/native-suite.log" "$ISSUE64_RUN" \
     "FLUX_WEBKIT_SOURCE_ROOT=$FROZEN_VALIDATION_DIR" \
     -- "$FROZEN_VALIDATION_DIR/scripts/test-renderer-webkit.sh" "$FROZEN_DIST" || ISSUE64_NATIVE_RC=$?
+# B25-44: Classify native suite outcome once without erasing signal interruptions (>128),
+# timeouts (124), or unresolved ownership (125), and propagate the exact nonzero exit status!
 if [ "$ISSUE64_NATIVE_RC" -eq 0 ]; then
     ISSUE64_NATIVE_STATUS=passed
 elif [ "$ISSUE64_NATIVE_RC" -eq 124 ]; then
     ISSUE64_NATIVE_STATUS=timed-out
 elif [ "$ISSUE64_NATIVE_RC" -eq 125 ]; then
     ISSUE64_NATIVE_STATUS=unresolved-group
+elif [ "$ISSUE64_NATIVE_RC" -gt 128 ]; then
+    ISSUE64_NATIVE_STATUS=interrupted
 else
     ISSUE64_NATIVE_STATUS=failed
 fi
 verify_frozen_validation_tree "completion"
-python3 - "$ISSUE64_RUN" "$ISSUE64_NATIVE_STATUS" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR" <<'PYNATIVE'
+python3 - "$ISSUE64_RUN" "$ISSUE64_NATIVE_STATUS" "$ISSUE64_NATIVE_RC" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR" <<'PYNATIVE'
 from pathlib import Path
 import hashlib,json,subprocess,sys
-out=Path(sys.argv[1]);p=out/'report.json';report=json.loads(p.read_text());status=sys.argv[2];frozen_dist=Path(sys.argv[3]);frozen_val=Path(sys.argv[4])
+out=Path(sys.argv[1]);p=out/'report.json';report=json.loads(p.read_text());status=sys.argv[2];native_rc=int(sys.argv[3]);frozen_dist=Path(sys.argv[4]);frozen_val=Path(sys.argv[5])
 # B15-30 & B22-49: Verify checkout revision, working-tree status, source hashes, frozen validation
 # tree hashes, and frozen dist tree did NOT drift between entry and final suite completion!
 start_pin=json.loads((out/'start-pin.json').read_text(encoding='utf-8'))
@@ -434,8 +438,11 @@ if status=='failed' and any(reason in (out/'native-suite.log').read_text() for r
 ]):status='blocked-environment'
 report['endCommit']=end_commit
 report['nativeInteractiveSuite']=status
+report['nativeInteractiveExitCode']=native_rc
 p.write_text(json.dumps(report,ensure_ascii=False,indent=2)+'\n')
 print('Native interactive suite:',status)
 PYNATIVE
-test "$ISSUE64_NATIVE_STATUS" = passed
+if [ "$ISSUE64_NATIVE_STATUS" != "passed" ]; then
+    exit "${ISSUE64_NATIVE_RC:-1}"
+fi
 printf 'PASS complete current-machine renderer suite: %s\n' "$ISSUE64_RUN"

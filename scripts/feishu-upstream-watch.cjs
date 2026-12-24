@@ -24,26 +24,47 @@ function commentContentDigest(comment) {
 }
 
 /**
- * B22-76: Validate restored cursor structure strictly BEFORE preparing or delivering any webhook.
- * Rejects non-plain-object `comments` / `commentDigests` (such as JSON arrays that silently drop
- * non-index comment IDs during JSON serialization) and malformed entries!
+ * B22-76 & B25-25: Validate restored cursor version and minimum required fields strictly BEFORE
+ * ANY resolve, retry, save, or webhook send operation. Explicitly distinguishes a genuinely empty
+ * fresh baseline `{}` from a damaged or unsupported established cursor (e.g., missing `comments`,
+ * missing `metadata`, or unsupported `version: 42`) and preserves the original state on error!
  */
-function validateRestoredCursorState(state) {
+function validateRestoredCursorState(state, { requireEstablished = false } = {}) {
   if (!isPlainObject(state)) {
     throw new Error('Malformed upstream watch state: root state must be a plain JSON object.');
   }
-  if (state.comments !== undefined) {
-    if (!isPlainObject(state.comments)) {
-      throw new Error(
-        `Malformed upstream watch state: 'comments' must be a plain object mapping comment IDs to timestamps (got ${Array.isArray(state.comments) ? 'array' : typeof state.comments}).`
-      );
+  const keys = Object.keys(state);
+  if (keys.length === 0) {
+    if (requireEstablished) {
+      throw new Error('Malformed upstream watch state: established cursor is required for delivery.');
     }
-    for (const [cid, ts] of Object.entries(state.comments)) {
-      if (!/^[1-9]\d*$/.test(cid) || typeof ts !== 'string' || !ts.trim()) {
-        throw new Error(`Malformed comment cursor entry for key ${JSON.stringify(cid)}: ${JSON.stringify(ts)}`);
-      }
-      normalizeIsoTimestamp(ts, `state.comments[${cid}]`);
+    return;
+  }
+  if (state.version !== 1) {
+    throw new Error(
+      `Unsupported cursor version (${JSON.stringify(state.version)}); refusing resolve, save, or delivery and preserving original cursor state.`
+    );
+  }
+  if (state.generation !== undefined && (!Number.isInteger(state.generation) || state.generation < 0)) {
+    throw new Error(
+      `Malformed upstream watch state: 'generation' must be a non-negative integer (got ${JSON.stringify(state.generation)}).`
+    );
+  }
+  if (typeof state.metadata !== 'string' || !state.metadata.trim()) {
+    throw new Error(
+      `Malformed established upstream watch state: missing or invalid 'metadata' cursor field (got ${typeof state.metadata}).`
+    );
+  }
+  if (!isPlainObject(state.comments)) {
+    throw new Error(
+      `Malformed established upstream watch state: 'comments' must be a plain object mapping comment IDs to timestamps (got ${state.comments === undefined ? 'undefined' : Array.isArray(state.comments) ? 'array' : typeof state.comments}).`
+    );
+  }
+  for (const [cid, ts] of Object.entries(state.comments)) {
+    if (!/^[1-9]\d*$/.test(cid) || typeof ts !== 'string' || !ts.trim()) {
+      throw new Error(`Malformed comment cursor entry for key ${JSON.stringify(cid)}: ${JSON.stringify(ts)}`);
     }
+    normalizeIsoTimestamp(ts, `state.comments[${cid}]`);
   }
   if (state.commentDigests !== undefined) {
     if (!isPlainObject(state.commentDigests)) {
@@ -259,11 +280,16 @@ function resolvePendingIfRequested(state, issue, comments, save, resolvePending,
       if (canonicalTransition.kind === 'metadata') {
         state.metadata = canonicalTransition.metadata;
       } else {
+        // B25-26: Update comment timestamp and digest atomically as one cursor tuple; clear any
+        // stale prior contentSha256 when acknowledging a digestless legacy transition so the
+        // already-acknowledged revision is migrated cleanly without requeuing `comment_edited`!
         if (!isPlainObject(state.comments)) state.comments = {};
         state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
         if (canonicalTransition.contentSha256) {
           if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
           state.commentDigests[canonicalTransition.commentId] = canonicalTransition.contentSha256;
+        } else if (isPlainObject(state.commentDigests)) {
+          delete state.commentDigests[canonicalTransition.commentId];
         }
       }
       delete state.pending;
@@ -322,6 +348,8 @@ function resolvePendingIfRequested(state, issue, comments, save, resolvePending,
       if (liveComment && sameTimestampInstant(liveComment.updated_at, confirmedUpdatedAt)) {
         if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
         state.commentDigests[commentId] = commentContentDigest(liveComment);
+      } else if (isPlainObject(state.commentDigests)) {
+        delete state.commentDigests[commentId];
       }
       delete state.pending;
       save();
@@ -907,9 +935,8 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
  * Phase 2 (Deliver): Send the already remotely-checkpointed `state.pending` item and advance the cursor.
  */
 async function deliverPending(state, send, save) {
-  // B22-76: Validate restored cursor structure BEFORE sending webhook so an array-shaped `comments`
-  // field can never cause silent comment-ID loss on save and indefinite resends!
-  validateRestoredCursorState(state);
+  // B22-76 & B25-25: Validate restored cursor version & required fields strictly BEFORE sending!
+  validateRestoredCursorState(state, { requireEstablished: true });
   if (!state.pending || typeof state.pending !== 'object' || !state.pending.text) {
     throw new Error('No prepared pending delivery found');
   }
@@ -927,11 +954,15 @@ async function deliverPending(state, send, save) {
   if (canonicalTransition.kind === 'metadata') {
     state.metadata = canonicalTransition.metadata;
   } else {
+    // B25-26: Update timestamp + digest atomically as one tuple; clear stale prior digest on
+    // digestless legacy transitions!
     if (!isPlainObject(state.comments)) state.comments = {};
     state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
     if (canonicalTransition.contentSha256) {
       if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
       state.commentDigests[canonicalTransition.commentId] = canonicalTransition.contentSha256;
+    } else if (isPlainObject(state.commentDigests)) {
+      delete state.commentDigests[canonicalTransition.commentId];
     }
   }
   delete state.pending;

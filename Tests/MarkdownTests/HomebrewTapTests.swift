@@ -386,6 +386,103 @@ final class HomebrewTapTests: XCTestCase {
         XCTAssertLessThan(elapsed, 3.0, "Stalled archive extractor must fail boundedly without hanging XCTest")
     }
 
+    func testB25_45_MissingWaitStatusNeverDecodesAsExitZeroAndRetriesEINTR() {
+        // 1. ECHILD with empty group MUST return nonzero supervision failure (125), NEVER exit 0!
+        var clock: UInt64 = 1_000_000_000
+        let dl = clock + 500_000_000
+        var calls = 0
+        let echildOutcome = evaluateBoundedSubprocessWaitDetailed(
+            mainDeadline: dl,
+            termGrace: 0.1,
+            killGrace: 0.1,
+            nowNanos: { clock },
+            sleepSeconds: { clock += UInt64($0 * 1_000_000_000) },
+            pollLeader: {
+                pollLeaderWithWaitCall(expectedPid: 4242) {
+                    calls += 1
+                    if calls == 1 { return (-1, 0, EINTR) }
+                    return (-1, 0, ECHILD)
+                }
+            },
+            isGroupAlive: { false },
+            sendTerm: {},
+            sendKill: {}
+        )
+        XCTAssertEqual(calls, 2, "pollLeaderWithWaitCall must retry EINTR before returning ECHILD")
+        XCTAssertTrue(echildOutcome.statusUnavailable)
+        XCTAssertEqual(echildOutcome.terminationStatus, 125, "ECHILD with empty group must never decode as exit 0")
+
+        // 2. EINTR followed by real nonzero exit (status 7 -> rawStatus = 7 << 8) decodes as 7!
+        var nzCalls = 0
+        let nzOutcome = evaluateBoundedSubprocessWaitDetailed(
+            mainDeadline: dl,
+            termGrace: 0.1,
+            killGrace: 0.1,
+            nowNanos: { clock },
+            sleepSeconds: { clock += UInt64($0 * 1_000_000_000) },
+            pollLeader: {
+                pollLeaderWithWaitCall(expectedPid: 4242) {
+                    nzCalls += 1
+                    if nzCalls == 1 { return (-1, 0, EINTR) }
+                    return (4242, 7 << 8, 0)
+                }
+            },
+            isGroupAlive: { false },
+            sendTerm: {},
+            sendKill: {}
+        )
+        XCTAssertFalse(nzOutcome.statusUnavailable)
+        XCTAssertEqual(nzOutcome.terminationStatus, 7)
+
+        // 3. Real zero exit still decodes as 0!
+        let zeroOutcome = evaluateBoundedSubprocessWaitDetailed(
+            mainDeadline: dl,
+            termGrace: 0.1,
+            killGrace: 0.1,
+            nowNanos: { clock },
+            sleepSeconds: { clock += UInt64($0 * 1_000_000_000) },
+            pollLeader: {
+                pollLeaderWithWaitCall(expectedPid: 4242) { (4242, 0, 0) }
+            },
+            isGroupAlive: { false },
+            sendTerm: {},
+            sendKill: {}
+        )
+        XCTAssertFalse(zeroOutcome.statusUnavailable)
+        XCTAssertEqual(zeroOutcome.terminationStatus, 0)
+    }
+
+    func testB25_51_UnzipExtractorFailureAndOpenPipeDescendantDetectedPromptly() throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-b25-51-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        // 1. Extractor writes expected bytes then exits nonzero (e.g. CRC error): MUST NOT pass!
+        let crcStub = tempRoot.appendingPathComponent("crc-fail-unzip.sh")
+        try "#!/bin/sh\nprintf 'public image fixture'\nexit 2\n".write(to: crcStub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: crcStub.path)
+        let crcRes = try runBoundedSubprocess(executable: crcStub.path, arguments: ["-p", "x.zip", "image.png"], timeout: 5.0)
+        XCTAssertEqual(crcRes.stdoutString, "public image fixture")
+        XCTAssertEqual(crcRes.terminationStatus, 2, "Nonzero extractor exit must be surfaced even when expected stdout bytes appeared")
+
+        // 2. Extractor spawns a child keeping stdout open and exits: MUST fail promptly and kill descendant!
+        let leakStub = tempRoot.appendingPathComponent("pipe-leak-unzip.sh")
+        try "#!/bin/sh\nprintf 'sample.md\\n'\nsleep 30 &\nexit 0\n".write(to: leakStub, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: leakStub.path)
+        let started = Date()
+        let leakRes = try runBoundedSubprocess(
+            executable: leakStub.path,
+            arguments: ["-Z1", "x.zip"],
+            timeout: 2.0,
+            termGrace: 0.2,
+            killGrace: 0.5
+        )
+        XCTAssertLessThan(Date().timeIntervalSince(started), 3.0)
+        XCTAssertTrue(leakRes.killedSurvivingDescendants, "Surviving descendant keeping pipe open must be detected and cleaned up")
+        XCTAssertFalse(leakRes.unresolvedOwnership)
+    }
+
     func testLiveAdjacentHomebrewTapLayoutWhenExplicitlyEnabled() throws {
         guard ProcessInfo.processInfo.environment["FLUX_VERIFY_LIVE_HOMEBREW_TAP"] == "1" else {
             throw XCTSkip("Set FLUX_VERIFY_LIVE_HOMEBREW_TAP=1 to verify the adjacent live homebrew-tap checkout.")

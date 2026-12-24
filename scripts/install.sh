@@ -884,7 +884,7 @@ reconcile_ql_user_pending_commit() {
     local cur_uid
     cur_uid=$(id -u)
     python3 - "$QL_USER_COMMIT_STATE_FILE" "$cur_uid" <<'PY_QL_REC_PC'
-import json, os, sys, tempfile
+import json, os, secrets, sys, tempfile
 from pathlib import Path
 p = Path(sys.argv[1])
 cur_uid = sys.argv[2]
@@ -940,8 +940,16 @@ if live_epoch and t_bepoch and t_bepoch != live_epoch:
 if t_phase == "committed" and (not t_tx or t_tx == pc_tx):
     if not epoch_matches:
         sys.stderr.write(f"ℹ️  Cleared cross-epoch pending Quick Look commit ({pc_tx}) for {pc_target} without advancing live epoch {live_epoch}.\n")
-    elif next_seq <= pc_bseq and next_tx_id != pc_tx:
-        next_seq += 1
+    elif next_seq < pc_bseq:
+        # B25-06: Counter regressed below recorded commit base; rebuild on a fresh epoch at >= base + 1!
+        live_epoch = secrets.token_hex(16)
+        next_seq = pc_bseq + 1
+        next_target = pc_target
+        next_writer = pc_writer
+        next_tx_id = pc_tx
+        sys.stderr.write(f"ℹ️  Rebuilt regressed Quick Look coordination state from pending commit ({pc_tx}) on fresh epoch {live_epoch} (commit_seq={next_seq}).\n")
+    elif next_seq == pc_bseq and next_tx_id != pc_tx:
+        next_seq = pc_bseq + 1
         next_target = pc_target
         next_writer = pc_writer
         next_tx_id = pc_tx
@@ -995,13 +1003,14 @@ import json, os, secrets, sys, tempfile
 from pathlib import Path
 p = Path(sys.argv[1])
 target, min_seq_raw, tx_id, exp_epoch = sys.argv[2:6]
+state_existed = os.path.lexists(p)
 cur = 0
 epoch = ""
 last_target = ""
 last_writer = "dev"
 last_tx = ""
 existing_pc = None
-if os.path.lexists(p):
+if state_existed:
     if os.path.islink(p) or not os.path.isfile(p):
         sys.exit(f"❌ Invalid Quick Look user commit state path {p}")
     obj = json.loads(p.read_text(encoding="utf-8"))
@@ -1014,18 +1023,30 @@ if os.path.lexists(p):
     last_tx = obj.get("last_tx_id") if isinstance(obj.get("last_tx_id"), str) else ""
     if isinstance(obj.get("pending_commit"), dict):
         existing_pc = obj["pending_commit"]
-# B24-04: Never advance an unrelated live epoch on prior-epoch replay, and preserve newer writer
-# metadata on idempotent or already-superseded replays!
+# B24-04: Never advance an unrelated live epoch on prior-epoch replay!
 if exp_epoch and epoch and epoch != exp_epoch:
     sys.stderr.write(f"ℹ️  Skipped advancing live Quick Look epoch {epoch} for prior-epoch journal ({exp_epoch}; target={target}).\n")
     raise SystemExit(0)
-if not epoch:
-    epoch = exp_epoch or secrets.token_hex(16)
-already_counted = bool(tx_id and last_tx == tx_id) or (min_seq_raw.isdigit() and cur > int(min_seq_raw))
-next_seq = cur if already_counted else (cur + 1)
-next_target = last_target if already_counted else target
-next_writer = last_writer if already_counted else "dev"
-next_tx = last_tx if already_counted else (tx_id or last_tx)
+has_min = min_seq_raw.isdigit()
+min_int = int(min_seq_raw) if has_min else 0
+absent_or_regressed = (not state_existed and (bool(exp_epoch) or (has_min and min_int > 0))) or (state_existed and has_min and cur < min_int)
+if absent_or_regressed:
+    # B25-06: When coordination state was deleted or regressed below the recorded commit base,
+    # NEVER resurrect the uncertain prior epoch or drop below base + 1; rebuild on a fresh epoch!
+    epoch = secrets.token_hex(16)
+    next_seq = max(cur, min_int) + 1
+    next_target = target
+    next_writer = "dev"
+    next_tx = tx_id or last_tx
+    sys.stderr.write(f"ℹ️  Rebuilt absent/regressed Quick Look coordination state on fresh epoch {epoch} (commit_seq={next_seq}).\n")
+else:
+    if not epoch:
+        epoch = secrets.token_hex(16)
+    already_counted = bool(tx_id and last_tx == tx_id) or (has_min and cur > min_int)
+    next_seq = cur if already_counted else (max(cur, min_int) + 1)
+    next_target = last_target if already_counted else target
+    next_writer = last_writer if already_counted else "dev"
+    next_tx = last_tx if already_counted else (tx_id or last_tx)
 next_pc = existing_pc
 if isinstance(next_pc, dict):
     pc_tx = next_pc.get("tx_id") if isinstance(next_pc.get("tx_id"), str) else ""
@@ -2187,13 +2208,14 @@ if phase == "committed":
         )
     if ql_base_seq_str:
         import secrets as _secrets
+        state_existed = os.path.lexists(commit_state_path)
         cur_seq = 0
         cur_epoch = ""
         last_target = ""
         last_writer = "dev"
         last_tx = ""
         existing_pc = None
-        if os.path.lexists(commit_state_path):
+        if state_existed:
             if os.path.islink(commit_state_path) or not os.path.isfile(commit_state_path):
                 sys.exit(f"❌ Invalid Quick Look user commit state path {commit_state_path}")
             cs_obj = json.loads(commit_state_path.read_text(encoding="utf-8"))
@@ -2207,16 +2229,31 @@ if phase == "committed":
             if isinstance(cs_obj.get("pending_commit"), dict):
                 existing_pc = cs_obj["pending_commit"]
         # B24-04: Do NOT advance an unrelated live epoch when replaying a cleanup-only journal
-        # from an older generation, and preserve newer writer metadata on idempotent replays!
+        # from an older generation!
         if ql_base_epoch_str and cur_epoch and cur_epoch != ql_base_epoch_str:
             sys.stderr.write(
                 f"ℹ️  Skipped advancing live Quick Look epoch {cur_epoch} for prior-epoch committed journal "
                 f"({ql_base_epoch_str}; target={target_app}).\n"
             )
         else:
-            if not cur_epoch:
-                cur_epoch = ql_base_epoch_str or _secrets.token_hex(16)
-            if not (rec_tx_id and last_tx == rec_tx_id) and cur_seq <= int(ql_base_seq_str):
+            base_int = int(ql_base_seq_str)
+            absent_or_regressed = (not state_existed and (bool(ql_base_epoch_str) or base_int > 0)) or (state_existed and cur_seq < base_int)
+            should_write = False
+            next_seq = cur_seq
+            if absent_or_regressed:
+                # B25-06: Rebuild deleted/regressed coordination state on a fresh epoch at >= base + 1!
+                cur_epoch = _secrets.token_hex(16)
+                next_seq = max(cur_seq, base_int) + 1
+                should_write = True
+                sys.stderr.write(
+                    f"ℹ️  Rebuilt absent/regressed Quick Look coordination state on fresh epoch {cur_epoch} (commit_seq={next_seq}).\n"
+                )
+            elif not (rec_tx_id and last_tx == rec_tx_id) and cur_seq <= base_int:
+                if not cur_epoch:
+                    cur_epoch = _secrets.token_hex(16)
+                next_seq = max(cur_seq, base_int) + 1
+                should_write = True
+            if should_write:
                 next_pc = existing_pc
                 if isinstance(next_pc, dict):
                     pc_tx = next_pc.get("tx_id") if isinstance(next_pc.get("tx_id"), str) else ""
@@ -2225,7 +2262,7 @@ if phase == "committed":
                 cs_payload = {
                     "schema_version": 2,
                     "epoch": cur_epoch,
-                    "commit_seq": cur_seq + 1,
+                    "commit_seq": next_seq,
                     "last_target": target_app,
                     "last_writer": "dev",
                     "last_tx_id": rec_tx_id or last_tx,

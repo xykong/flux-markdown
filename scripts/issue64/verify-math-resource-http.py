@@ -251,51 +251,66 @@ class _ProbeInterrupted(BaseException):
 
 
 def _quiesce_probe_group(proc: subprocess.Popen, pgid: int) -> bool:
-    """B24-31 & B24-33: Terminate and reap an entire probe process group with bounded TERM -> KILL
-    waits and return True ONLY when both leader AND group are confirmed quiescent."""
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    except OSError:
-        pass
-    td = time.monotonic() + 1.5
-    while time.monotonic() < td and (proc.poll() is None or _group_alive(pgid)):
-        time.sleep(0.02)
-    if proc.poll() is None or _group_alive(pgid):
+    """B24-31, B24-33, B25-41: Terminate and reap an entire probe process group with bounded
+    TERM -> KILL waits while deferring any second HUP/INT/TERM signal across the entire teardown
+    so escalation and group verification always complete atomically."""
+    shielded: dict[int, object] = {}
+    for _s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            shielded[_s] = signal.getsignal(_s)
+            signal.signal(_s, signal.SIG_IGN)
+        except (ValueError, OSError):
+            pass
+    try:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
         except ProcessLookupError:
             pass
         except OSError:
             pass
-        kd = time.monotonic() + 2.0
-        while time.monotonic() < kd and (proc.poll() is None or _group_alive(pgid)):
+        td = time.monotonic() + 1.5
+        while time.monotonic() < td and (proc.poll() is None or _group_alive(pgid)):
             time.sleep(0.02)
-    if proc.poll() is None:
-        try:
-            proc.wait(timeout=0.2)
-        except subprocess.TimeoutExpired:
-            pass
-    return proc.poll() is not None and not _group_alive(pgid)
+        if proc.poll() is None or _group_alive(pgid):
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
+            kd = time.monotonic() + 2.0
+            while time.monotonic() < kd and (proc.poll() is None or _group_alive(pgid)):
+                time.sleep(0.02)
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=0.2)
+            except subprocess.TimeoutExpired:
+                pass
+        return proc.poll() is not None and not _group_alive(pgid)
+    finally:
+        for _s, _h in shielded.items():
+            try:
+                signal.signal(_s, _h)
+            except (ValueError, OSError):
+                pass
 
 
 def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, str]:
-    """B24-31 & B24-33: Run probe in its own session with unified cleanup on timeout, signal
-    interruption, or surviving descendants after leader exit. Returns:
-      - leader exit code ONLY on clean completion with confirmed empty group
-      - 124 on reaped timeout
-      - 125 on forced descendant cleanup OR unresolved surviving process group
-      - 128+sig on cleanly quiesced signal interruption."""
+    """B24-31, B24-33, B25-41: Run probe in its own session with unified cleanup on timeout,
+    signal interruption, or surviving descendants after leader exit. Latches the FIRST signal and
+    defers subsequent signals across the ENTIRE bounded teardown so a second signal can NEVER
+    interrupt escalation or lose unresolved status 125."""
     prev_handlers: dict[int, object] = {}
     interrupted_sig: int | None = None
     in_critical_launch = False
+    in_teardown = False
 
     def _on_sig(signum, _frame):
         nonlocal interrupted_sig
-        interrupted_sig = signum
-        if not in_critical_launch:
-            raise _ProbeInterrupted(signum)
+        if interrupted_sig is None:
+            interrupted_sig = signum
+        if not in_critical_launch and not in_teardown:
+            raise _ProbeInterrupted(interrupted_sig)
 
     for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
@@ -322,12 +337,14 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
             raise _ProbeInterrupted(interrupted_sig)
         rem = deadline - time.monotonic()
         if rem <= 0:
+            in_teardown = True
             quiesced = _quiesce_probe_group(proc, pgid)
             return (124 if quiesced else 125), '', 'probe deadline expired during launch\n'
         try:
             stdout, stderr = proc.communicate(timeout=rem)
             rc = proc.returncode
         except subprocess.TimeoutExpired:
+            in_teardown = True
             quiesced = _quiesce_probe_group(proc, pgid)
             try:
                 stdout, stderr = proc.communicate(timeout=0.2) if quiesced else ('', '')
@@ -338,6 +355,7 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
                 return 125, stdout or '', stderr
             return 124, stdout or '', stderr or ''
         if time.monotonic() > deadline:
+            in_teardown = True
             quiesced = _quiesce_probe_group(proc, pgid) if _group_alive(pgid) else True
             return (124 if quiesced else 125), stdout or '', (stderr or '') + '\nprobe completed after deadline\n'
         if _group_alive(pgid):
@@ -345,6 +363,7 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
             while _group_alive(pgid) and time.monotonic() < grace_dl:
                 time.sleep(0.02)
             if _group_alive(pgid):
+                in_teardown = True
                 quiesced = _quiesce_probe_group(proc, pgid)
                 note = (
                     'probe leader exited while surviving descendants required forced cleanup'
@@ -354,12 +373,15 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
                 return 125, stdout or '', (stderr or '') + f'\n{note}\n'
         return rc, stdout or '', stderr or ''
     except _ProbeInterrupted as exc:
+        in_teardown = True
+        first_sig = interrupted_sig if interrupted_sig is not None else exc.signum
         if proc is not None and pgid is not None:
             quiesced = _quiesce_probe_group(proc, pgid)
             if not quiesced:
-                return 125, '', f'probe interrupted by signal {exc.signum} and group remained unresolved\n'
-        return 128 + exc.signum, '', f'probe interrupted by signal {exc.signum}\n'
+                return 125, '', f'probe interrupted by signal {first_sig} and group remained unresolved\n'
+        return 128 + first_sig, '', f'probe interrupted by signal {first_sig}\n'
     except BaseException:
+        in_teardown = True
         if proc is not None and pgid is not None and (proc.poll() is None or _group_alive(pgid)):
             _quiesce_probe_group(proc, pgid)
         raise
@@ -371,9 +393,13 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
                 pass
 
 
+EXPECTED_MATH_CASE_IDS = frozenset({'mglyph', 'svg-image', 'html-image'})
+
+
 def validate_probe_outputs(control_raw: str, math_raw: str) -> tuple[dict, dict]:
-    """B24-32: Strictly validate BOTH control-result.json and math-result.json payloads so an
-    empty `{}` or missing case/recovery flag can NEVER pass as a complete HTTP boundary proof!"""
+    """B24-32 & B25-47: Strictly validate BOTH control-result.json and math-result.json payloads,
+    requiring the exact 3 distinct MathML case IDs (`mglyph`, `svg-image`, `html-image`) with zero
+    duplicates or unknown IDs plus all invariant flags!"""
     try:
         control_obj = json.loads(control_raw)
     except Exception as exc:
@@ -393,14 +419,28 @@ def validate_probe_outputs(control_raw: str, math_raw: str) -> tuple[dict, dict]
     if not isinstance(cases, list) or len(cases) != 3:
         raise ValueError(f'Math resource probe must return exactly 3 case records (got {cases!r})')
     required_flags = ('sourcePreserved', 'followingFormulaRendered', 'exportRejected', 'feedbackTriggerPresent')
+    seen_ids: set[str] = set()
     for idx, case in enumerate(cases):
         if not isinstance(case, dict):
             raise ValueError(f'Math resource probe cases[{idx}] is not an object: {case!r}')
+        cid = case.get('caseId')
+        if not isinstance(cid, str) or cid not in EXPECTED_MATH_CASE_IDS:
+            raise ValueError(
+                f'Math resource probe cases[{idx}] has missing or unknown caseId {cid!r} '
+                f'(expected one of {sorted(EXPECTED_MATH_CASE_IDS)!r})'
+            )
+        if cid in seen_ids:
+            raise ValueError(f'Duplicate MathML resource caseId {cid!r} in probe output')
+        seen_ids.add(cid)
         for flag in required_flags:
             if case.get(flag) is not True:
                 raise ValueError(
-                    f'Math resource probe cases[{idx}] failed invariant {flag}=true (got {case.get(flag)!r})'
+                    f'Math resource probe cases[{idx}] ({cid}) failed invariant {flag}=true (got {case.get(flag)!r})'
                 )
+    if seen_ids != EXPECTED_MATH_CASE_IDS:
+        raise ValueError(
+            f'Math resource probe caseId set mismatch: expected {sorted(EXPECTED_MATH_CASE_IDS)!r}, got {sorted(seen_ids)!r}'
+        )
     return control_obj, math_obj
 
 

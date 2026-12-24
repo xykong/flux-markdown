@@ -10,9 +10,12 @@ source "$SCRIPT_DIR/release-repo-guard.sh"
 # (`REPO_ROOT`) rather than the caller's arbitrary working directory!
 VERSION_FILE="$REPO_ROOT/.version"
 ARTIFACTS_DIR="$REPO_ROOT/build/artifacts"
+TEMPLATE_FILE="$REPO_ROOT/scripts/homebrew/flux-markdown-installer.rb.in"
 DMG_PATH="${FLUX_DMG_PATH:-}"
 TAP_DIR="${HOMEBREW_TAP_DIR:-$REPO_ROOT/../homebrew-tap}"
 EXPECTED_TAP_REPO="${HOMEBREW_TAP_REPO:-xykong/homebrew-tap}"
+EXPECTED_TAP_REPO_LOWER=$(printf '%s' "$EXPECTED_TAP_REPO" | tr '[:upper:]' '[:lower:]')
+CANONICAL_TAP_REPO="xykong/homebrew-tap"
 CASK_REL="Casks/flux-markdown.rb"
 OFFICIAL_REL="Drafts/flux-markdown-official.rb"
 CASK_FILE="$TAP_DIR/$CASK_REL"
@@ -213,6 +216,8 @@ DIGESTS_FILE=""
 DIGESTS_FILE_ID=""
 PREFLIGHT_OFFICIAL_SNAP=""
 PREFLIGHT_OFFICIAL_SNAP_ID=""
+TEMPLATE_SNAP=""
+TEMPLATE_SNAP_ID=""
 
 release_tap_lock() {
     if [ "$TAP_LOCK_ACQUIRED" = true ]; then
@@ -266,6 +271,9 @@ cleanup_all() {
     _remove_owned_file_verified "${PREFLIGHT_OFFICIAL_SNAP:-}" "${PREFLIGHT_OFFICIAL_SNAP_ID:-}"
     PREFLIGHT_OFFICIAL_SNAP=""
     PREFLIGHT_OFFICIAL_SNAP_ID=""
+    _remove_owned_file_verified "${TEMPLATE_SNAP:-}" "${TEMPLATE_SNAP_ID:-}"
+    TEMPLATE_SNAP=""
+    TEMPLATE_SNAP_ID=""
     unmount_dmg
     release_tap_lock
 }
@@ -327,10 +335,11 @@ if [ "$RESUME_MANUAL" -eq 1 ]; then
         echo "❌ Error: No pending manual Homebrew cask handoff record found at $PENDING_MANUAL_FILE." >&2
         exit 1
     fi
-    PENDING_EXPORTS=$(python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$CASK_REL" "$OFFICIAL_REL" <<'PY_READ_PENDING'
+    PENDING_EXPORTS=$(python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$CASK_REL" "$OFFICIAL_REL" "$EXPECTED_TAP_REPO_LOWER" "$MANIFEST_RECORD_SHA256" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" <<'PY_READ_PENDING'
 import json, re, shlex, sys
 from pathlib import Path
-p, expected_ver, cask_rel, off_rel = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+p, expected_ver, cask_rel, off_rel, expected_tap_repo_lower, current_mf_sha, allow_local_raw = sys.argv[1:8]
+p = Path(p)
 try:
     data = json.loads(p.read_text(encoding="utf-8"))
 except Exception as exc:
@@ -346,8 +355,35 @@ commit_msg = data.get("commit_msg")
 has_origin = data.get("tap_has_origin")
 changed = data.get("changed_files")
 dmg_sha = data.get("dmg_sha256")
+handoff_tap_repo = data.get("tap_repo")
+handoff_mf_sha = data.get("manifest_sha256")
+handoff_local_test = data.get("local_test_origin")
 if dmg_sha is not None and not (isinstance(dmg_sha, str) and re.fullmatch(r"[0-9a-f]{64}", dmg_sha)):
     sys.exit(f"❌ Invalid dmg_sha256 in {p}")
+if handoff_tap_repo is not None:
+    if not isinstance(handoff_tap_repo, str) or not handoff_tap_repo.strip():
+        sys.exit(f"❌ Invalid tap_repo in {p}")
+    if handoff_tap_repo.strip().lower() != expected_tap_repo_lower:
+        sys.exit(
+            f"❌ Pending manual handoff tap_repo ({handoff_tap_repo!r}) does not match target tap "
+            f"({expected_tap_repo_lower!r}); refusing cross-repository resume."
+        )
+if handoff_mf_sha is not None and handoff_mf_sha != "":
+    if not (isinstance(handoff_mf_sha, str) and re.fullmatch(r"[0-9a-f]{64}", handoff_mf_sha)):
+        sys.exit(f"❌ Invalid manifest_sha256 in {p}")
+    if current_mf_sha and handoff_mf_sha != current_mf_sha:
+        sys.exit(
+            f"❌ Pending manual handoff manifest_sha256 ({handoff_mf_sha[:12]}) disagrees with current "
+            f"manifest ({current_mf_sha[:12]}); refusing stale handoff resume."
+        )
+if handoff_local_test is not None:
+    if type(handoff_local_test) is not bool:
+        sys.exit(f"❌ Invalid local_test_origin in {p}")
+    if not handoff_local_test and allow_local_raw == "1":
+        sys.exit(
+            f"❌ Pending manual handoff {p} requires a verified remote origin; "
+            f"refusing FLUX_ALLOW_LOCAL_TAP_ORIGIN=1."
+        )
 if not (isinstance(base_oid, str) and re.fullmatch(r"[0-9a-f]{40}", base_oid)):
     sys.exit(f"❌ Invalid expected_base_oid in {p}")
 if not (isinstance(tap_sha, str) and re.fullmatch(r"[0-9a-f]{64}", tap_sha)):
@@ -364,6 +400,7 @@ print(f"EXPECTED_BASE_OID={shlex.quote(base_oid)}")
 print(f"RENDERED_TAP_SHA256={shlex.quote(tap_sha)}")
 print(f"RENDERED_OFFICIAL_SHA256={shlex.quote(off_sha)}")
 print(f"HANDOFF_DMG_SHA256={shlex.quote(dmg_sha or '')}")
+print(f"HANDOFF_MANIFEST_SHA256={shlex.quote(handoff_mf_sha or '')}")
 print(f"COMMIT_MSG={shlex.quote(commit_msg)}")
 print(f"RECORDED_TAP_HAS_ORIGIN={'1' if has_origin else '0'}")
 print("CHANGED_FILES=(" + " ".join(shlex.quote(x) for x in changed) + ")")
@@ -397,29 +434,42 @@ for label, path in (("tap cask", tap_p), ("official cask", off_p)):
         )
 PY_RECONCILE_CASK_SHA
     fi
-    # B23-26: Recompute live origin remote presence on --resume-manual instead of trusting frozen
-    # tap_has_origin=false!
+    # B23-26 & B25-05: Recompute live origin remote presence and canonical identity on --resume-manual!
     TAP_HAS_ORIGIN=0
+    CANONICAL_TAP_VERIFIED=0
     if git remote get-url origin >/dev/null 2>&1; then
         TAP_HAS_ORIGIN=1
         if [ "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" != "1" ]; then
             verify_origin_matches_target_repo "$EXPECTED_TAP_REPO" "$TAP_DIR"
+            if [ "$EXPECTED_TAP_REPO_LOWER" = "$CANONICAL_TAP_REPO" ]; then
+                verify_origin_matches_target_repo "$CANONICAL_TAP_REPO" "$TAP_DIR"
+                CANONICAL_TAP_VERIFIED=1
+            fi
         fi
     fi
-    # B24-18: Write version- & digest-bound remote verification receipt and reconcile the
-    # publisher's checkpoint for v$VERSION under its lock when present!
+    # B24-18 & B25-05: Bind receipts to exact tap repository and manifest identity.
+    # Only canonical xykong/homebrew-tap readback (without local-origin bypass) may write the
+    # formal receipt and finalize the formal publication checkpoint! Non-canonical or local-origin
+    # test resumes write a separate test receipt and leave the formal checkpoint pending.
     record_verified_homebrew_and_finalize_publisher() {
         local remote_oid="$1"
         local verified_dmg_sha="${RESUME_EXPECTED_DMG_SHA:-$HANDOFF_DMG_SHA256}"
+        local bound_mf_sha="${MANIFEST_RECORD_SHA256:-$HANDOFF_MANIFEST_SHA256}"
         mkdir -p "$ARTIFACTS_DIR"
         local receipt_file="$ARTIFACTS_DIR/homebrew-verified-v${VERSION}.json"
-        python3 - "$receipt_file" "$VERSION" "$MANIFEST_RECORD_SHA256" "$verified_dmg_sha" "$remote_oid" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" <<'PY_WRITE_HB_REC'
+        if [ "$CANONICAL_TAP_VERIFIED" -ne 1 ]; then
+            receipt_file="$ARTIFACTS_DIR/homebrew-verified-test-v${VERSION}.json"
+        fi
+        python3 - "$receipt_file" "$VERSION" "$bound_mf_sha" "$verified_dmg_sha" "$remote_oid" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$EXPECTED_TAP_REPO_LOWER" "$CANONICAL_TAP_VERIFIED" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" <<'PY_WRITE_HB_REC'
 import json, os, sys, tempfile
 from pathlib import Path
-out_p, ver, mf_sha, dmg_sha, rem_oid, tap_sha, off_sha = sys.argv[1:8]
+out_p, ver, mf_sha, dmg_sha, rem_oid, tap_sha, off_sha, tap_repo, canon_raw, local_raw = sys.argv[1:11]
 payload = {
-    "schema_version": 1,
+    "schema_version": 2,
     "version": ver,
+    "tap_repo": tap_repo,
+    "canonical_origin_verified": (canon_raw == "1"),
+    "local_test_origin": (local_raw == "1"),
     "manifest_sha256": mf_sha,
     "dmg_sha256": dmg_sha,
     "remote_master_oid": rem_oid,
@@ -441,10 +491,14 @@ except BaseException:
         pass
     raise
 PY_WRITE_HB_REC
+        if [ "$CANONICAL_TAP_VERIFIED" -ne 1 ]; then
+            echo "ℹ️  Non-canonical or local-origin tap ($EXPECTED_TAP_REPO_LOWER, local=${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}) verified; wrote test receipt $receipt_file and left formal publication checkpoint unchanged." >&2
+            return 0
+        fi
         if [ -f "$ARTIFACTS_DIR/publication-checkpoint-v${VERSION}.json" ] && [ -x "$SCRIPT_DIR/publish-release.sh" ]; then
-            if ! "$SCRIPT_DIR/publish-release.sh" --finalize-homebrew "$VERSION"; then
+            if ! HOMEBREW_TAP_DIR="$TAP_DIR" "$SCRIPT_DIR/publish-release.sh" --finalize-homebrew "$VERSION"; then
                 echo "⚠️  Homebrew remote verification succeeded, but finalizing publication checkpoint failed. Run:" >&2
-                printf '   %s --finalize-homebrew %s\n' "$(printf '%q' "$SCRIPT_DIR/publish-release.sh")" "$(printf '%q' "$VERSION")" >&2
+                printf '   HOMEBREW_TAP_DIR=%s %s --finalize-homebrew %s\n' "$(printf '%q' "$TAP_DIR")" "$(printf '%q' "$SCRIPT_DIR/publish-release.sh")" "$(printf '%q' "$VERSION")" >&2
                 return 1
             fi
         fi
@@ -494,14 +548,33 @@ PY_EXTRA_DIRTY
         printf '%s\n' "$EXTRA_DIRTY" >&2
         exit 1
     fi
-    # B23-23: Verify index blobs for BOTH casks match either HEAD or rendered bytes BEFORE `git add`
-    # so staged-only edits to either cask are NEVER silently overwritten!
-    python3 - "$TAP_DIR" "$CASK_REL" "$RENDERED_TAP_SHA256" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" <<'PY_CHECK_INDEX'
-import hashlib, subprocess, sys
+    # B23-23 & B25-18: Verify full stage-0 git index entry (mode, stage uniqueness, AND blob) for
+    # BOTH casks against HEAD and rendered bytes BEFORE `git add` so index-only mode or blob edits
+    # are NEVER silently overwritten!
+    PRE_COMMIT_HEAD_MODES=$(python3 - "$TAP_DIR" "$CASK_REL" "$RENDERED_TAP_SHA256" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" <<'PY_CHECK_INDEX'
+import hashlib, shlex, subprocess, sys
 tap_dir, c_rel, c_sha, o_rel, o_sha = sys.argv[1:6]
-for rel, rendered_sha in ((c_rel, c_sha), (o_rel, o_sha)):
+modes = {}
+for key, rel, rendered_sha in (("TAP", c_rel, c_sha), ("OFF", o_rel, o_sha)):
+    tree_lines = [l for l in subprocess.check_output(["git", "-C", tap_dir, "ls-tree", "HEAD", "--", rel], text=True).splitlines() if l.strip()]
+    if len(tree_lines) != 1:
+        sys.exit(f"❌ Refusing guarded resume: unexpected HEAD tree entry for {rel}: {tree_lines!r}")
+    head_meta = tree_lines[0].split("\t", 1)[0].split()
+    head_mode = head_meta[0]
+    stage_lines = [l for l in subprocess.check_output(["git", "-C", tap_dir, "ls-files", "--stage", "--", rel], text=True).splitlines() if l.strip()]
+    if len(stage_lines) != 1:
+        sys.exit(f"❌ Refusing guarded resume: unmerged or unexpected git index state for {rel}: {stage_lines!r}")
+    idx_meta = stage_lines[0].split("\t", 1)[0].split()
+    if len(idx_meta) < 3 or idx_meta[2] != "0":
+        sys.exit(f"❌ Refusing guarded resume: non-stage-0 git index entry for {rel}: {stage_lines[0]!r}")
+    idx_mode = idx_meta[0]
+    if idx_mode != head_mode:
+        sys.exit(
+            f"❌ Refusing guarded resume: staged index mode for {rel} ({idx_mode}) differs from "
+            f"HEAD mode ({head_mode}); preserving index-only mode edit untouched."
+        )
     head_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f"HEAD:{rel}"])
-    idx_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f":{rel}"])
+    idx_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f":0:{rel}"])
     head_sha = hashlib.sha256(head_bytes).hexdigest()
     idx_sha = hashlib.sha256(idx_bytes).hexdigest()
     if idx_sha != head_sha and idx_sha != rendered_sha:
@@ -509,7 +582,12 @@ for rel, rendered_sha in ((c_rel, c_sha), (o_rel, o_sha)):
             f"❌ Refusing guarded resume: staged index blob for {rel} ({idx_sha[:12]}) differs from "
             f"both HEAD ({head_sha[:12]}) and rendered bytes ({rendered_sha[:12]}); preserving staged edit untouched."
         )
+    modes[key] = head_mode
+print(f"EXPECTED_TAP_TREE_MODE={shlex.quote(modes['TAP'])}")
+print(f"EXPECTED_OFF_TREE_MODE={shlex.quote(modes['OFF'])}")
 PY_CHECK_INDEX
+    )
+    eval "$PRE_COMMIT_HEAD_MODES"
     UNCOMMITTED_TARGET=()
     for f in "$CASK_REL" "$OFFICIAL_REL"; do
         if ! git diff --quiet -- "$f" || ! git diff --cached --quiet -- "$f"; then
@@ -529,8 +607,11 @@ PY_CHECK_INDEX
     fi
     COMMITTED_TAP_SHA=$(git show "${COMMITTED_TAP_OID}:$CASK_REL" | shasum -a 256 | awk '{print $1}')
     COMMITTED_OFF_SHA=$(git show "${COMMITTED_TAP_OID}:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
-    if [ "$COMMITTED_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$COMMITTED_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
-        echo "❌ Committed tap blobs at ${COMMITTED_TAP_OID} differ from rendered digests; refusing push." >&2
+    COMMITTED_TAP_MODE=$(git ls-tree "${COMMITTED_TAP_OID}" -- "$CASK_REL" | awk '{print $1}')
+    COMMITTED_OFF_MODE=$(git ls-tree "${COMMITTED_TAP_OID}" -- "$OFFICIAL_REL" | awk '{print $1}')
+    if [ "$COMMITTED_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$COMMITTED_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ] \
+        || [ "$COMMITTED_TAP_MODE" != "$EXPECTED_TAP_TREE_MODE" ] || [ "$COMMITTED_OFF_MODE" != "$EXPECTED_OFF_TREE_MODE" ]; then
+        echo "❌ Committed tap blobs/modes at ${COMMITTED_TAP_OID} differ from rendered digests/modes (modes: tap=$COMMITTED_TAP_MODE expected=$EXPECTED_TAP_TREE_MODE, off=$COMMITTED_OFF_MODE expected=$EXPECTED_OFF_TREE_MODE); refusing push." >&2
         exit 1
     fi
     if [ "$TAP_HAS_ORIGIN" -eq 1 ]; then
@@ -604,6 +685,16 @@ fi
 echo "✅ Calculated SHA256: $SHA256"
 echo ""
 
+# B25-17: Anchor installer template resolution to $REPO_ROOT and take ONE immutable snapshot
+# consumed by both interrupted-update recognition and final cask rendering!
+if [ -L "$TEMPLATE_FILE" ] || [ ! -f "$TEMPLATE_FILE" ]; then
+    echo "❌ Error: Required Homebrew cask template missing or symlinked: $TEMPLATE_FILE" >&2
+    exit 1
+fi
+TEMPLATE_SNAP=$(mktemp)
+TEMPLATE_SNAP_ID=$(/usr/bin/stat -f '%d:%i' "$TEMPLATE_SNAP" 2>/dev/null || true)
+cp "$TEMPLATE_FILE" "$TEMPLATE_SNAP"
+
 TAP_PREFLIGHT_HEAD=$(git -C "$TAP_DIR" rev-parse --verify HEAD)
 PREFLIGHT_HALF_UPDATE=0
 PREFLIGHT_ALLOWED_WT=""
@@ -615,9 +706,9 @@ if [ "$ALLOW_DIRTY" -ne 1 ]; then
         # or unrelated edits!) so an interruption right after the second swap recovers cleanly!
         PREFLIGHT_WT_TMP=$(mktemp)
         PREFLIGHT_RESUME_OK=0
-        if python3 - "$TAP_DIR" "$CASK_REL" "$OFFICIAL_REL" "$VERSION" "$SHA256" >"$PREFLIGHT_WT_TMP" <<'PY_RESUME'
+        if python3 - "$TAP_DIR" "$CASK_REL" "$OFFICIAL_REL" "$VERSION" "$SHA256" "$TEMPLATE_SNAP" >"$PREFLIGHT_WT_TMP" <<'PY_RESUME'
 import pathlib, re, subprocess, sys
-tap_dir, cask_rel, official_rel, version, sha256 = sys.argv[1:6]
+tap_dir, cask_rel, official_rel, version, sha256, template_snap = sys.argv[1:7]
 status_lines = [
     l for l in subprocess.check_output(
         ["git", "-C", tap_dir, "status", "--porcelain", "--untracked-files=no"], text=True
@@ -630,7 +721,7 @@ sorted_status = sorted(status_lines)
 if sorted_status not in (allowed_single, allowed_both, allowed_off_only):
     raise SystemExit(1)
 
-expected_tap = pathlib.Path("scripts/homebrew/flux-markdown-installer.rb.in").read_text(encoding="utf-8")
+expected_tap = pathlib.Path(template_snap).read_text(encoding="utf-8")
 expected_tap = expected_tap.replace("@VERSION@", version).replace("@SHA256@", sha256)
 actual_tap = (pathlib.Path(tap_dir) / cask_rel).read_text(encoding="utf-8")
 if actual_tap != expected_tap:
@@ -777,7 +868,7 @@ fi
 echo "🔧 Rendering, validating, and converging BOTH tap cask and official cask draft..."
 DIGESTS_FILE=$(mktemp)
 DIGESTS_FILE_ID=$(/usr/bin/stat -f '%d:%i' "$DIGESTS_FILE" 2>/dev/null || true)
-python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" "$DIGESTS_FILE" "$TAP_HAS_ORIGIN" "$TAP_PRE_UPDATE_HEAD" "$TAP_REMOTE_BASE_OID" "$TAP_DIR" "$TAP_PREFLIGHT_HEAD" "$PREFLIGHT_TAP_SHA" "$PREFLIGHT_OFFICIAL_SHA" "$PREFLIGHT_OFFICIAL_SNAP" "$ALLOW_DIRTY" "$PREFLIGHT_HALF_UPDATE" "$CASK_REL" "$PREFLIGHT_ALLOWED_WT" <<'PY_CASK'
+python3 - "$VERSION" "$SHA256" "$CASK_FILE" "$OFFICIAL_CASK_FILE" "$DIGESTS_FILE" "$TAP_HAS_ORIGIN" "$TAP_PRE_UPDATE_HEAD" "$TAP_REMOTE_BASE_OID" "$TAP_DIR" "$TAP_PREFLIGHT_HEAD" "$PREFLIGHT_TAP_SHA" "$PREFLIGHT_OFFICIAL_SHA" "$PREFLIGHT_OFFICIAL_SNAP" "$ALLOW_DIRTY" "$PREFLIGHT_HALF_UPDATE" "$CASK_REL" "$PREFLIGHT_ALLOWED_WT" "$TEMPLATE_SNAP" <<'PY_CASK'
 from __future__ import annotations
 
 import ctypes, hashlib, os, pathlib, re, signal, stat, subprocess, sys, tempfile
@@ -787,7 +878,8 @@ import ctypes, hashlib, os, pathlib, re, signal, stat, subprocess, sys, tempfile
     tap_has_origin_raw, tap_pre_head, tap_remote_base, tap_dir_str,
     tap_preflight_head, preflight_tap_sha, preflight_official_sha,
     preflight_official_snap_str, allow_dirty_raw, preflight_half_raw, cask_rel, preflight_allowed_wt_raw,
-) = sys.argv[1:18]
+    template_snap_str,
+) = sys.argv[1:19]
 tap_has_origin = (tap_has_origin_raw == "1")
 allow_dirty = (allow_dirty_raw == "1")
 preflight_half = (preflight_half_raw == "1")
@@ -986,7 +1078,7 @@ def atomic_write_bytes(path: pathlib.Path, payload: bytes, mode: int) -> None:
             pass
         raise
 
-template = pathlib.Path("scripts/homebrew/flux-markdown-installer.rb.in").read_text(encoding="utf-8")
+template = pathlib.Path(template_snap_str).read_text(encoding="utf-8")
 expected_tap = template.replace("@VERSION@", version).replace("@SHA256@", checksum)
 
 tap_path = pathlib.Path(tap_path_str)
@@ -1280,7 +1372,7 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
         if [ "$TAP_HAS_ORIGIN" -eq 1 ] && [ -n "${TAP_REMOTE_BASE_OID:-}" ]; then
             base_oid="$TAP_REMOTE_BASE_OID"
         fi
-        python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$base_oid" "$TAP_HAS_ORIGIN" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$SHA256" "$COMMIT_MSG" "${CHANGED_FILES[@]}" <<'PY_SAVE_PENDING'
+        python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$base_oid" "$TAP_HAS_ORIGIN" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$SHA256" "$COMMIT_MSG" "$EXPECTED_TAP_REPO_LOWER" "$MANIFEST_RECORD_SHA256" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" "${CHANGED_FILES[@]}" <<'PY_SAVE_PENDING'
 import json, os, sys, tempfile
 from pathlib import Path
 out_p = Path(sys.argv[1])
@@ -1293,7 +1385,10 @@ payload = {
     "rendered_official_sha256": sys.argv[6],
     "dmg_sha256": sys.argv[7],
     "commit_msg": sys.argv[8],
-    "changed_files": list(sys.argv[9:]),
+    "tap_repo": sys.argv[9],
+    "manifest_sha256": sys.argv[10],
+    "local_test_origin": (sys.argv[11] == "1"),
+    "changed_files": list(sys.argv[12:]),
 }
 fd, tmp = tempfile.mkstemp(prefix=".flux-cask-pending-", suffix=".tmp", dir=str(out_p.parent))
 try:
@@ -1340,13 +1435,31 @@ PY_SAVE_PENDING
 
         if [[ $REPLY =~ ^[Yy]$ ]]; then
             verify_worktree_matches_rendered
-            # B23-23: Verify index blobs for BOTH casks match HEAD or rendered bytes BEFORE `git add`!
-            python3 - "$TAP_DIR" "$CASK_REL" "$RENDERED_TAP_SHA256" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" <<'PY_CHECK_INDEX_INT'
-import hashlib, subprocess, sys
+            # B23-23 & B25-18: Verify full stage-0 git index entry (mode, stage uniqueness, AND blob)
+            # for BOTH casks BEFORE `git add`!
+            PRE_COMMIT_HEAD_MODES=$(python3 - "$TAP_DIR" "$CASK_REL" "$RENDERED_TAP_SHA256" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" <<'PY_CHECK_INDEX_INT'
+import hashlib, shlex, subprocess, sys
 tap_dir, c_rel, c_sha, o_rel, o_sha = sys.argv[1:6]
-for rel, rendered_sha in ((c_rel, c_sha), (o_rel, o_sha)):
+modes = {}
+for key, rel, rendered_sha in (("TAP", c_rel, c_sha), ("OFF", o_rel, o_sha)):
+    tree_lines = [l for l in subprocess.check_output(["git", "-C", tap_dir, "ls-tree", "HEAD", "--", rel], text=True).splitlines() if l.strip()]
+    if len(tree_lines) != 1:
+        sys.exit(f"❌ Refusing commit: unexpected HEAD tree entry for {rel}: {tree_lines!r}")
+    head_mode = tree_lines[0].split("\t", 1)[0].split()[0]
+    stage_lines = [l for l in subprocess.check_output(["git", "-C", tap_dir, "ls-files", "--stage", "--", rel], text=True).splitlines() if l.strip()]
+    if len(stage_lines) != 1:
+        sys.exit(f"❌ Refusing commit: unmerged or unexpected git index state for {rel}: {stage_lines!r}")
+    idx_meta = stage_lines[0].split("\t", 1)[0].split()
+    if len(idx_meta) < 3 or idx_meta[2] != "0":
+        sys.exit(f"❌ Refusing commit: non-stage-0 git index entry for {rel}: {stage_lines[0]!r}")
+    idx_mode = idx_meta[0]
+    if idx_mode != head_mode:
+        sys.exit(
+            f"❌ Refusing commit: staged index mode for {rel} ({idx_mode}) differs from "
+            f"HEAD mode ({head_mode}); preserving index-only mode edit untouched."
+        )
     head_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f"HEAD:{rel}"])
-    idx_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f":{rel}"])
+    idx_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f":0:{rel}"])
     head_sha = hashlib.sha256(head_bytes).hexdigest()
     idx_sha = hashlib.sha256(idx_bytes).hexdigest()
     if idx_sha != head_sha and idx_sha != rendered_sha:
@@ -1354,16 +1467,23 @@ for rel, rendered_sha in ((c_rel, c_sha), (o_rel, o_sha)):
             f"❌ Refusing commit: staged index blob for {rel} ({idx_sha[:12]}) differs from "
             f"both HEAD ({head_sha[:12]}) and rendered bytes ({rendered_sha[:12]}); preserving staged edit untouched."
         )
+    modes[key] = head_mode
+print(f"EXPECTED_TAP_TREE_MODE={shlex.quote(modes['TAP'])}")
+print(f"EXPECTED_OFF_TREE_MODE={shlex.quote(modes['OFF'])}")
 PY_CHECK_INDEX_INT
+            )
+            eval "$PRE_COMMIT_HEAD_MODES"
             git add -- "${CHANGED_FILES[@]}"
             "${COMMIT_CMD[@]}"
             COMMITTED_TAP_OID=$(git rev-parse --verify HEAD)
-            # B11-17: Verify exact committed Git blobs against rendered digests BEFORE pushing so
-            # any commit hook or clean filter alteration aborts before reaching origin.
+            # B11-17 & B25-18: Verify exact committed Git blobs AND modes against rendered digests BEFORE pushing!
             COMMITTED_TAP_SHA=$(git show "${COMMITTED_TAP_OID}:$CASK_REL" | shasum -a 256 | awk '{print $1}')
             COMMITTED_OFF_SHA=$(git show "${COMMITTED_TAP_OID}:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
-            if [ "$COMMITTED_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$COMMITTED_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
-                echo "❌ Committed tap blobs at ${COMMITTED_TAP_OID} differ from rendered digests (expected tap=$RENDERED_TAP_SHA256 official=$RENDERED_OFFICIAL_SHA256, got tap=$COMMITTED_TAP_SHA official=$COMMITTED_OFF_SHA); refusing push." >&2
+            COMMITTED_TAP_MODE=$(git ls-tree "${COMMITTED_TAP_OID}" -- "$CASK_REL" | awk '{print $1}')
+            COMMITTED_OFF_MODE=$(git ls-tree "${COMMITTED_TAP_OID}" -- "$OFFICIAL_REL" | awk '{print $1}')
+            if [ "$COMMITTED_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$COMMITTED_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ] \
+                || [ "$COMMITTED_TAP_MODE" != "$EXPECTED_TAP_TREE_MODE" ] || [ "$COMMITTED_OFF_MODE" != "$EXPECTED_OFF_TREE_MODE" ]; then
+                echo "❌ Committed tap blobs/modes at ${COMMITTED_TAP_OID} differ from rendered digests/modes (modes: tap=$COMMITTED_TAP_MODE expected=$EXPECTED_TAP_TREE_MODE, off=$COMMITTED_OFF_MODE expected=$EXPECTED_OFF_TREE_MODE); refusing push." >&2
                 exit 1
             fi
             if [ "$TAP_HAS_ORIGIN" -eq 1 ]; then

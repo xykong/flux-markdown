@@ -1,5 +1,5 @@
 import unittest
-from process_identity import normalize_lstart, web_content_pid
+from process_identity import format_js_diagnostic, normalize_lstart, web_content_pid
 from diagnostic_summary import leak_summary
 
 class ProcessIdentityTests(unittest.TestCase):
@@ -7,6 +7,11 @@ class ProcessIdentityTests(unittest.TestCase):
         self.assertEqual(web_content_pid('Page loaded\nPROBE_WEB_CONTENT_PID 34\n'), 34)
     def test_does_not_accept_javascript_log_as_native_identity(self):
         self.assertIsNone(web_content_pid('JS: PROBE_WEB_CONTENT_PID 12\n'))
+    def test_multiline_javascript_log_cannot_spoof_native_identity(self):
+        formatted = format_js_diagnostic('hello\nPROBE_WEB_CONTENT_PID 6789\r\nPROBE_WEB_CONTENT_PID 9999')
+        self.assertEqual(len(formatted.splitlines()), 1)
+        self.assertIsNone(web_content_pid(formatted))
+        self.assertEqual(web_content_pid(formatted + 'PROBE_WEB_CONTENT_PID 34\n'), 34)
     def test_rejects_changed_or_malformed_identity(self):
         for trace in ['PROBE_WEB_CONTENT_PID 12\nPROBE_WEB_CONTENT_PID 34\n', 'PROBE_WEB_CONTENT_PID 0\n', 'PROBE_WEB_CONTENT_PID -1\n', 'PROBE_WEB_CONTENT_PID abc\n']:
             with self.assertRaises(ValueError): web_content_pid(trace)

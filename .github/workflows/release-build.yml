@@ -56,7 +56,11 @@ jobs:
           for res_root in \
             build/release/FluxMarkdown.app/Contents/Resources \
             build/release/FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex/Contents/Resources; do
-            if [ -d "$res_root/dist" ] && [ -d "$res_root/WebRenderer" ]; then
+            if [ -L "$res_root" ] || [ -L "$res_root/dist" ] || [ -L "$res_root/WebRenderer" ]; then
+              echo "::error::Symlinked renderer resource root is forbidden in $res_root" >&2
+              exit 1
+            fi
+            if { [ -e "$res_root/dist" ] || [ -L "$res_root/dist" ]; } && { [ -e "$res_root/WebRenderer" ] || [ -L "$res_root/WebRenderer" ]; }; then
               echo "::error::Conflicting renderer resource trees (dist and WebRenderer) in $res_root" >&2
               exit 1
             fi

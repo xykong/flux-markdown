@@ -30,9 +30,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/release-repo-guard.sh
 source "$SCRIPT_DIR/release-repo-guard.sh"
 
-# B24-18: Guarded checkpoint finalization for manual Homebrew tap completion (--resume-manual).
-# Consumes a version- and manifest-digest-bound remote verification receipt under the release lock
-# so the published version's checkpoint & status advance from pending-manual-commit -> complete!
+# B24-18, B25-05, B25-19: Guarded checkpoint finalization for manual Homebrew tap completion (--resume-manual).
+# Enforces canonical xykong/homebrew-tap policy, verifies live canonical remote readback BEFORE
+# advancing the formal publication checkpoint, and holds both checkout + version release locks!
 if [ -n "$FINALIZE_HOMEBREW_VERSION" ]; then
     REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
     cd "$REPO_ROOT"
@@ -40,13 +40,31 @@ if [ -n "$FINALIZE_HOMEBREW_VERSION" ]; then
         echo "❌ Invalid version for --finalize-homebrew: '$FINALIZE_HOMEBREW_VERSION'" >&2
         exit 1
     fi
+    if [ "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" = "1" ]; then
+        echo "❌ Error: FLUX_ALLOW_LOCAL_TAP_ORIGIN=1 is forbidden during formal Homebrew checkpoint finalization." >&2
+        exit 1
+    fi
+    CANONICAL_HOMEBREW_TAP_REPO="xykong/homebrew-tap"
+    if [ -n "${HOMEBREW_TAP_REPO:-}" ]; then
+        if [ "$(printf '%s' "$HOMEBREW_TAP_REPO" | tr '[:upper:]' '[:lower:]')" != "$CANONICAL_HOMEBREW_TAP_REPO" ]; then
+            echo "❌ Error: Alternate HOMEBREW_TAP_REPO '$HOMEBREW_TAP_REPO' is forbidden during formal Homebrew checkpoint finalization (expected $CANONICAL_HOMEBREW_TAP_REPO)." >&2
+            exit 1
+        fi
+    fi
+    FINALIZE_TAP_DIR="${HOMEBREW_TAP_DIR:-$REPO_ROOT/../homebrew-tap}"
+    if [ ! -d "$FINALIZE_TAP_DIR/.git" ] && ! git -C "$FINALIZE_TAP_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+        echo "❌ Error: Canonical homebrew-tap checkout required for formal finalization (not found at $FINALIZE_TAP_DIR)." >&2
+        exit 1
+    fi
+    verify_origin_matches_target_repo "$CANONICAL_HOMEBREW_TAP_REPO" "$FINALIZE_TAP_DIR"
+    acquire_checkout_release_lock ""
     acquire_release_operation_lock "xykong/flux-markdown" "$FINALIZE_HOMEBREW_VERSION"
     trap 'release_release_operation_lock' EXIT
-    python3 - "$REPO_ROOT/build/artifacts" "$FINALIZE_HOMEBREW_VERSION" <<'PY_FINALIZE_HB'
-import hashlib, json, os, re, sys, tempfile
+    python3 - "$REPO_ROOT/build/artifacts" "$FINALIZE_HOMEBREW_VERSION" "$FINALIZE_TAP_DIR" "$CANONICAL_HOMEBREW_TAP_REPO" <<'PY_FINALIZE_HB'
+import hashlib, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
-art_dir, ver = Path(sys.argv[1]), sys.argv[2]
+art_dir, ver, tap_dir_str, canonical_tap_repo = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
 mf_path = art_dir / f"release-manifest-v{ver}.json"
 if not mf_path.is_file() or mf_path.is_symlink():
     latest_mf = art_dir / "release-manifest.json"
@@ -65,12 +83,18 @@ manifest_dmg_sha = sha_map.get(dmg_key, "")
 
 receipt_path = art_dir / f"homebrew-verified-v{ver}.json"
 if not receipt_path.is_file() or receipt_path.is_symlink():
-    sys.exit(f"❌ Missing verified Homebrew completion receipt {receipt_path}; run update-homebrew-cask.sh --resume-manual {ver} first.")
+    sys.exit(f"❌ Missing verified canonical Homebrew completion receipt {receipt_path}; run update-homebrew-cask.sh --resume-manual {ver} against {canonical_tap_repo} first.")
 receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
 if not isinstance(receipt, dict) or receipt.get("version") != ver:
     sys.exit(f"❌ Homebrew completion receipt {receipt_path} version mismatch.")
-if receipt.get("manifest_sha256") and receipt.get("manifest_sha256") != mf_sha:
-    sys.exit(f"❌ Homebrew completion receipt manifest_sha256 ({receipt.get('manifest_sha256')}) disagrees with {mf_path} ({mf_sha}).")
+rec_tap_repo = receipt.get("tap_repo")
+if not isinstance(rec_tap_repo, str) or rec_tap_repo.strip().lower() != canonical_tap_repo:
+    sys.exit(f"❌ Homebrew completion receipt {receipt_path} tap_repo ({rec_tap_repo!r}) is not canonical {canonical_tap_repo!r}.")
+if receipt.get("canonical_origin_verified") is not True or receipt.get("local_test_origin") is not False:
+    sys.exit(f"❌ Homebrew completion receipt {receipt_path} was not verified against canonical remote {canonical_tap_repo}.")
+rec_mf_sha = receipt.get("manifest_sha256")
+if not (isinstance(rec_mf_sha, str) and re.fullmatch(r"[0-9a-f]{64}", rec_mf_sha)) or rec_mf_sha != mf_sha:
+    sys.exit(f"❌ Homebrew completion receipt manifest_sha256 ({rec_mf_sha!r}) disagrees with {mf_path} ({mf_sha}).")
 if manifest_dmg_sha and receipt.get("dmg_sha256") != manifest_dmg_sha:
     sys.exit(f"❌ Homebrew completion receipt dmg_sha256 ({receipt.get('dmg_sha256')}) disagrees with manifest ({manifest_dmg_sha}).")
 for field, pat in (
@@ -81,6 +105,45 @@ for field, pat in (
     val = receipt.get(field)
     if not (isinstance(val, str) and re.fullmatch(pat, val)):
         sys.exit(f"❌ Homebrew completion receipt {receipt_path} has invalid {field!r}.")
+
+# B25-05: Independent live canonical remote readback verification before advancing the formal checkpoint!
+expected_oid = receipt["remote_master_oid"]
+expected_tap_sha = receipt["rendered_tap_sha256"]
+expected_off_sha = receipt["rendered_official_sha256"]
+try:
+    subprocess.run(["git", "-C", tap_dir_str, "fetch", "origin", "master"], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    fetched_oid = subprocess.check_output(["git", "-C", tap_dir_str, "rev-parse", "--verify", "FETCH_HEAD"], text=True).strip()
+    ls_out = subprocess.check_output(["git", "-C", tap_dir_str, "ls-remote", "origin", "refs/heads/master"], text=True)
+    advertised_oid = ""
+    for line in ls_out.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "refs/heads/master":
+            advertised_oid = parts[0]
+            break
+    if fetched_oid != expected_oid or advertised_oid != expected_oid:
+        sys.exit(
+            f"❌ Canonical remote {canonical_tap_repo} origin/master readback mismatch "
+            f"(expected={expected_oid}, fetched={fetched_oid!r}, advertised={advertised_oid!r}); "
+            f"leaving formal checkpoint pending."
+        )
+    rem_tap_bytes = subprocess.check_output(["git", "-C", tap_dir_str, "show", f"{expected_oid}:Casks/flux-markdown.rb"])
+    rem_off_bytes = subprocess.check_output(["git", "-C", tap_dir_str, "show", f"{expected_oid}:Drafts/flux-markdown-official.rb"])
+except subprocess.CalledProcessError as exc:
+    sys.exit(f"❌ Failed canonical remote readback against {canonical_tap_repo} in {tap_dir_str}: {exc}")
+
+rem_tap_sha = hashlib.sha256(rem_tap_bytes).hexdigest()
+rem_off_sha = hashlib.sha256(rem_off_bytes).hexdigest()
+if rem_tap_sha != expected_tap_sha or rem_off_sha != expected_off_sha:
+    sys.exit(
+        f"❌ Canonical remote {canonical_tap_repo} cask blobs at {expected_oid[:12]} diverge from receipt "
+        f"(remote tap={rem_tap_sha[:12]} off={rem_off_sha[:12]}, expected tap={expected_tap_sha[:12]} off={expected_off_sha[:12]})."
+    )
+for label, raw in (("tap cask", rem_tap_bytes), ("official cask", rem_off_bytes)):
+    text = raw.decode("utf-8", errors="strict")
+    if re.findall(r'^\s*version\s+"([^"]+)"\s*$', text, re.M) != [ver]:
+        sys.exit(f"❌ Canonical remote {label} at {expected_oid[:12]} does not declare version {ver!r}.")
+    if manifest_dmg_sha and re.findall(r'^\s*sha256\s+"([0-9a-f]{64})"\s*$', text, re.M) != [manifest_dmg_sha]:
+        sys.exit(f"❌ Canonical remote {label} at {expected_oid[:12]} does not declare manifest sha256 {manifest_dmg_sha!r}.")
 
 cp_path = art_dir / f"publication-checkpoint-v{ver}.json"
 if not cp_path.is_file() or cp_path.is_symlink():
@@ -123,7 +186,8 @@ for st_path in (art_dir / f"publication-status-v{ver}.txt",):
             pass
         raise
 latest_status = art_dir / "publication-status.txt"
-if latest_status.is_file() and f"(v{ver}" in latest_status.read_text(encoding="utf-8", errors="replace"):
+# B25-19: Match exact delimited version `(vX.Y.Z)` or `(vX.Y.Z, ...)` — never prefix-match `1.2.34` onto `1.2.345`!
+if latest_status.is_file() and re.search(rf"\(v{re.escape(ver)}(?:\)|[,\s])", latest_status.read_text(encoding="utf-8", errors="replace")):
     sfd, stmp = tempfile.mkstemp(prefix=".status-", suffix=".tmp", dir=str(art_dir))
     try:
         with os.fdopen(sfd, "w", encoding="utf-8") as sfh:

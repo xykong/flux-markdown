@@ -807,6 +807,25 @@ candidates = [rec_p, leg_p]
 if rec_p.parent.is_dir():
     candidates.extend(sorted(rec_p.parent.glob(f"delete-recovery-{safe_repo}-v{ver}-*.json")))
 
+def _require_pos_int(val, field_name, cand_path):
+    if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+        sys.exit(
+            f"❌ Malformed {field_name} entry ({val!r}) in deletion recovery journal {cand_path}; "
+            "expected positive integer (non-boolean). Preserving evidence and aborting."
+        )
+    return val
+
+def _validate_id_list(data_obj, key, cand_path):
+    raw = data_obj.get(key)
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        sys.exit(
+            f"❌ Malformed {key} ({raw!r}) in deletion recovery journal {cand_path}; "
+            "expected JSON array of positive integers. Preserving evidence and aborting."
+        )
+    return [_require_pos_int(item, key, cand_path) for item in raw]
+
 parsed_records = []
 for cand in candidates:
     if not cand.exists() and not cand.is_symlink():
@@ -826,33 +845,35 @@ for cand in candidates:
             f"❌ Matching deletion recovery journal {cand} is misattributed to ({rec_repo or '<unknown>'}, v{rec_ver}) "
             f"instead of ({repo}, v{ver}); preserving evidence and aborting."
         )
-    parsed_records.append((cand, data))
+    # B25-12: Validate EVERY recovery array, release_id, and steps map strictly BEFORE aggregation!
+    steps_obj = data.get("steps")
+    if steps_obj is not None and not isinstance(steps_obj, dict):
+        sys.exit(f"❌ Malformed steps map in deletion recovery journal {cand}; preserving evidence and aborting.")
+    raw_rid = data.get("release_id")
+    validated_rid = None if raw_rid is None else _require_pos_int(raw_rid, "release_id", cand)
+    validated_reconciled = _validate_id_list(data, "reconciled_release_ids", cand)
+    validated_unresolved = _validate_id_list(data, "unresolved_release_ids", cand)
+    gh_step = (steps_obj or {}).get("github_release")
+    if gh_step is not None and not isinstance(gh_step, str):
+        sys.exit(f"❌ Malformed steps.github_release ({gh_step!r}) in deletion recovery journal {cand}; preserving evidence and aborting.")
+    parsed_records.append((cand, data, validated_rid, validated_reconciled, validated_unresolved, gh_step))
 
 reconciled = set()
 unresolved_ids = []
 missing_id_unresolved = False
 
-for _cand, data in parsed_records:
-    for rid in (data.get("reconciled_release_ids") or []):
-        if isinstance(rid, int) and rid > 0:
-            reconciled.add(rid)
-    st = (data.get("steps") or {}).get("github_release")
-    rid = data.get("release_id")
-    if st == "deleted" and isinstance(rid, int) and rid > 0:
+for _cand, _data, rid, rec_ids, _unres_ids, st in parsed_records:
+    for r in rec_ids:
+        reconciled.add(r)
+    if st == "deleted" and rid is not None:
         reconciled.add(rid)
 
-for _cand, data in parsed_records:
-    record_carried_ids = [
-        uid for uid in (data.get("unresolved_release_ids") or [])
-        if isinstance(uid, int) and uid > 0
-    ]
+for _cand, _data, rid, _rec_ids, record_carried_ids, st in parsed_records:
     for uid in record_carried_ids:
         if uid != live_rid and uid not in reconciled and uid not in unresolved_ids:
             unresolved_ids.append(uid)
-    st = (data.get("steps") or {}).get("github_release")
-    rid = data.get("release_id")
     if st in ("pending", "unknown", "still-present"):
-        if isinstance(rid, int) and rid > 0:
+        if rid is not None:
             if rid != live_rid and rid not in reconciled and rid not in unresolved_ids:
                 unresolved_ids.append(rid)
         elif not record_carried_ids:

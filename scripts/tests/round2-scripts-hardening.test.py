@@ -977,7 +977,7 @@ exit 99
 
         # P3-25: Real native probe focus-loss message classifies as blocked-environment!
         import re
-        m = re.search(r"python3 - \"\$ISSUE64_RUN\" \"\$ISSUE64_NATIVE_STATUS\" \"\$FROZEN_DIST\" \"\$FROZEN_VALIDATION_DIR\" <<'PYNATIVE'\n(.*?)\nPYNATIVE", math_sh, re.S)
+        m = re.search(r"python3 - \"\$ISSUE64_RUN\" \"\$ISSUE64_NATIVE_STATUS\" \"\$ISSUE64_NATIVE_RC\" \"\$FROZEN_DIST\" \"\$FROZEN_VALIDATION_DIR\" <<'PYNATIVE'\n(.*?)\nPYNATIVE", math_sh, re.S)
         self.assertIsNotNone(m)
         with tempfile.TemporaryDirectory(prefix='flux-focus-') as d:
             tmp_focus = Path(d)
@@ -1011,7 +1011,7 @@ exit 99
             (run_dir / 'report.json').write_text(json.dumps({'nativeInteractiveSuite': 'pending'}), encoding='utf-8')
             (run_dir / 'native-suite.log').write_text('Error: Foreground WebKit document did not receive focus\n', encoding='utf-8')
             r = subprocess.run(
-                [sys.executable, '-c', m.group(1), str(run_dir), 'failed', str(frozen_dist), str(frozen_val)],
+                [sys.executable, '-c', m.group(1), str(run_dir), 'failed', '1', str(frozen_dist), str(frozen_val)],
                 cwd=repo_dir, env=git_env, capture_output=True, text=True,
             )
             self.assertEqual(r.returncode, 0, r.stderr)

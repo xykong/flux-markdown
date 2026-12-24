@@ -705,17 +705,44 @@ def main(argv=None) -> int:
                     sys.exit('Shared release-manifest.json disagrees with versioned manifest')
                 if latest_raw_bytes != raw_record_bytes:
                     if repair_latest_alias:
-                        # B24-13: Explicit alias repair copies exact frozen versioned bytes under lock
-                        # while preserving versioned_record untouched!
+                        # B24-13 & B25-11: Re-read BOTH the frozen versioned manifest AND the shared
+                        # latest alias inside `.release-manifest.lock`, requiring the alias to still
+                        # match the exact raw bytes originally classified for repair so a newer
+                        # release's alias written while waiting for the lock is NEVER overwritten!
                         import fcntl
                         lock_path = versioned_record.parent / '.release-manifest.lock'
                         lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                         try:
+                            ready_hook = os.environ.get('FLUX_TEST_MANIFEST_REPAIR_READY_FILE', '').strip()
+                            if ready_hook:
+                                Path(ready_hook).write_text('ready\n', encoding='utf-8')
                             fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                            if versioned_record.is_symlink() or not versioned_record.is_file():
+                                sys.exit(f'Frozen manifest {versioned_record} disappeared or became invalid during alias repair')
                             locked_versioned_bytes = versioned_record.read_bytes()
                             if locked_versioned_bytes != raw_record_bytes:
                                 sys.exit(f'Frozen manifest {versioned_record} changed during alias repair')
-                            _atomic_write_text(latest_record, locked_versioned_bytes.decode('utf-8'))
+                            if latest_record.is_symlink():
+                                sys.exit(f'Refusing symlinked manifest record {latest_record} during alias repair')
+                            if latest_record.is_file():
+                                locked_latest_bytes = latest_record.read_bytes()
+                                if locked_latest_bytes != latest_raw_bytes:
+                                    try:
+                                        locked_latest_obj = json.loads(locked_latest_bytes.decode('utf-8'))
+                                    except Exception:
+                                        sys.exit(f'Shared {latest_record} changed to unreadable content during alias repair; leaving untouched')
+                                    if isinstance(locked_latest_obj, dict) and locked_latest_obj.get('version') != version:
+                                        sys.stderr.write(
+                                            f'ℹ️  Shared {latest_record} advanced to v{locked_latest_obj.get("version")} '
+                                            f'while waiting for lock; leaving newer release alias untouched.\n'
+                                        )
+                                    else:
+                                        sys.exit(
+                                            f'Shared {latest_record} changed concurrently during alias repair for v{version}; '
+                                            'refusing to overwrite concurrent update'
+                                        )
+                                else:
+                                    _atomic_write_text(latest_record, locked_versioned_bytes.decode('utf-8'))
                         finally:
                             try:
                                 fcntl.flock(lock_fd, fcntl.LOCK_UN)

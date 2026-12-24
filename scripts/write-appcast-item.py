@@ -154,21 +154,80 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
             except OSError:
                 pass
         else:
-            # Non-Darwin or non-RENAME_SWAP volume fallback: require unchanged (dev, ino, bytes)
-            # and back up live copy before replace; never discard an unexpected concurrent edit!
-            st_before = os.lstat(path)
-            if path.read_bytes() != expected_prior_bytes:
-                raise ValueError(
-                    'Concurrent external edit to appcast.xml detected before publication; '
-                    'aborting write to preserve concurrent edits'
-                )
-            st_recheck = os.lstat(path)
-            if (st_recheck.st_dev, st_recheck.st_ino) != (st_before.st_dev, st_before.st_ino):
-                raise ValueError(
-                    'Concurrent external edit replaced appcast.xml identity before fallback publication; '
-                    'aborting write to preserve concurrent edits'
-                )
-            os.replace(tmp_name, path)
+            # B25-22: Non-Darwin or non-RENAME_SWAP volume fallback: move the live occupant to a
+            # private recovery name, verify its exact bytes match expected_prior_bytes, and place
+            # our staged file exclusively (os.link) so NO concurrent atomic or in-place save can
+            # ever be overwritten or lost!
+            recovery_name = str(path.parent / f'.{path.name}.displaced.{os.getpid()}.{time.time_ns()}.bak')
+            recovery_path = Path(recovery_name)
+            moved_live = False
+            try:
+                os.rename(path, recovery_path)
+                moved_live = True
+                displaced_bytes = recovery_path.read_bytes()
+                if displaced_bytes != expected_prior_bytes:
+                    # Concurrent external save (atomic OR in-place!) captured safely in recovery_path.
+                    try:
+                        os.link(recovery_name, str(path))
+                        os.unlink(recovery_name)
+                        moved_live = False
+                    except FileExistsError:
+                        # A second concurrent save B already recreated `path` — keep B live and keep A at recovery_path!
+                        raise ValueError(
+                            'Two concurrent external edits to appcast.xml detected during fallback publication; '
+                            f'preserving latest live edit at {path} and displaced edit at {recovery_path}'
+                        )
+                    except OSError as rest_err:
+                        raise ValueError(
+                            f'Concurrent external edit to appcast.xml detected during fallback publication and restore failed '
+                            f'({rest_err}); displaced edit preserved untouched at {recovery_path}'
+                        )
+                    raise ValueError(
+                        'Concurrent external edit to appcast.xml detected during fallback publication; '
+                        'restored concurrent edits untouched'
+                    )
+                # Displaced bytes verified identical to expected_prior_bytes; place exclusively via os.link!
+                try:
+                    os.link(tmp_name, str(path))
+                except FileExistsError:
+                    # Another editor recreated `path` right after os.rename; keep their live file!
+                    try:
+                        os.unlink(recovery_name)
+                    except OSError:
+                        pass
+                    moved_live = False
+                    raise ValueError(
+                        'Concurrent external save created appcast.xml during fallback publication; '
+                        'preserving concurrent file untouched'
+                    )
+                except OSError as link_err:
+                    # Filesystem cannot perform exclusive link placement; restore recovery_path and fail closed!
+                    try:
+                        if not os.path.lexists(path):
+                            os.rename(recovery_path, path)
+                            moved_live = False
+                    except OSError:
+                        pass
+                    raise OSError(
+                        f'Fallback appcast placement cannot preserve concurrent edits safely ({link_err})'
+                    ) from link_err
+                # Exclusive placement succeeded; remove staged temp and verified prior backup.
+                moved_live = False
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                try:
+                    os.unlink(recovery_name)
+                except OSError:
+                    pass
+            except BaseException:
+                if moved_live and recovery_path.exists() and not os.path.lexists(path):
+                    try:
+                        os.rename(recovery_path, path)
+                    except OSError:
+                        pass
+                raise
     except BaseException:
         if not preserve_tmp_path and tmp_path.exists():
             try:
@@ -202,6 +261,157 @@ def _validate_distinct_digest_output(appcast_path: Path, out_sha_target: Path | 
             raise ValueError(
                 f'Refusing digest output destination {out_sha_target}: existing non-empty file does not look like a digest receipt'
             )
+
+
+def _snapshot_digest_output(appcast_path: Path, out_sha_target: Path | None):
+    """B25-23: Validate and snapshot the original digest receipt existence, identity, and contents
+    so any concurrent replacement while waiting for or holding the lock is preserved untouched."""
+    if out_sha_target is None:
+        return None
+    _validate_distinct_digest_output(appcast_path, out_sha_target)
+    if os.path.lexists(out_sha_target):
+        st = os.lstat(out_sha_target)
+        raw = out_sha_target.read_bytes()
+        return {'existed': True, 'dev_ino': (st.st_dev, st.st_ino), 'bytes': raw}
+    return {'existed': False, 'dev_ino': None, 'bytes': None}
+
+
+def _verify_digest_snapshot_unchanged(appcast_path: Path, out_sha_target: Path | None, snap) -> None:
+    """B25-23: Re-verify under lock that the digest receipt destination still matches its snapshot."""
+    if out_sha_target is None or snap is None:
+        return
+    _validate_distinct_digest_output(appcast_path, out_sha_target)
+    if not snap['existed']:
+        if os.path.lexists(out_sha_target):
+            raise ValueError(
+                f'Digest output destination {out_sha_target} was created concurrently while waiting; '
+                'preserving existing file untouched'
+            )
+    else:
+        if not os.path.lexists(out_sha_target):
+            raise ValueError(
+                f'Digest output destination {out_sha_target} was removed concurrently while waiting; '
+                'refusing silent recreation'
+            )
+        st = os.lstat(out_sha_target)
+        raw = out_sha_target.read_bytes()
+        if (st.st_dev, st.st_ino) != snap['dev_ino'] or raw != snap['bytes']:
+            raise ValueError(
+                f'Digest output destination {out_sha_target} was replaced concurrently while waiting; '
+                'preserving concurrent file untouched'
+            )
+
+
+def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap) -> None:
+    """B25-23: Publish digest receipt using exclusive or reversible checked placement so a
+    concurrent file saved at out_sha_target is NEVER overwritten, reporting written_sha on conflict."""
+    payload_bytes = (written_sha + '\n').encode('utf-8')
+    out_sha_target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f'.{out_sha_target.name}.', suffix='.tmp', dir=str(out_sha_target.parent))
+    tmp_path = Path(tmp_name)
+    preserve_tmp = False
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(payload_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if not snap['existed']:
+            try:
+                os.link(tmp_name, str(out_sha_target))
+            except FileExistsError:
+                raise ValueError(
+                    f'Receipt conflict: {out_sha_target} was created concurrently after feed update '
+                    f'(computed appcast sha256={written_sha}); preserving competing file untouched'
+                )
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            return
+
+        # Pre-existing hash-shaped receipt: use RENAME_SWAP on macOS (or checked fallback) and
+        # verify displaced bytes match the captured snapshot before retiring!
+        swapped = False
+        libc = None
+        if sys.platform == 'darwin' and os.environ.get('FLUX_TEST_DISABLE_RENAME_SWAP') != '1':
+            libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            libc.renameatx_np.restype = ctypes.c_int
+            rc = libc.renameatx_np(-2, os.fsencode(tmp_name), -2, os.fsencode(str(out_sha_target)), 0x00000002)
+            if rc == 0:
+                swapped = True
+            else:
+                err = ctypes.get_errno()
+                if err not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV, errno.EINVAL):
+                    raise ValueError(
+                        f'Receipt conflict: could not swap {out_sha_target} (errno={err}, computed appcast sha256={written_sha}); '
+                        'preserving competing file untouched'
+                    )
+        if swapped:
+            disp_st = os.lstat(tmp_path)
+            disp_bytes = tmp_path.read_bytes()
+            if (disp_st.st_dev, disp_st.st_ino) != snap['dev_ino'] or disp_bytes != snap['bytes']:
+                if libc.renameatx_np(-2, os.fsencode(tmp_name), -2, os.fsencode(str(out_sha_target)), 0x00000002) != 0:
+                    preserve_tmp = True
+                    raise ValueError(
+                        f'Receipt conflict: {out_sha_target} changed concurrently and reverse-swap failed '
+                        f'(computed appcast sha256={written_sha}); competing file preserved at {tmp_path}'
+                    )
+                if tmp_path.read_bytes() != payload_bytes:
+                    preserve_tmp = True
+                raise ValueError(
+                    f'Receipt conflict: {out_sha_target} was replaced concurrently after feed update '
+                    f'(computed appcast sha256={written_sha}); restored competing file untouched'
+                )
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        else:
+            rec_name = str(out_sha_target.parent / f'.{out_sha_target.name}.displaced.{os.getpid()}.{time.time_ns()}.bak')
+            rec_path = Path(rec_name)
+            os.rename(out_sha_target, rec_path)
+            disp_st = os.lstat(rec_path)
+            disp_bytes = rec_path.read_bytes()
+            if (disp_st.st_dev, disp_st.st_ino) != snap['dev_ino'] or disp_bytes != snap['bytes']:
+                try:
+                    os.link(rec_name, str(out_sha_target))
+                    os.unlink(rec_name)
+                except OSError:
+                    raise ValueError(
+                        f'Receipt conflict: {out_sha_target} changed concurrently '
+                        f'(computed appcast sha256={written_sha}); competing file preserved at {rec_path}'
+                    )
+                raise ValueError(
+                    f'Receipt conflict: {out_sha_target} was replaced concurrently after feed update '
+                    f'(computed appcast sha256={written_sha}); restored competing file untouched'
+                )
+            try:
+                os.link(tmp_name, str(out_sha_target))
+            except FileExistsError:
+                try:
+                    os.unlink(rec_name)
+                except OSError:
+                    pass
+                raise ValueError(
+                    f'Receipt conflict: {out_sha_target} was recreated concurrently after feed update '
+                    f'(computed appcast sha256={written_sha}); preserving competing file untouched'
+                )
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            try:
+                os.unlink(rec_name)
+            except OSError:
+                pass
+    finally:
+        if not preserve_tmp and tmp_path.exists():
+            try:
+                if tmp_path.read_bytes() == payload_bytes:
+                    os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def _mask_xml_comments(xml_text: str) -> str:
@@ -273,11 +483,37 @@ def _locate_xml_structure_spans(raw_bytes: bytes):
     lang_spans: list[tuple[int, int]] = []
     channel_close_start: int | None = None
 
-    def _end_tag_after_gt(start_idx: int) -> int:
-        gt = raw_bytes.find(b'>', start_idx)
-        if gt < 0:
-            raise ValueError('Malformed XML closing tag without >')
-        return gt + 1
+    def _find_open_tag_close(start_idx: int) -> int:
+        i = start_idx
+        n = len(raw_bytes)
+        quote = 0
+        while i < n:
+            b = raw_bytes[i]
+            if quote:
+                if b == quote:
+                    quote = 0
+            else:
+                if b in (0x22, 0x27):
+                    quote = b
+                elif b == 0x3E:
+                    return i
+            i += 1
+        raise ValueError(f'Malformed XML opening tag starting at byte offset {start_idx}')
+
+    def _element_end_offset(start_idx: int, end_cb_idx: int) -> int:
+        """B25-24: Return exact end byte offset for BOTH paired closing tags (`</tag>`) AND
+        empty self-closing elements (`<language/>`, `<item/>`) where Expat's CurrentByteIndex
+        in EndElementHandler already points immediately past `/>` (even when followed immediately
+        by `</channel>`)."""
+        open_gt = _find_open_tag_close(start_idx)
+        if open_gt + 1 == end_cb_idx and open_gt > start_idx and raw_bytes[open_gt - 1:open_gt + 1] == b'/>':
+            return end_cb_idx
+        if raw_bytes[end_cb_idx:end_cb_idx + 2] == b'</':
+            gt = raw_bytes.find(b'>', end_cb_idx)
+            if gt < 0:
+                raise ValueError('Malformed XML closing tag without >')
+            return gt + 1
+        raise ValueError(f'Unexpected XML element end boundary at byte offset {end_cb_idx}')
 
     def on_start(name, _attrs):
         nonlocal lang_start
@@ -294,10 +530,10 @@ def _locate_xml_structure_spans(raw_bytes: bytes):
         stack.pop()
         if stack == ['rss', 'channel'] and name == 'item':
             s = item_starts.pop(len(stack))
-            e = _end_tag_after_gt(byte_idx)
+            e = _element_end_offset(s, byte_idx)
             item_spans.append((s, e))
         elif stack == ['rss', 'channel'] and name == 'language' and lang_start is not None:
-            e = _end_tag_after_gt(byte_idx)
+            e = _element_end_offset(lang_start, byte_idx)
             lang_spans.append((lang_start, e))
             lang_start = None
         elif stack == ['rss'] and name == 'channel':
@@ -445,6 +681,11 @@ def _normalized_short_version(node: ET.Element) -> str:
 
 
 def _extract_item_blocks(xml_text: str):
+    """B25-20: Extract channel items and compare untouched non-item XML verbatim, normalizing ONLY
+    the pure-whitespace item/channel separator seams immediately outside item spans (after
+    `<language>` and immediately before `</channel>` or between removed items) so meaningful
+    whitespace/blank-line differences inside channel text, `<description><![CDATA[...]]>`, or
+    comments are NEVER erased!"""
     bare_spans, _ = _find_verified_channel_item_spans(xml_text, include_ws=False)
     items = []
     for s, e in bare_spans:
@@ -452,14 +693,55 @@ def _extract_item_blocks(xml_text: str):
         node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw}</rss>')[0]
         items.append((_normalized_short_version(node), raw))
     ws_spans, _ = _find_verified_channel_item_spans(xml_text, include_ws=True)
+    raw_bytes = xml_text.encode('utf-8')
+    _, lang_byte_spans, channel_close_byte = _locate_xml_structure_spans(raw_bytes)
+    lang_end = _bytes_to_char_offset(raw_bytes, lang_byte_spans[0][1]) if len(lang_byte_spans) == 1 else None
+    chan_close = _bytes_to_char_offset(raw_bytes, channel_close_byte) if channel_close_byte is not None else None
+
     parts = []
     pos = 0
     for s, e in ws_spans:
         parts.append(xml_text[pos:s])
         pos = e
     parts.append(xml_text[pos:])
-    skeleton = ''.join(parts)
-    skeleton = re.sub(r'(?:[ \t]*\r?\n)+', '\n', skeleton).strip()
+
+    if len(parts) > 1:
+        cleaned = []
+        for idx, chunk in enumerate(parts):
+            if idx == 0:
+                cleaned.append(chunk.rstrip(' \t\r\n'))
+            elif idx == len(parts) - 1:
+                cleaned.append(chunk.lstrip(' \t\r\n'))
+            else:
+                inner = chunk.strip(' \t\r\n')
+                if inner:
+                    cleaned.append(inner)
+        skeleton = ''.join(cleaned)
+    else:
+        skeleton = parts[0]
+        if lang_end is not None and chan_close is not None and lang_end <= chan_close:
+            between = skeleton[lang_end:chan_close]
+            if between.strip(' \t\r\n') == '':
+                skeleton = skeleton[:lang_end] + skeleton[chan_close:]
+            else:
+                inner = between.strip(' \t\r\n')
+                skeleton = skeleton[:lang_end] + inner + skeleton[chan_close:]
+    if len(parts) > 1 and lang_end is not None:
+        prefix_before_first = parts[0]
+        if lang_end <= len(prefix_before_first):
+            after_lang = prefix_before_first[lang_end:]
+            if after_lang != '' and after_lang.strip(' \t\r\n') != '':
+                trimmed_after = after_lang.lstrip(' \t\r\n')
+                rebuilt_first = prefix_before_first[:lang_end] + trimmed_after.rstrip(' \t\r\n')
+                rest_cleaned = []
+                for idx, chunk in enumerate(parts[1:], start=1):
+                    if idx == len(parts) - 1:
+                        rest_cleaned.append(chunk.lstrip(' \t\r\n'))
+                    else:
+                        inner = chunk.strip(' \t\r\n')
+                        if inner:
+                            rest_cleaned.append(inner)
+                skeleton = ''.join([rebuilt_first] + rest_cleaned)
     return skeleton, items
 
 
@@ -738,9 +1020,11 @@ def write_item(
         env_out = os.environ.get('APPCAST_DIGEST_OUT', '').strip()
         if env_out:
             out_sha_target = Path(env_out)
-    # B21-13: Resolve and reject any digest output aliasing the feed or lock file BEFORE locking/mutating!
-    _validate_distinct_digest_output(path, out_sha_target)
+    # B21-13 & B25-23: Snapshot & validate digest output BEFORE locking and re-verify under lock
+    # before publishing so a competing file saved during lock wait or barrier is NEVER overwritten!
+    receipt_snap = _snapshot_digest_output(path, out_sha_target)
     with _appcast_lock(path):
+        _verify_digest_snapshot_unchanged(path, out_sha_target, receipt_snap)
         raw_bytes = path.read_bytes()
         if expected_input_sha256 is not None:
             actual_in_sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -751,6 +1035,7 @@ def write_item(
                 )
         original = raw_bytes.decode('utf-8')
         _maybe_test_barrier('write')
+        _verify_digest_snapshot_unchanged(path, out_sha_target, receipt_snap)
         eol = '\r\n' if '\r\n' in original else '\n'
         item_clean = item.strip('\r\n')
         if eol == '\r\n':
@@ -821,10 +1106,11 @@ def write_item(
         # B21-14 & B22-30: Re-verify final parsed target item AND feed-wide version/build uniqueness!
         validate_managed_item_element(final_matching_nodes[0], version_norm)
         validate_feed_uniqueness(final_root, context='Appcast write verification')
+        _verify_digest_snapshot_unchanged(path, out_sha_target, receipt_snap)
         _atomic_publish_checked_appcast(path, updated, raw_bytes)
         if out_sha_target is not None:
             written_sha = hashlib.sha256(updated.encode('utf-8')).hexdigest()
-            _atomic_write_text(out_sha_target, written_sha + '\n')
+            _atomic_publish_checked_digest(out_sha_target, written_sha, receipt_snap)
 
 
 def prune_file(
@@ -833,15 +1119,16 @@ def prune_file(
     expected_input_sha256=None,
     output_sha256_file: Path | None = None,
 ):
-    # B24-16: Support --output-sha256-file / APPCAST_DIGEST_OUT identically to write_item,
-    # validating destination distinctness BEFORE locking/mutating and recording the exact post-prune SHA-256!
+    # B24-16, B25-21, B25-23: Snapshot & validate digest receipt before locking, enforce feed-wide
+    # Sparkle build/version uniqueness under lock before publishing, and use checked receipt placement!
     out_sha_target = output_sha256_file
     if out_sha_target is None:
         env_out = os.environ.get('APPCAST_DIGEST_OUT', '').strip()
         if env_out:
             out_sha_target = Path(env_out)
-    _validate_distinct_digest_output(path, out_sha_target)
+    receipt_snap = _snapshot_digest_output(path, out_sha_target)
     with _appcast_lock(path):
+        _verify_digest_snapshot_unchanged(path, out_sha_target, receipt_snap)
         raw_bytes = path.read_bytes()
         if expected_input_sha256 is not None:
             actual_in_sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -852,13 +1139,16 @@ def prune_file(
                 )
         original = raw_bytes.decode('utf-8')
         _maybe_test_barrier('prune')
+        _verify_digest_snapshot_unchanged(path, out_sha_target, receipt_snap)
         ET.fromstring(original)
         updated = prune_items(original, max_items)
-        ET.fromstring(updated)
+        final_root = ET.fromstring(updated)
+        validate_feed_uniqueness(final_root, context='Appcast prune verification')
+        _verify_digest_snapshot_unchanged(path, out_sha_target, receipt_snap)
         _atomic_publish_checked_appcast(path, updated, raw_bytes)
         if out_sha_target is not None:
             written_sha = hashlib.sha256(updated.encode('utf-8')).hexdigest()
-            _atomic_write_text(out_sha_target, written_sha + '\n')
+            _atomic_publish_checked_digest(out_sha_target, written_sha, receipt_snap)
 
 
 def main(argv=None):

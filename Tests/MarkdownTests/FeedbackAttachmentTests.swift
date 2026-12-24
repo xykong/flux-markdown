@@ -310,9 +310,12 @@ extension FeedbackAttachmentTests {
         draft.attachmentResources = [resource]
         let zip = try draft.prepareDocumentAttachment(in: root.appendingPathComponent("packaged"))
         let first = try FeedbackAttachmentJob.prepare(draft, zip: zip)
-        let unpack = Process(); let output = Pipe(); unpack.executableURL = URL(fileURLWithPath: "/usr/bin/unzip"); unpack.arguments = ["-p", first.zip.path, "image.png"]; unpack.standardOutput = output
-        try unpack.run(); let contents = output.fileHandleForReading.readDataToEndOfFile(); unpack.waitUntilExit()
-        XCTAssertEqual(String(data: contents, encoding: .utf8), "public image fixture")
+        let unpack = try runBoundedSubprocess(executable: "/usr/bin/unzip", arguments: ["-p", first.zip.path, "image.png"], timeout: 15.0)
+        XCTAssertFalse(unpack.unresolvedOwnership, "unzip -p left unresolved process group")
+        XCTAssertFalse(unpack.timedOut, "unzip -p timed out")
+        XCTAssertFalse(unpack.killedSurvivingDescendants, "unzip -p left surviving descendants")
+        XCTAssertEqual(unpack.terminationStatus, 0, "unzip -p failed: \(unpack.stderrString)")
+        XCTAssertEqual(unpack.stdoutString, "public image fixture")
         XCTAssertTrue(try FeedbackAttachmentJob.load(draft.incident.id).draft().restoredUpload)
         var empty = first; empty.notes = ""
         let restored = empty.draft(); restored.prepareDefaultContent(); XCTAssertEqual(restored.notes, "")

@@ -57,18 +57,21 @@ fi
 EXPECTED_BUILD=$(echo "$VERSION" | cut -d'.' -f3)
 
 WORK_DIR=$(mktemp -d)
+DMG_FILE=""
 MOUNT_DIR=""
 MOUNT_DEV=""
+ATTACH_ATTEMPTED=0
 KEEP_WORK_ON_EXIT=0
 cleanup() {
     local code=$?
     local detach_ok=true
     if [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ]; then
         detach_ok=false
-    elif [ -n "$MOUNT_DIR" ] || [ -n "${DMG_FILE:-}" ] || [ -n "$MOUNT_DEV" ]; then
+    elif [ "${ATTACH_ATTEMPTED:-0}" -eq 1 ] || [ -n "$MOUNT_DIR" ] || [ -n "$MOUNT_DEV" ]; then
         if detach_dmg_mount_verified "${MOUNT_DIR:-}" "${DMG_FILE:-}" "${MOUNT_DEV:-}"; then
             MOUNT_DIR=""
             MOUNT_DEV=""
+            ATTACH_ATTEMPTED=0
         else
             detach_ok=false
         fi
@@ -242,6 +245,7 @@ if [ -f "$LOCAL_DMG_PATH" ]; then
 fi
 
 MOUNT_DIR=$(mktemp -d)
+ATTACH_ATTEMPTED=1
 ATTACH_RC=0
 attach_dmg_mount_bounded "$DMG_FILE" "$MOUNT_DIR" "${FLUX_HDIUTIL_CMD_TIMEOUT:-60}" || ATTACH_RC=$?
 MOUNT_DEV="$ATTACHED_DMG_DEV"
@@ -295,6 +299,7 @@ fi
 detach_dmg_mount_verified "$MOUNT_DIR" "$DMG_FILE" "$MOUNT_DEV" || { echo "❌ Failed to detach DMG mount: $MOUNT_DIR" >&2; exit 1; }
 MOUNT_DIR=""
 MOUNT_DEV=""
+ATTACH_ATTEMPTED=0
 echo "✅ Bundle identity, Developer ID signature, Gatekeeper, and notarization ticket verified"
 
 if [ "$CHECK_ONLY" -eq 1 ]; then

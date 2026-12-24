@@ -25,7 +25,7 @@ def clean_git_env(**extra: str) -> dict[str, str]:
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith('GIT_') and k not in (
+        if not k.startswith(('GIT_', 'APPCAST_', 'FLUX_QL_USER_')) and k not in (
             'GH_REPO', 'FLUX_DMG_PATH', 'FLUX_EXPECTED_DMG_SHA256',
             'HOMEBREW_TAP_DIR', 'HOMEBREW_TAP_REPO', 'FLUX_ALLOW_LOCAL_TAP_ORIGIN',
             'RELEASE_TARGET_REPO', 'GITHUB_REPOSITORY',
@@ -367,8 +367,8 @@ class Round19ScriptsHardeningTests(unittest.TestCase):
             mp_src = (ROOT / 'scripts/create_macports_tarball.sh').read_text(encoding='utf-8')
             mp_py = re.findall(r"<<'PYEOF'\n(.*?)\nPYEOF", mp_src, re.S)[-1]
             patched_mp = mp_py.replace(
-                "os.replace(tmp_tar, final_tarball)",
-                "portfile.write_text(text + '# CONCURRENT-PORTFILE-EDIT\\n', encoding='utf-8')\n            raise OSError('injected tarball replace failure')",
+                'if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_REPLACE") == "1":',
+                'portfile.write_text(text + "# CONCURRENT-PORTFILE-EDIT\\n", encoding="utf-8")\n            if True:',
                 1,
             )
             orig_pf = (ROOT / 'macports/Portfile').read_text(encoding='utf-8')

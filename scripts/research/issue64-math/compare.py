@@ -25,16 +25,23 @@ def _require_finite(val, name: str, label: str) -> float:
     return float(val)
 
 
+def _is_expected_chtml_math_family(norm_family: str) -> bool:
+    if not norm_family:
+        return False
+    return any(tok in norm_family for tok in ('mjx', 'mathjax', 'newcm', 'katex', 'stix', 'computer modern'))
+
+
 def _verify_font_status(font_status, expected_engine: str, label: str, used_font_families=None) -> None:
-    """B23-47 & B24-37: Reject error/loading/missing/malformed FontFace status records, require
-    every referenced/used font family to reach 'loaded', and for CHTML strictly require non-empty
-    fontStatus with at least one USED & LOADED face (plus every expected math family loaded when
-    usedFontFamilies is reported), preserving SVG's separate policy!"""
+    """B23-47, B24-37, B25-39: Reject error/loading/missing/malformed FontFace status records,
+    require every referenced/used font family to reach 'loaded', and for CHTML strictly require
+    at least one USED & LOADED expected math font family (rejecting fallback-only font evidence),
+    preserving SVG's separate policy!"""
     if not isinstance(font_status, list):
         raise SystemExit(f'Missing or malformed fontStatus list in {label}: {font_status!r}')
     valid_statuses = {'loaded', 'unloaded'}
     used_families: dict[str, set[str]] = {}
     loaded_families: set[str] = set()
+    loaded_used_math_families: set[str] = set()
     loaded_used_count = 0
     for idx, entry in enumerate(font_status):
         if not isinstance(entry, dict):
@@ -55,6 +62,8 @@ def _verify_font_status(font_status, expected_engine: str, label: str, used_font
             used_families.setdefault(norm, set()).add(status)
             if status == 'loaded':
                 loaded_used_count += 1
+                if _is_expected_chtml_math_family(norm):
+                    loaded_used_math_families.add(norm)
     for norm_family, statuses in sorted(used_families.items()):
         if 'loaded' not in statuses:
             raise SystemExit(f'Referenced font family {norm_family!r} did not load in {label}: {sorted(statuses)!r}')
@@ -65,8 +74,12 @@ def _verify_font_status(font_status, expected_engine: str, label: str, used_font
             expected_math_fams = [
                 f.strip().strip('"\'').lower()
                 for f in used_font_families
-                if 'mjx' in f.lower() or 'math' in f.lower()
+                if _is_expected_chtml_math_family(f.strip().strip('"\'').lower())
             ]
+            if not expected_math_fams:
+                raise SystemExit(
+                    f'CHTML run in {label} referenced zero expected math font families in usedFontFamilies: {used_font_families!r}'
+                )
             for fam in expected_math_fams:
                 if fam not in loaded_families:
                     raise SystemExit(
@@ -75,9 +88,9 @@ def _verify_font_status(font_status, expected_engine: str, label: str, used_font
     if expected_engine == 'chtml':
         if not font_status:
             raise SystemExit(f'CHTML run in {label} reported empty fontStatus (no usable font evidence)')
-        if loaded_used_count == 0:
+        if loaded_used_count == 0 or not loaded_used_math_families:
             raise SystemExit(
-                f'CHTML run in {label} loaded zero USED font faces (unused loaded faces do not prove math font rendering): {font_status!r}'
+                f'CHTML run in {label} loaded zero USED expected math font faces (fallback-only fonts are rejected): {font_status!r}'
             )
 
 

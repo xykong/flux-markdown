@@ -186,79 +186,49 @@ class MacPortsExportTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-m", "init"], cwd=repo, env=git_env, check=True, capture_output=True)
             pin_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=git_env, text=True).strip()
             orig_pf_text = portfile.read_text(encoding="utf-8")
-            # 1a. Tarball os.replace failure rolls back atomically swapped Portfile and leaves fresh tarball absent.
+            # 1a. Tarball placement failure rolls back atomically swapped Portfile and leaves fresh tarball absent.
             fresh_tar0 = tmp / "out0/FluxMarkdown-1.0.2-macports-source.tar.gz"
-            fault0 = tmp / "fault0"
-            fault0.mkdir()
-            (fault0 / "sitecustomize.py").write_text(
-                "import os\n"
-                "def _r(src, dst):\n"
-                "    raise OSError('Simulated tarball replace failure')\n"
-                "os.replace = _r\n",
-                encoding="utf-8",
-            )
             r0 = subprocess.run(
                 ["python3", "-", str(staged), str(fresh_tar0), "1.0.2", str(portfile), pin_commit],
                 input=block,
-                env=dict(git_env, PYTHONPATH=str(fault0)),
+                env=dict(git_env, FLUX_TEST_MACPORTS_FAIL_TARBALL_REPLACE="1"),
                 text=True, capture_output=True,
             )
             self.assertNotEqual(r0.returncode, 0)
             self.assertFalse(fresh_tar0.exists())
-            self.assertEqual(portfile.read_text(encoding="utf-8"), orig_pf_text, "Portfile must roll back when tarball replace fails")
+            self.assertEqual(portfile.read_text(encoding="utf-8"), orig_pf_text, "Portfile must roll back when tarball placement fails")
 
-            # 1b. Fresh tarball (no pre-existing final_tar): fail 2nd os.replace (post-tarball digest commit)
+            # 1b. Fresh tarball (no pre-existing final_tar): fail post-tarball digest commit
             # -> fresh tarball MUST be unlinked AND Portfile MUST be rolled back!
             fresh_tar = tmp / "out1/FluxMarkdown-1.0.2-macports-source.tar.gz"
-            fault1 = tmp / "fault1"
-            fault1.mkdir()
-            (fault1 / "sitecustomize.py").write_text(
-                "import os\n"
-                "_orig = os.replace\n"
-                "_n = 0\n"
-                "def _r(src, dst):\n"
-                "    global _n\n"
-                "    _n += 1\n"
-                "    if _n == 2:\n"
-                "        raise OSError('Simulated post-tarball commit failure')\n"
-                "    return _orig(src, dst)\n"
-                "os.replace = _r\n",
-                encoding="utf-8",
-            )
             r1 = subprocess.run(
                 ["python3", "-", str(staged), str(fresh_tar), "1.0.2", str(portfile), pin_commit],
                 input=block,
-                env=dict(git_env, PYTHONPATH=str(fault1), FLUX_PORTFILE_DIGEST_OUT=str(tmp / "out1/pf.sha")),
+                env=dict(
+                    git_env,
+                    FLUX_PORTFILE_DIGEST_OUT=str(tmp / "out1/pf.sha"),
+                    FLUX_TEST_FAIL_MACPORTS_DIGEST_RENAME="1",
+                ),
                 text=True, capture_output=True,
             )
             self.assertNotEqual(r1.returncode, 0)
             self.assertFalse(fresh_tar.exists(), "Newly created tarball must be unlinked when commit fails")
             self.assertEqual(portfile.read_text(encoding="utf-8"), orig_pf_text, "Portfile must roll back when commit fails")
 
-            # 2. Pre-existing tarball where BOTH 2nd replace (post-tarball commit) AND 3rd replace (rollback) fail
+            # 2. Pre-existing tarball where BOTH post-tarball commit AND tarball rollback fail
             # -> backup preserved AND Portfile rolled back!
             existing_tar = tmp / "out2/FluxMarkdown-1.0.2-macports-source.tar.gz"
             existing_tar.parent.mkdir(parents=True)
             existing_tar.write_bytes(b"precious-old-tarball")
-            fault2 = tmp / "fault2"
-            fault2.mkdir()
-            (fault2 / "sitecustomize.py").write_text(
-                "import os\n"
-                "_orig = os.replace\n"
-                "_n = 0\n"
-                "def _r(src, dst):\n"
-                "    global _n\n"
-                "    _n += 1\n"
-                "    if _n >= 2:\n"
-                "        raise OSError('Simulated commit and rollback failure')\n"
-                "    return _orig(src, dst)\n"
-                "os.replace = _r\n",
-                encoding="utf-8",
-            )
             r2 = subprocess.run(
                 ["python3", "-", str(staged), str(existing_tar), "1.0.2", str(portfile), pin_commit],
                 input=block,
-                env=dict(git_env, PYTHONPATH=str(fault2), FLUX_PORTFILE_DIGEST_OUT=str(tmp / "out2/pf.sha")),
+                env=dict(
+                    git_env,
+                    FLUX_PORTFILE_DIGEST_OUT=str(tmp / "out2/pf.sha"),
+                    FLUX_TEST_FAIL_MACPORTS_DIGEST_RENAME="1",
+                    FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK="1",
+                ),
                 text=True, capture_output=True,
             )
             self.assertNotEqual(r2.returncode, 0)

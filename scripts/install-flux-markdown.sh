@@ -471,7 +471,7 @@ snapshot_ql_election() {
 # with durable epoch UUID and user-wide pending_commit decision so cache purges and cross-destination
 # crashes between local commit and sequence advance can NEVER cause a stale rollback to undo a committed install!
 read_ql_user_commit_state() {
-    /usr/bin/perl -MJSON::PP -e '
+    /usr/bin/perl -MEncode -MJSON::PP -e '
         my ($path) = @ARGV;
         if (!-e $path && !-l $path) {
             print "absent\t0\t\n";
@@ -481,10 +481,10 @@ read_ql_user_commit_state() {
             warn "Invalid Quick Look user commit state path $path\n";
             exit 1;
         }
-        open(my $fh, "<", $path) or do { warn "Unreadable Quick Look user commit state $path: $!\n"; exit 1; };
+        open(my $fh, "<:raw", $path) or do { warn "Unreadable Quick Look user commit state $path: $!\n"; exit 1; };
         my $raw = do { local $/; <$fh> };
         close($fh);
-        my $obj = eval { JSON::PP->new->decode($raw) };
+        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
         if (ref($obj) ne "HASH") {
             warn "Corrupt Quick Look user commit state $path\n";
             exit 1;
@@ -521,7 +521,7 @@ ensure_ql_user_commit_state_initialized() {
         printf 'Refusing unsafe Quick Look commit state directory: %s\n' "$state_dir" >&2
         return 1
     fi
-    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
         my ($path) = @ARGV;
         my $gen_id = sub {
             open(my $uf, "<:raw", "/dev/urandom") or die "urandom open failed: $!\n";
@@ -534,10 +534,10 @@ ensure_ql_user_commit_state_initialized() {
         my ($cur_seq, $epoch, $last_target, $last_writer, $last_tx_id, $pending, $need_write) = (0, "", "", "vendor", "", undef, 0);
         if (-e $path || -l $path) {
             die "Invalid Quick Look user commit state path $path\n" if -l $path || !-f $path;
-            open(my $rfh, "<", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
+            open(my $rfh, "<:raw", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
             my $raw = do { local $/; <$rfh> };
             close($rfh);
-            my $obj = eval { JSON::PP->new->decode($raw) };
+            my $obj = eval { JSON::PP->new->utf8->decode($raw) };
             die "Corrupt Quick Look user commit state $path\n" unless ref($obj) eq "HASH";
             my $seq = $obj->{commit_seq};
             die "Invalid commit_seq in $path\n" unless defined($seq) && !ref($seq) && $seq =~ /\A\d+\z/;
@@ -566,14 +566,14 @@ ensure_ql_user_commit_state_initialized() {
                 last_tx_id => $last_tx_id,
                 pending_commit => $pending,
             };
-            my $json = JSON::PP->new->canonical->encode($payload);
+            my $json = JSON::PP->new->utf8->canonical->encode($payload);
             my $tmp = "$path.tmp.$$";
-            open(my $fh, ">", $tmp) or die "commit state open failed: $!\n";
+            open(my $fh, ">:raw", $tmp) or die "commit state open failed: $!\n";
             print $fh "$json\n" or die "commit state write failed: $!\n";
             $fh->flush() and defined($fh->sync()) or die "commit state fsync failed: $!\n";
             close($fh) or die "commit state close failed: $!\n";
             rename($tmp, $path) or do { unlink($tmp); die "commit state rename failed: $!\n"; };
-            open(my $v, "<", $path) or die "commit state readback open failed: $!\n";
+            open(my $v, "<:raw", $path) or die "commit state readback open failed: $!\n";
             my $rb = do { local $/; <$v> };
             close($v);
             $rb =~ s/\r?\n\z// if defined $rb;
@@ -593,13 +593,17 @@ record_ql_user_pending_commit() {
     if [ "${FLUX_TEST_FAIL_PENDING_COMMIT:-0}" = "1" ]; then
         return 1
     fi
-    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
-        my ($path, $tx_id, $target, $txn_f, $base_seq, $base_epoch, $uid) = @ARGV;
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
+        my ($path, $tx_id_raw, $target_raw, $txn_f_raw, $base_seq, $base_epoch_raw, $uid) = @ARGV;
+        my $tx_id = Encode::decode("UTF-8", $tx_id_raw, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        my $target = Encode::decode("UTF-8", $target_raw, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        my $txn_f = Encode::decode("UTF-8", $txn_f_raw, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        my $base_epoch = Encode::decode("UTF-8", $base_epoch_raw, Encode::FB_CROAK | Encode::LEAVE_SRC);
         die "Invalid Quick Look user commit state path $path\n" if !-f $path || -l $path;
-        open(my $rfh, "<", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
+        open(my $rfh, "<:raw", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
         my $raw = do { local $/; <$rfh> };
         close($rfh);
-        my $obj = eval { JSON::PP->new->decode($raw) };
+        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
         die "Corrupt Quick Look user commit state $path\n" unless ref($obj) eq "HASH";
         my $seq = $obj->{commit_seq};
         die "Invalid commit_seq in $path\n" unless defined($seq) && !ref($seq) && $seq =~ /\A\d+\z/;
@@ -622,14 +626,14 @@ record_ql_user_pending_commit() {
                 base_commit_epoch => $epoch,
             },
         };
-        my $json = JSON::PP->new->canonical->encode($payload);
+        my $json = JSON::PP->new->utf8->canonical->encode($payload);
         my $tmp = "$path.tmp.$$";
-        open(my $fh, ">", $tmp) or die "pending commit open failed: $!\n";
+        open(my $fh, ">:raw", $tmp) or die "pending commit open failed: $!\n";
         print $fh "$json\n" or die "pending commit write failed: $!\n";
         $fh->flush() and defined($fh->sync()) or die "pending commit fsync failed: $!\n";
         close($fh) or die "pending commit close failed: $!\n";
         rename($tmp, $path) or do { unlink($tmp); die "pending commit rename failed: $!\n"; };
-        open(my $v, "<", $path) or die "pending commit readback open failed: $!\n";
+        open(my $v, "<:raw", $path) or die "pending commit readback open failed: $!\n";
         my $rb = do { local $/; <$v> };
         close($v);
         $rb =~ s/\r?\n\z// if defined $rb;
@@ -639,21 +643,22 @@ record_ql_user_pending_commit() {
 
 clear_ql_user_pending_commit() {
     local tx_id="$1"
-    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
-        my ($path, $tx_id) = @ARGV;
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
+        my ($path, $tx_id_raw) = @ARGV;
+        my $tx_id = Encode::decode("UTF-8", $tx_id_raw, Encode::FB_CROAK | Encode::LEAVE_SRC);
         exit 0 if !-f $path || -l $path;
-        open(my $rfh, "<", $path) or exit 1;
+        open(my $rfh, "<:raw", $path) or exit 1;
         my $raw = do { local $/; <$rfh> };
         close($rfh);
-        my $obj = eval { JSON::PP->new->decode($raw) };
+        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
         exit 1 unless ref($obj) eq "HASH";
         my $pc = $obj->{pending_commit};
         exit 0 unless ref($pc) eq "HASH";
         exit 0 if $tx_id ne "" && (($pc->{tx_id} // "") ne $tx_id);
         $obj->{pending_commit} = undef;
-        my $json = JSON::PP->new->canonical->encode($obj);
+        my $json = JSON::PP->new->utf8->canonical->encode($obj);
         my $tmp = "$path.tmp.$$";
-        open(my $fh, ">", $tmp) or exit 1;
+        open(my $fh, ">:raw", $tmp) or exit 1;
         print $fh "$json\n" or exit 1;
         $fh->flush() and defined($fh->sync()) or exit 1;
         close($fh) or exit 1;
@@ -664,14 +669,22 @@ clear_ql_user_pending_commit() {
 reconcile_ql_user_pending_commit() {
     local cur_uid
     cur_uid=$(id -u)
-    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
         my ($path, $cur_uid) = @ARGV;
+        my $gen_id = sub {
+            open(my $uf, "<:raw", "/dev/urandom") or die "urandom open failed: $!\n";
+            my $buf = "";
+            my $n = read($uf, $buf, 16);
+            close($uf);
+            die "urandom read failed\n" unless defined($n) && $n == 16;
+            return unpack("H*", $buf);
+        };
         exit 0 if !-e $path && !-l $path;
         die "Invalid Quick Look user commit state path $path\n" if -l $path || !-f $path;
-        open(my $rfh, "<", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
+        open(my $rfh, "<:raw", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
         my $raw = do { local $/; <$rfh> };
         close($rfh);
-        my $obj = eval { JSON::PP->new->decode($raw) };
+        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
         die "Corrupt Quick Look user commit state $path\n" unless ref($obj) eq "HASH";
         my $seq = $obj->{commit_seq};
         die "Invalid commit_seq in $path\n" unless defined($seq) && !ref($seq) && $seq =~ /\A\d+\z/;
@@ -693,19 +706,21 @@ reconcile_ql_user_pending_commit() {
         if (defined($pc_uid) && !ref($pc_uid) && length($pc_uid) > 0 && "$pc_uid" ne "$cur_uid") {
             die "Pending commit in $path belongs to uid=$pc_uid (current uid=$cur_uid); refusing reconciliation.\n";
         }
-        if (-l $pc_txn_file || !-f $pc_txn_file) {
-            die "Pending commit destination journal $pc_txn_file is missing or invalid; refusing to admit rollback until reconciled.\n";
+        my $pc_txn_file_fs = Encode::encode("UTF-8", $pc_txn_file, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        my $pc_target_bytes = Encode::encode("UTF-8", $pc_target, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        if (-l $pc_txn_file_fs || !-f $pc_txn_file_fs) {
+            die "Pending commit destination journal $pc_txn_file_fs is missing or invalid; refusing to admit rollback until reconciled.\n";
         }
-        open(my $tfh, "<", $pc_txn_file) or die "Could not read pending commit journal $pc_txn_file: $!\n";
+        open(my $tfh, "<:raw", $pc_txn_file_fs) or die "Could not read pending commit journal $pc_txn_file_fs: $!\n";
         my $traw = do { local $/; <$tfh> };
         close($tfh);
-        my $trec = eval { JSON::PP->new->decode($traw) };
-        die "Corrupt pending commit journal $pc_txn_file\n" unless ref($trec) eq "HASH";
+        my $trec = eval { JSON::PP->new->utf8->decode($traw) };
+        die "Corrupt pending commit journal $pc_txn_file_fs\n" unless ref($trec) eq "HASH";
         my $t_target = $trec->{target} // "";
         my $t_phase = $trec->{phase} // "install";
         my $t_tx = $trec->{tx_id} // "";
         my $t_bepoch = defined($trec->{ql_base_commit_epoch}) && !ref($trec->{ql_base_commit_epoch}) ? $trec->{ql_base_commit_epoch} : "";
-        die "Pending commit journal $pc_txn_file target mismatch ($t_target != $pc_target)\n" unless $t_target eq $pc_target;
+        die "Pending commit journal $pc_txn_file_fs target mismatch\n" unless $t_target eq $pc_target;
         my $live_epoch = defined($obj->{epoch}) && !ref($obj->{epoch}) ? $obj->{epoch} : "";
         my $next_seq = int($seq);
         my $next_target = defined($obj->{last_target}) && !ref($obj->{last_target}) ? $obj->{last_target} : "";
@@ -720,20 +735,28 @@ reconcile_ql_user_pending_commit() {
         }
         if ($t_phase eq "committed" && ($t_tx eq "" || $t_tx eq $pc_tx)) {
             if (!$epoch_matches) {
-                warn "Cleared cross-epoch pending Quick Look commit ($pc_tx) for $pc_target without advancing live epoch $live_epoch.\n";
-            } elsif ($next_seq <= int($pc_bseq) && $next_tx_id ne $pc_tx) {
-                $next_seq += 1;
+                warn "Cleared cross-epoch pending Quick Look commit ($pc_tx) for $pc_target_bytes without advancing live epoch $live_epoch.\n";
+            } elsif ($next_seq < int($pc_bseq)) {
+                # B25-06: Counter regressed below recorded commit base; rebuild at >= base + 1 on a fresh epoch!
+                $live_epoch = $gen_id->();
+                $next_seq = int($pc_bseq) + 1;
                 $next_target = $pc_target;
                 $next_writer = $pc_writer;
                 $next_tx_id = $pc_tx;
-                warn "Reconciled pending user-wide Quick Look commit ($pc_tx) from $pc_target (commit_seq=$next_seq).\n";
+                warn "Rebuilt regressed Quick Look coordination state from pending commit ($pc_tx) on fresh epoch $live_epoch (commit_seq=$next_seq).\n";
+            } elsif ($next_seq == int($pc_bseq) && $next_tx_id ne $pc_tx) {
+                $next_seq = int($pc_bseq) + 1;
+                $next_target = $pc_target;
+                $next_writer = $pc_writer;
+                $next_tx_id = $pc_tx;
+                warn "Reconciled pending user-wide Quick Look commit ($pc_tx) from $pc_target_bytes (commit_seq=$next_seq).\n";
             } else {
-                warn "Cleared already-counted pending Quick Look commit ($pc_tx) for $pc_target (commit_seq=$next_seq; preserved newer writer metadata).\n";
+                warn "Cleared already-counted pending Quick Look commit ($pc_tx) for $pc_target_bytes (commit_seq=$next_seq; preserved newer writer metadata).\n";
             }
         } elsif ($t_phase eq "install" || $t_phase eq "rollback") {
-            warn "Cleared uncommitted user-wide pending commit ($pc_tx) for $pc_target (phase=$t_phase).\n";
+            warn "Cleared uncommitted user-wide pending commit ($pc_tx) for $pc_target_bytes (phase=$t_phase).\n";
         } else {
-            die "Unrecognized phase $t_phase in pending commit journal $pc_txn_file\n";
+            die "Unrecognized phase $t_phase in pending commit journal $pc_txn_file_fs\n";
         }
         my $payload = {
             schema_version => 2,
@@ -744,14 +767,14 @@ reconcile_ql_user_pending_commit() {
             last_tx_id => $next_tx_id,
             pending_commit => undef,
         };
-        my $json = JSON::PP->new->canonical->encode($payload);
+        my $json = JSON::PP->new->utf8->canonical->encode($payload);
         my $tmp = "$path.tmp.$$";
-        open(my $fh, ">", $tmp) or die "reconcile commit state open failed: $!\n";
+        open(my $fh, ">:raw", $tmp) or die "reconcile commit state open failed: $!\n";
         print $fh "$json\n" or die "reconcile commit state write failed: $!\n";
         $fh->flush() and defined($fh->sync()) or die "reconcile commit state fsync failed: $!\n";
         close($fh) or die "reconcile commit state close failed: $!\n";
         rename($tmp, $path) or do { unlink($tmp); die "reconcile commit state rename failed: $!\n"; };
-        open(my $v, "<", $path) or die "reconcile commit state readback open failed: $!\n";
+        open(my $v, "<:raw", $path) or die "reconcile commit state readback open failed: $!\n";
         my $rb = do { local $/; <$v> };
         close($v);
         $rb =~ s/\r?\n\z// if defined $rb;
@@ -770,8 +793,11 @@ advance_ql_user_commit_seq() {
     local state_dir
     state_dir=$(/usr/bin/dirname "$ql_user_commit_state_file")
     (umask 077 && mkdir -p "$state_dir")
-    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
-        my ($path, $target, $min_seq, $tx_id, $exp_epoch) = @ARGV;
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
+        my ($path, $target_raw, $min_seq, $tx_id_raw, $exp_epoch_raw) = @ARGV;
+        my $target = Encode::decode("UTF-8", $target_raw, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        my $tx_id = Encode::decode("UTF-8", $tx_id_raw, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        my $exp_epoch = Encode::decode("UTF-8", $exp_epoch_raw, Encode::FB_CROAK | Encode::LEAVE_SRC);
         my $gen_id = sub {
             open(my $uf, "<:raw", "/dev/urandom") or die "urandom open failed: $!\n";
             my $buf = "";
@@ -780,18 +806,19 @@ advance_ql_user_commit_seq() {
             die "urandom read failed\n" unless defined($n) && $n == 16;
             return unpack("H*", $buf);
         };
+        my $state_existed = (-e $path || -l $path) ? 1 : 0;
         my $cur = 0;
         my $epoch = "";
         my $last_target = "";
         my $last_writer = "vendor";
         my $last_tx = "";
         my $existing_pc = undef;
-        if (-e $path || -l $path) {
+        if ($state_existed) {
             die "Invalid Quick Look user commit state path $path\n" if -l $path || !-f $path;
-            open(my $rfh, "<", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
+            open(my $rfh, "<:raw", $path) or die "Unreadable Quick Look user commit state $path: $!\n";
             my $raw = do { local $/; <$rfh> };
             close($rfh);
-            my $obj = eval { JSON::PP->new->decode($raw) };
+            my $obj = eval { JSON::PP->new->utf8->decode($raw) };
             die "Corrupt Quick Look user commit state $path\n" unless ref($obj) eq "HASH";
             my $seq = $obj->{commit_seq};
             die "Invalid commit_seq in $path\n" unless defined($seq) && !ref($seq) && $seq =~ /\A\d+\z/;
@@ -803,20 +830,36 @@ advance_ql_user_commit_seq() {
             $existing_pc = $obj->{pending_commit} if ref($obj->{pending_commit}) eq "HASH";
         }
         # B24-04: Never advance an unrelated live Quick Look epoch when replaying an older
-        # committed journal from a prior generation, and preserve newer writer metadata on
-        # idempotent or already-superseded replays!
+        # committed journal from a prior generation!
         if ($exp_epoch ne "" && $epoch ne "" && $epoch ne $exp_epoch) {
-            warn "Skipped advancing live Quick Look epoch $epoch for prior-epoch journal ($exp_epoch; target=$target).\n";
+            warn "Skipped advancing live Quick Look epoch $epoch for prior-epoch journal ($exp_epoch; target=$target_raw).\n";
             exit 0;
         }
-        $epoch = $exp_epoch if $epoch eq "" && $exp_epoch ne "";
-        $epoch = $gen_id->() if $epoch eq "";
-        my $already_counted = ($tx_id ne "" && $last_tx eq $tx_id)
-            || (defined($min_seq) && $min_seq =~ /\A\d+\z/ && $cur > int($min_seq));
-        my $next = $already_counted ? $cur : ($cur + 1);
-        my $next_target = $already_counted ? $last_target : $target;
-        my $next_writer = $already_counted ? $last_writer : "vendor";
-        my $next_tx = $already_counted ? $last_tx : ($tx_id ne "" ? $tx_id : $last_tx);
+        my $has_min = (defined($min_seq) && $min_seq =~ /\A\d+\z/) ? 1 : 0;
+        my $min_int = $has_min ? int($min_seq) : 0;
+        my $absent_or_regressed = (!$state_existed && ($exp_epoch ne "" || ($has_min && $min_int > 0)))
+            || ($state_existed && $has_min && $cur < $min_int);
+        my ($next, $next_target, $next_writer, $next_tx);
+        if ($absent_or_regressed) {
+            # B25-06: When coordination state was deleted or regressed below the recorded commit
+            # base, NEVER resurrect the uncertain prior epoch or drop below base + 1; rebuild on a
+            # fresh epoch at max(cur, base) + 1!
+            $epoch = $gen_id->();
+            my $floor_seq = ($has_min && $min_int > $cur) ? $min_int : $cur;
+            $next = $floor_seq + 1;
+            $next_target = $target;
+            $next_writer = "vendor";
+            $next_tx = ($tx_id ne "" ? $tx_id : $last_tx);
+            warn "Rebuilt absent/regressed Quick Look coordination state on fresh epoch $epoch (commit_seq=$next).\n";
+        } else {
+            $epoch = $gen_id->() if $epoch eq "";
+            my $already_counted = ($tx_id ne "" && $last_tx eq $tx_id)
+                || ($has_min && $cur > $min_int);
+            $next = $already_counted ? $cur : (($has_min && $min_int > $cur ? $min_int : $cur) + 1);
+            $next_target = $already_counted ? $last_target : $target;
+            $next_writer = $already_counted ? $last_writer : "vendor";
+            $next_tx = $already_counted ? $last_tx : ($tx_id ne "" ? $tx_id : $last_tx);
+        }
         my $next_pc = $existing_pc;
         if (defined($next_pc)) {
             my $pc_tx = defined($next_pc->{tx_id}) && !ref($next_pc->{tx_id}) ? $next_pc->{tx_id} : "";
@@ -833,14 +876,14 @@ advance_ql_user_commit_seq() {
             last_tx_id => $next_tx,
             pending_commit => $next_pc,
         };
-        my $json = JSON::PP->new->canonical->encode($payload);
+        my $json = JSON::PP->new->utf8->canonical->encode($payload);
         my $tmp = "$path.tmp.$$";
-        open(my $fh, ">", $tmp) or die "commit state open failed: $!\n";
+        open(my $fh, ">:raw", $tmp) or die "commit state open failed: $!\n";
         print $fh "$json\n" or die "commit state write failed: $!\n";
         $fh->flush() and defined($fh->sync()) or die "commit state fsync failed: $!\n";
         close($fh) or die "commit state close failed: $!\n";
         rename($tmp, $path) or do { unlink($tmp); die "commit state rename failed: $!\n"; };
-        open(my $v, "<", $path) or die "commit state readback open failed: $!\n";
+        open(my $v, "<:raw", $path) or die "commit state readback open failed: $!\n";
         my $rb = do { local $/; <$v> };
         close($v);
         $rb =~ s/\r?\n\z// if defined $rb;
@@ -1273,18 +1316,18 @@ JXA_ELEC
         return 1
     fi
     # B23-08: Retire election in ledger atomically after verified restoration so no retry can replay it!
-    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
         my ($path) = @ARGV;
         exit 0 unless -f $path && !-l $path;
-        open(my $rfh, "<", $path) or exit 0;
+        open(my $rfh, "<:raw", $path) or exit 0;
         my $raw = do { local $/; <$rfh> };
         close($rfh);
-        my $obj = eval { JSON::PP->new->decode($raw) };
+        my $obj = eval { JSON::PP->new->utf8->decode($raw) };
         exit 0 unless ref($obj) eq "HASH";
         $obj->{pluginElectionRollbackState} = "retired";
-        my $json = JSON::PP->new->canonical->encode($obj);
+        my $json = JSON::PP->new->utf8->canonical->encode($obj);
         my $tmp = "$path.elec.tmp.$$";
-        open(my $fh, ">", $tmp) or exit 0;
+        open(my $fh, ">:raw", $tmp) or exit 0;
         if (print($fh "$json\n") && $fh->flush() && defined($fh->sync()) && close($fh)) {
             rename($tmp, $path) or unlink($tmp);
         } else {
@@ -1498,38 +1541,39 @@ write_install_txn_verified() {
     local base_commit_seq="${13:-${ql_base_commit_seq:-0}}"
     local base_commit_epoch="${14:-${ql_base_commit_epoch:-}}"
     local tx_id="${15:-${ql_commit_tx_id:-}}"
-    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
         my ($txn, $target, $init_state, $backup, $bak_id, $staged, $stg_id, $qw, $ql, $uid, $sdir, $sdir_id, $rip, $qri, $bseq, $bepoch, $tx_id) = @ARGV;
+        my $dec = sub { defined($_[0]) ? Encode::decode("UTF-8", $_[0], Encode::FB_CROAK | Encode::LEAVE_SRC) : "" };
         $bseq = "0" unless defined($bseq) && $bseq =~ /\A\d+\z/;
         my $tmp = "$txn.tmp.$$";
         my $obj = {
             schema_version => 2,
             writer => "vendor",
             phase => "install",
-            initial_target_state => $init_state,
-            target => $target,
-            backup => $backup,
-            backup_id => $bak_id,
-            staged => $staged,
-            staged_id => $stg_id,
-            stage_dir => $sdir,
-            stage_dir_id => $sdir_id,
-            ql_work_dir => $qw,
-            ql_change_ledger => $ql,
+            initial_target_state => $dec->($init_state),
+            target => $dec->($target),
+            backup => $dec->($backup),
+            backup_id => $dec->($bak_id),
+            staged => $dec->($staged),
+            staged_id => $dec->($stg_id),
+            stage_dir => $dec->($sdir),
+            stage_dir_id => $dec->($sdir_id),
+            ql_work_dir => $dec->($qw),
+            ql_change_ledger => $dec->($ql),
             repair_in_progress => ($rip eq "true" ? JSON::PP::true : JSON::PP::false),
             ql_registration_intent => ($qri eq "true" ? JSON::PP::true : JSON::PP::false),
             ql_base_commit_seq => int($bseq),
-            user_uid => $uid,
+            user_uid => $dec->($uid),
         };
-        $obj->{ql_base_commit_epoch} = $bepoch if defined($bepoch) && length($bepoch) > 0;
-        $obj->{tx_id} = $tx_id if defined($tx_id) && length($tx_id) > 0;
-        my $json = JSON::PP->new->canonical->encode($obj);
-        open(my $fh, ">", $tmp) or die "txn open failed: $!\n";
+        $obj->{ql_base_commit_epoch} = $dec->($bepoch) if defined($bepoch) && length($bepoch) > 0;
+        $obj->{tx_id} = $dec->($tx_id) if defined($tx_id) && length($tx_id) > 0;
+        my $json = JSON::PP->new->utf8->canonical->encode($obj);
+        open(my $fh, ">:raw", $tmp) or die "txn open failed: $!\n";
         print $fh "$json\n" or die "txn write failed: $!\n";
         $fh->flush() and defined($fh->sync()) or die "txn fsync failed: $!\n";
         close($fh) or die "txn close failed: $!\n";
         rename($tmp, $txn) or do { unlink($tmp); die "txn rename failed: $!\n"; };
-        open(my $rfh, "<", $txn) or die "txn readback open failed: $!\n";
+        open(my $rfh, "<:raw", $txn) or die "txn readback open failed: $!\n";
         my $rb = do { local $/; <$rfh> };
         close($rfh);
         $rb =~ s/\r?\n\z// if defined $rb;
@@ -1552,31 +1596,32 @@ write_committed_txn_verified() {
     if [ "${FLUX_TEST_FAIL_COMMIT_TXN:-0}" = "1" ]; then
         return 2
     fi
-    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
         my ($txn, $target, $init_state, $backup, $bak_id, $staged, $stg_id, $uid, $sdir, $sdir_id, $bseq, $bepoch, $tx_id) = @ARGV;
+        my $dec = sub { defined($_[0]) ? Encode::decode("UTF-8", $_[0], Encode::FB_CROAK | Encode::LEAVE_SRC) : "" };
         $bseq = "0" unless defined($bseq) && $bseq =~ /\A\d+\z/;
         my $tmp = "$txn.tmp.$$";
         my $obj = {
             schema_version => 2,
             writer => "vendor",
             phase => "committed",
-            initial_target_state => $init_state,
-            target => $target,
-            backup => $backup,
-            backup_id => $bak_id,
-            staged => $staged,
-            staged_id => $stg_id,
-            stage_dir => $sdir,
-            stage_dir_id => $sdir_id,
+            initial_target_state => $dec->($init_state),
+            target => $dec->($target),
+            backup => $dec->($backup),
+            backup_id => $dec->($bak_id),
+            staged => $dec->($staged),
+            staged_id => $dec->($stg_id),
+            stage_dir => $dec->($sdir),
+            stage_dir_id => $dec->($sdir_id),
             ql_base_commit_seq => int($bseq),
-            user_uid => $uid,
+            user_uid => $dec->($uid),
         };
-        $obj->{ql_base_commit_epoch} = $bepoch if defined($bepoch) && length($bepoch) > 0;
-        $obj->{tx_id} = $tx_id if defined($tx_id) && length($tx_id) > 0;
-        my $json = JSON::PP->new->canonical->encode($obj);
+        $obj->{ql_base_commit_epoch} = $dec->($bepoch) if defined($bepoch) && length($bepoch) > 0;
+        $obj->{tx_id} = $dec->($tx_id) if defined($tx_id) && length($tx_id) > 0;
+        my $json = JSON::PP->new->utf8->canonical->encode($obj);
         # Exit 2 strictly for pre-rename failures (destination journal guaranteed untouched);
         # exit 3 for post-rename/readback failures (destination journal already replaced!).
-        open(my $fh, ">", $tmp) or exit 2;
+        open(my $fh, ">:raw", $tmp) or exit 2;
         print $fh "$json\n" or do { close($fh); unlink($tmp); exit 2; };
         $fh->flush() and defined($fh->sync()) or do { close($fh); unlink($tmp); exit 2; };
         close($fh) or do { unlink($tmp); exit 2; };
@@ -1584,7 +1629,7 @@ write_committed_txn_verified() {
         if (($ENV{FLUX_TEST_FAIL_COMMIT_TXN_READBACK} // "") eq "1") {
             exit 3;
         }
-        open(my $rfh, "<", $txn) or exit 3;
+        open(my $rfh, "<:raw", $txn) or exit 3;
         my $rb = do { local $/; <$rfh> };
         close($rfh);
         $rb =~ s/\r?\n\z// if defined $rb;
@@ -1631,44 +1676,45 @@ write_rollback_txn_verified() {
     if [ "${FLUX_TEST_FAIL_ROLLBACK_TXN:-0}" = "1" ]; then
         return 1
     fi
-    /usr/bin/perl -MJSON::PP -MIO::Handle -e '
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
         my ($txn, $target, $backup, $bak_id, $rb_slot, $stg_id, $bp, $rp, $pp, $ep, $qw, $ql, $uid, $init_state, $sdir, $sdir_id, $staged_p, $rip, $bseq, $bepoch) = @ARGV;
+        my $dec = sub { defined($_[0]) ? Encode::decode("UTF-8", $_[0], Encode::FB_CROAK | Encode::LEAVE_SRC) : "" };
         my $tmp = "$txn.tmp.$$";
         my $obj = {
             schema_version => 2,
             writer => "vendor",
             phase => "rollback",
-            initial_target_state => $init_state,
-            target => $target,
-            backup => $backup,
-            backup_id => $bak_id,
-            rollback_slot => $rb_slot,
-            staged => $staged_p,
-            staged_id => $stg_id,
-            stage_dir => $sdir,
-            stage_dir_id => $sdir_id,
+            initial_target_state => $dec->($init_state),
+            target => $dec->($target),
+            backup => $dec->($backup),
+            backup_id => $dec->($bak_id),
+            rollback_slot => $dec->($rb_slot),
+            staged => $dec->($staged_p),
+            staged_id => $dec->($stg_id),
+            stage_dir => $dec->($sdir),
+            stage_dir_id => $dec->($sdir_id),
             bundle_pending => ($bp eq "true" ? JSON::PP::true : JSON::PP::false),
             reregister_pending => ($rp eq "true" ? JSON::PP::true : JSON::PP::false),
             ql_prefs_pending => ($pp eq "true" ? JSON::PP::true : JSON::PP::false),
             ql_election_pending => ($ep eq "true" ? JSON::PP::true : JSON::PP::false),
             repair_in_progress => ($rip eq "true" ? JSON::PP::true : JSON::PP::false),
-            ql_work_dir => $qw,
-            ql_change_ledger => $ql,
-            user_uid => $uid,
+            ql_work_dir => $dec->($qw),
+            ql_change_ledger => $dec->($ql),
+            user_uid => $dec->($uid),
         };
         if (defined($bseq) && $bseq =~ /\A\d+\z/) {
             $obj->{ql_base_commit_seq} = int($bseq);
         }
         if (defined($bepoch) && length($bepoch) > 0) {
-            $obj->{ql_base_commit_epoch} = $bepoch;
+            $obj->{ql_base_commit_epoch} = $dec->($bepoch);
         }
-        my $json = JSON::PP->new->canonical->encode($obj);
-        open(my $fh, ">", $tmp) or die "txn open failed: $!\n";
+        my $json = JSON::PP->new->utf8->canonical->encode($obj);
+        open(my $fh, ">:raw", $tmp) or die "txn open failed: $!\n";
         print $fh "$json\n" or die "txn write failed: $!\n";
         $fh->flush() and defined($fh->sync()) or die "txn fsync failed: $!\n";
         close($fh) or die "txn close failed: $!\n";
         rename($tmp, $txn) or do { unlink($tmp); die "txn rename failed: $!\n"; };
-        open(my $rfh, "<", $txn) or die "txn readback open failed: $!\n";
+        open(my $rfh, "<:raw", $txn) or die "txn readback open failed: $!\n";
         my $rb = do { local $/; <$rfh> };
         close($rfh);
         $rb =~ s/\r?\n\z// if defined $rb;
@@ -2242,12 +2288,12 @@ JXA_RIP_CMP
             local rip_elec_snap="$rec_ql_work/ql-election-before.json"
             if [ -f "$rip_elec_snap" ] && [ ! -L "$rip_elec_snap" ]; then
                 local saved_prior_elec=""
-                saved_prior_elec=$(/usr/bin/perl -MJSON::PP -e '
+                saved_prior_elec=$(/usr/bin/perl -MEncode -MJSON::PP -e '
                     my ($p) = @ARGV;
-                    open(my $fh, "<", $p) or exit 1;
+                    open(my $fh, "<:raw", $p) or exit 1;
                     my $raw = do { local $/; <$fh> };
                     close($fh);
-                    my $obj = eval { JSON::PP->new->decode($raw) };
+                    my $obj = eval { JSON::PP->new->utf8->decode($raw) };
                     exit 1 unless ref($obj) eq "HASH";
                     my $pe = $obj->{priorElection};
                     exit 1 unless defined($pe) && !ref($pe);
@@ -3075,13 +3121,15 @@ is_committed_txn_for_this_run() {
     [ "${lock_acquired:-false}" = true ] && [ "${ql_user_lock_acquired:-false}" = true ] || return 1
     [ -n "${staged_object_id:-}" ] && [ -n "${owned_work:-}" ] || return 1
     [ -n "${txn_file:-}" ] && [ -f "$txn_file" ] && [ ! -L "$txn_file" ] || return 1
-    /usr/bin/perl -MJSON::PP -e '
-        my ($txn, $target, $staged_id, $stage_dir) = @ARGV;
-        exit 1 if $staged_id eq "" || $stage_dir eq "";
-        open(my $fh, "<", $txn) or exit 1;
+    /usr/bin/perl -MEncode -MJSON::PP -e '
+        my ($txn, $target_raw, $staged_id, $stage_dir_raw) = @ARGV;
+        exit 1 if $staged_id eq "" || $stage_dir_raw eq "";
+        my $target = Encode::decode("UTF-8", $target_raw, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        my $stage_dir = Encode::decode("UTF-8", $stage_dir_raw, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        open(my $fh, "<:raw", $txn) or exit 1;
         my $raw = do { local $/; <$fh> };
         close($fh);
-        my $rec = eval { JSON::PP->new->decode($raw) };
+        my $rec = eval { JSON::PP->new->utf8->decode($raw) };
         exit 1 unless ref($rec) eq "HASH";
         my $sv = $rec->{schema_version};
         exit 1 if defined($sv) && (ref($sv) || $sv !~ /\A[12]\z/);

@@ -573,53 +573,138 @@ def _persist_partitioned_state(path: Path, records: dict[str, dict], active_key:
     atomic_write_json(path, payload)
 
 
-def _recover_interrupted_promotions(build_root: Path, target_run_id: str | None = None) -> None:
-    """B24-08: Recover any interrupted two-rename promotion sidecar offline under the run lock BEFORE
-    any network work or new promotion! Never swallow restore errors: fail loudly while preserving
-    both displaced previous bundle and sidecar."""
+def _dir_identity_or_none(path: Path) -> str | None:
+    try:
+        st = os.lstat(path)
+        if not os.path.isdir(path) or os.path.islink(path):
+            return None
+        return f'{st.st_dev}:{st.st_ino}'
+    except OSError:
+        return None
+
+
+def _bundle_plist_sha_or_none(dir_path: Path) -> str | None:
+    plist = dir_path / 'FluxMarkdown.app' / 'Contents' / 'Info.plist'
+    try:
+        if plist.is_symlink() or not plist.is_file():
+            return None
+        return hashlib.sha256(plist.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+@contextlib.contextmanager
+def acquire_promotion_lock(build_root: Path):
+    """B25-10: Dedicated build-root promotion lock serializing cross-version promotion sidecar
+    creation, two-rename publication, and startup recovery."""
+    build_root.mkdir(parents=True, exist_ok=True)
+    lock_path = build_root / '.remote-release-promotion.lock'
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if remaining_budget() <= 0:
+                    sys.stderr.write(
+                        f'❌ Timed out waiting for remote promotion lock {lock_path} after {timeout_total:.1f}s.\n'
+                    )
+                    raise SystemExit(124)
+                time.sleep(min(0.05, max(0.005, remaining_budget())))
+        yield
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _recover_interrupted_promotions(
+    build_root: Path,
+    target_run_id: str | None = None,
+    owner_version: str | None = None,
+) -> None:
+    """B24-08, B25-03, B25-10: Recover interrupted two-rename promotion sidecars offline under the
+    build-root promotion lock BEFORE any network work or new promotion! Partition recovery by
+    `owner_version` so another version's live promotion is never touched, and when the destination
+    is occupied, delete `displaced_prev` ONLY after positively verifying the occupant matches the
+    recorded candidate identity; preserve BOTH paths and the sidecar on any ambiguous occupancy."""
     if not build_root.is_dir():
         return
-    pattern = f'.remote-release-{target_run_id}.promotion.json' if target_run_id else '.remote-release-*.promotion.json'
-    for promo_state_path in sorted(build_root.glob(pattern)):
-        if promo_state_path.is_symlink() or not promo_state_path.is_file():
-            sys.stderr.write(f'❌ Invalid remote promotion recovery sidecar {promo_state_path}; refusing to proceed.\n')
-            raise SystemExit(1)
-        try:
-            pstate = json.loads(promo_state_path.read_text(encoding='utf-8'))
-            if not isinstance(pstate, dict):
-                raise ValueError('promotion sidecar root is not a JSON object')
-            out_raw = str(pstate.get('output_dir') or '').strip()
-            prev_raw = str(pstate.get('displaced_prev') or '').strip()
-            rec_run_id = str(pstate.get('run_id') or '').strip()
-            if not out_raw or not prev_raw:
-                raise ValueError('promotion sidecar missing output_dir or displaced_prev')
-            output_dir = Path(out_raw)
-            prev_loc = Path(prev_raw)
-            if not output_dir.exists() and not output_dir.is_symlink():
-                if not prev_loc.exists():
-                    raise FileNotFoundError(f'displaced previous directory missing at {prev_loc}')
-                if os.environ.get('FLUX_TEST_FAIL_PROMOTION_RESTORE') == '1':
-                    raise OSError('injected promotion restore failure')
-                os.replace(prev_loc, output_dir)
-                sys.stderr.write(f'ℹ️  Recovered interrupted remote extraction {output_dir} from {prev_loc}.\n')
-            promo_state_path.unlink(missing_ok=True)
-            stale_parent = prev_loc.parent
-            if rec_run_id and stale_parent.name.startswith(f'.remote-release-{rec_run_id}-stale-') and stale_parent.is_dir():
-                import shutil as _shutil
-                _shutil.rmtree(stale_parent, ignore_errors=True)
-        except Exception as exc:
-            sys.stderr.write(
-                f'❌ Failed to recover interrupted remote promotion sidecar {promo_state_path} ({exc}); '
-                'preserving displaced output and sidecar untouched without overwriting.\n'
-            )
-            raise SystemExit(1)
+    with acquire_promotion_lock(build_root):
+        pattern = f'.remote-release-{target_run_id}.promotion.json' if target_run_id else '.remote-release-*.promotion.json'
+        for promo_state_path in sorted(build_root.glob(pattern)):
+            if promo_state_path.is_symlink() or not promo_state_path.is_file():
+                sys.stderr.write(f'❌ Invalid remote promotion recovery sidecar {promo_state_path}; refusing to proceed.\n')
+                raise SystemExit(1)
+            try:
+                pstate = json.loads(promo_state_path.read_text(encoding='utf-8'))
+                if not isinstance(pstate, dict):
+                    raise ValueError('promotion sidecar root is not a JSON object')
+                rec_version = str(pstate.get('version') or '').strip()
+                if owner_version and rec_version and rec_version != owner_version:
+                    # B25-10: Leave another version's promotion sidecar untouched!
+                    continue
+                out_raw = str(pstate.get('output_dir') or '').strip()
+                prev_raw = str(pstate.get('displaced_prev') or '').strip()
+                rec_run_id = str(pstate.get('run_id') or '').strip()
+                cand_dev_ino = str(pstate.get('candidate_dev_ino') or '').strip()
+                cand_plist_sha = str(pstate.get('candidate_plist_sha256') or '').strip()
+                prev_dev_ino = str(pstate.get('prev_dev_ino') or '').strip()
+                if not out_raw or not prev_raw:
+                    raise ValueError('promotion sidecar missing output_dir or displaced_prev')
+                output_dir = Path(out_raw)
+                prev_loc = Path(prev_raw)
+                if not output_dir.exists() and not output_dir.is_symlink():
+                    if not prev_loc.exists():
+                        raise FileNotFoundError(f'displaced previous directory missing at {prev_loc}')
+                    if os.environ.get('FLUX_TEST_FAIL_PROMOTION_RESTORE') == '1':
+                        raise OSError('injected promotion restore failure')
+                    os.replace(prev_loc, output_dir)
+                    sys.stderr.write(f'ℹ️  Recovered interrupted remote extraction {output_dir} from {prev_loc}.\n')
+                else:
+                    # B25-03: Destination is occupied! Verify occupant identity BEFORE retiring prev_loc!
+                    live_id = _dir_identity_or_none(output_dir)
+                    live_plist_sha = _bundle_plist_sha_or_none(output_dir)
+                    candidate_verified = (
+                        bool(cand_dev_ino)
+                        and live_id == cand_dev_ino
+                        and (not cand_plist_sha or live_plist_sha == cand_plist_sha)
+                    )
+                    prev_already_live = (
+                        not prev_loc.exists()
+                        and bool(prev_dev_ino)
+                        and live_id == prev_dev_ino
+                    )
+                    if not candidate_verified and not prev_already_live:
+                        raise RuntimeError(
+                            f'ambiguous occupied destination {output_dir} (live_id={live_id!r}, '
+                            f'expected candidate_dev_ino={cand_dev_ino!r}); refusing to discard displaced bundle at {prev_loc}'
+                        )
+                promo_state_path.unlink(missing_ok=True)
+                stale_parent = prev_loc.parent
+                if rec_run_id and stale_parent.name.startswith(f'.remote-release-{rec_run_id}-stale-') and stale_parent.is_dir():
+                    import shutil as _shutil
+                    _shutil.rmtree(stale_parent, ignore_errors=True)
+            except Exception as exc:
+                sys.stderr.write(
+                    f'❌ Failed to recover interrupted remote promotion sidecar {promo_state_path} ({exc}); '
+                    'preserving displaced output and sidecar untouched without overwriting.\n'
+                )
+                raise SystemExit(1)
 
 
 def _run_remote_build() -> None:
     import shutil
     build_root = cwd / 'build'
-    # B24-08: Always recover any interrupted local promotion offline BEFORE network calls!
-    _recover_interrupted_promotions(build_root)
+    # B24-08 & B25-10: Recover only this version's (or unversioned legacy) interrupted local
+    # promotion offline under the build-root promotion lock BEFORE network calls!
+    _recover_interrupted_promotions(build_root, owner_version=expected_version)
     _preflight_github_repo_access()
     run_id = ''
     run_url = ''
@@ -945,28 +1030,49 @@ def _run_remote_build() -> None:
         _deferred_sig = None
         _defer_signals = True
         try:
-            if output_dir.exists() or output_dir.is_symlink():
-                if _atomic_swap_dirs(extract_dir, output_dir):
-                    published_extract = True
-                    # Old output_dir now lives at extract_dir and is cleaned up in finally!
-                    shutil.rmtree(extract_dir, ignore_errors=True)
+            with acquire_promotion_lock(build_root):
+                if output_dir.exists() or output_dir.is_symlink():
+                    if _atomic_swap_dirs(extract_dir, output_dir):
+                        published_extract = True
+                        # Old output_dir now lives at extract_dir and is cleaned up in finally!
+                        shutil.rmtree(extract_dir, ignore_errors=True)
+                    else:
+                        stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
+                        stale_target = stale_dir / 'prev'
+                        cand_dev_ino = _dir_identity_or_none(extract_dir) or ''
+                        cand_plist_sha = _bundle_plist_sha_or_none(extract_dir) or ''
+                        prev_dev_ino = _dir_identity_or_none(output_dir) or ''
+                        atomic_write_json(promo_state_path, {
+                            'version': expected_version,
+                            'run_id': run_id,
+                            'phase': 'displacing_prev',
+                            'output_dir': str(output_dir),
+                            'displaced_prev': str(stale_target),
+                            'prev_dev_ino': prev_dev_ino,
+                            'candidate_dir': str(extract_dir),
+                            'candidate_dev_ino': cand_dev_ino,
+                            'candidate_plist_sha256': cand_plist_sha,
+                        })
+                        os.replace(output_dir, stale_target)
+                        atomic_write_json(promo_state_path, {
+                            'version': expected_version,
+                            'run_id': run_id,
+                            'phase': 'placing_candidate',
+                            'output_dir': str(output_dir),
+                            'displaced_prev': str(stale_target),
+                            'prev_dev_ino': prev_dev_ino,
+                            'candidate_dir': str(extract_dir),
+                            'candidate_dev_ino': cand_dev_ino,
+                            'candidate_plist_sha256': cand_plist_sha,
+                        })
+                        if os.environ.get('FLUX_TEST_REMOTE_PROMOTE_SIGNAL_AFTER_FIRST_RENAME') == '1':
+                            os.kill(os.getpid(), signal.SIGTERM)
+                        os.replace(extract_dir, output_dir)
+                        published_extract = True
+                        promo_state_path.unlink(missing_ok=True)
                 else:
-                    stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
-                    stale_target = stale_dir / 'prev'
-                    atomic_write_json(promo_state_path, {
-                        'run_id': run_id,
-                        'output_dir': str(output_dir),
-                        'displaced_prev': str(stale_target),
-                    })
-                    os.replace(output_dir, stale_target)
-                    if os.environ.get('FLUX_TEST_REMOTE_PROMOTE_SIGNAL_AFTER_FIRST_RENAME') == '1':
-                        os.kill(os.getpid(), signal.SIGTERM)
                     os.replace(extract_dir, output_dir)
                     published_extract = True
-                    promo_state_path.unlink(missing_ok=True)
-            else:
-                os.replace(extract_dir, output_dir)
-                published_extract = True
         except BaseException:
             if stale_dir is not None and (stale_dir / 'prev').exists():
                 if not output_dir.exists() and not output_dir.is_symlink():

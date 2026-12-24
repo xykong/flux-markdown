@@ -229,20 +229,40 @@ try:
                 "fds = [int(x) for x in sys.argv[1].split(',') if x]\n"
                 "meta_w = int(sys.argv[2])\n"
                 "cmd = sys.argv[3:]\n"
-                "child = subprocess.Popen(cmd, start_new_session=True)\n"
-                "child_pgid = child.pid\n"
-                "try:\n"
-                "    os.write(meta_w, f'{child.pid}\\n'.encode('ascii'))\n"
-                "except OSError:\n"
-                "    pass\n"
-                "try:\n"
-                "    os.close(meta_w)\n"
-                "except OSError:\n"
-                "    pass\n"
                 "done = threading.Event()\n"
                 "stop_req = threading.Event()\n"
                 "kill_lock = threading.Lock()\n"
                 "wake_r, wake_w = os.pipe()\n"
+                "# B25-40: Install watcher HUP/INT/TERM latch BEFORE spawning the worker in its own\n"
+                "# session so an early signal can NEVER kill the watcher before it kills its worker!\n"
+                "def _on_term(_signum, _frame):\n"
+                "    stop_req.set()\n"
+                "    try: os.write(wake_w, b'1')\n"
+                "    except OSError: pass\n"
+                "try: signal.signal(signal.SIGTERM, _on_term)\n"
+                "except (ValueError, OSError): pass\n"
+                "try: signal.signal(signal.SIGINT, _on_term)\n"
+                "except (ValueError, OSError): pass\n"
+                "try: signal.signal(signal.SIGHUP, _on_term)\n"
+                "except (ValueError, OSError): pass\n"
+                "# Check lifetime pipes and stop flag before spawning worker.\n"
+                "if stop_req.is_set():\n"
+                "    try: os.close(meta_w)\n"
+                "    except OSError: pass\n"
+                "    sys.exit(143)\n"
+                "try:\n"
+                "    _r0, _, _ = select.select(fds, [], [], 0)\n"
+                "    for _fd0 in _r0:\n"
+                "        if os.read(_fd0, 1) == b'':\n"
+                "            try: os.close(meta_w)\n"
+                "            except OSError: pass\n"
+                "            sys.exit(143)\n"
+                "except OSError:\n"
+                "    try: os.close(meta_w)\n"
+                "    except OSError: pass\n"
+                "    sys.exit(143)\n"
+                "child = subprocess.Popen(cmd, start_new_session=True)\n"
+                "child_pgid = child.pid\n"
                 "def _grp_alive():\n"
                 "    try:\n"
                 "        os.killpg(child_pgid, 0)\n"
@@ -272,11 +292,29 @@ try:
                 "            try: child.wait(timeout=0.5)\n"
                 "            except Exception: pass\n"
                 "        return child.poll() is not None and not _grp_alive()\n"
-                "def _on_term(_signum, _frame):\n"
-                "    stop_req.set()\n"
-                "    try: os.write(wake_w, b'1')\n"
+                "_b_ready = os.environ.get('FLUX_TEST_WATCHER_BARRIER_READY_FILE', '').strip()\n"
+                "_b_rel = os.environ.get('FLUX_TEST_WATCHER_BARRIER_RELEASE_FILE', '').strip()\n"
+                "if _b_ready:\n"
+                "    try:\n"
+                "        with open(_b_ready, 'w', encoding='utf-8') as _bf: _bf.write(f'{child.pid}\\n')\n"
                 "    except OSError: pass\n"
-                "signal.signal(signal.SIGTERM, _on_term)\n"
+                "if _b_rel:\n"
+                "    _bdl = time.monotonic() + 5.0\n"
+                "    while time.monotonic() < _bdl and not os.path.exists(_b_rel) and not stop_req.is_set():\n"
+                "        time.sleep(0.02)\n"
+                "if stop_req.is_set():\n"
+                "    try: os.close(meta_w)\n"
+                "    except OSError: pass\n"
+                "    ok = _kill_worker_group()\n"
+                "    sys.exit(143 if ok else 125)\n"
+                "try:\n"
+                "    os.write(meta_w, f'{child.pid}\\n'.encode('ascii'))\n"
+                "except OSError:\n"
+                "    pass\n"
+                "try:\n"
+                "    os.close(meta_w)\n"
+                "except OSError:\n"
+                "    pass\n"
                 "def _watch():\n"
                 "    sel_fds = fds + [wake_r]\n"
                 "    while not done.is_set():\n"
@@ -332,10 +370,12 @@ try:
                 sys.argv[1], 'flux-renderer://bundle/index.html', str(bundle), str(workload),
                 str(root / 'Tests/fixtures/issues/64/markdown-preview-test.md'), str(max_probe_seconds),
             ]
+            # B25-40: Keep signal deferral active across BOTH subprocess.Popen AND the bounded
+            # worker-PID handshake so cleanup always knows worker_pgid (or lets the TERM-armed
+            # watcher cleanly quiesce its worker before exiting)!
+            handshake_ok = False
             in_launch_critical_section = True
             try:
-                # B16-15, B20-18, B22-65 & B23-46: Launch probe under its out-of-group death-watched
-                # trampoline AND publish probe-launch.json IMMEDIATELY before process_lstart!
                 p = subprocess.Popen(
                     probe_cmd,
                     stdout=stdout, stderr=stderr, env=env,
@@ -354,6 +394,56 @@ try:
                     'probeStartedAt': '',
                     'workerStartedAt': '',
                 })
+                for _fd in (monitor_life_r, meta_w):
+                    try:
+                        os.close(_fd)
+                    except OSError:
+                        pass
+                try:
+                    import select as _meta_sel
+                    meta_buf = b''
+                    meta_dl = min(monitor_deadline, time.monotonic() + 2.0)
+                    while time.monotonic() < meta_dl and b'\n' not in meta_buf:
+                        if deferred_signal is not None:
+                            break
+                        rem = max(0.01, meta_dl - time.monotonic())
+                        try:
+                            r_m, _, _ = _meta_sel.select([meta_r], [], [], min(0.05, rem))
+                        except InterruptedError:
+                            if deferred_signal is not None:
+                                break
+                            continue
+                        if not r_m:
+                            if p.poll() is not None:
+                                break
+                            continue
+                        chunk = os.read(meta_r, 64)
+                        if not chunk:
+                            break
+                        meta_buf += chunk
+                    meta_txt = meta_buf.decode('ascii', errors='replace').strip().splitlines()
+                    if meta_txt and meta_txt[0].strip().isdigit():
+                        worker_pid = int(meta_txt[0].strip())
+                        worker_pgid = worker_pid
+                        handshake_ok = True
+                        write_json_atomic(out / 'probe-launch.json', {
+                            'runId': run_id,
+                            'monitorPid': os.getpid(),
+                            'probePid': p.pid,
+                            'probePgid': probe_pgid,
+                            'workerPid': worker_pid,
+                            'workerPgid': worker_pgid,
+                            'probeExecutable': probe_exec,
+                            'probeStartedAt': '',
+                            'workerStartedAt': '',
+                        })
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        os.close(meta_r)
+                    except OSError:
+                        pass
             finally:
                 in_launch_critical_section = False
                 for _fd in (monitor_life_r, meta_w):
@@ -361,34 +451,12 @@ try:
                         os.close(_fd)
                     except OSError:
                         pass
-            try:
-                import select as _meta_sel
-                meta_buf = b''
-                meta_dl = min(monitor_deadline, time.monotonic() + 2.0)
-                while time.monotonic() < meta_dl and b'\n' not in meta_buf:
-                    rem = max(0.01, meta_dl - time.monotonic())
-                    r_m, _, _ = _meta_sel.select([meta_r], [], [], min(0.05, rem))
-                    if not r_m:
-                        if p.poll() is not None:
-                            break
-                        continue
-                    chunk = os.read(meta_r, 64)
-                    if not chunk:
-                        break
-                    meta_buf += chunk
-                meta_txt = meta_buf.decode('ascii', errors='replace').strip().splitlines()
-                if meta_txt and meta_txt[0].strip().isdigit():
-                    worker_pid = int(meta_txt[0].strip())
-                    worker_pgid = worker_pid
-            except OSError:
-                pass
-            finally:
-                try:
-                    os.close(meta_r)
-                except OSError:
-                    pass
             if deferred_signal is not None:
                 raise SystemExit(128 + deferred_signal)
+            if not handshake_ok and p.poll() is None:
+                raise RuntimeError(
+                    'Worker PID ownership handshake did not complete within deadline; terminating watcher and reporting unresolved ownership'
+                )
             remaining = monitor_deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
