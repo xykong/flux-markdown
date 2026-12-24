@@ -940,11 +940,11 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
         # B24-37: CHTML rejects empty fontStatus & unused-only loaded faces, accepts used+loaded!
         cmp_mod = _load_py_module(ROOT / 'scripts/research/issue64-math/compare.py', 'cmp_b24')
         with self.assertRaises(SystemExit):
-            cmp_mod._verify_font_status([], 'chtml', 'empty')
+            cmp_mod._verify_font_status([], 'chtml', 'empty', used_font_families=['MJXZERO'])
         with self.assertRaises(SystemExit):
-            cmp_mod._verify_font_status([{'family': 'MJXZERO', 'status': 'loaded', 'used': False}], 'chtml', 'unused')
-        cmp_mod._verify_font_status([{'family': 'MJXZERO', 'status': 'loaded', 'used': True}], 'chtml', 'ok')
-        cmp_mod._verify_font_status([], 'svg', 'svg-empty-allowed')
+            cmp_mod._verify_font_status([{'family': 'MJXZERO', 'status': 'loaded', 'used': False}], 'chtml', 'unused', used_font_families=['MJXZERO'])
+        cmp_mod._verify_font_status([{'family': 'MJXZERO', 'status': 'loaded', 'used': True}], 'chtml', 'ok', used_font_families=['MJXZERO'])
+        cmp_mod._verify_font_status([], 'svg', 'svg-empty-allowed', used_font_families=[])
 
         # B24-39: TeX oracle requires {num}{page} groups and rejects stray text!
         ora_mod = _load_py_module(ROOT / 'scripts/research/issue64-math/verify-oracle.py', 'ora_b24')

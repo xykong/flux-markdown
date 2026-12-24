@@ -756,8 +756,11 @@ final class Round8HostAppTests: XCTestCase {
         let enabledPK = RegistrationCommandResult(status: 0, output: "+    \(QuickLookRegistration.identifier)(1.0)\t\(appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex").path)\n")
 
         // 1. Post-registration nil lookup -> editor-preservation-unconfirmed warning!
+        // Use a dedicated ledger URL so H28-12's retained unconfirmed-editor baseline
+        // does not bleed into the independent split-role and cache-reset scenarios below.
         var currentMap: [String: String] = ["net.daringfireball.markdown": "com.example.editorA"]
         var orderSnap = QuickLookRegistration.OrderPreferencesSnapshot(displayOrder: .absent, userHasOrdered: .absent)
+        let nilLedger = iso.rootDirectory.appendingPathComponent("h8-12-nil-ledger.json")
         let nilResult = QuickLookRegistration.repair(
             appURL: appURL,
             captureEditors: { currentMap },
@@ -771,7 +774,8 @@ final class Round8HostAppTests: XCTestCase {
                     if args[2] == "userHasOrdered" { orderSnap.userHasOrdered = .valid(args[4] == "true") }
                 }
                 return ok
-            }
+            },
+            ledgerURL: nilLedger
         )
         XCTAssertTrue(nilResult.succeeded)
         XCTAssertEqual(nilResult.editorVerificationStatus, .unconfirmed)

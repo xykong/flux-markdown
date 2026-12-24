@@ -784,7 +784,7 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
             for script_name in ('scripts/diagnose-quicklook-session.sh', 'scripts/diagnose-update.sh', 'scripts/verify_truncation.sh'):
                 src = (ROOT / script_name).read_text(encoding='utf-8')
                 self.assertIn('$ps_status == 0', src, f'B22-41: {script_name} must require ps exit 0 for zombie Z')
-                self.assertIn(r'/\AZ[A-Za-z+<Ls]*\z/', src, f'B22-41: {script_name} must validate strict ps stat token')
+                self.assertIn(r'/\A[ \t]*(Z[+<NLWsEXAV>]{0,12})[ \t]*\r?\n?\z/', src, f'B22-41/B28-29: {script_name} must validate strict ps stat token')
 
             # 2. B22-42 & B22-43: Quick Look summarizer rejects conflicting terminal events regardless of arrival order
             #    AND rejects streamExit != 0 / streamQuiesced=no, while accepting duplicate identical rendered events!
@@ -853,16 +853,17 @@ class Round22ScriptsHardeningTests(unittest.TestCase):
             info_f = tmp / 'srv48.json'
             pid_f = tmp / 'srv48.pid'
             handoff_f = tmp / 'srv48.handoff'
+            handoff_ack_f = tmp / 'srv48.handoff.ack'
             # Spawn a disposable parent process that spawns the server, waits for server.json, then exits on signal!
             parent_py = tmp / 'parent48.py'
             parent_py.write_text(
                 'import os, subprocess, sys, time\n'
-                'p = subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], str(os.getpid()), sys.argv[5], "/bin/ps"])\n'
+                'p = subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], str(os.getpid()), sys.argv[5], sys.argv[6], "/bin/ps"])\n'
                 'time.sleep(30)\n',
                 encoding='utf-8',
             )
             parent_proc = subprocess.Popen(
-                [sys.executable, str(parent_py), m_srv.group(1), str(srv_dir), str(info_f), str(pid_f), str(handoff_f)],
+                [sys.executable, str(parent_py), m_srv.group(1), str(srv_dir), str(info_f), str(pid_f), str(handoff_f), str(handoff_ack_f)],
                 env=clean_git_env(FLUX_LOCAL_UPDATE_REQ_TIMEOUT='5.0', FLUX_LOCAL_UPDATE_SHUTDOWN_GRACE='0.5'),
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -1168,8 +1169,8 @@ makeFixture(path: out + "/outlined-dark.pdf", bg: (0.12, 0.12, 0.12), fg: (1, 1,
                 'theme': 'system',
                 'startupMs': 10.0,
                 'firstMs': 5.0,
-                'sample': {'assistiveCount': 13, 'mathCount': 13, 'errors': 1, 'fontStatus': [{'family': 'NewCM', 'status': 'loaded'}]},
-                'measurements': {sz: {'samplesMs': [1.0] * 30, 'domBytes': 1000, 'fontStatus': [{'family': 'NewCM', 'status': 'loaded', 'used': True}]} for sz in ('13', '100', '1000')},
+                'sample': {'assistiveCount': 13, 'mathCount': 13, 'errors': 1, 'fontStatus': [{'family': 'NewCM', 'status': 'loaded'}], 'usedFontFamilies': ['NewCM']},
+                'measurements': {sz: {'samplesMs': [1.0] * 30, 'domBytes': 1000, 'fontStatus': [{'family': 'NewCM', 'status': 'loaded', 'used': True}], 'usedFontFamilies': ['NewCM']} for sz in ('13', '100', '1000')},
             }
             cmp_mod.verify_sample_payload(base_payload, 'svg', 'ok', require_warm=True)
             for label, bad in (

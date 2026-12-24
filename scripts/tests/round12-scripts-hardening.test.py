@@ -753,20 +753,23 @@ assert.ok(ext.notesMarkdown.includes('line1\n\n\nline2'), 'Interior blank lines 
                 'executableSha256': 'B' * 64,
                 'candidateCommit': 'A' * 40,
             }), encoding='utf-8')
+            prov_bytes = prov_file.read_bytes()
+            frozen_prov_meta = tmp / 'frozen-provenance.json'
+            frozen_prov_meta.write_text(json.dumps([{
+                'source': 'env',
+                'originalPath': str(prov_file.resolve()),
+                'originalName': prov_file.name,
+                'presentAtFreeze': True,
+                'frozenCopyPath': str(prov_file),
+                'sha256': hashlib.sha256(prov_bytes).hexdigest(),
+            }]), encoding='utf-8')
             ns_prod = {
                 'Path': Path, 'json': json, 'os': os, 're': re, 'hashlib': hashlib,
                 'app': tmp / 'Dummy.app',
                 'executable_sha': 'b' * 64,
+                'frozen_prov_meta': frozen_prov_meta,
             }
-            old_env_prov = os.environ.get('FLUX_CANDIDATE_PROVENANCE_JSON')
-            os.environ['FLUX_CANDIDATE_PROVENANCE_JSON'] = str(prov_file)
-            try:
-                exec(m_prod.group(0), ns_prod)
-            finally:
-                if old_env_prov is None:
-                    os.environ.pop('FLUX_CANDIDATE_PROVENANCE_JSON', None)
-                else:
-                    os.environ['FLUX_CANDIDATE_PROVENANCE_JSON'] = old_env_prov
+            exec(m_prod.group(0), ns_prod)
 
             ev = {
                 'candidateCommit': ns_prod['candidate_commit'],

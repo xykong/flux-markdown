@@ -633,7 +633,7 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
             # Also verify main.swift uses off-main-queue DispatchSource timer!
             main_swift = (ROOT / 'scripts/research/issue64-math/main.swift').read_text(encoding='utf-8')
             self.assertIn('DispatchQueue.global', main_swift)
-            self.assertIn('Darwin._exit(2)', main_swift)
+            self.assertIn('Darwin._exit(124)', main_swift)
 
         # B23-39: test-renderer-webkit.sh rejects forced cleanup & late completion!
         wk_txt = (ROOT / 'scripts/test-renderer-webkit.sh').read_text(encoding='utf-8')
@@ -786,6 +786,7 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
                     {'family': 'MJXTEX', 'status': 'loaded', 'used': True},
                     {'family': 'MJXUNUSED', 'status': 'unloaded', 'used': False},
                 ],
+                'usedFontFamilies': ['MJXTEX'],
             },
             'measurements': {
                 sz: {
@@ -795,6 +796,7 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
                         {'family': 'MJXTEX', 'status': 'loaded', 'used': True},
                         {'family': 'MJXUNUSED', 'status': 'unloaded', 'used': False},
                     ],
+                    'usedFontFamilies': ['MJXTEX'],
                 }
                 for sz in ('13', '100', '1000')
             },

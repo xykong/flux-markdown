@@ -638,7 +638,8 @@ global.window = {
         m = re.search(
             r"python3 - \"\$ISSUE64_EXPORT\" \"\$FROZEN_APP\" \"\$ISSUE64_INVALID_EXIT\" \"\$ISSUE64_INVALID_REASON\" \\\n"
             r"    \"\$INITIAL_EXE_SHA\" \"\$INITIAL_INDEX_SHA\" \"\$FROZEN_FIXTURE\" \"\$INITIAL_FIXTURE_SHA\" \\\n"
-            r"    \"\$START_RUNNER_COMMIT\" \"\$START_RUNNER_STATUS_SHA\" \"\$START_RUNNER_DIRTY\" \"\$FROZEN_INSPECTOR\" \"\$INITIAL_INSPECTOR_SHA\"(?: \"\$FROZEN_RENDERER_ROOT\")? <<'PY'\n(.*?)\nPY",
+            r"    \"\$START_RUNNER_COMMIT\" \"\$START_RUNNER_STATUS_SHA\" \"\$START_RUNNER_DIRTY\" \"\$FROZEN_INSPECTOR\" \"\$INITIAL_INSPECTOR_SHA\"(?: \\\n"
+            r"    \"\$FROZEN_RENDERER_ROOT\" \"\$FROZEN_PROVENANCE_META\" \"\$FROZEN_ASSET_CLOSURE_OUT\" \"\$FROZEN_ASSET_CLOSURE_SHA\"| \"\$FROZEN_RENDERER_ROOT\")? <<'PY'\n(.*?)\nPY",
             script_text,
             re.S,
         )
@@ -687,17 +688,40 @@ global.window = {
                         'pages': 2,
                         'internalLinks': [{'sourcePage': 2, 'destinationPage': 2, 'destinationVerified': True}],
                     }), encoding='utf-8')
-                (out / 'asset-closure.json').write_text('{}', encoding='utf-8')
+                ac_payload = json.dumps({
+                    'mode': 'host',
+                    'entryScript': 'assets/index.js',
+                    'modules': [f'assets/m{i}.js' for i in range(45)],
+                    'licenses': {'katex': 'MIT'},
+                }).encode('utf-8')
+                (out / 'asset-closure.json').write_bytes(ac_payload)
+                frozen_ac_path = tmp / f'frozen-ac-{label}.json'
+                frozen_ac_path.write_bytes(ac_payload)
+                frozen_ac_sha = hashlib.sha256(ac_payload).hexdigest()
+                frozen_prov_meta = tmp / f'frozen-prov-{label}.json'
                 if with_prov:
-                    Path(str(app) + '.provenance.json').write_text(json.dumps({
+                    prov_path = Path(str(app) + '.provenance.json')
+                    prov_bytes = json.dumps({
                         'commit': '1' * 40,
                         'executableSha256': exe_sha,
-                    }), encoding='utf-8')
+                    }).encode('utf-8')
+                    prov_path.write_bytes(prov_bytes)
+                    frozen_prov_meta.write_text(json.dumps([{
+                        'source': 'adjacent',
+                        'originalPath': str(prov_path.resolve()),
+                        'originalName': prov_path.name,
+                        'presentAtFreeze': True,
+                        'frozenCopyPath': str(prov_path),
+                        'sha256': hashlib.sha256(prov_bytes).hexdigest(),
+                    }]), encoding='utf-8')
+                else:
+                    frozen_prov_meta.write_text('[]', encoding='utf-8')
                 subprocess.run(
                     [
                         sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export',
                         exe_sha, index_sha, str(fixture_p), fixture_sha,
                         runner_commit, runner_status_sha, runner_dirty, str(inspector_p), inspector_sha,
+                        str(app / 'Contents/Resources/dist'), str(frozen_prov_meta), str(frozen_ac_path), frozen_ac_sha,
                     ],
                     input=m.group(1), cwd=fake_repo, env=git_env, text=True, check=True,
                 )
@@ -715,6 +739,7 @@ global.window = {
                             sys.executable, '-', str(out), str(app), '1', 'mathematics-blocker-prepare-export',
                             '0' * 64, index_sha, str(fixture_p), fixture_sha,
                             runner_commit, runner_status_sha, runner_dirty, str(inspector_p), inspector_sha,
+                            str(app / 'Contents/Resources/dist'), str(frozen_prov_meta), str(frozen_ac_path), frozen_ac_sha,
                         ],
                         input=m.group(1), cwd=fake_repo, env=git_env, capture_output=True, text=True,
                     )
@@ -877,6 +902,7 @@ let now = 0;
 let step = 0;
 global.performance = { now: () => now };
 global.innerHeight = 800;
+global.innerWidth = 1280;
 global.setTimeout = (fn, ms) => { now += (ms || 0); fn(); return 0; };
 global.getComputedStyle = () => ({ display: 'none' });
 let clicked = false;
@@ -894,13 +920,13 @@ const formula = {
   closest: (sel) => sel === '.flux-math-source' ? formula : (sel === 'mjx-container' ? formula : null),
   contains: (el) => el === target || el === formula,
   getBoundingClientRect: () => {
-    if (!clicked) return { top: 1500, bottom: 1540, width: 200, height: 40 };
+    if (!clicked) return { top: 1500, bottom: 1540, left: 40, right: 240, width: 200, height: 40 };
     step++;
-    if (mode === 'never-settles') return { top: 100 + step, bottom: 140 + step, width: 200, height: 40 };
-    if (mode === 'zero-width') return { top: 120, bottom: 160, width: 0, height: 40 };
+    if (mode === 'never-settles') return { top: 100 + step, bottom: 140 + step, left: 40, right: 240, width: 200, height: 40 };
+    if (mode === 'zero-width') return { top: 120, bottom: 160, left: 40, right: 40, width: 0, height: 40 };
     // settles just before deadline
     const top = step < 20 ? 100 + step * 5 : 220;
-    return { top, bottom: top + 40, width: 200, height: 40 };
+    return { top, bottom: top + 40, left: 40, right: 240, width: 200, height: 40 };
   },
 };
 target.closest = (sel) => sel === 'mjx-container' ? formula : null;

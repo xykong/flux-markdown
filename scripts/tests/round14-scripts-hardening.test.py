@@ -1204,7 +1204,12 @@ console.log('OK_B14_07_08');
             shutil.copy2(ROOT / 'scripts/test-issue64-product-export.sh', repo / 'scripts/test-issue64-product-export.sh')
             (repo / 'scripts/test-issue64-product-export.sh').chmod(0o755)
             (repo / 'scripts/issue64/asset-closure.py').write_text(
-                '#!/usr/bin/env python3\nimport json; print(json.dumps({"ok": True}))\n', encoding='utf-8'
+                '#!/usr/bin/env python3\n'
+                'import json\n'
+                'print(json.dumps({"mode": "host", "entryScript": "assets/index.js", '
+                '"modules": [f"assets/mod-{i}.js" for i in range(45)], '
+                '"licenses": {"katex": "MIT"}}))\n',
+                encoding='utf-8',
             )
             (repo / 'scripts/issue64/inspect-product-pdf.swift').write_text('// inspector v1\n', encoding='utf-8')
             (repo / 'docs/research/issue64').mkdir(parents=True)
