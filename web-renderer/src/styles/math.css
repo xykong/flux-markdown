@@ -10,6 +10,11 @@ div.flux-math-source {
     overflow-y: hidden;
     text-align: center;
 }
+/* Preserve literal multiline math fence formatting and indentation when typesetting is disabled or unavailable (W28-14). */
+div.flux-math-source:not(.flux-math) {
+    white-space: pre-wrap;
+    text-align: left;
+}
 .flux-math mjx-container {
     direction: ltr;
     color: inherit;

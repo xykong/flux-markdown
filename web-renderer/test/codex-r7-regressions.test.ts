@@ -585,7 +585,7 @@ describe('Round 7 Codex Web Renderer Regressions (W7-01..W7-22)', () => {
             followFile: false,
         });
         const preview = document.getElementById('markdown-preview')!;
-        const codeText = preview.querySelector('code')!.firstChild!;
+        const codeText = preview.querySelector('code .code-line')?.firstChild ?? preview.querySelector('code')!.firstChild!;
         const range = document.createRange();
         range.setStart(codeText, 0);
         range.setEnd(codeText, 5);

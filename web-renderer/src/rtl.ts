@@ -365,10 +365,11 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
  */
 export function extractVisibleProseFromElement(root: Element): string {
     const parts: string[] = [];
-    // Exclude generated diagram and Typst hosts ONLY when registered in diagram-source-store or
-    // marked renderer-owned so raw author `<div class="mermaid|vega-diagram|graphviz-diagram|typst-math-block">`
-    // prose matches `extractVisibleProseFromTokens` across Follow appends (W25-15, W26-11).
-    const skipSelector = 'pre, code, script, style, noscript, template, svg, math, .flux-math, .flux-math-source, .yaml-frontmatter, .front-matter-card, .markdown-alert-title, .diagram-tools, .mermaid-tools, .block-copy-tools, .selection-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, [data-flux-owned]';
+    // Exclude generated diagram/Typst hosts and generated GitHub alert titles ONLY when
+    // registered in renderer-owned WeakSets so authored `<div class="markdown-alert-title">`
+    // or `<div class="mermaid|vega-diagram|graphviz-diagram|typst-math-block">` prose matches
+    // `extractVisibleProseFromTokens` across Follow appends (W25-15, W26-11, W28-11).
+    const skipSelector = 'pre, code, script, style, noscript, template, svg, math, .flux-math, .flux-math-source, .yaml-frontmatter, .front-matter-card, .diagram-tools, .mermaid-tools, .block-copy-tools, .selection-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, [data-flux-owned]';
     const isExcludedAncestor = (el: Element | null): boolean => {
         let cur: Element | null = el;
         while (cur && cur !== root) {
@@ -376,6 +377,7 @@ export function extractVisibleProseFromElement(root: Element): string {
                 cur.matches(skipSelector) ||
                 originalDiagramSource(cur) !== undefined ||
                 isRendererOwned(cur, 'typst-placeholder') ||
+                isRendererOwned(cur, 'alert-title') ||
                 isAuthorDisplayOrAttrHidden(cur) ||
                 isRendererOwned(cur, 'ui-control') ||
                 isRendererOwned(cur, 'blockquote-placeholder') ||

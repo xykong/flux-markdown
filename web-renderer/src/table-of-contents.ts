@@ -20,6 +20,7 @@ export class TableOfContents {
     private frame: number | null = null;
     private anchor: ReadingAnchor | null = null;
     private disposed = false;
+    private linkNavigator: ((targetId: string, finishJump: (target: HTMLElement) => void) => void) | null = null;
     private readonly resizeHandler = () => this.updateLayout(true);
     private readonly scrollHandler = () => {
         if (this.frame !== null) return;
@@ -106,6 +107,10 @@ export class TableOfContents {
 
     isMounted(): boolean { return this.container.isConnected && this.button.isConnected; }
 
+    public setLinkNavigator(navigator: ((targetId: string, finishJump: (target: HTMLElement) => void) => void) | null): void {
+        this.linkNavigator = navigator;
+    }
+
     public render(headings: HeadingNode[]): void {
         this.hasHeadings = headings.length > 0;
         const labels = readingLabels();
@@ -138,9 +143,19 @@ export class TableOfContents {
             const link = (event.target as Element | null)?.closest?.<HTMLAnchorElement>('a.toc-link');
             if (!link || link.dataset.target === undefined) return;
             event.preventDefault();
+            const targetId = link.dataset.target;
+            const finishJump = (target: HTMLElement): void => {
+                // Only close the narrow overlay and update aria-current when the jump succeeds (W9-15).
+                if (!jumpToReadingTarget(target)) return;
+                if (!this.wide) this.closeOverlay(document.documentElement.dataset.context === 'app');
+                this.setActiveItem(target.id);
+            };
+            if (this.linkNavigator) {
+                this.linkNavigator(targetId, finishJump);
+                return;
+            }
             const preview = shellElementById('markdown-preview');
             let target: HTMLElement | null = null;
-            const targetId = link.dataset.target;
             if (targetId) {
                 // Resolve TOC links against heading elements first so diagram SVG IDs can never
                 // shadow a heading target (W14-04).
@@ -156,10 +171,7 @@ export class TableOfContents {
             }
             if (!target) target = findElementByAnchor(targetId);
             if (!target) return;
-            // Only close the narrow overlay and update aria-current when the jump succeeds (W9-15).
-            if (!jumpToReadingTarget(target)) return;
-            if (!this.wide) this.closeOverlay(document.documentElement.dataset.context === 'app');
-            this.setActiveItem(target.id);
+            finishJump(target);
         });
         for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
             nav.addEventListener(event, () => { this.userScrollUntil = Date.now() + 2000; }, { passive: true });

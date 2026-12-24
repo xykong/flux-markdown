@@ -103,8 +103,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         unmatchedBacktickLengths: Set<number>;
         mathSpans: Map<number, number>;
     }
+    interface SilentOpaqueSpanStore {
+        src: string;
+        spans: Map<number, number>;
+    }
     const committedLinkDepthByInline = new WeakMap<object, LinkDepthTracker>();
     const silentLinkDepthByInline = new WeakMap<object, SilentLinkDepthTracker>();
+    const silentOpaqueSpansByInline = new WeakMap<object, SilentOpaqueSpanStore>();
 
     function getCommittedTracker(state: { src: string; posMax: number }): LinkDepthTracker {
         let tracker = committedLinkDepthByInline.get(state);
@@ -140,12 +145,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         unmatchedBacktickLengths: Set<number>,
         mathSpans: Map<number, number>,
         extraMathSpans: Map<number, number> | null,
+        silentOpaqueSpans: Map<number, number> | null,
         writeDepth: (index: number, depth: number) => void
     ): { pos: number; depth: number } {
         let p = startPos;
         let depth = startDepth;
         while (p < boundedTarget) {
-            const skippedMathEnd = mathSpans.get(p) ?? extraMathSpans?.get(p);
+            const skippedMathEnd = mathSpans.get(p) ?? extraMathSpans?.get(p) ?? silentOpaqueSpans?.get(p);
             if (skippedMathEnd !== undefined && skippedMathEnd > p && skippedMathEnd <= limit) {
                 const stop = Math.min(skippedMathEnd, boundedTarget);
                 for (let k = p; k < stop; k++) writeDepth(k, depth);
@@ -212,6 +218,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 committed.unmatchedBacktickLengths,
                 committed.mathSpans,
                 null,
+                null,
                 (idx, d) => { committed.depths[idx] = d; }
             );
             committed.pos = res.pos;
@@ -247,6 +254,10 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         }
         const cached = spec.depths.get(boundedTarget);
         if (cached !== undefined) return cached;
+        const silentOpaqueStore = silentOpaqueSpansByInline.get(state);
+        const activeSilentOpaqueSpans = (silentOpaqueStore && silentOpaqueStore.src === state.src)
+            ? silentOpaqueStore.spans
+            : null;
         const res = advanceDepthScan(
             spec.src,
             spec.limit,
@@ -256,11 +267,46 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             spec.unmatchedBacktickLengths,
             committed.mathSpans,
             spec.mathSpans,
+            activeSilentOpaqueSpans,
             (idx, d) => { spec!.depths.set(idx, d); }
         );
         spec.pos = res.pos;
         spec.depth = res.depth;
         return spec.depths.get(boundedTarget) ?? spec.depth;
+    }
+
+    /** Records an opaque inline HTML or autolink span so brackets inside it never affect link depth (W28-02). */
+    function recordConsumedOpaqueSpan(
+        state: { src: string; posMax: number },
+        spanStart: number,
+        spanEnd: number,
+        silent: boolean
+    ): void {
+        if (spanEnd <= spanStart) return;
+        const boundedEnd = Math.min(spanEnd, state.posMax);
+        if (!silent) {
+            const committed = getCommittedTracker(state);
+            committed.mathSpans.set(spanStart, boundedEnd);
+            if (committed.pos > spanStart) {
+                committed.depths.length = Math.min(committed.depths.length, spanStart + 1);
+                committed.pos = spanStart;
+                committed.depth = committed.depths[spanStart] ?? 0;
+            }
+            return;
+        }
+        let store = silentOpaqueSpansByInline.get(state);
+        if (!store || store.src !== state.src) {
+            store = { src: state.src, spans: new Map<number, number>() };
+            silentOpaqueSpansByInline.set(state, store);
+        }
+        const prev = store.spans.get(spanStart);
+        if (prev !== boundedEnd) {
+            store.spans.set(spanStart, boundedEnd);
+            const spec = silentLinkDepthByInline.get(state);
+            if (spec && spec.pos > spanStart) {
+                silentLinkDepthByInline.delete(state);
+            }
+        }
     }
 
     /** Advances link-bracket depth past a matched math span without altering outer depth (W22-02). */
@@ -865,9 +911,9 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 // an unclosed `\[unclosed` / `$$unclosed` cannot swallow headings and a later `\[x\]` / `$$x$$` (W9-03).
                 if (startsNewIndependentOpener(candidate)) return false;
                 const atBlockIndent = state.sCount[last] - state.blkIndent < 4;
-                // Recognize an ATX heading at block indentation both after a blank line AND when
-                // interrupting a blank-separated paragraph (CommonMark §4.2 — W27-06).
-                if ((sawBlankLine || inBlankSeparatedParagraph) && atBlockIndent && /^#{1,6}(?:[ \t]|$)/.test(candidate)) {
+                // Recognize an ATX heading at block indentation whether or not a blank line preceded it
+                // (CommonMark §4.2 allows ATX headings to interrupt paragraphs — W27-06, W28-01).
+                if (atBlockIndent && /^#{1,6}(?:[ \t]|$)/.test(candidate)) {
                     crossedMarkdownHeading = true;
                 } else if (sawBlankLine && atBlockIndent && (/^>(?:[ \t]|$)/.test(candidate) || /^(?:[-+*]|\d{1,9}[.)])[ \t]+\S/.test(candidate))) {
                     // Track independent blank-separated blockquotes and lists (W22-15).
@@ -939,13 +985,14 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         return true;
     }, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
 
-    // Wrap markdown-it-footnote's `footnote_inline` rule when installed so we record the exact
-    // token-emission start line offset relative to the enclosing inline source, avoiding fragile
-    // raw substring searches that can match earlier literal code spans (W16-07).
+    // Wrap markdown-it-footnote's `footnote_inline` rule AND markdown-it's `html_inline` / `autolink`
+    // rules so we record exact footnote line offsets (W16-07, W27-07) and exact opaque inline HTML /
+    // autolink spans so brackets inside HTML comments/tags never poison math label depth (W28-02).
     const inlineRules = (md.inline.ruler as unknown as {
         __rules__?: Array<{ name: string; fn: (state: any, silent: boolean) => boolean }>;
     }).__rules__;
     if (Array.isArray(inlineRules)) {
+        let wrappedAnyRule = false;
         const fnRule = inlineRules.find(r => r.name === 'footnote_inline');
         if (fnRule && !(fnRule.fn as unknown as { __fluxWrapped?: boolean }).__fluxWrapped) {
             const origFn = fnRule.fn;
@@ -974,7 +1021,27 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             };
             (wrappedFn as unknown as { __fluxWrapped?: boolean }).__fluxWrapped = true;
             fnRule.fn = wrappedFn;
-            // Clear cached rule chain so markdown-it picks up the wrapped rule immediately.
+            wrappedAnyRule = true;
+        }
+        for (const opaqueName of ['html_inline', 'autolink'] as const) {
+            const rule = inlineRules.find(r => r.name === opaqueName);
+            if (rule && !(rule.fn as unknown as { __fluxOpaqueWrapped?: boolean }).__fluxOpaqueWrapped) {
+                const origOpaque = rule.fn;
+                const wrappedOpaque = function (state: any, silent: boolean): boolean {
+                    const startPos = state.pos as number;
+                    const ok = origOpaque(state, silent);
+                    if (ok && state.pos > startPos) {
+                        recordConsumedOpaqueSpan(state, startPos, state.pos as number, silent);
+                    }
+                    return ok;
+                };
+                (wrappedOpaque as unknown as { __fluxOpaqueWrapped?: boolean }).__fluxOpaqueWrapped = true;
+                rule.fn = wrappedOpaque;
+                wrappedAnyRule = true;
+            }
+        }
+        if (wrappedAnyRule) {
+            // Clear cached rule chain so markdown-it picks up the wrapped rules immediately.
             (md.inline.ruler as unknown as { __cache__?: unknown }).__cache__ = null;
         }
     }

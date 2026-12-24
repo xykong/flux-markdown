@@ -247,11 +247,17 @@ export function restoreReadingState(
     // before falling back to the reassigned ID (W26-08).
     const byID = state.id ? (findElementByExactId(state.id) ?? findElementByAnchor(state.id)) : null;
     let target: HTMLElement | undefined = byID && root?.contains(byID) ? byID : undefined;
+    // Include Source View heading rows (`div.source-diff-line` with heading ID/slug) in same-view
+    // reassigned-ID slug-family collision matching alongside Preview `H1`-`H6` headings (W28-03).
+    const isHeadingCandidate = (el: HTMLElement): boolean =>
+        currentMode === 'source'
+            ? (el.classList.contains('source-diff-line') && Boolean(el.getAttribute('id')?.trim() || el.getAttribute('data-heading-slug')?.trim()))
+            : /^H[1-6]$/.test(el.tagName);
     if (
         sameView
         && target
         && state.hash
-        && /^H[1-6]$/.test(target.tagName)
+        && isHeadingCandidate(target)
         && fingerprint(target) !== state.hash
     ) {
         // W27-04: Preserve unsuffixed numbered slugs (e.g. `# Chapter 1` -> `chapter-1`, shifted to
@@ -289,7 +295,7 @@ export function restoreReadingState(
             let bestFamilyDistance = Number.POSITIVE_INFINITY;
             for (let i = 0; i < list.length; i++) {
                 const el = list[i];
-                if (!/^H[1-6]$/.test(el.tagName)) continue;
+                if (!isHeadingCandidate(el)) continue;
                 if (!sameSlugFamily(el)) continue;
                 if (fingerprint(el) !== state.hash) continue;
                 const distance = Math.abs(i - state.index);

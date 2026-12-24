@@ -11,7 +11,8 @@ export type OwnedNodeCategory =
     | 'diff-char-added'
     | 'diff-styled'
     | 'frontmatter-truncated'
-    | 'typst-placeholder';
+    | 'typst-placeholder'
+    | 'alert-title';
 
 const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'search-highlight': new WeakSet(),
@@ -27,6 +28,7 @@ const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'diff-styled': new WeakSet(),
     'frontmatter-truncated': new WeakSet(),
     'typst-placeholder': new WeakSet(),
+    'alert-title': new WeakSet(),
 };
 
 export function markRendererOwned(element: Element, category: OwnedNodeCategory): void {

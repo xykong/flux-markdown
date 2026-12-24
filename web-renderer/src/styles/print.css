@@ -142,7 +142,8 @@
     padding: 0 8px 0 0;
     text-align: right;
     vertical-align: top;
-    color: #59636e;
+    background-color: #ffffff !important;
+    color: #59636e !important;
     border-right: 1px solid #d1d9e0;
     user-select: none;
   }
@@ -246,6 +247,21 @@
 
   a[href]:after {
     content: "";
+  }
+
+  :root,
+  [data-theme="dark"],
+  .source-print-wrap,
+  .source-print-wrap.source-view-dark,
+  .source-print-wrap.source-view-light,
+  .source-diff-wrap,
+  .source-diff-wrap.source-view-dark,
+  .source-diff-wrap.source-view-light {
+    color-scheme: light;
+    --source-bg: #ffffff;
+    --source-fg: #000000;
+    background-color: #ffffff !important;
+    color: #000000 !important;
   }
 
   .markdown-body,

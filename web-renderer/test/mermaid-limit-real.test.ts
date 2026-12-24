@@ -14,23 +14,46 @@ import { execFileSync } from 'child_process';
 import { TextEncoder, TextDecoder } from 'util';
 
 const realMermaidOutputByKey = new Map<string, string>();
+const deliveredMermaidCalls: Array<{ id: string; code: string; svg: string }> = [];
+const unexpectedMermaidCalls: Array<{ id: string; code: string }> = [];
 
 jest.mock('mermaid', () => ({
     __esModule: true,
     default: {
         initialize: jest.fn(),
         render: jest.fn(async (id: string, code: string) => {
-            const key = `${id}::${code.length}::${code.slice(0, 64)}`;
+            const key = `${id}\0${code}`;
             const svg = realMermaidOutputByKey.get(key);
             if (!svg) {
-                throw new Error(`Unexpected Mermaid call without real pinned render: ${key}`);
+                unexpectedMermaidCalls.push({ id, code });
+                throw new Error(`Unexpected Mermaid call without real pinned render: ${id} (len=${code.length})`);
             }
+            deliveredMermaidCalls.push({ id, code, svg });
             return { svg };
         }),
     },
 }));
 
 import { renderMermaidDiagrams, refreshThemeDependentDiagrams } from '../src/diagram-engines';
+
+function assertMermaidFixtureDeliveries(
+    expected: ReadonlyArray<{ id: string; code: string; expectedSvg: string }>
+): void {
+    if (unexpectedMermaidCalls.length > 0) {
+        const details = unexpectedMermaidCalls.map(c => `${c.id}(len=${c.code.length})`).join(', ');
+        throw new Error(`Mermaid mock received unexpected lookup misses: ${details}`);
+    }
+    if (deliveredMermaidCalls.length !== expected.length) {
+        throw new Error(`Expected ${expected.length} delivered Mermaid fixture call(s), observed ${deliveredMermaidCalls.length}`);
+    }
+    for (let i = 0; i < expected.length; i++) {
+        const got = deliveredMermaidCalls[i];
+        const want = expected[i];
+        if (got.id !== want.id || got.code !== want.code || got.svg !== want.expectedSvg) {
+            throw new Error(`Delivered Mermaid call #${i} mismatch: got id=${got.id} len=${got.code.length}, expected id=${want.id} len=${want.code.length}`);
+        }
+    }
+}
 
 function renderWithRealMermaid11(cases: Array<{ id: string; code: string; theme: 'default' | 'dark' }>): string[] {
     const rootDir = path.resolve(__dirname, '..');
@@ -75,6 +98,12 @@ describe('W15-01: Pinned Mermaid 11.17.2 real-engine size-limit detection', () =
         }
     });
 
+    beforeEach(() => {
+        realMermaidOutputByKey.clear();
+        deliveredMermaidCalls.length = 0;
+        unexpectedMermaidCalls.length = 0;
+    });
+
     test('detects pinned Mermaid 11 fallback on over-limit chart, commented over-limit chart, and theme refresh while preserving controls', async () => {
         const weatherLines = ['flowchart TB'];
         for (let i = 0; i < 115; i++) {
@@ -99,12 +128,13 @@ describe('W15-01: Pinned Mermaid 11.17.2 real-engine size-limit detection', () =
         ];
         const realSvgs = renderWithRealMermaid11(realCases);
         realCases.forEach((c, idx) => {
-            realMermaidOutputByKey.set(`${c.id}::${c.code.length}::${c.code.slice(0, 64)}`, realSvgs[idx]);
+            realMermaidOutputByKey.set(`${c.id}\0${c.code}`, realSvgs[idx]);
         });
 
         // Verify pinned Mermaid 11 actually emitted prefixed fallback IDs (`<svgId>-flowchart-a-0`).
         expect(realSvgs[0]).toContain('mermaid-1-0-svg-flowchart-a-0');
         expect(realSvgs[5]).toContain('mermaid-theme-2-flowchart-a-0');
+        expect(realSvgs[7]).toContain('mermaid-theme-3-flowchart-a-0');
 
         const makeHost = (id: string, code: string) => {
             const root = document.createElement('div');
@@ -165,5 +195,49 @@ describe('W15-01: Pinned Mermaid 11.17.2 real-engine size-limit detection', () =
         const themeFailPhrase = await refreshThemeDependentDiagrams(h6.root, 'dark', () => true, () => {});
         expect(themeFailPhrase).toBe('failed');
         expect(h6.div.querySelector('.diagram-theme-error')).not.toBeNull();
+
+        // W28-16: Verify outside production catches that every exact ID, full source, and pinned
+        // SVG — including both oversized theme refreshes — was actually delivered with zero misses.
+        assertMermaidFixtureDeliveries([
+            { id: 'mermaid-1-0-svg', code: overLimitCode, expectedSvg: realSvgs[0] },
+            { id: 'mermaid-2-0-svg', code: commentOverLimit, expectedSvg: realSvgs[1] },
+            { id: 'mermaid-3-0-svg', code: smallCommentControl, expectedSvg: realSvgs[2] },
+            { id: 'mermaid-theme-1', code: smallCommentControl, expectedSvg: realSvgs[3] },
+            { id: 'mermaid-4-0-svg', code: authoredControl, expectedSvg: realSvgs[4] },
+            { id: 'mermaid-theme-2', code: overLimitCode, expectedSvg: realSvgs[5] },
+            { id: 'mermaid-5-0-svg', code: overLimitWithPhrase, expectedSvg: realSvgs[6] },
+            { id: 'mermaid-3-0-svg', code: smallCommentControl, expectedSvg: realSvgs[2] },
+            { id: 'mermaid-theme-3', code: overLimitWithPhrase, expectedSvg: realSvgs[7] },
+        ]);
+
+        // Negative control (W28-16): deliberately omitting a theme entry MUST cause delivery
+        // verification to fail even though refreshThemeDependentDiagrams still returns 'failed'.
+        deliveredMermaidCalls.length = 0;
+        unexpectedMermaidCalls.length = 0;
+        const hMissing = makeHost('mermaid-3-0', smallCommentControl);
+        await renderMermaidDiagrams([hMissing.root], hMissing.root, 'default', false, () => true, () => {});
+        rememberDiagramSource(hMissing.div, 'mermaid', overLimitCode);
+        const missingKey = `mermaid-theme-4\0${overLimitCode}`;
+        expect(realMermaidOutputByKey.has(missingKey)).toBe(false);
+        const themeMissResult = await refreshThemeDependentDiagrams(hMissing.root, 'dark', () => true, () => {});
+        expect(themeMissResult).toBe('failed');
+        expect(() => assertMermaidFixtureDeliveries([
+            { id: 'mermaid-3-0-svg', code: smallCommentControl, expectedSvg: realSvgs[2] },
+            { id: 'mermaid-theme-4', code: overLimitCode, expectedSvg: realSvgs[5] },
+        ])).toThrow(/unexpected lookup misses: mermaid-theme-4/i);
+
+        // Positive restoration control (W28-16): supplying the theme entry makes delivery succeed.
+        deliveredMermaidCalls.length = 0;
+        unexpectedMermaidCalls.length = 0;
+        realMermaidOutputByKey.set(`mermaid-theme-5\0${overLimitCode}`, realSvgs[5]);
+        const hRestored = makeHost('mermaid-3-0', smallCommentControl);
+        await renderMermaidDiagrams([hRestored.root], hRestored.root, 'default', false, () => true, () => {});
+        rememberDiagramSource(hRestored.div, 'mermaid', overLimitCode);
+        const themeRestoredResult = await refreshThemeDependentDiagrams(hRestored.root, 'dark', () => true, () => {});
+        expect(themeRestoredResult).toBe('failed');
+        expect(() => assertMermaidFixtureDeliveries([
+            { id: 'mermaid-3-0-svg', code: smallCommentControl, expectedSvg: realSvgs[2] },
+            { id: 'mermaid-theme-5', code: overLimitCode, expectedSvg: realSvgs[5] },
+        ])).not.toThrow();
     }, 30_000);
 });

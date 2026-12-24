@@ -153,6 +153,36 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     }
     function whollyPre(pre: Element): boolean {
         const codeRoot = soleCodeChild(pre) ?? pre;
+        // Require visible atomic children (`img`, `hr`, and textless inline `svg`) inside a `<pre>`
+        // block to be covered by the selection range before taking the raw block-source or snapshot
+        // shortcut, so selecting only adjacent text never pulls in an unselected image (W28-09).
+        for (const leaf of codeRoot.querySelectorAll('img, hr')) {
+            if (leaf.closest(rendererChromeInPre)) continue;
+            if (hasIgnoredAncestor(leaf) || getCachedStyle(leaf).display === 'none' || hasDisplayNoneBetween(leaf.parentElement, codeRoot)) continue;
+            if (!source && isVisibilityHidden(leaf)) continue;
+            const parent = leaf.parentNode!;
+            const index = Array.prototype.indexOf.call(parent.childNodes, leaf);
+            if (range.comparePoint(parent, index) !== 0 || range.comparePoint(parent, index + 1) !== 0) return false;
+        }
+        for (const svg of codeRoot.querySelectorAll('svg')) {
+            if (svg.parentElement?.closest('svg')) continue;
+            if (svg.closest(rendererChromeInPre)) continue;
+            if (hasIgnoredAncestor(svg) || getCachedStyle(svg).display === 'none' || hasDisplayNoneBetween(svg.parentElement, codeRoot)) continue;
+            if (!source && isVisibilityHidden(svg)) continue;
+            let hasVisibleSvgText = false;
+            const svgWalker = document.createTreeWalker(svg, NodeFilter.SHOW_TEXT);
+            for (let t = svgWalker.nextNode() as Text | null; t; t = svgWalker.nextNode() as Text | null) {
+                if (!/\S/.test(t.data) || hasIgnoredAncestor(t.parentElement)) continue;
+                if (t.parentElement && getCachedStyle(t.parentElement).display === 'none') continue;
+                if (!source && isVisibilityHidden(t.parentElement)) continue;
+                hasVisibleSvgText = true;
+                break;
+            }
+            if (hasVisibleSvgText) continue;
+            const parent = svg.parentNode!;
+            const index = Array.prototype.indexOf.call(parent.childNodes, svg);
+            if (range.comparePoint(parent, index) !== 0 || range.comparePoint(parent, index + 1) !== 0) return false;
+        }
         type PreToken = { kind: 'text'; node: Text } | { kind: 'br'; node: Element };
         const tokens: PreToken[] = [];
         const walker = document.createTreeWalker(codeRoot, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
@@ -247,7 +277,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     const hasAuthoredHiddenDescendant = (node: Element): boolean => {
         if (isVisibilityHidden(node)) return true;
         for (const el of Array.from(node.querySelectorAll('*'))) {
-            if (isRendererOwned(el, 'ui-control') || isRendererOwned(el, 'diff-marker') || isRendererOwned(el, 'ui-wrapper')) continue;
+            if (isRendererOwned(el, 'ui-control') || isRendererOwned(el, 'diff-marker') || isRendererOwned(el, 'ui-wrapper') || isRendererOwned(el, 'alert-title')) continue;
             if (el.closest(rendererOwnedOpaqueSelectors)) continue;
             if (originalMathSource(el) !== undefined || originalDiagramSource(el) !== undefined) continue;
             if (

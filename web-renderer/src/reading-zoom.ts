@@ -187,13 +187,7 @@ function preparePinch(
     const effectiveBase = Number.isFinite(base) && base > 0 ? base : appliedZoomLevel;
     const diagramOnly = options?.diagramOnly === true;
     const staleDocumentPinch = diagramOnly && pinch && !pinch.blocked && !pinch.diagram;
-    const staleDetachedDiagram = !!(pinch?.diagram && (
-        !pinch.diagram.host.isConnected
-        || !pinch.diagram.drawing.isConnected
-        || !pinch.diagram.viewport.isConnected
-        || (diagramOnly && !pinch.diagram.host.closest('body > section#diagram-focus[role="dialog"]'))
-    ));
-    if (!pinch || pinch.id !== gestureId || staleDocumentPinch || staleDetachedDiagram) {
+    if (!pinch || pinch.id !== gestureId || staleDocumentPinch) {
         const diagram = diagramOnly ? focusedDiagramZoomAt(point) : diagramZoomAt(point);
         if (diagramOnly && !diagram) {
             pinch = {
@@ -208,6 +202,28 @@ function preparePinch(
                 fractionX: rect && rect.width > 0 ? (point.x - rect.left) / rect.width : 0,
                 fractionY: rect && rect.height > 0 ? (point.y - rect.top) / rect.height : 0
             };
+        }
+    } else if (pinch.diagram) {
+        // W28-05: Preserve the active gesture's original base factor and diagram ownership across
+        // in-place SVG replacements (e.g. Mermaid theme refreshes). Never re-hit-test mid-gesture,
+        // which would compound the already-scaled factor or transfer the pinch onto page prose.
+        const outsideFocusDialog = diagramOnly && !pinch.diagram.host.closest('body > section#diagram-focus[role="dialog"]');
+        if (!pinch.diagram.host.isConnected || outsideFocusDialog) {
+            pinch.blocked = true;
+            pinch.diagram = undefined;
+        } else if (!pinch.diagram.drawing.isConnected || !pinch.diagram.viewport.isConnected) {
+            const live = diagramForHost(pinch.diagram.host);
+            if (live && live.drawing.isConnected && live.viewport.isConnected) {
+                pinch.diagram = live;
+                const liveRect = readingRect(live.drawing);
+                if (liveRect.width > 0 && liveRect.height > 0) {
+                    pinch.fractionX = (pinch.x - liveRect.left) / liveRect.width;
+                    pinch.fractionY = (pinch.y - liveRect.top) / liveRect.height;
+                }
+            } else {
+                if (point.finished) pinch = undefined;
+                return { level: null, blocked: true, apply: () => {} };
+            }
         }
     }
     const session: PinchSession = pinch;

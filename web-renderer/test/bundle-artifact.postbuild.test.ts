@@ -99,6 +99,7 @@ export async function verifyPackagedTypstArtifacts(
         typeof v === 'object' && v !== null && Array.isArray((v as PreloadFontsSentinel).__fluxPreloadFonts);
 
     const instances: StubTypstSnippet[] = [];
+    const svgReceivers: StubTypstSnippet[] = [];
 
     class StubTypstSnippet {
         compiler?: unknown;
@@ -128,6 +129,7 @@ export async function verifyPackagedTypstArtifacts(
             this.renderer = typeof opts?.getModule === 'function' ? opts.getModule() : undefined;
         }
         async svg(): Promise<string> {
+            svgReceivers.push(this);
             return '<svg width="10" height="10"></svg>';
         }
     }
@@ -198,15 +200,19 @@ export async function verifyPackagedTypstArtifacts(
     };
     vm.runInNewContext(runnable, sandbox, { timeout: 2000 });
 
-    // For real ES module chunks (where initialization happens lazily inside `renderTypstViaNative`),
-    // invoke the exported render entry once to trigger actual runtime initialization.
-    const findConfiguredInstance = () => instances.find(inst => inst.compiler !== undefined && inst.renderer !== undefined);
-    if (!findConfiguredInstance() && typeof fluxExports.renderTypstViaNative === 'function') {
-        try {
-            await (fluxExports.renderTypstViaNative as (src: string, isCurrent?: () => boolean) => Promise<unknown>)('x', () => true);
-        } catch {
-            // Post-init DOM/render stubs may throw after options are registered; inspect captured options below.
-        }
+    // W28-17: Always invoke the exported `renderTypstViaNative` entry point and verify the exact
+    // snippet receiver(s) used by `svg()` so a chunk that configures one instance (`e`) while
+    // rendering through an unconfigured second instance (`other`) cannot pass the bundle gate.
+    if (typeof fluxExports.renderTypstViaNative !== 'function') {
+        throw new Error('typst-native chunk does not export renderTypstViaNative');
+    }
+    try {
+        await (fluxExports.renderTypstViaNative as (src: string, isCurrent?: () => boolean) => Promise<unknown>)('x', () => true);
+    } catch {
+        // Post-svg DOM/render helpers may throw in the minimal VM; assert svg() receiver bindings below.
+    }
+    if (svgReceivers.length === 0) {
+        throw new Error('typst-native renderTypstViaNative did not invoke svg() on any TypstSnippet instance');
     }
 
     const expectedCompilerPath = `/assets/${compilerWasm}`;
@@ -214,28 +220,29 @@ export async function verifyPackagedTypstArtifacts(
     const expectedMathFontPath = `/assets/${mathFont}`;
     const expectedTextFontPath = `/assets/${textFont}`;
 
-    const configured = findConfiguredInstance();
-    if (!configured) {
-        throw new Error('typst-native chunk missing setCompilerInitOptions or setRendererInitOptions getModule binding on a single snippet instance');
-    }
-    const boundCompiler = resolveAssetPathname(configured.compiler, docBaseUrl);
-    const boundRenderer = resolveAssetPathname(configured.renderer, docBaseUrl);
-    if (boundCompiler !== expectedCompilerPath) {
-        throw new Error(`Compiler init options bound to ${String(boundCompiler)} instead of ${expectedCompilerPath}`);
-    }
-    if (boundRenderer !== expectedRendererPath) {
-        throw new Error(`Renderer init options bound to ${String(boundRenderer)} instead of ${expectedRendererPath}`);
-    }
+    for (const configured of svgReceivers) {
+        if (configured.compiler === undefined || configured.renderer === undefined) {
+            throw new Error('Active TypstSnippet svg() receiver missing setCompilerInitOptions or setRendererInitOptions getModule binding');
+        }
+        const boundCompiler = resolveAssetPathname(configured.compiler, docBaseUrl);
+        const boundRenderer = resolveAssetPathname(configured.renderer, docBaseUrl);
+        if (boundCompiler !== expectedCompilerPath) {
+            throw new Error(`Compiler init options bound to ${String(boundCompiler)} instead of ${expectedCompilerPath}`);
+        }
+        if (boundRenderer !== expectedRendererPath) {
+            throw new Error(`Renderer init options bound to ${String(boundRenderer)} instead of ${expectedRendererPath}`);
+        }
 
-    if (!configured.usedDisableDefaultFonts) {
-        throw new Error('typst-native chunk did not install disableDefaultFontAssets() plugin on the configured snippet instance');
-    }
-    if (configured.usedPreloadFonts.length === 0) {
-        throw new Error('typst-native chunk did not install preloadFonts() plugin on the configured snippet instance');
-    }
-    const boundFonts = configured.usedPreloadFonts.flat().map(part => resolveAssetPathname(part, docBaseUrl));
-    if (!boundFonts.includes(expectedMathFontPath) || !boundFonts.includes(expectedTextFontPath)) {
-        throw new Error(`preloadFonts bound to [${boundFonts.join(', ')}] instead of [${expectedMathFontPath}, ${expectedTextFontPath}]`);
+        if (!configured.usedDisableDefaultFonts) {
+            throw new Error('Active TypstSnippet svg() receiver did not install disableDefaultFontAssets() plugin');
+        }
+        if (configured.usedPreloadFonts.length === 0) {
+            throw new Error('Active TypstSnippet svg() receiver did not install preloadFonts() plugin');
+        }
+        const boundFonts = configured.usedPreloadFonts.flat().map(part => resolveAssetPathname(part, docBaseUrl));
+        if (!boundFonts.includes(expectedMathFontPath) || !boundFonts.includes(expectedTextFontPath)) {
+            throw new Error(`preloadFonts bound to [${boundFonts.join(', ')}] instead of [${expectedMathFontPath}, ${expectedTextFontPath}]`);
+        }
     }
 }
 
@@ -281,6 +288,8 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
                 'e.setCompilerInitOptions({getModule:()=>U});',
                 'e.setRendererInitOptions({getModule:()=>$});',
+                'async function renderTypstViaNative(){return await e.svg();}',
+                'export {renderTypstViaNative};',
             ].join('');
 
             const truncatedDir = path.join(tmpDir, 'truncated');
@@ -330,6 +339,8 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'e.setCompilerInitOptions({getModule:()=>U});',
                 'e.setRendererInitOptions({getModule:()=>$});',
                 '}',
+                'async function renderTypstViaNative(){return await e.svg();}',
+                'export {renderTypstViaNative};',
             ].join('');
             const scopedSwapDir = path.join(tmpDir, 'scoped-swap');
             writeCase(scopedSwapDir, {
@@ -413,6 +424,80 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 ),
             });
             await expect(verifyPackagedTypstArtifacts(wrongInstancePluginsDir, expectedSources)).rejects.toThrow(/did not install disableDefaultFontAssets/i);
+
+            // Negative & positive controls (W28-17): preconfiguring `e` at module load while
+            // rendering through an unconfigured `other.svg()`, OR omitting `renderTypstViaNative`,
+            // OR lazily configuring one instance while calling `other.svg()`, MUST fail; lazy and
+            // module-level configuration of the active receiver MUST pass.
+            const discardedReceiverDir = path.join(tmpDir, 'discarded-receiver');
+            writeCase(discardedReceiverDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': chunkRef.replace(
+                    'async function renderTypstViaNative(){return await e.svg();}',
+                    'const other=new n();async function renderTypstViaNative(){return await other.svg();}'
+                ),
+            });
+            await expect(verifyPackagedTypstArtifacts(discardedReceiverDir, expectedSources)).rejects.toThrow(/Active TypstSnippet svg\(\) receiver/i);
+
+            const missingExportDir = path.join(tmpDir, 'missing-export');
+            writeCase(missingExportDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': chunkRef.replace('export {renderTypstViaNative};', ''),
+            });
+            await expect(verifyPackagedTypstArtifacts(missingExportDir, expectedSources)).rejects.toThrow(/does not export renderTypstViaNative/i);
+
+            const lazyWrongReceiverDir = path.join(tmpDir, 'lazy-wrong-receiver');
+            writeCase(lazyWrongReceiverDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                    'async function renderTypstViaNative(){',
+                    'const configured=new n();',
+                    'configured.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
+                    'configured.setCompilerInitOptions({getModule:()=>U});',
+                    'configured.setRendererInitOptions({getModule:()=>$});',
+                    'const unconfigured=new n();',
+                    'return await unconfigured.svg();',
+                    '}',
+                    'export {renderTypstViaNative};',
+                ].join(''),
+            });
+            await expect(verifyPackagedTypstArtifacts(lazyWrongReceiverDir, expectedSources)).rejects.toThrow(/Active TypstSnippet svg\(\) receiver/i);
+
+            const lazyValidReceiverDir = path.join(tmpDir, 'lazy-valid-receiver');
+            writeCase(lazyValidReceiverDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                    'async function renderTypstViaNative(){',
+                    'const configured=new n();',
+                    'configured.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
+                    'configured.setCompilerInitOptions({getModule:()=>U});',
+                    'configured.setRendererInitOptions({getModule:()=>$});',
+                    'return await configured.svg();',
+                    '}',
+                    'export {renderTypstViaNative};',
+                ].join(''),
+            });
+            await expect(verifyPackagedTypstArtifacts(lazyValidReceiverDir, expectedSources)).resolves.toBeUndefined();
 
             // Positive control (W24-23): restoring the binding pair passes verification.
             const validBindingsDir = path.join(tmpDir, 'valid-bindings');

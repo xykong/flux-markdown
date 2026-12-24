@@ -87,9 +87,9 @@
 .source-diff-wrap {
   display: flex;
   font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, monospace;
-  font-size: 13px;
+  font-size: var(--source-font-size, 13px);
   line-height: 1.5;
-  --line-row-height: calc(13px * 1.5);
+  --line-row-height: calc(var(--source-font-size, 13px) * 1.5);
   overflow-x: auto;
 }
 
@@ -107,7 +107,7 @@
   padding: 0 8px;
   height: var(--line-row-height, 19.5px);
   line-height: var(--line-row-height, 19.5px);
-  font-size: 11px;
+  font-size: calc(var(--source-font-size, 13px) * 0.85);
   color: rgba(128,128,128,0.5);
   border-left: 3px solid transparent;
   transition: border-color 0.2s, color 0.2s;

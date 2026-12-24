@@ -260,7 +260,11 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
     return result;
 }
 
-export function addLineNumbersToCodeBlocks(roots: readonly Element[]): void {
+export function addLineNumbersToCodeBlocks(
+    roots: readonly Element[],
+    options?: { skipMermaid?: boolean }
+): void {
+    const skipMermaid = options?.skipMermaid !== false;
     const codeBlocks = queryRoots(roots, 'pre.hljs');
     for (const pre of codeBlocks) {
         // Decorate only `<pre class="hljs">` blocks whose sole meaningful child is a single `<code>`
@@ -269,7 +273,7 @@ export function addLineNumbersToCodeBlocks(roots: readonly Element[]): void {
         const soleCode = soleCodeChild(pre);
         if (!soleCode) continue;
         if (
-            soleCode.classList.contains('language-mermaid') ||
+            (skipMermaid && soleCode.classList.contains('language-mermaid')) ||
             soleCode.classList.contains('language-vega') ||
             soleCode.classList.contains('language-vega-lite') ||
             soleCode.classList.contains('language-dot') ||

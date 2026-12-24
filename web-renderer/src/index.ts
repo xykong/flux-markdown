@@ -194,7 +194,8 @@ let restoreSelectionPrint: (() => void) | undefined;
 let restoreFocusPrint: (() => void) | undefined;
 let isPrintingActive = false;
 let pendingClearDiffDuringPrint = false;
-let activePrintGen = 0;
+let publishedSurfaceId = 0;
+let activePrintSurfaceId = 0;
 let activePrintEpoch = 0;
 let disposeMathLayout: (() => void) | undefined;
 let disposeSVGZoom: SVGZoomHandle | undefined;
@@ -275,15 +276,15 @@ window.addEventListener('beforeprint', () => {
 
     const root = shellElementById('markdown-preview');
     if (!root) return;
-    const printGen = renderGeneration;
+    const printSurfaceId = publishedSurfaceId;
     const printEpoch = feedbackEpoch;
     isPrintingActive = true;
     userChangedSelectionDuringPrint = false;
     pendingClearDiffDuringPrint = false;
-    activePrintGen = printGen;
+    activePrintSurfaceId = printSurfaceId;
     activePrintEpoch = printEpoch;
     const isSamePrintDoc = () =>
-        renderGeneration === printGen &&
+        publishedSurfaceId === printSurfaceId &&
         feedbackEpoch === printEpoch &&
         root.isConnected &&
         shellElementById('markdown-preview') === root;
@@ -361,12 +362,21 @@ window.addEventListener('beforeprint', () => {
     }
 
     // Temporarily strip renderer-owned search highlights during print and re-apply on afterprint
-    // without resetting the active match index or scrolling away.
+    // without resetting the active match index or scrolling away. Also record the index in
+    // `pendingPreservedSearch` so a same-file reload during printing keeps the active match (W28-13).
     if (searchUI?.isSearchVisible()) {
         const savedZeroBasedIndex = (searchEngine?.getCurrentIndex() ?? 0) - 1;
+        if (savedZeroBasedIndex >= 0 && renderedDocumentIdentity) {
+            pendingPreservedSearch = {
+                documentIdentity: renderedDocumentIdentity,
+                index: savedZeroBasedIndex,
+                revision: searchUI.getStateRevision(),
+            };
+        }
         searchEngine?.clear();
         restoreSearchPrint = () => {
             if (!isSamePrintDoc()) return;
+            pendingPreservedSearch = null;
             searchUI?.refresh({
                 scroll: false,
                 preserveIndex: savedZeroBasedIndex >= 0 ? savedZeroBasedIndex : undefined,
@@ -405,7 +415,7 @@ window.addEventListener('beforeprint', () => {
     if (
         fmSnapshotForPrint
         && fmSnapshotForPrint.truncated
-        && fmSnapshotForPrint.generation === printGen
+        && fmSnapshotForPrint.generation === committedDomGeneration
         && fmSnapshotForPrint.rawYaml.length <= MAX_EXPORT_FRONTMATTER_YAML_CHARS
     ) {
         const truncatedPres = Array.from(root.querySelectorAll<HTMLElement>('pre[data-frontmatter-truncated="true"]'))
@@ -452,7 +462,7 @@ window.addEventListener('afterprint', () => {
     try {
         const applyPendingClear = pendingClearDiffDuringPrint
             && isPrintingActive
-            && renderGeneration === activePrintGen
+            && publishedSurfaceId === activePrintSurfaceId
             && feedbackEpoch === activePrintEpoch;
         restoreMathPrint?.(); restoreMathPrint = undefined;
         restoreFrontMatterPrint?.(); restoreFrontMatterPrint = undefined;
@@ -583,7 +593,13 @@ function installSourceRuleWrappers(instance: MarkdownIt): void {
     }
 }
 
-function buildMd(enableTypst = true, typstSources?: Map<string, string>, typstTokenPrefix = 't-'): MarkdownIt {
+function buildMd(
+    enableTypst = true,
+    typstSources?: Map<string, string>,
+    typstTokenPrefix = 't-',
+    alertTitleIds?: Set<string>,
+    alertTokenPrefix = 'a-'
+): MarkdownIt {
     const instance = new MarkdownIt({
         html: true,
         breaks: false,
@@ -746,6 +762,23 @@ function buildMd(enableTypst = true, typstSources?: Map<string, string>, typstTo
         }
     });
     instance.use(githubAlerts);
+    // Tag generated GitHub alert title elements with a per-render opaque token so DOM RTL
+    // scanning excludes only renderer-generated titles and keeps authored `.markdown-alert-title`
+    // prose aligned with token-based detection across Follow appends (W28-11).
+    if (alertTitleIds) {
+        const origAlertOpen = instance.renderer.rules.alert_open;
+        if (origAlertOpen) {
+            instance.renderer.rules.alert_open = (tokens, idx, options, env, self) => {
+                const html = origAlertOpen(tokens, idx, options, env, self);
+                const tokenId = `${alertTokenPrefix}${alertTitleIds.size + 1}`;
+                alertTitleIds.add(tokenId);
+                return html.replace(
+                    '<p class="markdown-alert-title">',
+                    `<p class="markdown-alert-title" data-flux-alert-id="${tokenId}">`
+                );
+            };
+        }
+    }
     // Record pre-alert inline content BEFORE `github-alerts` strips the `[!TYPE]` header line,
     // then advance `firstContent.map[0]` AFTER `github-alerts` runs so formula error line ranges
     // inside GitHub alerts stay aligned with exact source lines (W7-10).
@@ -1003,6 +1036,8 @@ interface PendingProgressiveAnchorClick {
     isMathRef: boolean;
     fromFocusDialog: boolean;
     focusReturnState?: ReadingState;
+    fromToc?: boolean;
+    onTocResolved?: (target: HTMLElement) => void;
     generation: number;
     documentIdentity?: string;
     navRevision: number;
@@ -1061,6 +1096,51 @@ function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLEle
     return { element: null, deferred: true };
 }
 
+function findMountedHeadingByExactId(root: HTMLElement, targetId: string): HTMLElement | null {
+    if (!targetId) return null;
+    const escaped = typeof CSS !== 'undefined' && typeof CSS.escape === 'function' ? CSS.escape(targetId) : targetId;
+    try {
+        const heading = root.querySelector<HTMLElement>(
+            `h1#${escaped}, h2#${escaped}, h3#${escaped}, h4#${escaped}, h5#${escaped}, h6#${escaped}`
+        );
+        if (heading) return heading;
+    } catch { /* fallback below */ }
+    for (const h of Array.from(root.querySelectorAll<HTMLElement>('h1[id], h2[id], h3[id], h4[id], h5[id], h6[id]'))) {
+        if (h.id === targetId) return h;
+    }
+    return null;
+}
+
+function navigateTocTarget(targetId: string, finishJump: (target: HTMLElement) => void): void {
+    const root = shellElementById('markdown-preview');
+    if (!root || !targetId) return;
+    const exactHeading = findMountedHeadingByExactId(root, targetId);
+    if (exactHeading) {
+        pendingProgressiveAnchorClick = null;
+        finishJump(exactHeading);
+        return;
+    }
+    // While progressive slices are still mounting, defer provisional TOC clicks until their exact
+    // heading mounts rather than falling back to tolerant fuzzy matching (W28-10).
+    if (pendingProgressiveDirection !== 'none') {
+        pendingProgressiveAnchorClick = {
+            targetId,
+            isMathRef: false,
+            fromFocusDialog: false,
+            fromToc: true,
+            onTocResolved: finishJump,
+            generation: renderGeneration,
+            documentIdentity: renderedDocumentIdentity,
+            navRevision: getReadingNavigationRevision(),
+        };
+        return;
+    }
+    pendingProgressiveAnchorClick = null;
+    const resolved = findElementByExactId(targetId);
+    const target = (resolved && root.contains(resolved) ? resolved : null) ?? findElementByAnchorInRoot(targetId, root);
+    if (target) finishJump(target);
+}
+
 function flushPendingProgressiveAnchorClick(): void {
     const req = pendingProgressiveAnchorClick;
     if (!req) return;
@@ -1072,10 +1152,28 @@ function flushPendingProgressiveAnchorClick(): void {
         pendingProgressiveAnchorClick = null;
         return;
     }
+    const root = shellElementById('markdown-preview');
+    if (req.fromToc) {
+        if (!root) {
+            pendingProgressiveAnchorClick = null;
+            return;
+        }
+        const exactHeading = findMountedHeadingByExactId(root, req.targetId);
+        if (exactHeading) {
+            pendingProgressiveAnchorClick = null;
+            req.onTocResolved?.(exactHeading);
+            return;
+        }
+        if (pendingProgressiveDirection !== 'none') return;
+        pendingProgressiveAnchorClick = null;
+        const resolved = findElementByExactId(req.targetId);
+        const fallback = (resolved && root.contains(resolved) ? resolved : null) ?? findElementByAnchorInRoot(req.targetId, root);
+        if (fallback) req.onTocResolved?.(fallback);
+        return;
+    }
     const { element, deferred } = resolveAnchorForCurrentGeneration(req.targetId);
     if (deferred) return;
     pendingProgressiveAnchorClick = null;
-    const root = shellElementById('markdown-preview');
     if (!element || !root?.contains(element)) return;
     const scrollTarget = req.isMathRef
         ? element.closest<HTMLElement>('.flux-math-source') || element
@@ -1364,6 +1462,9 @@ function restorePublishedSurface(
     }
     ++renderGeneration;
     abortActiveWork(true);
+    // Invalidate any in-flight export wait tied to the cancelled/rolled-back generation
+    // immediately instead of letting it hang on an abandoned render promise until timeout (W28-06).
+    abortStaleExportWaits();
     diagramThemeRefreshOptions = { ...previousSurface.diagramRefreshOptions };
     const restoredGen = renderGeneration;
     const outputDiv = shellElementById('markdown-preview');
@@ -2550,10 +2651,17 @@ function applyInterfaceDirection(language?: string): boolean {
     return isRtl;
 }
 
+function applyRootFontSize(outputDiv: HTMLElement, px: number): void {
+    if (!Number.isFinite(px)) return;
+    const clamped = Math.max(8, Math.min(48, px));
+    outputDiv.style.fontSize = clamped + 'px';
+    outputDiv.style.setProperty('--source-font-size', clamped + 'px');
+}
+
 /** Shared shell initialization for both Preview and Source View so direct Source opens stay consistent. */
 function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolean {
     if (options.fontSize) {
-        outputDiv.style.fontSize = options.fontSize + 'px';
+        applyRootFontSize(outputDiv, options.fontSize);
     }
     if (options.nativeToolbarWidth !== undefined) {
         setNativeToolbarWidth(options.nativeToolbarWidth);
@@ -2593,9 +2701,14 @@ function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolea
     }
     if (!toc || !toc.isMounted()) {
         toc?.dispose();
-        try { toc = new TableOfContents('toc-container'); } catch {
+        try {
+            toc = new TableOfContents('toc-container');
+            toc.setLinkNavigator(navigateTocTarget);
+        } catch {
             logToSwift('JS Warning: TOC initialization failed');
         }
+    } else {
+        toc.setLinkNavigator(navigateTocTarget);
     }
     if (!searchEngine || !searchUI || !searchUI.isMounted()) {
         searchUI?.dispose();
@@ -2944,6 +3057,7 @@ async function renderMarkdownImpl(
             outputDiv.innerHTML = '';
             outputDiv.appendChild(rendered.element);
             outputDiv.setAttribute('dir', 'ltr');
+            ++publishedSurfaceId;
             committedDomGeneration = callId;
             pendingProgressiveDirection = 'none';
             pruneDisconnectedDiffMarks(outputDiv);
@@ -2981,7 +3095,9 @@ async function renderMarkdownImpl(
 
         const typstSources = new Map<string, string>();
         const typstTokenPrefix = `t-${callId}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}-`;
-        const parser = buildMd(options.enableTypst !== false, typstSources, typstTokenPrefix);
+        const alertTitleIds = new Set<string>();
+        const alertTokenPrefix = `a-${callId}-${Array.from(crypto.getRandomValues(new Uint32Array(2))).join('-')}-`;
+        const parser = buildMd(options.enableTypst !== false, typstSources, typstTokenPrefix, alertTitleIds, alertTokenPrefix);
         const largePreview = effectiveContext === 'quicklook' && body.length > LARGE_DOCUMENT_CHARS;
         if (options.enableEmoji !== false) parser.use(largePreview ? largePreviewEmoji : emoji);
         const enableTypst = options.enableTypst !== false;
@@ -3111,11 +3227,22 @@ async function renderMarkdownImpl(
             const fmPre = container.querySelector('div[data-source-line="1"] > pre[data-frontmatter-truncated="true"]');
             if (fmPre) markRendererOwned(fmPre, 'frontmatter-truncated');
         };
+        const markOwnedAlertTitles = (container: ParentNode): void => {
+            if (alertTitleIds.size === 0) return;
+            container.querySelectorAll('p.markdown-alert-title[data-flux-alert-id]').forEach(el => {
+                const aid = el.getAttribute('data-flux-alert-id');
+                if (aid && alertTitleIds.has(aid)) {
+                    markRendererOwned(el, 'alert-title');
+                    el.removeAttribute('data-flux-alert-id');
+                }
+            });
+        };
         const renderBatch = (index: number) => {
             const { start, end } = batches[index];
             const html = parser.renderer.render(tokens.slice(start, end), parser.options, environment);
             const frag = sanitizeDocumentFragment((start === 0 ? frontMatterHtml : '') + html);
             markOwnedTypstPlaceholders(frag);
+            markOwnedAlertTitles(frag);
             // Register truncated frontmatter ownership in whichever batch actually mounts token 0
             // (including the final batch under tail-first Follow batching — W26-03).
             if (start === 0) markOwnedFrontMatterFallback(frag);
@@ -3128,6 +3255,7 @@ async function renderMarkdownImpl(
         const documentFragment = batches.length ? renderBatch(0) : (() => {
             const frag = sanitizeDocumentFragment((previous ? '' : frontMatterHtml) + parser.renderer.render(tokens, parser.options, environment));
             markOwnedTypstPlaceholders(frag);
+            markOwnedAlertTitles(frag);
             if (!previous) markOwnedFrontMatterFallback(frag);
             return frag;
         })();
@@ -3283,6 +3411,7 @@ async function renderMarkdownImpl(
         }
         tempDiv.appendChild(documentFragment);
 
+        let pendingMathCssAction: { kind: 'set'; css: string } | { kind: 'clear' } | null = null;
         if (options.enableKatex !== false && mathSources.length) {
             // Filter out math sources whose placeholders never reached the DOM (e.g. unreferenced
             // footnote definitions pruned by markdown-it-footnote) BEFORE compiling with MathJax so
@@ -3323,7 +3452,9 @@ async function renderMarkdownImpl(
                     if (!isCurrent()) return;
                     const result = await renderMathSources(activeMathSources, mathNamespace, outputDiv, isCurrent);
                     if (!isCurrent()) return;
-                    ensureMathStylesheet(result.css, true);
+                    // Stage stylesheet update locally until DOM commit so pre-commit cancellations
+                    // or Follow exits never mutate the published document's math CSS (W28-08).
+                    pendingMathCssAction = { kind: 'set', css: result.css };
                     const errorById = new Map(result.errors.map(error => [error.sourceId, error]));
                     for (const item of result.items) {
                         const target = placeholders.get(item.id);
@@ -3386,10 +3517,10 @@ async function renderMarkdownImpl(
                     }
                 }
             } else if (!previous) {
-                clearMathStyles();
+                pendingMathCssAction = { kind: 'clear' };
             }
         } else if (!previous) {
-            clearMathStyles();
+            pendingMathCssAction = { kind: 'clear' };
         }
 
         const enableMermaid = options.enableMermaid !== false;
@@ -3473,9 +3604,14 @@ async function renderMarkdownImpl(
             }
         };
 
-        // Commit preview surface identity, source snapshot clearing, copy rules, and line-number
-        // attributes atomically alongside DOM replacement so a pending preview never strips rules
-        // from an old Source View still on screen (W23-10).
+        // Commit preview surface identity, math stylesheet, source snapshot clearing, copy rules,
+        // and line-number attributes atomically alongside DOM replacement so a pending preview never
+        // strips rules or math CSS from a retained document still on screen (W23-10, W28-08).
+        if (pendingMathCssAction?.kind === 'set') {
+            ensureMathStylesheet(pendingMathCssAction.css, true);
+        } else if (pendingMathCssAction?.kind === 'clear') {
+            clearMathStyles();
+        }
         setActiveSourceSnapshot(null);
         lastFrontMatterTruncated = frontMatterRendered?.truncated === true;
         setActiveFrontMatterSnapshot(
@@ -3715,6 +3851,7 @@ async function renderMarkdownImpl(
             }
             return byBatch;
         };
+        ++publishedSurfaceId;
         committedDomGeneration = callId;
         pendingProgressiveDirection = batchCount > 1 ? (following ? 'prepend' : 'append') : 'none';
         pendingProgressiveSpansByBatch = batchCount > 1 ? buildProgressiveSpansByBatch() : [];
@@ -3740,7 +3877,7 @@ async function renderMarkdownImpl(
         // listeners intact, while keeping `installBlockCopy` after `publishCommittedFeedbackGeneration`
         // so copy requests carry the newly committed generation (W14-07).
         if (showLineNumbers) {
-            addLineNumbersToCodeBlocks(roots);
+            addLineNumbersToCodeBlocks(roots, { skipMermaid: enableMermaid });
         }
         prepareRenderedImages(roots, options);
         // Commit feedback generation ONLY now that the new DOM is published.
@@ -3768,7 +3905,7 @@ async function renderMarkdownImpl(
             insertNodesViaFragment(outputDiv, slice, following ? 'prepend' : 'append');
             pendingProgressiveNextBatch = index + 1;
             const sliceRoots = slice.filter((node): node is Element => node instanceof Element);
-            if (showLineNumbers) addLineNumbersToCodeBlocks(sliceRoots);
+            if (showLineNumbers) addLineNumbersToCodeBlocks(sliceRoots, { skipMermaid: enableMermaid });
             prepareRenderedImages(sliceRoots, options);
             disposeSVGZoom?.extend(sliceRoots);
             blockCopy?.extend(sliceRoots);
@@ -3938,10 +4075,12 @@ async function renderMarkdownImpl(
         releaseFollowCommit?.();
         if (!isCurrent()) return;
         renderStatus = 'failed';
+        ++publishedSurfaceId;
         committedDomGeneration = 0;
         pendingProgressiveDirection = 'none';
         abortReadingRender();
         logToSwift(`[renderMarkdown:${callId}] ERROR`);
+        clearMathStyles();
         clearAuxiliaryUIOnFailure(outputDiv);
         outputDiv.classList.remove('source-mode');
         setViewModeAttribute('preview');
@@ -4091,6 +4230,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             const pre = document.createElement('pre');
             pre.textContent = text;
             outputDiv.appendChild(pre);
+            ++publishedSurfaceId;
             committedDomGeneration = callId;
             pendingProgressiveDirection = 'none';
             pruneDisconnectedDiffMarks(outputDiv);
@@ -4121,6 +4261,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
                 newLineNumber: diff.newLineNumber === null ? null : diff.newLineNumber + windowLine,
             });
             outputDiv.innerHTML = diffAnimator.buildSourceHTML(diffs, effectiveTheme, unknownLineOffset);
+            ++publishedSurfaceId;
             committedDomGeneration = callId;
             pendingProgressiveDirection = 'none';
             diffAnimator.attachSourceMarkListeners(outputDiv);
@@ -4171,6 +4312,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             logToSwift(`[Source View] Rendered ${text.length} characters`);
         } catch (e) {
             renderStatus = 'failed';
+            ++publishedSurfaceId;
             committedDomGeneration = 0;
             pendingProgressiveDirection = 'none';
             abortReadingRender();
@@ -4241,7 +4383,7 @@ window.clearDiffMarks = function () {
     const outputDiv = shellElementById('markdown-preview');
     if (!outputDiv) return;
     // Defer diff-mark clearing while print temporarily parks the live tree in a fragment (W13-16).
-    if (isPrintingActive && renderGeneration === activePrintGen && feedbackEpoch === activePrintEpoch) {
+    if (isPrintingActive && publishedSurfaceId === activePrintSurfaceId && feedbackEpoch === activePrintEpoch) {
         pendingClearDiffDuringPrint = true;
         return;
     }
@@ -4564,17 +4706,18 @@ document.addEventListener('copy', (e: ClipboardEvent) => {
 window.setFontSize = function (px: number) {
     const outputDiv = shellElementById('markdown-preview');
     if (outputDiv && Number.isFinite(px)) {
-        const clamped = Math.max(8, Math.min(48, px));
-        outputDiv.style.fontSize = clamped + 'px';
+        applyRootFontSize(outputDiv, px);
     }
 };
 
 window.adjustFontSize = function (delta: number) {
     const outputDiv = shellElementById('markdown-preview');
     if (outputDiv && Number.isFinite(delta)) {
-        const current = parseFloat(getComputedStyle(outputDiv).fontSize) || 16;
-        const newSize = Math.max(8, Math.min(48, current + delta));
-        outputDiv.style.fontSize = newSize + 'px';
+        const explicitSource = parseFloat(outputDiv.style.getPropertyValue('--source-font-size') || '');
+        const current = (outputDiv.classList.contains('source-mode') && Number.isFinite(explicitSource))
+            ? explicitSource
+            : (parseFloat(getComputedStyle(outputDiv).fontSize) || (outputDiv.classList.contains('source-mode') ? 13 : 16));
+        applyRootFontSize(outputDiv, current + delta);
     }
 };
 
