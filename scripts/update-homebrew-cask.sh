@@ -345,12 +345,16 @@ from pathlib import Path
 
 tap_dir = Path(sys.argv[1])
 script_dir = Path(sys.argv[2]).resolve()
-sys.path.insert(0, str(script_dir))
-from git_index_sync import (
-    resolve_git_dir,
-    sync_git_index_entries_atomically,
-    verify_live_index_reconciled,
-)
+_gis_ns = {}
+if os.environ.get("FLUX_GIT_INDEX_SYNC_PY"):
+    exec(os.environ["FLUX_GIT_INDEX_SYNC_PY"], _gis_ns)
+else:
+    sys.path.insert(0, str(script_dir))
+    import git_index_sync as _gis_mod
+    _gis_ns = vars(_gis_mod)
+resolve_git_dir = _gis_ns["resolve_git_dir"]
+sync_git_index_entries_atomically = _gis_ns["sync_git_index_entries_atomically"]
+verify_live_index_reconciled = _gis_ns["verify_live_index_reconciled"]
 
 def git_out(*args: str) -> str:
     return subprocess.check_output(["git", "-C", str(tap_dir), *args], text=True)
@@ -759,12 +763,16 @@ from pathlib import Path
 
 tap_dir, exp_base_oid, cur_head_oid, commit_msg, c_rel, c_sha, c_mode, o_rel, o_sha, o_mode, script_dir_s = sys.argv[1:12]
 targets = [(c_rel, c_sha, c_mode), (o_rel, o_sha, o_mode)]
-sys.path.insert(0, str(Path(script_dir_s).resolve()))
-from git_index_sync import (
-    resolve_git_dir,
-    sync_git_index_entries_atomically,
-    verify_live_index_reconciled,
-)
+_gis_ns = {}
+if os.environ.get("FLUX_GIT_INDEX_SYNC_PY"):
+    exec(os.environ["FLUX_GIT_INDEX_SYNC_PY"], _gis_ns)
+else:
+    sys.path.insert(0, str(Path(script_dir_s).resolve()))
+    import git_index_sync as _gis_mod
+    _gis_ns = vars(_gis_mod)
+resolve_git_dir = _gis_ns["resolve_git_dir"]
+sync_git_index_entries_atomically = _gis_ns["sync_git_index_entries_atomically"]
+verify_live_index_reconciled = _gis_ns["verify_live_index_reconciled"]
 
 def git_out(*args: str, env=None) -> str:
     return subprocess.check_output(["git", "-C", tap_dir, *args], text=True, env=env)
@@ -1777,12 +1785,16 @@ import hashlib, json, os, shlex, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 tap_dir, commit_msg, c_rel, c_sha, o_rel, o_sha, script_dir_s = sys.argv[1:8]
-sys.path.insert(0, str(Path(script_dir_s).resolve()))
-from git_index_sync import (
-    resolve_git_dir,
-    sync_git_index_entries_atomically,
-    verify_live_index_reconciled,
-)
+_gis_ns = {}
+if os.environ.get("FLUX_GIT_INDEX_SYNC_PY"):
+    exec(os.environ["FLUX_GIT_INDEX_SYNC_PY"], _gis_ns)
+else:
+    sys.path.insert(0, str(Path(script_dir_s).resolve()))
+    import git_index_sync as _gis_mod
+    _gis_ns = vars(_gis_mod)
+resolve_git_dir = _gis_ns["resolve_git_dir"]
+sync_git_index_entries_atomically = _gis_ns["sync_git_index_entries_atomically"]
+verify_live_index_reconciled = _gis_ns["verify_live_index_reconciled"]
 
 def git_out(*args: str, env=None) -> str:
     return subprocess.check_output(["git", "-C", tap_dir, *args], text=True, env=env)

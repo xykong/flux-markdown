@@ -283,8 +283,15 @@ def _reconcile_interrupted_portfile_commit_index(path_s: str, expected_bytes: by
     if idx_mode == rec.get('orig_idx_mode') and idx_oid == rec.get('orig_idx_oid'):
         # B29-04: Compare and update the live index under Git's exclusive `index.lock` so a
         # concurrent staged edit arriving between inspection and write is preserved untouched!
-        sys.path.insert(0, str(Path('scripts').resolve()))
-        from git_index_sync import sync_git_index_entries_atomically, verify_live_index_reconciled
+        _gis_ns = {}
+        if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
+            exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
+        else:
+            sys.path.insert(0, str(Path('scripts').resolve()))
+            import git_index_sync as _gis_mod
+            _gis_ns = vars(_gis_mod)
+        sync_git_index_entries_atomically = _gis_ns['sync_git_index_entries_atomically']
+        verify_live_index_reconciled = _gis_ns['verify_live_index_reconciled']
         if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE'):
             Path(os.environ['FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
         if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_RELEASE_FILE'):
@@ -437,8 +444,15 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
     # B29-04: Reconcile real index under Git's exclusive `index.lock`, updating ONLY if its
     # live stage-0 entry still equals our captured pre-commit entry so concurrent staged edits
     # are NEVER overwritten!
-    sys.path.insert(0, str(Path('scripts').resolve()))
-    from git_index_sync import sync_git_index_entries_atomically, verify_live_index_reconciled
+    _gis_ns = {}
+    if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
+        exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
+    else:
+        sys.path.insert(0, str(Path('scripts').resolve()))
+        import git_index_sync as _gis_mod
+        _gis_ns = vars(_gis_mod)
+    sync_git_index_entries_atomically = _gis_ns['sync_git_index_entries_atomically']
+    verify_live_index_reconciled = _gis_ns['verify_live_index_reconciled']
     if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE'):
         Path(os.environ['FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
     if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_RELEASE_FILE'):
@@ -2198,8 +2212,15 @@ finally:
         os.unlink(tmp_idx)
     except OSError:
         pass
-sys.path.insert(0, str(Path('scripts').resolve()))
-from git_index_sync import sync_git_index_entries_atomically, verify_live_index_reconciled
+_gis_ns = {}
+if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
+    exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
+else:
+    sys.path.insert(0, str(Path('scripts').resolve()))
+    import git_index_sync as _gis_mod
+    _gis_ns = vars(_gis_mod)
+sync_git_index_entries_atomically = _gis_ns['sync_git_index_entries_atomically']
+verify_live_index_reconciled = _gis_ns['verify_live_index_reconciled']
 if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE'):
     Path(os.environ['FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
 if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_RELEASE_FILE'):

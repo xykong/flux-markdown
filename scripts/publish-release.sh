@@ -677,8 +677,15 @@ wt_mode = '100755' if (st.st_mode & 0o111) else '100644'
 if wt_mode != rec.get('head_mode') or hashlib.sha256(p.read_bytes()).hexdigest() != rec.get('expected_sha256'):
     raise SystemExit(0)
 
-sys.path.insert(0, str(script_dir))
-from git_index_sync import sync_git_index_entries_atomically, verify_live_index_reconciled
+_gis_ns = {}
+if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
+    exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
+else:
+    sys.path.insert(0, str(script_dir))
+    import git_index_sync as _gis_mod
+    _gis_ns = vars(_gis_mod)
+sync_git_index_entries_atomically = _gis_ns['sync_git_index_entries_atomically']
+verify_live_index_reconciled = _gis_ns['verify_live_index_reconciled']
 if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE'):
     Path(os.environ['FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
 if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_RELEASE_FILE'):
@@ -1654,8 +1661,15 @@ finally:
 
 # B29-04: Synchronize the real index atomically under Git's `index.lock`, preserving any
 # concurrent staged edit on appcast.xml!
-sys.path.insert(0, str(Path(script_dir_s).resolve()))
-from git_index_sync import sync_git_index_entries_atomically, verify_live_index_reconciled
+_gis_ns = {}
+if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
+    exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
+else:
+    sys.path.insert(0, str(Path(script_dir_s).resolve()))
+    import git_index_sync as _gis_mod
+    _gis_ns = vars(_gis_mod)
+sync_git_index_entries_atomically = _gis_ns['sync_git_index_entries_atomically']
+verify_live_index_reconciled = _gis_ns['verify_live_index_reconciled']
 if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE'):
     Path(os.environ['FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
 if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_RELEASE_FILE'):

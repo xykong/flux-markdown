@@ -696,10 +696,15 @@ extension MarkdownImageDataCollectorTests {
         }
 
         let doc = root.appendingPathComponent("doc.md")
+        // Separate Markdown image from surrounding standalone <img> lines with blank lines per
+        // CommonMark §4.6 (type-7 HTML blocks end on a blank line; Q29-07 excludes HTML block bodies
+        // from Markdown image scanning to match markdown-it/WebKit).
         let markdown = """
         <img data-src="placeholder.png" src="real.png">
         <img alt="a > b" src="gt-alt.png">
+
         ![md-amp](a&amp;b.png)
+
         <img src="a&amp;#35;b.png">
         <img src="hex&#X23;1.png">
         """

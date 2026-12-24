@@ -531,7 +531,7 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
         XCTAssertNil(SerializedAttachmentProtocol.storedReceipt, "Cancelled POST must not commit a receipt")
     }
 
-    // MARK: - S2-F1: Consent Binding & Failed Document Replacement
+    // MARK: - S2-F1 & Q29-23: Failed Document Replacement Preserves Captured Material & Copy Failure Reports Honestly
 
     @MainActor
     func testFailedReplacementClearsPreviousDocumentAndCopyFailureReportsHonestly() {
@@ -540,11 +540,16 @@ final class FeedbackAndTelemetryHardeningTests: XCTestCase {
         let controller = IncidentReportWindow(draft: draft)
         defer { controller.window?.close() }
 
-        // Applying a nonexistent replacement clears previous document so next Continue cannot upload stale material.
+        // Q29-23: Choosing an unreadable replacement must preserve the previously captured document
+        // instead of discarding the user's captured work, while invalidating consent and surfacing
+        // an actionable message so the user can retry or uncheck the attachment.
         controller.applyChosenDocument(URL(fileURLWithPath: "/nonexistent-\(UUID().uuidString).md"))
-        XCTAssertNil(draft.materialContext)
-        XCTAssertFalse(draft.includeDocument)
+        XCTAssertEqual(draft.materialContext?.document, "# Original")
         XCTAssertNil(draft.attachmentURL)
+        XCTAssertTrue(
+            controller.statusTextForTesting.contains(ErrorFeedback.text("Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue.")),
+            "Failed replacement must explain that previous captured content was kept: \(controller.statusTextForTesting)"
+        )
 
         // Failed pasteboard copy must not claim success.
         controller.copyToPasteboard = { _ in false }

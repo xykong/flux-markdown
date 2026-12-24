@@ -2982,12 +2982,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         reviewedPackage = nil
         reviewedResourceDigests = nil
         cancelActiveVerify()
-        // Advance materialRevision and disable submit while B loads so clicking Continue mid-read
-        // can never submit stale document A, while keeping `priorSelection` ready to restore cleanly
-        // if reading B fails, times out, or hits read-slot capacity (S2-01, H6-04, H6-15, Q29-23).
+        // Advance materialRevision, reset public-sharing immediately (H6-15), and disable submit
+        // while B loads so clicking Continue mid-read can never submit stale document A, while
+        // keeping `priorSelection` ready to restore cleanly if reading B fails, times out, or hits
+        // read-slot capacity (S2-01, H6-04, H6-15, Q29-23).
+        draft.shareAttachment = false
         draft.materialRevision &+= 1
         let expectedMaterialRevision = draft.materialRevision
         displayedMaterialRevision = draft.materialRevision
+        shareFile.state = .off
         shareFile.isEnabled = false
         includeFile.isEnabled = false
         revealFile.isEnabled = false

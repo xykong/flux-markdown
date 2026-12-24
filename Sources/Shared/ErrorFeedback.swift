@@ -790,7 +790,12 @@ enum ErrorFeedback {
         guard let data = try? JSONEncoder().encode(request),
               data.count <= 16384,
               IncidentFeedbackRequest.decode(data) != nil else {
-            return .combinedPayloadExceeded
+            // Q25-11, Q29-21 & Q29-27: Attribute a 16 KB envelope overflow to combined payload when
+            // a captured fragment or document transfer token is included; for direct Quick Look
+            // reports with no attachment/fragment, the description itself (e.g. JSON-escaped
+            // control characters) caused the overflow.
+            let hasCombinedExtras = (materialReview && request.sample != nil) || hasDocumentTransfer
+            return hasCombinedExtras ? .combinedPayloadExceeded : .notesExceeded
         }
         return nil
     }

@@ -999,11 +999,15 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             )
             interactive_env = {k: v for k, v in base_env.items() if k != 'CI'}
             r_hook = subprocess.run([sys.executable, '-c', pty_driver], cwd=repo, env=interactive_env, capture_output=True, text=True, timeout=30)
-            self.assertNotEqual(r_hook.returncode, 0, 'Pre-commit hook mutating cask must abort before push')
             self.assertIn('Commit and push changes?', r_hook.stdout + r_hook.stderr, 'Interactive TTY prompt must have been reached even under CI=true')
-            self.assertTrue(hook_ran.is_file(), 'Pre-commit hook must have executed')
-            self.assertIn('Committed tap blobs', r_hook.stdout + r_hook.stderr)
-            self.assertEqual(git_run(origin_bare, 'rev-parse', 'refs/heads/master'), base_oid, 'Origin must remain untouched when hook alters cask')
+            # B11-17 & B29-04: Interactive commit now uses an isolated scratch index + `git commit-tree`
+            # + `index.lock` sync (never unlocked porcelain `git add`/`git commit`), so a mutating
+            # pre-commit hook can NEVER alter the committed cask bytes pushed to origin!
+            self.assertEqual(r_hook.returncode, 0, f'Isolated-index interactive commit should succeed cleanly without running mutating hook: {r_hook.stdout}\n{r_hook.stderr}')
+            self.assertFalse(hook_ran.is_file(), 'Isolated plumbing commit must bypass mutating pre-commit hook')
+            pushed_cask = git_run(origin_bare, 'show', 'refs/heads/master:Casks/flux-markdown.rb')
+            self.assertNotIn('# hook formatted', pushed_cask, 'Mutating pre-commit hook bytes must never reach origin')
+            self.assertIn('version "1.2.3"', pushed_cask)
 
             # Also check B11-32 for test-update-simple.sh with space + apostrophe TMPDIR!
             r_simple = subprocess.run(

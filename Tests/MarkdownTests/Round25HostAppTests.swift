@@ -1110,9 +1110,21 @@ final class Round25HostAppTests: XCTestCase {
         wait(for: [recon], timeout: 3.0)
         XCTAssertEqual(store.failedReportSaves.count, 1)
 
-        // Retry save accepting genuine material change across relaunch -> MUST contain material text!
+        // Retry save accepting genuine material change across relaunch:
+        // H29-11: First click with missing parent explicitly identifies the frozen snapshot before export;
+        // confirming on the second click writes the frozen snapshot + disk-scanned reproduction materials!
         let outURL = isolation.rootDirectory.appendingPathComponent("h25-14-retried.md")
-        let saveExp = expectation(description: "retried save succeeded")
+        let warnExp = expectation(description: "first click warns missing parent")
+        var warnOK = true
+        store.retrySaveFailedReportSnapshot(entryID, to: outURL, allowChangedMaterials: true) { ok in
+            warnOK = ok
+            warnExp.fulfill()
+        }
+        wait(for: [warnExp], timeout: 3.0)
+        XCTAssertFalse(warnOK, "H29-11: First retry with missing parent must warn before exporting frozen snapshot")
+        XCTAssertEqual(store.failedReportSaves.first?.frozenReportExportReviewed, true)
+
+        let saveExp = expectation(description: "retried save succeeded after frozen-snapshot review")
         var saveOK = false
         store.retrySaveFailedReportSnapshot(entryID, to: outURL, allowChangedMaterials: true) { ok in
             saveOK = ok
