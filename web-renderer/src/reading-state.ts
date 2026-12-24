@@ -209,7 +209,9 @@ function isElementVisibleInLayout(el: Element, root: HTMLElement | null): boolea
     let cur: Element | null = el;
     while (cur && cur !== root) {
         if (cur instanceof HTMLElement && (cur.hidden || cur.style.display === 'none')) return false;
-        if (cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {
+        // A closed `<details>` container itself and its first `<summary>` remain visible anchors;
+        // only descendants inside its concealed body are hidden (W29-16).
+        if (cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open && cur !== el) {
             const summary = cur.querySelector(':scope > summary');
             if (!summary || !summary.contains(el)) return false;
         }

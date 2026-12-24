@@ -26,6 +26,7 @@ jest.mock('@hpcc-js/wasm-graphviz', () => ({
 import '../src/index';
 import MarkdownIt from 'markdown-it';
 import { TextEncoder } from 'util';
+import { markRendererOwned } from '../src/renderer-owned';
 import {
     canExportDiagramHost,
     diagramActionResult,
@@ -326,6 +327,7 @@ describe('Round 24 Codex audit regressions (W24-01..W24-23)', () => {
         window.getSelection()?.removeAllRanges();
         const pendingMarker = document.createElement('span');
         pendingMarker.dataset.copyState = 'pending';
+        markRendererOwned(pendingMarker, 'ui-control');
         preview.appendChild(pendingMarker);
         expect(window.quickLookFollowStatus()).toEqual({ active: false, paused: false, selected: false, copying: true });
 

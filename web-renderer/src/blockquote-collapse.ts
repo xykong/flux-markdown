@@ -97,9 +97,14 @@ export function revealCollapsedAncestors(target: Element, options: { focus?: boo
     let cur: HTMLElement | null = target instanceof HTMLElement ? target : target.parentElement;
     let changed = false;
     while (cur && cur.id !== 'markdown-preview') {
-        if (cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {
-            (cur as HTMLDetailsElement).open = true;
-            changed = true;
+        // A closed `<details>` element itself (and its first direct `<summary>`) is already visible;
+        // open it ONLY when the requested target lies inside its concealed body (W29-16).
+        if (cur !== target && cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {
+            const summary = cur.querySelector(':scope > summary');
+            if (!summary || !summary.contains(target)) {
+                (cur as HTMLDetailsElement).open = true;
+                changed = true;
+            }
         }
         if (cur.matches('blockquote, .markdown-alert') && cur.style.display === 'none') {
             if (expandCollapsedQuote(cur, options)) {

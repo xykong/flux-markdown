@@ -325,7 +325,7 @@ export function hostHasOwnedFormulaFailure(host: Element): boolean {
     return false;
 }
 
-/** Returns true when an SVG contains any `<image>` referencing an unembedded external/linked resource (W24-13). */
+/** Returns true when an SVG contains any SVG `<image>` or HTML `<img>` inside `<foreignObject>` referencing an unembedded external/linked resource (W24-13, W29-12). */
 export function svgHasUnembeddedLinkedImages(svg: SVGSVGElement): boolean {
     const images = Array.from(svg.querySelectorAll('image'));
     for (const imgEl of images) {
@@ -336,6 +336,16 @@ export function svgHasUnembeddedLinkedImages(svg: SVGSVGElement): boolean {
         if (href.startsWith('#')) continue;
         if (/^data:image\//i.test(href)) continue;
         return true;
+    }
+    const htmlImages = Array.from(svg.querySelectorAll('img'));
+    for (const imgEl of htmlImages) {
+        const src = (imgEl.getAttribute('src') ?? '').trim();
+        if (src && !/^data:image\//i.test(src)) return true;
+        const srcset = (imgEl.getAttribute('srcset') ?? '').trim();
+        if (srcset) {
+            const candidates = srcset.split(',').map(part => part.trim().split(/\s+/)[0]).filter(Boolean);
+            if (candidates.some(url => !/^data:image\//i.test(url))) return true;
+        }
     }
     return false;
 }
@@ -453,7 +463,15 @@ export function diagramSVG(host: Element): string {
         // Synthesize explicit root viewBox for SVGs lacking one so scaled PNG rasterization never clips (S5-23).
         svg.setAttribute('viewBox', `0 0 ${width} ${height}`);
     }
-    svg.setAttribute('xmlns', 'http://www.w3.org/2000/svg'); svg.setAttribute('width', String(width)); svg.setAttribute('height', String(height));
+    // Remove any null-namespace `xmlns` attribute on the root `<svg>` and set it in the XMLNS
+    // namespace so `XMLSerializer` never emits duplicate `xmlns` declarations on HTML-parsed SVGs (W29-13).
+    for (const attr of Array.from(svg.attributes)) {
+        if (attr.namespaceURI === null && attr.name === 'xmlns') {
+            svg.removeAttributeNode(attr);
+        }
+    }
+    svg.setAttributeNS('http://www.w3.org/2000/xmlns/', 'xmlns', 'http://www.w3.org/2000/svg');
+    svg.setAttribute('width', String(width)); svg.setAttribute('height', String(height));
     svg.style.width = width + 'px'; svg.style.height = height + 'px'; svg.style.maxWidth = 'none'; svg.style.margin = '0'; svg.style.display = 'block';
     // Preserve authored backgrounds on referenced SVG images (and any inline SVG carrying an explicit
     // non-transparent background) so light-text-on-dark drawings never vanish against a light page (W17-02).

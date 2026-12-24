@@ -134,10 +134,12 @@ function prepareTypstMathForTranspile(typstCode: string): { cleaned: string; lit
                                 continue;
                             }
                         }
-                        decoded += next;
+                        decoded += '\\' + next;
                         i += 2;
                     } else {
-                        decoded += next;
+                        // Preserve literal backslash for unrecognized Typst string escapes (e.g. "C:\Users", "\alpha")
+                        // matching native Typst before LaTeX text escaping (W29-11).
+                        decoded += '\\' + next;
                         i += 2;
                     }
                     continue;

@@ -145,6 +145,7 @@ const DISPLAY_JSON_SCHEMA = (() => {
     };
     const implicit = schemaAny.compiledImplicit;
     const baseInt = implicit?.find(t => t.tag === 'tag:yaml.org,2002:int');
+    const baseFloat = implicit?.find(t => t.tag === 'tag:yaml.org,2002:float');
     if (!implicit || !baseInt) {
         return jsyaml.JSON_SCHEMA;
     }
@@ -158,9 +159,20 @@ const DISPLAY_JSON_SCHEMA = (() => {
             return typeof num === 'number' && Number.isSafeInteger(num) ? num : data;
         },
     });
-    const replacedImplicit = implicit.map(t =>
-        (t.tag === 'tag:yaml.org,2002:int' ? preserveUnsafeInt : (t as unknown as jsyaml.Type))
-    );
+    // Preserve exact YAML float lexemes so high-precision decimals, financial amounts, and
+    // subnormal/extreme exponents never silently round, overflow, or underflow to 0 (W29-09).
+    const preserveExactFloat = baseFloat
+        ? new jsyaml.Type('tag:yaml.org,2002:float', {
+            kind: 'scalar',
+            resolve: (data: string) => baseFloat.resolve(data),
+            construct: (data: string) => data,
+        })
+        : null;
+    const replacedImplicit = implicit.map(t => {
+        if (t.tag === 'tag:yaml.org,2002:int') return preserveUnsafeInt;
+        if (preserveExactFloat && t.tag === 'tag:yaml.org,2002:float') return preserveExactFloat;
+        return t as unknown as jsyaml.Type;
+    });
     return new jsyaml.Schema({
         implicit: replacedImplicit,
         explicit: schemaAny.compiledExplicit ?? [],

@@ -273,9 +273,33 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         return false;
     }
 
+    const isInsideClosedDetailsBody = (node: Node): boolean => {
+        let cur: Element | null = node.parentElement;
+        while (cur && cur !== root) {
+            if (cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {
+                const firstSummary = cur.querySelector(':scope > summary');
+                if (!firstSummary || !firstSummary.contains(node)) return true;
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    };
+
+    const hasConcealedClosedDetailsBody = (details: Element): boolean => {
+        if (details.tagName !== 'DETAILS' || (details as HTMLDetailsElement).open) return false;
+        const firstSummary = details.querySelector(':scope > summary');
+        for (const child of Array.from(details.childNodes)) {
+            if (child === firstSummary) continue;
+            if (child.nodeType === Node.TEXT_NODE && !(child.textContent || '').trim()) continue;
+            return true;
+        }
+        return false;
+    };
+
     const rendererOwnedOpaqueSelectors = '.block-copy-tools,.selection-copy-tools,.diagram-tools,.mermaid-tools,.error-feedback-controls,.diagram-action-error,.blockquote-placeholder,.source-diff-gutter,.flux-math,.flux-math-source,.mermaid,.vega-diagram,.graphviz-diagram,.typst-math-block,.markdown-alert > .markdown-alert-title';
     const hasAuthoredHiddenDescendant = (node: Element): boolean => {
         if (isVisibilityHidden(node)) return true;
+        if (hasConcealedClosedDetailsBody(node)) return true;
         for (const el of Array.from(node.querySelectorAll('*'))) {
             if (isRendererOwned(el, 'ui-control') || isRendererOwned(el, 'diff-marker') || isRendererOwned(el, 'ui-wrapper') || isRendererOwned(el, 'alert-title')) continue;
             if (el.closest(rendererOwnedOpaqueSelectors)) continue;
@@ -283,7 +307,8 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
             if (
                 el.matches('[hidden],[aria-hidden="true"],script,style') ||
                 getCachedStyle(el).display === 'none' ||
-                isVisibilityHidden(el)
+                isVisibilityHidden(el) ||
+                hasConcealedClosedDetailsBody(el)
             ) {
                 return true;
             }
@@ -344,6 +369,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
      */
     const convertFootnoteItemBody = (item: Element): string => {
         const cloneItemNode = (node: Node): Node | null => {
+            if (isInsideClosedDetailsBody(node)) return null;
             if (node.nodeType === Node.TEXT_NODE) {
                 if (isVisibilityHidden(node.parentElement)) return null;
                 return document.createTextNode(node.textContent || '');
@@ -437,6 +463,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     };
     function clone(node: Node, nested = false): Node | null {
         if (!range.intersectsNode(node)) return null;
+        if (!source && isInsideClosedDetailsBody(node)) return null;
         if (node.nodeType === Node.TEXT_NODE) {
             if (!source && isVisibilityHidden(node.parentElement)) return null;
             const start = node === range.startContainer ? range.startOffset : 0;

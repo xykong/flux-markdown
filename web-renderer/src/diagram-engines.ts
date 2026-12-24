@@ -14,6 +14,7 @@ let mermaidInstance: typeof import('mermaid')['default'] | null = null;
 let mermaidCurrentTheme: string | null = null;
 let mermaidRenderCounter = 0;
 let graphvizRenderCounter = 0;
+let vegaRenderCounter = 0;
 let graphvizInstance: { dot: (src: string) => string } | null = null;
 let defaultVegaTimeoutMs = 15000;
 const MERMAID_MAX_TEXT_SIZE = 50000;
@@ -1153,6 +1154,7 @@ export async function renderVegaDiagrams(
         }
     }
 
+    const reservedVegaIds = outputDiv ? collectReservedDocumentIds([outputDiv]) : collectReservedDocumentIds(roots);
     for (const block of vegaBlocks) {
         if (!isCurrent() || signal?.aborted) return;
         const pre = block.parentElement;
@@ -1180,10 +1182,15 @@ export async function renderVegaDiagrams(
                 wrapper.setAttribute('data-vega-dark-backdrop', 'true');
             }
             rememberDiagramSource(wrapper, isVegaLite ? 'vega-lite' : 'vega', src);
-            wrapper.innerHTML = sanitizeDiagramHTML(svgStr);
-            if (!wrapper.querySelector('svg')) {
+            // Remap any Vega-generated SVG IDs (e.g. `clip1`, `clip2`) against surviving document
+            // heading/anchor IDs and earlier staged diagrams before mounting (W29-14).
+            const vegaTemplate = document.createElement('template');
+            vegaTemplate.innerHTML = sanitizeDiagramHTML(svgStr);
+            if (!vegaTemplate.content.querySelector('svg')) {
                 throw new Error('Vega returned no SVG');
             }
+            ensureUniqueSvgIds(vegaTemplate.content, reservedVegaIds, `flux-vega-${++vegaRenderCounter}`);
+            wrapper.appendChild(vegaTemplate.content);
             copySourceRange(pre, wrapper);
             pre.replaceWith(wrapper);
             onDiagramMounted?.(wrapper);
@@ -1353,6 +1360,7 @@ export async function refreshThemeDependentDiagrams(
             const vegaLiteModule = needsVL ? await import('vega-lite') : null;
             if (!stillActive()) return 'stale';
             const isDark = theme === 'dark';
+            const reservedVegaThemeIds = collectReservedDocumentIds(scopeRoots);
             for (const div of vegaDivs) {
                 if (!stillActive() || !div.isConnected) return 'stale';
                 const stored = originalDiagramSource(div);
@@ -1374,7 +1382,8 @@ export async function refreshThemeDependentDiagrams(
                     if (!verifyTemplate.content.querySelector('svg')) {
                         throw new Error('Vega returned no SVG');
                     }
-                    stagedVega.push({ div, sanitized, needsDarkPrintBackdrop: authorBg.needsDarkPrintBackdrop });
+                    ensureUniqueSvgIds(verifyTemplate.content, reservedVegaThemeIds, `flux-vega-theme-${++vegaRenderCounter}`);
+                    stagedVega.push({ div, sanitized: verifyTemplate.innerHTML, needsDarkPrintBackdrop: authorBg.needsDarkPrintBackdrop });
                 } catch (err) {
                     if (err instanceof VegaAbortedError || !stillActive()) return 'stale';
                     logToSwift('[Vega] Theme refresh failed; preserving previous batch');

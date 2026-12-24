@@ -639,10 +639,16 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 if (startsWithBoundary) {
                     const hasMarkdownLink = /\]\([^)]*\)/.test(rest);
                     const restWithoutLinks = rest.replace(/\[[^\]]*\]\([^)]*\)/g, ' ');
-                    const hasMathSyntax = /[\\^_=+*]/.test(restWithoutLinks);
+                    // Strip balanced Markdown emphasis spans (`**...**`, `*...*`, `___...___`, `__...__`, `_..._`)
+                    // before checking for math operators so prose emphasis between a price and formula
+                    // (e.g. `价格为$5，**折扣**为$x$。`) does not look like multiplication/subscripts (W29-10).
+                    const restWithoutEmphasis = restWithoutLinks
+                        .replace(/(\*{1,3})(?=[^\s*$])([^$]*?[^\s*$])\1/g, ' $2 ')
+                        .replace(/(^|[\s,，;；:：.。!！?？\-–—、([{"'“‘])(_{1,3})(?=[^\s_$])([^$]*?[^\s_$])\2(?=$|[\s,，;；:：.。!！?？\-–—、)\]}"'”’])/g, '$1 $3 ');
+                    const hasMathSyntax = /[\\^_=+*]/.test(restWithoutEmphasis);
                     if (!hasMathSyntax) {
-                        const hasCjkOrProsePunct = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}，。；：！？、]/u.test(restWithoutLinks);
-                        const hasProseWord = /(?:^|[\s,;:(\[{'"“‘\-–—])([A-Za-z]{2,})(?=$|[\s,.;:!?)\]}'"”’\-–—])/.test(restWithoutLinks);
+                        const hasCjkOrProsePunct = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}，。；：！？、]/u.test(restWithoutEmphasis);
+                        const hasProseWord = /(?:^|[\s,;:(\[{'"“‘\-–—])([A-Za-z]{2,})(?=$|[\s,.;:!?)\]}'"”’\-–—])/.test(restWithoutEmphasis);
                         const endsWithClausePunct = /[，,;:；：.!?。！？]$/.test(rest);
                         if (hasMarkdownLink || hasCjkOrProsePunct || hasProseWord || endsWithClausePunct) {
                             return true;

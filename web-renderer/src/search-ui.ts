@@ -91,6 +91,7 @@ export class SearchUI {
 
 		this.prevButton = this.createButton("prev", "↑", labels.previous);
 		this.nextButton = this.createButton("next", "↓", labels.next);
+		this.updateButtonStates(false);
 
 		const optionsGroup = document.createElement("div");
 		optionsGroup.className = "search-options";
@@ -413,6 +414,7 @@ export class SearchUI {
 		this.searchEngine.clear();
 		this.searchInput.value = "";
 		this.updateMatchCounter(0, 0);
+		this.updateButtonStates(false);
 		this.hideError();
 		updateReadingControlsLayout();
 

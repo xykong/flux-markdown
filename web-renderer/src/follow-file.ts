@@ -143,7 +143,10 @@ export function documentSelection(root: HTMLElement): boolean {
     return clamped.toString().length > 0 || !!clamped.cloneContents().querySelector('img, svg, hr');
 }
 export function copyPending(root: HTMLElement): boolean {
-    return !!root.querySelector('[data-copy-state="pending"]');
+    for (const el of Array.from(root.querySelectorAll('[data-copy-state="pending"]'))) {
+        if (isRendererOwned(el, 'ui-control')) return true;
+    }
+    return false;
 }
 export async function waitForSafeCommit(
     root: HTMLElement,

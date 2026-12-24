@@ -98,8 +98,14 @@ export async function verifyPackagedTypstArtifacts(
     const isPreloadSentinel = (v: unknown): v is PreloadFontsSentinel =>
         typeof v === 'object' && v !== null && Array.isArray((v as PreloadFontsSentinel).__fluxPreloadFonts);
 
+    interface SvgCallSnapshot {
+        compiler?: unknown;
+        renderer?: unknown;
+        usedDisableDefaultFonts: boolean;
+        usedPreloadFonts: unknown[][];
+    }
     const instances: StubTypstSnippet[] = [];
-    const svgReceivers: StubTypstSnippet[] = [];
+    const svgSnapshots: SvgCallSnapshot[] = [];
 
     class StubTypstSnippet {
         compiler?: unknown;
@@ -129,7 +135,14 @@ export async function verifyPackagedTypstArtifacts(
             this.renderer = typeof opts?.getModule === 'function' ? opts.getModule() : undefined;
         }
         async svg(): Promise<string> {
-            svgReceivers.push(this);
+            // W29-15: Snapshot bindings at the exact moment `svg()` runs so post-render mutations
+            // on the same snippet instance cannot retroactively satisfy resource configuration checks.
+            svgSnapshots.push({
+                compiler: this.compiler,
+                renderer: this.renderer,
+                usedDisableDefaultFonts: this.usedDisableDefaultFonts,
+                usedPreloadFonts: this.usedPreloadFonts.map(group => [...group]),
+            });
             return '<svg width="10" height="10"></svg>';
         }
     }
@@ -211,7 +224,7 @@ export async function verifyPackagedTypstArtifacts(
     } catch {
         // Post-svg DOM/render helpers may throw in the minimal VM; assert svg() receiver bindings below.
     }
-    if (svgReceivers.length === 0) {
+    if (svgSnapshots.length === 0) {
         throw new Error('typst-native renderTypstViaNative did not invoke svg() on any TypstSnippet instance');
     }
 
@@ -220,7 +233,7 @@ export async function verifyPackagedTypstArtifacts(
     const expectedMathFontPath = `/assets/${mathFont}`;
     const expectedTextFontPath = `/assets/${textFont}`;
 
-    for (const configured of svgReceivers) {
+    for (const configured of svgSnapshots) {
         if (configured.compiler === undefined || configured.renderer === undefined) {
             throw new Error('Active TypstSnippet svg() receiver missing setCompilerInitOptions or setRendererInitOptions getModule binding');
         }
@@ -498,6 +511,31 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 ].join(''),
             });
             await expect(verifyPackagedTypstArtifacts(lazyValidReceiverDir, expectedSources)).resolves.toBeUndefined();
+
+            // W29-15 negative control: configuring the SAME snippet instance AFTER `await e.svg()`
+            // must be rejected because resource bindings were absent when rendering ran.
+            const postRenderConfigDir = path.join(tmpDir, 'post-render-config');
+            writeCase(postRenderConfigDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': [
+                    'const A=""+new URL("NewCMMath-Regular-c.otf",import.meta.url).href,',
+                    'D=""+new URL("NewCM10-Regular-d.otf",import.meta.url).href,',
+                    'U=""+new URL("typst_ts_web_compiler-a.wasm",import.meta.url).href,',
+                    '$=""+new URL("typst_ts_renderer-b.wasm",import.meta.url).href;',
+                    'async function renderTypstViaNative(){',
+                    'const out=await e.svg();',
+                    'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
+                    'e.setCompilerInitOptions({getModule:()=>U});',
+                    'e.setRendererInitOptions({getModule:()=>$});',
+                    'return out;',
+                    '}',
+                    'export {renderTypstViaNative};',
+                ].join(''),
+            });
+            await expect(verifyPackagedTypstArtifacts(postRenderConfigDir, expectedSources)).rejects.toThrow(/Active TypstSnippet svg\(\) receiver/i);
 
             // Positive control (W24-23): restoring the binding pair passes verification.
             const validBindingsDir = path.join(tmpDir, 'valid-bindings');

@@ -266,6 +266,12 @@ function discardStalePrintRestores(): void {
 window.addEventListener('beforeprint', () => {
     isMutatingForPrint = true;
     try {
+    // W29-18: Apply a queued clearDiffMarks() from a prior active print on the same document
+    // before staging a second print so repeated beforeprint events never drop the clear request.
+    const applyPendingClearFromPriorPrint = pendingClearDiffDuringPrint
+        && isPrintingActive
+        && publishedSurfaceId === activePrintSurfaceId
+        && feedbackEpoch === activePrintEpoch;
     restoreMathPrint?.();
     restoreFrontMatterPrint?.();
     restoreSourcePrint?.();
@@ -274,6 +280,19 @@ window.addEventListener('beforeprint', () => {
     restoreFocusPrint?.();
     restoreSelectionPrint?.();
     discardStalePrintRestores();
+    if (applyPendingClearFromPriorPrint) {
+        const liveRoot = shellElementById('markdown-preview');
+        if (liveRoot) {
+            clearOwnedDiffMarks(liveRoot);
+            const focusedHost = focusedDiagramHostForRoot(liveRoot);
+            if (focusedHost && !liveRoot.contains(focusedHost)) {
+                clearOwnedDiffMarks(focusedHost);
+                if (focusedHost.parentElement?.classList.contains('error-feedback-region') && isRendererOwned(focusedHost.parentElement, 'ui-wrapper')) {
+                    clearOwnedDiffMarks(focusedHost.parentElement);
+                }
+            }
+        }
+    }
 
     const root = shellElementById('markdown-preview');
     if (!root) return;
@@ -1045,17 +1064,20 @@ interface PendingProgressiveAnchorClick {
 }
 let pendingProgressiveAnchors: PendingProgressiveAnchorEntry[] = [];
 let pendingProgressiveAnchorClick: PendingProgressiveAnchorClick | null = null;
+let lastRevealedProgressiveAnchorTarget: { target: HTMLElement; generation: number; navRevision: number } | null = null;
 
 function clearProgressiveAnchorState(): void {
     pendingProgressiveAnchors = [];
     pendingProgressiveAnchorClick = null;
+    lastRevealedProgressiveAnchorTarget = null;
 }
 
 /**
  * Resolves an anchor target consistently with the full parsed heading/explicit-ID inventory for the
- * current generation while progressive slices are still mounting (W27-03). Defers any provisional
- * match that a not-yet-mounted exact slug/ID target can supersede so neither link clicks nor native
- * `navigateDocumentPosition` jump to the wrong heading.
+ * current generation while progressive slices are still mounting (W27-03, W29-06). Defers any
+ * provisional match that a not-yet-mounted exact slug/ID target can supersede so neither link clicks
+ * nor native `navigateDocumentPosition` jump to the wrong heading, indexing mounted IDs in a single
+ * O(N) pass rather than scanning the DOM per pending anchor.
  */
 function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLElement | null; deferred: boolean } {
     const root = shellElementById('markdown-preview');
@@ -1064,16 +1086,34 @@ function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLEle
         return { element: findElementByAnchorInRoot(anchorId, root), deferred: false };
     }
     const mountedAnchors = Array.from(root.querySelectorAll<HTMLElement>('[id], [data-heading-slug]'));
-    const mountedSlugEl = mountedAnchors.find(el => el.getAttribute('data-heading-slug') === anchorId) ?? null;
-    const mountedIdEl = mountedAnchors.find(el => el.getAttribute('id') === anchorId) ?? null;
+    const mountedIdCounts = new Map<string, number>();
+    let mountedSlugEl: HTMLElement | null = null;
+    let mountedIdEl: HTMLElement | null = null;
+    for (const el of mountedAnchors) {
+        const id = el.getAttribute('id');
+        if (id) {
+            mountedIdCounts.set(id, (mountedIdCounts.get(id) ?? 0) + 1);
+            if (!mountedIdEl && id === anchorId) mountedIdEl = el;
+        }
+        if (!mountedSlugEl && el.getAttribute('data-heading-slug') === anchorId) {
+            mountedSlugEl = el;
+        }
+    }
 
     let hasUnmountedSlugMatch = false;
     let hasUnmountedIdMatch = false;
+    const matchedIdSeenCounts = new Map<string, number>();
     for (const entry of pendingProgressiveAnchors) {
-        const mounted = entry.id ? findElementByExactId(entry.id) : null;
-        if (mounted && root.contains(mounted)) continue;
-        if (entry.slug === anchorId) hasUnmountedSlugMatch = true;
-        if (entry.id === anchorId) hasUnmountedIdMatch = true;
+        const matchesSlug = entry.slug === anchorId;
+        const matchesId = entry.id === anchorId;
+        if (!matchesSlug && !matchesId) continue;
+        if (entry.id) {
+            const seenCount = (matchedIdSeenCounts.get(entry.id) ?? 0) + 1;
+            matchedIdSeenCounts.set(entry.id, seenCount);
+            if (seenCount <= (mountedIdCounts.get(entry.id) ?? 0)) continue;
+        }
+        if (matchesSlug) hasUnmountedSlugMatch = true;
+        if (matchesId) hasUnmountedIdMatch = true;
         if (hasUnmountedSlugMatch && hasUnmountedIdMatch) break;
     }
 
@@ -1163,13 +1203,25 @@ function flushPendingProgressiveAnchorClick(): void {
         if (exactHeading) {
             pendingProgressiveAnchorClick = null;
             req.onTocResolved?.(exactHeading);
+            lastRevealedProgressiveAnchorTarget = {
+                target: exactHeading,
+                generation: renderGeneration,
+                navRevision: getReadingNavigationRevision(),
+            };
             return;
         }
         if (pendingProgressiveDirection !== 'none') return;
         pendingProgressiveAnchorClick = null;
         const resolved = findElementByExactId(req.targetId);
         const fallback = (resolved && root.contains(resolved) ? resolved : null) ?? findElementByAnchorInRoot(req.targetId, root);
-        if (fallback) req.onTocResolved?.(fallback);
+        if (fallback) {
+            req.onTocResolved?.(fallback);
+            lastRevealedProgressiveAnchorTarget = {
+                target: fallback,
+                generation: renderGeneration,
+                navRevision: getReadingNavigationRevision(),
+            };
+        }
         return;
     }
     const { element, deferred } = resolveAnchorForCurrentGeneration(req.targetId);
@@ -1181,6 +1233,11 @@ function flushPendingProgressiveAnchorClick(): void {
         : element;
     if (req.fromFocusDialog) closeDiagramFocus({ restoreState: false });
     jumpToReadingTarget(scrollTarget, req.focusReturnState);
+    lastRevealedProgressiveAnchorTarget = {
+        target: scrollTarget,
+        generation: renderGeneration,
+        navRevision: getReadingNavigationRevision(),
+    };
 }
 let defaultCopyFormatRevision = 0;
 let renderMode: 'preview' | 'source' = 'preview';
@@ -1528,7 +1585,10 @@ function restorePublishedSurface(
                 targetTheme,
                 isCurrent,
                 logToSwift,
-                el => prepareSVGImages([el], refreshOptions),
+                el => {
+                    prepareSVGImages([el], refreshOptions);
+                    prepareRenderedImages([el], refreshOptions);
+                },
                 { protectSelection: currentContext === 'quicklook', signal: themeSignal }
             ).then((outcome) => {
                 if (outcome === 'committed' && isCurrent()) {
@@ -2349,6 +2409,8 @@ function attachRenderedImageLifecycle(
     }
 }
 
+const preparedRenderedImages = new WeakSet<Element>();
+
 function prepareRenderedImages(roots: readonly Element[], options: RenderOptions): void {
     // Capture folder capability once as a primitive boolean so retained image listeners never
     // close over `options` (`prevContent`, `imageData`, `imageAssets`) (W20-06).
@@ -2368,6 +2430,8 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
     };
 
     (queryRoots(roots, 'source[srcset]') as HTMLSourceElement[]).forEach(sourceEl => {
+        if (preparedRenderedImages.has(sourceEl)) return;
+        preparedRenderedImages.add(sourceEl);
         const srcset = sourceEl.getAttribute('srcset');
         if (!srcset) return;
         const picture = sourceEl.closest('picture');
@@ -2383,6 +2447,8 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
     });
 
     (queryRoots(roots, 'img[src], img[srcset], img[data-invalid-image-source="true"], picture img') as HTMLImageElement[]).forEach(img => {
+        if (preparedRenderedImages.has(img)) return;
+        preparedRenderedImages.add(img);
         if (img.getAttribute('data-invalid-image-source') === 'true') {
             // Authored non-empty `srcset` was stripped as invalid by sanitizer (W14-06): mark
             // as an owned local image failure so inline recovery, Report controls, and export
@@ -2629,11 +2695,19 @@ function prepareSVGImages(roots: readonly Element[], options: RenderOptions): vo
     });
 }
 
+let fontSizeRevision = 0;
+let contentsSideRevision = 0;
+let nativeToolbarWidthRevision = 0;
+
 window.exportHTML = exportDocumentHTML;
 window.exportHTMLPackage = exportDocumentHTMLPackage;
-window.setNativeToolbarWidth = setNativeToolbarWidth;
+window.setNativeToolbarWidth = function (width: number | null) {
+    ++nativeToolbarWidthRevision;
+    setNativeToolbarWidth(width);
+};
 
 window.setContentsSide = function (side: string) {
+    ++contentsSideRevision;
     const normalized = side === 'left' ? 'left' : 'right';
     if (document.documentElement.dataset.tocSide === normalized) return;
     const anchor = captureReadingAnchor();
@@ -2659,37 +2733,7 @@ function applyRootFontSize(outputDiv: HTMLElement, px: number): void {
     outputDiv.style.setProperty('--source-font-size', clamped + 'px');
 }
 
-/** Shared shell initialization for both Preview and Source View so direct Source opens stay consistent. */
-function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolean {
-    if (options.fontSize) {
-        applyRootFontSize(outputDiv, options.fontSize);
-    }
-    if (options.nativeToolbarWidth !== undefined) {
-        setNativeToolbarWidth(options.nativeToolbarWidth);
-    }
-
-    currentContext = options.context ?? currentContext ?? 'app';
-    window.__fluxContext = currentContext;
-    document.documentElement.setAttribute('data-context', currentContext);
-    document.documentElement.setAttribute('data-can-open-in-host-app', options.canOpenInHostApp === false ? 'false' : 'true');
-    if (options.isFileBacked !== undefined) {
-        document.documentElement.setAttribute('data-file-backed', options.isFileBacked ? 'true' : 'false');
-    } else if (!document.documentElement.hasAttribute('data-file-backed')) {
-        document.documentElement.setAttribute('data-file-backed', 'true');
-    }
-    // Compact Finder panes force #search-container hidden in CSS; clear any prior Find session on entry (W21-18).
-    if (currentContext === 'finder') {
-        searchUI?.hide({ restoreFocus: false });
-        searchEngine?.clear();
-    }
-
-    if (options.contentsSide !== undefined) window.setContentsSide(options.contentsSide);
-
-    if (options.uiLanguage !== undefined) {
-        window.__fluxLang = options.uiLanguage === 'system' ? undefined : options.uiLanguage;
-    }
-    const interfaceIsRtl = applyInterfaceDirection();
-
+function ensureShellComponents(): void {
     const controlsElement = shellElementById('reading-controls');
     if (controlsElement && !readingControls?.isMounted()) {
         readingControls?.dispose();
@@ -2721,8 +2765,6 @@ function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolea
         } catch {
             logToSwift('JS Warning: Search initialization failed');
         }
-    } else {
-        searchUI.refreshLabels();
     }
     if (!helpOverlay) {
         try {
@@ -2730,10 +2772,7 @@ function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolea
         } catch {
             logToSwift('JS Warning: HelpOverlay initialization failed');
         }
-    } else {
-        helpOverlay.refreshLanguage();
     }
-    refreshErrorFeedbackLanguage();
     const collapseSlot = shellElementById('collapse-btn-container');
     if (!blockquoteCollapse || !collapseSlot?.contains(collapseSlot.querySelector('.blockquote-collapse-toggle'))) {
         blockquoteCollapse = null;
@@ -2743,6 +2782,56 @@ function initializeShell(options: RenderOptions, outputDiv: HTMLElement): boolea
             logToSwift('JS Warning: BlockquoteCollapse initialization failed');
         }
     }
+}
+
+/** Shared shell initialization for both Preview and Source View so direct Source opens stay consistent. */
+function initializeShell(
+    options: RenderOptions,
+    outputDiv: HTMLElement,
+    revs?: { startFontSizeRev?: number; startContentsSideRev?: number; startNativeToolbarWidthRev?: number }
+): boolean {
+    if (options.fontSize && (revs?.startFontSizeRev === undefined || fontSizeRevision === revs.startFontSizeRev)) {
+        applyRootFontSize(outputDiv, options.fontSize);
+    }
+    if (options.nativeToolbarWidth !== undefined && (revs?.startNativeToolbarWidthRev === undefined || nativeToolbarWidthRevision === revs.startNativeToolbarWidthRev)) {
+        setNativeToolbarWidth(options.nativeToolbarWidth);
+    }
+
+    currentContext = options.context ?? currentContext ?? 'app';
+    window.__fluxContext = currentContext;
+    document.documentElement.setAttribute('data-context', currentContext);
+    document.documentElement.setAttribute('data-can-open-in-host-app', options.canOpenInHostApp === false ? 'false' : 'true');
+    if (options.isFileBacked !== undefined) {
+        document.documentElement.setAttribute('data-file-backed', options.isFileBacked ? 'true' : 'false');
+    } else if (!document.documentElement.hasAttribute('data-file-backed')) {
+        document.documentElement.setAttribute('data-file-backed', 'true');
+    }
+    // Compact Finder panes force #search-container hidden in CSS; clear any prior Find session on entry (W21-18).
+    if (currentContext === 'finder') {
+        searchUI?.hide({ restoreFocus: false });
+        searchEngine?.clear();
+    }
+
+    if (options.contentsSide !== undefined && (revs?.startContentsSideRev === undefined || contentsSideRevision === revs.startContentsSideRev)) {
+        const normalized = options.contentsSide === 'left' ? 'left' : 'right';
+        if (document.documentElement.dataset.tocSide !== normalized) {
+            const anchor = captureReadingAnchor();
+            document.documentElement.dataset.tocSide = normalized;
+            if (toc?.isMounted()) toc.updateLayout();
+            updateReadingControlsLayout();
+            restoreReadingAnchor(anchor);
+        }
+    }
+
+    if (options.uiLanguage !== undefined) {
+        window.__fluxLang = options.uiLanguage === 'system' ? undefined : options.uiLanguage;
+    }
+    const interfaceIsRtl = applyInterfaceDirection();
+
+    ensureShellComponents();
+    searchUI?.refreshLabels();
+    helpOverlay?.refreshLanguage();
+    refreshErrorFeedbackLanguage();
     return interfaceIsRtl;
 }
 
@@ -2809,11 +2898,13 @@ async function renderMarkdownImpl(
     // Resolve effective context once before preflight/mode/selection/engine decisions (W22-04).
     const effectiveContext: 'quicklook' | 'app' | 'finder' = options.context ?? currentContext ?? 'app';
     const followCapable = effectiveContext === 'quicklook' && options.followFile === true && options.format !== 'tsv';
-    document.documentElement.dataset.followControl = String(followCapable);
     const documentIdentity = options.documentId || options.documentGeneration || `${effectiveContext}:${options.baseUrl || ''}/${options.filename || ''}`;
     const sameDocument = renderedDocumentIdentity !== undefined && renderedDocumentIdentity === documentIdentity && renderedViewMode === 'preview';
     const protectSelection = effectiveContext === 'quicklook' && currentContext === 'quicklook' &&
         sameDocument && options.format !== 'tsv';
+    if (!protectSelection) {
+        document.documentElement.dataset.followControl = String(followCapable);
+    }
     const outputRoot = shellElementById('markdown-preview');
     const startFeedbackEpoch = feedbackEpoch;
     const inheritedActiveRender = (
@@ -2872,7 +2963,10 @@ async function renderMarkdownImpl(
         }
     }
 
-    if (!followCapable || !sameDocument || (outputRoot && followFile && !followFile.owns(outputRoot))) {
+    // W29-03: For selection-protected same-document replacements, retain the published Follow
+    // controller, snapshot, and follow-control visibility until the replacement actually commits
+    // so cancelling before commit preserves a paused Follow session intact.
+    if (!protectSelection && (!followCapable || !sameDocument || (outputRoot && followFile && !followFile.owns(outputRoot)))) {
         followFile?.dispose(); followFile = undefined; followSnapshot = undefined;
     }
     const previousSurface = capturePublishedSurfaceBeforePreCommit();
@@ -2894,9 +2988,13 @@ async function renderMarkdownImpl(
     clearProgressiveAnchorState();
     deferredSearchRefresh = null;
     selectionPendingSearchRefresh = null;
-    hideLinkOpenFailureNotice();
+    if (!protectSelection) {
+        hideLinkOpenFailureNotice();
+    }
     const wasFollowing = followSnapshot !== undefined;
-    closeDiagramFocus({ restoreState: false });
+    if (!protectSelection) {
+        closeDiagramFocus({ restoreState: false });
+    }
     const followingAtStart = sameDocument && followCapable && followFile?.status().active === true;
     if (activePendingDeferredRender) {
         activePendingDeferredRender.cancelled = true;
@@ -2914,6 +3012,9 @@ async function renderMarkdownImpl(
         requestedTheme = 'default';
     }
     const startThemeRev = ++themeRevision;
+    const startFontSizeRev = fontSizeRevision;
+    const startContentsSideRev = contentsSideRevision;
+    const startNativeToolbarWidthRev = nativeToolbarWidthRevision;
     abortActiveWork(true);
     const renderSignal = activeRenderAbort.signal;
     abortStaleExportWaits();
@@ -2992,31 +3093,57 @@ async function renderMarkdownImpl(
         return;
     }
 
-    // Keep the currently mounted surface's view mode, source snapshot, and copy rules intact
-    // until the replacement preview DOM actually commits (W23-10).
-    applyCodeTheme(options.codeHighlightTheme || 'default');
-    syncDocumentBaseUrl(options.baseUrl);
+    // W29-04: For selection-protected same-document replacements, stage document-specific shell
+    // mutations (base URL, code theme, language, font size, theme, host-app capability, large-doc
+    // flag) until DOM commit so cancelling before commit leaves the visible document A untouched,
+    // while preserving any independent user updates that arrived while B was pending.
+    let interfaceIsRtl = false;
+    let currentTheme: string = requestedTheme;
+    const commitShellSettingsForCurrentRender = (): void => {
+        applyCodeTheme(options.codeHighlightTheme || 'default');
+        syncDocumentBaseUrl(options.baseUrl);
+        interfaceIsRtl = initializeShell(options, outputDiv, {
+            startFontSizeRev,
+            startContentsSideRev,
+            startNativeToolbarWidthRev,
+        });
+        if (themeRevision === startThemeRev) {
+            currentTheme = requestedTheme;
+            activeTheme = currentTheme === 'dark' ? 'dark' : 'default';
+        } else {
+            currentTheme = activeTheme;
+        }
+        document.documentElement.setAttribute('data-theme', currentTheme);
+        document.documentElement.dataset.largeDocument = String(options.format !== 'tsv' && text.length > LARGE_DOCUMENT_CHARS);
+        document.documentElement.dataset.followControl = String(followCapable);
+    };
 
-    const interfaceIsRtl = initializeShell(options, outputDiv);
-
-    // Adopt any updateTheme() that arrived during the initial selection wait rather than overwriting it (W09).
-    let currentTheme: string;
-    if (themeRevision === startThemeRev) {
-        currentTheme = requestedTheme;
-        activeTheme = currentTheme === 'dark' ? 'dark' : 'default';
+    if (protectSelection) {
+        ensureShellComponents();
+        const stagedLang = options.uiLanguage !== undefined
+            ? (options.uiLanguage === 'system' ? undefined : options.uiLanguage)
+            : window.__fluxLang;
+        interfaceIsRtl = currentRendererLanguage(stagedLang) === 'ar';
+        currentTheme = themeRevision === startThemeRev ? requestedTheme : activeTheme;
     } else {
-        currentTheme = activeTheme;
+        commitShellSettingsForCurrentRender();
     }
     const mermaidTheme: 'dark' | 'default' = currentTheme === 'dark' ? 'dark' : 'default';
     let renderedDiagramThemeRev = themeRevision;
-    document.documentElement.setAttribute('data-theme', currentTheme);
 
     let releaseFollowCommit: (() => void) | undefined;
     try {
         lastTsvLimited = false;
         lastTsvTruncated = false;
-        document.documentElement.dataset.largeDocument = String(options.format !== 'tsv' && text.length > LARGE_DOCUMENT_CHARS);
         if (options.format === 'tsv') {
+            if (protectSelection) {
+                hideLinkOpenFailureNotice();
+                closeDiagramFocus({ restoreState: false });
+                if (!followCapable || !sameDocument || (outputDiv && followFile && !followFile.owns(outputDiv))) {
+                    followFile?.dispose(); followFile = undefined; followSnapshot = undefined;
+                }
+                commitShellSettingsForCurrentRender();
+            }
             if (keepExistingFeedbackUntilCommit && !protectSelection) {
                 pruneDiagramActions(targetFeedbackGen);
             }
@@ -3083,11 +3210,15 @@ async function renderMarkdownImpl(
         const windowLine = options.sourceLineStart ?? 0;
         const unknownLineOffset = options.sourceLineStartUnknown === true;
         const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true || unknownLineOffset;
-        const fm = suppressFrontMatter ? { yaml: null, body: text, closingLine: undefined } : extractFrontMatter(text);
+        // W29-08: Strip one leading UTF-8 BOM (U+FEFF) at the known document start so frontmatter
+        // delimiters (`---`) and first-line headings (`# Header`) parse identically to BOM-free files.
+        const strippedLeadingBom = !suppressFrontMatter && text.startsWith('\uFEFF') ? 1 : 0;
+        const parseText = strippedLeadingBom ? text.slice(1) : text;
+        const fm = suppressFrontMatter ? { yaml: null, body: parseText, closingLine: undefined } : extractFrontMatter(parseText);
         const { yaml, body } = fm;
         const sourceLineOffset = windowLine + (body.length === 0 && fm.closingLine !== undefined
             ? fm.closingLine
-            : text.slice(0, text.length - body.length).split(/\r\n|\r|\n/).length - 1);
+            : parseText.slice(0, parseText.length - body.length).split(/\r\n|\r|\n/).length - 1);
         const frontMatterEndLine = fm.closingLine ?? sourceLineOffset;
         const frontMatterRendered = yaml ? renderFrontMatterHtmlDetailed(yaml) : null;
         const frontMatterHtml = frontMatterRendered
@@ -3110,7 +3241,7 @@ async function renderMarkdownImpl(
         const showLineNumbers = options.showLineNumbers !== false;
 
         installSourceRuleWrappers(parser);
-        const prefix = text.slice(0, text.length - body.length);
+        const prefix = text.slice(0, strippedLeadingBom + (parseText.length - body.length));
         const key = followKey(options, effectiveContext);
         const following = followCapable && followFile?.status().active === true;
         // Skip scanning image payloads when Follow cannot compare or save a snapshot, and reuse
@@ -3590,7 +3721,14 @@ async function renderMarkdownImpl(
         // Close any Diagram Focus modal opened while waiting for selection/async renders BEFORE
         // tearing down controls or committing DOM, without restoring stale reading state (W6-08).
         closeDiagramFocus({ restoreState: false });
+        hideLinkOpenFailureNotice();
         hideLinkStatusBar();
+        if (protectSelection) {
+            if (!followCapable || !sameDocument || (outputDiv && followFile && !followFile.owns(outputDiv))) {
+                followFile?.dispose(); followFile = undefined; followSnapshot = undefined;
+            }
+            commitShellSettingsForCurrentRender();
+        }
 
         // Freeze paused Follow anchor across DOM replacement using an ownership token so a
         // superseded render's cleanup can never unfreeze the next render's commit (W13-01).
@@ -3951,6 +4089,20 @@ async function renderMarkdownImpl(
                 blockquoteCollapse.setInitialState(options.collapseBlockquotes === true);
             }
         }
+        // W29-05: Keep an anchor target explicitly revealed by a deferred progressive link/TOC
+        // click open through initial blockquote collapse unless a newer navigation superseded it,
+        // without issuing redundant scrollIntoView calls when no ancestor was collapsed.
+        if (
+            lastRevealedProgressiveAnchorTarget
+            && lastRevealedProgressiveAnchorTarget.generation === callId
+            && lastRevealedProgressiveAnchorTarget.navRevision === getReadingNavigationRevision()
+            && outputDiv.contains(lastRevealedProgressiveAnchorTarget.target)
+            && lastRevealedProgressiveAnchorTarget.target.closest('blockquote[data-flux-collapsed="true"], .markdown-alert[data-flux-collapsed="true"]')
+        ) {
+            revealCollapsedAncestors(lastRevealedProgressiveAnchorTarget.target, { focus: false });
+            lastRevealedProgressiveAnchorTarget.target.scrollIntoView({ behavior: 'auto', block: 'start' });
+        }
+        lastRevealedProgressiveAnchorTarget = null;
 
         // Detect RTL direction strictly from visible prose (link labels, headings, paragraphs) so
         // hidden ASCII URLs or code fences cannot flip an Arabic document to LTR (W16-11).
@@ -3965,6 +4117,7 @@ async function renderMarkdownImpl(
 
         const handleDiagramMounted = (el: Element) => {
             prepareSVGImages([el], options);
+            prepareRenderedImages([el], options);
         };
 
         // Once this Quick Look preview DOM is live and interactive, protect active selections
@@ -4271,7 +4424,10 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             blockquoteCollapse?.reset();
             updateReadingControlsLayout();
             const suppressFrontMatter = windowLine > 0 || options.windowStartsAfterByteZero === true || unknownLineOffset;
-            const prefix = suppressFrontMatter ? { yaml: null, body: text, closingLine: undefined } : extractFrontMatter(text);
+            // W29-08: Mirror Preview's single leading UTF-8 BOM stripping for source outline parsing
+            // while keeping the displayed source text and line mappings untouched.
+            const outlineText = !suppressFrontMatter && text.startsWith('\uFEFF') ? text.slice(1) : text;
+            const prefix = suppressFrontMatter ? { yaml: null, body: outlineText, closingLine: undefined } : extractFrontMatter(outlineText);
             const cachedSource = getSourceParser(options.enableEmoji !== false);
             let sourceTokens: ReturnType<MarkdownIt['parse']>;
             try {
@@ -4282,7 +4438,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             }
             const offset = windowLine + (prefix.body.length === 0 && prefix.closingLine !== undefined
                 ? prefix.closingLine
-                : text.slice(0, text.length - prefix.body.length).split(/\r\n|\r|\n/).length - 1);
+                : outlineText.slice(0, outlineText.length - prefix.body.length).split(/\r\n|\r|\n/).length - 1);
             // Index source rows by data-source-line in a single O(N) pass rather than querying the
             // entire DOM per heading (W13-14).
             const rowsBySourceLine = new Map<string, HTMLElement>();
@@ -4480,7 +4636,10 @@ window.updateTheme = function (theme: string) {
                 normalizedTheme,
                 isCurrent,
                 logToSwift,
-                el => prepareSVGImages([el], refreshOptions),
+                el => {
+                    prepareSVGImages([el], refreshOptions);
+                    prepareRenderedImages([el], refreshOptions);
+                },
                 { protectSelection: currentContext === 'quicklook', signal: themeSignal }
             ).then((outcome) => {
                 if (outcome === 'committed' && isCurrent()) {
@@ -4705,6 +4864,7 @@ document.addEventListener('copy', (e: ClipboardEvent) => {
 });
 
 window.setFontSize = function (px: number) {
+    ++fontSizeRevision;
     const outputDiv = shellElementById('markdown-preview');
     if (outputDiv && Number.isFinite(px)) {
         applyRootFontSize(outputDiv, px);
@@ -4712,6 +4872,7 @@ window.setFontSize = function (px: number) {
 };
 
 window.adjustFontSize = function (delta: number) {
+    ++fontSizeRevision;
     const outputDiv = shellElementById('markdown-preview');
     if (outputDiv && Number.isFinite(delta)) {
         const explicitSource = parseFloat(outputDiv.style.getPropertyValue('--source-font-size') || '');

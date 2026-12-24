@@ -3,6 +3,7 @@ const mockMathRender=jest.fn();
 jest.mock('../src/math-engine',()=>({renderMathSources:(...args:unknown[])=>mockMathRender(...args)}));
 import '../src/index';
 import { waitForSafeCommit } from '../src/follow-file';
+import { markRendererOwned } from '../src/renderer-owned';
 
 beforeEach(()=>{document.body.innerHTML='<div id="markdown-preview"></div><div id="toc-container"></div><div id="search-container"></div>';Range.prototype.getClientRects=jest.fn(()=>[] as unknown as DOMRectList);window.scrollTo=jest.fn();window.getSelection()?.removeAllRanges();});
 test('selection starting during async preparation keeps old copy controls until commit',async()=>{
@@ -26,6 +27,7 @@ test('selection starting during async preparation keeps old copy controls until 
 test('pending clipboard acknowledgement holds commit and cancellation releases stale update',async()=>{
  const root=document.getElementById('markdown-preview')!;
  root.innerHTML='<div data-copy-state="pending">copy</div>';
+ markRendererOwned(root.firstElementChild!, 'ui-control');
  let current=true;let completed=false;
  const waiting=waitForSafeCommit(root,()=>current).then(value=>{completed=true;return value;});
  await Promise.resolve();expect(completed).toBe(false);

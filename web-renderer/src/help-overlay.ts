@@ -4,6 +4,7 @@ import { isPlainTab } from './keyboard-shortcuts';
 import { closeDiagramFocus, isDiagramFocusOpen } from './diagram-focus';
 import { subscribePassiveWheel } from './follow-file';
 import { escapeHtml } from './frontmatter';
+import { isRendererOwned } from './renderer-owned';
 const FIRST_RUN_KEY = 'fluxmd-help-shown-v1';
 const CMD_HOLD_DELAY_MS = 2000;
 const CMD_HOLD_ENABLED_KEY = 'fluxmd-cmd-hold-enabled';
@@ -758,9 +759,11 @@ export class HelpOverlay {
         this.renderedContext = window.__fluxContext || 'app';
         const strings = STRINGS[lang];
         this.overlayEl.setAttribute('aria-label', strings.title);
-        // Move any live link-open failure notice into Help BEFORE rebuilding HTML and shielding
-        // background siblings so it stays visible to assistive tech and inside Help's Tab loop (W24-16).
-        const existingLinkNotice = document.querySelector<HTMLElement>('#flux-link-open-failure-notice');
+        // Move ONLY the renderer-owned live link-open failure notice into Help BEFORE rebuilding
+        // HTML and shielding background siblings so authored headings/elements with that ID are
+        // never removed from the document (W24-16, W29-02).
+        const existingLinkNotice = Array.from(document.querySelectorAll<HTMLElement>('#flux-link-open-failure-notice'))
+            .find(el => isRendererOwned(el, 'ui-control')) ?? null;
         existingLinkNotice?.remove();
         this.overlayEl.innerHTML = this.buildOverlayHTML();
         if (existingLinkNotice) {
@@ -782,7 +785,8 @@ export class HelpOverlay {
 
     public hide(): void {
         if (!this.isVisible || !this.overlayEl) return;
-        const hostedLinkNotice = this.overlayEl.querySelector<HTMLElement>('#flux-link-open-failure-notice');
+        const hostedLinkNotice = Array.from(this.overlayEl.querySelectorAll<HTMLElement>('#flux-link-open-failure-notice'))
+            .find(el => isRendererOwned(el, 'ui-control')) ?? null;
         if (hostedLinkNotice) {
             document.body.appendChild(hostedLinkNotice);
         }

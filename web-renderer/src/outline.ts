@@ -23,6 +23,7 @@ const SHELL_RESERVED_IDS = new Set([
     'help-overlay-close',
     'help-cmd-hold-checkbox',
     'help-toast',
+    'flux-link-open-failure-notice',
     'flux-math-styles',
     'hljs-override-theme',
 ]);

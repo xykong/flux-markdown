@@ -111,7 +111,8 @@ export function openDiagramFocus(host: HTMLElement): boolean {
         toolbar.append(btn);
     }
     toolbar.append(close);dialog.append(toolbar,stage);document.body.append(dialog);stage.append(initialMovable);
-    const existingLinkNotice = document.querySelector<HTMLElement>('#flux-link-open-failure-notice');
+    const existingLinkNotice = Array.from(document.querySelectorAll<HTMLElement>('#flux-link-open-failure-notice'))
+        .find(el => isRendererOwned(el, 'ui-control')) ?? null;
     if (existingLinkNotice && !dialog.contains(existingLinkNotice)) {
         dialog.appendChild(existingLinkNotice);
     }
@@ -229,7 +230,8 @@ export function openDiagramFocus(host: HTMLElement): boolean {
             if(stage.contains(host) && stage.contains(movable)) placeholder.replaceWith(movable);
             else placeholder.remove();
         }
-        const linkNotice = dialog.querySelector<HTMLElement>('#flux-link-open-failure-notice');
+        const linkNotice = Array.from(dialog.querySelectorAll<HTMLElement>('#flux-link-open-failure-notice'))
+            .find(el => isRendererOwned(el, 'ui-control')) ?? null;
         if (linkNotice) {
             document.body.appendChild(linkNotice);
         }
