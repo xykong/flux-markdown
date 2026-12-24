@@ -155,12 +155,30 @@ export async function renderTypstViaNative(
         signal?.addEventListener('abort', onSignalAbort, { once: true });
 
         const deadlineAt = Date.now() + nativeTypstTimeoutMs;
-        const awaitBounded = <T>(promise: Promise<T>): Promise<T> => {
+        // Accept a thunk so expired/retired slots never invoke `$typst.svg(...)` at all, and any
+        // launched promise immediately attaches handlers even if synchronous work spent the budget (W25-16).
+        const awaitBounded = <T>(start: () => Promise<T>): Promise<T> => {
             if (retiredEarly || !checkAlive()) {
                 return Promise.reject(new TypstCancelledError());
             }
-            const remainingMs = deadlineAt - Date.now();
-            if (remainingMs <= 0) {
+            const preRemainingMs = deadlineAt - Date.now();
+            if (preRemainingMs <= 0) {
+                retireSlot(slot);
+                return Promise.reject(new TypstTimeoutError());
+            }
+            let promise: Promise<T>;
+            try {
+                promise = start();
+            } catch (syncErr) {
+                return Promise.reject(syncErr);
+            }
+            const postRemainingMs = deadlineAt - Date.now();
+            if (retiredEarly || !checkAlive()) {
+                void promise.catch(() => {});
+                return Promise.reject(new TypstCancelledError());
+            }
+            if (postRemainingMs <= 0) {
+                void promise.catch(() => {});
                 retireSlot(slot);
                 return Promise.reject(new TypstTimeoutError());
             }
@@ -183,7 +201,7 @@ export async function renderTypstViaNative(
                     cleanup();
                     retireSlot(slot);
                     reject(new TypstTimeoutError());
-                }, remainingMs);
+                }, postRemainingMs);
                 retireWaiters.push(onRetire);
                 promise.then(
                     value => {
@@ -205,7 +223,7 @@ export async function renderTypstViaNative(
         try {
             let $typst: TypstInstance;
             try {
-                $typst = await awaitBounded(getTypstInstance(slot));
+                $typst = await awaitBounded(() => getTypstInstance(slot));
             } catch (error) {
                 if (error instanceof TypstCancelledError || !isCurrent() || signal?.aborted) return '';
                 if (!slot.retired) {
@@ -221,7 +239,7 @@ export async function renderTypstViaNative(
                 // Place the closing `$` on its own line so a trailing `// line comment` in the
                 // Typst fence can never swallow the closing math delimiter (W7-09).
                 const mainContent = `#set page(width: auto, height: auto, margin: 0pt)\n$ ${typstCode}\n$`;
-                svg = await awaitBounded($typst.svg({ mainContent }));
+                svg = await awaitBounded(() => $typst.svg({ mainContent }));
                 if (!slot.retired) slot.runtimeReady = true;
                 if (!checkAlive()) return '';
             } catch (error) {
@@ -247,7 +265,7 @@ export async function renderTypstViaNative(
                 // to distinguish runtime/load failure from a syntax error.
                 if (!checkAlive()) return '';
                 try {
-                    await awaitBounded($typst.svg({ mainContent: '#set page(width: auto, height: auto, margin: 0pt)\n$ 1 $' }));
+                    await awaitBounded(() => $typst.svg({ mainContent: '#set page(width: auto, height: auto, margin: 0pt)\n$ 1 $' }));
                     if (!slot.retired) slot.runtimeReady = true;
                     if (!checkAlive()) return '';
                     throw new TypstCompileError(msg);

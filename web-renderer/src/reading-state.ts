@@ -1,4 +1,5 @@
-import { readingRect } from './reading-geometry';
+import { readingRect, viewportScrollMarginTop } from './reading-geometry';
+import { isRendererOwned } from './renderer-owned';
 import { cancelPendingReadingZoom, getCurrentReadingZoom, getReadingZoomRevision, hasQueuedDocumentZoom, setReadingZoom } from './reading-zoom';
 import { feedbackGeneration, isFeedbackCommitPending } from './error-feedback';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
@@ -51,7 +52,9 @@ function blocks(): HTMLElement[] {
     const root=shellElementById('markdown-preview');
     if(!root)return [];
     if(root.classList.contains('source-mode')){
-        const rows=Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line'));
+        // Exclude exiting diff rows during removal animation so source anchors bind only to live rows (W25-12).
+        const rows=Array.from(root.querySelectorAll<HTMLElement>('.source-diff-line'))
+            .filter(row=>!row.classList.contains('diff-exiting') && !isRendererOwned(row, 'diff-marker'));
         if(rows.length)return rows;
     }
     const out: HTMLElement[] = [];
@@ -62,10 +65,27 @@ function blocks(): HTMLElement[] {
 }
 const FINGERPRINT_BLOCK_SELECTOR = 'p,div,li,tr,td,th,h1,h2,h3,h4,h5,h6,blockquote,pre,dt,dd';
 
+function hasOwnedDiffMarkerAncestor(node: Element | null, boundary: Element): boolean {
+    let cur: Element | null = node;
+    while (cur && cur !== boundary) {
+        if (isRendererOwned(cur, 'diff-marker')) return true;
+        cur = cur.parentElement;
+    }
+    return false;
+}
+
 function fingerprint(element: HTMLElement): string {
     let text='';
     let lastBlockHost: Element | null = null;
-    const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT,{acceptNode:node=>node.parentElement?.closest('style,script,.diagram-tools,.block-copy-tools,.error-feedback-controls')?NodeFilter.FILTER_REJECT:NodeFilter.FILTER_ACCEPT});
+    // Exclude renderer-owned diff removal markers (`.diff-char-removed` / `.diff-gutter-badge`) so a
+    // modified source row hashes identically before and after diff marks clear (W25-12).
+    const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT,{acceptNode:node=>{
+        const parent = node.parentElement;
+        if (!parent) return NodeFilter.FILTER_ACCEPT;
+        if (parent.closest('style,script,.diagram-tools,.block-copy-tools,.error-feedback-controls')) return NodeFilter.FILTER_REJECT;
+        if (hasOwnedDiffMarkerAncestor(parent, element)) return NodeFilter.FILTER_REJECT;
+        return NodeFilter.FILTER_ACCEPT;
+    }});
     let node:Node | null;
     while(text.length<4096 && (node=walker.nextNode())){
         const chunk = node.textContent || '';
@@ -537,7 +557,7 @@ export function jumpToReadingTarget(target: Element, beforeOverride?: ReadingSta
         while(block.parentElement && block.parentElement!==root)block=block.parentElement;
     }
     const zoom=before.zoom;
-    const margin=(parseFloat(getComputedStyle(target).scrollMarginTop) || 0)*zoom;
+    const margin=viewportScrollMarginTop(target, root, zoom) ?? 0;
     const delta=readingRect(target).top-margin;
     const parsedLine=Number(block.getAttribute('data-source-line') || '');
     const after:ReadingState={id:block.id,hash:fingerprint(block as HTMLElement),index:Math.max(0,list.indexOf(block as HTMLElement)),top:readingRect(block).top-delta,scrollY:Math.max(0,window.scrollY+delta),zoom,mode:root?.classList.contains('source-mode')?'source':'preview'};

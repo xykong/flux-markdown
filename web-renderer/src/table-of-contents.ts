@@ -1,4 +1,4 @@
-import { readingRect } from './reading-geometry';
+import { readingRect, viewportScrollMarginTop } from './reading-geometry';
 import { jumpToReadingTarget } from './reading-state';
 import type { HeadingNode } from './outline';
 import { readingLabels, updateReadingControlsLayout, captureReadingAnchor, restoreReadingAnchor, ReadingAnchor, shellElementById, isHeadingVisible } from './reading-controls';
@@ -251,8 +251,8 @@ export class TableOfContents {
             return;
         }
         const controls = shellElementById('reading-controls');
-        const scrollMargin = parseFloat(getComputedStyle(visibleHeadings[0]).scrollMarginTop);
-        const threshold = (Number.isFinite(scrollMargin) ? scrollMargin
+        const scrollMargin = viewportScrollMarginTop(visibleHeadings[0], root);
+        const threshold = (scrollMargin !== undefined ? scrollMargin
             : Math.max(64, (controls && !controls.hidden ? controls.getBoundingClientRect().bottom : 0) + 8) + 16) + 2;
         let active = visibleHeadings[0];
         // When headings have no layout geometry yet (e.g. offscreen/unmocked jsdom where every rect is 0),

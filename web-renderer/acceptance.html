@@ -19,6 +19,7 @@ Last paragraph.</textarea></label><label>Context<select id="context"><option>app
 import './src/index.ts';
 const input=document.getElementById('input'),status=document.getElementById('status'),controls=document.getElementById('validation-controls');
 let exportGeneration=0;
+let actionSeq=0;
 function removeExportPreviewDOM(){
 const preview=document.getElementById('export-preview');
 if(preview)preview.remove();
@@ -30,29 +31,33 @@ function closeExportPreview(){
 removeExportPreviewDOM();
 }
 async function render(){
+const myActionSeq=++actionSeq;
 closeExportPreview();
 const before=window.lastRenderStatus().generation;
 try{
 await window.renderMarkdown(input.value,{context:document.getElementById('context').value,showLineNumbers:false});
+if(myActionSeq!==actionSeq)return;
 const snap=window.lastRenderStatus();
 if(snap.status==='completed'&&snap.generation>before){status.textContent='Rendered';controls.open=false;}
 else{status.textContent='Render failed ('+snap.status+')';controls.open=true;}
 }catch(err){
+if(myActionSeq!==actionSeq)return;
 status.textContent='Render failed ('+(err instanceof Error?err.message:String(err))+')';
 controls.open=true;
 }
 }
 document.getElementById('render').onclick=render;
-document.getElementById('navigate').onclick=()=>{closeExportPreview();status.textContent=window.navigateDocumentPosition({line:Number(document.getElementById('line').value)})?'Navigated':'No target';controls.open=false;};
+document.getElementById('navigate').onclick=()=>{++actionSeq;closeExportPreview();status.textContent=window.navigateDocumentPosition({line:Number(document.getElementById('line').value)})?'Navigated':'No target';controls.open=false;};
 document.getElementById('export').onclick=async()=>{
+const myActionSeq=++actionSeq;
 const myExportGen=++exportGeneration;
 const startRenderGen=window.lastRenderStatus().generation;
 try{
 const prep=await window.prepareExport();
-if(myExportGen!==exportGeneration||window.lastRenderStatus().generation!==startRenderGen)return;
+if(myActionSeq!==actionSeq||myExportGen!==exportGeneration||window.lastRenderStatus().generation!==startRenderGen)return;
 if(prep.status!=='ready'){removeExportPreviewDOM();status.textContent='Export blocked ('+prep.status+(prep.engine?': '+prep.engine:'')+')';controls.open=true;return;}
 const pkg=await window.exportHTMLPackage();
-if(myExportGen!==exportGeneration||window.lastRenderStatus().generation!==startRenderGen)return;
+if(myActionSeq!==actionSeq||myExportGen!==exportGeneration||window.lastRenderStatus().generation!==startRenderGen)return;
 if(pkg.status!=='ok'){removeExportPreviewDOM();status.textContent='Export failed ('+(pkg.error||'unknown')+')';controls.open=true;return;}
 let preview=document.getElementById('export-preview');
 if(!preview){preview=document.createElement('iframe');preview.id='export-preview';preview.title='Exported document';preview.style.cssText='position:fixed;inset:30px 0 0;width:100%;height:calc(100vh - 30px);border:0;background:white;z-index:9000';document.body.appendChild(preview);}
@@ -61,7 +66,7 @@ if(!closeBtn){closeBtn=document.createElement('button');closeBtn.id='close-expor
 preview.srcdoc=pkg.html;
 status.textContent=pkg.slots.length>0?'Exported preview ('+pkg.slots.length+' local asset slots require native assembly)':'Exported';
 }catch(err){
-if(myExportGen!==exportGeneration)return;
+if(myActionSeq!==actionSeq||myExportGen!==exportGeneration)return;
 removeExportPreviewDOM();
 status.textContent='Export failed ('+(err instanceof Error?err.message:String(err))+')';
 controls.open=true;

@@ -73,28 +73,47 @@ export function verifyPackagedTypstArtifacts(
     }
 
     // Verify the emitted JS chunk binds the compiler WASM strictly to setCompilerInitOptions,
-    // the renderer WASM strictly to setRendererInitOptions, and both fonts to preloadFonts (W24-23).
-    const varToAsset = new Map<string, string>();
+    // the renderer WASM strictly to setRendererInitOptions, and both fonts to preloadFonts,
+    // resolving each relative URL against the actual chunk/document base rather than basename (W24-23, W25-18).
+    const chunkBaseUrl = `https://bundle.test/assets/${typstChunk}`;
+    const docBaseUrl = 'https://bundle.test/';
+    const resolveAssetPathname = (rawUrl: string, base: string): string | null => {
+        try {
+            const parsed = new URL(rawUrl, base);
+            if (parsed.origin !== 'https://bundle.test') return null;
+            return parsed.pathname;
+        } catch {
+            return null;
+        }
+    };
+    const varToAssetPath = new Map<string, string>();
     const urlAssignRe = /([A-Za-z_$][\w$]*)\s*=\s*(?:""\s*\+\s*)?new\s+URL\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)\.href/g;
     let urlMatch: RegExpExecArray | null;
     while ((urlMatch = urlAssignRe.exec(chunkText)) !== null) {
-        varToAsset.set(urlMatch[1], path.basename(urlMatch[2]));
+        const resolved = resolveAssetPathname(urlMatch[2], chunkBaseUrl);
+        if (resolved) varToAssetPath.set(urlMatch[1], resolved);
     }
     const strAssignRe = /([A-Za-z_$][\w$]*)\s*=\s*["']([^"']+\.(?:wasm|otf))["']/g;
     let strMatch: RegExpExecArray | null;
     while ((strMatch = strAssignRe.exec(chunkText)) !== null) {
-        if (!varToAsset.has(strMatch[1])) {
-            varToAsset.set(strMatch[1], path.basename(strMatch[2]));
+        if (!varToAssetPath.has(strMatch[1])) {
+            const resolved = resolveAssetPathname(strMatch[2], docBaseUrl);
+            if (resolved) varToAssetPath.set(strMatch[1], resolved);
         }
     }
     const resolveBindingExpr = (expr: string): string | null => {
         const trimmed = expr.trim();
         const quoted = /^["']([^"']+)["']$/.exec(trimmed);
-        if (quoted) return path.basename(quoted[1]);
+        if (quoted) return resolveAssetPathname(quoted[1], docBaseUrl);
         const inlineUrl = /^(?:""\s*\+\s*)?new\s+URL\(\s*["']([^"']+)["']\s*,\s*import\.meta\.url\s*\)\.href$/.exec(trimmed);
-        if (inlineUrl) return path.basename(inlineUrl[1]);
-        return varToAsset.get(trimmed) ?? null;
+        if (inlineUrl) return resolveAssetPathname(inlineUrl[1], chunkBaseUrl);
+        return varToAssetPath.get(trimmed) ?? null;
     };
+
+    const expectedCompilerPath = `/assets/${compilerWasm}`;
+    const expectedRendererPath = `/assets/${rendererWasm}`;
+    const expectedMathFontPath = `/assets/${mathFont}`;
+    const expectedTextFontPath = `/assets/${textFont}`;
 
     const compilerCall = /setCompilerInitOptions\(\s*\{\s*getModule\s*:\s*\(\s*\)\s*=>\s*([^}]+?)\s*\}\s*\)/.exec(chunkText);
     const rendererCall = /setRendererInitOptions\(\s*\{\s*getModule\s*:\s*\(\s*\)\s*=>\s*([^}]+?)\s*\}\s*\)/.exec(chunkText);
@@ -103,11 +122,11 @@ export function verifyPackagedTypstArtifacts(
     }
     const boundCompiler = resolveBindingExpr(compilerCall[1]);
     const boundRenderer = resolveBindingExpr(rendererCall[1]);
-    if (boundCompiler !== compilerWasm) {
-        throw new Error(`Compiler init options bound to ${String(boundCompiler)} instead of ${compilerWasm}`);
+    if (boundCompiler !== expectedCompilerPath) {
+        throw new Error(`Compiler init options bound to ${String(boundCompiler)} instead of ${expectedCompilerPath}`);
     }
-    if (boundRenderer !== rendererWasm) {
-        throw new Error(`Renderer init options bound to ${String(boundRenderer)} instead of ${rendererWasm}`);
+    if (boundRenderer !== expectedRendererPath) {
+        throw new Error(`Renderer init options bound to ${String(boundRenderer)} instead of ${expectedRendererPath}`);
     }
 
     const fontsCall = /preloadFonts\(\s*\[([^\]]+)\]\s*\)/.exec(chunkText);
@@ -115,8 +134,8 @@ export function verifyPackagedTypstArtifacts(
         throw new Error('typst-native chunk missing preloadFonts binding');
     }
     const boundFonts = fontsCall[1].split(',').map(part => resolveBindingExpr(part));
-    if (!boundFonts.includes(mathFont) || !boundFonts.includes(textFont)) {
-        throw new Error(`preloadFonts bound to [${boundFonts.join(', ')}] instead of [${mathFont}, ${textFont}]`);
+    if (!boundFonts.includes(expectedMathFontPath) || !boundFonts.includes(expectedTextFontPath)) {
+        throw new Error(`preloadFonts bound to [${boundFonts.join(', ')}] instead of [${expectedMathFontPath}, ${expectedTextFontPath}]`);
     }
 }
 
@@ -198,6 +217,41 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 'typst-native-x.js': swappedBindingsChunk,
             });
             expect(() => verifyPackagedTypstArtifacts(swappedBindingsDir, expectedSources)).toThrow(/Compiler init options bound to/i);
+
+            // Negative control (W25-18): wrong-subdirectory URL bindings MUST fail even when
+            // valid files with identical basenames sit directly under assetsDir.
+            for (const [label, brokenChunk, pattern] of [
+                [
+                    'compiler-subdir',
+                    chunkRef.replace('typst_ts_web_compiler-a.wasm', 'missing/typst_ts_web_compiler-a.wasm'),
+                    /Compiler init options bound to/i,
+                ],
+                [
+                    'renderer-subdir',
+                    chunkRef.replace('typst_ts_renderer-b.wasm', 'missing/typst_ts_renderer-b.wasm'),
+                    /Renderer init options bound to/i,
+                ],
+                [
+                    'math-font-subdir',
+                    chunkRef.replace('NewCMMath-Regular-c.otf', 'missing/NewCMMath-Regular-c.otf'),
+                    /preloadFonts bound to/i,
+                ],
+                [
+                    'text-font-subdir',
+                    chunkRef.replace('NewCM10-Regular-d.otf', 'missing/NewCM10-Regular-d.otf'),
+                    /preloadFonts bound to/i,
+                ],
+            ] as const) {
+                const subdirDir = path.join(tmpDir, label);
+                writeCase(subdirDir, {
+                    'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                    'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                    'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                    'NewCM10-Regular-d.otf': expectedSources.textFont,
+                    'typst-native-x.js': brokenChunk,
+                });
+                expect(() => verifyPackagedTypstArtifacts(subdirDir, expectedSources)).toThrow(pattern);
+            }
 
             // Positive control (W24-23): restoring the binding pair passes verification.
             const validBindingsDir = path.join(tmpDir, 'valid-bindings');

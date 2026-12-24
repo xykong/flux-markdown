@@ -215,16 +215,21 @@ export function detectUnresolvedPrefixContext(text: string, restartLine: number 
 
     for (const rawLine of prefixLines) {
         const trimmed = rawLine.trim();
-        const fenceMatch = /^ {0,3}(`{3,}|~{3,})/.exec(rawLine);
+        const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
         if (fenceMatch) {
             const ch = fenceMatch[1][0];
             const len = fenceMatch[1].length;
+            const info = fenceMatch[2];
             if (!inFence) {
-                inFence = true;
-                fenceChar = ch;
-                fenceLen = len;
-                continue;
-            } else if (ch === fenceChar && len >= fenceLen && trimmed === fenceMatch[1]) {
+                // CommonMark §4.5: backtick code-fence info strings cannot contain backticks
+                // (so inline code spans like ```` ```sample``` ```` never open a fence — W25-02).
+                if (!(ch === '`' && info.includes('`'))) {
+                    inFence = true;
+                    fenceChar = ch;
+                    fenceLen = len;
+                    continue;
+                }
+            } else if (ch === fenceChar && len >= fenceLen && info.trim() === '') {
                 inFence = false;
                 continue;
             }

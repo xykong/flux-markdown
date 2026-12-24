@@ -127,7 +127,7 @@ interface Window {
     stepReadingZoom: (delta: number | null) => number | null;
     closeDiagramFocus: (options?: { restoreState?: boolean }) => boolean;
     scrollReadingSurface: (deltaX: number, deltaY: number) => void;
-    diagramActionResult: (id: string, generation: string, status: string) => void;
+    diagramActionResult: (id: string, generation: string, status: string, effectiveAction?: string) => void;
     captureReadingState: () => import('./reading-state').ReadingState;
     restoreReadingState: (state: import('./reading-state').ReadingState) => boolean;
     resyncScrollPosition: () => void;

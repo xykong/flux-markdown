@@ -529,7 +529,9 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             const between = state.src.slice(start + 1, candidateClose);
             const innerBody = state.src.slice(candidateClose + 1, innerClose);
             const currencyAmount = /^\d[\d,]*(?:\.\d+)?/.exec(between);
-            if (currencyAmount && /[A-Za-z0-9\\]/.test(innerBody)) {
+            // Recognize Unicode math letters and symbols (e.g. Greek `θ`, `π`, `∑`) as valid inner
+            // formula payloads alongside ASCII letters/digits/backslashes (W25-08).
+            if (currencyAmount && /[\p{L}\p{N}\p{Sm}\\]/u.test(innerBody)) {
                 const rest = between.slice(currencyAmount[0].length);
                 const startsWithBoundary = rest.length > 0 && /^[\s,，;；:：.。!！?？\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(rest);
                 if (startsWithBoundary) {
@@ -758,7 +760,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 }
                 const probeLine = state.src.slice(state.bMarks[probe] + state.tShift[probe], state.eMarks[probe]).trim();
                 if (!probeLine) {
-                    if (requireImmediateBody && !sawBody) return false;
+                    // Permit leading blank lines inside an independently paired `$$\n\nx+1\n$$`
+                    // block after a quote/list while still rejecting blank lines after body prose (W25-09).
                     if (requireImmediateBody && sawBody) return false;
                     continue;
                 }

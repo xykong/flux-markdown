@@ -46,7 +46,7 @@ let latestClickSeq = 0;
 let latestCopyClickSeq = 0;
 let latestClickGeneration = '';
 const completed = new Map<string, {
-    host: Element;
+    host?: Element;
     action: string;
     generation: string;
     status: string;
@@ -70,6 +70,22 @@ const activeFailureNotices = new Map<Element, { element: HTMLElement; generation
 const hostSourceRanges = new WeakMap<Element, { lineStart: number; lineEnd: number }>();
 let copyConfirmationTimeoutMs = 5000;
 let saveAckTimeoutMs = 5000;
+let copyExecutionTimeoutMs = 20000;
+
+export function setDiagramExecutionTimeoutForTesting(ms: number): void {
+    copyExecutionTimeoutMs = ms;
+}
+
+export function getRetainedDiagramHostCountForTesting(): number {
+    const hosts = new Set<Element>();
+    for (const entry of pending.values()) hosts.add(entry.host);
+    for (const host of preloadingHosts.keys()) hosts.add(host);
+    for (const host of activeFailureNotices.keys()) hosts.add(host);
+    for (const entry of completed.values()) {
+        if (entry.host) hosts.add(entry.host);
+    }
+    return hosts.size;
+}
 
 /**
  * Records a diagram host's originating source line range (e.g. from an SVG image's containing
@@ -475,6 +491,17 @@ export function pruneDiagramActions(activeGeneration?: string): void {
             activeFailureNotices.delete(host);
         }
     }
+    // Release detached or superseded completed host references so replaced DOM subtrees are never
+    // retained by completed receipt records (W25-17).
+    for (const [id, entry] of Array.from(completed.entries())) {
+        if (activeGeneration !== undefined && entry.generation !== activeGeneration) {
+            completed.delete(id);
+            continue;
+        }
+        if (entry.host && !entry.host.isConnected) {
+            completed.delete(id);
+        }
+    }
     if (activeGeneration !== undefined && activeGeneration !== latestClickGeneration) {
         latestClickSeq = 0;
         latestCopyClickSeq = 0;
@@ -629,10 +656,33 @@ export function requestDiagramAction(host: Element, action: string): void {
     }
     postPreparedSVG(svg);
 }
-export function diagramActionResult(id: string, generation: string, status: string): void {
+export function diagramActionResult(id: string, generation: string, status: string, effectiveAction?: string): void {
     if (expiredRequestIds.has(id)) return;
-    // Interactive save panel acknowledgement clears the unacknowledged timeout while preserving
-    // duplicate-submission protection until a terminal receipt arrives (W23-16, W24-02).
+    const armBoundedExecutionTimeout = (
+        requestId: string,
+        entry: { host: Element; action: string; generation: string; acknowledged: boolean; clickSeq: number; timer?: ReturnType<typeof setTimeout> }
+    ): void => {
+        if (entry.timer !== undefined) {
+            clearTimeout(entry.timer);
+            entry.timer = undefined;
+        }
+        entry.timer = setTimeout(() => {
+            const active = pending.get(requestId);
+            if (!active || active !== entry || active.generation !== generation) return;
+            pending.delete(requestId);
+            recordExpiredRequestId(requestId);
+            if (generation === feedbackGeneration()) {
+                showHostDiagramActionFailure(active.host, active.action);
+                if (generation === latestClickGeneration && active.clickSeq >= latestClickSeq) {
+                    showWorkflowStatus(workflowLabels().actionUnavailable);
+                }
+            }
+        }, copyExecutionTimeoutMs);
+    };
+    // Interactive save panel acknowledgement (`panelOpen` or save `acknowledged`) clears the
+    // unacknowledged timeout while keeping duplicate-submission protection; non-interactive async
+    // copy/handoff acknowledgements arm a bounded execution cap so slow work completes cleanly
+    // while lost replies never lock the diagram host forever (W23-16, W24-02, W25-06, Q25-05).
     if (status === 'acknowledged' || status === 'panelOpen') {
         const request = pending.get(id);
         if (!request || request.generation !== generation) return;
@@ -641,30 +691,45 @@ export function diagramActionResult(id: string, generation: string, status: stri
             request.timer = undefined;
         }
         request.acknowledged = true;
+        if (status === 'acknowledged' && (request.action === 'copy' || effectiveAction === 'copy' || effectiveAction === 'openApp')) {
+            armBoundedExecutionTimeout(id, request);
+        }
         return;
     }
     // Explicit native retry reactivation (e.g. native Try Again alert or Quick Look Copy PNG
     // fallback after a prior `failed` outcome) reactivates this ID without loosening rejection
-    // of unsolicited duplicate or contradictory terminal replies (W24-10).
-    if (status === 'retrying') {
+    // of unsolicited duplicate or contradictory terminal replies (W24-10, W25-06, W25-07).
+    if (status === 'retrying' || status === 'retryingCopy') {
         const prev = completed.get(id);
-        if (!prev || prev.generation !== generation || prev.status !== 'failed') return;
+        if (!prev || prev.generation !== generation || prev.status !== 'failed' || !prev.host) return;
         if (generation !== feedbackGeneration() || !prev.host.isConnected) return;
         completed.delete(id);
         clearHostDiagramActionFailure(prev.host);
+        const retryAction = (status === 'retryingCopy' || effectiveAction === 'copy') ? 'copy' : prev.action;
         const retryClickSeq = ++nextClickSeq;
         latestClickSeq = retryClickSeq;
         latestClickGeneration = generation;
-        if (prev.action === 'copy') {
+        if (retryAction === 'copy') {
             latestCopyClickSeq = retryClickSeq;
         }
-        pending.set(id, {
+        const reactivated: {
+            host: Element;
+            action: string;
+            generation: string;
+            acknowledged: boolean;
+            clickSeq: number;
+            timer?: ReturnType<typeof setTimeout>;
+        } = {
             host: prev.host,
-            action: prev.action,
+            action: retryAction,
             generation,
             acknowledged: true,
             clickSeq: retryClickSeq,
-        });
+        };
+        pending.set(id, reactivated);
+        if (retryAction === 'copy') {
+            armBoundedExecutionTimeout(id, reactivated);
+        }
         showWorkflowStatus(workflowLabels().preparing);
         return;
     }
@@ -680,7 +745,15 @@ export function diagramActionResult(id: string, generation: string, status: stri
         }
         resultClickSeq = request.clickSeq;
         pending.delete(id);
-        completed.set(id, { host: request.host, action: request.action, generation, status, clickSeq: request.clickSeq });
+        // Retain a live DOM host reference ONLY for retryable `failed` receipts; terminal
+        // successes, cancellations, and openApp handoffs retain scalar metadata only (W25-17).
+        completed.set(id, {
+            host: status === 'failed' ? request.host : undefined,
+            action: request.action,
+            generation,
+            status,
+            clickSeq: request.clickSeq,
+        });
     } else {
         // Once a terminal receipt (`copied`, `saved`, `cancelled`, `failed`) is confirmed, reject any
         // duplicate or contradictory follow-up receipt for the same ID; only `openApp` handoffs
@@ -688,7 +761,7 @@ export function diagramActionResult(id: string, generation: string, status: stri
         if (!prevCompleted || prevCompleted.generation !== generation) return;
         if (prevCompleted.status !== 'openApp' || status === 'openApp') return;
         resultClickSeq = prevCompleted.clickSeq;
-        completed.set(id, { ...prevCompleted, status });
+        completed.set(id, { ...prevCompleted, host: undefined, status });
     }
     while (completed.size > 100) { const oldest = completed.keys().next().value; if (oldest === undefined) break; completed.delete(oldest); }
     if (generation !== feedbackGeneration()) return;

@@ -49,3 +49,19 @@ export function readingRect(target: Element | Range): DOMRect {
         rect.height * zoom,
     );
 }
+
+/**
+ * Computes an element's `scroll-margin-top` in viewport pixels so jump restoration and active-heading
+ * tracking agree at any CSS preview zoom level (e.g. 200% zoom -> 2x viewport margin — W25-14).
+ */
+export function viewportScrollMarginTop(target: Element, root?: HTMLElement | null, zoomOverride?: number): number | undefined {
+    const raw = parseFloat(getComputedStyle(target).scrollMarginTop);
+    if (!Number.isFinite(raw)) return undefined;
+    const previewRoot = root ?? target.closest<HTMLElement>('#markdown-preview');
+    const zoom = zoomOverride !== undefined && Number.isFinite(zoomOverride) && zoomOverride > 0
+        ? zoomOverride
+        : (parseFloat(previewRoot?.style.getPropertyValue('zoom') || '')
+            || parseFloat(document.documentElement.style.getPropertyValue('--zoom-scale') || '')
+            || 1);
+    return raw * zoom;
+}

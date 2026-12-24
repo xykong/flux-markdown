@@ -263,14 +263,18 @@ function buildLineNumberedFragment(codeEl: HTMLElement): DocumentFragment {
 export function addLineNumbersToCodeBlocks(roots: readonly Element[]): void {
     const codeBlocks = queryRoots(roots, 'pre.hljs');
     for (const pre of codeBlocks) {
+        // Decorate only `<pre class="hljs">` blocks whose sole meaningful child is a single `<code>`
+        // so mixed preformatted HTML like `<pre class="hljs"><code>first\n</code>second</pre>` never
+        // drops the newline separating `<code>` from following sibling nodes (W25-10).
         const soleCode = soleCodeChild(pre);
-        if (soleCode && (
+        if (!soleCode) continue;
+        if (
             soleCode.classList.contains('language-mermaid') ||
             soleCode.classList.contains('language-vega') ||
             soleCode.classList.contains('language-vega-lite') ||
             soleCode.classList.contains('language-dot') ||
             soleCode.classList.contains('language-graphviz')
-        )) {
+        ) {
             continue;
         }
 
@@ -278,10 +282,8 @@ export function addLineNumbersToCodeBlocks(roots: readonly Element[]): void {
         // Preserve raw code text (including trailing LF) before line-number decoration strips it (W5-19).
         recordPreSnapshot(pre);
         pre.classList.add('line-numbers');
-        const codeEl = pre.querySelector('code');
-        if (!codeEl) continue;
 
-        const numbered = buildLineNumberedFragment(codeEl);
-        codeEl.replaceChildren(numbered);
+        const numbered = buildLineNumberedFragment(soleCode);
+        soleCode.replaceChildren(numbered);
     }
 }

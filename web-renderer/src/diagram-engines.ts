@@ -4,7 +4,7 @@ import { preloadBundledWebFonts } from './html-export';
 import { preprocessMermaidGanttTaskColons, preprocessMermaidNewlines } from './mermaid-preprocess';
 import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramHTML } from './safe-html';
-import { markRendererOwned, unmarkRendererOwned } from './renderer-owned';
+import { isRendererOwned, markRendererOwned, unmarkRendererOwned } from './renderer-owned';
 import { originalDiagramSource, rememberDiagramSource } from './diagram-source-store';
 import { soleCodeChild } from './block-copy';
 import { ensureMermaidLayoutHost, rebindMermaidSVG, relayoutMermaidRoot, syncMermaidExportAvailability } from './mermaid-layout';
@@ -1584,9 +1584,37 @@ export async function renderTypstDiagrams(
     isCurrent: () => boolean,
     logToSwift: (msg: string) => void,
     onDiagramMounted?: (el: Element) => void,
-    options?: { signal?: AbortSignal; typstSources?: ReadonlyMap<string, string> }
+    options?: { signal?: AbortSignal; typstSources?: ReadonlyMap<string, string>; onlyRegisteredPlaceholders?: boolean }
 ): Promise<void> {
-    const typstPlaceholders = queryRoots(roots, '.typst-placeholder');
+    const isAdmittedPlaceholder = (el: Element): boolean => {
+        if (options?.onlyRegisteredPlaceholders) {
+            return isRendererOwned(el, 'typst-placeholder');
+        }
+        return el.hasAttribute('data-typst-id') || el.hasAttribute('data-typst-source');
+    };
+    const soleEnclosingPreFence = (placeholder: Element): HTMLElement | null => {
+        const pre = placeholder.closest('pre');
+        if (!pre) return null;
+        // Only replace an enclosing `<pre>` when `placeholder` (optionally wrapped in a sole `<code>`)
+        // accounts for all non-whitespace children of `<pre>`, never erasing surrounding example text (W25-11).
+        const hasOnlyChild = (parent: Element, target: Element): boolean => {
+            for (const child of Array.from(parent.childNodes)) {
+                if (child === target) continue;
+                if (child.nodeType === Node.TEXT_NODE && !(child.textContent || '').trim()) continue;
+                return false;
+            }
+            return true;
+        };
+        if (placeholder.parentElement === pre) {
+            return hasOnlyChild(pre, placeholder) ? pre : null;
+        }
+        const parent = placeholder.parentElement;
+        if (parent && parent.tagName === 'CODE' && parent.parentElement === pre) {
+            return hasOnlyChild(parent, placeholder) && hasOnlyChild(pre, parent) ? pre : null;
+        }
+        return null;
+    };
+    const typstPlaceholders = queryRoots(roots, '.typst-placeholder').filter(isAdmittedPlaceholder);
     if (typstPlaceholders.length === 0) return;
 
     const resolvePlaceholderSource = (placeholder: Element): { found: boolean; source: string } => {
@@ -1611,7 +1639,7 @@ export async function renderTypstDiagrams(
             const resolved = resolvePlaceholderSource(placeholder);
             const lang = placeholder.getAttribute('data-typst-lang') || 'typst';
             const getTypstTarget = (): HTMLElement[] => {
-                const host = (placeholder.closest('pre') ?? placeholder) as HTMLElement;
+                const host = (soleEnclosingPreFence(placeholder) ?? placeholder) as HTMLElement;
                 return host.isConnected ? [host] : [];
             };
             if (!resolved.found) {
@@ -1621,7 +1649,7 @@ export async function renderTypstDiagrams(
                 const errWrap = document.createElement('div');
                 errWrap.className = 'typst-math-block typst-error';
                 errWrap.innerHTML = `<div class="typst-error-title">${rendererLabels().typstRenderError}</div>`;
-                const fence = placeholder.closest('pre');
+                const fence = soleEnclosingPreFence(placeholder);
                 copySourceRange(fence ?? placeholder, errWrap);
                 markRendererOwned(errWrap, 'error-node');
                 if (fence && fence.isConnected) fence.replaceWith(errWrap);
@@ -1640,7 +1668,7 @@ export async function renderTypstDiagrams(
                 rememberDiagramSource(block, lang, source);
                 // Also register source on the inner `.typst-math-block` printed node (W23-04).
                 block.querySelectorAll('.typst-math-block').forEach(inner => rememberDiagramSource(inner, lang, source));
-                const fence = placeholder.closest('pre');
+                const fence = soleEnclosingPreFence(placeholder);
                 if (fence) {
                     copySourceRange(fence, block);
                     fence.replaceWith(block);
@@ -1670,9 +1698,9 @@ export async function renderTypstDiagrams(
         if (!isCurrent()) return;
         const getRemainingTargets = (): HTMLElement[] => {
             const set = new Set<HTMLElement>();
-            for (const block of [...typstPlaceholders, ...Array.from(outputDiv.querySelectorAll('.typst-placeholder'))]) {
+            for (const block of [...typstPlaceholders, ...Array.from(outputDiv.querySelectorAll('.typst-placeholder')).filter(isAdmittedPlaceholder)]) {
                 if (!block.isConnected) continue;
-                set.add((block.closest('pre') ?? block) as HTMLElement);
+                set.add((soleEnclosingPreFence(block) ?? block) as HTMLElement);
             }
             return Array.from(set);
         };
@@ -1681,7 +1709,7 @@ export async function renderTypstDiagrams(
             const labels = rendererLabels();
             const remaining = new Set<Element>([
                 ...typstPlaceholders,
-                ...Array.from(outputDiv.querySelectorAll('.typst-placeholder')),
+                ...Array.from(outputDiv.querySelectorAll('.typst-placeholder')).filter(isAdmittedPlaceholder),
             ]);
             remaining.forEach(block => {
                 if (!block.isConnected) return;
@@ -1692,7 +1720,7 @@ export async function renderTypstDiagrams(
                 errWrap.innerHTML = `<div class="typst-error-title">${escapeHtml(labels.typstModuleUnavailable)}</div>` +
                     `<details class="typst-error-details"><summary>${escapeHtml(labels.showSourceCode)}</summary>` +
                     `<pre class="typst-error-source">${escapeHtml(source)}</pre></details>`;
-                const fence = block.closest('pre');
+                const fence = soleEnclosingPreFence(block);
                 copySourceRange(fence ?? block, errWrap);
                 markRendererOwned(errWrap, 'error-node');
                 if (fence && fence.isConnected) {
