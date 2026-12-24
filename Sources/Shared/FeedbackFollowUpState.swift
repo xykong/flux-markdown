@@ -144,6 +144,11 @@ struct FeedbackTrackedReport: Codable, Identifiable {
     var conflictingIssue: FeedbackIssue? = nil
     var discoveryProgress: FeedbackDiscoveryProgress? = nil
     var commentCursor: FeedbackCommentCursor? = nil
+    /// Issue numbers explicitly unlinked by the user for this report so automatic discovery never
+    /// relinks them until the user explicitly links the Issue manually (H25-18).
+    var excludedIssueNumbers: Set<Int>? = nil
+
+    var effectiveExcludedIssueNumbers: Set<Int> { excludedIssueNumbers ?? [] }
 
     var effectiveLastReplyDate: Date? {
         let candidates = [replies.map(\.createdAt).max(), lastReplyDate, lastScannedCommentDate].compactMap { $0 }
@@ -219,6 +224,12 @@ struct FeedbackFollowUpState: Codable {
             return false
         }
         reports[index].issue = nil
+        var excluded = reports[index].excludedIssueNumbers ?? []
+        excluded.insert(expectedIssueNumber)
+        if excluded.count > 64 {
+            excluded = Set(excluded.sorted().suffix(64))
+        }
+        reports[index].excludedIssueNumbers = excluded
         resetPerIssueScanState(at: index)
         return true
     }
@@ -257,6 +268,12 @@ struct FeedbackFollowUpState: Codable {
         }
         for sessionReport in reports {
             if let existingIdx = merged.reports.firstIndex(where: { $0.incident == sessionReport.incident }) {
+                var mergedExcluded = merged.reports[existingIdx].effectiveExcludedIssueNumbers
+                    .union(sessionReport.effectiveExcludedIssueNumbers)
+                if let relinkedNum = relinkedIssues[sessionReport.incident] {
+                    mergedExcluded.remove(relinkedNum)
+                }
+                merged.reports[existingIdx].excludedIssueNumbers = mergedExcluded.isEmpty ? nil : mergedExcluded
                 let diskIssue = merged.reports[existingIdx].issue
                 let sessionIssue = sessionReport.issue
                 if diskIssue == nil, let sessionIssue {
@@ -467,6 +484,10 @@ struct FeedbackFollowUpState: Codable {
 
         if currentPrimary.number == chosenNumber {
             reports[index].conflictingIssue = nil
+            if var updatedExcluded = reports[index].excludedIssueNumbers {
+                updatedExcluded.remove(currentPrimary.number)
+                reports[index].excludedIssueNumbers = updatedExcluded.isEmpty ? nil : updatedExcluded
+            }
             compactForStorage()
             return
         }
@@ -479,6 +500,10 @@ struct FeedbackFollowUpState: Codable {
         var stored = currentConflict
         stored.body = ""
         reports[index].issue = stored
+        if var updatedExcluded = reports[index].excludedIssueNumbers {
+            updatedExcluded.remove(stored.number)
+            reports[index].excludedIssueNumbers = updatedExcluded.isEmpty ? nil : updatedExcluded
+        }
         // Reset ALL per-Issue scan watermarks (including lastScannedCommentDate/ID) when switching
         // to a different Issue so older replies on the newly adopted Issue are never skipped (Q11-12, H11-21).
         resetPerIssueScanState(at: index)
@@ -597,21 +622,28 @@ struct FeedbackFollowUpState: Codable {
     mutating func removeReportForRebase(incident: UUID) {
         reports.removeAll { $0.incident == incident }
     }
-    mutating func associate(incident: UUID, candidates: [FeedbackIssue], manual: Bool = false, compact: Bool = true) throws {
+    mutating func associate(incident: UUID, candidates: [FeedbackIssue], manual: Bool = false, allowExcluded: Bool = false, compact: Bool = true) throws {
+        guard let index = reports.firstIndex(where: { $0.incident == incident }) else { throw FeedbackStateError.association }
+        let excluded = reports[index].effectiveExcludedIssueNumbers
         let matches = candidates.filter { issue in
             guard issue.number > 0 else { return false }
+            if !allowExcluded && excluded.contains(issue.number) { return false }
             return manual || issue.body.components(separatedBy: .newlines).contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "Incident: \(incident.uuidString)" }
         }
-        guard matches.count == 1, let index = reports.firstIndex(where: { $0.incident == incident }),
+        guard matches.count == 1,
               !reports.contains(where: { $0.incident != incident && $0.issue?.number == matches[0].number }) else { throw FeedbackStateError.association }
         if let existing = reports[index].issue, existing.number != matches[0].number { throw FeedbackStateError.association }
         // Discard full GitHub Issue body after matching so linked reports never bloat local storage,
-        // and clear any obsolete association conflict once a valid new Issue is linked (H7-24).
+        // clear any obsolete association conflict, and clear an explicit unlink exclusion on manual relink (H7-24, H25-18).
         var stored = matches[0]
         stored.body = ""
         reports[index].issue = stored
         reports[index].conflictingIssue = nil
         reports[index].discoveryProgress = nil
+        if allowExcluded, var updatedExcluded = reports[index].excludedIssueNumbers {
+            updatedExcluded.remove(stored.number)
+            reports[index].excludedIssueNumbers = updatedExcluded.isEmpty ? nil : updatedExcluded
+        }
         if compact {
             compactForStorage()
         }

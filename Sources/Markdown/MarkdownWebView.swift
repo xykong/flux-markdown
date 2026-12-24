@@ -2207,6 +2207,8 @@ struct MarkdownWebView: NSViewRepresentable {
 
         /// Standalone retry writer that owns the frozen HTML snapshot independently of coordinator
         /// lifetime so repeated write failures after teardown NEVER lose the frozen export (H9-13).
+        /// Captures destination expectation at confirmation so an independent file created or
+        /// modified before queued execution is never silently overwritten (H25-04).
         internal static func writeDetachedFrozenHTMLSnapshot(
             htmlString: String,
             to url: URL,
@@ -2214,71 +2216,92 @@ struct MarkdownWebView: NSViewRepresentable {
             frozenScope: UUID,
             frozenSettings: [String: Any],
             fileWriter: ((String, URL, @escaping (Result<Void, Error>) -> Void) -> Void)? = nil,
+            beforeWriteHook: ((URL) -> Void)? = nil,
             savePanelProvider: ((String, @escaping (URL?) -> Void) -> Void)? = nil
         ) {
-            let runWrite: (String, URL, @escaping (Result<Void, Error>) -> Void) -> Void = fileWriter ?? { html, dest, done in
-                do {
-                    try html.write(to: dest, atomically: true, encoding: .utf8)
-                    done(.success(()))
-                } catch {
-                    done(.failure(error))
-                }
-            }
-            DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { isSuperseded, releaseQueue in
+            let expectedBytes = Data(htmlString.utf8)
+            let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
+            DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { isSuperseded, expectation, selfPubRev, releaseQueue in
                 if isSuperseded() {
-                    releaseQueue(.superseded)
+                    releaseQueue(.superseded, nil)
                     return
                 }
-                runWrite(htmlString, url) { result in
+                let finishWrite: (Result<BoundedFileReader.FileRevisionSnapshot?, Error>) -> Void = { result in
                     switch result {
-                    case .success: releaseQueue(.succeeded)
-                    case .failure: releaseQueue(.failed)
-                    }
-                    DispatchQueue.main.async {
-                        guard case .failure(let error) = result else { return }
-                        let retryIncident = ErrorFeedback.capture(
-                            .exportHTML,
-                            error: error,
-                            scope: frozenScope,
-                            stage: "write-html",
-                            settingsOverrides: frozenSettings
-                        )
-                        ErrorFeedback.present(retryIncident, recoveryTitle: "Choose Another Folder", recovery: {
-                            let chooseRetryURL: (@escaping (URL?) -> Void) -> Void
-                            if let savePanelProvider {
-                                chooseRetryURL = { cb in savePanelProvider(defaultFilename, cb) }
-                            } else {
-                                chooseRetryURL = { cb in
-                                    let panel = NSSavePanel()
-                                    panel.allowedContentTypes = [.html]
-                                    panel.nameFieldStringValue = defaultFilename
-                                    panel.begin { response in
-                                        cb(response == .OK ? panel.url : nil)
+                    case .success(let rev):
+                        releaseQueue(.succeeded, rev)
+                    case .failure(let error):
+                        releaseQueue(.failed, nil)
+                        DispatchQueue.main.async {
+                            let retryIncident = ErrorFeedback.capture(
+                                .exportHTML,
+                                error: error,
+                                scope: frozenScope,
+                                stage: "write-html",
+                                settingsOverrides: frozenSettings
+                            )
+                            ErrorFeedback.present(retryIncident, recoveryTitle: "Choose Another Folder", recovery: {
+                                let chooseRetryURL: (@escaping (URL?) -> Void) -> Void
+                                if let savePanelProvider {
+                                    chooseRetryURL = { cb in savePanelProvider(defaultFilename, cb) }
+                                } else {
+                                    chooseRetryURL = { cb in
+                                        let panel = NSSavePanel()
+                                        panel.allowedContentTypes = [.html]
+                                        panel.nameFieldStringValue = defaultFilename
+                                        panel.begin { response in
+                                            cb(response == .OK ? panel.url : nil)
+                                        }
                                     }
                                 }
-                            }
-                            chooseRetryURL { dest in
-                                guard let dest else { return }
-                                Self.writeDetachedFrozenHTMLSnapshot(
-                                    htmlString: htmlString,
-                                    to: dest,
-                                    defaultFilename: defaultFilename,
-                                    frozenScope: frozenScope,
-                                    frozenSettings: frozenSettings,
-                                    fileWriter: fileWriter,
-                                    savePanelProvider: savePanelProvider
-                                )
-                            }
-                        })
+                                chooseRetryURL { dest in
+                                    guard let dest else { return }
+                                    Self.writeDetachedFrozenHTMLSnapshot(
+                                        htmlString: htmlString,
+                                        to: dest,
+                                        defaultFilename: defaultFilename,
+                                        frozenScope: frozenScope,
+                                        frozenSettings: frozenSettings,
+                                        fileWriter: fileWriter,
+                                        beforeWriteHook: beforeWriteHook,
+                                        savePanelProvider: savePanelProvider
+                                    )
+                                }
+                            })
+                        }
                     }
+                }
+                if let fileWriter {
+                    fileWriter(htmlString, url) { res in
+                        switch res {
+                        case .success:
+                            finishWrite(.success(PrivateFileWriter.lstatRevision(at: url)))
+                        case .failure(let err):
+                            finishWrite(.failure(err))
+                        }
+                    }
+                } else {
+                    beforeWriteHook?(url)
+                    finishWrite(Result {
+                        try PrivateFileWriter.writeAtomicWithExpectation(
+                            expectedBytes,
+                            to: url,
+                            expectation: expectation,
+                            selfPublishedRevision: selfPubRev
+                        )
+                    })
                 }
             }
         }
 
+        /// Optional hook invoked right before expectation-checked default HTML publication (H25-04).
+        internal var beforeHTMLWriteHookForTesting: ((URL) -> Void)?
+
         /// Writes an already-validated HTML snapshot with frozen scope, settings, and snapshot-bound
         /// retry so a delayed write failure after reload, file switch, or teardown never attributes
         /// job A's error to a newer render B or drops recovery on subsequent failures (H8-07, H8-32, H9-13).
-        /// Serialized per destination in confirmation order so older saves never overwrite newer ones (H10-16).
+        /// Serialized per destination in confirmation order with destination expectation enforcement
+        /// so independent files created or modified after confirmation are never overwritten (H10-16, H25-04).
         internal func writeFrozenHTMLSnapshot(
             htmlString: String,
             to url: URL,
@@ -2291,24 +2314,19 @@ struct MarkdownWebView: NSViewRepresentable {
         ) {
             let writeLogger = self.logger
             let capturedFileWriter = htmlFileWriterForTesting
+            let capturedBeforeHook = beforeHTMLWriteHookForTesting
             let capturedSavePanel = htmlSavePanelProviderForTesting
-            let runWrite: (String, URL, @escaping (Result<Void, Error>) -> Void) -> Void = capturedFileWriter ?? { html, dest, done in
-                do {
-                    try html.write(to: dest, atomically: true, encoding: .utf8)
-                    done(.success(()))
-                } catch {
-                    done(.failure(error))
-                }
-            }
-            DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { isSuperseded, releaseQueue in
+            let expectedBytes = Data(htmlString.utf8)
+            let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
+            DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self, weak originWebView] isSuperseded, expectation, selfPubRev, releaseQueue in
                 if isSuperseded() {
-                    releaseQueue(.superseded)
+                    releaseQueue(.superseded, nil)
                     return
                 }
-                runWrite(htmlString, url) { [weak self, weak originWebView] writeResult in
+                let finishWrite: (Result<BoundedFileReader.FileRevisionSnapshot?, Error>) -> Void = { writeResult in
                     switch writeResult {
-                    case .success: releaseQueue(.succeeded)
-                    case .failure: releaseQueue(.failed)
+                    case .success(let rev): releaseQueue(.succeeded, rev)
+                    case .failure: releaseQueue(.failed, nil)
                     }
                     DispatchQueue.main.async {
                         switch writeResult {
@@ -2364,6 +2382,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                             frozenScope: frozenScope,
                                             frozenSettings: frozenSettings,
                                             fileWriter: capturedFileWriter,
+                                            beforeWriteHook: capturedBeforeHook,
                                             savePanelProvider: capturedSavePanel
                                         )
                                     }
@@ -2392,6 +2411,26 @@ struct MarkdownWebView: NSViewRepresentable {
                             }
                         }
                     }
+                }
+                if let capturedFileWriter {
+                    capturedFileWriter(htmlString, url) { res in
+                        switch res {
+                        case .success:
+                            finishWrite(.success(PrivateFileWriter.lstatRevision(at: url)))
+                        case .failure(let err):
+                            finishWrite(.failure(err))
+                        }
+                    }
+                } else {
+                    capturedBeforeHook?(url)
+                    finishWrite(Result {
+                        try PrivateFileWriter.writeAtomicWithExpectation(
+                            expectedBytes,
+                            to: url,
+                            expectation: expectation,
+                            selfPublishedRevision: selfPubRev
+                        )
+                    })
                 }
             }
         }
@@ -3030,13 +3069,14 @@ struct MarkdownWebView: NSViewRepresentable {
                     Task.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion)
                 }
 
-                // Resolve canonical path off the main thread when scanning images; for in-memory
-                // Source/TSV renders avoid blocking on a stalled filesystem if already known or unmounted (H9-14, H24-30).
+                // Keep an unresolved standardized path distinct from a verified physical canonical
+                // path so Source/TSV renders under a symlinked parent never poison
+                // `currentCanonicalFilePath` and miss physical-path Find/line-jump handoffs (H9-14, H24-30, H25-22).
                 let resolvedCanonicalPath: String?
                 if !shouldScanImages {
-                    resolvedCanonicalPath = cachedCanonicalPathOnMain ?? fileURL?.standardizedFileURL.path
+                    resolvedCanonicalPath = cachedCanonicalPathOnMain
                 } else if customAnalysisProvider != nil {
-                    resolvedCanonicalPath = fileURL?.standardizedFileURL.path
+                    resolvedCanonicalPath = cachedCanonicalPathOnMain
                 } else {
                     resolvedCanonicalPath = fileURL.map { ReadingJourneyStore.path($0) }
                 }
@@ -3121,7 +3161,9 @@ struct MarkdownWebView: NSViewRepresentable {
                         return
                     }
 
-                    self.currentCanonicalFilePath = resolvedCanonicalPath
+                    if let resolvedCanonicalPath {
+                        self.currentCanonicalFilePath = resolvedCanonicalPath
+                    }
 
                     // Do not mutate the live WebView DOM if PDF printing began while image analysis was running.
                     if self.isExportingPDF {
@@ -3604,6 +3646,7 @@ struct MarkdownWebView: NSViewRepresentable {
         internal var hasPendingThemeUpdateForTesting: Bool { hasPendingThemeUpdate }
         internal var lastCommittedContentForTesting: (url: URL?, content: String)? { lastCommittedContentByURL }
         internal func stageDocumentScopeForTesting() -> String { errorRegistry.stageDocument() }
+        internal var currentScopeForTesting: UUID { errorRegistry.scope }
         internal func handleDOMCommittedForTesting(generation: String) { commitDOMGeneration(generation) }
 
         internal var appliedThemeForTesting: (mode: AppearanceMode, resolvedTheme: String)? {

@@ -1656,17 +1656,18 @@ enum QuickLookRegistration {
                                         roleHandlersProvider: roleHandlersProvider,
                                         setRoleHandlerProvider: setRoleHandlerProvider
                                     )
-                                    // Verify the final live role triple using the same self-ownership check as
-                                    // normal repair so protecting a third-party viewer/editor never retires a
-                                    // ledger while FluxMarkdown still owns the combined `.all` role (H24-27).
+                                    // Verify the final live role triple using positive observable handler lookups:
+                                    // a `nil` lookup means the current handler is unknown/unobservable, so keep
+                                    // the ledger pending rather than retiring a saved backup blindly (H24-27, H25-19).
                                     let postLive = roleHandlersProvider(uti)
                                     let hasDistinctSaved = (preViewer != nil && preEditor != nil && !sameApp(preViewer, preEditor))
-                                    let viewerStillSelf = preViewer.map { !isSelfApp($0) } == true && isSelfApp(postLive.viewer)
-                                    let editorStillSelf = preEditor.map { !isSelfApp($0) } == true && isSelfApp(postLive.editor)
-                                    let allStillSelf = !hasDistinctSaved
+                                    let viewerUnsettled = preViewer.map { !isSelfApp($0) } == true && (postLive.viewer == nil || isSelfApp(postLive.viewer))
+                                    let editorUnsettled = preEditor.map { !isSelfApp($0) } == true && (postLive.editor == nil || isSelfApp(postLive.editor))
+                                    let observedAll = postLive.all ?? currentEditorProvider(uti)
+                                    let allUnsettled = !hasDistinctSaved
                                         && preAll.map { !isSelfApp($0) } == true
-                                        && isSelfApp(postLive.all ?? currentEditorProvider(uti))
-                                    if !roleErrors.isEmpty || viewerStillSelf || editorStillSelf || allStillSelf {
+                                        && (observedAll == nil || isSelfApp(observedAll))
+                                    if !roleErrors.isEmpty || viewerUnsettled || editorUnsettled || allUnsettled {
                                         editorsAllOK = false
                                     }
                                 } else if let preAll, !isSelfApp(preAll) {
@@ -1676,10 +1677,15 @@ enum QuickLookRegistration {
                                     if hasDistinctSaved {
                                         // Cannot safely restore split roles without a role-specific setter (H15-02).
                                         editorsAllOK = false
-                                    } else if isSelfApp(currentEditorProvider(uti)) {
-                                        let st = setEditorProvider(uti, preAll)
-                                        if st != noErr || !sameApp(currentEditorProvider(uti), preAll) {
+                                    } else {
+                                        let live = currentEditorProvider(uti)
+                                        if live == nil {
                                             editorsAllOK = false
+                                        } else if isSelfApp(live) {
+                                            let st = setEditorProvider(uti, preAll)
+                                            if st != noErr || !sameApp(currentEditorProvider(uti), preAll) {
+                                                editorsAllOK = false
+                                            }
                                         }
                                     }
                                 }
@@ -1702,6 +1708,11 @@ enum QuickLookRegistration {
                                 }
                             }
                             let live = currentEditorProvider(uti)
+                            if live == nil {
+                                // Current handler is unknown/unobservable: preserve the backup ledger (H25-19).
+                                editorsAllOK = false
+                                continue
+                            }
                             guard isSelfApp(live) else { continue }
                             let st = setEditorProvider(uti, priorHandler)
                             if st != noErr || !sameApp(currentEditorProvider(uti), priorHandler) {

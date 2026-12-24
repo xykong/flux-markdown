@@ -117,8 +117,12 @@ final class DocumentWindowPlacementStore {
             }
         }
         let id = UUID()
-        nextSequence &+= 1
-        items[path] = (id: id, placement: placement, sequence: nextSequence)
+        // Share the global arrival sequence clock with URL receipt and manual window interaction
+        // cutoffs so a placement whose URL arrived BEFORE a manual move never passes the cutoff
+        // just because async canonical path resolution finished afterward (H25-23).
+        let effectiveSequence = arrivalSequence ?? DocumentPositionStore.nextArrivalSequence()
+        nextSequence = max(nextSequence, effectiveSequence)
+        items[path] = (id: id, placement: placement, sequence: effectiveSequence)
         if std != path {
             standardizedToCanonical[std] = path
         } else {

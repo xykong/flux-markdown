@@ -366,6 +366,15 @@ enum ErrorFeedback {
         return next
     }
 
+    /// Raises the per-incident monotonic edit counter above any revision restored from disk
+    /// so fresh choices in a relaunched session always outrank persisted revisions (`H25-09`).
+    static func rebaseEditRevision(for incidentID: UUID, atLeast minimum: UInt64) {
+        let current = editRevisions[incidentID] ?? 0
+        if minimum > current {
+            editRevisions[incidentID] = minimum
+        }
+    }
+
     private static func remember(_ incoming: IncidentDraft) -> (draft: IncidentDraft, materialChanged: Bool) {
         if let existing = drafts[incoming.incident.id] {
             if existing !== incoming {

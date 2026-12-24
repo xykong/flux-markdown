@@ -434,12 +434,14 @@ final class CLIExporter: NSObject {
                 precomputedTimeoutStrings: (fromTimeout && effectiveStage == .timeout) ? cachedTimeoutStrings : nil
             ) + "\n"
         }
-        let completenessWarning: String? = {
+        let (completenessWarning, completenessStatus): (String?, CLIErrorGuidance.TSVCompletenessStatus?) = {
             stateLock.lock()
             let w = pendingCompletenessWarning
+            let s = pendingCompletenessStatus
             pendingCompletenessWarning = nil
+            pendingCompletenessStatus = nil
             stateLock.unlock()
-            return w
+            return (w, s)
         }()
         let finalReportText: String?
         if let completenessWarning {
@@ -451,15 +453,19 @@ final class CLIExporter: NSObject {
         } else {
             finalReportText = reportText
         }
-        // H23-13, H24-36: Place a concise completeness marker at the VERY BEGINNING of the first
-        // stdout record when a limited/unknown TSV PDF succeeds so partial stdout delivery can never
-        // emit an unqualified success line, AND require BOTH stdout and stderr delivery to exit 0.
+        // H23-13, H24-36, H25-24: Place a concise completeness marker at the VERY BEGINNING of the
+        // first stdout record selected directly from `TSVCompletenessStatus` (independent of UI
+        // locale) when a limited/unknown TSV PDF succeeds, AND require BOTH stdout and stderr delivery.
         let finalMessage: String?
         let requireCompletenessDelivery: Bool
         if effectiveExitCode == 0, effectiveToStdout, let completenessWarning {
-            let marker = completenessWarning.contains("could not be verified") || completenessWarning.contains("无法验证")
-                ? "[COMPLETENESS UNKNOWN] "
-                : "[LIMITED PREVIEW] "
+            let marker: String
+            switch completenessStatus {
+            case .unknown:
+                marker = "[COMPLETENESS UNKNOWN] "
+            case .limited, .complete, .none:
+                marker = "[LIMITED PREVIEW] "
+            }
             if let effectiveMessage {
                 let prefix = effectiveMessage.hasSuffix("\n") ? effectiveMessage : (effectiveMessage + "\n")
                 finalMessage = marker + prefix + completenessWarning
@@ -486,6 +492,7 @@ final class CLIExporter: NSObject {
     internal var terminalStdoutFDForTesting: Int32?
     internal var terminalStderrFDForTesting: Int32?
     private var pendingCompletenessWarning: String?
+    private var pendingCompletenessStatus: CLIErrorGuidance.TSVCompletenessStatus?
 
     internal func recordTSVCompletenessStatusForTesting(
         statusValue: Any?,
@@ -493,6 +500,11 @@ final class CLIExporter: NSObject {
         byteTruncated: Bool,
         languagePreference: String? = nil
     ) {
+        let status = CLIErrorGuidance.evaluateTSVCompleteness(
+            statusValue: statusValue,
+            evaluationError: evaluationError,
+            byteTruncated: byteTruncated
+        )
         let warning = CLIErrorGuidance.evaluateTSVStatusWarning(
             statusValue: statusValue,
             evaluationError: evaluationError,
@@ -500,6 +512,7 @@ final class CLIExporter: NSObject {
             languagePreference: languagePreference
         )
         stateLock.lock()
+        pendingCompletenessStatus = status
         pendingCompletenessWarning = warning
         stateLock.unlock()
     }
@@ -1179,15 +1192,21 @@ final class CLIExporter: NSObject {
                     if inputURL.pathExtension.lowercased() == "tsv" {
                         webView.evaluateJavaScript("typeof window.lastRenderStatus === 'function' ? window.lastRenderStatus() : null;") { [weak self] statusVal, statusErr in
                             guard let self, !self.isFinished() else { return }
+                            let status = CLIErrorGuidance.evaluateTSVCompleteness(
+                                statusValue: statusVal,
+                                evaluationError: statusErr,
+                                byteTruncated: self.loadedTruncated
+                            )
                             if let warning = CLIErrorGuidance.evaluateTSVStatusWarning(
                                 statusValue: statusVal,
                                 evaluationError: statusErr,
                                 byteTruncated: self.loadedTruncated,
                                 languagePreference: pref.uiLanguage
                             ) {
-                                // Retain completeness warning for the bounded terminal output path so
-                                // a busy best-effort progress pipe can never discard it (H20-12).
+                                // Retain completeness status & warning for the bounded terminal output
+                                // path so a busy best-effort progress pipe can never discard it (H20-12, H25-24).
                                 self.stateLock.lock()
+                                self.pendingCompletenessStatus = status
                                 self.pendingCompletenessWarning = warning
                                 self.stateLock.unlock()
                             }

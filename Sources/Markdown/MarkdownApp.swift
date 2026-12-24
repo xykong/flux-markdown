@@ -209,11 +209,21 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 let id = request.position.flatMap { positionStore.setIfNewer($0, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) }
                 let searchID = request.wantsSearch ? searchStore.setIfNewer(.search, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) : nil
                 let placementID = request.windowPlacement.flatMap { placementStore.setIfNewer($0, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) }
-                let acceptedAnyIntent = (id != nil) || (searchID != nil) || (placementID != nil)
-                if hadIntent && !acceptedAnyIntent {
-                    // Every requested intent was superseded by a newer arrival for the same canonical document (H22-06).
-                    onSuperseded?()
-                    return
+                if !hadIntent {
+                    // Sequence plain document opens against the same canonical position store so a
+                    // slower alias with `line=...` cannot override a newer plain open, and an older
+                    // plain open cannot erase a newer explicit jump (H25-21).
+                    guard positionStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) else {
+                        onSuperseded?()
+                        return
+                    }
+                } else {
+                    let acceptedAnyIntent = (id != nil) || (searchID != nil) || (placementID != nil)
+                    if !acceptedAnyIntent {
+                        // Every requested intent was superseded by a newer arrival for the same canonical document (H22-06).
+                        onSuperseded?()
+                        return
+                    }
                 }
                 performOpen(resolvedURL) { document, alreadyOpen, error in
                     DispatchQueue.main.async {
@@ -332,7 +342,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return capturedMaterialSpillBatchID != nil
         }()
-        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || needsMaterialSpillFlush || hasPendingRelaunch
+        // Defer quit while a failed-report recovery spill or recovery index commit is pending (H25-13).
+        let needsFailedSaveRecoveryFlush: Bool = {
+            if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
+            return GeneralFeedbackDraftStore.shared.hasPendingRecoveryPersistence
+        }()
+        let willDeferTermination = needsPrefFlush || initialFollowUpNeedsFlush || needsTelemetryFlush || needsPublicationFlush || needsQuickLookRepairFlush || needsErrorHistoryClearFlush || needsMaterialSpillFlush || needsFailedSaveRecoveryFlush || hasPendingRelaunch
         guard willDeferTermination else {
             return .terminateNow
         }
@@ -366,6 +381,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         var qlRepairSaved = !needsQuickLookRepairFlush
         var errorHistoryClearSaved = !needsErrorHistoryClearFlush
         var materialSpillSaved = !needsMaterialSpillFlush
+        var failedSaveRecoverySaved = !needsFailedSaveRecoveryFlush
         var remainingTasks = (needsPrefFlush ? 1 : 0)
             + (needsFollowUpFlush ? 1 : 0)
             + (needsTelemetryFlush ? 1 : 0)
@@ -373,6 +389,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             + (needsQuickLookRepairFlush ? 1 : 0)
             + (needsErrorHistoryClearFlush ? 1 : 0)
             + (needsMaterialSpillFlush ? 1 : 0)
+            + (needsFailedSaveRecoveryFlush ? 1 : 0)
         var outerTimer: DispatchSourceTimer?
 
         func finalizeDecision() {
@@ -386,6 +403,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             let repairDone = qlRepairSaved
             let clearDone = errorHistoryClearSaved
             let spillDone = materialSpillSaved
+            let recoveryDone = failedSaveRecoverySaved
             let timer = outerTimer
             outerTimer = nil
             settleLock.unlock()
@@ -425,18 +443,19 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
 
-                func evaluateAndReply(finalFollowUpSaved: Bool) {
+                func evaluateAndReply(finalFollowUpSaved: Bool, finalRecoverySaved: Bool) {
                     let hasUnresolvedSpillFailureOrProbe = (Self.terminationMaterialSpillFlusherForTesting == nil && Self.terminationNeedsFlushOverrideForTesting == nil && Self.terminationNeedsMaterialSpillFlushOverrideForTesting == nil)
                         ? MainActor.assumeIsolated { FeedbackMaterialWindow.hasUnresolvedSpillFailures || FeedbackMaterialWindow.hasOpenWindowsWithPendingSpillProbe }
                         : false
                     let effectiveSpillDone = spillDone && !hasUnresolvedSpillFailureOrProbe
+                    let effectivePubDone = pubSaved && finalRecoverySaved
                     let pSaved = pResult.preferencesSaved
                     let hSaved = pResult.historySaved
-                    if pSaved && hSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && effectiveSpillDone {
+                    if pSaved && hSaved && finalFollowUpSaved && tSaved && effectivePubDone && repairDone && clearDone && effectiveSpillDone {
                         finishReply(true)
                         return
                     }
-                    let allAuxSaved = tSaved && pubSaved && repairDone && clearDone && effectiveSpillDone
+                    let allAuxSaved = tSaved && effectivePubDone && repairDone && clearDone && effectiveSpillDone
                     if let fullDecider = Self.terminationFailureDeciderFullForTesting {
                         finishReply(fullDecider(pResult, finalFollowUpSaved, allAuxSaved))
                         return
@@ -471,7 +490,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                         failedNames.append(NSLocalizedString("usage statistics preference", comment: "Failed quit subsystem: usage statistics"))
                         failedTags.append("telemetry")
                     }
-                    if !pubSaved {
+                    if !effectivePubDone {
                         failedNames.append(NSLocalizedString("saved files", comment: "Failed quit subsystem: saved files"))
                         failedTags.append("publication")
                     }
@@ -506,7 +525,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     let affirmativeTitle: String
                     // Require ALL non-history subsystems (including pubSaved, repairDone, clearDone, spillDone) to succeed
                     // before showing the history-only message, and pick quit vs restart wording from actual relaunch state (H14-06, H16-26).
-                    if pSaved && finalFollowUpSaved && tSaved && pubSaved && repairDone && clearDone && effectiveSpillDone && !hSaved && pResult.historyUnreadableOnDisk {
+                    if pSaved && finalFollowUpSaved && tSaved && effectivePubDone && repairDone && clearDone && effectiveSpillDone && !hSaved && pResult.historyUnreadableOnDisk {
                         alert.messageText = NSLocalizedString("Preferences saved, but diagnostic history could not be updated", comment: "Termination warning when only unreadable history failed")
                         if willRelaunch {
                             alert.informativeText = NSLocalizedString("Your preferences were saved and the existing diagnostic history file was preserved unchanged. You can restart now or report this problem.", comment: "Termination detail when unreadable history preserved with pending relaunch")
@@ -551,8 +570,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     }
                 }
 
-                // Recheck last accepted vs persisted follow-up revision before approving exit so any
-                // edit accepted during another subsystem's flush persists within the same deadline (H12-12).
+                // Recheck BOTH follow-up persistence AND late-arriving failed-report recovery spills
+                // (e.g., a destination write that failed during quit deferral and handed off to
+                // `failedSaveSpillIOQueue`) within the same remaining deadline before approving exit (H12-12, H25-13).
+                func finishWithRecoveryCheck(finalFollowUpSaved: Bool) {
+                    let hasLateRecovery = (Self.terminationNeedsFlushOverrideForTesting == nil)
+                        && GeneralFeedbackDraftStore.shared.hasPendingRecoveryPersistence
+                    if recoveryDone && hasLateRecovery {
+                        let remaining = deadlineMonotonic - ProcessInfo.processInfo.systemUptime
+                        if remaining <= 0.02 {
+                            evaluateAndReply(finalFollowUpSaved: finalFollowUpSaved, finalRecoverySaved: false)
+                        } else {
+                            GeneralFeedbackDraftStore.shared.waitForPendingRecoveryPersistenceAsync(timeout: remaining) { lateRecoveryOK in
+                                evaluateAndReply(finalFollowUpSaved: finalFollowUpSaved, finalRecoverySaved: lateRecoveryOK)
+                            }
+                        }
+                        return
+                    }
+                    evaluateAndReply(finalFollowUpSaved: finalFollowUpSaved, finalRecoverySaved: recoveryDone)
+                }
+
                 let hasUnflushedFollowUp = (Self.terminationFollowUpFlusherForTesting == nil && Self.terminationNeedsFlushOverrideForTesting == nil)
                     ? MainActor.assumeIsolated { FeedbackFollowUpController.shared.hasPendingTerminationPersistence }
                     : false
@@ -560,20 +597,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     let remaining = deadlineMonotonic - ProcessInfo.processInfo.systemUptime
                     if remaining <= 0.02 {
                         fSaved = false
-                        evaluateAndReply(finalFollowUpSaved: false)
+                        finishWithRecoveryCheck(finalFollowUpSaved: false)
                     } else {
                         MainActor.assumeIsolated {
                             FeedbackFollowUpController.shared.flushPendingPersistenceForTermination(
                                 timeout: remaining,
                                 thawOnFinish: false
                             ) { lateOK in
-                                evaluateAndReply(finalFollowUpSaved: lateOK)
+                                finishWithRecoveryCheck(finalFollowUpSaved: lateOK)
                             }
                         }
                     }
                     return
                 }
-                evaluateAndReply(finalFollowUpSaved: fSaved)
+                finishWithRecoveryCheck(finalFollowUpSaved: fSaved)
             }
         }
 
@@ -670,6 +707,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
             flush(timeout) { ok in
                 completeSubtask { materialSpillSaved = ok }
+            }
+        }
+        if needsFailedSaveRecoveryFlush {
+            GeneralFeedbackDraftStore.shared.waitForPendingRecoveryPersistenceAsync(timeout: timeout) { ok in
+                completeSubtask { failedSaveRecoverySaved = ok }
             }
         }
         return .terminateLater

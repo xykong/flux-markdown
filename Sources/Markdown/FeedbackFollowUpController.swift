@@ -870,7 +870,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             scopedFailures.removeValue(forKey: key)
             clearStatus(for: key)
         }
-        pruneObsoleteAttachmentFailures(for: scan.jobs, fromExplicitRefresh: fromExplicitRefresh)
+        pruneObsoleteAttachmentFailures(for: scan, fromExplicitRefresh: fromExplicitRefresh)
     }
 
     /// Computes initial and minimum window sizes that always fit compact displays (e.g. 640pt height) (H9-39).
@@ -1090,13 +1090,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         ]
         var list = keys.compactMap { scopedFailures[$0] }
         let activeJobByIncident = Dictionary(attachmentJobs.map { ($0.incident.id, $0.key) }, uniquingKeysWith: { first, _ in first })
+        let unreadableOrCorruptSet = Set(unavailableAttachmentIncidentIDs).union(corruptAttachmentIncidentIDs)
         for (key, failure) in scopedFailures {
             switch key {
             case .attachmentDelete(let incidentID, _), .attachmentReview(let incidentID, _):
-                // Only promote to top-level banner if NO row exists for this incident at all;
-                // preserve any already-updated unresolved remote-status action instead of forcing
-                // an infinite Refresh Attachments loop (H9-31, H22-59).
-                if activeJobByIncident[incidentID] == nil {
+                // Only promote to top-level banner if NO row (readable, unreadable, or corrupt)
+                // exists for this incident; preserve suspended delete retries while an attachment
+                // folder is temporarily unreadable instead of showing a contradictory missing banner (H9-31, H22-59, H25-17).
+                if activeJobByIncident[incidentID] == nil && !unreadableOrCorruptSet.contains(incidentID) {
                     let bannerTitle: String
                     let bannerAction: FollowUpFailure.PrimaryAction
                     if failure.primaryAction == .openGitHubIssuesPage || failure.primaryAction == .refreshAttachments {
@@ -1126,8 +1127,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     /// replacement job takes over OR when a previously missing record becomes readable again on a
     /// successful rescan, while converting confirmed-absent delete `.notFound` warnings away from a
     /// dead refresh-only loop without ever claiming remote deletion succeeded (H9-31, H17-21, H18-11, H22-59).
-    private func pruneObsoleteAttachmentFailures(for jobs: [FeedbackAttachmentJob], fromExplicitRefresh: Bool = false) {
-        let liveKeyByIncident = Dictionary(jobs.map { ($0.incident.id, $0.key) }, uniquingKeysWith: { first, _ in first })
+    private func pruneObsoleteAttachmentFailures(for scan: FeedbackAttachmentMetadataScanResult, fromExplicitRefresh: Bool = false) {
+        let liveKeyByIncident = Dictionary(scan.jobs.map { ($0.incident.id, $0.key) }, uniquingKeysWith: { first, _ in first })
+        let unreadableSet = Set(scan.unreadableIncidentIDs)
+        let corruptSet = Set(scan.corruptIncidentIDs)
         var keysToRemove: [FollowUpOperationKey] = []
         var keysToUpdateToUnresolvedRemote: [(key: FollowUpOperationKey, failure: FollowUpFailure)] = []
         for (key, failure) in scopedFailures {
@@ -1141,6 +1144,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         // obsolete missing-record warning & refresh-only recovery action!
                         keysToRemove.append(key)
                     }
+                } else if unreadableSet.contains(incidentID) || corruptSet.contains(incidentID) {
+                    // H25-17: Metadata is temporarily unreadable or corrupt — NOT confirmed absent!
+                    // Suspend deletion recovery intact so retrying delete returns as soon as readability recovers.
+                    continue
                 } else if fromExplicitRefresh && (failure.primaryAction == .refreshAttachments || failure.primaryAction == .retryDeleteAttachment) {
                     // H22-59, H24-23: A rescan confirmed local absence (including after an earlier
                     // pendingConfirmation/retryDeleteAttachment failure). Never infer remote deletion
@@ -1153,6 +1160,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     if liveKey != jobKey || failure.primaryAction == .refreshAttachments {
                         keysToRemove.append(key)
                     }
+                } else if unreadableSet.contains(incidentID) || corruptSet.contains(incidentID) {
+                    continue
                 } else if fromExplicitRefresh {
                     keysToRemove.append(key)
                 }
@@ -1450,6 +1459,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var pendingDirectRegistrationDrain = false
     private var pendingDirectRegistrationNow: Date?
     private var directRegistrationDrainWaiters: [() -> Void] = []
+    private var pendingRefreshAfterDirectDrain = false
+    private var pendingForcedRefreshAfterDirectDrain = false
+    private var directDrainAddedReportsInCycle = false
+    private var pendingFollowUpRefreshAfterCurrentSync = false
     private(set) var directRegistrationDrainExecutionsForTesting: Int = 0
 
     func waitForDirectRegistrationDrainForTesting() async {
@@ -1476,9 +1489,25 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
         pendingDirectRegistrationDrain = false
         pendingDirectRegistrationNow = nil
+        let addedAny = directDrainAddedReportsInCycle
+        let wantsRefresh = pendingRefreshAfterDirectDrain
+        let wantsForce = pendingForcedRefreshAfterDirectDrain
+        directDrainAddedReportsInCycle = false
+        pendingRefreshAfterDirectDrain = false
+        pendingForcedRefreshAfterDirectDrain = false
         let waiters = directRegistrationDrainWaiters
         directRegistrationDrainWaiters.removeAll()
         for waiter in waiters { waiter() }
+        // H25-25: Chain a requested refresh (or a single follow-up pass if new registrations
+        // arrived while syncing) once the async Quick Look registration drain completes.
+        if addedAny && (wantsRefresh || syncing) && effectiveEnabled && !freezingMergesForTermination && !state.reports.isEmpty {
+            if syncing {
+                if wantsForce { pendingForcedRefresh = true }
+                pendingFollowUpRefreshAfterCurrentSync = true
+            } else {
+                refresh(force: wantsForce)
+            }
+        }
     }
 
     /// Coalesces ID-only pending Quick Look direct-form registration drains onto a dedicated serial
@@ -1540,6 +1569,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     newlyAddedIDs.insert(record.incidentID)
                 }
                 if !newlyAddedIDs.isEmpty {
+                    self.directDrainAddedReportsInCycle = true
                     let toAck = newlyAddedIDs.union(alreadyDurableIDs)
                     self.persistAsync { [weak self] saved in
                         guard let self else { return }
@@ -2346,11 +2376,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private func associateIssueForIncident(
         _ incident: UUID,
         candidates: [FeedbackIssue],
-        manual: Bool = true
+        manual: Bool = true,
+        allowExcluded: Bool = false
     ) throws -> Int? {
         let priorIssueNumber = state.reports.first(where: { $0.incident == incident })?.issue?.number
         let priorUnlinkedConflict = state.reports.first(where: { $0.incident == incident && $0.issue == nil })?.conflictingIssue?.number
-        try state.associate(incident: incident, candidates: candidates, manual: manual, compact: false)
+        try state.associate(incident: incident, candidates: candidates, manual: manual, allowExcluded: allowExcluded, compact: false)
         let afterIssueNumber = state.reports.first(where: { $0.incident == incident })?.issue?.number
         if let afterIssueNumber, afterIssueNumber != priorIssueNumber {
             if let priorUnlinkedConflict {
@@ -2452,7 +2483,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 guard isLatestAttempt(), reportStillUnlinked() else {
                     return
                 }
-                _ = try self.associateIssueForIncident(incident, candidates: [issue], manual: true)
+                _ = try self.associateIssueForIncident(incident, candidates: [issue], manual: true, allowExcluded: true)
                 self.clearFailure(for: .manualLink(incident))
                 self.persistAsync { [weak self] saved in
                     guard let self, saved else { return }
@@ -2838,6 +2869,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             if force { pendingForcedRefreshAfterInitialLoad = true }
             return
         }
+        pendingRefreshAfterDirectDrain = true
+        if force { pendingForcedRefreshAfterDirectDrain = true }
         consumePendingDirectRegistrations()
         guard !state.reports.isEmpty else { return }
         if syncing {
@@ -2854,9 +2887,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 if self.syncGeneration == generation {
                     self.syncing = false
                     self.activeRefreshTask = nil
-                    if self.pendingForcedRefresh && self.effectiveEnabled && !self.freezingMergesForTermination && !self.state.reports.isEmpty {
-                        self.pendingForcedRefresh = false
-                        self.refresh(force: true)
+                    let needsPostSync = self.pendingForcedRefresh || self.pendingFollowUpRefreshAfterCurrentSync
+                    let forcePostSync = self.pendingForcedRefresh
+                    self.pendingForcedRefresh = false
+                    self.pendingFollowUpRefreshAfterCurrentSync = false
+                    if needsPostSync && self.effectiveEnabled && !self.freezingMergesForTermination && !self.state.reports.isEmpty {
+                        self.refresh(force: forcePostSync)
                     }
                 }
             }
@@ -2970,9 +3006,20 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     targetIncidents: Set<UUID>,
                     allowAssociateOnComplete: Bool
                 ) async -> (matchesByIncident: [UUID: [FeedbackIssue]], ambiguous: Set<UUID>, hasMalformed: Bool, newlyLinked: [(UUID, Int)]) {
+                    let excludedByIncident: [UUID: Set<Int>] = Dictionary(
+                        uniqueKeysWithValues: self.state.reports.compactMap { report -> (UUID, Set<Int>)? in
+                            let ex = report.effectiveExcludedIssueNumbers
+                            guard targetIncidents.contains(report.incident), !ex.isEmpty else { return nil }
+                            return (report.incident, ex)
+                        }
+                    )
                     let classified: (matches: [UUID: [FeedbackIssue]], ambiguous: Set<UUID>, hasMalformed: Bool) = await withCheckedContinuation { cont in
                         self.decodingQueue.async {
-                            let result = Self.classifyDiscoveryRows(rows, pendingIncidents: targetIncidents)
+                            let result = Self.classifyDiscoveryRows(
+                                rows,
+                                pendingIncidents: targetIncidents,
+                                excludedIssuesByIncident: excludedByIncident
+                            )
                             cont.resume(returning: result)
                         }
                     }
@@ -4439,7 +4486,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     ///   never falsely claimed on a partial decode.
     private nonisolated static func classifyDiscoveryRows(
         _ rows: [[String: Any]],
-        pendingIncidents: Set<UUID>
+        pendingIncidents: Set<UUID>,
+        excludedIssuesByIncident: [UUID: Set<Int>] = [:]
     ) -> (matches: [UUID: [FeedbackIssue]], ambiguous: Set<UUID>, hasMalformed: Bool) {
         var matches: [UUID: [FeedbackIssue]] = [:]
         var ambiguous = Set<UUID>()
@@ -4453,6 +4501,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     ambiguous.formUnion(markers.intersection(pendingIncidents))
                 } else {
                     for id in markers where pendingIncidents.contains(id) {
+                        // H25-18: Never auto-match an Issue explicitly unlinked from this report.
+                        if excludedIssuesByIncident[id]?.contains(decoded.number) == true {
+                            continue
+                        }
                         var stripped = decoded
                         stripped.body = ""
                         var list = matches[id] ?? []

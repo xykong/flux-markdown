@@ -88,17 +88,20 @@ struct WindowAccessor: NSViewRepresentable {
         pendingCanonicalResolveGenByWindow.setObject(NSNumber(value: nextGen), forKey: window)
         let box = userInteractionState(for: window)
         box.interactionGeneration &+= 1
+        // Allocate on the shared arrival clock so an in-flight URL request received BEFORE this
+        // manual move/resize is still retired even if its canonical lookup finishes later (H25-23).
+        let interactionSeq = DocumentPositionStore.nextArrivalSequence()
         var seen: Set<ObjectIdentifier> = []
         for store in stores + [.shared] {
             let sid = ObjectIdentifier(store)
             guard seen.insert(sid).inserted else { continue }
-            let seq = store.currentSequence
+            let seq = max(interactionSeq, store.currentSequence)
             box.retiredSequenceByStore[sid] = max(box.retiredSequenceByStore[sid] ?? 0, seq)
         }
         if let deferred = deferredSearchPlacements.object(forKey: window),
            let deferredStore = deferred.store {
             let sid = ObjectIdentifier(deferredStore)
-            let seq = deferredStore.currentSequence
+            let seq = max(interactionSeq, deferredStore.currentSequence)
             box.retiredSequenceByStore[sid] = max(box.retiredSequenceByStore[sid] ?? 0, seq)
             deferredSearchPlacements.removeObject(forKey: window)
             deferredStore.discard(

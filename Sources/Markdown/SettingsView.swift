@@ -828,6 +828,35 @@ final class UsageTelemetryWriteCoordinator: ObservableObject {
         return true
     }
 
+    enum CoordinatorEvent {
+        case writeFinished(saved: Bool)
+        case failedWriteCleared
+    }
+
+    private var observersByKey: [ObjectIdentifier: [UUID: (CoordinatorEvent) -> Void]] = [:]
+
+    func addObserver(for telemetry: UsageTelemetry, handler: @escaping (CoordinatorEvent) -> Void) -> UUID {
+        let token = UUID()
+        let key = ObjectIdentifier(telemetry)
+        observersByKey[key, default: [:]][token] = handler
+        return token
+    }
+
+    func removeObserver(_ token: UUID, for telemetry: UsageTelemetry) {
+        let key = ObjectIdentifier(telemetry)
+        observersByKey[key]?.removeValue(forKey: token)
+        if observersByKey[key]?.isEmpty == true {
+            observersByKey.removeValue(forKey: key)
+        }
+    }
+
+    private func notifyObservers(for telemetry: UsageTelemetry, event: CoordinatorEvent) {
+        let handlers = Array((observersByKey[ObjectIdentifier(telemetry)] ?? [:]).values)
+        for handler in handlers {
+            handler(event)
+        }
+    }
+
     func finishWrite(requestedEnabled: Bool, saved: Bool, for telemetry: UsageTelemetry) {
         let key = ObjectIdentifier(telemetry)
         inFlightRequestedByKey.removeValue(forKey: key)
@@ -837,15 +866,18 @@ final class UsageTelemetryWriteCoordinator: ObservableObject {
             let prev = failedWriteByKey[key]?.failureCount ?? 0
             failedWriteByKey[key] = FailedWriteState(requestedEnabled: requestedEnabled, failureCount: prev + 1)
         }
+        notifyObservers(for: telemetry, event: .writeFinished(saved: saved))
     }
 
     func clearFailedWrite(for telemetry: UsageTelemetry) {
         failedWriteByKey.removeValue(forKey: ObjectIdentifier(telemetry))
+        notifyObservers(for: telemetry, event: .failedWriteCleared)
     }
 
     func resetForTesting() {
         inFlightRequestedByKey.removeAll()
         failedWriteByKey.removeAll()
+        observersByKey.removeAll()
     }
 }
 
@@ -874,6 +906,8 @@ final class UsageTelemetrySettingController: ObservableObject {
     private var minAcceptedReadSequence: UInt64 = 0
     private var lastAppliedReadSequence: UInt64 = 0
     private var confirmingWriteReadSequence: UInt64?
+    private var ownsInFlightWrite = false
+    private var coordinatorObserverToken: UUID?
 
     init(
         telemetry: UsageTelemetry = .shared,
@@ -900,6 +934,47 @@ final class UsageTelemetrySettingController: ObservableObject {
         if case .resolved(.unavailable) = initialLoadState {
             let incident = ErrorFeedback.capture(.usageSettings, reason: .operationFailed, stage: "usage-read")
             self.unavailableDraft = IncidentDraft(incident)
+        }
+        // Subscribe to shared coordinator completion events so reopening Appearance mid-write
+        // always transitions out of `.loading` on both write success and write failure (H25-20).
+        self.coordinatorObserverToken = self.writeCoordinator.addObserver(for: telemetry) { [weak self] event in
+            self?.handleCoordinatorEvent(event)
+        }
+    }
+
+    deinit {
+        if let token = coordinatorObserverToken {
+            let coordinator = writeCoordinator
+            let targetTelemetry = telemetry
+            Task { @MainActor in
+                coordinator.removeObserver(token, for: targetTelemetry)
+            }
+        }
+    }
+
+    private func handleCoordinatorEvent(_ event: UsageTelemetryWriteCoordinator.CoordinatorEvent) {
+        switch event {
+        case .writeFinished(let saved):
+            // The controller that initiated this write handles its own confirming readback directly.
+            guard !ownsInFlightWrite else { return }
+            lastFailedWrite = writeCoordinator.failedWrite(for: telemetry)
+            refreshPendingAfterUpdate = false
+            readSequence &+= 1
+            minAcceptedReadSequence = readSequence + 1
+            confirmingWriteReadSequence = nil
+            if saved {
+                isUpdating = true
+                refreshAvailability(completingWrite: true)
+            } else {
+                isUpdating = false
+                onRenderedStateChanged?(renderedState)
+                refreshAvailability()
+            }
+        case .failedWriteCleared:
+            lastFailedWrite = nil
+            if !isUpdating {
+                refreshAvailability()
+            }
         }
     }
 
@@ -972,6 +1047,7 @@ final class UsageTelemetrySettingController: ObservableObject {
         guard !isUpdating else { return }
         guard writeCoordinator.beginWrite(requestedEnabled: newValue, for: telemetry) else { return }
         isUpdating = true
+        ownsInFlightWrite = true
         refreshPendingAfterUpdate = false
         // Invalidate ALL in-flight pre-write reads before starting the write so a late earlier
         // observation can never overwrite the newly persisted choice (H22-62).
@@ -987,6 +1063,7 @@ final class UsageTelemetrySettingController: ObservableObject {
         writeEnabled(newValue) { [weak self] saved in
             Task { @MainActor [weak self] in
                 coordinator.finishWrite(requestedEnabled: newValue, saved: saved, for: targetTelemetry)
+                self?.ownsInFlightWrite = false
                 if saved {
                     guard let self else { return }
                     self.lastFailedWrite = nil

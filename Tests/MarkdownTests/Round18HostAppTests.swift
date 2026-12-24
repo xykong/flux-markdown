@@ -542,11 +542,13 @@ final class Round18HostAppTests: XCTestCase {
         _ = QuickLookRegistration.repair(
             appURL: app,
             explicitEditors: [uti: selfApp],
+            captureEditors: { uninterruptedRoles.compactMapValues(\.all) },
             currentEditorProvider: { uninterruptedRoles[$0]?.all },
             setEditorProvider: { type, bundle in
                 uninterruptedRoles[type] = QuickLookRegistration.EditorRoleHandlers(all: bundle, viewer: bundle, editor: bundle)
                 return noErr
             },
+            orderSnapshotProvider: { QuickLookRegistration.OrderPreferencesSnapshot(displayOrder: .absent, userHasOrdered: .absent) },
             runner: { path, _ in
                 if path.hasSuffix("lsregister") {
                     uninterruptedRoles[uti] = QuickLookRegistration.EditorRoleHandlers(all: selfApp, viewer: selfApp, editor: selfApp)
@@ -585,8 +587,10 @@ final class Round18HostAppTests: XCTestCase {
         _ = QuickLookRegistration.repair(
             appURL: app,
             explicitEditors: [uti: selfApp],
+            captureEditors: { crashedRoles.compactMapValues(\.all) },
             currentEditorProvider: { crashedRoles[$0]?.all },
             setEditorProvider: { _, _ in noErr },
+            orderSnapshotProvider: { QuickLookRegistration.OrderPreferencesSnapshot(displayOrder: .absent, userHasOrdered: .absent) },
             runner: { path, _ in
                 if path.hasSuffix("codesign") {
                     return RegistrationCommandResult(status: 0, output: "")
