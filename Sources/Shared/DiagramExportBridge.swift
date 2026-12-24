@@ -186,18 +186,31 @@ final class DiagramExportBridge {
             }
             activeNotices.removeAll()
         }
-        let reply: (String) -> Void = { [weak self, weak webView] status in
+        let reply: (String, String?) -> Void = { [weak self, weak webView] status, effectiveAction in
             self?.replyObserver?(request.id, generation, status)
-            webView?.callAsyncJavaScript(
-                "window.diagramActionResult?.(id,generation,status)",
-                arguments: ["id": request.id, "generation": generation, "status": status],
-                in: nil,
-                in: .page,
-                completionHandler: nil
-            )
+            if let effectiveAction {
+                webView?.callAsyncJavaScript(
+                    "window.diagramActionResult?.(id,generation,status,effectiveAction)",
+                    arguments: ["id": request.id, "generation": generation, "status": status, "effectiveAction": effectiveAction],
+                    in: nil,
+                    in: .page,
+                    completionHandler: nil
+                )
+            } else {
+                webView?.callAsyncJavaScript(
+                    "window.diagramActionResult?.(id,generation,status)",
+                    arguments: ["id": request.id, "generation": generation, "status": status],
+                    in: nil,
+                    in: .page,
+                    completionHandler: nil
+                )
+            }
+        }
+        func emitReply(_ status: String, effectiveAction: String? = nil) {
+            reply(status, effectiveAction)
         }
         guard let initialSequence = UInt64(request.id), initialSequence > lastExternalRequestID else {
-            reply("cancelled")
+            emitReply("cancelled")
             return
         }
         lastExternalRequestID = initialSequence
@@ -211,7 +224,7 @@ final class DiagramExportBridge {
         }
         weak var notice: IncidentNotice?
         if quickLook && request.action != "copy" {
-            guard let fileURL else { reply("failed"); return }
+            guard let fileURL else { emitReply("failed"); return }
             let localCopyRequest = DiagramExportRequest(
                 id: request.id,
                 generation: request.generation,
@@ -219,29 +232,46 @@ final class DiagramExportBridge {
                 svg: request.svg
             )
             weak var weakWebView = webView
+            var activeFallbackCopyAttempt: UInt64?
             func copyLocalPNG() {
                 guard isCurrent(), self.scope == generation, let currentWebView = weakWebView else { return }
-                // Reactivate the original JS request ID explicitly before retrying local Copy PNG
-                // after an earlier `failed` receipt so the terminal `copied` status is accepted (W24-10).
-                reply("retrying")
+                // Prevent overlapping duplicate activations of the same Copy PNG recovery button (Q25-04).
+                if let existingAttempt = activeFallbackCopyAttempt, self.latestCopyAttemptToken == existingAttempt {
+                    return
+                }
+                // Reactivate the original JS request ID with effectiveAction="copy" so JS advances
+                // clipboard ownership (W25-07) and arms its bounded execution timeout (W25-06).
+                emitReply("retrying", effectiveAction: "copy")
                 self.nextCopyAttemptToken &+= 1
                 let attempt = self.nextCopyAttemptToken
                 self.latestCopyAttemptToken = attempt
+                activeFallbackCopyAttempt = attempt
                 let initialChangeCount = self.pasteboard.changeCount
                 self.service.prepareData(localCopyRequest) { [weak self, weak currentWebView] copyResult in
-                    guard let self, isCurrent(), self.scope == generation else { return }
+                    if activeFallbackCopyAttempt == attempt {
+                        activeFallbackCopyAttempt = nil
+                    }
+                    guard let self, isCurrent(), self.scope == generation else {
+                        emitReply("cancelled")
+                        return
+                    }
                     switch copyResult {
                     case .success(let data):
-                        guard self.latestCopyAttemptToken == attempt else { return }
+                        // Always settle a superseded local Copy PNG recovery with "cancelled" so
+                        // JS never keeps diagram A permanently locked in pending (Q25-04, W25-06).
+                        guard self.latestCopyAttemptToken == attempt else {
+                            emitReply("cancelled")
+                            return
+                        }
                         do {
                             if try DiagramExportService.writeToPasteboard(data, pasteboard: self.pasteboard, expectedChangeCount: initialChangeCount) {
                                 notice?.removeFromSuperview()
-                                reply("copied")
+                                emitReply("copied")
                             } else {
-                                reply("cancelled")
+                                emitReply("cancelled")
                             }
                         } catch {
-                            reply("failed")
+                            emitReply("failed")
                             if let view = weakNoticeContainer ?? currentWebView {
                                 let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
                                 let attached = IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: "Try Again", recovery: copyLocalPNG, attemptSequence: initialSequence, noticeGroupKey: "diagram-export")
@@ -250,8 +280,11 @@ final class DiagramExportBridge {
                             }
                         }
                     case .failure(let error):
-                        guard self.latestCopyAttemptToken == attempt else { return }
-                        reply("failed")
+                        guard self.latestCopyAttemptToken == attempt else {
+                            emitReply("cancelled")
+                            return
+                        }
+                        emitReply("failed")
                         if let view = weakNoticeContainer ?? currentWebView {
                             let nsError = error as NSError
                             let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
@@ -272,7 +305,7 @@ final class DiagramExportBridge {
             }
             if !canOpenInHostApp {
                 // Do not launch the host app for files above its 32 MiB limit; offer local Copy PNG instead (Q10-03).
-                reply("failed")
+                emitReply("failed")
                 let incident = ErrorFeedback.capture(.previewLimitBeyondApp, scope: UUID(uuidString: generation), stage: "export-diagram")
                 let attached = IncidentNotice.attach(
                     to: noticeContainer,
@@ -289,15 +322,18 @@ final class DiagramExportBridge {
                 return
             }
             func openApp() {
-                guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
+                guard isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
+                // Acknowledge ownership immediately before the 8s XPC host-launch wait so JS's 5s
+                // unacknowledged transport timeout never reports false failure before success (Q25-05).
+                emitReply("acknowledged", effectiveAction: "openApp")
                 self.performOpenForReading(fileURL) { [weak self, weak webView] outcome in
-                    guard let self, isCurrent(), self.scope == generation else { reply("cancelled"); return }
+                    guard let self, isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
                     switch outcome {
                     case .confirmed, .confirmedTrackingPending:
-                        reply("openApp")
+                        emitReply("openApp")
                     case .failed, .unconfirmedTimeout:
                         if let view = weakNoticeContainer ?? webView {
-                            reply("failed")
+                            emitReply("failed")
                             let timeoutErr: Error? = outcome == .unconfirmedTimeout
                                 ? NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                                 : nil
@@ -323,7 +359,7 @@ final class DiagramExportBridge {
                             notice = attached
                             self.trackNotice(attached)
                         } else {
-                            reply("cancelled")
+                            emitReply("cancelled")
                         }
                     }
                 }
@@ -332,7 +368,7 @@ final class DiagramExportBridge {
             return
         }
         func chooseDestination(attemptToken: UInt64, isRetry: Bool = false) {
-            guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
+            guard isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
             guard !request.svg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 presentFailure(NSError(domain: "DiagramExport", code: 1), in: webView, attemptToken: attemptToken)
                 return
@@ -340,16 +376,16 @@ final class DiagramExportBridge {
             // Acknowledge acceptance BEFORE presenting the interactive save sheet so the renderer's
             // 5-second transport watchdog never expires while the user chooses a destination (W24-02).
             if isRetry {
-                reply("retrying")
+                emitReply("retrying")
             } else {
-                reply("acknowledged")
+                emitReply("acknowledged")
             }
             if let provider = self.saveDestinationProviderForTesting {
                 if let url = provider("Diagram." + request.action) {
                     let ticket = self.publicationQueue.reserveTicket(for: url)
                     run(url, attemptToken: attemptToken, destinationTicket: ticket)
                 } else {
-                    reply("cancelled")
+                    emitReply("cancelled")
                 }
                 return
             }
@@ -358,28 +394,33 @@ final class DiagramExportBridge {
             panel.allowedFileTypes = [request.action]
             if let window = webView.window {
                 panel.beginSheetModal(for: window) { [weak self] result in
-                    guard let self, isCurrent(), self.scope == generation else { reply("cancelled"); return }
+                    guard let self, isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
                     if result == .OK, let url = panel.url {
                         let ticket = self.publicationQueue.reserveTicket(for: url)
                         run(url, attemptToken: attemptToken, destinationTicket: ticket)
                     } else {
-                        reply("cancelled")
+                        emitReply("cancelled")
                     }
                 }
             } else if panel.runModal() == .OK, let url = panel.url {
-                guard isCurrent(), self.scope == generation else { reply("cancelled"); return }
+                guard isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
                 let ticket = self.publicationQueue.reserveTicket(for: url)
                 run(url, attemptToken: attemptToken, destinationTicket: ticket)
             } else {
-                reply("cancelled")
+                emitReply("cancelled")
             }
         }
-        func run(_ destination: URL?, attemptToken: UInt64, destinationTicket: DestinationPublicationQueue.Ticket? = nil) {
+        func run(_ destination: URL?, attemptToken: UInt64, destinationTicket: DestinationPublicationQueue.Ticket? = nil, isRetryCopy: Bool = false) {
             let pubQueue = self.publicationQueue
             guard isCurrent(), self.scope == generation else {
                 if let destinationTicket { pubQueue.cancelTicket(destinationTicket) }
-                reply("cancelled")
+                emitReply("cancelled")
                 return
+            }
+            if request.action == "copy" && !isRetryCopy {
+                // Acknowledge ownership immediately before asynchronous PNG rasterization (up to 15s)
+                // so JS's 5s transport timeout never reports false failure before copy succeeds (Q25-05).
+                emitReply("acknowledged", effectiveAction: "copy")
             }
             let writeToken: PendingFileWrite?
             if let destinationTicket {
@@ -408,12 +449,12 @@ final class DiagramExportBridge {
                     guard stillCurrent else {
                         writeToken?.tryCancelBeforeWrite()
                         if let writeToken { self.pendingFileWrites.removeAll { $0 === writeToken } }
-                        reply("cancelled")
+                        emitReply("cancelled")
                         return
                     }
                     if request.action == "copy" {
                         // Do not let an older diagram copy overwrite a newer diagram copy or external clipboard change.
-                        guard self.latestCopyAttemptToken == attemptToken else { reply("cancelled"); return }
+                        guard self.latestCopyAttemptToken == attemptToken else { emitReply("cancelled"); return }
                         do {
                             let wrote = try DiagramExportService.writeToPasteboard(
                                 data,
@@ -422,9 +463,9 @@ final class DiagramExportBridge {
                             )
                             if wrote {
                                 notice?.removeFromSuperview()
-                                reply("copied")
+                                emitReply("copied")
                             } else {
-                                reply("cancelled")
+                                emitReply("cancelled")
                             }
                         } catch {
                             presentFailure(error, in: webView, attemptToken: attemptToken)
@@ -447,7 +488,7 @@ final class DiagramExportBridge {
                         }()
                         guard let claimedTicket = activeToken.takeTicketForEnqueue() else {
                             self.pendingFileWrites.removeAll { $0 === activeToken }
-                            reply("cancelled")
+                            emitReply("cancelled")
                             return
                         }
 
@@ -514,7 +555,7 @@ final class DiagramExportBridge {
                                 done(isSuperseded() ? .superseded : .cancelled, nil)
                                 DispatchQueue.main.async {
                                     self?.pendingFileWrites.removeAll { $0 === activeToken }
-                                    reply("cancelled")
+                                    emitReply("cancelled")
                                 }
                                 return
                             }
@@ -533,12 +574,12 @@ final class DiagramExportBridge {
                                     if currentAfterWrite {
                                         notice?.removeFromSuperview()
                                     }
-                                    reply("saved")
+                                    emitReply("saved")
                                 case .failure(let error):
                                     if let self, currentAfterWrite, let view = webView {
                                         presentFailure(error, in: view, attemptToken: attemptToken)
                                     } else {
-                                        reply("failed")
+                                        emitReply("failed")
                                         presentDetachedWriteFailure(error, preparedData: data)
                                     }
                                 }
@@ -547,7 +588,7 @@ final class DiagramExportBridge {
                     } else {
                         writeToken?.tryCancelBeforeWrite()
                         if let writeToken { self.pendingFileWrites.removeAll { $0 === writeToken } }
-                        reply("cancelled")
+                        emitReply("cancelled")
                     }
                 case .failure(let error):
                     let isUserCancelled = (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue
@@ -556,13 +597,13 @@ final class DiagramExportBridge {
                     writeToken?.tryCancelBeforeWrite(outcome: isUserCancelled ? .cancelled : .failed)
                     if let writeToken { self.pendingFileWrites.removeAll { $0 === writeToken } }
                     if isUserCancelled {
-                        reply("cancelled")
+                        emitReply("cancelled")
                         return
                     }
-                    guard stillCurrent else { reply("cancelled"); return }
+                    guard stillCurrent else { emitReply("cancelled"); return }
                     // Drop superseded copy failures so an older diagram never shows a dead retry after a newer copy won.
                     if request.action == "copy" && self.latestCopyAttemptToken != attemptToken {
-                        reply("cancelled")
+                        emitReply("cancelled")
                         return
                     }
                     presentFailure(error, in: webView, attemptToken: attemptToken)
@@ -571,10 +612,10 @@ final class DiagramExportBridge {
         }
         func presentFailure(_ error: Error, in view: WKWebView?, attemptToken: UInt64) {
             if request.action == "copy" && self.latestCopyAttemptToken != attemptToken {
-                reply("cancelled")
+                emitReply("cancelled")
                 return
             }
-            reply("failed")
+            emitReply("failed")
             guard let targetView = weakNoticeContainer ?? view, isCurrent(), self.scope == generation else { return }
             let incident = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation))
             let nsError = error as NSError
@@ -586,12 +627,12 @@ final class DiagramExportBridge {
                     reload()
                 } else if request.action == "copy" {
                     // Explicitly signal native retry reactivation before reusing this request ID
-                    // without advancing `lastExternalRequestID` (W24-10).
-                    reply("retrying")
+                    // without advancing `lastExternalRequestID` (W24-10, W25-07).
+                    emitReply("retrying", effectiveAction: "copy")
                     self.nextCopyAttemptToken &+= 1
                     let retryToken = self.nextCopyAttemptToken
                     self.latestCopyAttemptToken = retryToken
-                    run(nil, attemptToken: retryToken)
+                    run(nil, attemptToken: retryToken, isRetryCopy: true)
                 } else {
                     chooseDestination(attemptToken: attemptToken, isRetry: true)
                 }

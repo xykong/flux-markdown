@@ -707,6 +707,27 @@ enum ErrorFeedback {
     /// Test seam overriding marker-only reply-tracking retry from Quick Look (Q24-12).
     static var quickLookTrackingRetrySenderForTesting: ((Data, @escaping (SearchLaunchOutcome) -> Void) -> Void)?
     private static var pendingTrackingRetries: Set<UUID> = []
+    /// Checks whether a Quick Look direct/review feedback request exceeds the XPC transport limits
+    /// (8,000 UTF-8 note bytes or 16,384 encoded request bytes) BEFORE dispatching so callers can
+    /// show an accurate size-specific remedy instead of a misleading browser-launch failure (Q25-11).
+    static func quickLookFeedbackRequestExceedsLimit(_ draft: IncidentDraft, review: Bool = false) -> Bool {
+        if draft.notes.utf8.count > 8000 { return true }
+        var request = IncidentFeedbackRequest(
+            incident: draft.incident,
+            includeDiagnostics: draft.includeDiagnostics,
+            notes: draft.notes
+        )
+        request.review = review
+        request.includeDocument = review ? draft.includeDocument : nil
+        request.operationID = UUID()
+        if !review {
+            let track = followRepliesEnabled?() ?? preferenceProvider().feedbackFollowRepliesEnabled
+            request.trackReplies = track
+        }
+        guard let data = try? JSONEncoder().encode(request) else { return true }
+        return data.count > 16384 || IncidentFeedbackRequest.decode(data) == nil
+    }
+
     static var isQuickLookProcess: Bool {
         isQuickLookProcessOverrideForTesting ?? (Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook")
     }
@@ -1576,6 +1597,15 @@ final class RendererErrorRegistry {
     private var stagedSourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?
     private var stagedSourceWindowMetadata: (() -> (format: FeedbackDocumentFormat, scope: FeedbackPreviewWindowScope, startLineUnknown: Bool))?
     private var stagedCaptureSettingsOverrides: (() -> [String: Any])?
+    // Pending candidate context for same-scope incremental Follow appends so paused or rejected
+    // appends never overwrite the retained page's live feedback source before DOM commit (Q25-02).
+    private var pendingSameScopeRenderVersion: Int?
+    private var pendingSameScopeGeneration: String?
+    private var pendingSameScopeSourceContext: (() -> (String, URL?)?)?
+    private var pendingSameScopeSourceLineOffset: (() -> Int)?
+    private var pendingSameScopeSourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?
+    private var pendingSameScopeSourceWindowMetadata: (() -> (format: FeedbackDocumentFormat, scope: FeedbackPreviewWindowScope, startLineUnknown: Bool))?
+    private var pendingSameScopeCaptureSettingsOverrides: (() -> [String: Any])?
 
     func beginDocument() -> String {
         documentEpoch &+= 1
@@ -1593,6 +1623,7 @@ final class RendererErrorRegistry {
         stagedSourceVirtualWrapperLines = nil
         stagedSourceWindowMetadata = nil
         stagedCaptureSettingsOverrides = nil
+        discardSameScopeContext()
         incidents.removeAll()
         rendererOrder.removeAll()
         evictedIncidents.removeAll()
@@ -1616,6 +1647,7 @@ final class RendererErrorRegistry {
         stagedSourceVirtualWrapperLines = nil
         stagedSourceWindowMetadata = nil
         stagedCaptureSettingsOverrides = nil
+        discardSameScopeContext()
         return next.uuidString
     }
 
@@ -1656,6 +1688,55 @@ final class RendererErrorRegistry {
         discardAllStagedDocuments()
     }
 
+    /// Stages candidate feedback source/settings for an in-flight same-scope incremental Follow
+    /// append without mutating the currently displayed page's live context until commit (Q25-02).
+    func stageSameScopeContext(
+        forGeneration generation: String,
+        renderVersion: Int,
+        sourceContext: (() -> (String, URL?)?)?,
+        sourceLineOffset: (() -> Int)?,
+        sourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?,
+        sourceWindowMetadata: (() -> (format: FeedbackDocumentFormat, scope: FeedbackPreviewWindowScope, startLineUnknown: Bool))? = nil,
+        captureSettingsOverrides: (() -> [String: Any])?
+    ) {
+        guard scope.uuidString == generation else { return }
+        pendingSameScopeRenderVersion = renderVersion
+        pendingSameScopeGeneration = generation
+        pendingSameScopeSourceContext = sourceContext
+        pendingSameScopeSourceLineOffset = sourceLineOffset
+        pendingSameScopeSourceVirtualWrapperLines = sourceVirtualWrapperLines
+        pendingSameScopeSourceWindowMetadata = sourceWindowMetadata
+        pendingSameScopeCaptureSettingsOverrides = captureSettingsOverrides
+    }
+
+    @discardableResult
+    func commitSameScopeContext(forGeneration generation: String, renderVersion: Int? = nil) -> Bool {
+        guard scope.uuidString == generation,
+              pendingSameScopeGeneration == generation,
+              let pendingVer = pendingSameScopeRenderVersion,
+              renderVersion == nil || renderVersion == pendingVer else {
+            return false
+        }
+        if let ctx = pendingSameScopeSourceContext { sourceContext = ctx }
+        if let offset = pendingSameScopeSourceLineOffset { sourceLineOffset = offset }
+        if let wrapper = pendingSameScopeSourceVirtualWrapperLines { sourceVirtualWrapperLines = wrapper }
+        if let meta = pendingSameScopeSourceWindowMetadata { sourceWindowMetadata = meta }
+        if let overrides = pendingSameScopeCaptureSettingsOverrides { captureSettingsOverrides = overrides }
+        discardSameScopeContext()
+        return true
+    }
+
+    func discardSameScopeContext(forRenderVersion renderVersion: Int? = nil) {
+        if let renderVersion, pendingSameScopeRenderVersion != renderVersion { return }
+        pendingSameScopeRenderVersion = nil
+        pendingSameScopeGeneration = nil
+        pendingSameScopeSourceContext = nil
+        pendingSameScopeSourceLineOffset = nil
+        pendingSameScopeSourceVirtualWrapperLines = nil
+        pendingSameScopeSourceWindowMetadata = nil
+        pendingSameScopeCaptureSettingsOverrides = nil
+    }
+
     /// Discards any uncommitted staged scope (e.g. on WebContent process termination, H11-08).
     func discardAllStagedDocuments() {
         stagedScope = nil
@@ -1664,6 +1745,7 @@ final class RendererErrorRegistry {
         stagedSourceVirtualWrapperLines = nil
         stagedSourceWindowMetadata = nil
         stagedCaptureSettingsOverrides = nil
+        discardSameScopeContext()
     }
 
     /// Atomically promotes a staged scope to active when the new DOM commits (S2-05).
@@ -1687,6 +1769,7 @@ final class RendererErrorRegistry {
         stagedSourceVirtualWrapperLines = nil
         stagedSourceWindowMetadata = nil
         stagedCaptureSettingsOverrides = nil
+        discardSameScopeContext()
         return true
     }
     func hasRendererIncident(kind: FailureKind) -> Bool {

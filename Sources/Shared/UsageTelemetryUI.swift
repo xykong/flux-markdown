@@ -56,6 +56,9 @@ final class UsageTelemetrySession {
     private var pendingDate = Date()
     private var generation = ""
     private weak var disclosureBanner: NSView?
+    private weak var disclosureLabel: NSTextField?
+    private weak var disclosureTurnOffButton: NSButton?
+    private weak var disclosureDismissButton: NSButton?
     private var disclosureBottomConstraint: NSLayoutConstraint?
     private var bottomOverlayInset: CGFloat = 0
     private var pendingDeferredDisclosure = false
@@ -299,16 +302,41 @@ final class UsageTelemetrySession {
         }
         requestSnapshotRefresh(now: now, pendingTickSeconds: 0)
     }
+    /// Restores reading-time readiness on an already-displayed page after a cancelled automatic
+    /// Follow render (e.g. `pausedWhileWaiting`) without recounting a view (Q25-09).
+    func restoreReadyForRetainedPage() {
+        guard document != nil else { return }
+        ready = true
+    }
+
+    /// Updates a currently visible disclosure banner's text, buttons, and layout direction when
+    /// the UI language changes without mutating disclosure state or resurrecting a dismissed banner (Q25-14).
+    func refreshLocalization() {
+        guard let banner = disclosureBanner, banner.superview != nil else { return }
+        disclosureLabel?.stringValue = ErrorFeedback.text("Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings.")
+        disclosureTurnOffButton?.title = ErrorFeedback.text("Turn Off Usage Statistics")
+        disclosureDismissButton?.title = ErrorFeedback.text("Dismiss")
+        let direction: NSUserInterfaceLayoutDirection = LocalizationManager.isRightToLeft ? .rightToLeft : .leftToRight
+        banner.userInterfaceLayoutDirection = direction
+        disclosureLabel?.userInterfaceLayoutDirection = direction
+        disclosureLabel?.alignment = LocalizationManager.isRightToLeft ? .right : .left
+        disclosureTurnOffButton?.userInterfaceLayoutDirection = direction
+        disclosureDismissButton?.userInterfaceLayoutDirection = direction
+    }
+
     private func disclose(in view: NSView) {
         let banner = NSStackView(); banner.orientation = .vertical; banner.alignment = .leading
         banner.wantsLayer = true; banner.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
         banner.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
-        let text = NSTextField(wrappingLabelWithString: NSLocalizedString("Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings.", comment: "Telemetry disclosure"))
+        let text = NSTextField(wrappingLabelWithString: ErrorFeedback.text("Usage statistics are on: random installation identifier, app/system versions, CPU architecture, system timezone, daily reading time, view counts, and first-use measurement. No document names or contents. You can turn this off in Settings."))
         banner.addArrangedSubview(text)
         let actions = NSStackView()
+        var turnOffBtn: NSButton?
+        var dismissBtn: NSButton?
         for (key, disable) in [("Turn Off Usage Statistics", true), ("Dismiss", false)] {
-            let button = UsageActionButton(title: NSLocalizedString(key, comment: "Telemetry action"), target: nil, action: #selector(UsageActionButton.invoke))
+            let button = UsageActionButton(title: ErrorFeedback.text(key), target: nil, action: #selector(UsageActionButton.invoke))
             button.target = button
+            if disable { turnOffBtn = button } else { dismissBtn = button }
             button.actionBlock = { [weak self, weak banner, telemetry] in
                 if disable {
                     telemetry.setEnabledAsync(false) { saved in
@@ -317,6 +345,9 @@ final class UsageTelemetrySession {
                                 banner?.removeFromSuperview()
                                 if self?.disclosureBanner === banner {
                                     self?.disclosureBanner = nil
+                                    self?.disclosureLabel = nil
+                                    self?.disclosureTurnOffButton = nil
+                                    self?.disclosureDismissButton = nil
                                     self?.disclosureBottomConstraint = nil
                                 }
                             }
@@ -325,6 +356,9 @@ final class UsageTelemetrySession {
                         banner?.removeFromSuperview()
                         if self?.disclosureBanner === banner {
                             self?.disclosureBanner = nil
+                            self?.disclosureLabel = nil
+                            self?.disclosureTurnOffButton = nil
+                            self?.disclosureDismissButton = nil
                             self?.disclosureBottomConstraint = nil
                         }
                     }
@@ -333,6 +367,9 @@ final class UsageTelemetrySession {
                 banner?.removeFromSuperview()
                 if self?.disclosureBanner === banner {
                     self?.disclosureBanner = nil
+                    self?.disclosureLabel = nil
+                    self?.disclosureTurnOffButton = nil
+                    self?.disclosureDismissButton = nil
                     self?.disclosureBottomConstraint = nil
                 }
             }
@@ -341,8 +378,12 @@ final class UsageTelemetrySession {
         banner.addArrangedSubview(actions); banner.translatesAutoresizingMaskIntoConstraints = false
         disclosureBanner?.removeFromSuperview()
         disclosureBanner = banner
+        disclosureLabel = text
+        disclosureTurnOffButton = turnOffBtn
+        disclosureDismissButton = dismissBtn
         banner.isHidden = IncidentNotice.hasVisibleNotice(in: view)
         view.addSubview(banner)
+        refreshLocalization()
         let bottom = banner.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -(8 + bottomOverlayInset))
         disclosureBottomConstraint = bottom
         NSLayoutConstraint.activate([banner.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),

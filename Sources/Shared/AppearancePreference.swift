@@ -403,27 +403,29 @@ public class AppearancePreference: ObservableObject {
 
     public convenience init() {
         // Detect if running inside the QuickLook extension by checking bundle identifier.
-        // Extension: alwaysReload=true (short-lived, needs latest settings from main app).
-        // Main app: alwaysReload=false (long-lived, writes settings itself, uses mod-date caching).
+        // Extension: alwaysReload=true and deferInitialDiskLoad=true (ZERO synchronous disk I/O
+        // during cold startup before preparePreviewOfFile arms its 15s deadline — Q25-06).
+        // Main app: alwaysReload=false (long-lived, owns migration and writes settings itself).
         let isExtension = Bundle.main.bundleIdentifier?.hasSuffix(".QuickLook") == true
         self.init(
-            sharedStore: SharedPreferenceStore(alwaysReload: isExtension),
+            sharedStore: SharedPreferenceStore(alwaysReload: isExtension, deferInitialDiskLoad: isExtension),
             localStore: UserDefaults.standard,
-            migrateFromAppGroup: true,
-            history: SettingsHistoryStore.production(),
-            reportSaveFailures: !isExtension
+            migrateFromAppGroup: !isExtension,
+            history: isExtension ? nil : SettingsHistoryStore.production(),
+            reportSaveFailures: !isExtension,
+            useCachedInitialRead: isExtension
         )
     }
 
     init(sharedStore: SharedPreferenceStore, localStore: UserDefaults, migrateFromAppGroup: Bool,
-         history: SettingsHistoryStore? = nil, reportSaveFailures: Bool = true) {
+         history: SettingsHistoryStore? = nil, reportSaveFailures: Bool = true,
+         useCachedInitialRead: Bool = false) {
         self.sharedStore = sharedStore
         self.localStore = localStore
         self.history = history
         self.reportSaveFailures = reportSaveFailures
 
-        // Migrate preferences from pre-Tahoe App Group UserDefaults on first launch.
-        // Safe to call from extension too (no-op since canWrite is false).
+        // Migrate preferences from pre-Tahoe App Group UserDefaults on first launch (host app only).
         if migrateFromAppGroup {
             sharedStore.migrateFromAppGroupIfNeeded { key, value in
                 history?.record(key: key, oldValue: DiagnosticSettings.defaults[key],
@@ -432,11 +434,19 @@ public class AppearancePreference: ObservableObject {
             }
         }
 
-        // Sync @Published backing store from disk so views have the correct initial value.
-        let raw = sharedStore.string(forKey: key) ?? AppearanceMode.system.rawValue
-        self._currentMode = AppearanceMode(rawValue: raw) ?? .system
-        self.lastObservedSettings = diagnosticSettings.mapValues { String(describing: $0) }
-        self.lastObservedLanguage = Self.validatedUILanguage(sharedStore.string(forKey: uiLanguageKey))
+        // Sync @Published backing store from memory/disk (purely in-memory for cold extension startup — Q25-06).
+        if useCachedInitialRead {
+            let cached = sharedStore.cachedSnapshot()
+            let raw = (cached[key] as? String) ?? AppearanceMode.system.rawValue
+            self._currentMode = AppearanceMode(rawValue: raw) ?? .system
+            self.lastObservedSettings = Self.diagnosticSettings(from: cached).mapValues { String(describing: $0) }
+            self.lastObservedLanguage = Self.validatedUILanguage(cached[uiLanguageKey] as? String)
+        } else {
+            let raw = sharedStore.string(forKey: key) ?? AppearanceMode.system.rawValue
+            self._currentMode = AppearanceMode(rawValue: raw) ?? .system
+            self.lastObservedSettings = diagnosticSettings.mapValues { String(describing: $0) }
+            self.lastObservedLanguage = Self.validatedUILanguage(sharedStore.string(forKey: uiLanguageKey))
+        }
     }
 
     private func recordSyncOutcome(_ saved: Bool) {

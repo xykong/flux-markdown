@@ -122,7 +122,7 @@ var elementsByID: [Int: AXUIElement] = [0: window]
 var nextElementID = 1
 let deadline = Date().addingTimeInterval(1)
 
-let scanReport = QuickLookShortcutProbeScanner.scan(
+let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
     rootID: 0,
     maxNodes: 256,
     maxDepth: 10,
@@ -141,17 +141,18 @@ let scanReport = QuickLookShortcutProbeScanner.scan(
         }
         return CFEqual(currentWin, window)
     },
-    inspectNode: { nodeID in
+    inspectNode: { nodeID, budget in
         guard let element = elementsByID[nodeID] else {
             return QuickLookShortcutProbeScanner.NodeResult(axErrorOccurred: true)
         }
         AXUIElementSetMessagingTimeout(element, 0.1)
         let roleQuery = attributeWithStatus(element, kAXRoleAttribute as CFString)
+        if Date() >= deadline {
+            return QuickLookShortcutProbeScanner.NodeResult()
+        }
         let idQuery = attributeWithStatus(element, kAXIdentifierAttribute as CFString)
-        let childrenQuery = attributeWithStatus(element, kAXChildrenAttribute as CFString)
         var nodeErr = isFatalAXReadError(roleQuery.error)
             || isFatalAXReadError(idQuery.error)
-            || isFatalAXReadError(childrenQuery.error)
 
         let role = roleQuery.value as? String ?? ""
         let identifier = idQuery.value as? String ?? ""
@@ -170,14 +171,49 @@ let scanReport = QuickLookShortcutProbeScanner.scan(
                 nodeErr = true
             }
         }
+        if Date() >= deadline {
+            return QuickLookShortcutProbeScanner.NodeResult(
+                role: role,
+                identifier: identifier,
+                hasPressAction: hasPress,
+                pid: pidResult,
+                axErrorOccurred: nodeErr
+            )
+        }
+
+        // Query AXChildren count first and materialize ONLY up to `budget.remainingChildCapacity`
+        // handles (and zero handles at depth cap) so huge Finder lists never retain thousands of
+        // discarded elements or overrun the probe deadline (Q25-13).
         var childIDs: [Int] = []
-        if let children = childrenQuery.value as? [AXUIElement] {
-            childIDs.reserveCapacity(children.count)
-            for child in children {
-                let cid = nextElementID
-                nextElementID += 1
-                elementsByID[cid] = child
-                childIDs.append(cid)
+        var truncatedByNodeCap = false
+        var truncatedByDepthCap = false
+        var childCount: CFIndex = 0
+        let countErr = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &childCount)
+        if isFatalAXReadError(countErr) {
+            nodeErr = true
+        } else if countErr == .success && childCount > 0 {
+            if budget.atDepthCap {
+                truncatedByDepthCap = true
+            } else if budget.remainingChildCapacity <= 0 {
+                truncatedByNodeCap = true
+            } else {
+                let toFetch = min(Int(childCount), budget.remainingChildCapacity)
+                if Int(childCount) > toFetch {
+                    truncatedByNodeCap = true
+                }
+                var values: CFArray?
+                let sliceErr = AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, toFetch, &values)
+                if isFatalAXReadError(sliceErr) {
+                    nodeErr = true
+                } else if let children = values as? [AXUIElement] {
+                    childIDs.reserveCapacity(children.count)
+                    for child in children {
+                        let cid = nextElementID
+                        nextElementID += 1
+                        elementsByID[cid] = child
+                        childIDs.append(cid)
+                    }
+                }
             }
         }
         return QuickLookShortcutProbeScanner.NodeResult(
@@ -186,6 +222,8 @@ let scanReport = QuickLookShortcutProbeScanner.scan(
             hasPressAction: hasPress,
             pid: pidResult,
             children: childIDs,
+            childrenTruncatedByNodeCap: truncatedByNodeCap,
+            childrenTruncatedByDepthCap: truncatedByDepthCap,
             axErrorOccurred: nodeErr
         )
     },

@@ -374,3 +374,8 @@
 "Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "无法打开 FluxMarkdown 查看此报告。请选中下方文本手动复制。";
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown 未能在限定时间内确认打开此报告。如果查看窗口未打开，请选中下方文本手动复制。";
 "Opened FluxMarkdown to review this report." = "已打开 FluxMarkdown 查看此报告。";
+"FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again." = "无法打开 FluxMarkdown 以附加复现材料。请复制此报告，或重试打开 FluxMarkdown。";
+"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report." = "FluxMarkdown 尚未确认已打开附加材料窗口。应用可能仍在启动中，请稍候、使用同一请求重试，或复制此报告。";
+"GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "受 URL 长度限制，GitHub 预填内容已截短。请使用“复制报告”包含完整文本。";
+"Could not copy the report. Select the text below to copy it." = "无法复制此报告。请选中下方文本手动复制。";
+"The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "反馈内容过长，无法从 Quick Look 直接发送（上限 8,000 字节）。请缩短描述，或复制完整报告。";

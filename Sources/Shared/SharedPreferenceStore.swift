@@ -312,9 +312,12 @@ public class SharedPreferenceStore {
     /// - Parameter alwaysReload: When true, re-reads from disk on every read.
     ///   Use `true` for the QuickLook extension (short-lived, needs latest settings).
     ///   Use `false` for the main app (long-lived, writes settings itself).
-    public convenience init(alwaysReload: Bool = false) {
+    /// - Parameter deferInitialDiskLoad: When true, performs ZERO synchronous filesystem calls
+    ///   during initialization so cold Quick Look startup can never block before arming its
+    ///   document read deadline (Q25-06); the first off-main `refreshSnapshotAsync` populates cache.
+    public convenience init(alwaysReload: Bool = false, deferInitialDiskLoad: Bool = false) {
         let url = Self.defaultFileURL()
-        self.init(fileURL: url, alwaysReload: alwaysReload)
+        self.init(fileURL: url, alwaysReload: alwaysReload, deferInitialDiskLoad: deferInitialDiskLoad)
     }
 
     /// Reads an existing shared-preferences plist snapshot WITHOUT creating directories,
@@ -331,9 +334,16 @@ public class SharedPreferenceStore {
     }
 
     /// Creates a store backed by a specific file URL (for testing).
-    public init(fileURL: URL, alwaysReload: Bool = false) {
+    public init(fileURL: URL, alwaysReload: Bool = false, deferInitialDiskLoad: Bool = false) {
         self.fileURL = fileURL
         self.alwaysReload = alwaysReload
+
+        if deferInitialDiskLoad {
+            self.canWrite = false
+            self.cache = [:]
+            self.snapshotState = .uninitialized
+            return
+        }
 
         // Ensure the parent directory exists (succeeds for unsandboxed main app;
         // may fail for sandboxed extension — that's expected).

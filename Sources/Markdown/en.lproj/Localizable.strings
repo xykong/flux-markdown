@@ -836,3 +836,8 @@
 "This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted." = "This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted.";
 "Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready." = "Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready.";
 "Your previous usage statistics change could not be saved." = "Your previous usage statistics change could not be saved.";
+"FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again." = "FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again.";
+"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report." = "FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report.";
+"GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "GitHub prefill is shortened for URL limits. Use Copy Report to include the full text.";
+"Could not copy the report. Select the text below to copy it." = "Could not copy the report. Select the text below to copy it.";
+"The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.";

@@ -836,3 +836,8 @@
 "This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted." = "此 TSV 导出为受限预览（已达到行数、单元格数或 500 KB 上限），部分行或单元格将被省略。";
 "Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready." = "最新草稿已保存，但无法从磁盘删除旧的临时副本。准备好后可重试清理。";
 "Your previous usage statistics change could not be saved." = "上次的使用统计设置更改未能保存。";
+"FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again." = "无法打开 FluxMarkdown 以附加复现材料。请复制此报告，或重试打开 FluxMarkdown。";
+"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report." = "FluxMarkdown 尚未确认已打开附加材料窗口。应用可能仍在启动中，请稍候、使用同一请求重试，或复制此报告。";
+"GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "受 URL 长度限制，GitHub 预填内容已截短。请使用“复制报告”包含完整文本。";
+"Could not copy the report. Select the text below to copy it." = "无法复制此报告。请选中下方文本手动复制。";
+"The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "反馈内容过长，无法从 Quick Look 直接发送（上限 8,000 字节）。请缩短描述，或复制完整报告。";

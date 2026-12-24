@@ -41,7 +41,16 @@ enum QuickLookShortcutProbeScanner {
         var hasPressAction: Bool = false
         var pid: pid_t? = nil
         var children: [Int] = []
+        /// Set by budget-aware adapters when additional children existed beyond the requested slice (Q25-13).
+        var childrenTruncatedByNodeCap: Bool = false
+        /// Set by budget-aware adapters when `atDepthCap == true` and at least one child exists without materializing handles (Q25-13).
+        var childrenTruncatedByDepthCap: Bool = false
         var axErrorOccurred: Bool = false
+    }
+
+    struct NodeBudget: Equatable {
+        let remainingChildCapacity: Int
+        let atDepthCap: Bool
     }
 
     struct ScanReport: Equatable {
@@ -94,6 +103,30 @@ enum QuickLookShortcutProbeScanner {
         inspectNode: (Int) -> NodeResult,
         authenticatePID: (pid_t) -> (valid: Bool, identifier: String, expected: Bool)
     ) -> ScanReport {
+        scanWithBudget(
+            rootID: rootID,
+            maxNodes: maxNodes,
+            maxDepth: maxDepth,
+            finderPID: finderPID,
+            permissionGranted: permissionGranted,
+            isDeadlineExceeded: isDeadlineExceeded,
+            isFocusUnchanged: isFocusUnchanged,
+            inspectNode: { nodeID, _ in inspectNode(nodeID) },
+            authenticatePID: authenticatePID
+        )
+    }
+
+    static func scanWithBudget(
+        rootID: Int,
+        maxNodes: Int = 256,
+        maxDepth: Int = 10,
+        finderPID: pid_t,
+        permissionGranted: Bool,
+        isDeadlineExceeded: () -> Bool,
+        isFocusUnchanged: () -> Bool,
+        inspectNode: (Int, NodeBudget) -> NodeResult,
+        authenticatePID: (pid_t) -> (valid: Bool, identifier: String, expected: Bool)
+    ) -> ScanReport {
         var queue: [(id: Int, depth: Int)] = [(rootID, 0)]
         var visited = 0
         var candidates = 0
@@ -121,7 +154,11 @@ enum QuickLookShortcutProbeScanner {
             let (nodeID, depth) = queue[visited]
             visited += 1
 
-            let info = inspectNode(nodeID)
+            let budget = NodeBudget(
+                remainingChildCapacity: max(0, maxNodes - queue.count),
+                atDepthCap: depth >= maxDepth
+            )
+            let info = inspectNode(nodeID, budget)
             if isDeadlineExceeded() {
                 truncatedByDeadline = true
                 break
@@ -158,6 +195,12 @@ enum QuickLookShortcutProbeScanner {
                 }
             }
 
+            if info.childrenTruncatedByDepthCap {
+                truncatedByDepthCap = true
+            }
+            if info.childrenTruncatedByNodeCap {
+                truncatedByNodeCap = true
+            }
             if !info.children.isEmpty {
                 if depth >= maxDepth {
                     truncatedByDepthCap = true

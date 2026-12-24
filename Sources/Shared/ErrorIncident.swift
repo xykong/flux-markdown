@@ -2104,21 +2104,30 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
         guard data.count <= Self.maxBytes else { throw CocoaError(.fileWriteOutOfSpace) }
         return try IncidentDocumentTransfer.withDirectoryLock(in: directory) {
             IncidentDocumentTransfer.sweepExpiredUnlocked(in: directory, now: now)
+            let targetFilename = Self.prefix + incidentID.uuidString + ".json"
             let files = try FileManager.default.contentsOfDirectory(
                 at: directory,
                 includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey]
             )
             var retained = 0
+            var alreadyPresentForIncident = false
             for file in files where file.pathExtension == "json" {
                 let name = file.deletingPathExtension().lastPathComponent
                 guard name.hasPrefix(Self.prefix),
                       UUID(uuidString: String(name.dropFirst(Self.prefix.count))) != nil else { continue }
                 let values = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
                 guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                if file.lastPathComponent == targetFilename {
+                    alreadyPresentForIncident = true
+                }
                 retained += 1
             }
-            guard retained < Self.maxRetained else { throw CocoaError(.fileWriteOutOfSpace) }
-            let file = directory.appendingPathComponent(Self.prefix + incidentID.uuidString + ".json")
+            // Replacing an already-present valid registration for the SAME incident does not increase
+            // directory occupancy, so retries after broker restart succeed even when 50 files exist (Q25-12).
+            guard alreadyPresentForIncident || retained < Self.maxRetained else {
+                throw CocoaError(.fileWriteOutOfSpace)
+            }
+            let file = directory.appendingPathComponent(targetFilename)
             try PrivateFileWriter.writeAtomic(data, to: file)
             return incidentID
         }

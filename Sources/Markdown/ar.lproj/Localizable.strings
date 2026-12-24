@@ -831,3 +831,8 @@
 "This TSV export is a limited preview (row, cell, or 500 KB limit reached); some rows or cells will be omitted." = "تصدير TSV هذا عبارة عن معاينة محدودة (تم بلوغ حد الصفوف أو الخلايا أو 500 كيلوبايت)؛ سيتم حذف بعض الصفوف أو الخلايا.";
 "Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready." = "تم حفظ أحدث مسودة لديك، ولكن تعذر حذف نسخة مؤقتة أقدم من القرص. أعد محاولة التنظيف عندما تكون جاهزًا.";
 "Your previous usage statistics change could not be saved." = "تعذر حفظ التغيير السابق في إحصاءات الاستخدام.";
+"FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again." = "تعذر فتح FluxMarkdown لإرفاق المواد. انسخ هذا التقرير، أو حاول فتح FluxMarkdown مرة أخرى.";
+"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report." = "لم يؤكد FluxMarkdown فتحه لإرفاق المواد. قد لا يزال قيد الفتح — انتظر قليلًا، أو أعد محاولة الطلب نفسه، أو انسخ هذا التقرير.";
+"GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "تم اختصار التعبئة المسبقة في GitHub بسبب حدود طول الرابط. استخدم نسخ التقرير لتضمين النص الكامل.";
+"Could not copy the report. Select the text below to copy it." = "تعذّر نسخ التقرير. حدّد النص أدناه لنسخه.";
+"The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "وصف المشكلة طويل جدًا لإرساله مباشرةً من Quick Look (الحد الأقصى 8,000 بايت). اختصر الوصف أو انسخ التقرير الكامل.";

@@ -374,3 +374,8 @@
 "Could not open FluxMarkdown to review this report. Select the text below to copy it manually." = "Could not open FluxMarkdown to review this report. Select the text below to copy it manually.";
 "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually." = "FluxMarkdown did not confirm opening this report in time. If the review window did not open, select the text below to copy it manually.";
 "Opened FluxMarkdown to review this report." = "Opened FluxMarkdown to review this report.";
+"FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again." = "FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again.";
+"FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report." = "FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report.";
+"GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "GitHub prefill is shortened for URL limits. Use Copy Report to include the full text.";
+"Could not copy the report. Select the text below to copy it." = "Could not copy the report. Select the text below to copy it.";
+"The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.";

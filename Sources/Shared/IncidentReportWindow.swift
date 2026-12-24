@@ -95,7 +95,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure?
     private let hostHandoffRetryButton = NSButton(title: ErrorFeedback.text("Continue in FluxMarkdown"), target: nil, action: nil)
     private var saveReportButton: NSButton?
+    private let manualCopyText = NSTextView()
+    private var manualCopyBox: FeedbackTextEditorBox?
     internal var hostHandoffRetryButtonForTesting: NSButton { hostHandoffRetryButton }
+    internal var manualCopyTextForTesting: String { manualCopyText.string }
+    internal var isManualCopyFallbackHiddenForTesting: Bool { manualCopyBox?.isHidden ?? true }
     private final class FlippedPanelDocumentView: NSView {
         override var isFlipped: Bool { true }
     }
@@ -700,6 +704,22 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         statusBanner = banner
         content.addArrangedSubview(banner)
 
+        // Selectable full-report fallback box shown only when Copy Report fails so the user can
+        // select the exact attempted `finalReportText` (including notes & diagnostics choice) (Q25-07).
+        let copyFallbackBox = FeedbackTextEditorBox(
+            textView: manualCopyText,
+            minHeight: 112,
+            preferredHeight: 132,
+            font: .monospacedSystemFont(ofSize: 11, weight: .regular),
+            lineSpacing: 2.5,
+            editable: false
+        )
+        manualCopyText.isSelectable = true
+        manualCopyText.setAccessibilityLabel(ErrorFeedback.text("Copy Report"))
+        copyFallbackBox.isHidden = true
+        manualCopyBox = copyFallbackBox
+        content.addArrangedSubview(copyFallbackBox)
+
         status.onStringValueChanged = { [weak self] text in
             self?.syncStatusBannerAppearance(for: text)
         }
@@ -808,6 +828,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 detailsBox.widthAnchor.constraint(equalTo: technical.widthAnchor, constant: -28),
 
                 banner.widthAnchor.constraint(equalTo: content.widthAnchor),
+                copyFallbackBox.widthAnchor.constraint(equalTo: content.widthAnchor),
 
                 footerSeparator.leadingAnchor.constraint(equalTo: rootView.leadingAnchor),
                 footerSeparator.trailingAnchor.constraint(equalTo: rootView.trailingAnchor),
@@ -878,6 +899,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // truncation detection inspects the new draft text rather than stale editor text (Q13-22).
         notes.string = draft.notes
         details.string = draft.diagnosticsText
+        syncManualCopyFallbackIfVisible()
         restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
         syncIncludeDocumentTitle()
         includeFile.state = draft.includeDocument ? .on : .off
@@ -990,12 +1012,21 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         failureActions.isHidden = !(browserLaunchFailed || truncated)
         let restoredConfirmation = ErrorFeedback.text("Restored previous draft notes.")
         if browserLaunchFailed {
-            status.stringValue = restoredConfirmation + " " + ErrorFeedback.text("The feedback page could not be opened. Copy or save this report and try again later.")
+            status.stringValue = restoredConfirmation + " " + ErrorFeedback.text(
+                isQuickLookFallback
+                    ? "The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown."
+                    : "The feedback page could not be opened. Copy or save this report and try again later."
+            )
         } else if truncated {
-            status.stringValue = restoredConfirmation + " " + ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")
+            status.stringValue = restoredConfirmation + " " + ErrorFeedback.text(
+                isQuickLookFallback
+                    ? "GitHub prefill is shortened for URL limits. Use Copy Report to include the full text."
+                    : "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text."
+            )
         } else {
             status.stringValue = restoredConfirmation
         }
+        syncManualCopyFallbackIfVisible()
         syncStatusBannerAppearance(for: status.stringValue)
         if wasHidden != failureActions.isHidden {
             fitWindowHeightToContent(animated: false)
@@ -1305,6 +1336,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             revealFile.isEnabled = false
         }
         // Preserve browser-launch failure fallback actions across note edits until browser retry succeeds (H7-16).
+        syncManualCopyFallbackIfVisible()
         updateStatus(failed: nil)
         // Recompute submission availability and rebuild local ZIP after invalidating review during
         // verification/preparation without carrying forward prior consent (Q16-06).
@@ -1381,6 +1413,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let restored = ErrorFeedback.text("Restored previous draft notes.")
         let infoDefault = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
         let truncatedMsg = ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")
+        let truncatedQuickLookMsg = ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report to include the full text.")
         let legacyMsg = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
         let changedMsg = ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing.")
         let pendingDelMsg = ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly.")
@@ -1391,7 +1424,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             banner.applyTone(.info)
         } else if hostHandoffFailure?.outcome == .unconfirmedTimeout {
             banner.applyTone(.warning)
-        } else if text.contains(truncatedMsg) || text == legacyMsg || text == changedMsg || text == pendingDelMsg || text == draft.handoffMaterialUnavailableNotice {
+        } else if text.contains(truncatedMsg) || text.contains(truncatedQuickLookMsg) || text == legacyMsg || text == changedMsg || text == pendingDelMsg || text == draft.handoffMaterialUnavailableNotice {
             banner.applyTone(.warning)
         } else if browserLaunchFailed || hostHandoffFailure != nil || !failureActions.isHidden {
             banner.applyTone(.error)
@@ -1429,16 +1462,48 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         window.setFrame(frame, display: true, animate: animated)
     }
 
-    private static func hostHandoffMessage(for failure: ErrorFeedback.QuickLookHostHandoffFailure) -> String {
+    private static func hostHandoffMessage(
+        for failure: ErrorFeedback.QuickLookHostHandoffFailure,
+        isQuickLookFallback: Bool
+    ) -> String {
         switch (failure.action, failure.outcome) {
         case (.hostMaterials, .unconfirmedTimeout):
-            return ErrorFeedback.text("FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report.")
+            return ErrorFeedback.text(
+                isQuickLookFallback
+                    ? "FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report."
+                    : "FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report."
+            )
         case (.hostMaterials, _):
-            return ErrorFeedback.text("FluxMarkdown could not be opened to attach materials. Copy or save this report, or try opening FluxMarkdown again.")
+            return ErrorFeedback.text(
+                isQuickLookFallback
+                    ? "FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again."
+                    : "FluxMarkdown could not be opened to attach materials. Copy or save this report, or try opening FluxMarkdown again."
+            )
         case (.hostFollowUp, .unconfirmedTimeout):
             return ErrorFeedback.text("FluxMarkdown did not confirm opening My Feedback. It may still open—wait a moment or retry the same request.")
         case (.hostFollowUp, _):
             return ErrorFeedback.text("FluxMarkdown could not be opened to show My Feedback. Try opening My Feedback again, or open FluxMarkdown directly.")
+        }
+    }
+
+    private func syncManualCopyFallbackIfVisible() {
+        guard let box = manualCopyBox, !box.isHidden else { return }
+        draft.notes = notes.string
+        manualCopyText.string = draft.finalReportText
+    }
+
+    private func showQuickLookPayloadSizeError() {
+        browserLaunchFailed = false
+        browserLaunchUnconfirmed = false
+        hostHandoffFailure = nil
+        hostHandoffRetryButton.isHidden = true
+        let wasHidden = failureActions.isHidden
+        failureActions.isHidden = false
+        setActionableStatusError(
+            ErrorFeedback.text("The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.")
+        )
+        if wasHidden != failureActions.isHidden {
+            fitWindowHeightToContent(animated: false)
         }
     }
 
@@ -1451,6 +1516,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     @objc private func retryHostHandoffAction() {
         guard let failure = hostHandoffFailure else { return }
         draft.notes = notes.string
+        if isQuickLookFallback && failure.action == .hostMaterials && ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: true) {
+            showQuickLookPayloadSizeError()
+            return
+        }
         ErrorFeedback.retryHostHandoff(draft, action: failure.action)
     }
 
@@ -1466,7 +1535,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         failed: Bool?,
         unconfirmed: Bool = false,
         hostHandoffFailure newHostFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil,
-        trackingPending: Bool = false
+        trackingPending: Bool = false,
+        rebuildAttachmentIfNeeded: Bool = true
     ) {
         if let failed {
             browserLaunchFailed = failed
@@ -1488,8 +1558,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let isUnconfirmed = browserLaunchFailed && browserLaunchUnconfirmed
         let activeHostFailure = hostHandoffFailure
         let truncated = isPrefilledFeedbackURLTruncated()
-        // Keep Copy Report and Save Report reachable whenever browser launch failed, host handoff
-        // failed/unconfirmed, OR prefill truncates (H6-21, H7-16, Q20-08).
+        // Keep Copy Report (and Save Report in host mode) reachable whenever browser launch failed,
+        // host handoff failed/unconfirmed, OR prefill truncates (H6-21, H7-16, Q20-08, Q25-07).
         let wasHidden = failureActions.isHidden
         failureActions.isHidden = !(isFailed || activeHostFailure != nil || truncated || trackingPending)
         if let activeHostFailure {
@@ -1497,7 +1567,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 activeHostFailure.action == .hostMaterials ? "Continue in FluxMarkdown" : "Open My Feedback"
             )
             hostHandoffRetryButton.isHidden = false
-            status.stringValue = Self.hostHandoffMessage(for: activeHostFailure)
+            status.stringValue = Self.hostHandoffMessage(for: activeHostFailure, isQuickLookFallback: isQuickLookFallback)
         } else {
             hostHandoffRetryButton.isHidden = true
             if trackingPending {
@@ -1515,7 +1585,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             } else if draft.requiresDiagnosticsReview {
                 status.stringValue = ErrorFeedback.text("Legacy restored report: review diagnostic text before continuing.")
             } else if truncated {
-                status.stringValue = ErrorFeedback.text("GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text.")
+                status.stringValue = ErrorFeedback.text(
+                    isQuickLookFallback
+                        ? "GitHub prefill is shortened for URL limits. Use Copy Report to include the full text."
+                        : "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text."
+                )
             } else {
                 status.stringValue = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
             }
@@ -1524,7 +1598,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if wasHidden != failureActions.isHidden {
             fitWindowHeightToContent(animated: false)
         }
-        if !isQuickLookFallback && draft.includeDiagnostics && draft.includeDocument {
+        if rebuildAttachmentIfNeeded && !isQuickLookFallback && draft.includeDiagnostics && draft.includeDocument {
             updateSubmitAvailability()
             prepareAttachment(consent: nil, deferIfSlotBusy: true)
         }
@@ -1562,6 +1636,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // while keeping `preparedAttachmentJobKey` intact so the prior upload stays deletable (Q20-01).
         draft.clearUploadedReceipt()
         syncDiagnosticsIndicator()
+        syncManualCopyFallbackIfVisible()
         updateStatus(failed: nil)
         prepareAttachment()
     }
@@ -2151,7 +2226,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     return
                 }
                 let live = self.currentConsentSnapshot(fingerprint: reviewed.fingerprint, zipSHA256: reviewed.zipSHA256)
-                guard self.matchesSelection(consent, live) else { return }
+                guard self.matchesSelection(consent, live) else {
+                    // Selection changed (e.g., sharing visibility) while verifying: clear the
+                    // temporary busy strings and keep the reviewed ZIP reachable without uploading (Q25-10).
+                    self.restoreReviewedReadyStateAfterCancelledVerify()
+                    return
+                }
 
                 if resourcesChanged {
                     self.pendingConsent = nil
@@ -2607,12 +2687,33 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             }
         }
     }
+    private func restoreReviewedReadyStateAfterCancelledVerify() {
+        if let existing = reviewedPackage, matchesPackageInputs(existing.selection, currentConsentSnapshot()) {
+            revealFile.isEnabled = true
+            if case .loaded(let jobMeta) = cachedMetadataInspection,
+               (jobMeta.sharePublic ?? false) == draft.shareAttachment {
+                let info = Self.restoredStatusMessage(for: jobMeta)
+                attachmentInfo.stringValue = draft.documentName + " · " + info.text
+            } else {
+                attachmentInfo.stringValue = draft.documentName + " · " + ErrorFeedback.text("ZIP ready locally; not uploaded.")
+            }
+        } else {
+            revealFile.isEnabled = false
+            refreshAttachmentInfoFromPersistedState()
+        }
+        updateStatus(failed: nil, rebuildAttachmentIfNeeded: false)
+        updateSubmitAvailability()
+    }
+
     @objc private func toggleSharing(_ sender: NSButton) {
         guard uploadTask == nil else { sender.state = draft.shareAttachment ? .on : .off; return }
         pendingConsent = nil
+        let wasVerifying = verifyingReviewedResources
+        cancelActiveVerify()
         draft.shareAttachment = sender.state == .on
         draft.clearUploadedReceipt()
-        // Sharing toggle does not change ZIP contents when a reviewed package already matches inputs; update visibility on it.
+        // Sharing toggle does not change ZIP contents when a reviewed package already matches inputs;
+        // update visibility on it and clear any cancelled pre-upload verification busy state (Q25-10).
         if let existing = reviewedPackage, matchesPackageInputs(existing.selection, currentConsentSnapshot()) {
             reviewedPackage = ReviewedPackage(
                 url: existing.url,
@@ -2620,6 +2721,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 zipSHA256: existing.zipSHA256,
                 selection: currentConsentSnapshot(fingerprint: existing.fingerprint, zipSHA256: existing.zipSHA256)
             )
+            if wasVerifying {
+                restoreReviewedReadyStateAfterCancelledVerify()
+            } else {
+                updateSubmitAvailability()
+            }
             return
         }
         prepareAttachment()
@@ -2832,6 +2938,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if isQuickLookFallback || !draft.includeDocument {
             draft.includeDocument = false
             draft.clearUploadedReceipt()
+            if isQuickLookFallback && ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: false) {
+                showQuickLookPayloadSizeError()
+                return
+            }
             openFeedback(draft)
             return
         }
@@ -2849,18 +2959,31 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
     @objc private func copyReport() {
         draft.notes = notes.string
-        if copyToPasteboard(draft.finalReportText) {
+        let attemptedReport = draft.finalReportText
+        if copyToPasteboard(attemptedReport) {
+            let wasVisible = !(manualCopyBox?.isHidden ?? true)
+            manualCopyBox?.isHidden = true
             status.stringValue = ErrorFeedback.text("Report copied.")
             syncStatusBannerAppearance(for: status.stringValue)
+            if wasVisible {
+                fitWindowHeightToContent(animated: false)
+            }
         } else {
             // Advance statusErrorRevision so a delayed in-flight Save Report completion cannot
             // overwrite this more recent Copy failure and its recovery guidance (Q20-13).
+            // Populate a selectable full-report box with the exact attempted string (notes +
+            // current diagnostics choice) instead of expanding raw diagnosticsText (Q25-07).
             statusErrorRevision &+= 1
-            if isQuickLookFallback {
-                expandTechnicalPanel()
-            }
-            status.stringValue = ErrorFeedback.text("Could not copy the report. Select the text or save it instead.")
+            manualCopyText.string = attemptedReport
+            manualCopyBox?.isHidden = false
+            manualCopyText.selectAll(nil)
+            status.stringValue = ErrorFeedback.text(
+                isQuickLookFallback
+                    ? "Could not copy the report. Select the text below to copy it."
+                    : "Could not copy the report. Select the text or save it instead."
+            )
             syncStatusBannerAppearance(for: status.stringValue)
+            fitWindowHeightToContent(animated: false)
         }
     }
     @objc private func openAttachmentManager() {

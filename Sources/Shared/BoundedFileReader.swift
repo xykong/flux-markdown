@@ -1334,27 +1334,41 @@ enum PreviewLimitNotice {
 }
 
 /// Chooses where a window that must start at or after `cut` begins: a line outside a
-/// top-level fence that follows a blank line; otherwise the first line outside a fence
-/// after the cut; otherwise the first line after the cut.
+/// top-level fence that follows a blank line AND has visible content after it; otherwise the
+/// first line outside a fence after the cut; otherwise the first line after the cut (Q25-01).
 struct WindowStartFinder {
     let cut: UInt64
     let size: UInt64
     private(set) var safe: (byte: UInt64, line: Int)?
+    private var pendingSafe: (byte: UInt64, line: Int)?
     private(set) var outsideFence: (byte: UInt64, line: Int)?
     private(set) var afterCut: (byte: UInt64, line: Int)?
     private(set) var linesBeforeCut = 0
 
     var start: (byte: UInt64, line: Int)? { safe ?? outsideFence ?? afterCut }
 
-    /// Use as `MarkdownLineScanner.feed`'s callback; returns true once a safe line is found.
+    /// Use as `MarkdownLineScanner.feed`'s callback; returns true once a safe line with visible content is found.
     mutating func lineEnded(next: UInt64, wasBlank: Bool, lines: Int, inFence: Bool) -> Bool {
+        if let pending = pendingSafe, !wasBlank {
+            safe = pending
+            pendingSafe = nil
+            return true
+        }
         if next <= cut { linesBeforeCut = lines }
         guard next >= cut, next < size else { return false }
         if afterCut == nil { afterCut = (next, lines) }
         guard !inFence else { return false }
         if outsideFence == nil { outsideFence = (next, lines) }
-        if wasBlank { safe = (next, lines); return true }
+        if wasBlank { pendingSafe = (next, lines) }
         return false
+    }
+
+    /// Promotes a trailing blank-line boundary at EOF only when visible non-whitespace bytes follow it (Q25-01).
+    mutating func finalizeEOF(hasTrailingVisibleBytes: Bool) {
+        if safe == nil, let pending = pendingSafe, hasTrailingVisibleBytes {
+            safe = pending
+            pendingSafe = nil
+        }
     }
 }
 
@@ -1376,6 +1390,7 @@ struct MarkdownLineScanner {
     private var trailing = false
     private var infoHasBacktick = false
     private var blank = true
+    var hasNonWhitespaceOnCurrentLine: Bool { !blank }
     private var pendingCR = false
     private var pendingCROffset: UInt64 = 0
     /// Tracks UTF-8 BOM (EF BB BF) at physical file offset 0 (0=expecting EF, 1=saw EF, 2=saw EF BB, 3=done). (S2-06)
@@ -2159,6 +2174,7 @@ enum PreviewFileReader {
                 }
                 return finder.lineEnded(next: state.offset, wasBlank: wasBlank, lines: state.line, inFence: state.inFence)
             }
+            finder.finalizeEOF(hasTrailingVisibleBytes: scanner.hasNonWhitespaceOnCurrentLine)
         }
         var chosen: (byte: UInt64, line: Int) = cut == 0 ? (0, 0) : finder.start ?? (cut, -1)
         let cutMidLine = chosen.line < 0
@@ -2586,6 +2602,7 @@ enum PreviewFileReader {
             _ = scanner.finishFixedWidth { next, wasBlank, lines, inFence in
                 finder.lineEnded(next: next, wasBlank: wasBlank, lines: lines, inFence: inFence)
             }
+            finder.finalizeEOF(hasTrailingVisibleBytes: scanner.hasNonWhitespaceOnCurrentLine)
         }
 
         // Handle start-of-file / exact-BOM boundary or mid-line cut fallback with UTF-16 surrogate alignment.
