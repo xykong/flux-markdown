@@ -254,18 +254,43 @@ export function restoreReadingState(
         && /^H[1-6]$/.test(target.tagName)
         && fingerprint(target) !== state.hash
     ) {
-        const headingSlugFamily = (el: HTMLElement): string => {
-            const raw = (el.getAttribute('data-heading-slug') || el.getAttribute('id') || '').trim();
-            return raw.replace(/-\d+$/, '');
+        // W27-04: Preserve unsuffixed numbered slugs (e.g. `# Chapter 1` -> `chapter-1`, shifted to
+        // `chapter-1-1` after inserting `# Chapter-1`) by matching duplicate `-N` variants of the
+        // full saved slug before stripping any trailing numeric suffix!
+        const isDuplicateVariant = (base: string, variant: string): boolean =>
+            base.length > 0
+            && variant.length > base.length + 1
+            && variant.startsWith(`${base}-`)
+            && /^\d+$/.test(variant.slice(base.length + 1));
+        const savedKeys = new Set<string>();
+        const targetSlug = (target.getAttribute('data-heading-slug') || '').trim();
+        if (targetSlug) savedKeys.add(targetSlug);
+        if (state.id.trim()) savedKeys.add(state.id.trim());
+        const sameSlugFamily = (el: HTMLElement): boolean => {
+            const candKeys: string[] = [];
+            const candSlug = (el.getAttribute('data-heading-slug') || '').trim();
+            const candId = (el.getAttribute('id') || '').trim();
+            if (candSlug) candKeys.push(candSlug);
+            if (candId && candId !== candSlug) candKeys.push(candId);
+            for (const savedRaw of savedKeys) {
+                const savedBase = savedRaw.replace(/-\d+$/, '');
+                for (const candRaw of candKeys) {
+                    if (candRaw === savedRaw) return true;
+                    if (isDuplicateVariant(savedRaw, candRaw) || isDuplicateVariant(candRaw, savedRaw)) return true;
+                    if (savedBase.length > 0 && (candRaw === savedBase || candRaw.replace(/-\d+$/, '') === savedBase)) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         };
-        const savedFamily = (target.getAttribute('data-heading-slug') || state.id || '').trim().replace(/-\d+$/, '');
-        if (savedFamily) {
+        if (savedKeys.size > 0) {
             let bestFamilyMatch: HTMLElement | undefined;
             let bestFamilyDistance = Number.POSITIVE_INFINITY;
             for (let i = 0; i < list.length; i++) {
                 const el = list[i];
                 if (!/^H[1-6]$/.test(el.tagName)) continue;
-                if (headingSlugFamily(el) !== savedFamily) continue;
+                if (!sameSlugFamily(el)) continue;
                 if (fingerprint(el) !== state.hash) continue;
                 const distance = Math.abs(i - state.index);
                 if (distance < bestFamilyDistance) {
@@ -391,6 +416,10 @@ export function commitReadingSurface(): void {
 /** Records an explicit user-driven navigation so a late diagram completion does not undo it (W22-09). */
 export function markExplicitReadingNavigation(): void {
     ++readingNavigationRevision;
+}
+
+export function getReadingNavigationRevision(): number {
+    return readingNavigationRevision;
 }
 
 /**

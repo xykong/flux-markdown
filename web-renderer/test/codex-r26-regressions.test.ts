@@ -164,15 +164,18 @@ describe('Round 26 Codex audit regressions (W26-01..W26-13)', () => {
         expect(window.navigateDocumentPosition({ line: 3 })).toBe(true);
     });
 
-    test('W26-03: tail-first Follow token batching registers truncated YAML frontmatter for HTML export and beforeprint', async () => {
+    test('W26-03 & W27-11: tail-first Follow token batching publishes tail first and registers truncated YAML frontmatter for HTML export and beforeprint', async () => {
         const preview = document.getElementById('markdown-preview')!;
-        // Warm Quick Look with Follow enabled, but first render has no prior Follow snapshot -> tail-first batches!
-        await window.renderMarkdown('Seed', {
-            context: 'quicklook',
+        // Warm the SAME documentId with Follow enabled so the long render preserves the active
+        // Follow controller and genuinely executes tail-first token batching!
+        const docOpts = {
+            context: 'quicklook' as const,
             followFile: true,
-            documentId: 'w26-03-seed',
-            documentGeneration: 'gen-seed',
-        });
+            documentId: 'w26-03-long',
+            documentGeneration: 'gen-long',
+            progressive: true,
+        };
+        await window.renderMarkdown('Seed', docOpts);
         window.setQuickLookFollow(true);
 
         const longYamlVal = 'y'.repeat(270_000);
@@ -185,13 +188,30 @@ describe('Round 26 Codex audit regressions (W26-01..W26-13)', () => {
             ...Array.from({ length: 420 }, (_, i) => `Paragraph ${i} ${'p'.repeat(1000)}`),
         ].join('\n\n');
 
-        await window.renderMarkdown(yamlDoc, {
-            context: 'quicklook',
-            followFile: true,
-            documentId: 'w26-03-long',
-            documentGeneration: 'gen-long',
-            progressive: true,
-        });
+        const origSetTimeout = window.setTimeout.bind(window);
+        const heldTasks: Array<() => void> = [];
+        const timeoutSpy = jest.spyOn(window, 'setTimeout').mockImplementation(((fn: TimerHandler, delay?: number, ...args: unknown[]) => {
+            if (typeof fn === 'function' && (delay === 0 || delay === undefined)) {
+                heldTasks.push(() => fn(...args));
+                return 99999 as unknown as number;
+            }
+            return origSetTimeout(fn, delay, ...args);
+        }) as unknown as typeof window.setTimeout);
+
+        const renderPromise = window.renderMarkdown(yamlDoc, docOpts);
+        for (let i = 0; i < 12; i++) await Promise.resolve();
+        // Assert tail-first publication actually occurred: the last paragraph is mounted BEFORE
+        // the truncated YAML frontmatter batch!
+        expect(preview.textContent).toContain('Paragraph 419');
+        expect(preview.querySelector('pre[data-frontmatter-truncated="true"]')).toBeNull();
+
+        timeoutSpy.mockRestore();
+        while (heldTasks.length > 0) {
+            const next = heldTasks.shift()!;
+            next();
+            await new Promise(resolve => origSetTimeout(resolve, 0));
+        }
+        await renderPromise;
 
         expect(window.lastRenderStatus().status).toBe('completed');
         expect(window.lastRenderStatus().frontMatterTruncated).toBe(true);

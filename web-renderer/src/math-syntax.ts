@@ -17,6 +17,62 @@ function escaped(source: string, position: number): boolean {
     return slashes % 2 === 1;
 }
 
+export function stripTexComment(text: string): string {
+    for (let i = 0; i < text.length; i++) {
+        if (text[i] === '%' && !escaped(text, i)) {
+            return text.slice(0, i);
+        }
+    }
+    return text;
+}
+
+export function findUnescapedDisplayCloser(text: string, close: string): number {
+    const active = stripTexComment(text);
+    let idx = 0;
+    while ((idx = active.indexOf(close, idx)) >= 0) {
+        if (!escaped(active, idx)) return idx;
+        // Advance by one code unit so a literal `\$` immediately preceding `$$` (`\$$$`)
+        // still finds the unescaped closing `$$` starting at `idx + 1` (W23-18, W27-01).
+        idx += 1;
+    }
+    return -1;
+}
+
+/**
+ * Classifies a display-math line using the exact same comment and escape-parity semantics as
+ * `flux_math_block` so Follow prefix scanning never disagrees with a full parse (W27-01).
+ */
+export function advanceDisplayMathLineState(
+    openCloseToken: string | null,
+    trimmedLine: string
+): string | null {
+    if (openCloseToken) {
+        const closerIdx = findUnescapedDisplayCloser(trimmedLine, openCloseToken);
+        if (closerIdx >= 0 && closerIdx === trimmedLine.length - openCloseToken.length) {
+            return null;
+        }
+        return openCloseToken;
+    }
+    const environment = /^\\begin\{((?:equation|align|gather)\*?)\}/.exec(trimmedLine);
+    const open = environment
+        ? environment[0]
+        : trimmedLine.startsWith('$$')
+            ? '$$'
+            : trimmedLine.startsWith('\\[')
+                ? '\\['
+                : '';
+    if (!open) return null;
+    const close = environment ? `\\end{${environment[1]}}` : open === '$$' ? '$$' : '\\]';
+    const afterOpen = trimmedLine.slice(open.length);
+    if (afterOpen.length > 0) {
+        const firstClose = findUnescapedDisplayCloser(afterOpen, close);
+        if (firstClose >= 0 && firstClose === afterOpen.length - close.length) {
+            return null;
+        }
+    }
+    return close;
+}
+
 const PROTECTED_HTML_TAG_RE = /^<\s*(\/?)\s*(code|pre|script|style|textarea|svg|math)(?=[\s/>])[^>]*>/i;
 
 /** Recognize math before Markdown escapes, leaving TeX interpretation to the engine. */
@@ -691,25 +747,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         const open = environment ? environment[0] : line.startsWith('$$') ? '$$' : line.startsWith('\\[') ? '\\[' : '';
         if (!open) return false;
         const close = environment ? `\\end{${environment[1]}}` : open === '$$' ? '$$' : '\\]';
-        const stripTexComment = (text: string): string => {
-            for (let i = 0; i < text.length; i++) {
-                if (text[i] === '%' && !escaped(text, i)) {
-                    return text.slice(0, i);
-                }
-            }
-            return text;
-        };
-        const firstUnescapedCloserIndex = (text: string): number => {
-            const active = stripTexComment(text);
-            let idx = 0;
-            while ((idx = active.indexOf(close, idx)) >= 0) {
-                if (!escaped(active, idx)) return idx;
-                // Advance by one code unit so a literal `\$` immediately preceding `$$` (`\$$$`)
-                // still finds the unescaped closing `$$` starting at `idx + 1` (W23-18).
-                idx += 1;
-            }
-            return -1;
-        };
+        const firstUnescapedCloserIndex = (text: string): number => findUnescapedDisplayCloser(text, close);
         const splitUnescapedTableCells = (row: string): string[] => {
             const trimmed = row.trim();
             if (!trimmed) return [];
@@ -827,13 +865,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 // an unclosed `\[unclosed` / `$$unclosed` cannot swallow headings and a later `\[x\]` / `$$x$$` (W9-03).
                 if (startsNewIndependentOpener(candidate)) return false;
                 const atBlockIndent = state.sCount[last] - state.blkIndent < 4;
-                if (sawBlankLine && atBlockIndent) {
-                    if (/^#{1,6}(?:[ \t]|$)/.test(candidate)) {
-                        crossedMarkdownHeading = true;
-                    } else if (/^>(?:[ \t]|$)/.test(candidate) || /^(?:[-+*]|\d{1,9}[.)])[ \t]+\S/.test(candidate)) {
-                        // Track independent blank-separated blockquotes and lists (W22-15).
-                        crossedMarkdownQuoteOrList = true;
-                    }
+                // Recognize an ATX heading at block indentation both after a blank line AND when
+                // interrupting a blank-separated paragraph (CommonMark §4.2 — W27-06).
+                if ((sawBlankLine || inBlankSeparatedParagraph) && atBlockIndent && /^#{1,6}(?:[ \t]|$)/.test(candidate)) {
+                    crossedMarkdownHeading = true;
+                } else if (sawBlankLine && atBlockIndent && (/^>(?:[ \t]|$)/.test(candidate) || /^(?:[-+*]|\d{1,9}[.)])[ \t]+\S/.test(candidate))) {
+                    // Track independent blank-separated blockquotes and lists (W22-15).
+                    crossedMarkdownQuoteOrList = true;
                 }
                 const closerIdx = firstUnescapedCloserIndex(candidate);
                 if (closerIdx >= 0) {
@@ -926,6 +964,9 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                         const tok = state.tokens[idx];
                         if (tok?.type === 'footnote_ref' && tok.meta && tok.meta.label === undefined) {
                             tok.meta.inlineStartLine = nlCount;
+                            // Record exact normalized content start offset after `^[` so formulas
+                            // inside inline table footnotes recover original escaped pipes (W27-07).
+                            tok.meta.inlineStartPos = startPos + 2;
                         }
                     }
                 }
@@ -1011,10 +1052,19 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                         visitedInlineFootnotes.add(fnId);
                         const fnContent = fnEntry.content ?? '';
                         const recordedStart = child.meta.inlineStartLine;
+                        const recordedStartPos = child.meta.inlineStartPos;
+                        const nextTableStart = (
+                            activeTable
+                            && tableStart >= 0
+                            && typeof recordedStartPos === 'number'
+                            && Number.isInteger(recordedStartPos)
+                            && recordedStartPos >= 0
+                        ) ? tableStart + recordedStartPos : -1;
+                        const nextTable = nextTableStart >= 0 ? activeTable : null;
                         if (!lineUnknown && typeof recordedStart === 'number' && Number.isInteger(recordedStart) && recordedStart >= 0) {
-                            collectInlineChildren(fnEntry.tokens, parentToken, sourceRange, null, -1, fnContent, extraLineOffset + recordedStart, false);
+                            collectInlineChildren(fnEntry.tokens, parentToken, sourceRange, nextTable, nextTableStart, fnContent, extraLineOffset + recordedStart, false);
                         } else {
-                            collectInlineChildren(fnEntry.tokens, parentToken, sourceRange, null, -1, fnContent, 0, true);
+                            collectInlineChildren(fnEntry.tokens, parentToken, sourceRange, nextTable, nextTableStart, fnContent, 0, true);
                         }
                     }
                 }

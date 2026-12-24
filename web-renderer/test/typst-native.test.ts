@@ -1,8 +1,11 @@
+const DISABLE_DEFAULT_FONTS_SENTINEL = { __fluxDisableDefaultFonts: true };
+const PRELOAD_FONTS_SENTINEL = { __fluxPreloadFonts: true };
 const mockTypst = { use: jest.fn(), setCompilerInitOptions: jest.fn(), setRendererInitOptions: jest.fn(), svg: jest.fn().mockResolvedValue('<svg/>') };
-const mockPreloadFonts = jest.fn();
-jest.mock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({ TypstSnippet: Object.assign(jest.fn().mockImplementation(() => mockTypst), { disableDefaultFontAssets: jest.fn(), preloadFonts: mockPreloadFonts }) }));
+const mockDisableDefaultFontAssets = jest.fn(() => DISABLE_DEFAULT_FONTS_SENTINEL);
+const mockPreloadFonts = jest.fn(() => PRELOAD_FONTS_SENTINEL);
+jest.mock('@myriaddreamin/typst.ts/dist/esm/contrib/snippet.mjs', () => ({ TypstSnippet: Object.assign(jest.fn().mockImplementation(() => mockTypst), { disableDefaultFontAssets: mockDisableDefaultFontAssets, preloadFonts: mockPreloadFonts }) }));
 import { renderTypstViaNative } from '../src/typst-renderer';
-test('native Typst initializes bundled WASM and produces SVG with distinct compiler and renderer bindings (W24-23)', async () => {
+test('native Typst initializes bundled WASM and installs both font plugins on the configured snippet instance (W24-23, W27-12)', async () => {
  await expect(renderTypstViaNative('a/b')).resolves.toContain('typst-native');
  expect(mockTypst.setCompilerInitOptions).toHaveBeenCalledTimes(1);
  expect(mockTypst.setRendererInitOptions).toHaveBeenCalledTimes(1);
@@ -17,10 +20,12 @@ test('native Typst initializes bundled WASM and produces SVG with distinct compi
  expect(rendererUrl).toBe('mock://typst-ts-renderer.wasm');
  expect(compilerUrl).not.toBe(rendererUrl);
 
+ expect(mockDisableDefaultFontAssets).toHaveBeenCalledTimes(1);
  expect(mockPreloadFonts).toHaveBeenCalledWith([
   'mock://NewCMMath-Regular.otf',
   'mock://NewCM10-Regular.otf',
  ]);
+ expect(mockTypst.use).toHaveBeenCalledWith(DISABLE_DEFAULT_FONTS_SENTINEL, PRELOAD_FONTS_SENTINEL);
 });
 
 test('a failed native compile can be retried', async () => {

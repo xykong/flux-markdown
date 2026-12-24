@@ -171,34 +171,41 @@ describe('Round 25 Codex audit regressions (W25-01..W25-19)', () => {
         expect(preview.textContent).not.toContain('Line 3');
     });
 
-    test('W25-02: inline triple-backtick code span does not enter fence state or hide an unclosed $$ opener during Follow', async () => {
+    test('W25-02 & W27-11: inline triple-backtick code span does not enter fence state or hide an unclosed $$ opener during Follow', async () => {
+        const preview = document.getElementById('markdown-preview')!;
+        const baseOpts = {
+            context: 'quicklook' as const,
+            followFile: true,
+            documentId: 'doc-w25-02',
+            documentGeneration: 'gen-w25-02',
+        };
+        // Warm same document, enable Follow, and prove a resolved baseline with inline ```sample```
+        // accepts a genuine incremental delta (same documentId + documentGeneration)!
+        await window.renderMarkdown('Seed', baseOpts);
+        window.setQuickLookFollow(true);
+        const resolvedBase = '```sample```\n\nParagraph 1\n';
+        await window.renderMarkdown(resolvedBase, baseOpts);
+        const resolvedDelta = await window.renderMarkdown('\nParagraph 2\n', {
+            ...baseOpts,
+            followAppendBase: resolvedBase.length,
+            followAutomaticUpdate: true,
+        });
+        expect(resolvedDelta).toBeUndefined();
+        expect(preview.textContent).toContain('Paragraph 2');
+
+        // Now change ONLY to an unresolved display-math opener after inline ```sample``` with the
+        // EXACT same Follow key (`documentId` + `documentGeneration`) so only `hasUnresolvedPrefixContext`
+        // causes fallback to full render!
         const snap = '```sample```\n\n$$\nx\n\n+y\n';
         expect(detectUnresolvedPrefixContext(snap, 5)).toBe(true);
-
-        const preview = document.getElementById('markdown-preview')!;
-        window.setQuickLookFollow(true);
-        await window.renderMarkdown(snap, {
-            context: 'quicklook',
-            followFile: true,
-            documentId: 'doc-w25-02',
-            documentGeneration: 'gen-w25-02-a',
-        });
+        await window.renderMarkdown(snap, baseOpts);
         const appendRes = await window.renderMarkdown('$$\n', {
-            context: 'quicklook',
-            followFile: true,
+            ...baseOpts,
             followAppendBase: snap.length,
             followAutomaticUpdate: true,
-            documentId: 'doc-w25-02',
-            documentGeneration: 'gen-w25-02-b',
         });
-        // Unresolved open display math in prefix MUST force full render so closing `$$` compiles!
         expect(appendRes).toEqual({ needsFullRender: true });
-        await window.renderMarkdown(snap + '$$\n', {
-            context: 'quicklook',
-            followFile: true,
-            documentId: 'doc-w25-02',
-            documentGeneration: 'gen-w25-02-b',
-        });
+        await window.renderMarkdown(snap + '$$\n', baseOpts);
         expect(preview.querySelectorAll('.flux-math')).toHaveLength(1);
         expect(preview.querySelector('code')?.textContent).toBe('sample');
     });

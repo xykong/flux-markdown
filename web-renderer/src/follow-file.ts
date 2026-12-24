@@ -3,6 +3,7 @@ import { isCommandOrControlOnly, isUnmodifiedKey } from './keyboard-shortcuts';
 import { readingRect } from './reading-geometry';
 import { clampRangeToRoot } from './selection-content';
 import { isRendererOwned } from './renderer-owned';
+import { advanceDisplayMathLineState } from './math-syntax';
 
 /**
  * What a followed render keeps so the next append parses only its tail.
@@ -299,31 +300,10 @@ export function detectUnresolvedPrefixContext(
         }
 
         const trimmed = rawLine.trim();
-        const stripComment = (lineText: string): string => {
-            for (let idx = 0; idx < lineText.length; idx++) {
-                if (lineText[idx] === '%') {
-                    let slashes = 0;
-                    let p = idx;
-                    while (p > 0 && lineText[--p] === '\\') slashes++;
-                    if (slashes % 2 === 0) return lineText.slice(0, idx);
-                }
-            }
-            return lineText;
-        };
-        const activeTrimmed = stripComment(trimmed).trim();
-        if (openDisplayMath) {
-            if (activeTrimmed === openDisplayMath || (activeTrimmed.length > openDisplayMath.length && activeTrimmed.endsWith(openDisplayMath) && trimmed.endsWith(openDisplayMath))) {
-                openDisplayMath = null;
-            }
+        const wasOpenDisplayMath = openDisplayMath !== null;
+        openDisplayMath = advanceDisplayMathLineState(openDisplayMath, trimmed);
+        if (wasOpenDisplayMath) {
             continue;
-        }
-        if (activeTrimmed.startsWith('$$') && !(activeTrimmed.length >= 4 && activeTrimmed.endsWith('$$') && trimmed.endsWith('$$'))) {
-            openDisplayMath = '$$';
-        } else if (activeTrimmed.startsWith('\\[') && !(activeTrimmed.length >= 4 && activeTrimmed.endsWith('\\]') && trimmed.endsWith('\\]'))) {
-            openDisplayMath = '\\]';
-        } else {
-            const env = /^\\begin\{((?:equation|align|gather)\*?)\}/.exec(activeTrimmed);
-            if (env && !(activeTrimmed.endsWith(`\\end{${env[1]}}`) && trimmed.endsWith(`\\end{${env[1]}}`))) openDisplayMath = `\\end{${env[1]}}`;
         }
         if (/\([abde-z]\)/i.test(rawLine)) {
             hasLetterSequence = true;

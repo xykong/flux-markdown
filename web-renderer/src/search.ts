@@ -796,12 +796,26 @@ export class SearchEngine {
             svgRunText = '';
         };
 
+        const closestForeignObject = (el: Element): Element | null => {
+            let cur: Element | null = el;
+            while (cur && cur !== root) {
+                if (cur.localName.toLowerCase() === 'foreignobject') return cur;
+                cur = cur.parentElement;
+            }
+            return null;
+        };
+
         let node: Node | null = walker.nextNode();
         while (node) {
             const textNode = node as Text;
             const text = textNode.textContent || '';
             const parent = textNode.parentElement!;
-            const isSVG = parent.namespaceURI === 'http://www.w3.org/2000/svg' || !!parent.closest('svg');
+            // W27-08: XHTML labels inside `<foreignObject>` (e.g. Mermaid HTML labels containing
+            // `<b>key</b>board`) follow HTML inline-run grouping by local HTML block/foreignObject
+            // host rather than splitting per SVG element, while keeping true SVG `<text>`/`<tspan>`
+            // on the class-based SVG highlight path.
+            const inForeignObjectHtml = parent.namespaceURI !== 'http://www.w3.org/2000/svg' && !!closestForeignObject(parent);
+            const isSVG = !inForeignObjectHtml && (parent.namespaceURI === 'http://www.w3.org/2000/svg' || !!parent.closest('svg'));
 
             if (isSVG) {
                 flushHTMLRun();

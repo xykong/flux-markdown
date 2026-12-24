@@ -5,6 +5,23 @@
 .error-feedback-region-inline.error-feedback-region-multi { display: inline-flex; }
 .error-feedback-region-multi > .error-feedback-controls { position: static; width: 100%; }
 .error-feedback-controls { position: absolute; top: 0; right: 0; z-index: 20; max-width: 100%; font: 13px/1.5 system-ui; text-align: start; display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; }
+/* W27-10: Keep diagram export failure notices and their embedded feedback controls in normal
+ * wrapping flow below the diagram viewport so they never cover the top-right .diagram-tools menu. */
+.diagram-action-error {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 6px;
+    margin-top: 6px; padding: 6px 8px; border-radius: 6px;
+    background: rgba(189, 36, 36, 0.08); color: #bd2424; font: 500 12px/18px system-ui;
+    text-align: start;
+}
+.diagram-action-error > button {
+    -webkit-appearance: none; appearance: none;
+    height: 26px; padding: 3px 8px; border: 1px solid currentColor; border-radius: 5px;
+    background: transparent; color: inherit; font: 600 12px/18px system-ui; cursor: pointer;
+}
+.diagram-action-error > .error-feedback-controls {
+    position: static; top: auto; right: auto; z-index: auto;
+    justify-content: flex-start;
+}
 .error-feedback-hint {
     display: inline-block; padding: 2px 6px; border-radius: 4px;
     background: rgba(189, 36, 36, 0.08); color: #bd2424; font: 500 12px/18px system-ui;
@@ -53,11 +70,14 @@
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="default"]) .error-feedback-controls > button,
     :root:not([data-theme="default"]) .error-feedback-hint,
-    :root:not([data-theme="default"]) .error-feedback-fallback { color: #ff7777; }
+    :root:not([data-theme="default"]) .error-feedback-fallback,
+    :root:not([data-theme="default"]) .diagram-action-error { color: #ff7777; }
 }
 [data-theme="dark"] .error-feedback-controls > button,
 [data-theme="dark"] .error-feedback-hint,
-[data-theme="dark"] .error-feedback-fallback { color: #ff7777; }
+[data-theme="dark"] .error-feedback-fallback,
+[data-theme="dark"] .diagram-action-error { color: #ff7777; }
 [data-theme="default"] .error-feedback-controls > button,
 [data-theme="default"] .error-feedback-hint,
-[data-theme="default"] .error-feedback-fallback { color: #bd2424; }
+[data-theme="default"] .error-feedback-fallback,
+[data-theme="default"] .diagram-action-error { color: #bd2424; }

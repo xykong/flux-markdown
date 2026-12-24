@@ -89,28 +89,43 @@ export async function verifyPackagedTypstArtifacts(
         }
     };
 
-    const recorded: {
-        compiler?: unknown;
-        renderer?: unknown;
-        fonts?: unknown[];
-        disabledDefaultFonts: boolean;
-    } = { disabledDefaultFonts: false };
+    // W27-12: Track distinct sentinel plugin objects per TypstSnippet instance so discarded factory
+    // calls or plugins installed on a different instance are rejected!
+    interface DisableFontsSentinel { __fluxDisableDefaultFonts: true }
+    interface PreloadFontsSentinel { __fluxPreloadFonts: unknown[] }
+    const isDisableSentinel = (v: unknown): v is DisableFontsSentinel =>
+        typeof v === 'object' && v !== null && (v as DisableFontsSentinel).__fluxDisableDefaultFonts === true;
+    const isPreloadSentinel = (v: unknown): v is PreloadFontsSentinel =>
+        typeof v === 'object' && v !== null && Array.isArray((v as PreloadFontsSentinel).__fluxPreloadFonts);
+
+    const instances: StubTypstSnippet[] = [];
 
     class StubTypstSnippet {
-        static disableDefaultFontAssets(): string {
-            recorded.disabledDefaultFonts = true;
-            return 'disable-default-fonts';
+        compiler?: unknown;
+        renderer?: unknown;
+        usedDisableDefaultFonts = false;
+        usedPreloadFonts: unknown[][] = [];
+
+        constructor() {
+            instances.push(this);
         }
-        static preloadFonts(list: unknown[]): string {
-            recorded.fonts = Array.isArray(list) ? list : [];
-            return 'preload-fonts';
+        static disableDefaultFontAssets(): DisableFontsSentinel {
+            return { __fluxDisableDefaultFonts: true };
         }
-        use(..._args: unknown[]): void {}
+        static preloadFonts(list: unknown[]): PreloadFontsSentinel {
+            return { __fluxPreloadFonts: Array.isArray(list) ? list : [] };
+        }
+        use(...args: unknown[]): void {
+            for (const arg of args) {
+                if (isDisableSentinel(arg)) this.usedDisableDefaultFonts = true;
+                if (isPreloadSentinel(arg)) this.usedPreloadFonts.push(arg.__fluxPreloadFonts);
+            }
+        }
         setCompilerInitOptions(opts: { getModule?: () => unknown }): void {
-            recorded.compiler = typeof opts?.getModule === 'function' ? opts.getModule() : undefined;
+            this.compiler = typeof opts?.getModule === 'function' ? opts.getModule() : undefined;
         }
         setRendererInitOptions(opts: { getModule?: () => unknown }): void {
-            recorded.renderer = typeof opts?.getModule === 'function' ? opts.getModule() : undefined;
+            this.renderer = typeof opts?.getModule === 'function' ? opts.getModule() : undefined;
         }
         async svg(): Promise<string> {
             return '<svg width="10" height="10"></svg>';
@@ -185,7 +200,8 @@ export async function verifyPackagedTypstArtifacts(
 
     // For real ES module chunks (where initialization happens lazily inside `renderTypstViaNative`),
     // invoke the exported render entry once to trigger actual runtime initialization.
-    if (recorded.compiler === undefined && typeof fluxExports.renderTypstViaNative === 'function') {
+    const findConfiguredInstance = () => instances.find(inst => inst.compiler !== undefined && inst.renderer !== undefined);
+    if (!findConfiguredInstance() && typeof fluxExports.renderTypstViaNative === 'function') {
         try {
             await (fluxExports.renderTypstViaNative as (src: string, isCurrent?: () => boolean) => Promise<unknown>)('x', () => true);
         } catch {
@@ -198,11 +214,12 @@ export async function verifyPackagedTypstArtifacts(
     const expectedMathFontPath = `/assets/${mathFont}`;
     const expectedTextFontPath = `/assets/${textFont}`;
 
-    if (recorded.compiler === undefined || recorded.renderer === undefined) {
-        throw new Error('typst-native chunk missing setCompilerInitOptions or setRendererInitOptions getModule binding');
+    const configured = findConfiguredInstance();
+    if (!configured) {
+        throw new Error('typst-native chunk missing setCompilerInitOptions or setRendererInitOptions getModule binding on a single snippet instance');
     }
-    const boundCompiler = resolveAssetPathname(recorded.compiler, docBaseUrl);
-    const boundRenderer = resolveAssetPathname(recorded.renderer, docBaseUrl);
+    const boundCompiler = resolveAssetPathname(configured.compiler, docBaseUrl);
+    const boundRenderer = resolveAssetPathname(configured.renderer, docBaseUrl);
     if (boundCompiler !== expectedCompilerPath) {
         throw new Error(`Compiler init options bound to ${String(boundCompiler)} instead of ${expectedCompilerPath}`);
     }
@@ -210,10 +227,13 @@ export async function verifyPackagedTypstArtifacts(
         throw new Error(`Renderer init options bound to ${String(boundRenderer)} instead of ${expectedRendererPath}`);
     }
 
-    if (!recorded.fonts) {
-        throw new Error('typst-native chunk missing preloadFonts binding');
+    if (!configured.usedDisableDefaultFonts) {
+        throw new Error('typst-native chunk did not install disableDefaultFontAssets() plugin on the configured snippet instance');
     }
-    const boundFonts = recorded.fonts.map(part => resolveAssetPathname(part, docBaseUrl));
+    if (configured.usedPreloadFonts.length === 0) {
+        throw new Error('typst-native chunk did not install preloadFonts() plugin on the configured snippet instance');
+    }
+    const boundFonts = configured.usedPreloadFonts.flat().map(part => resolveAssetPathname(part, docBaseUrl));
     if (!boundFonts.includes(expectedMathFontPath) || !boundFonts.includes(expectedTextFontPath)) {
         throw new Error(`preloadFonts bound to [${boundFonts.join(', ')}] instead of [${expectedMathFontPath}, ${expectedTextFontPath}]`);
     }
@@ -365,6 +385,34 @@ describe('Post-build renderer bundle artifact assertions (W11-17)', () => {
                 });
                 await expect(verifyPackagedTypstArtifacts(subdirDir, expectedSources)).rejects.toThrow(pattern);
             }
+
+            // Negative controls (W27-12): discarded plugin factory calls AND plugins installed on
+            // a different TypstSnippet instance than the one configured with WASMs MUST fail!
+            const discardedPluginsDir = path.join(tmpDir, 'discarded-font-plugins');
+            writeCase(discardedPluginsDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': chunkRef.replace(
+                    'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
+                    'n.disableDefaultFontAssets();n.preloadFonts([A,D]);'
+                ),
+            });
+            await expect(verifyPackagedTypstArtifacts(discardedPluginsDir, expectedSources)).rejects.toThrow(/did not install disableDefaultFontAssets/i);
+
+            const wrongInstancePluginsDir = path.join(tmpDir, 'wrong-instance-font-plugins');
+            writeCase(wrongInstancePluginsDir, {
+                'typst_ts_web_compiler-a.wasm': expectedSources.compilerWasm,
+                'typst_ts_renderer-b.wasm': expectedSources.rendererWasm,
+                'NewCMMath-Regular-c.otf': expectedSources.mathFont,
+                'NewCM10-Regular-d.otf': expectedSources.textFont,
+                'typst-native-x.js': chunkRef.replace(
+                    'e.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));',
+                    'const other=new n();other.use(n.disableDefaultFontAssets(),n.preloadFonts([A,D]));'
+                ),
+            });
+            await expect(verifyPackagedTypstArtifacts(wrongInstancePluginsDir, expectedSources)).rejects.toThrow(/did not install disableDefaultFontAssets/i);
 
             // Positive control (W24-23): restoring the binding pair passes verification.
             const validBindingsDir = path.join(tmpDir, 'valid-bindings');

@@ -34,8 +34,10 @@ import {
     cancelDeferredReadingRender,
     cancelPendingReadingFrames,
     captureReadingState,
+    getReadingNavigationRevision,
     markCommittedViewportNavigation,
     markExplicitReadingNavigation,
+    type ReadingState,
     refreshPreCommitReadingAnchor,
     restoreReadingState,
     resyncScrollPosition,
@@ -159,7 +161,7 @@ import { computeLineDiff } from './diff-engine';
 import { currentRendererLanguage, rendererLabels } from './renderer-strings';
 import { hljs, resolveLanguage, applyCodeTheme, addLineNumbersToCodeBlocks } from './code-highlight';
 import { escapeHtml, extractFrontMatter, MAX_EXPORT_FRONTMATTER_YAML_CHARS, renderFrontMatterHtmlDetailed } from './frontmatter';
-import { findElementByAnchor } from './anchor-navigation';
+import { findElementByAnchor, findElementByAnchorInRoot, findElementByExactId } from './anchor-navigation';
 import { hideLinkStatusBar, installLinkStatusBar } from './link-status-bar';
 import {
     buildTSVSourceFragment,
@@ -992,6 +994,95 @@ let committedDomGeneration = 0;
 let pendingProgressiveDirection: 'none' | 'append' | 'prepend' = 'none';
 let pendingProgressiveSpansByBatch: Array<Array<[number, number]>> = [];
 let pendingProgressiveNextBatch = 0;
+interface PendingProgressiveAnchorEntry {
+    id: string;
+    slug?: string;
+}
+interface PendingProgressiveAnchorClick {
+    targetId: string;
+    isMathRef: boolean;
+    fromFocusDialog: boolean;
+    focusReturnState?: ReadingState;
+    generation: number;
+    documentIdentity?: string;
+    navRevision: number;
+}
+let pendingProgressiveAnchors: PendingProgressiveAnchorEntry[] = [];
+let pendingProgressiveAnchorClick: PendingProgressiveAnchorClick | null = null;
+
+function clearProgressiveAnchorState(): void {
+    pendingProgressiveAnchors = [];
+    pendingProgressiveAnchorClick = null;
+}
+
+/**
+ * Resolves an anchor target consistently with the full parsed heading/explicit-ID inventory for the
+ * current generation while progressive slices are still mounting (W27-03). Defers any provisional
+ * match that a not-yet-mounted exact slug/ID target can supersede so neither link clicks nor native
+ * `navigateDocumentPosition` jump to the wrong heading.
+ */
+function resolveAnchorForCurrentGeneration(anchorId: string): { element: HTMLElement | null; deferred: boolean } {
+    const root = shellElementById('markdown-preview');
+    if (!root || !anchorId) return { element: null, deferred: false };
+    if (pendingProgressiveDirection === 'none') {
+        return { element: findElementByAnchorInRoot(anchorId, root), deferred: false };
+    }
+    const mountedAnchors = Array.from(root.querySelectorAll<HTMLElement>('[id], [data-heading-slug]'));
+    const mountedSlugEl = mountedAnchors.find(el => el.getAttribute('data-heading-slug') === anchorId) ?? null;
+    const mountedIdEl = mountedAnchors.find(el => el.getAttribute('id') === anchorId) ?? null;
+
+    let hasUnmountedSlugMatch = false;
+    let hasUnmountedIdMatch = false;
+    for (const entry of pendingProgressiveAnchors) {
+        const mounted = entry.id ? findElementByExactId(entry.id) : null;
+        if (mounted && root.contains(mounted)) continue;
+        if (entry.slug === anchorId) hasUnmountedSlugMatch = true;
+        if (entry.id === anchorId) hasUnmountedIdMatch = true;
+        if (hasUnmountedSlugMatch && hasUnmountedIdMatch) break;
+    }
+
+    if (mountedSlugEl) {
+        if (pendingProgressiveDirection === 'prepend' && hasUnmountedSlugMatch) {
+            return { element: null, deferred: true };
+        }
+        return { element: mountedSlugEl, deferred: false };
+    }
+    if (hasUnmountedSlugMatch) {
+        return { element: null, deferred: true };
+    }
+    if (mountedIdEl) {
+        if (pendingProgressiveDirection === 'prepend' && hasUnmountedIdMatch) {
+            return { element: null, deferred: true };
+        }
+        return { element: mountedIdEl, deferred: false };
+    }
+    // No exact mounted match yet while progressive slices are pending: defer fuzzy matching and
+    // unmounted targets until subsequent slices mount.
+    return { element: null, deferred: true };
+}
+
+function flushPendingProgressiveAnchorClick(): void {
+    const req = pendingProgressiveAnchorClick;
+    if (!req) return;
+    if (
+        req.generation !== renderGeneration
+        || req.documentIdentity !== renderedDocumentIdentity
+        || req.navRevision !== getReadingNavigationRevision()
+    ) {
+        pendingProgressiveAnchorClick = null;
+        return;
+    }
+    const { element, deferred } = resolveAnchorForCurrentGeneration(req.targetId);
+    if (deferred) return;
+    pendingProgressiveAnchorClick = null;
+    const root = shellElementById('markdown-preview');
+    if (!element || !root?.contains(element)) return;
+    const scrollTarget = req.isMathRef
+        ? element.closest<HTMLElement>('.flux-math-source') || element
+        : element;
+    if (req.fromFocusDialog) closeDiagramFocus({ restoreState: false });
+    jumpToReadingTarget(scrollTarget, req.focusReturnState);
+}
 let defaultCopyFormatRevision = 0;
 let renderMode: 'preview' | 'source' = 'preview';
 let renderedViewMode: 'preview' | 'source' | undefined;
@@ -1368,6 +1459,7 @@ function restorePublishedSurface(
             pendingProgressiveDirection = 'none';
             pendingProgressiveSpansByBatch = [];
             pendingProgressiveNextBatch = 0;
+            clearProgressiveAnchorState();
         } else {
             renderStatus = previousSurface.renderStatus;
             committedDomGeneration = previousSurface.committedDomGeneration;
@@ -2670,7 +2762,22 @@ async function renderMarkdownImpl(
         followFile?.dispose(); followFile = undefined; followSnapshot = undefined;
     }
     const previousSurface = capturePublishedSurfaceBeforePreCommit();
+    // W27-05: Undo in-place print-only DOM mutations (e.g. expanded truncated YAML frontmatter or
+    // grouped math headings) BEFORE advancing `renderGeneration` and discarding print closures so
+    // an incremental Follow append occurring between `beforeprint` and `afterprint` never strands
+    // expanded YAML on retained nodes or breaks later `prepareExport()`.
+    if (isPrintingActive) {
+        isMutatingForPrint = true;
+        try {
+            restoreMathPrint?.();
+            restoreFrontMatterPrint?.();
+            restoreDiffPrint?.();
+        } finally {
+            isMutatingForPrint = false;
+        }
+    }
     discardStalePrintRestores();
+    clearProgressiveAnchorState();
     deferredSearchRefresh = null;
     selectionPendingSearchRefresh = null;
     hideLinkOpenFailureNotice();
@@ -2747,7 +2854,9 @@ async function renderMarkdownImpl(
     if (protectSelection && outputRoot) {
         const safe = await waitForSafeCommit(outputRoot, isCurrent, deferredEntry?.abortWait.signal);
         if (!safe || !isCurrent()) return;
-        pruneDiagramActions(targetFeedbackGen);
+        // W27-02: Preserve connected diagram actions/notices belonging to the still-published
+        // generation until the replacement DOM actually commits (only prune detached hosts here).
+        pruneDiagramActions();
     }
     if (!keepExistingFeedbackUntilCommit && !protectSelection) {
         disposeBlockCopy();
@@ -3601,6 +3710,13 @@ async function renderMarkdownImpl(
         pendingProgressiveDirection = batchCount > 1 ? (following ? 'prepend' : 'append') : 'none';
         pendingProgressiveSpansByBatch = batchCount > 1 ? buildProgressiveSpansByBatch() : [];
         pendingProgressiveNextBatch = batchCount > 1 ? 1 : 0;
+        pendingProgressiveAnchors = batchCount > 1
+            ? [
+                ...headings.map(h => ({ id: h.id, slug: h.slug })),
+                ...explicitIds.map(e => ({ id: e.id })),
+            ]
+            : [];
+        pendingProgressiveAnchorClick = null;
         if (toc && batchCount > 1) {
             const committed = new Set((slices[0] ?? []).flatMap(node => node instanceof Element
                 ? [...(node.matches('h1, h2, h3, h4, h5, h6') ? [node] : []), ...Array.from(node.querySelectorAll('h1, h2, h3, h4, h5, h6'))].map(heading => heading.id) : []));
@@ -3647,10 +3763,13 @@ async function renderMarkdownImpl(
             prepareRenderedImages(sliceRoots, options);
             disposeSVGZoom?.extend(sliceRoots);
             blockCopy?.extend(sliceRoots);
+            flushPendingProgressiveAnchorClick();
         }
         pendingProgressiveDirection = 'none';
         pendingProgressiveSpansByBatch = [];
         pendingProgressiveNextBatch = 0;
+        pendingProgressiveAnchors = [];
+        flushPendingProgressiveAnchorClick();
         if (batchCount > 1) {
             await (document.visibilityState === 'hidden' ? nextTask() : new Promise<void>(resolve => setTimeout(resolve, 16)));
             if (!isCurrent()) return;
@@ -4273,6 +4392,7 @@ function handleAnchorClick(e: Event): void {
         const fromFocusDialog = !!focusDialog && focusDialog.contains(anchorEl);
         // Empty fragment `#` (e.g. `[Back to top](#)`) closes Focus if open and scrolls to top (W5-24, W23-15).
         if (!targetId) {
+            pendingProgressiveAnchorClick = null;
             const focusReturnState = fromFocusDialog ? activeDiagramFocusReadingState() : undefined;
             if (fromFocusDialog) closeDiagramFocus({ restoreState: false });
             jumpToReadingTop(focusReturnState);
@@ -4288,12 +4408,27 @@ function handleAnchorClick(e: Event): void {
                 localTarget = Array.from(focusDialog.querySelectorAll('[id]')).find(el => el.id === targetId) ?? null;
             }
             if (localTarget) {
+                pendingProgressiveAnchorClick = null;
                 const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
                 localTarget.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'center', inline: 'center' });
                 return;
             }
         }
-        const targetElement = findElementByAnchor(targetId);
+        const resolved = resolveAnchorForCurrentGeneration(targetId);
+        if (resolved.deferred) {
+            pendingProgressiveAnchorClick = {
+                targetId,
+                isMathRef: isMathReferenceAnchor(anchorEl),
+                fromFocusDialog,
+                focusReturnState: fromFocusDialog ? activeDiagramFocusReadingState() : undefined,
+                generation: renderGeneration,
+                documentIdentity: renderedDocumentIdentity,
+                navRevision: getReadingNavigationRevision(),
+            };
+            return;
+        }
+        pendingProgressiveAnchorClick = null;
+        const targetElement = resolved.element;
         if (targetElement) {
             // Promote BOTH standalone (.math-reference-link) and compound (.math-reference-links a)
             // equation references to their complete enclosing formula (W9-25).
@@ -4541,15 +4676,18 @@ window.navigateDocumentPosition = function (position: DocumentPosition): boolean
         }
         return false;
     };
+    const anchorResolution = position.line === undefined && position.anchor
+        ? resolveAnchorForCurrentGeneration(position.anchor)
+        : null;
+    if (anchorResolution?.deferred) return false;
     const target = position.line !== undefined
         ? findSourceLineTarget(root, position.line, {
             progressiveDirection: pendingProgressiveDirection,
             hasPendingLine: progressiveActive ? hasPendingProgressiveLine : undefined,
         })
-        : position.anchor
-            ? findElementByAnchor(position.anchor, { exactOnly: progressiveActive })
-            : null;
+        : anchorResolution?.element ?? null;
     if (!target || !root.contains(target)) return false;
+    pendingProgressiveAnchorClick = null;
     revealCollapsedAncestors(target, { focus: false });
     if (typeof getComputedStyle === 'function') {
         const computed = getComputedStyle(target);
