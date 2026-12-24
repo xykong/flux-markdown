@@ -55,6 +55,9 @@ function validateRestoredCursorState(state, { requireEstablished = false } = {})
       `Malformed established upstream watch state: missing or invalid 'metadata' cursor field (got ${typeof state.metadata}).`
     );
   }
+  // B27-42: Validate and canonicalize stored metadata cursor strictly so malformed JSON or
+  // unsupported schemas fail closed instead of triggering spurious notifications!
+  canonicalizeStoredMetadataCursor(state.metadata, 'state.metadata');
   if (!isPlainObject(state.comments)) {
     throw new Error(
       `Malformed established upstream watch state: 'comments' must be a plain object mapping comment IDs to timestamps (got ${state.comments === undefined ? 'undefined' : Array.isArray(state.comments) ? 'array' : typeof state.comments}).`
@@ -101,6 +104,40 @@ function parseCanonicalMetadataCursor(rawJson) {
     throw new Error('Invalid metadata legacy_cursor: labels must be an array of strings.');
   }
   return JSON.stringify([title, issueState, stateReason, [...labels].sort()]);
+}
+
+function canonicalizeStoredMetadataCursor(rawJson, label = 'state.metadata') {
+  if (typeof rawJson !== 'string' || !rawJson.trim()) {
+    throw new Error(`Malformed ${label}: expected non-empty JSON string.`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new Error(`Malformed ${label}: invalid JSON.`);
+  }
+  if (Array.isArray(parsed)) {
+    return parseCanonicalMetadataCursor(rawJson);
+  }
+  if (isPlainObject(parsed)) {
+    const title = parsed.title;
+    const issueState = parsed.state;
+    const stateReason = parsed.reason !== undefined
+      ? parsed.reason
+      : (parsed.state_reason !== undefined ? parsed.state_reason : null);
+    const labels = parsed.labels;
+    if (typeof title !== 'string' || typeof issueState !== 'string' || !issueState) {
+      throw new Error(`Malformed legacy object ${label}: title and state must be strings.`);
+    }
+    if (stateReason !== null && typeof stateReason !== 'string') {
+      throw new Error(`Malformed legacy object ${label}: state_reason must be string or null.`);
+    }
+    if (!Array.isArray(labels) || !labels.every(item => typeof item === 'string')) {
+      throw new Error(`Malformed legacy object ${label}: labels must be an array of strings.`);
+    }
+    return JSON.stringify([title, issueState, stateReason, [...labels].sort()]);
+  }
+  throw new Error(`Malformed ${label} schema: expected 4-element metadata array or supported legacy object.`);
 }
 
 function normalizeIsoTimestamp(value, target) {
@@ -268,14 +305,35 @@ function computePendingTransitionId(pending) {
     return crypto.createHash('sha256').update(`legacy:${pending}`, 'utf8').digest('hex').slice(0, 24);
   }
   if (!pending || typeof pending !== 'object') return '';
+  // B27-24: Bind ALL outbound delivery fields (including body, actor, and issueTitle) plus
+  // cursor transition into the pending transition ID so tampering any delivered payload field
+  // is detected on restore and before send!
   const canonical = {
     eventKind: typeof pending.eventKind === 'string' ? pending.eventKind : '',
     action: typeof pending.action === 'string' ? pending.action : '',
+    actor: typeof pending.actor === 'string' ? pending.actor : '',
+    issueTitle: typeof pending.issueTitle === 'string' ? pending.issueTitle : '',
     url: typeof pending.url === 'string' ? pending.url : '',
+    body: typeof pending.body === 'string' ? pending.body : '',
     text: typeof pending.text === 'string' ? pending.text : '',
     nextState: pending.nextState ?? null,
   };
   return crypto.createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex').slice(0, 24);
+}
+
+function assertPendingPayloadIntegrity(pending, context = 'pending delivery') {
+  if (!pending || typeof pending !== 'object') return;
+  if (pending.pendingId !== undefined) {
+    const storedId = typeof pending.pendingId === 'string' ? pending.pendingId.trim() : '';
+    const recomputedId = computePendingTransitionId(pending);
+    if (!storedId || storedId !== recomputedId) {
+      throw new Error(
+        `Pending payload integrity mismatch during ${context}: stored pendingId (${storedId || '<empty>'}) ` +
+        `does not match recomputed outbound payload digest (${recomputedId}); ` +
+        `refusing to send, save, or advance cursor.`
+      );
+    }
+  }
 }
 
 function resolvePendingIfRequested(
@@ -308,9 +366,14 @@ function resolvePendingIfRequested(
   const hasNextState = canonicalTransition !== null;
   const hasRawNextState = typeof state.pending === 'object' && state.pending !== null && state.pending.nextState !== undefined;
   const target = typeof state.pending === 'string' ? state.pending : (state.pending?.url || 'unknown');
-  const actualPendingId = (typeof state.pending === 'object' && typeof state.pending.pendingId === 'string' && state.pending.pendingId.trim())
-    ? state.pending.pendingId.trim()
-    : computePendingTransitionId(state.pending);
+  // B27-24: Recompute and verify pendingId against ALL outbound payload fields on restore before
+  // reporting or acting on a structured pending record (allowing explicit `reprepare` only when
+  // matched to the stored/recomputed pending record after manual verification).
+  const recomputedPendingId = computePendingTransitionId(state.pending);
+  if (action !== 'reprepare') {
+    assertPendingPayloadIntegrity(state.pending, hasAction ? `resolve_pending=${action}` : 'pending inspection');
+  }
+  const actualPendingId = recomputedPendingId;
   if (!hasAction) {
     throw new Error(
       `Delivery pending manual verification: ${target} ` +
@@ -698,7 +761,10 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       return Boolean(storedDg && storedDg !== commentContentDigest(c));
     }).map(c => c.id)
     : [];
-  const unseenMetadataChanged = Boolean(state && state.version && state.metadata && state.metadata !== metadata(issue));
+  const unseenMetadataChanged = Boolean(
+    state && state.version && state.metadata
+    && canonicalizeStoredMetadataCursor(state.metadata, 'state.metadata') !== metadata(issue)
+  );
 
   if (authGen) {
     // B17-21: Always require a verified authoritative generation inventory (`authGen.known === true`)
@@ -821,24 +887,14 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   if (state.version !== 1) throw new Error('Unsupported cursor version');
 
   const currentMeta = metadata(issue);
-  if (state.metadata !== currentMeta) {
-    // B16-22: Compare stored prior state with new state so closed-to-closed label edits report
-    // `edited`, open-to-closed reports `closed`, and closed-to-open reports `reopened`!
-    let prevMeta = null;
-    try {
-      prevMeta = state.metadata ? JSON.parse(state.metadata) : null;
-    } catch {
-      prevMeta = null;
-    }
-    let prevState = null;
-    let prevReason = null;
-    if (Array.isArray(prevMeta) && prevMeta.length >= 3) {
-      prevState = typeof prevMeta[1] === 'string' ? prevMeta[1] : null;
-      prevReason = prevMeta[2] !== undefined ? prevMeta[2] : null;
-    } else if (prevMeta && typeof prevMeta === 'object') {
-      prevState = typeof prevMeta.state === 'string' ? prevMeta.state : null;
-      prevReason = prevMeta.reason !== undefined ? prevMeta.reason : null;
-    }
+  const canonicalPrevMeta = canonicalizeStoredMetadataCursor(state.metadata, 'state.metadata');
+  if (canonicalPrevMeta !== currentMeta) {
+    // B16-22 & B27-42: Compare canonicalized stored prior state with new state so closed-to-closed
+    // label edits report `edited`, open-to-closed reports `closed`, closed-to-open reports `reopened`,
+    // and semantically identical JSON spacing never triggers a spurious notification!
+    const prevMeta = JSON.parse(canonicalPrevMeta);
+    const prevState = typeof prevMeta[1] === 'string' ? prevMeta[1] : null;
+    const prevReason = prevMeta[2] !== undefined ? prevMeta[2] : null;
     let statusAction = 'edited';
     if (prevState !== 'closed' && issue.state === 'closed') {
       statusAction = 'closed';
@@ -1016,6 +1072,9 @@ async function deliverPending(state, send, save) {
       `refusing to send without advancing cursor. Use resolve_pending=reprepare or resolve_pending=delivered with legacy_cursor.`
     );
   }
+  // B27-24: Recompute and verify pendingId immediately before invoking send() so a tampered
+  // outbound body/actor/issueTitle can never be sent while advancing the original cursor!
+  assertPendingPayloadIntegrity(state.pending, 'pending delivery');
   // B24-22: Reject stale/regressing pending comment transitions BEFORE invoking the external sender!
   assertCursorTransitionMonotonic(state, canonicalTransition, 'pending delivery');
   const pending = state.pending;

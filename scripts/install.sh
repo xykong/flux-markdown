@@ -5,6 +5,7 @@ set -euo pipefail
 
 DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 PROJECT_ROOT="$DIR/.."
+ORIG_PWD="$(pwd)"
 cd "$PROJECT_ROOT"
 
 if [ "$#" -gt 4 ]; then
@@ -29,6 +30,17 @@ case "$INSTALL_MODE" in
 esac
 
 APP_DIR="${FLUX_INSTALL_APPDIR:-/Applications}"
+# B27-05: Resolve relative FLUX_INSTALL_APPDIR once against the caller's original working directory
+# BEFORE constructing any lock, target, or user-wide pending_commit journal paths so reconciliation
+# from another checkout never misresolves a relative path!
+if [ -n "$APP_DIR" ] && [[ "$APP_DIR" != /* ]]; then
+    APP_DIR=$(python3 - "$ORIG_PWD" "$APP_DIR" <<'PY_ABS_APPDIR'
+import os, sys
+base, rel = sys.argv[1], sys.argv[2]
+print(os.path.normpath(os.path.join(base, rel)))
+PY_ABS_APPDIR
+    )
+fi
 DEFAULTS_BIN="${FLUX_DEFAULTS_BIN:-/usr/bin/defaults}"
 LSREGISTER_BIN="${FLUX_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
 PLUGINKIT_BIN="${FLUX_PLUGINKIT_BIN:-/usr/bin/pluginkit}"
@@ -1149,10 +1161,13 @@ PY_WAIT_DEL
     local base_name
     base_name=$(/usr/bin/basename "$bundle_path")
     [ -n "$expected_parent" ] || expected_parent="$parent_dir"
-    local qdir=""
+    # B27-01: Perform parent verification, quarantine move, identity verification, bundle deletion,
+    # rollback-on-delete-failure, and empty-quarantine rmdir ENTIRELY inside Python using the exact
+    # argv strings (never splitting paths on tabs/LF in Bash and never running `rm -rf "$q_path"`!).
     local q_rc=0
-    qdir=$(python3 - "$bundle_path" "$expected_id" "$parent_dir" "$expected_parent" "$expected_parent_id" "$base_name" <<'PY_Q_MOVE'
-import ctypes, os, sys, tempfile
+    python3 - "$bundle_path" "$expected_id" "$parent_dir" "$expected_parent" "$expected_parent_id" "$base_name" <<'PY_Q_REMOVE' || q_rc=$?
+import ctypes, os, shutil, subprocess, sys, tempfile
+
 bpath, exp_id, pdir, exp_pdir, exp_pid, base_name = sys.argv[1:7]
 if os.path.islink(pdir) or not os.path.isdir(pdir):
     raise SystemExit(2)
@@ -1168,6 +1183,7 @@ if os.path.islink(bpath) or not os.path.isdir(bpath):
 bst = os.lstat(bpath)
 if f"{bst.st_dev}:{bst.st_ino}" != exp_id:
     raise SystemExit(2)
+
 qdir = tempfile.mkdtemp(prefix=".flux-quarantine.", dir=pdir)
 os.chmod(qdir, 0o700)
 qst = os.lstat(qdir)
@@ -1176,12 +1192,14 @@ qtgt = os.path.join(qdir, base_name)
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
 libc.renameatx_np.restype = ctypes.c_int
+
 if libc.renameatx_np(-2, os.fsencode(bpath), -2, os.fsencode(qtgt), 0x00000004) != 0:
     try:
         os.rmdir(qdir)
     except OSError:
         pass
     raise SystemExit(2)
+
 qst2 = os.lstat(qdir)
 tst2 = os.lstat(qtgt)
 if (
@@ -1196,33 +1214,35 @@ if (
     except OSError:
         pass
     raise SystemExit(2)
-print(f"{qdir}\t{qid}")
-PY_Q_MOVE
-    ) || q_rc=$?
-    if [ "$q_rc" -ne 0 ]; then
-        echo "❌ Refusing removal of $bundle_path: quarantined identity/parent verification failed (rc=$q_rc, expected $expected_id); preserving untouched." >&2
-        return 2
-    fi
-    [ -n "$qdir" ] || return 0
-    local q_path="" q_id=""
-    IFS=$'\t' read -r q_path q_id <<< "$qdir"
-    local q_target="$q_path/$base_name"
-    if ! rm -rf "$q_target"; then
-        python3 - "$q_target" "$bundle_path" "$q_path" <<'PY_Q_RESTORE' 2>/dev/null || true
-import ctypes, os, sys
-qtgt, bpath, qdir = sys.argv[1:4]
-libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
-libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-libc.renameatx_np.restype = ctypes.c_int
-libc.renameatx_np(-2, os.fsencode(qtgt), -2, os.fsencode(bpath), 0x00000004)
+
+rm_cmd = os.environ.get("FLUX_TEST_QUARANTINE_RM_BIN", "").strip() or "rm"
 try:
-    os.rmdir(qdir)
+    res = subprocess.run([rm_cmd, "-rf", "--", qtgt])
+    if res.returncode != 0:
+        raise OSError(f"rm failed rc={res.returncode}")
+except BaseException:
+    libc.renameatx_np(-2, os.fsencode(qtgt), -2, os.fsencode(bpath), 0x00000004)
+    try:
+        os.rmdir(qdir)
+    except OSError:
+        pass
+    raise SystemExit(3)
+
+# Remove ONLY the verified empty quarantine container (NEVER recursive rm on qdir!).
+try:
+    qst3 = os.lstat(qdir)
+    if not os.path.islink(qdir) and os.path.isdir(qdir) and qst3.st_uid == os.getuid() and f"{qst3.st_dev}:{qst3.st_ino}" == qid:
+        os.rmdir(qdir)
 except OSError:
     pass
-PY_Q_RESTORE
-        return 3
+raise SystemExit(0)
+PY_Q_REMOVE
+    if [ "$q_rc" -eq 2 ]; then
+        echo "❌ Refusing removal of $bundle_path: quarantined identity/parent verification failed (rc=$q_rc, expected $expected_id); preserving untouched." >&2
+        return 2
+    elif [ "$q_rc" -ne 0 ]; then
+        return "$q_rc"
     fi
-    rmdir "$q_path" 2>/dev/null || rm -rf "$q_path" 2>/dev/null || true
     return 0
 }
 

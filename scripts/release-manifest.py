@@ -566,24 +566,35 @@ def main(argv=None) -> int:
                         'refusing to overwrite frozen release evidence'
                     )
             if latest_record.is_file():
-                existing_latest = json.loads(latest_record.read_text(encoding='utf-8'))
-                if isinstance(existing_latest, dict) and existing_latest.get('version') == version and existing_latest != manifest:
-                    sys.exit(
-                        f'Existing {latest_record} for v{version} differs from newly built manifest; '
-                        'refusing to overwrite frozen release evidence'
-                    )
-            payload = json.dumps(manifest, indent=2, sort_keys=True) + '\n'
-            if frozen_versioned_bytes is None:
+                latest_raw_bytes = latest_record.read_bytes()
+                existing_latest = json.loads(latest_raw_bytes.decode('utf-8'))
+                if isinstance(existing_latest, dict) and existing_latest.get('version') == version:
+                    if existing_latest != manifest:
+                        sys.exit(
+                            f'Existing {latest_record} for v{version} differs from newly built manifest; '
+                            'refusing to overwrite frozen release evidence'
+                        )
+                    # B27-14: When recreating a missing versioned manifest from a matching
+                    # same-version latest-only manifest, adopt the exact validated bytes so any
+                    # checkpoint bound to that latest manifest's raw SHA-256 stays valid!
+                    if frozen_versioned_bytes is None:
+                        frozen_versioned_bytes = latest_raw_bytes
+            payload_bytes = (
+                frozen_versioned_bytes
+                if frozen_versioned_bytes is not None
+                else (json.dumps(manifest, indent=2, sort_keys=True) + '\n').encode('utf-8')
+            )
+            if not versioned_record.is_file():
                 # Exclusive creation of new versioned manifest via temp + hard-link (O_EXCL semantics).
                 fd_tmp, tmp_name = tempfile.mkstemp(prefix='.release-manifest-', suffix='.tmp', dir=str(versioned_record.parent))
                 try:
-                    with os.fdopen(fd_tmp, 'w', encoding='utf-8') as fh_tmp:
-                        fh_tmp.write(payload)
+                    with os.fdopen(fd_tmp, 'wb') as fh_tmp:
+                        fh_tmp.write(payload_bytes)
                         fh_tmp.flush()
                         os.fsync(fh_tmp.fileno())
                     try:
                         os.link(tmp_name, versioned_record)
-                        frozen_versioned_bytes = payload.encode('utf-8')
+                        frozen_versioned_bytes = payload_bytes
                     except FileExistsError:
                         frozen_versioned_bytes = versioned_record.read_bytes()
                         existing = json.loads(frozen_versioned_bytes.decode('utf-8'))
@@ -597,9 +608,23 @@ def main(argv=None) -> int:
                         os.unlink(tmp_name)
                     except OSError:
                         pass
-            # B24-13: Copy the EXACT frozen versioned manifest bytes to the latest alias so raw
-            # SHA-256 digests of versioned and latest records can NEVER diverge!
-            _atomic_write_text(latest_record, frozen_versioned_bytes.decode('utf-8'))
+            # B24-13 & B27-14: Copy the EXACT frozen versioned manifest bytes (preserving CRLF or
+            # compact encoding byte-for-byte!) to the latest alias so raw SHA-256 digests never diverge!
+            assert frozen_versioned_bytes is not None
+            latest_record.parent.mkdir(parents=True, exist_ok=True)
+            lfd, ltmp = tempfile.mkstemp(prefix=f'.{latest_record.name}.', suffix='.tmp', dir=str(latest_record.parent))
+            try:
+                with os.fdopen(lfd, 'wb') as lfh:
+                    lfh.write(frozen_versioned_bytes)
+                    lfh.flush()
+                    os.fsync(lfh.fileno())
+                os.replace(ltmp, latest_record)
+            except BaseException:
+                try:
+                    os.unlink(ltmp)
+                except OSError:
+                    pass
+                raise
         finally:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)

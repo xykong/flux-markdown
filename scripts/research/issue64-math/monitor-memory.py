@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import uuid
-from process_identity import normalize_lstart, process_lstart, split_physical_lines, web_content_pid
+from process_identity import extract_memphase_lines, normalize_lstart, process_lstart, split_physical_lines, web_content_pid
 
 root = Path(__file__).resolve().parents[3]
 out = Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)
@@ -549,14 +549,14 @@ try:
                     raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
                 trace_before = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
                 reported_before = web_content_pid(trace_before, allow_partial_trailing=True)
-                phases_before = [line for line in split_physical_lines(trace_before, allow_partial_trailing=True) if 'MEMPHASE' in line]
+                phases_before = extract_memphase_lines(trace_before, allow_partial_trailing=True)
                 phase_before = phases_before[-1] if phases_before else 'startup'
                 sample_t_before = time.monotonic() - start
                 procs = processes(timeout=min(5.0, remaining))
                 sample_t_after = time.monotonic() - start
                 trace_after = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
                 reported_after = web_content_pid(trace_after, allow_partial_trailing=True)
-                phases_after = [line for line in split_physical_lines(trace_after, allow_partial_trailing=True) if 'MEMPHASE' in line]
+                phases_after = extract_memphase_lines(trace_after, allow_partial_trailing=True)
                 phase_after = phases_after[-1] if phases_after else 'startup'
                 if p.poll() is not None:
                     break

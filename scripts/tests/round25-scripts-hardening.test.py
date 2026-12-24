@@ -1032,8 +1032,8 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
         ql_txt = (ROOT / 'scripts/diagnose-quicklook-session.sh').read_text(encoding='utf-8')
 
         # B25-29: Malformed elapsed field (path!) & near-match `UpdaterXapp` MUST NOT enter processes.txt!
-        p_start = upd_txt.index('/usr/bin/awk -v sample="$sample" -v app="$app"')
-        p_end = upd_txt.index("' pids=", p_start) + 1
+        p_start = upd_txt.index('FLUX_AWK_APP="$app" FLUX_AWK_CACHE=')
+        p_end = upd_txt.index('\' "$raw/sample-$sample-processes.txt"', p_start) + 1
         proc_awk = upd_txt[p_start:p_end].split("'\n", 1)[1][:-1]
         with tempfile.TemporaryDirectory(prefix='flux-b25-29-') as d:
             tmp = Path(d)
@@ -1048,8 +1048,8 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
                 encoding='utf-8',
             )
             r_ps = subprocess.run(
-                ['/usr/bin/awk', '-v', 'sample=1', '-v', 'app=/Applications/FluxMarkdown.app', '-v', f'cache={cache}',
-                 proc_awk, f'pids={pids}', str(inp)],
+                ['/usr/bin/awk', '-v', 'sample=1', proc_awk, str(inp)],
+                env={**os.environ, 'FLUX_AWK_APP': '/Applications/FluxMarkdown.app', 'FLUX_AWK_CACHE': cache, 'FLUX_AWK_PIDS': str(pids)},
                 capture_output=True, text=True, check=True,
             )
             self.assertNotIn('/Users/Name/report.md', r_ps.stdout)
@@ -1060,7 +1060,7 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
 
         # B25-30: Literal braces inside launchctl environment scalars (`CURLY => }`, `CURLY => {`)!
         l_start = upd_txt.index('/usr/bin/awk -v sample="$sample" -v domain="$domain"')
-        l_end = upd_txt.index("' pids=", l_start) + 1
+        l_end = upd_txt.index('\' "$raw/sample-$sample-$domain-$job.txt"', l_start) + 1
         lctl_awk = upd_txt[l_start:l_end].split("'\n", 1)[1][:-1]
         with tempfile.TemporaryDirectory(prefix='flux-b25-30-') as d:
             tmp = Path(d)
@@ -1082,7 +1082,8 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
             """), encoding='utf-8')
             r_lc = subprocess.run(
                 ['/usr/bin/awk', '-v', 'sample=1', '-v', 'domain=gui', '-v', 'job=updater',
-                 lctl_awk, f'pids={pids_f}', str(job_f)],
+                 lctl_awk, str(job_f)],
+                env={**os.environ, 'FLUX_AWK_PIDS': str(pids_f)},
                 capture_output=True, text=True, check=True,
             )
             self.assertIn('state=running', r_lc.stdout)

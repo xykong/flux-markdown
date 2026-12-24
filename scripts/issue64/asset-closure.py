@@ -95,11 +95,38 @@ def _normalize_rel(ref: str, *, base_url: str = _SYNTHETIC_BASE) -> str:
     return clean
 
 
+def _url_path_to_fs_rel(url_rel: str) -> str:
+    """B27-28: Decode percent-encoding ONCE at the filesystem lookup boundary (matching
+    RendererBundleSchemeHandler.swift) without re-parsing decoded `#`/`?` as URL syntax, and
+    re-validate path safety components against traversal or NUL injection."""
+    from urllib.parse import unquote
+    decoded = unquote(url_rel)
+    if not decoded or '\x00' in decoded or decoded.startswith('/'):
+        raise ValueError(f'Invalid decoded bundle path from URL reference: {url_rel!r}')
+    parts = decoded.split('/')
+    if any(p in ('', '.', '..') for p in parts):
+        raise ValueError(f'Escaping or invalid decoded bundle path from URL reference: {url_rel!r} -> {decoded!r}')
+    return '/'.join(parts)
+
+
+def _normalize_fs_rel(fs_rel: str) -> str:
+    raw = (fs_rel or '').strip()
+    while raw.startswith('./'):
+        raw = raw[2:]
+    if not raw or '\x00' in raw or raw.startswith('/'):
+        raise ValueError(f'Invalid bundle filesystem path: {fs_rel!r}')
+    parts = raw.split('/')
+    if any(p in ('', '.', '..') for p in parts):
+        raise ValueError(f'Escaping or invalid bundle filesystem path: {fs_rel!r}')
+    return '/'.join(parts)
+
+
 def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
-    """B24-29 & B25-37: Evaluate CSS media query lists against the target screen renderer
+    """B24-29, B25-37 & B27-29: Evaluate CSS media query lists against the target screen renderer
     environment space (screen, width in [320px, 1280px], prefers-color-scheme in {light, dark},
     color, hover: hover, pointer: fine) by intersecting all constraints within each clause BEFORE
-    applying `not` or taking the union across comma-separated alternatives."""
+    applying `not` or taking the union across comma-separated alternatives. Empty entries inside a
+    non-empty comma list and `only` without a media type are invalid (`not all`) per CSS MQ4."""
     cleaned = ' '.join(media_raw.strip().lower().split())
     if not cleaned:
         return True, None
@@ -114,9 +141,9 @@ def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
     if depth != 0:
         return False, f'Malformed media query (unclosed parentheses): {media_raw!r}'
 
-    parts = [p.strip() for p in cleaned.split(',') if p.strip()]
-    if not parts:
-        return True, None
+    # B27-29: Preserve empty comma-separated items (e.g. `,,`) as invalid queries (`not all`)
+    # instead of silently dropping them and returning `(True, None)`!
+    parts = [p.strip() for p in cleaned.split(',')]
 
     screen_min_w = 320.0
     screen_max_w = 1280.0
@@ -164,13 +191,18 @@ def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
 
     unsupported: list[str] = []
     for part in parts:
+        # B27-29: Empty entry in a non-empty comma list is invalid -> evaluates to `not all` (False).
+        if not part:
+            continue
         negated = False
+        had_only = False
         q = part
         if q.startswith('not '):
             negated = True
             q = q[4:].strip()
-        elif q.startswith('only '):
-            q = q[5:].strip()
+        elif q == 'only' or q.startswith('only '):
+            had_only = True
+            q = q[4:].strip()
         tokens: list[str] = []
         buf: list[str] = []
         pdepth = 0
@@ -195,7 +227,13 @@ def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
         if buf:
             tokens.append(''.join(buf).strip())
         if not tokens:
+            if had_only:
+                # `only` with no media type is invalid -> `not all` (False).
+                continue
             unsupported.append(part)
+            continue
+        # B27-29: CSS MQ4 requires a <media-type> immediately after `only` (e.g. `only (color)` is invalid!).
+        if had_only and (tokens[0].startswith('(') or not tokens[0]):
             continue
 
         type_ok = True
@@ -399,54 +437,172 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
                 break
         return ''.join(parts), pos
 
+    def _scan_image_set(pos: int) -> int:
+        """B27-30: Extract both string-literal and url(...) image candidates at top level of
+        `image-set(...)` / `-webkit-image-set(...)`, ignoring strings inside nested functions
+        such as `type("image/webp")`."""
+        pdepth = 1
+        while pos < n and pdepth > 0:
+            c = css_text[pos]
+            if c == '/' and pos + 1 < n and css_text[pos + 1] == '*':
+                end_c = css_text.find('*/', pos + 2)
+                pos = n if end_c < 0 else end_c + 2
+                continue
+            if c in ('"', "'"):
+                raw_str, pos = _read_string(pos)
+                if pdepth == 1:
+                    local_ref = _is_local_ref(raw_str)
+                    if local_ref:
+                        urls.append(local_ref)
+                continue
+            if c == '(':
+                pdepth += 1
+                pos += 1
+                continue
+            if c == ')':
+                pdepth -= 1
+                pos += 1
+                continue
+            if _is_ident_char(c) or _is_valid_escape_at(pos):
+                fn, after_fn = _read_ident_decoded(pos)
+                if fn.lower() == 'url' and after_fn < n and css_text[after_fn] == '(':
+                    raw_u, pos = _read_url_arg(after_fn + 1)
+                    if raw_u is not None:
+                        local_ref = _is_local_ref(raw_u)
+                        if local_ref:
+                            urls.append(local_ref)
+                    continue
+                pos = after_fn
+                continue
+            pos += 1
+        return pos
+
+    def _skip_to_stmt_end(pos: int) -> tuple[int, bool]:
+        """Advance across a top-level at-rule prelude until `;` (statement) or `{` (block).
+        Returns `(next_pos, hit_block)` without consuming `{`."""
+        pdepth = 0
+        while pos < n:
+            c = css_text[pos]
+            if c == '/' and pos + 1 < n and css_text[pos + 1] == '*':
+                end_c = css_text.find('*/', pos + 2)
+                pos = n if end_c < 0 else end_c + 2
+                continue
+            if c in ('"', "'"):
+                _, pos = _read_string(pos)
+                continue
+            if c == '(':
+                pdepth += 1
+                pos += 1
+                continue
+            if c == ')':
+                pdepth = max(0, pdepth - 1)
+                pos += 1
+                continue
+            if pdepth == 0 and c == ';':
+                return pos + 1, False
+            if pdepth == 0 and c == '{':
+                return pos, True
+            pos += 1
+        return pos, False
+
     imports: list[str] = []
     urls: list[str] = []
+    brace_depth = 0
+    imports_allowed = True
     i = 0
     while i < n:
         ch = css_text[i]
+        # Skip whitespace
+        if ch in ' \t\r\n\f':
+            i += 1
+            continue
         # Skip comments
         if ch == '/' and i + 1 < n and css_text[i + 1] == '*':
             end = css_text.find('*/', i + 2)
             i = n if end < 0 else end + 2
             continue
+        if ch == '{':
+            if brace_depth == 0:
+                imports_allowed = False
+            brace_depth += 1
+            i += 1
+            continue
+        if ch == '}':
+            brace_depth = max(0, brace_depth - 1)
+            i += 1
+            continue
+        if ch == ';' and brace_depth == 0:
+            i += 1
+            continue
         # Skip standalone CSS string literals (e.g. content: "url(ghost.svg)") completely!
         if ch in ('"', "'"):
+            if brace_depth == 0:
+                imports_allowed = False
             _, i = _read_string(i)
             continue
-        # At-rule `@import` (including CSS-escaped `@\69mport`!)
+        # At-rule `@import` (including CSS-escaped `@\69mport`!) — valid ONLY at top level
+        # (`brace_depth == 0`) BEFORE any qualified rule or non-@charset/non-statement-@layer rule (B27-47)!
         if ch == '@' and i + 1 < n and (_is_ident_char(css_text[i + 1]) or _is_valid_escape_at(i + 1)):
             kw, after_kw = _read_ident_decoded(i + 1)
-            if kw.lower() == 'import':
-                pos = _skip_ws_and_comments(after_kw)
-                if pos < n and css_text[pos] in ('"', "'"):
-                    raw_imp, i = _read_string(pos)
-                    local_ref = _is_local_ref(raw_imp)
-                    if local_ref:
-                        imports.append(local_ref)
-                    continue
-                if pos < n and (_is_ident_char(css_text[pos]) or _is_valid_escape_at(pos)):
-                    fn_name, after_fn = _read_ident_decoded(pos)
-                    if fn_name.lower() == 'url' and after_fn < n and css_text[after_fn] == '(':
-                        raw_imp, i = _read_url_arg(after_fn + 1)
-                        if raw_imp is not None:
-                            local_ref = _is_local_ref(raw_imp)
-                            if local_ref:
-                                imports.append(local_ref)
+            kw_l = kw.lower()
+            if kw_l == 'import':
+                if brace_depth == 0 and imports_allowed:
+                    pos = _skip_ws_and_comments(after_kw)
+                    if pos < n and css_text[pos] in ('"', "'"):
+                        raw_imp, after_ref = _read_string(pos)
+                        local_ref = _is_local_ref(raw_imp)
+                        if local_ref:
+                            imports.append(local_ref)
+                        i, _ = _skip_to_stmt_end(after_ref)
                         continue
+                    if pos < n and (_is_ident_char(css_text[pos]) or _is_valid_escape_at(pos)):
+                        fn_name, after_fn = _read_ident_decoded(pos)
+                        if fn_name.lower() == 'url' and after_fn < n and css_text[after_fn] == '(':
+                            raw_imp, after_ref = _read_url_arg(after_fn + 1)
+                            if raw_imp is not None:
+                                local_ref = _is_local_ref(raw_imp)
+                                if local_ref:
+                                    imports.append(local_ref)
+                            i, _ = _skip_to_stmt_end(after_ref)
+                            continue
+                    i, _ = _skip_to_stmt_end(after_kw)
+                    continue
+                # Discarded @import (inside block or after rules): skip cleanly without requiring the file!
+                i, _ = _skip_to_stmt_end(after_kw)
+                continue
+            if brace_depth == 0:
+                if kw_l == 'charset':
+                    i, _ = _skip_to_stmt_end(after_kw)
+                    continue
+                if kw_l == 'layer':
+                    next_pos, hit_block = _skip_to_stmt_end(after_kw)
+                    if hit_block:
+                        imports_allowed = False
+                    i = next_pos
+                    continue
+                imports_allowed = False
             i = after_kw
             continue
-        # Identifier / function token `url(...)` (including CSS-escaped `u\72l(...)`!)
+        # Identifier / function token `url(...)` or `image-set(...)` (including CSS-escaped forms!)
         if _is_ident_char(ch) or _is_valid_escape_at(i):
+            if brace_depth == 0:
+                imports_allowed = False
             ident, after_ident = _read_ident_decoded(i)
-            if ident.lower() == 'url' and after_ident < n and css_text[after_ident] == '(':
+            ident_l = ident.lower()
+            if ident_l == 'url' and after_ident < n and css_text[after_ident] == '(':
                 raw_url, i = _read_url_arg(after_ident + 1)
                 if raw_url is not None:
                     local_ref = _is_local_ref(raw_url)
                     if local_ref:
                         urls.append(local_ref)
                 continue
+            if ident_l in ('image-set', '-webkit-image-set') and after_ident < n and css_text[after_ident] == '(':
+                i = _scan_image_set(after_ident + 1)
+                continue
             i = after_ident
             continue
+        if brace_depth == 0:
+            imports_allowed = False
         i += 1
     return imports, urls
 
@@ -554,19 +710,29 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
     if not bundle.is_dir():
         raise ValueError(f'Bundle directory not found: {bundle}')
 
-    def bundled_file(name: str) -> Path:
-        clean = _normalize_rel(name)
-        raw_path = bundle / clean
+    def bundled_fs_file(fs_name: str, *, display_name: str | None = None) -> Path:
+        clean_fs = _normalize_fs_rel(fs_name)
+        raw_path = bundle / clean_fs
         # B25-34: Reject symlinks anywhere along the relative path inside the bundle root!
         cur = bundle
-        for part in Path(clean).parts:
+        for part in Path(clean_fs).parts:
             cur = cur / part
             if cur.is_symlink():
-                raise ValueError(f'Bundled resource traverses symlink: {name} ({cur})')
+                raise ValueError(f'Bundled resource traverses symlink: {display_name or fs_name} ({cur})')
         path = raw_path.resolve()
         if not path.is_relative_to(bundle) or not path.is_file():
-            raise ValueError(f'Missing or escaping bundled resource: {name}')
+            raise ValueError(f'Missing or escaping bundled resource: {display_name or fs_name}')
         return path
+
+    def bundled_file(name: str, *, is_url: bool = False) -> Path:
+        """B27-28: Keep URL resolution separate from filesystem lookup — percent-decode ONCE at
+        the filesystem boundary when `is_url=True`, and use literal filesystem paths when reading
+        Vite manifest entries directly."""
+        if is_url:
+            clean_url = _normalize_rel(name)
+            clean_fs = _url_path_to_fs_rel(clean_url)
+            return bundled_fs_file(clean_fs, display_name=clean_fs)
+        return bundled_fs_file(name, display_name=name)
 
     # 1. Verify actual emitted index.html and every active script/link asset it references (B22-51).
     index_path = bundled_file('index.html')
@@ -586,8 +752,8 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
     for ref in parser.refs:
         clean_ref = _normalize_rel(ref, base_url=effective_base)
         if clean_ref:
-            bundled_file(clean_ref)
-            entry_refs.append(clean_ref)
+            bundled_file(clean_ref, is_url=True)
+            entry_refs.append(_url_path_to_fs_rel(clean_ref))
     if not entry_refs:
         raise ValueError('index.html contains no local script or stylesheet references')
 
@@ -598,17 +764,18 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
         raise ValueError('Vite manifest is missing index.html entry')
     bootstrap = manifest['index.html']
 
-    expected_entry_script = _normalize_rel(bootstrap['file'])
-    parsed_module_scripts = [_normalize_rel(s, base_url=effective_base) for s in parser.module_scripts]
+    expected_entry_script = _normalize_fs_rel(bootstrap['file'])
+    parsed_module_scripts = [_url_path_to_fs_rel(_normalize_rel(s, base_url=effective_base)) for s in parser.module_scripts]
     if expected_entry_script not in parsed_module_scripts:
         raise ValueError(
             f'index.html is missing required <script type="module" src="..."> for entry {expected_entry_script!r} '
             f'(found module scripts: {parsed_module_scripts!r})'
         )
 
-    parsed_stylesheets = set(_normalize_rel(s, base_url=effective_base) for s in parser.stylesheets)
+    parsed_stylesheet_urls = [_normalize_rel(s, base_url=effective_base) for s in parser.stylesheets]
+    parsed_stylesheets = set(_url_path_to_fs_rel(u) for u in parsed_stylesheet_urls)
     for css_file in bootstrap.get('css', []):
-        norm_css = _normalize_rel(css_file)
+        norm_css = _normalize_fs_rel(css_file)
         if norm_css not in parsed_stylesheets:
             raise ValueError(f'index.html is missing required stylesheet <link rel="stylesheet"> for {norm_css!r}')
 
@@ -698,8 +865,9 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
 
     # B24-28: Traverse all emitted stylesheets (linked from index.html + manifest CSS entries),
     # resolving local @import and url(...) dependencies relative to each CSS file with cycle handling!
+    from urllib.parse import quote as _url_quote
     css_queue: list[str] = sorted(set(parsed_stylesheets) | {
-        _normalize_rel(css_name)
+        _normalize_fs_rel(css_name)
         for entry in manifest.values()
         for css_name in entry.get('css', [])
         if not (extension_mode and is_host_only_typst_asset(css_name))
@@ -711,28 +879,32 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
         if not css_rel or css_rel in visited_css:
             continue
         visited_css.add(css_rel)
-        css_file_path = bundled_file(css_rel)
+        css_file_path = bundled_file(css_rel, is_url=False)
         css_text = css_file_path.read_text(encoding='utf-8')
-        css_base_url = urljoin(_SYNTHETIC_BASE, css_rel)
+        # B27-28: Percent-encode the filesystem path when constructing the CSS base URL so spaces
+        # or literal `%` in stylesheet filenames resolve relative URLs identically to WebKit!
+        css_base_url = urljoin(_SYNTHETIC_BASE, _url_quote(css_rel, safe='/'))
         local_imports, local_urls = _extract_css_local_dependencies(css_text)
         for imp_ref in local_imports:
-            resolved_imp = _normalize_rel(imp_ref, base_url=css_base_url)
-            if not resolved_imp:
+            resolved_imp_url = _normalize_rel(imp_ref, base_url=css_base_url)
+            if not resolved_imp_url:
                 continue
-            if extension_mode and is_host_only_typst_asset(resolved_imp):
-                raise ValueError(f'Retained stylesheet {css_rel!r} imports stripped host-only asset {resolved_imp!r}')
-            bundled_file(resolved_imp)
-            verified_css_deps.append(resolved_imp)
-            if resolved_imp not in visited_css:
-                css_queue.append(resolved_imp)
+            resolved_imp_fs = _url_path_to_fs_rel(resolved_imp_url)
+            if extension_mode and is_host_only_typst_asset(resolved_imp_fs):
+                raise ValueError(f'Retained stylesheet {css_rel!r} imports stripped host-only asset {resolved_imp_fs!r}')
+            bundled_file(resolved_imp_fs, is_url=False)
+            verified_css_deps.append(resolved_imp_fs)
+            if resolved_imp_fs not in visited_css:
+                css_queue.append(resolved_imp_fs)
         for url_ref in local_urls:
             resolved_url = _normalize_rel(url_ref, base_url=css_base_url)
             if not resolved_url:
                 continue
-            if extension_mode and is_host_only_typst_asset(resolved_url):
-                raise ValueError(f'Retained stylesheet {css_rel!r} references stripped host-only asset {resolved_url!r}')
-            bundled_file(resolved_url)
-            verified_css_deps.append(resolved_url)
+            resolved_url_fs = _url_path_to_fs_rel(resolved_url)
+            if extension_mode and is_host_only_typst_asset(resolved_url_fs):
+                raise ValueError(f'Retained stylesheet {css_rel!r} references stripped host-only asset {resolved_url_fs!r}')
+            bundled_file(resolved_url_fs, is_url=False)
+            verified_css_deps.append(resolved_url_fs)
 
     # 3. Verify all upstream dynamic MathJax SVG glyph modules are present in the source inventory,
     # bundled in the Vite manifest as DISTINCT (unaliased) chunks, and REACHABLE from index.html

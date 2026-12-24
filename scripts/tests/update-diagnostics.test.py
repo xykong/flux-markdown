@@ -62,7 +62,78 @@ unknown arbitrary text password=hunter2
         (fake_home / 'Library/Application Support/FluxMarkdown').mkdir(parents=True, exist_ok=True)
         return fake_home, dict(os.environ, HOME=str(fake_home))
 
-    def run_session(self, *, fail_stream=False, hang=False, interrupt=False, waiting=False, flood=False):
+    def _cleanup_session_processes(self, proc: subprocess.Popen, root: Path) -> None:
+        """B27-38: Orderly SIGTERM -> bounded wait -> SIGKILL escalation for the collector session
+        AND any shim process groups launched inside `root` before TemporaryDirectory removes fixtures."""
+        def _shim_pids() -> list[int]:
+            r = subprocess.run(['pgrep', '-f', str(root / 'shim')], capture_output=True, text=True)
+            if r.returncode != 0:
+                return []
+            return [int(tok) for tok in r.stdout.split() if tok.strip().isdigit()]
+
+        if proc.poll() is None:
+            try:
+                os.kill(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            dl = time.monotonic() + 3.0
+            while proc.poll() is None and time.monotonic() < dl:
+                time.sleep(0.05)
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            dl = time.monotonic() + 1.0
+            while proc.poll() is None and time.monotonic() < dl:
+                time.sleep(0.05)
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                os.kill(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        # Also clean up any detached child shim sessions created under this fixture root!
+        for spid in _shim_pids():
+            try:
+                pg = os.getpgid(spid)
+                if pg != os.getpgrp():
+                    os.killpg(pg, signal.SIGTERM)
+                else:
+                    os.kill(spid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
+        dl2 = time.monotonic() + 1.0
+        while _shim_pids() and time.monotonic() < dl2:
+            time.sleep(0.05)
+        for spid in _shim_pids():
+            try:
+                pg = os.getpgid(spid)
+                if pg != os.getpgrp():
+                    os.killpg(pg, signal.SIGKILL)
+                else:
+                    os.kill(spid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
+        for pipe in (proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    def run_session(self, *, fail_stream=False, hang=False, interrupt=False, waiting=False, flood=False, extra_commands=None, session_timeout=18):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             fake_home, iso_env = self._isolated_env(root)
@@ -87,6 +158,8 @@ unknown arbitrary text password=hunter2
             }
             if flood:
                 commands['/usr/bin/log'] = '/usr/bin/yes "private raw flood /Users/secret"'
+            if extra_commands:
+                commands.update(extra_commands)
             for i, (command, body) in enumerate(commands.items()):
                 shim = root / ('shim' + str(i))
                 shim.write_text('#!/bin/bash\n' + body + '\n')
@@ -95,23 +168,26 @@ unknown arbitrary text password=hunter2
             tool = root / 'diagnose.sh'
             tool.write_text(script)
             proc = subprocess.Popen(['bash', str(tool), '--duration', '4', '--app', str(app), '--output', str(root)], env=iso_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-            if interrupt:
-                time.sleep(1.5)
-                os.kill(proc.pid, signal.SIGTERM)
-            stdout, stderr = proc.communicate(timeout=18)
-            self.assertEqual(proc.returncode, 0, stderr.decode())
-            directory = next(root.glob('flux-update-session.*'))
-            self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
-            with zipfile.ZipFile(directory / 'shareable.zip') as z:
-                self.assertFalse(any('/raw/' in name for name in z.namelist()))
-                exported = '\n'.join(z.read(name).decode() for name in z.namelist() if not name.endswith('/'))
-                self.assertNotIn('/Users/secret', exported)
-                self.assertNotIn('Private User', exported)
-                self.assertLess(sum(i.file_size for i in z.infolist()), 2*1024*1024)
-            # The collector owns only children; all must be gone after finalization.
-            descendants = subprocess.run(['pgrep', '-f', str(root / 'shim')], capture_output=True)
-            self.assertNotEqual(descendants.returncode, 0, descendants.stdout)
-            return exported
+            try:
+                if interrupt:
+                    time.sleep(1.5)
+                    os.kill(proc.pid, signal.SIGTERM)
+                stdout, stderr = proc.communicate(timeout=session_timeout)
+                self.assertEqual(proc.returncode, 0, stderr.decode())
+                directory = next(root.glob('flux-update-session.*'))
+                self.assertEqual(directory.stat().st_mode & 0o777, 0o700)
+                with zipfile.ZipFile(directory / 'shareable.zip') as z:
+                    self.assertFalse(any('/raw/' in name for name in z.namelist()))
+                    exported = '\n'.join(z.read(name).decode() for name in z.namelist() if not name.endswith('/'))
+                    self.assertNotIn('/Users/secret', exported)
+                    self.assertNotIn('Private User', exported)
+                    self.assertLess(sum(i.file_size for i in z.infolist()), 2*1024*1024)
+                # The collector owns only children; all must be gone after finalization.
+                descendants = subprocess.run(['pgrep', '-f', str(root / 'shim')], capture_output=True)
+                self.assertNotEqual(descendants.returncode, 0, descendants.stdout)
+                return exported
+            finally:
+                self._cleanup_session_processes(proc, root)
 
     def test_live_job_evidence_and_private_bundle(self):
         out = self.run_session()
@@ -219,6 +295,36 @@ unknown arbitrary text password=hunter2
                 folder = next(root.glob('flux-update-session.*'))
                 with zipfile.ZipFile(folder / 'shareable.zip') as z:
                     self.assertNotIn('shareable/incidents.json', z.namelist(), f'{case} incident store must be rejected')
+
+    def test_b27_38_session_timeout_cleans_up_collector_and_shims_before_fixture_removal(self):
+        # B27-38: Stub final zip packager to stall and shorten session_timeout; verify TimeoutExpired
+        # is raised AND try/finally reaps both the collector session and its looping log shim!
+        tracked_roots = []
+        orig_tempdir = tempfile.TemporaryDirectory
+
+        class RecordingTempDir(orig_tempdir):
+            def __enter__(self):
+                p = super().__enter__()
+                tracked_roots.append(p)
+                return p
+
+        orig_td = tempfile.TemporaryDirectory
+        tempfile.TemporaryDirectory = RecordingTempDir
+        try:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                self.run_session(
+                    extra_commands={'/usr/bin/zip': 'sleep 30'},
+                    session_timeout=2,
+                )
+        finally:
+            tempfile.TemporaryDirectory = orig_td
+        self.assertTrue(tracked_roots, 'expected fixture temp root to be recorded')
+        leftover = subprocess.run(['pgrep', '-f', tracked_roots[-1]], capture_output=True, text=True)
+        self.assertNotEqual(
+            leftover.returncode,
+            0,
+            f'B27-38: Collector or shim processes survived run_session timeout: {leftover.stdout}',
+        )
 
 if __name__ == '__main__':
     unittest.main()

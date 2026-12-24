@@ -119,7 +119,10 @@ run_supervised_stage_rc() {
     fi
 
     local rc=0
-    /usr/bin/perl -e '
+    local safe_stage_name="${stage_name//[^A-Za-z0-9._-]/_}"
+    local extra_pgids_file="$run_dir/.stage-${safe_stage_name}-child-pgids.$$"
+    rm -f "$extra_pgids_file"
+    FLUX_STAGE_CHILD_PGIDS_FILE="$extra_pgids_file" /usr/bin/perl -e '
         use strict;
         use warnings;
         use Cwd qw(abs_path);
@@ -232,6 +235,59 @@ run_supervised_stage_rc() {
             return (kill(0, -$pid) > 0 || $!{EPERM}) ? 1 : 0;
         };
 
+        my $extra_pgid_file = $ENV{FLUX_STAGE_CHILD_PGIDS_FILE} // "";
+        my $read_extra_pgids = sub {
+            my @res;
+            return @res unless length($extra_pgid_file) && -f $extra_pgid_file && !-l $extra_pgid_file;
+            if (open(my $efh, "<", $extra_pgid_file)) {
+                while (my $ln = <$efh>) {
+                    chomp $ln;
+                    next unless $ln =~ /^([1-9][0-9]*)\|(.*)$/;
+                    my ($epg, $elstart) = ($1 + 0, $2);
+                    next if $epg == $pid;
+                    push @res, [$epg, $elstart];
+                }
+                close($efh);
+            }
+            return @res;
+        };
+        my $pgid_alive = sub {
+            my ($pg) = @_;
+            $! = 0;
+            return (kill(0, -$pg) > 0 || $!{EPERM}) ? 1 : 0;
+        };
+        my $extra_groups_alive = sub {
+            for my $rec ($read_extra_pgids->()) {
+                return 1 if $pgid_alive->($rec->[0]);
+            }
+            return 0;
+        };
+        my $quiesce_extra_groups = sub {
+            my @extras = $read_extra_pgids->();
+            return 1 unless @extras;
+            for my $rec (@extras) {
+                my ($epg, $elstart) = @$rec;
+                next unless $pgid_alive->($epg);
+                kill("TERM", -$epg);
+            }
+            my $et_dl = clock_gettime(CLOCK_MONOTONIC) + 0.6;
+            while (clock_gettime(CLOCK_MONOTONIC) < $et_dl) {
+                last unless grep { $pgid_alive->($_->[0]) } @extras;
+                sleep(0.02);
+            }
+            for my $rec (@extras) {
+                my ($epg) = @$rec;
+                next unless $pgid_alive->($epg);
+                kill("KILL", -$epg);
+            }
+            my $ek_dl = clock_gettime(CLOCK_MONOTONIC) + 2.0;
+            while (clock_gettime(CLOCK_MONOTONIC) < $ek_dl) {
+                last unless grep { $pgid_alive->($_->[0]) } @extras;
+                sleep(0.02);
+            }
+            return (grep { $pgid_alive->($_->[0]) } @extras) ? 0 : 1;
+        };
+
         while (!$sig_hit && !$poll_leader->()) {
             if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
                 $timed_out = 1;
@@ -242,21 +298,21 @@ run_supervised_stage_rc() {
         if ($reaped && !$sig_hit && !$timed_out && clock_gettime(CLOCK_MONOTONIC) > $dl) {
             $timed_out = 1;
         }
-        if ($reaped && !$sig_hit && !$timed_out && $group_alive->()) {
+        if ($reaped && !$sig_hit && !$timed_out && ($group_alive->() || $extra_groups_alive->())) {
             my $grace = clock_gettime(CLOCK_MONOTONIC) + 0.05;
-            while ($group_alive->() && clock_gettime(CLOCK_MONOTONIC) < $grace) {
+            while (($group_alive->() || $extra_groups_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $grace) {
                 sleep(0.01);
             }
-            if ($group_alive->()) {
+            if ($group_alive->() || $extra_groups_alive->()) {
                 $forced_cleanup = 1;
             }
         }
-        if ($sig_hit || !$reaped || $group_alive->()) {
+        if ($sig_hit || !$reaped || $group_alive->() || $extra_groups_alive->()) {
             $SIG{INT} = "IGNORE"; $SIG{TERM} = "IGNORE"; $SIG{HUP} = "IGNORE";
             kill("TERM", -$pid);
             kill("TERM", $pid) if !$reaped;
             my $term_dl = clock_gettime(CLOCK_MONOTONIC) + 1.5;
-            while ((!$poll_leader->() || $group_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $term_dl) {
+            while ((!$poll_leader->() || $group_alive->() || $extra_groups_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $term_dl) {
                 sleep(0.02);
             }
             if (!$reaped || $group_alive->()) {
@@ -267,10 +323,14 @@ run_supervised_stage_rc() {
                     sleep(0.02);
                 }
             }
-            if (!$reaped || $group_alive->()) {
+            # B27-35: Always verify and tear down any registered nested child process groups
+            # (e.g. HTTP math probe sessions) even if the outer child had to be SIGKILLed!
+            my $extras_ok = $quiesce_extra_groups->();
+            if (!$reaped || $group_alive->() || !$extras_ok) {
                 exit(125);
             }
         }
+        unlink($extra_pgid_file) if length($extra_pgid_file) && -f $extra_pgid_file && !-l $extra_pgid_file;
         if ($sig_hit) {
             exit(128 + $sig_hit);
         }
@@ -287,7 +347,7 @@ run_supervised_stage_rc() {
             exit(128 + WTERMSIG($status));
         }
         exit(1);
-    ' "$timeout_sec" "$stdout_path" "$stderr_path" /usr/bin/env -i "${env_args[@]}" "$@" || rc=$?
+    ' "$timeout_sec" "$stdout_path" "$stderr_path" /usr/bin/env -i "FLUX_STAGE_CHILD_PGIDS_FILE=$extra_pgids_file" "${env_args[@]}" "$@" || rc=$?
 
     if [ "$rc" -eq 124 ]; then
         _write_incomplete_stage_record "$run_dir" "$stage_name" "timed-out" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"

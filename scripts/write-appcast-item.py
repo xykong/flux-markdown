@@ -266,11 +266,25 @@ def _validate_distinct_digest_output(appcast_path: Path, out_sha_target: Path | 
 
 
 def _snapshot_digest_output(appcast_path: Path, out_sha_target: Path | None):
-    """B25-23: Validate and snapshot the original digest receipt existence, identity, and contents
-    so any concurrent replacement while waiting for or holding the lock is preserved untouched."""
+    """B25-23 & B27-17: Validate and snapshot the original digest receipt existence, identity, and
+    contents (honoring an entry-captured APPCAST_RECEIPT_SNAPSHOT_JSON when bound to the same
+    resolved destination) so any concurrent replacement during preparation or lock wait is preserved."""
     if out_sha_target is None:
         return None
     _validate_distinct_digest_output(appcast_path, out_sha_target)
+    env_snap_raw = os.environ.get('APPCAST_RECEIPT_SNAPSHOT_JSON', '').strip()
+    if env_snap_raw:
+        try:
+            env_snap = json.loads(env_snap_raw)
+            if isinstance(env_snap, dict) and env_snap.get('path_real') == os.path.realpath(str(out_sha_target)):
+                import base64 as _b64
+                return {
+                    'existed': bool(env_snap.get('existed')),
+                    'dev_ino': tuple(env_snap['dev_ino']) if env_snap.get('dev_ino') else None,
+                    'bytes': _b64.b64decode(env_snap.get('bytes_b64') or '') if env_snap.get('existed') else None,
+                }
+        except Exception as exc:
+            raise ValueError(f'Invalid APPCAST_RECEIPT_SNAPSHOT_JSON: {exc}') from exc
     if os.path.lexists(out_sha_target):
         st = os.lstat(out_sha_target)
         raw = out_sha_target.read_bytes()
@@ -640,11 +654,24 @@ def _expand_span_across_real_ws(
     return s, e
 
 
+def _require_single_rss_channel(root: ET.Element, context: str = 'Appcast validation') -> ET.Element:
+    """B27-18: Require an unqualified <rss> root element containing exactly one direct <channel>
+    child so multi-channel feeds can never flatten unrelated items into one retention budget."""
+    if root.tag != 'rss':
+        raise ValueError(f'{context} failed: expected unqualified <rss> root element, got <{root.tag}>')
+    channels = root.findall('./channel')
+    if len(channels) != 1:
+        raise ValueError(
+            f'{context} failed: expected exactly 1 direct <channel> under <rss>, found {len(channels)}'
+        )
+    return channels[0]
+
+
 def _locate_xml_structure_spans(raw_bytes: bytes):
-    """B24-15 & B26-14: Locate exact UTF-8 byte spans of real `./channel/item` children,
+    """B24-15, B26-14 & B27-18: Locate exact UTF-8 byte spans of real `./channel/item` children,
     `./channel/language`, and the real closing `</channel>` tag using `xml.parsers.expat`,
-    capturing exact inherited `xmlns`/`xmlns:*` declarations on `<rss>` and `<channel>` so
-    items using inherited namespaces (e.g. `xmlns:dc`, alternate Sparkle prefixes) parse cleanly!"""
+    enforcing an unqualified `<rss>` root with exactly one direct `<channel>`, and capturing exact
+    inherited `xmlns`/`xmlns:*` declarations on `<rss>` and `<channel>`."""
     import xml.parsers.expat as expat
 
     parser = expat.ParserCreate()
@@ -654,6 +681,7 @@ def _locate_xml_structure_spans(raw_bytes: bytes):
     lang_start: int | None = None
     lang_spans: list[tuple[int, int]] = []
     channel_close_start: int | None = None
+    channel_count = 0
     in_scope_ns: dict[str, str] = {}
 
     def _find_open_tag_close(start_idx: int) -> int:
@@ -689,9 +717,18 @@ def _locate_xml_structure_spans(raw_bytes: bytes):
         raise ValueError(f'Unexpected XML element end boundary at byte offset {end_cb_idx}')
 
     def on_start(name, attrs):
-        nonlocal lang_start
+        nonlocal lang_start, channel_count
         byte_idx = parser.CurrentByteIndex
-        if (stack == [] and name == 'rss') or (stack == ['rss'] and name == 'channel'):
+        if stack == []:
+            if name != 'rss':
+                raise ValueError(f'Invalid appcast root element: expected <rss>, got <{name}>')
+            for k, v in attrs.items():
+                if k == 'xmlns' or k.startswith('xmlns:'):
+                    in_scope_ns[k] = v
+        elif stack == ['rss'] and name == 'channel':
+            channel_count += 1
+            if channel_count > 1:
+                raise ValueError('Ambiguous appcast structure: multiple direct <channel> elements under <rss>')
             for k, v in attrs.items():
                 if k == 'xmlns' or k.startswith('xmlns:'):
                     in_scope_ns[k] = v
@@ -719,6 +756,8 @@ def _locate_xml_structure_spans(raw_bytes: bytes):
     parser.StartElementHandler = on_start
     parser.EndElementHandler = on_end
     parser.Parse(raw_bytes, True)
+    if channel_count != 1:
+        raise ValueError(f'Invalid appcast structure: expected exactly 1 direct <channel> under <rss>, found {channel_count}')
     return item_spans, lang_spans, channel_close_start, in_scope_ns
 
 
@@ -740,7 +779,8 @@ def _find_verified_channel_item_spans(xml_text: str, *, include_ws: bool = False
     prefixes) are preserved byte-for-byte (B10-28, B13-42, B24-15, B26-14)."""
     raw_bytes = xml_text.encode('utf-8')
     root = ET.fromstring(raw_bytes)
-    channel_items = root.findall('./channel/item')
+    channel = _require_single_rss_channel(root, context='Appcast item span lookup')
+    channel_items = channel.findall('item')
     byte_spans, _, _, in_scope_ns = _locate_xml_structure_spans(raw_bytes)
     if len(byte_spans) != len(channel_items):
         raise ValueError(
@@ -787,6 +827,8 @@ def _find_verified_channel_item_spans(xml_text: str, *, include_ws: bool = False
 
 
 def prune_items(xml_text, max_items):
+    # B27-18: Always validate single unqualified <rss>/<channel> structure even when pruning is a no-op!
+    _require_single_rss_channel(ET.fromstring(xml_text.encode('utf-8')), context='Appcast prune')
     if max_items is None or max_items <= 0:
         return xml_text
     spans, identities = _find_verified_channel_item_spans(xml_text, include_ws=True)
@@ -867,66 +909,139 @@ def _normalized_short_version(node: ET.Element) -> str:
 
 
 def _extract_item_blocks(xml_text: str):
-    """B25-20 & B26-14: Extract channel items using already-parsed full-document nodes (preserving
-    all inherited XML namespaces verbatim!) and compare untouched non-item XML verbatim, normalizing
-    ONLY the pure-whitespace item/channel separator seams immediately outside item spans."""
+    """B25-20, B26-14, B27-18 & B27-41: Extract channel items with exact bare spans and structural
+    seam offsets (`lang_end`, `chan_close`) under a single validated `<rss>/<channel>` root."""
     raw_bytes = xml_text.encode('utf-8')
-    doc_items = ET.fromstring(raw_bytes).findall('./channel/item')
+    root = ET.fromstring(raw_bytes)
+    channel = _require_single_rss_channel(root, context='Appcast structure extraction')
+    doc_items = channel.findall('item')
     bare_spans, _ = _find_verified_channel_item_spans(xml_text, include_ws=False)
     items = []
     for (s, e), node in zip(bare_spans, doc_items):
         raw = xml_text[s:e]
-        items.append((_normalized_short_version(node), raw))
-    ws_spans, _ = _find_verified_channel_item_spans(xml_text, include_ws=True)
+        items.append((_normalized_short_version(node), raw, s, e))
     _, lang_byte_spans, channel_close_byte, _ = _locate_xml_structure_spans(raw_bytes)
     lang_end = _bytes_to_char_offset(raw_bytes, lang_byte_spans[0][1]) if len(lang_byte_spans) == 1 else None
     chan_close = _bytes_to_char_offset(raw_bytes, channel_close_byte) if channel_close_byte is not None else None
+    return (lang_end, chan_close), items
 
-    parts = []
-    pos = 0
-    for s, e in ws_spans:
-        parts.append(xml_text[pos:s])
-        pos = e
-    parts.append(xml_text[pos:])
 
-    if len(parts) > 1:
-        cleaned = []
-        for idx, chunk in enumerate(parts):
-            if idx == 0:
-                cleaned.append(chunk.rstrip(' \t\r\n'))
-            elif idx == len(parts) - 1:
-                cleaned.append(chunk.lstrip(' \t\r\n'))
-            else:
-                inner = chunk.strip(' \t\r\n')
-                if inner:
-                    cleaned.append(inner)
-        skeleton = ''.join(cleaned)
-    else:
-        skeleton = parts[0]
-        if lang_end is not None and chan_close is not None and lang_end <= chan_close:
-            between = skeleton[lang_end:chan_close]
-            if between.strip(' \t\r\n') == '':
-                skeleton = skeleton[:lang_end] + skeleton[chan_close:]
-            else:
-                inner = between.strip(' \t\r\n')
-                skeleton = skeleton[:lang_end] + inner + skeleton[chan_close:]
-    if len(parts) > 1 and lang_end is not None:
-        prefix_before_first = parts[0]
-        if lang_end <= len(prefix_before_first):
-            after_lang = prefix_before_first[lang_end:]
-            if after_lang != '' and after_lang.strip(' \t\r\n') != '':
-                trimmed_after = after_lang.lstrip(' \t\r\n')
-                rebuilt_first = prefix_before_first[:lang_end] + trimmed_after.rstrip(' \t\r\n')
-                rest_cleaned = []
-                for idx, chunk in enumerate(parts[1:], start=1):
-                    if idx == len(parts) - 1:
-                        rest_cleaned.append(chunk.lstrip(' \t\r\n'))
-                    else:
-                        inner = chunk.strip(' \t\r\n')
-                        if inner:
-                            rest_cleaned.append(inner)
-                skeleton = ''.join([rebuilt_first] + rest_cleaned)
-    return skeleton, items
+def _slot_segments_match(a_segs: list[str], b_segs: list[str]) -> bool:
+    """B27-41: Compare two anchored gap segment lists in O(N), permitting `[ \\t\\r\\n]` differences
+    strictly at authorized seam boundaries (where target/pruned items, `lang_end`, or `chan_close`
+    split the slot) while verifying all untouched non-item text and interior whitespace verbatim."""
+    ws = (' ', '\t', '\r', '\n')
+    ai, ap = 0, 0
+    bi, bp = 0, 0
+    na, nb = len(a_segs), len(b_segs)
+
+    def _skip_ws_a():
+        nonlocal ai, ap
+        while ai < na and ap < len(a_segs[ai]) and a_segs[ai][ap] in ws:
+            ap += 1
+
+    def _skip_ws_b():
+        nonlocal bi, bp
+        while bi < nb and bp < len(b_segs[bi]) and b_segs[bi][bp] in ws:
+            bp += 1
+
+    while ai < na or bi < nb:
+        a_done = ai >= na
+        b_done = bi >= nb
+        if a_done:
+            _skip_ws_b()
+            if bi < nb and bp >= len(b_segs[bi]):
+                bi += 1
+                bp = 0
+                continue
+            return False
+        if b_done:
+            _skip_ws_a()
+            if ai < na and ap >= len(a_segs[ai]):
+                ai += 1
+                ap = 0
+                continue
+            return False
+        if ap >= len(a_segs[ai]):
+            ai += 1
+            ap = 0
+            _skip_ws_b()
+            continue
+        if bp >= len(b_segs[bi]):
+            bi += 1
+            bp = 0
+            _skip_ws_a()
+            continue
+        if a_segs[ai][ap] != b_segs[bi][bp]:
+            return False
+        ap += 1
+        bp += 1
+    return True
+
+
+def _build_anchored_slot_segments(
+    xml_text: str,
+    items: list[tuple[str, str, int, int]],
+    retained_indices: set[int],
+    lang_end: int | None,
+    chan_close: int | None,
+) -> list[list[str]]:
+    """Partition `xml_text` into `len(retained_indices) + 1` anchored gap slots separated by
+    retained historical items, splitting each slot only at excluded (target/pruned) item spans and
+    at `lang_end` (slot 0) / `chan_close` (final slot) so moving comments or channel metadata
+    across ANY retained item or across `<language>`/`</channel>` is rejected (B27-41)."""
+    ordered_retained = sorted(retained_indices)
+    slot_bounds: list[tuple[int, int]] = []
+    prev_end = 0
+    for idx in ordered_retained:
+        _, _, s, e = items[idx]
+        slot_bounds.append((prev_end, s))
+        prev_end = e
+    slot_bounds.append((prev_end, len(xml_text)))
+
+    excluded_spans = [
+        (s, e) for idx, (_, _, s, e) in enumerate(items) if idx not in retained_indices
+    ]
+    num_slots = len(slot_bounds)
+    ws_chars = ' \t\r\n'
+    slots: list[list[str]] = []
+    for slot_idx, (sl_s, sl_e) in enumerate(slot_bounds):
+        raw_pieces: list[tuple[int, int]] = []
+        cursor = sl_s
+        for es, ee in excluded_spans:
+            if es >= sl_s and ee <= sl_e:
+                raw_pieces.append((cursor, es))
+                cursor = ee
+        raw_pieces.append((cursor, sl_e))
+
+        split_points: list[int] = []
+        if slot_idx == 0 and lang_end is not None and sl_s <= lang_end <= sl_e:
+            split_points.append(lang_end)
+        if slot_idx == num_slots - 1 and chan_close is not None and sl_s <= chan_close <= sl_e:
+            split_points.append(chan_close)
+
+        pieces: list[tuple[int, int]] = []
+        for ps, pe in raw_pieces:
+            sub_cuts = [pt for pt in split_points if ps < pt < pe]
+            c = ps
+            for pt in sorted(set(sub_cuts)):
+                pieces.append((c, pt))
+                c = pt
+            pieces.append((c, pe))
+
+        segs: list[str] = []
+        for pidx, (ps, pe) in enumerate(pieces):
+            chunk = xml_text[ps:pe]
+            is_bof = slot_idx == 0 and pidx == 0 and ps == 0
+            is_eof = slot_idx == num_slots - 1 and pidx == len(pieces) - 1 and pe == len(xml_text)
+            if not is_bof:
+                chunk = chunk.lstrip(ws_chars)
+            if not is_eof:
+                chunk = chunk.rstrip(ws_chars)
+            if chunk:
+                segs.append(chunk)
+        slots.append(segs)
+    return slots
 
 
 def validate_historical_item_build(node: ET.Element, idx: int) -> int | None:
@@ -1111,11 +1226,12 @@ def _validate_managed_target_item(
 
 
 def validate_feed_uniqueness(root: ET.Element, context: str = 'appcast validation') -> None:
-    """B22-30: Enforce feed-wide uniqueness of normalized shortVersionString and strict integer
-    Sparkle build numbers across ALL channel items on identical, replacement, and baseline paths!"""
+    """B22-30 & B27-18: Enforce single `<rss>/<channel>` structure and feed-wide uniqueness of
+    normalized shortVersionString and strict integer Sparkle build numbers across ALL channel items!"""
+    channel = _require_single_rss_channel(root, context=context)
     seen_versions: set[str] = set()
     seen_builds: set[int] = set()
-    for idx, node in enumerate(root.findall('./channel/item'), start=1):
+    for idx, node in enumerate(channel.findall('item'), start=1):
         nv = _normalized_short_version(node)
         if nv:
             if nv in seen_versions:
@@ -1154,13 +1270,15 @@ def verify_baseline_diff(
                 )
         base_text = _read_exact_text(baseline_path)
         curr_text = curr_bytes.decode('utf-8')
-        # B22-30: Always validate feed-wide version/build uniqueness on the parsed current buffer
-        # BEFORE allowing an early return when base_text == curr_text!
+        # B22-30 & B27-18: Always validate single-channel structure AND feed-wide version/build
+        # uniqueness on the parsed current buffer BEFORE allowing an early return!
         curr_root = ET.fromstring(curr_text)
         validate_feed_uniqueness(curr_root, context='Appcast baseline verification')
-        base_skel, base_items = _extract_item_blocks(base_text)
-        curr_skel, curr_items = _extract_item_blocks(curr_text)
-        curr_targets = [raw for ver, raw in curr_items if ver == target_version]
+        base_root = ET.fromstring(base_text)
+        _require_single_rss_channel(base_root, context='Appcast baseline verification')
+        (base_lang_end, base_chan_close), base_items = _extract_item_blocks(base_text)
+        (curr_lang_end, curr_chan_close), curr_items = _extract_item_blocks(curr_text)
+        curr_targets = [raw for ver, raw, _, _ in curr_items if ver == target_version]
         curr_target_nodes = [
             n for n in curr_root.findall('./channel/item')
             if _normalized_short_version(n) == target_version
@@ -1179,14 +1297,14 @@ def verify_baseline_diff(
             )
         if base_text == curr_text:
             return
-        if base_skel != curr_skel:
-            raise ValueError('Unexpected edits outside <item> entries in appcast.xml')
-
-        base_others = [raw for ver, raw in base_items if ver != target_version]
-        curr_others = [raw for ver, raw in curr_items if ver != target_version]
 
         if len(curr_targets) > 1:
             raise ValueError(f'Multiple appcast items found for target version {target_version}')
+
+        base_other_indices = [idx for idx, (ver, _, _, _) in enumerate(base_items) if ver != target_version]
+        curr_other_indices = [idx for idx, (ver, _, _, _) in enumerate(curr_items) if ver != target_version]
+        base_others = [base_items[idx][1] for idx in base_other_indices]
+        curr_others = [curr_items[idx][1] for idx in curr_other_indices]
 
         expected_other_count = len(base_others)
         if max_items and max_items > 0:
@@ -1195,6 +1313,21 @@ def verify_baseline_diff(
 
         if curr_others != base_others[:len(curr_others)] or len(curr_others) not in (len(base_others), expected_other_count):
             raise ValueError('Unexpected edits to unrelated historical items in appcast.xml')
+
+        # B27-41: Compare gap slots anchored to the exact retained historical items so relocating
+        # channel metadata elements or XML comments across items is rejected!
+        retained_base_set = set(base_other_indices[:len(curr_others)])
+        retained_curr_set = set(curr_other_indices)
+        base_slots = _build_anchored_slot_segments(
+            base_text, base_items, retained_base_set, base_lang_end, base_chan_close
+        )
+        curr_slots = _build_anchored_slot_segments(
+            curr_text, curr_items, retained_curr_set, curr_lang_end, curr_chan_close
+        )
+        if len(base_slots) != len(curr_slots) or any(
+            not _slot_segments_match(bs, cs) for bs, cs in zip(base_slots, curr_slots)
+        ):
+            raise ValueError('Unexpected edits or reordered channel metadata/comments outside <item> entries in appcast.xml')
 
 
 def write_item(
@@ -1231,6 +1364,7 @@ def write_item(
         if eol == '\r\n':
             item_clean = item_clean.replace('\r\n', '\n').replace('\n', '\r\n')
         root = ET.fromstring(original)
+        _require_single_rss_channel(root, context='Appcast write')
         _, _, _, orig_ns = _locate_xml_structure_spans(raw_bytes)
         incoming = ET.fromstring(f'<rss {_format_ns_wrapper_attrs(orig_ns)}>{item_clean}</rss>')
         if len(incoming) != 1 or incoming[0].tag != 'item':
@@ -1331,7 +1465,8 @@ def prune_file(
         original = raw_bytes.decode('utf-8')
         _maybe_test_barrier('prune')
         _verify_digest_snapshot_unchanged(path, out_sha_target, receipt_snap)
-        ET.fromstring(original)
+        orig_root = ET.fromstring(original)
+        _require_single_rss_channel(orig_root, context='Appcast prune')
         updated = prune_items(original, max_items)
         final_root = ET.fromstring(updated)
         validate_feed_uniqueness(final_root, context='Appcast prune verification')

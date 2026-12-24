@@ -635,7 +635,7 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
         script_txt = (ROOT / 'scripts/diagnose-update.sh').read_text(encoding='utf-8')
         # Extract the exact AWK block from diagnose-update.sh and run it against a nested job stub!
         start = script_txt.index('/usr/bin/awk -v sample="$sample" -v domain="$domain"')
-        end = script_txt.index("' pids=", start) + 1
+        end = script_txt.index('\' "$raw/sample-$sample-$domain-$job.txt"', start) + 1
         awk_snippet = script_txt[start:end].split("'\n", 1)[1][:-1]
         with tempfile.TemporaryDirectory(prefix='flux-b24-21-') as d:
             tmp = Path(d)
@@ -656,7 +656,8 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
             """), encoding='utf-8')
             r = subprocess.run(
                 ['/usr/bin/awk', '-v', 'sample=1', '-v', 'domain=gui', '-v', 'job=updater',
-                 awk_snippet, f'pids={pids_txt}', str(job_txt)],
+                 awk_snippet, str(job_txt)],
+                env={**os.environ, 'FLUX_AWK_PIDS': str(pids_txt)},
                 capture_output=True, text=True, check=True,
             )
             self.assertIn('state=waiting', r.stdout)

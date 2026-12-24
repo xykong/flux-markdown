@@ -575,21 +575,21 @@ if existing is not None:
     final_local_commit = first_non_null(existing.get("local_tag_commit"), initial_snapshot.get("local_tag_commit"), cur_local_commit)
 
     prior_steps = existing.get("steps") if isinstance(existing.get("steps"), dict) else {}
-    # Never let a later "skipped" turn an unresolved ("pending"/"unknown"/"still-present"/"moved")
-    # or already "deleted" step outcome into "skipped" (B8-02, B11-20, B22-35).
+    # Never let a later "skipped" turn an unresolved ("pending"/"unknown"/"still-present"/"moved"),
+    # unrecognized/unsupported (B27-15), or already "deleted" step outcome into "skipped" (B8-02, B11-20, B22-35).
     prev_gh_st = prior_steps.get("github_release")
-    if gh_st == "skipped" and prev_gh_st in ("deleted", "unknown", "pending", "still-present"):
-        effective_gh_st = prev_gh_st
+    if gh_st == "skipped" and isinstance(prev_gh_st, str) and prev_gh_st != "skipped":
+        effective_gh_st = prev_gh_st if prev_gh_st in ("deleted", "unknown", "pending", "still-present") else "unknown"
     else:
         effective_gh_st = gh_st
     prev_rt_st = prior_steps.get("remote_tag")
-    if rt_st == "skipped" and prev_rt_st in ("deleted", "unknown", "pending", "still-present", "moved"):
-        effective_rt_st = prev_rt_st
+    if rt_st == "skipped" and isinstance(prev_rt_st, str) and prev_rt_st != "skipped":
+        effective_rt_st = prev_rt_st if prev_rt_st in ("deleted", "unknown", "pending", "still-present", "moved") else "unknown"
     else:
         effective_rt_st = rt_st
     prev_lt_st = prior_steps.get("local_tag")
-    if lt_st == "skipped" and prev_lt_st in ("deleted", "unknown", "pending", "still-present", "moved"):
-        effective_lt_st = prev_lt_st
+    if lt_st == "skipped" and isinstance(prev_lt_st, str) and prev_lt_st != "skipped":
+        effective_lt_st = prev_lt_st if prev_lt_st in ("deleted", "unknown", "pending", "still-present", "moved") else "unknown"
     else:
         effective_lt_st = lt_st
     transitions = list(existing.get("transitions") or []) if isinstance(existing.get("transitions"), list) else []
@@ -865,6 +865,16 @@ for cand in candidates:
     gh_step = (steps_obj or {}).get("github_release")
     if gh_step is not None and not isinstance(gh_step, str):
         sys.exit(f"❌ Malformed steps.github_release ({gh_step!r}) in deletion recovery journal {cand}; preserving evidence and aborting.")
+    # B27-15: Validate every persisted step state against allowed values; any unsupported or
+    # whitespace-corrupted string (e.g. `"unknown "`) MUST be treated as unresolved rather than
+    # silently rewritten to `"skipped"`!
+    ALLOWED_GH_STEPS = {"pending", "deleted", "skipped", "unknown", "still-present"}
+    if gh_step is not None and gh_step not in ALLOWED_GH_STEPS:
+        gh_step = "unknown"
+    for tag_step_key in ("remote_tag", "local_tag"):
+        tval = (steps_obj or {}).get(tag_step_key)
+        if tval is not None and not isinstance(tval, str):
+            sys.exit(f"❌ Malformed steps.{tag_step_key} ({tval!r}) in deletion recovery journal {cand}; preserving evidence and aborting.")
     parsed_records.append((cand, data, validated_rid, validated_reconciled, validated_unresolved, gh_step))
 
 reconciled = set()

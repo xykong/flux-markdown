@@ -389,11 +389,12 @@ exit 99
     # ------------------------------------------------------------------
     def test_update_homebrew_cask_preflight_and_commit_flag_order(self):
         script = (ROOT / 'scripts/update-homebrew-cask.sh').read_text(encoding='utf-8')
-        # Verify -m comes BEFORE -- in both interactive commit and guarded --resume-manual continuation
+        # Verify -m comes BEFORE -- in interactive commit and guarded --resume-manual uses isolated GIT_INDEX_FILE commit (B27-19)
         self.assertIn('git commit --only -m "$COMMIT_MSG" -- "${CHANGED_FILES[@]}"', script)
-        self.assertIn('git commit --only -m "$COMMIT_MSG" -- "${UNCOMMITTED_TARGET[@]}"', script)
+        self.assertIn('GIT_INDEX_FILE', script)
         self.assertIn('--resume-manual', script)
         self.assertNotIn('-- "${CHANGED_FILES[@]}" -m', script)
+        self.assertNotIn('-- "${UNCOMMITTED_TARGET[@]}" -m', script)
 
         with tempfile.TemporaryDirectory(prefix='flux-tap-test-') as d:
             tmp = Path(d)
@@ -995,7 +996,7 @@ exit 99
             frozen_dist = tmp_focus / 'dist'
             frozen_dist.mkdir()
             (frozen_dist / 'index.html').write_text('<html></html>', encoding='utf-8')
-            dist_tree = hashlib.sha256(json.dumps({'index.html': hashlib.sha256(b'<html></html>').hexdigest()}, sort_keys=True).encode('utf-8')).hexdigest()
+            dist_tree = hashlib.sha256(json.dumps({'index.html': {'type': 'file', 'sha256': hashlib.sha256(b'<html></html>').hexdigest()}}, sort_keys=True).encode('utf-8')).hexdigest()
             frozen_val = tmp_focus / 'frozen-val'
             frozen_val.mkdir()
             run_dir = tmp_focus / 'run'

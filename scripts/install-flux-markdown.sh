@@ -1807,7 +1807,11 @@ function run(argv) {
     var uid = (typeof j.user_uid === 'string') ? j.user_uid : '';
     var stageDir = (typeof j.stage_dir === 'string' && j.stage_dir.length > 0) ? j.stage_dir : qlWork;
     var stageDirId = (typeof j.stage_dir_id === 'string') ? j.stage_dir_id : '';
-    return [j.target, j.backup, j.backup_id, phase, initState, stagedPath, stagedId, rbSlot, bundleP, reregP, prefsP, elecP, qlWork, qlLedger, uid, stageDir, stageDirId, repairInProg, qlRegIntent, baseCommitSeq, baseCommitEpoch, txId].join('\x1f');
+    // B27-04: Percent-encode every journal field into pure single-line ASCII separated by `|`
+    // so paths containing newlines (`\n`), unit separators (`\x1f`), tabs, or spaces round-trip
+    // losslessly without splitting in Bash `read`!
+    var fields = [j.target, j.backup, j.backup_id, phase, initState, stagedPath, stagedId, rbSlot, bundleP, reregP, prefsP, elecP, qlWork, qlLedger, uid, stageDir, stageDirId, repairInProg, qlRegIntent, baseCommitSeq, baseCommitEpoch, txId];
+    return 'OK|' + fields.map(function(v) { return encodeURIComponent(String(v)); }).join('|');
 }
 JXA_TXN
     )
@@ -1820,7 +1824,9 @@ JXA_TXN
             printf 'Unsupported transaction schema_version %s in %s; preserving record untouched.\n' "${txn_fields#UNSUPPORTED_SCHEMA:}" "$txn_file" >&2
             return 1
             ;;
-        CORRUPT|"")
+        OK\|*)
+            ;;
+        *)
             printf 'Corrupt interrupted-install transaction record %s; inspect and recover manually.\n' "$txn_file" >&2
             return 1
             ;;
@@ -1828,7 +1834,48 @@ JXA_TXN
     local rec_target="" rec_backup="" rec_backup_id="" rec_phase="" rec_init_state="" rec_staged_path="" rec_staged_id="" rec_rb_slot=""
     local rec_bundle_p="false" rec_rereg_p="false" rec_prefs_p="false" rec_elec_p="false" rec_ql_work="" rec_ql_ledger="" rec_uid="" rec_stage_dir="" rec_stage_dir_id=""
     local rec_repair_in_prog="false" rec_ql_reg_intent="unknown" rec_ql_base_seq="" rec_ql_base_epoch="" rec_tx_id=""
-    IFS=$'\x1f' read -r rec_target rec_backup rec_backup_id rec_phase rec_init_state rec_staged_path rec_staged_id rec_rb_slot rec_bundle_p rec_rereg_p rec_prefs_p rec_elec_p rec_ql_work rec_ql_ledger rec_uid rec_stage_dir rec_stage_dir_id rec_repair_in_prog rec_ql_reg_intent rec_ql_base_seq rec_ql_base_epoch rec_tx_id <<< "$txn_fields"
+    local _txn_decoded_ok=false
+    if {
+        IFS= read -r -d '' rec_target &&
+        IFS= read -r -d '' rec_backup &&
+        IFS= read -r -d '' rec_backup_id &&
+        IFS= read -r -d '' rec_phase &&
+        IFS= read -r -d '' rec_init_state &&
+        IFS= read -r -d '' rec_staged_path &&
+        IFS= read -r -d '' rec_staged_id &&
+        IFS= read -r -d '' rec_rb_slot &&
+        IFS= read -r -d '' rec_bundle_p &&
+        IFS= read -r -d '' rec_rereg_p &&
+        IFS= read -r -d '' rec_prefs_p &&
+        IFS= read -r -d '' rec_elec_p &&
+        IFS= read -r -d '' rec_ql_work &&
+        IFS= read -r -d '' rec_ql_ledger &&
+        IFS= read -r -d '' rec_uid &&
+        IFS= read -r -d '' rec_stage_dir &&
+        IFS= read -r -d '' rec_stage_dir_id &&
+        IFS= read -r -d '' rec_repair_in_prog &&
+        IFS= read -r -d '' rec_ql_reg_intent &&
+        IFS= read -r -d '' rec_ql_base_seq &&
+        IFS= read -r -d '' rec_ql_base_epoch &&
+        IFS= read -r -d '' rec_tx_id
+    } < <(/usr/bin/perl -e '
+        use strict; use warnings;
+        my $raw = $ARGV[0];
+        $raw =~ s/^OK\|// or exit 1;
+        my @parts = split(/\|/, $raw, -1);
+        exit 1 unless @parts == 22;
+        binmode(STDOUT);
+        for my $p (@parts) {
+            $p =~ s/%([0-9A-Fa-f]{2})/chr(hex($1))/eg;
+            print $p, "\0";
+        }
+    ' -- "$txn_fields"); then
+        _txn_decoded_ok=true
+    fi
+    if [ "$_txn_decoded_ok" != true ]; then
+        printf 'Corrupt interrupted-install transaction record %s; inspect and recover manually.\n' "$txn_file" >&2
+        return 1
+    fi
     if [ "$rec_target" != "$target" ]; then
         printf 'Interrupted-install transaction target mismatch (%s != %s); inspect manually.\n' "$rec_target" "$target" >&2
         return 1

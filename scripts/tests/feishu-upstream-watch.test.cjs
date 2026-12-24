@@ -432,7 +432,7 @@ test('B5-19: legacy delivered cursor canonicalizes metadata JSON and rejects inv
   assert.equal(resMeta.status, 'up-to-date');
 
   // 2. Malformed metadata schema is rejected and leaves pending intact.
-  const stateBadMeta = { version: 1, metadata: 'old', comments: {}, pending: issue.html_url };
+  const stateBadMeta = { version: 1, metadata: JSON.stringify(['Old', 'open', null, []]), comments: {}, pending: issue.html_url };
   assert.throws(
     () => prepareNextDelivery(stateBadMeta, issue, comments, () => {}, {
       resolvePending: 'delivered',
@@ -1045,4 +1045,90 @@ test('B20-14: explicit initialize_baseline=true with resolve_pending=none on a c
   assert.equal(stored.pending, undefined, 'No deliverable pending state may remain after reset');
   assert.equal(stored.comments[newComment.id], newComment.updated_at, 'New comment must be absorbed into reset baseline');
   assert.match(stored.metadata, /Updated Hosting request/, 'Metadata delta must be absorbed into reset baseline');
+});
+
+test('B27-24: pendingId binds body, actor, and issueTitle so tampering saved pending fails before send, save, or cursor advance', async () => {
+  const baseState = {
+    version: 1,
+    generation: 2,
+    metadata: JSON.stringify([issue.title, issue.state, null, ['hosting-request']]),
+    comments: {},
+  };
+  let savedCount = 0;
+  const prep = prepareNextDelivery(baseState, issue, [comment], () => { savedCount++; });
+  assert.equal(prep.status, 'pending-prepared');
+  assert.ok(baseState.pending && baseState.pending.pendingId);
+  const origId = baseState.pending.pendingId;
+
+  for (const [field, newVal] of [
+    ['body', 'tampered outbound body'],
+    ['actor', 'spoofed-actor'],
+    ['issueTitle', 'Tampered issue title'],
+  ]) {
+    const tampered = structuredClone(baseState);
+    tampered.pending[field] = newVal;
+    assert.notEqual(
+      computePendingTransitionId(tampered.pending),
+      origId,
+      `Changing ${field} must change computePendingTransitionId`
+    );
+
+    let sentCalls = 0;
+    let deliverSaves = 0;
+    await assert.rejects(
+      () => deliverPending(tampered, async () => { sentCalls++; }, () => { deliverSaves++; }),
+      /integrity mismatch/i,
+      `deliverPending must reject tampered ${field} before sending`
+    );
+    assert.equal(sentCalls, 0);
+    assert.equal(deliverSaves, 0);
+    assert.equal(tampered.comments[String(comment.id)], undefined, 'Cursor must not advance on tampered pending');
+
+    let resolveSaves = 0;
+    assert.throws(
+      () => prepareNextDelivery(tampered, issue, [comment], () => { resolveSaves++; }, {
+        allowBaselineInit: false,
+        resolvePending: 'retry',
+        expectedPendingGeneration: String(tampered.generation),
+        expectedPendingId: origId,
+      }),
+      /integrity mismatch/i,
+      `resolve_pending=retry must reject tampered ${field}`
+    );
+    assert.equal(resolveSaves, 0);
+  }
+});
+
+test('B27-42: malformed stored metadata fails closed and semantically identical formatted metadata does not trigger spurious updates', () => {
+  for (const badMeta of ['{', '["only-two","open"]', '["Title",123,null,[]]', '"plain-string"']) {
+    const badState = {
+      version: 1,
+      generation: 3,
+      metadata: badMeta,
+      comments: { '1': comment.updated_at },
+    };
+    let saves = 0;
+    assert.throws(
+      () => prepareNextDelivery(badState, issue, [comment], () => { saves++; }),
+      /Malformed|Invalid/i,
+      `Malformed stored metadata ${JSON.stringify(badMeta)} must fail closed`
+    );
+    assert.equal(saves, 0);
+    assert.equal(badState.pending, undefined);
+  }
+
+  // Semantically identical differently formatted 4-element tuple (extra spacing, unsorted labels) compares equal!
+  const multiLabelIssue = {
+    ...issue,
+    labels: [{ name: 'zeta' }, { name: 'alpha' }],
+  };
+  const formattedState = {
+    version: 1,
+    generation: 3,
+    metadata: '[\n  "Hosting request",\n  "open",\n  null,\n  ["zeta", "alpha"]\n]',
+    comments: {},
+  };
+  const res = prepareNextDelivery(formattedState, multiLabelIssue, [], () => {}, { allowBaselineInit: false });
+  assert.equal(res.status, 'up-to-date');
+  assert.equal(res.hasPending, false);
 });

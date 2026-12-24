@@ -275,6 +275,10 @@ in_prompt_read=0;interrupted_rc=0
 PS_BIN="${FLUX_PS_BIN:-/bin/ps}"
 PGREP_BIN="${FLUX_PGREP_BIN:-/usr/bin/pgrep}"
 mono_now_ms(){
+ if [ -n "${FLUX_DIAG_MONO_NOW_CMD:-}" ]; then
+  "$FLUX_DIAG_MONO_NOW_CMD"
+  return
+ fi
  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e 'print int(clock_gettime(CLOCK_MONOTONIC) * 1000)'
 }
 # B14-15 & B15-25: Bound EVERY ps/pgrep query with ONE CLOCK_MONOTONIC deadline, own process group
@@ -923,6 +927,8 @@ start_supervised_bg(){
    exit 125 if kill(0, -$cpid);
   }
   $write_quiesced->();
+  # B27-27: Never drop a latched interruption signal received while draining descendants!
+  exit(128 + $stop_sig) if $stop_sig;
   exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
  ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "$@" &
 }
@@ -1285,9 +1291,14 @@ if [ "$no_ui" = false ];then
  echo 'In Finder select the revealed test file, press Space ONCE, then return here.'
 fi
 printf 'Observation: %ss. Choose 1 rendered / 2 plain text / 3 blank / 4 error / 5 not checked (Ctrl+C keeps partial evidence).\n' "$duration"
-start=$SECONDS
-while [ $((SECONDS-start)) -lt "$duration" ];do
+# B27-46: Bound observation waiting with CLOCK_MONOTONIC (`mono_now_ms`) instead of wall-clock
+# `$SECONDS`, clamping each iteration's wait by remaining monotonic milliseconds!
+obs_deadline_ms=$(( $(mono_now_ms) + duration * 1000 ))
+while true;do
  [ "$interrupted_rc" = 0 ] || break
+ obs_now_ms=$(mono_now_ms)
+ [ "$obs_now_ms" -lt "$obs_deadline_ms" ] || break
+ obs_rem_ms=$(( obs_deadline_ms - obs_now_ms ))
  if [ -t 0 ];then
   in_prompt_read=1
   read_rc=0
@@ -1299,7 +1310,12 @@ while [ $((SECONDS-start)) -lt "$duration" ];do
    stop_reason=user-finished;break
   fi
  else
-  sleep 1
+  if [ "$obs_rem_ms" -ge 1000 ]; then
+   obs_sleep_sec=1
+  else
+   obs_sleep_sec=$(/usr/bin/awk -v ms="$obs_rem_ms" 'BEGIN { printf "%.3f", ms / 1000.0 }')
+  fi
+  sleep "$obs_sleep_sec"
   [ "$interrupted_rc" = 0 ] || break
  fi
 done

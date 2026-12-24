@@ -445,8 +445,14 @@ scalar() {
     else printf '%s' invalid
     fi
 }
+PLISTBUDDY_BIN="${FLUX_DIAG_PLISTBUDDY_BIN:-/usr/libexec/PlistBuddy}"
+SW_VERS_BIN="${FLUX_DIAG_SW_VERS_BIN:-/usr/bin/sw_vers}"
+UNAME_BIN="${FLUX_DIAG_UNAME_BIN:-/usr/bin/uname}"
+CODESIGN_BIN="${FLUX_DIAG_CODESIGN_BIN:-/usr/bin/codesign}"
+SPCTL_BIN="${FLUX_DIAG_SPCTL_BIN:-/usr/sbin/spctl}"
+
 plist_into() {
-    run_bounded_into "$1" /usr/libexec/PlistBuddy -c "Print :$3" "$2/Contents/Info.plist" || true
+    run_bounded_into "$1" "$PLISTBUDDY_BIN" -c "Print :$3" "$2/Contents/Info.plist" || true
 }
 field() { printf '%s=%s\n' "$1" "$(scalar "$2")"; }
 
@@ -461,9 +467,9 @@ else
     macos_version_val=""
     macos_build_val=""
     arch_val=""
-    run_bounded_into macos_version_val /usr/bin/sw_vers -productVersion || true
-    run_bounded_into macos_build_val /usr/bin/sw_vers -buildVersion || true
-    run_bounded_into arch_val /usr/bin/uname -m || true
+    run_bounded_into macos_version_val "$SW_VERS_BIN" -productVersion || true
+    run_bounded_into macos_build_val "$SW_VERS_BIN" -buildVersion || true
+    run_bounded_into arch_val "$UNAME_BIN" -m || true
     field macos_version "$macos_version_val"
     field macos_build "$macos_build_val"
     field architecture "$arch_val"
@@ -471,7 +477,7 @@ fi
 app_ver_val=""; plist_into app_ver_val "$app_path" CFBundleShortVersionString
 app_bld_val=""; plist_into app_bld_val "$app_path" CFBundleVersion
 app_disp_val=""; plist_into app_disp_val "$app_path" FMDisplayVersion
-app_rank_val=""; run_bounded_into app_rank_val /usr/libexec/PlistBuddy -c 'Print :CFBundleDocumentTypes:0:LSHandlerRank' "$app_path/Contents/Info.plist" || true
+app_rank_val=""; run_bounded_into app_rank_val "$PLISTBUDDY_BIN" -c 'Print :CFBundleDocumentTypes:0:LSHandlerRank' "$app_path/Contents/Info.plist" || true
 field app_version "$app_ver_val"
 field app_build "$app_bld_val"
 field app_display_version "$app_disp_val"
@@ -487,9 +493,9 @@ if [ "$MOCK_MODE" = "1" ]; then
     ext_sig_rc="${FLUX_DIAG_MOCK_EXT_SIG_RC:-1}"
     spctl_rc="${FLUX_DIAG_MOCK_SPCTL_RC:-1}"
 else
-    run_bounded_status /usr/bin/codesign --verify --deep --strict "$app_path"; app_sig_rc=$?
-    run_bounded_status /usr/bin/codesign --verify --strict "$extension_path"; ext_sig_rc=$?
-    run_bounded_status /usr/sbin/spctl --assess --type execute "$app_path"; spctl_rc=$?
+    run_bounded_status "$CODESIGN_BIN" --verify --deep --strict "$app_path"; app_sig_rc=$?
+    run_bounded_status "$CODESIGN_BIN" --verify --strict "$extension_path"; ext_sig_rc=$?
+    run_bounded_status "$SPCTL_BIN" --assess --type execute "$app_path"; spctl_rc=$?
 fi
 
 if [ "$app_sig_rc" -eq 0 ]; then

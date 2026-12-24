@@ -31,12 +31,15 @@ atexit.register(shutil.rmtree, _ISOLATED_QL_LOCK_DIR, True)
 
 
 def clean_git_env(**extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    # B27-37: Strip ALL inherited FLUX_QL_USER_* coordination variables before setting isolated paths!
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'FLUX_QL_USER_'))}
     env['LC_ALL'] = 'C'
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['FLUX_QL_USER_LOCK_FILE'] = str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock')
+    env['FLUX_QL_USER_COMMIT_STATE_FILE'] = str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user-commit.state')
+    env['FLUX_QL_USER_UNRESOLVED_FILE'] = str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user-unresolved.marker')
     env.update(extra)
     return env
 

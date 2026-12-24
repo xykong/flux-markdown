@@ -377,7 +377,14 @@ if handoff_tap_repo is not None:
 if handoff_mf_sha is not None and handoff_mf_sha != "":
     if not (isinstance(handoff_mf_sha, str) and re.fullmatch(r"[0-9a-f]{64}", handoff_mf_sha)):
         sys.exit(f"❌ Invalid manifest_sha256 in {p}")
-    if current_mf_sha and handoff_mf_sha != current_mf_sha:
+    # B27-20: A previously manifest-bound handoff MUST still have its matching live manifest
+    # on disk; missing or advanced manifests MUST abort resume rather than disabling verification!
+    if not current_mf_sha:
+        sys.exit(
+            f"❌ Pending manual handoff {p} is bound to manifest {handoff_mf_sha[:12]} for v{expected_ver}, "
+            f"but no matching v{expected_ver} release manifest exists on disk; refusing unverified resume."
+        )
+    if handoff_mf_sha != current_mf_sha:
         sys.exit(
             f"❌ Pending manual handoff manifest_sha256 ({handoff_mf_sha[:12]}) disagrees with current "
             f"manifest ({current_mf_sha[:12]}); refusing stale handoff resume."
@@ -422,8 +429,13 @@ PY_READ_PENDING
         echo "❌ Cask files changed after manual handoff (expected tap=$RENDERED_TAP_SHA256 official=$RENDERED_OFFICIAL_SHA256, got tap=$CUR_TAP_SHA official=$CUR_OFF_SHA); refusing guarded commit/push." >&2
         exit 1
     fi
-    # B23-22: Reconcile BOTH rendered cask checksums (and handoff dmg_sha256) against any current
-    # same-version manifest (or FLUX_EXPECTED_DMG_SHA256) BEFORE committing or pushing!
+    # B23-22 & B27-20: Reconcile BOTH rendered cask checksums (and handoff dmg_sha256) against any
+    # current same-version manifest (or FLUX_EXPECTED_DMG_SHA256) BEFORE committing or pushing;
+    # manifest-bound handoffs REQUIRE a verified manifest DMG digest!
+    if [ -n "$HANDOFF_MANIFEST_SHA256" ] && [ -z "${MANIFEST_BOUND_DMG_SHA:-}" ]; then
+        echo "❌ Manifest-bound manual handoff for v$VERSION lacks a verified manifest DMG SHA-256; refusing resume." >&2
+        exit 1
+    fi
     RESUME_EXPECTED_DMG_SHA="${MANIFEST_BOUND_DMG_SHA:-${FLUX_EXPECTED_DMG_SHA256:-}}"
     if [ -n "$RESUME_EXPECTED_DMG_SHA" ]; then
         if [ -n "$HANDOFF_DMG_SHA256" ] && [ "$HANDOFF_DMG_SHA256" != "$RESUME_EXPECTED_DMG_SHA" ]; then
@@ -580,71 +592,128 @@ PY_EXTRA_DIRTY
         printf '%s\n' "$EXTRA_DIRTY" >&2
         exit 1
     fi
-    # B23-23, B25-18, B26-18: Verify BOTH stage-0 git index entry (mode, stage uniqueness, AND blob)
-    # AND live working-tree file mode against the pinned handoff BASE modes BEFORE `git add` so
-    # neither index-only nor worktree-only executable-bit changes can EVER be committed or pushed!
-    python3 - "$TAP_DIR" "$CASK_REL" "$RENDERED_TAP_SHA256" "$EXPECTED_TAP_TREE_MODE" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" "$EXPECTED_OFF_TREE_MODE" <<'PY_CHECK_INDEX'
-import hashlib, os, stat, subprocess, sys
-tap_dir, c_rel, c_sha, c_mode, o_rel, o_sha, o_mode = sys.argv[1:8]
-for rel, rendered_sha, expected_mode in ((c_rel, c_sha, c_mode), (o_rel, o_sha, o_mode)):
-    full_p = os.path.join(tap_dir, rel)
-    wt_st = os.lstat(full_p)
-    if stat.S_ISLNK(wt_st.st_mode) or not stat.S_ISREG(wt_st.st_mode):
-        sys.exit(f"❌ Refusing guarded resume: working-tree path {rel} is not a regular file.")
-    wt_mode = "100755" if (wt_st.st_mode & 0o111) else "100644"
-    if wt_mode != expected_mode:
-        sys.exit(
-            f"❌ Refusing guarded resume: working-tree file mode for {rel} ({wt_mode}) differs from "
-            f"pinned base mode ({expected_mode}); refusing commit/push."
-        )
-    tree_lines = [l for l in subprocess.check_output(["git", "-C", tap_dir, "ls-tree", "HEAD", "--", rel], text=True).splitlines() if l.strip()]
-    if len(tree_lines) != 1:
-        sys.exit(f"❌ Refusing guarded resume: unexpected HEAD tree entry for {rel}: {tree_lines!r}")
-    head_mode = tree_lines[0].split("\t", 1)[0].split()[0]
-    if head_mode != expected_mode:
-        sys.exit(
-            f"❌ Refusing guarded resume: local HEAD tree mode for {rel} ({head_mode}) differs from "
-            f"pinned base mode ({expected_mode}); refusing push."
-        )
-    stage_lines = [l for l in subprocess.check_output(["git", "-C", tap_dir, "ls-files", "--stage", "--", rel], text=True).splitlines() if l.strip()]
-    if len(stage_lines) != 1:
-        sys.exit(f"❌ Refusing guarded resume: unmerged or unexpected git index state for {rel}: {stage_lines!r}")
-    idx_meta = stage_lines[0].split("\t", 1)[0].split()
-    if len(idx_meta) < 3 or idx_meta[2] != "0":
-        sys.exit(f"❌ Refusing guarded resume: non-stage-0 git index entry for {rel}: {stage_lines[0]!r}")
-    idx_mode = idx_meta[0]
-    if idx_mode != expected_mode:
-        sys.exit(
-            f"❌ Refusing guarded resume: staged index mode for {rel} ({idx_mode}) differs from "
-            f"pinned base mode ({expected_mode}); preserving index-only mode edit untouched."
-        )
-    head_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f"HEAD:{rel}"])
-    idx_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f":0:{rel}"])
-    head_sha = hashlib.sha256(head_bytes).hexdigest()
-    idx_sha = hashlib.sha256(idx_bytes).hexdigest()
-    if idx_sha != head_sha and idx_sha != rendered_sha:
-        sys.exit(
-            f"❌ Refusing guarded resume: staged index blob for {rel} ({idx_sha[:12]}) differs from "
-            f"both HEAD ({head_sha[:12]}) and rendered bytes ({rendered_sha[:12]}); preserving staged edit untouched."
-        )
-PY_CHECK_INDEX
-    UNCOMMITTED_TARGET=()
-    for f in "$CASK_REL" "$OFFICIAL_REL"; do
-        if ! git diff --quiet -- "$f" || ! git diff --cached --quiet -- "$f"; then
-            UNCOMMITTED_TARGET+=("$f")
-        fi
-    done
-    if [ "${#UNCOMMITTED_TARGET[@]}" -gt 0 ]; then
-        if [ "$CUR_HEAD_OID" != "$EXPECTED_BASE_OID" ]; then
-            echo "❌ Local homebrew-tap HEAD ($CUR_HEAD_OID) moved past expected manual-handoff base ($EXPECTED_BASE_OID); refusing to mix intervening commits." >&2
-            exit 1
-        fi
-        git add -- "${UNCOMMITTED_TARGET[@]}"
-        git commit --only -m "$COMMIT_MSG" -- "${UNCOMMITTED_TARGET[@]}"
-        COMMITTED_TAP_OID=$(git rev-parse --verify HEAD)
-    else
-        COMMITTED_TAP_OID="$CUR_HEAD_OID"
-    fi
+    # B23-23, B25-18, B26-18 & B27-19: AFTER git fetch, re-verify working-tree bytes + modes +
+    # HEAD + stage-0 index entries for BOTH casks, and commit the exact verified blobs through an
+    # isolated GIT_INDEX_FILE (guarding HEAD and index with CAS) so edits made during `git fetch`
+    # can NEVER be committed or alter local HEAD/index!
+    COMMITTED_TAP_OID=$(python3 - "$TAP_DIR" "$EXPECTED_BASE_OID" "$CUR_HEAD_OID" "$COMMIT_MSG" "$CASK_REL" "$RENDERED_TAP_SHA256" "$EXPECTED_TAP_TREE_MODE" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" "$EXPECTED_OFF_TREE_MODE" <<'PY_CHECK_AND_COMMIT_TAP'
+import hashlib, os, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+tap_dir, exp_base_oid, cur_head_oid, commit_msg, c_rel, c_sha, c_mode, o_rel, o_sha, o_mode = sys.argv[1:11]
+targets = [(c_rel, c_sha, c_mode), (o_rel, o_sha, o_mode)]
+
+def git_out(*args: str) -> str:
+    return subprocess.check_output(["git", "-C", tap_dir, *args], text=True)
+
+def verify_all_targets():
+    captured = {}
+    for rel, rendered_sha, expected_mode in targets:
+        full_p = Path(tap_dir) / rel
+        wt_st = os.lstat(full_p)
+        if stat.S_ISLNK(wt_st.st_mode) or not stat.S_ISREG(wt_st.st_mode):
+            sys.exit(f"❌ Refusing guarded resume: working-tree path {rel} is not a regular file.")
+        wt_mode = "100755" if (wt_st.st_mode & 0o111) else "100644"
+        if wt_mode != expected_mode:
+            sys.exit(
+                f"❌ Refusing guarded resume: working-tree file mode for {rel} ({wt_mode}) differs from "
+                f"pinned base mode ({expected_mode}); refusing commit/push."
+            )
+        wt_bytes = full_p.read_bytes()
+        wt_sha = hashlib.sha256(wt_bytes).hexdigest()
+        if wt_sha != rendered_sha:
+            sys.exit(
+                f"❌ Refusing guarded resume: working-tree bytes for {rel} changed during fetch "
+                f"({wt_sha[:12]} != rendered {rendered_sha[:12]}); leaving HEAD and index untouched."
+            )
+        tree_lines = [l for l in git_out("ls-tree", "HEAD", "--", rel).splitlines() if l.strip()]
+        if len(tree_lines) != 1:
+            sys.exit(f"❌ Refusing guarded resume: unexpected HEAD tree entry for {rel}: {tree_lines!r}")
+        head_mode = tree_lines[0].split("\t", 1)[0].split()[0]
+        if head_mode != expected_mode:
+            sys.exit(
+                f"❌ Refusing guarded resume: local HEAD tree mode for {rel} ({head_mode}) differs from "
+                f"pinned base mode ({expected_mode}); refusing push."
+            )
+        stage_lines = [l for l in git_out("ls-files", "--stage", "--", rel).splitlines() if l.strip()]
+        if len(stage_lines) != 1:
+            sys.exit(f"❌ Refusing guarded resume: unmerged or unexpected git index state for {rel}: {stage_lines!r}")
+        idx_meta = stage_lines[0].split("\t", 1)[0].split()
+        if len(idx_meta) < 3 or idx_meta[2] != "0":
+            sys.exit(f"❌ Refusing guarded resume: non-stage-0 git index entry for {rel}: {stage_lines[0]!r}")
+        idx_mode, idx_oid = idx_meta[0], idx_meta[1]
+        if idx_mode != expected_mode:
+            sys.exit(
+                f"❌ Refusing guarded resume: staged index mode for {rel} ({idx_mode}) differs from "
+                f"pinned base mode ({expected_mode}); preserving index-only mode edit untouched."
+            )
+        head_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f"HEAD:{rel}"])
+        idx_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f":0:{rel}"])
+        head_sha = hashlib.sha256(head_bytes).hexdigest()
+        idx_sha = hashlib.sha256(idx_bytes).hexdigest()
+        if idx_sha != head_sha and idx_sha != rendered_sha:
+            sys.exit(
+                f"❌ Refusing guarded resume: staged index blob for {rel} ({idx_sha[:12]}) differs from "
+                f"both HEAD ({head_sha[:12]}) and rendered bytes ({rendered_sha[:12]}); preserving staged edit untouched."
+            )
+        needs_commit = (wt_sha != head_sha) or (idx_sha != head_sha)
+        captured[rel] = (wt_bytes, expected_mode, idx_mode, idx_oid, needs_commit)
+    return captured
+
+cap = verify_all_targets()
+to_commit = [rel for rel, info in cap.items() if info[4]]
+if not to_commit:
+    print(cur_head_oid)
+    raise SystemExit(0)
+
+if cur_head_oid != exp_base_oid:
+    sys.exit(f"❌ Local homebrew-tap HEAD ({cur_head_oid}) moved past expected manual-handoff base ({exp_base_oid}); refusing to mix intervening commits.")
+
+git_dir = Path(git_out("rev-parse", "--git-dir").strip())
+if not git_dir.is_absolute():
+    git_dir = (Path(tap_dir) / git_dir).resolve()
+tfd, tmp_idx = tempfile.mkstemp(prefix="flux-hb-idx-", dir=str(git_dir))
+os.close(tfd)
+blob_oids = {}
+try:
+    os.unlink(tmp_idx)
+    iso_env = os.environ.copy()
+    iso_env["GIT_INDEX_FILE"] = tmp_idx
+    subprocess.run(["git", "-C", tap_dir, "read-tree", cur_head_oid], env=iso_env, check=True)
+    for rel in to_commit:
+        wt_bytes, expected_mode, _, _, _ = cap[rel]
+        b_oid = subprocess.check_output(["git", "-C", tap_dir, "hash-object", "-w", "--stdin"], input=wt_bytes).decode("utf-8").strip()
+        blob_oids[rel] = (expected_mode, b_oid)
+        subprocess.run(["git", "-C", tap_dir, "update-index", "--cacheinfo", f"{expected_mode},{b_oid},{rel}"], env=iso_env, check=True)
+    tree_oid = subprocess.check_output(["git", "-C", tap_dir, "write-tree"], env=iso_env, text=True).strip()
+    new_commit = subprocess.check_output(
+        ["git", "-C", tap_dir, "commit-tree", tree_oid, "-p", cur_head_oid, "-m", commit_msg],
+        env=iso_env, text=True,
+    ).strip()
+    # Re-verify worktree bytes + stage-0 entries immediately before advancing HEAD!
+    recheck = verify_all_targets()
+    for rel in to_commit:
+        if recheck[rel][2:4] != cap[rel][2:4]:
+            sys.exit(f"❌ Concurrent staged index edit detected on {rel} right before commit; leaving HEAD and index untouched.")
+    subprocess.run(["git", "-C", tap_dir, "update-ref", "-m", f"commit: {commit_msg}", "HEAD", new_commit, cur_head_oid], check=True)
+finally:
+    try:
+        os.unlink(tmp_idx)
+    except OSError:
+        pass
+
+for rel in to_commit:
+    expected_mode, b_oid = blob_oids[rel]
+    orig_idx_mode, orig_idx_oid = cap[rel][2], cap[rel][3]
+    post_lines = [l for l in git_out("ls-files", "--stage", "--", rel).splitlines() if l.strip()]
+    if len(post_lines) == 1:
+        pm = post_lines[0].split("\t", 1)[0].split()
+        if len(pm) >= 3 and pm[2] == "0" and pm[0] == orig_idx_mode and pm[1] == orig_idx_oid:
+            subprocess.run(["git", "-C", tap_dir, "update-index", "--cacheinfo", f"{expected_mode},{b_oid},{rel}"], check=True)
+            subprocess.run(["git", "-C", tap_dir, "update-index", "--refresh", "--", rel], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(new_commit)
+PY_CHECK_AND_COMMIT_TAP
+    )
     COMMITTED_TAP_SHA=$(git show "${COMMITTED_TAP_OID}:$CASK_REL" | shasum -a 256 | awk '{print $1}')
     COMMITTED_OFF_SHA=$(git show "${COMMITTED_TAP_OID}:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
     COMMITTED_TAP_MODE=$(git ls-tree "${COMMITTED_TAP_OID}" -- "$CASK_REL" | awk '{print $1}')

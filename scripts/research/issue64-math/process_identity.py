@@ -35,6 +35,38 @@ def split_physical_lines(trace: str, *, allow_partial_trailing: bool = False) ->
     return [line[:-1] if line.endswith('\r') else line for line in parts]
 
 
+def extract_memphase_lines(trace: str, *, allow_partial_trailing: bool = False) -> list[str]:
+    """B27-50: Share strict physical LF framing and exact emitted phase prefix (`JS: MEMPHASE ` or
+    bare line-start `MEMPHASE `) between monitor-memory.py and profile-footprint.py so arbitrary
+    diagnostics mentioning `MEMPHASE ` mid-line or partial trailing writes are ignored."""
+    out: list[str] = []
+    for line in split_physical_lines(trace, allow_partial_trailing=allow_partial_trailing):
+        if line.startswith('JS: MEMPHASE ') or line.startswith('MEMPHASE '):
+            out.append(line)
+    return out
+
+
+def extract_memphase_records(trace: str, *, allow_partial_trailing: bool = False) -> list[tuple[str, object, str]]:
+    """Parse strictly framed, exact-prefix MEMPHASE lines into `(phase_name, parsed_json, raw_json)`."""
+    import json as _json
+    records: list[tuple[str, object, str]] = []
+    for line in extract_memphase_lines(trace, allow_partial_trailing=allow_partial_trailing):
+        rest = line[len('JS: MEMPHASE '):] if line.startswith('JS: MEMPHASE ') else line[len('MEMPHASE '):]
+        parts = rest.strip().split(' ', 1)
+        if not parts or not parts[0]:
+            continue
+        phase_name = parts[0]
+        raw_payload = parts[1] if len(parts) > 1 else ''
+        payload = None
+        if raw_payload:
+            try:
+                payload = _json.loads(raw_payload.strip())
+            except ValueError:
+                payload = None
+        records.append((phase_name, payload, raw_payload))
+    return records
+
+
 def web_content_pid(trace: str, *, allow_partial_trailing: bool = False) -> int | None:
     values = set()
     for line in split_physical_lines(trace, allow_partial_trailing=allow_partial_trailing):

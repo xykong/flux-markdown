@@ -345,6 +345,7 @@ if mp_exists:
 
 # 2. Authoritative hdiutil info -plist inspection (runs EVEN when mount_point is absent/unmounted!).
 plist_valid = False
+saw_uninterpretable = False
 if info_rc == 0 and info_text.strip().startswith("<?xml"):
     try:
         parsed = plistlib.loads(info_text.encode("utf-8"))
@@ -352,6 +353,8 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
             plist_valid = True
             for image in parsed["images"]:
                 if not isinstance(image, dict):
+                    # B27-11: Non-dict inventory element cannot exclude our target!
+                    saw_uninterpretable = True
                     continue
                 raw_entities = image.get("system-entities")
                 ent_img = str(image.get("image-path") or "").strip()
@@ -368,8 +371,17 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
                         # cannot prove detachment — classify as unknown and retain snapshot!
                         print("unknown")
                         raise SystemExit(0)
+                    # B27-11: Entry lacking usable system-entities AND not explicitly excluded by
+                    # another image-path cannot prove detachment for a known target!
+                    if not img_explicit_conflict:
+                        saw_uninterpretable = True
                     continue
                 ents = [e for e in raw_entities if isinstance(e, dict)]
+                if len(ents) != len(raw_entities):
+                    if not img_explicit_conflict:
+                        saw_uninterpretable = True
+                if not ents and not img_explicit_conflict:
+                    saw_uninterpretable = True
                 matched_usable_entity = False
                 for ent in ents:
                     ent_mp = ent.get("mount-point")
@@ -406,7 +418,10 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
     except Exception:
         plist_valid = False
 
-if plist_valid:
+if plist_valid and saw_uninterpretable and (img_raw or cap_dev or mp_raw):
+    # B27-11: Incomplete or uninterpretable image entries cannot conclusively exclude our target!
+    print("unknown")
+elif plist_valid:
     print("not-attached" if mp_exists else "absent")
 elif info_rc != 0:
     print("unknown")

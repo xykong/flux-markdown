@@ -109,12 +109,14 @@ if [ "$REQUIRE_PACKAGED_KEY" = "1" ] && [ "${SPARKLE_SKIP_KEY_VERIFY:-0}" = "1" 
     exit 1
 fi
 
-# B21-13 & B22-27: Resolve ALL effective inputs (including implicit default Sources/Markdown/Info.plist!)
-# and reject APPCAST_DIGEST_OUT aliasing ANY input or existing unrelated non-empty file BEFORE touching anything!
+# B21-13, B22-27 & B27-17: Resolve ALL effective inputs (including implicit default Sources/Markdown/Info.plist!),
+# reject APPCAST_DIGEST_OUT aliasing ANY input or unrelated non-empty file, AND snapshot the original
+# receipt identity/bytes at entry so even the identical-item fast path uses checked receipt publication!
 SOURCE_INFO_PLIST="$PROJECT_ROOT/Sources/Markdown/Info.plist"
+APPCAST_RECEIPT_SNAPSHOT_JSON=""
 if [ -n "$OUTPUT_SHA256_FILE" ]; then
-    python3 - "$OUTPUT_SHA256_FILE" "$APPCAST_FILE" "${APPCAST_FILE}.lock" "$DMG_FILE" "${CHANGELOG_FILE_OVERRIDE:-}" "${PACKAGED_INFO_PLIST_OVERRIDE:-}" "$SOURCE_INFO_PLIST" "$PROJECT_ROOT/CHANGELOG.md" "$PROJECT_ROOT/.version" <<'PY_CHECK_OUT_ALIAS'
-import os, re, sys
+    APPCAST_RECEIPT_SNAPSHOT_JSON=$(python3 - "$OUTPUT_SHA256_FILE" "$APPCAST_FILE" "${APPCAST_FILE}.lock" "$DMG_FILE" "${CHANGELOG_FILE_OVERRIDE:-}" "${PACKAGED_INFO_PLIST_OVERRIDE:-}" "$SOURCE_INFO_PLIST" "$PROJECT_ROOT/CHANGELOG.md" "$PROJECT_ROOT/.version" <<'PY_CHECK_OUT_ALIAS'
+import base64, json, os, re, sys
 from pathlib import Path
 
 out_raw = sys.argv[1]
@@ -140,11 +142,22 @@ appcast_p = Path(sys.argv[2])
 hidden_lock = os.path.realpath(str(appcast_p.parent / f".{appcast_p.name}.lock"))
 if out_real == hidden_lock:
     sys.exit(f"❌ Refusing to write appcast digest to {out_raw!r}: path aliases appcast lock ({hidden_lock!r}).")
+snap = {"path_real": out_real, "existed": False, "dev_ino": None, "bytes_b64": ""}
 if out_p.is_file():
+    st = os.lstat(out_p)
     existing_raw = out_p.read_bytes()
     if existing_raw and not re.fullmatch(rb'[0-9a-f]{64}\r?\n?', existing_raw):
         sys.exit(f"❌ Refusing to overwrite existing unrelated non-empty file {out_raw!r} as APPCAST_DIGEST_OUT.")
+    snap = {
+        "path_real": out_real,
+        "existed": True,
+        "dev_ino": [st.st_dev, st.st_ino],
+        "bytes_b64": base64.b64encode(existing_raw).decode("ascii"),
+    }
+print(json.dumps(snap, sort_keys=True))
 PY_CHECK_OUT_ALIAS
+    )
+    export APPCAST_RECEIPT_SNAPSHOT_JSON
 fi
 
 TMP_WORK=""
@@ -399,13 +412,20 @@ CHANGELOG_HTML=$(node "$SCRIPT_DIR/render-release-notes.cjs" "$CHANGELOG_INPUT" 
 # B19-12, B20-02, B22-29, B22-30: Read appcast.xml ONCE into raw_bytes under the shared appcast lock,
 # hash AND parse ET.fromstring(raw_bytes) from that EXACT SAME buffer, enforce feed-wide version/build
 # uniqueness across ALL items (even on identical shortcut!), and recheck live bytes before writing digest!
-EXISTING_STATE=$(python3 - "$APPCAST_FILE" "$FULL_VERSION" "$BUILD_NUMBER" "$DOWNLOAD_URL" "$RELEASE_URL" "$FILE_SIZE" "$ED_SIGNATURE" "$CHANGELOG_HTML" "$ALLOW_BACKFILL" "$OUTPUT_SHA256_FILE" "${APPCAST_FORCE_REPLACE:-0}" <<'PY'
-import atexit, email.utils, fcntl, hashlib, os, re, sys, tempfile, xml.etree.ElementTree as ET
+EXISTING_STATE=$(python3 - "$APPCAST_FILE" "$FULL_VERSION" "$BUILD_NUMBER" "$DOWNLOAD_URL" "$RELEASE_URL" "$FILE_SIZE" "$ED_SIGNATURE" "$CHANGELOG_HTML" "$ALLOW_BACKFILL" "$OUTPUT_SHA256_FILE" "${APPCAST_FORCE_REPLACE:-0}" "$SCRIPT_DIR/write-appcast-item.py" <<'PY'
+import atexit, email.utils, fcntl, hashlib, importlib.util, json, os, re, sys, tempfile, xml.etree.ElementTree as ET
 from pathlib import Path
 
 path, version, build, url, release_url, length, sig, expected_html, allow_backfill = sys.argv[1:10]
 out_sha_file = sys.argv[10] if len(sys.argv) > 10 else ""
 force_replace = sys.argv[11] if len(sys.argv) > 11 else "0"
+wai_path = sys.argv[12] if len(sys.argv) > 12 and sys.argv[12] else str(Path(__file__).resolve().parent / "write-appcast-item.py") if "__file__" in globals() else "scripts/write-appcast-item.py"
+
+_wai = None
+if Path(wai_path).is_file():
+    _wai_spec = importlib.util.spec_from_file_location("_write_appcast_item", wai_path)
+    _wai = importlib.util.module_from_spec(_wai_spec)
+    _wai_spec.loader.exec_module(_wai)
 
 _appcast_p = Path(path)
 _lock_path = _appcast_p.parent / f'.{_appcast_p.name}.lock'
@@ -426,6 +446,14 @@ RFC2822_ENGLISH_RE = re.compile(
     r'^(Mon|Tue|Wed|Thu|Fri|Sat|Sun), \d{2} (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{4} \d{2}:\d{2}:\d{2} [+-]\d{4}$'
 )
 root = ET.fromstring(raw_bytes)
+try:
+    if _wai is not None:
+        _wai._require_single_rss_channel(root, context='Appcast inspection')
+        _wai._locate_xml_structure_spans(raw_bytes)
+    elif root.tag != 'rss' or len(root.findall('./channel')) != 1:
+        raise ValueError(f'Appcast inspection failed: expected unqualified <rss> with 1 direct <channel>')
+except ValueError as exc:
+    sys.exit(f"❌ {exc}")
 items = root.findall('./channel/item')
 
 build_int = int(build)
@@ -585,30 +613,27 @@ if (
     and norm_desc == norm_expected
 ):
     if force_replace != "1" and out_sha_file:
-        # B21-13, B22-27, B22-29: Reject digest output aliasing feed/lock/unrelated non-empty file,
-        # AND re-verify live appcast bytes still equal raw_bytes BEFORE publishing the digest!
-        feed_real = os.path.realpath(str(_appcast_p))
-        lock_real = os.path.realpath(str(_appcast_p.parent / f'.{_appcast_p.name}.lock'))
-        dest_real = os.path.realpath(out_sha_file)
-        if dest_real == feed_real or dest_real == lock_real:
-            sys.exit(f"❌ Refusing --output-sha256-file / APPCAST_DIGEST_OUT aliasing {dest_real}")
+        # B21-13, B22-27, B22-29 & B27-17: Reuse the EXACT checked receipt publisher from
+        # write-appcast-item.py against the entry-captured receipt snapshot so a competing file
+        # created or replaced during DMG/notes preparation is NEVER overwritten!
+        import base64 as _b64
+        _snap_raw = os.environ.get("APPCAST_RECEIPT_SNAPSHOT_JSON", "").strip()
+        if _snap_raw:
+            _sd = json.loads(_snap_raw)
+            _snap = {
+                "existed": bool(_sd.get("existed")),
+                "dev_ino": tuple(_sd["dev_ino"]) if _sd.get("dev_ino") else None,
+                "bytes": _b64.b64decode(_sd.get("bytes_b64") or ""),
+            }
+        else:
+            _snap = _wai._snapshot_digest_output(_appcast_p, Path(out_sha_file))
         if _appcast_p.read_bytes() != raw_bytes:
             sys.exit("❌ Concurrent external replacement of appcast.xml detected before recording identical digest; refusing stale verdict.")
-        dest = Path(out_sha_file)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(prefix=f'.{dest.name}.', suffix='.tmp', dir=str(dest.parent))
         try:
-            with os.fdopen(fd, 'wb') as fh:
-                fh.write((initial_sha + "\n").encode('utf-8'))
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp_name, dest)
-        except BaseException:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+            _wai._verify_digest_snapshot_unchanged(_appcast_p, Path(out_sha_file), _snap)
+            _wai._atomic_publish_checked_digest(Path(out_sha_file), initial_sha, _snap)
+        except Exception as _pub_exc:
+            sys.exit(f"❌ {_pub_exc}")
     print(f"identical {initial_sha}")
 else:
     print(f"conflict {initial_sha}")

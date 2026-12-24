@@ -169,21 +169,55 @@ payload_text=json.dumps(payload,sort_keys=True)
 },sort_keys=True,indent=2)+'\n',encoding='utf-8')
 PY
 npm run --prefix web-renderer build > "$ISSUE64_RUN/build.log" 2>&1
-# B15-30: Freeze a private immutable snapshot of web-renderer/dist ONCE after build and pass THAT
-# frozen tree to EVERY probe, asset-closure check, fault test, and test-renderer-webkit.sh!
+# B15-30 & B27-31: Reject any symlink or non-regular entry in web-renderer/dist via lstat BEFORE
+# freezing, copy with symlinks=True (zero following), record entry types + digests in frozen-dist-pin,
+# and verify source inventory == frozen copy inventory!
 FROZEN_DIST="$ISSUE64_RUN/frozen-dist"
 python3 - "$FROZEN_DIST" "$ISSUE64_RUN/frozen-dist-pin.json" <<'PY_FREEZE_DIST'
 from pathlib import Path
-import hashlib, json, shutil, sys
+import hashlib, json, os, shutil, stat, sys
+
 dst, pin_path = Path(sys.argv[1]), Path(sys.argv[2])
-shutil.copytree(Path('web-renderer/dist'), dst)
-files = {}
-for p in sorted(dst.rglob('*')):
-    if p.is_file():
-        files[str(p.relative_to(dst))] = hashlib.sha256(p.read_bytes()).hexdigest()
+src = Path('web-renderer/dist')
+
+def build_strict_inventory(root: Path, label: str) -> dict[str, dict[str, str]]:
+    try:
+        root_st = os.lstat(root)
+    except OSError as exc:
+        raise SystemExit(f'{label} not accessible ({root}): {exc}')
+    if not stat.S_ISDIR(root_st.st_mode):
+        raise SystemExit(f'{label} must be a real directory, not a symlink or file: {root}')
+    inv: dict[str, dict[str, str]] = {}
+    for cur_dir, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dirnames.sort()
+        filenames.sort()
+        cur_p = Path(cur_dir)
+        for dname in dirnames:
+            dp = cur_p / dname
+            st = os.lstat(dp)
+            rel = dp.relative_to(root).as_posix()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise SystemExit(f'Refusing symlink or non-directory entry in {label}: {rel}')
+            inv[rel] = {'type': 'dir'}
+        for fname in filenames:
+            fp = cur_p / fname
+            st = os.lstat(fp)
+            rel = fp.relative_to(root).as_posix()
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise SystemExit(f'Refusing symlink or non-regular file in {label}: {rel}')
+            inv[rel] = {'type': 'file', 'sha256': hashlib.sha256(fp.read_bytes()).hexdigest()}
+    return inv
+
+src_inv = build_strict_inventory(src, 'web-renderer/dist')
+shutil.copytree(src, dst, symlinks=True)
+dst_inv = build_strict_inventory(dst, 'frozen-dist')
+if dst_inv != src_inv:
+    raise SystemExit('Frozen renderer dist inventory diverged from source web-renderer/dist; refusing mixed snapshot.')
+if 'index.html' not in dst_inv or dst_inv['index.html'].get('type') != 'file':
+    raise SystemExit('Frozen renderer dist is missing regular file index.html')
 pin = {
-    'bundleIndexSha256': files['index.html'],
-    'treeDigest': hashlib.sha256(json.dumps(files, sort_keys=True).encode('utf-8')).hexdigest(),
+    'bundleIndexSha256': dst_inv['index.html']['sha256'],
+    'treeDigest': hashlib.sha256(json.dumps(dst_inv, sort_keys=True).encode('utf-8')).hexdigest(),
 }
 Path(pin_path).write_text(json.dumps(pin, sort_keys=True, indent=2) + '\n', encoding='utf-8')
 PY_FREEZE_DIST
@@ -250,20 +284,44 @@ run_supervised_stage "layout-matrix-verification" 45 "$ISSUE64_RUN/layout-matrix
 verify_frozen_validation_tree "asset-closure"
 run_supervised_stage "asset-closure-static" 45 "$ISSUE64_RUN/asset-closure.json" "$ISSUE64_RUN/asset-closure-static.err" "$ISSUE64_RUN" -- python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" --renderer-dir "$FROZEN_VALIDATION_DIR/web-renderer" "$FROZEN_DIST"
 run_supervised_stage "asset-closure-runtime" 75 "$ISSUE64_RUN/asset-runtime.json" "$ISSUE64_RUN/asset-runtime.log" "$ISSUE64_RUN" -- "$ISSUE64_RUN/probe" 'flux-renderer://bundle/index.html' "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.js" "$ISSUE64_RUN/asset-closure.json" 60
-python3 - "$ISSUE64_RUN" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" "$FROZEN_VALIDATION_DIR/web-renderer" <<'PY'
+# B27-32 & B27-33: Separate fault-fixture construction from negative static execution, invoke
+# asset-closure.py under run_supervised_stage_rc with a bounded deadline, require exact exit code 1,
+# AND require stderr to identify the exact deleted `double-struck-*` relative path!
+python3 - "$ISSUE64_RUN" "$FROZEN_DIST" <<'PY_PREP_FAULT'
 from pathlib import Path
-import json, shutil, subprocess, sys
-out=Path(sys.argv[1]);frozen_dist=Path(sys.argv[2]);closure_script=sys.argv[3];frozen_renderer=sys.argv[4];fault=out/'missing-glyph-bundle'
-shutil.copytree(frozen_dist,fault)
-modules=json.loads((out/'asset-closure.json').read_text())['modules']
-missing=next(name for name in modules if Path(name).name.startswith('double-struck-'))
-(fault/missing).unlink()
-(out/'missing-glyph-path.txt').write_text(missing, encoding='utf-8')
-result=subprocess.run([sys.executable,closure_script,'--renderer-dir',frozen_renderer,str(fault)],capture_output=True,text=True)
-if not (result.returncode and 'Missing or escaping bundled resource' in result.stderr):
-    raise SystemExit('Missing glyph escaped static verification')
-(out/'asset-fault-static.log').write_text(result.stderr)
-PY
+import json, shutil, sys
+out = Path(sys.argv[1])
+frozen_dist = Path(sys.argv[2])
+fault = out / 'missing-glyph-bundle'
+shutil.copytree(frozen_dist, fault, symlinks=True)
+modules = json.loads((out / 'asset-closure.json').read_text(encoding='utf-8'))['modules']
+missing = next(name for name in modules if Path(name).name.startswith('double-struck-'))
+(fault / missing).unlink()
+(out / 'missing-glyph-path.txt').write_text(missing, encoding='utf-8')
+PY_PREP_FAULT
+STATIC_FAULT_RC=0
+run_supervised_stage_rc "asset-fault-static" 45 "$ISSUE64_RUN/asset-fault-static.out" "$ISSUE64_RUN/asset-fault-static.log" "$ISSUE64_RUN" -- python3 "$FROZEN_VALIDATION_DIR/scripts/issue64/asset-closure.py" --renderer-dir "$FROZEN_VALIDATION_DIR/web-renderer" "$ISSUE64_RUN/missing-glyph-bundle" || STATIC_FAULT_RC=$?
+python3 - "$ISSUE64_RUN" "$STATIC_FAULT_RC" <<'PY_VERIFY_STATIC_FAULT'
+from pathlib import Path
+import sys
+out = Path(sys.argv[1])
+rc = int(sys.argv[2])
+if rc == 0:
+    raise SystemExit('Missing glyph escaped static verification (exited 0)')
+if rc != 1:
+    raise SystemExit(
+        f'Static missing-glyph verification exited with unexpected code {rc} '
+        '(expected 1; timeouts=124, unresolved=125, and crashes/signals are rejected)'
+    )
+expected_missing = (out / 'missing-glyph-path.txt').read_text(encoding='utf-8').strip()
+stderr_text = (out / 'asset-fault-static.log').read_text(encoding='utf-8', errors='replace')
+expected_needle = f'Missing or escaping bundled resource: {expected_missing}'
+if expected_needle not in stderr_text:
+    raise SystemExit(
+        f'Static missing-glyph failure did not identify the removed resource {expected_missing!r} '
+        f'(expected {expected_needle!r}):\n{stderr_text}'
+    )
+PY_VERIFY_STATIC_FAULT
 # B15-31 & B23-38: Require exact script-exception exit code 1 (NOT timeout exit 2/124/125!) AND
 # exact structured module path match against the deleted `double-struck-*` relative path!
 FAULT_RC=0
@@ -394,18 +452,33 @@ fi
 verify_frozen_validation_tree "completion"
 python3 - "$ISSUE64_RUN" "$ISSUE64_NATIVE_STATUS" "$ISSUE64_NATIVE_RC" "$FROZEN_DIST" "$FROZEN_VALIDATION_DIR" <<'PYNATIVE'
 from pathlib import Path
-import hashlib,json,subprocess,sys
+import hashlib,json,os,stat,subprocess,sys
 out=Path(sys.argv[1]);p=out/'report.json';report=json.loads(p.read_text());status=sys.argv[2];native_rc=int(sys.argv[3]);frozen_dist=Path(sys.argv[4]);frozen_val=Path(sys.argv[5])
-# B15-30 & B22-49: Verify checkout revision, working-tree status, source hashes, frozen validation
-# tree hashes, and frozen dist tree did NOT drift between entry and final suite completion!
+# B15-30, B22-49 & B27-31: Verify checkout revision, working-tree status, source hashes, frozen
+# validation tree hashes, and frozen dist strict entry-type inventory did NOT drift!
 start_pin=json.loads((out/'start-pin.json').read_text(encoding='utf-8'))
 dist_pin=json.loads((out/'frozen-dist-pin.json').read_text(encoding='utf-8'))
 end_commit=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
 end_status_sha=hashlib.sha256(subprocess.check_output(['git','status','--porcelain','-z'])).hexdigest()
 end_src_hashes={n:hashlib.sha256(Path(n).read_bytes()).hexdigest() for n in start_pin['validationSourceHashes']}
 end_frozen_hashes={n:hashlib.sha256((frozen_val/n).read_bytes()).hexdigest() for n in start_pin['validationSourceHashes']}
-end_dist_files={str(fp.relative_to(frozen_dist)):hashlib.sha256(fp.read_bytes()).hexdigest() for fp in sorted(frozen_dist.rglob('*')) if fp.is_file()}
-end_dist_tree=hashlib.sha256(json.dumps(end_dist_files,sort_keys=True).encode('utf-8')).hexdigest()
+end_dist_inv={}
+for cur_dir, dirnames, filenames in os.walk(frozen_dist, topdown=True, followlinks=False):
+    dirnames.sort(); filenames.sort()
+    cur_p = Path(cur_dir)
+    for dname in dirnames:
+        dp = cur_p / dname
+        st = os.lstat(dp)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f'Frozen renderer dist gained symlink/non-dir entry mid-run: {dp.relative_to(frozen_dist).as_posix()}')
+        end_dist_inv[dp.relative_to(frozen_dist).as_posix()] = {'type': 'dir'}
+    for fname in filenames:
+        fp = cur_p / fname
+        st = os.lstat(fp)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f'Frozen renderer dist gained symlink/non-regular file mid-run: {fp.relative_to(frozen_dist).as_posix()}')
+        end_dist_inv[fp.relative_to(frozen_dist).as_posix()] = {'type': 'file', 'sha256': hashlib.sha256(fp.read_bytes()).hexdigest()}
+end_dist_tree=hashlib.sha256(json.dumps(end_dist_inv,sort_keys=True).encode('utf-8')).hexdigest()
 if end_commit != start_pin['startCommit']:
     raise SystemExit(f"Checkout HEAD switched mid-run ({start_pin['startCommit']} -> {end_commit}); refusing mixed-revision report.")
 if end_status_sha != start_pin['startStatusSha256']:

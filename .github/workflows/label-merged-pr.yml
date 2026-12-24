@@ -565,18 +565,79 @@ jobs:
                     continue;
                   }
                 }
-                // Strip CommonMark emphasis/strikethrough delimiters (`*`, `**`, `***`, `~~`, and
-                // non-intraword `_`/`__`) so formatting like `Does **not** fix #42`, `**Fixes** #44`,
-                // or `Fixes **#43**` evaluates on visible prose tokens (B8-18).
-                if (ch === '*' || ch === '_' || ch === '~') {
+                // B27-25: Exclude matched GFM strikethrough spans (`~~...~~` or `~...~`) from
+                // actionable prose so withdrawn references like `~~Fixes #27~~ Actually fixes #28.`
+                // do not enter the release queue, while preserving unmatched literal tildes!
+                if (ch === '~') {
+                  let end = i;
+                  while (end < n && paragraph[end] === '~') end++;
+                  const runLen = end - i;
+                  const next = end < n ? paragraph[end] : '';
+                  if ((runLen === 1 || runLen === 2) && next !== '' && !/\s/.test(next)) {
+                    let scan = end;
+                    let closeEnd = -1;
+                    while (scan < n) {
+                      if (paragraph[scan] === '\\' && scan + 1 < n) {
+                        scan += 2;
+                        continue;
+                      }
+                      if (paragraph[scan] === '`') {
+                        let ticks = 0;
+                        while (scan + ticks < n && paragraph[scan + ticks] === '`') ticks++;
+                        let cs = scan + ticks;
+                        let matchedCode = false;
+                        while (cs < n) {
+                          if (paragraph[cs] === '`') {
+                            let cticks = 0;
+                            while (cs + cticks < n && paragraph[cs + cticks] === '`') cticks++;
+                            if (cticks === ticks) {
+                              scan = cs + cticks;
+                              matchedCode = true;
+                              break;
+                            }
+                            cs += cticks;
+                          } else {
+                            cs++;
+                          }
+                        }
+                        if (!matchedCode) scan += ticks;
+                        continue;
+                      }
+                      if (paragraph[scan] === '~') {
+                        let cEnd = scan;
+                        while (cEnd < n && paragraph[cEnd] === '~') cEnd++;
+                        const cLen = cEnd - scan;
+                        const beforeClose = scan > end ? paragraph[scan - 1] : '';
+                        if (cLen === runLen && beforeClose !== '' && !/\s/.test(beforeClose)) {
+                          closeEnd = cEnd;
+                          break;
+                        }
+                        scan = cEnd;
+                        continue;
+                      }
+                      scan++;
+                    }
+                    if (closeEnd !== -1) {
+                      out += ' ';
+                      i = closeEnd;
+                      continue;
+                    }
+                  }
+                  out += paragraph.slice(i, end);
+                  i = end;
+                  continue;
+                }
+                // Strip CommonMark emphasis delimiters (`*`, `**`, `***`, and non-intraword `_`/`__`)
+                // so formatting like `Does **not** fix #42`, `**Fixes** #44`, or `Fixes **#43**`
+                // evaluates on visible prose tokens (B8-18).
+                if (ch === '*' || ch === '_') {
                   let end = i;
                   while (end < n && paragraph[end] === ch) end++;
-                  const runLen = end - i;
                   const prev = i > 0 ? paragraph[i - 1] : '';
                   const next = end < n ? paragraph[end] : '';
                   const touchesVisible = (prev !== '' && !/\s/.test(prev)) || (next !== '' && !/\s/.test(next));
                   const isIntrawordUnderscore = ch === '_' && /[A-Za-z0-9]/.test(prev) && /[A-Za-z0-9]/.test(next);
-                  if (touchesVisible && ((ch === '*') || (ch === '~' && runLen >= 2) || (ch === '_' && !isIntrawordUnderscore))) {
+                  if (touchesVisible && ((ch === '*') || (ch === '_' && !isIntrawordUnderscore))) {
                     i = end;
                     continue;
                   }

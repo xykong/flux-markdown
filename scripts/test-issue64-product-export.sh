@@ -409,7 +409,10 @@ if [ "$ISSUE64_INVALID_EXIT" -ne 1 ]; then
     fi
     exit 1
 fi
-test ! -e "$ISSUE64_EXPORT/invalid.pdf"
+if [ -e "$ISSUE64_EXPORT/invalid.pdf" ] || [ -L "$ISSUE64_EXPORT/invalid.pdf" ]; then
+    printf 'Invalid formula export left an entry (file or symlink) at %s\n' "$ISSUE64_EXPORT/invalid.pdf" >&2
+    exit 1
+fi
 
 ISSUE64_INVALID_REASON=$(python3 - "$ISSUE64_EXPORT/invalid.log" <<'PY'
 from pathlib import Path
@@ -552,7 +555,9 @@ for prov_path in provenance_candidates:
         provenance_conflict = True
         continue
     import urllib.parse
-    encoded_name = urllib.parse.quote(prov_path.name, safe='A-Za-z0-9._-')
+    # B27-48: Python's RFC 3986 urllib.parse.quote leaves `~` unencoded even when omitted from
+    # `safe=`; encode `~` explicitly as `%7E` so producer and review-packet regexes agree!
+    encoded_name = urllib.parse.quote(prov_path.name, safe='A-Za-z0-9._-').replace('~', '%7E')
     if not encoded_name or not re.fullmatch(r'(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})+', encoded_name):
         provenance_conflict = True
         continue
@@ -600,6 +605,13 @@ def validate_inspector_structure(struct: object, expected_pdf_sha: str, label: s
             f'{label} internalLinks[0] failed destinationVerified contract (got {link.get("destinationVerified")!r})'
         )
     return struct
+
+# B27-36: Re-verify right before final report construction that NO file or symlink (including a
+# dangling symlink or recovery-created file) exists at invalid.pdf!
+if os.path.lexists(out / 'invalid.pdf'):
+    raise SystemExit(
+        f'Refusing to publish passing PDF export report: unexpected entry exists at {out / "invalid.pdf"}'
+    )
 
 valid_pdf_sha = digest(out / 'valid.pdf')
 recovery_pdf_sha = digest(out / 'recovery.pdf')

@@ -103,9 +103,27 @@ mf_sha = hashlib.sha256(orig_mf_bytes).hexdigest()
 mf = json.loads(orig_mf_bytes.decode("utf-8"))
 if not isinstance(mf, dict) or mf.get("version") != ver:
     sys.exit(f"❌ Release manifest {mf_path} does not match v{ver}.")
-sha_map = mf.get("sha256") or {}
-dmg_key = mf.get("dmg_path") or next((k for k in sha_map if k.endswith(".dmg")), "")
-manifest_dmg_sha = sha_map.get(dmg_key, "")
+sha_map = mf.get("sha256")
+if not isinstance(sha_map, dict):
+    sys.exit(f"❌ Release manifest {mf_path} is missing a valid sha256 map.")
+# B27-21: Require a unique, valid 64-hex DMG digest bound in the manifest and compare it
+# unconditionally against BOTH the Homebrew receipt and both remote casks!
+explicit_dmg_path = mf.get("dmg_path")
+if explicit_dmg_path is not None:
+    if not isinstance(explicit_dmg_path, str) or not explicit_dmg_path.strip():
+        sys.exit(f"❌ Release manifest {mf_path} has invalid dmg_path ({explicit_dmg_path!r}).")
+    dmg_key = explicit_dmg_path
+else:
+    dmg_keys = [k for k in sha_map if isinstance(k, str) and k.endswith(".dmg")]
+    if len(dmg_keys) != 1:
+        sys.exit(f"❌ Release manifest {mf_path} has ambiguous or missing DMG sha256 entries ({dmg_keys!r}).")
+    dmg_key = dmg_keys[0]
+manifest_dmg_sha = sha_map.get(dmg_key)
+if not (isinstance(manifest_dmg_sha, str) and re.fullmatch(r"[0-9a-f]{64}", manifest_dmg_sha)):
+    sys.exit(
+        f"❌ Release manifest {mf_path} lacks a valid 64-hex DMG sha256 for {dmg_key!r} "
+        f"(got {manifest_dmg_sha!r}); refusing Homebrew checkpoint finalization."
+    )
 
 receipt_path = art_dir / f"homebrew-verified-v{ver}.json"
 if not receipt_path.is_file() or receipt_path.is_symlink():
@@ -122,8 +140,9 @@ if receipt.get("canonical_origin_verified") is not True or receipt.get("local_te
 rec_mf_sha = receipt.get("manifest_sha256")
 if not (isinstance(rec_mf_sha, str) and re.fullmatch(r"[0-9a-f]{64}", rec_mf_sha)) or rec_mf_sha != mf_sha:
     sys.exit(f"❌ Homebrew completion receipt manifest_sha256 ({rec_mf_sha!r}) disagrees with {mf_path} ({mf_sha}).")
-if manifest_dmg_sha and receipt.get("dmg_sha256") != manifest_dmg_sha:
-    sys.exit(f"❌ Homebrew completion receipt dmg_sha256 ({receipt.get('dmg_sha256')}) disagrees with manifest ({manifest_dmg_sha}).")
+rec_dmg_sha = receipt.get("dmg_sha256")
+if not (isinstance(rec_dmg_sha, str) and re.fullmatch(r"[0-9a-f]{64}", rec_dmg_sha)) or rec_dmg_sha != manifest_dmg_sha:
+    sys.exit(f"❌ Homebrew completion receipt dmg_sha256 ({rec_dmg_sha!r}) disagrees with manifest ({manifest_dmg_sha}).")
 for field, pat in (
     ("remote_master_oid", r"[0-9a-f]{40}"),
     ("rendered_tap_sha256", r"[0-9a-f]{64}"),
@@ -605,15 +624,65 @@ if [ -n "$UNSTAGED_NON_APPCAST" ]; then
     exit 1
 fi
 
-# B19-11: Reject staged-only appcast.xml edits (where index differs from BOTH HEAD and working copy)
-# BEFORE generate-appcast.sh or staging can ever overwrite them, and pin the preflight index digest!
-PREFLIGHT_INDEX_APPCAST_SHA=$(git show :appcast.xml 2>/dev/null | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
-PREFLIGHT_HEAD_APPCAST_SHA=$(git show HEAD:appcast.xml 2>/dev/null | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
-PREFLIGHT_WORK_APPCAST_SHA=$(python3 -c 'import hashlib, pathlib, sys; print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' appcast.xml)
-if [ "$PREFLIGHT_INDEX_APPCAST_SHA" != "$PREFLIGHT_HEAD_APPCAST_SHA" ] && [ "$PREFLIGHT_INDEX_APPCAST_SHA" != "$PREFLIGHT_WORK_APPCAST_SHA" ]; then
-    echo "❌ Refusing publication: staged index contents of appcast.xml differ from both HEAD and working tree; preserve or resolve your staged appcast.xml changes first." >&2
-    exit 1
-fi
+# B19-11 & B27-16: Pin and validate HEAD, stage-0 index, and working-tree type/mode/blob of
+# appcast.xml BEFORE generate-appcast.sh so a staged mode-only edit (`--chmod=+x`) or worktree
+# mode edit can NEVER be silently consumed or published!
+PREFLIGHT_APPCAST_META=$(python3 - <<'PY_PREFLIGHT_APPCAST'
+import hashlib, os, shlex, stat, subprocess, sys
+from pathlib import Path
+
+def git_out(*args: str) -> str:
+    return subprocess.check_output(['git', *args], text=True)
+
+head_lines = [l for l in git_out('ls-tree', 'HEAD', '--', 'appcast.xml').splitlines() if l.strip()]
+if len(head_lines) != 1:
+    sys.exit(f'❌ Refusing publication: unexpected HEAD tree entry for appcast.xml: {head_lines!r}')
+head_parts = head_lines[0].split('\t', 1)[0].split()
+head_mode, head_type, head_oid = head_parts[0], head_parts[1], head_parts[2]
+if head_type != 'blob' or head_mode != '100644':
+    sys.exit(f'❌ Refusing publication: unexpected HEAD type/mode for appcast.xml ({head_type} {head_mode}); expected blob 100644.')
+
+stage_lines = [l for l in git_out('ls-files', '--stage', '--', 'appcast.xml').splitlines() if l.strip()]
+if len(stage_lines) != 1:
+    sys.exit(f'❌ Refusing publication: unmerged or unexpected git index state for appcast.xml: {stage_lines!r}')
+idx_parts = stage_lines[0].split('\t', 1)[0].split()
+if len(idx_parts) < 3 or idx_parts[2] != '0':
+    sys.exit(f'❌ Refusing publication: non-stage-0 git index entry for appcast.xml: {stage_lines[0]!r}')
+idx_mode, idx_oid = idx_parts[0], idx_parts[1]
+if idx_mode != head_mode:
+    sys.exit(
+        f'❌ Refusing publication: staged index mode of appcast.xml ({idx_mode}) differs from HEAD mode ({head_mode}); '
+        'preserving staged mode edit untouched.'
+    )
+
+p = Path('appcast.xml')
+st = os.lstat(p)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    sys.exit('❌ Refusing publication: working-tree appcast.xml is not a regular file.')
+wt_mode = '100755' if (st.st_mode & 0o111) else '100644'
+if wt_mode != head_mode:
+    sys.exit(
+        f'❌ Refusing publication: working-tree mode of appcast.xml ({wt_mode}) differs from HEAD mode ({head_mode}); '
+        'preserving working-tree mode edit untouched.'
+    )
+
+idx_sha = hashlib.sha256(subprocess.check_output(['git', 'show', ':0:appcast.xml'])).hexdigest()
+head_sha = hashlib.sha256(subprocess.check_output(['git', 'show', 'HEAD:appcast.xml'])).hexdigest()
+work_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+if idx_sha != head_sha and idx_sha != work_sha:
+    sys.exit(
+        '❌ Refusing publication: staged index contents of appcast.xml differ from both HEAD and working tree; '
+        'preserve or resolve your staged appcast.xml changes first.'
+    )
+print(f'PREFLIGHT_INDEX_APPCAST_SHA={shlex.quote(idx_sha)}')
+print(f'PREFLIGHT_HEAD_APPCAST_SHA={shlex.quote(head_sha)}')
+print(f'PREFLIGHT_WORK_APPCAST_SHA={shlex.quote(work_sha)}')
+print(f'PREFLIGHT_HEAD_APPCAST_MODE={shlex.quote(head_mode)}')
+print(f'PREFLIGHT_INDEX_APPCAST_MODE={shlex.quote(idx_mode)}')
+print(f'PREFLIGHT_INDEX_APPCAST_OID={shlex.quote(idx_oid)}')
+PY_PREFLIGHT_APPCAST
+)
+eval "$PREFLIGHT_APPCAST_META"
 
 # B18-07: Validate EVERY individual commit in base..tip for --feed-only recovery using linear
 # ancestry + NUL-delimited per-commit diff-tree so canceling local commits (e.g. add+revert README)
@@ -1396,25 +1465,93 @@ python3 "$SCRIPT_DIR/write-appcast-item.py" \
     --expected-build "$EXPECTED_BUILD_NUM" \
     --expected-link "$EXPECTED_RELEASE_LINK" \
     appcast.xml "$NEW_FULL_VERSION"
-# Commit only appcast.xml whether modified in worktree or already staged, rechecking pinned index
-# right before staging so a concurrent staged-only appcast edit is NEVER overwritten (B19-11).
+# B19-11 & B27-16: Commit ONLY the verified appcast.xml bytes with pinned regular mode via an
+# isolated GIT_INDEX_FILE, checking HEAD/stage-0/worktree modes + blobs BEFORE moving HEAD and
+# reconciling the real index ONLY if its stage-0 (mode, oid) still matches preflight!
 if ! git diff --quiet -- appcast.xml || ! git diff --cached --quiet -- appcast.xml; then
-    CUR_INDEX_APPCAST_SHA=$(git show :appcast.xml 2>/dev/null | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
-    if [ "$CUR_INDEX_APPCAST_SHA" != "$PREFLIGHT_INDEX_APPCAST_SHA" ] && [ "$CUR_INDEX_APPCAST_SHA" != "$FROZEN_APPCAST_SHA256" ]; then
-        echo "❌ Refusing publication: staged index contents of appcast.xml changed mid-publication; preserving staged blob." >&2
-        exit 1
-    fi
-    git add -- appcast.xml
-    STAGED_APPCAST_SHA256=$(git show :appcast.xml | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
-    if [ "$STAGED_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
-        echo "❌ Staged appcast.xml blob differs from frozen preflight digest; refusing commit." >&2
-        exit 1
-    fi
-    git commit --only -m "chore(sparkle): update appcast.xml for $TAG" -- appcast.xml
+    python3 - "$FROZEN_APPCAST_SHA256" "$PREFLIGHT_HEAD_APPCAST_MODE" "$PREFLIGHT_INDEX_APPCAST_SHA" "$PREFLIGHT_INDEX_APPCAST_MODE" "$PREFLIGHT_INDEX_APPCAST_OID" "chore(sparkle): update appcast.xml for $TAG" <<'PY_COMMIT_APPCAST'
+import hashlib, os, stat, subprocess, sys, tempfile
+from pathlib import Path
+
+frozen_sha, expected_mode, preflight_idx_sha, preflight_idx_mode, preflight_idx_oid, commit_msg = sys.argv[1:7]
+
+def git_out(*args: str) -> str:
+    return subprocess.check_output(['git', *args], text=True)
+
+p = Path('appcast.xml')
+st = os.lstat(p)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    sys.exit('❌ Refusing publication: appcast.xml is no longer a regular file.')
+wt_mode = '100755' if (st.st_mode & 0o111) else '100644'
+if wt_mode != expected_mode:
+    sys.exit(f'❌ Refusing publication: working-tree mode of appcast.xml changed to {wt_mode} (expected {expected_mode}).')
+work_bytes = p.read_bytes()
+if hashlib.sha256(work_bytes).hexdigest() != frozen_sha:
+    sys.exit('❌ Refusing publication: working-tree appcast.xml bytes diverged from frozen preflight digest.')
+
+stage_lines = [l for l in git_out('ls-files', '--stage', '--', 'appcast.xml').splitlines() if l.strip()]
+if len(stage_lines) != 1:
+    sys.exit(f'❌ Refusing publication: unexpected git index state for appcast.xml: {stage_lines!r}')
+idx_parts = stage_lines[0].split('\t', 1)[0].split()
+if len(idx_parts) < 3 or idx_parts[2] != '0':
+    sys.exit(f'❌ Refusing publication: non-stage-0 index entry for appcast.xml: {stage_lines[0]!r}')
+cur_idx_mode, cur_idx_oid = idx_parts[0], idx_parts[1]
+if cur_idx_mode != expected_mode:
+    sys.exit(
+        f'❌ Refusing publication: staged index mode of appcast.xml changed to {cur_idx_mode} (expected {expected_mode}); '
+        'preserving staged mode edit untouched.'
+    )
+cur_idx_sha = hashlib.sha256(subprocess.check_output(['git', 'show', ':0:appcast.xml'])).hexdigest()
+if cur_idx_sha != preflight_idx_sha and cur_idx_sha != frozen_sha:
+    sys.exit('❌ Refusing publication: staged index contents of appcast.xml changed mid-publication; preserving staged blob.')
+
+old_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+blob_oid = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=work_bytes).decode('utf-8').strip()
+git_dir = Path(git_out('rev-parse', '--git-dir').strip())
+tfd, tmp_idx = tempfile.mkstemp(prefix='flux-appcast-idx-', dir=str(git_dir))
+os.close(tfd)
+try:
+    os.unlink(tmp_idx)
+    iso_env = os.environ.copy()
+    iso_env['GIT_INDEX_FILE'] = tmp_idx
+    subprocess.run(['git', 'read-tree', old_head], env=iso_env, check=True)
+    subprocess.run(['git', 'update-index', '--cacheinfo', f'{expected_mode},{blob_oid},appcast.xml'], env=iso_env, check=True)
+    tree_oid = subprocess.check_output(['git', 'write-tree'], env=iso_env, text=True).strip()
+    new_commit = subprocess.check_output(
+        ['git', 'commit-tree', tree_oid, '-p', old_head, '-m', commit_msg],
+        env=iso_env, text=True,
+    ).strip()
+    # Re-check stage-0 entry right before advancing HEAD!
+    recheck_lines = [l for l in git_out('ls-files', '--stage', '--', 'appcast.xml').splitlines() if l.strip()]
+    if len(recheck_lines) != 1:
+        sys.exit('❌ Concurrent index change on appcast.xml right before commit; leaving HEAD untouched.')
+    rc_parts = recheck_lines[0].split('\t', 1)[0].split()
+    if len(rc_parts) < 3 or rc_parts[2] != '0' or rc_parts[0] != cur_idx_mode or rc_parts[1] != cur_idx_oid:
+        sys.exit('❌ Concurrent staged index edit on appcast.xml right before commit; leaving HEAD and index untouched.')
+    subprocess.run(['git', 'update-ref', '-m', f'commit: {commit_msg}', 'HEAD', new_commit, old_head], check=True)
+finally:
+    try:
+        os.unlink(tmp_idx)
+    except OSError:
+        pass
+
+# Reconcile the real index ONLY if its stage-0 entry still matches our pre-commit tuple!
+post_lines = [l for l in git_out('ls-files', '--stage', '--', 'appcast.xml').splitlines() if l.strip()]
+if len(post_lines) == 1:
+    pm = post_lines[0].split('\t', 1)[0].split()
+    if len(pm) >= 3 and pm[2] == '0' and pm[0] == cur_idx_mode and pm[1] == cur_idx_oid:
+        subprocess.run(['git', 'update-index', '--cacheinfo', f'{expected_mode},{blob_oid},appcast.xml'], check=True)
+        subprocess.run(['git', 'update-index', '--refresh', '--', 'appcast.xml'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+PY_COMMIT_APPCAST
 fi
-# Pin the exact publication commit OID ONCE, validate appcast.xml, macports/Portfile, and post-tag
-# history at that immutable OID, push ONLY that OID, and verify remote origin/master readback (P2-04, B10-05, B22-31).
+# Pin the exact publication commit OID ONCE, validate appcast.xml mode+bytes, macports/Portfile, and post-tag
+# history at that immutable OID, push ONLY that OID, and verify remote origin/master readback (P2-04, B10-05, B22-31, B27-16).
 SPARKLE_PUSH_COMMIT=$(git rev-parse --verify HEAD)
+PINNED_APPCAST_MODE=$(git ls-tree "${SPARKLE_PUSH_COMMIT}" -- appcast.xml | awk '{print $1}')
+if [ "$PINNED_APPCAST_MODE" != "$PREFLIGHT_HEAD_APPCAST_MODE" ]; then
+    echo "❌ Committed ${SPARKLE_PUSH_COMMIT}:appcast.xml mode ($PINNED_APPCAST_MODE) differs from expected ($PREFLIGHT_HEAD_APPCAST_MODE); refusing push." >&2
+    exit 1
+fi
 PINNED_APPCAST_SHA256=$(git show "${SPARKLE_PUSH_COMMIT}:appcast.xml" | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
 if [ "$PINNED_APPCAST_SHA256" != "$FROZEN_APPCAST_SHA256" ]; then
     echo "❌ Committed ${SPARKLE_PUSH_COMMIT}:appcast.xml ($PINNED_APPCAST_SHA256) differs from frozen preflight digest ($FROZEN_APPCAST_SHA256); refusing push." >&2

@@ -1613,7 +1613,7 @@ class Round26ScriptsHardeningTests(unittest.TestCase):
 
         # B26-35: Mixed braced root + flat status fields flagged ambiguous in BOTH orders with zero PID!
         l_start = upd_txt.index('/usr/bin/awk -v sample="$sample" -v domain="$domain"')
-        l_end = upd_txt.index("' pids=", l_start) + 1
+        l_end = upd_txt.index('\' "$raw/sample-$sample-$domain-$job.txt"', l_start) + 1
         lctl_awk = upd_txt[l_start:l_end].split("'\n", 1)[1][:-1]
         braced = 'gui/501/com.xykong.Markdown-sparkle-updater = {\n  state = waiting\n  pid = 27\n}\n'
         flat = 'state = running\npid = 33\n'
@@ -1624,15 +1624,16 @@ class Round26ScriptsHardeningTests(unittest.TestCase):
                 pf = tmp / 'pids.txt'
                 jf.write_text(content, encoding='utf-8')
                 r = subprocess.run(
-                    ['/usr/bin/awk', '-v', 'sample=1', '-v', 'domain=gui', '-v', 'job=updater', lctl_awk, f'pids={pf}', str(jf)],
+                    ['/usr/bin/awk', '-v', 'sample=1', '-v', 'domain=gui', '-v', 'job=updater', lctl_awk, str(jf)],
+                    env={**os.environ, 'FLUX_AWK_PIDS': str(pf)},
                     capture_output=True, text=True, check=True,
                 )
                 self.assertIn('launchctlAmbiguous=true', r.stdout, f'{order_name} must report launchctlAmbiguous=true!')
                 self.assertFalse(pf.exists(), f'{order_name} must withhold PID attribution!')
 
         # B26-36: Validate ps elapsed time ranges (`89:99`, `1-25:10:00`, `1-10:00` rejected; boundary valid times accepted!)
-        p_start = upd_txt.index('/usr/bin/awk -v sample="$sample" -v app="$app"')
-        p_end = upd_txt.index("' pids=", p_start) + 1
+        p_start = upd_txt.index('FLUX_AWK_APP="$app" FLUX_AWK_CACHE=')
+        p_end = upd_txt.index('\' "$raw/sample-$sample-processes.txt"', p_start) + 1
         proc_awk = upd_txt[p_start:p_end].split("'\n", 1)[1][:-1]
         with tempfile.TemporaryDirectory(prefix='flux-b26-36-') as d:
             tmp = Path(d)
@@ -1649,7 +1650,8 @@ class Round26ScriptsHardeningTests(unittest.TestCase):
                 encoding='utf-8',
             )
             r = subprocess.run(
-                ['/usr/bin/awk', '-v', 'sample=1', '-v', 'app=/Applications/FluxMarkdown.app', '-v', 'cache=/no/', proc_awk, f'pids={pids}', str(inp)],
+                ['/usr/bin/awk', '-v', 'sample=1', proc_awk, str(inp)],
+                env={**os.environ, 'FLUX_AWK_APP': '/Applications/FluxMarkdown.app', 'FLUX_AWK_CACHE': '/no/', 'FLUX_AWK_PIDS': str(pids)},
                 capture_output=True, text=True, check=True,
             )
             self.assertIn('pid=11 ', r.stdout)

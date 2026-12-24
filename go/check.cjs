@@ -26,6 +26,44 @@ function isAsciiSpace(ch) {
   return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
 }
 
+const NAMED_HTML_ENTITIES = Object.freeze({
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  num: '#',
+  quest: '?',
+  sol: '/',
+  colon: ':',
+  percnt: '%',
+  period: '.',
+  hyphen: '-',
+  lowbar: '_',
+  nbsp: '\u00a0',
+});
+
+/**
+ * B27-52: Decode HTML character references ONCE in attribute value context BEFORE interpreting
+ * URL schemes, splitting `?`/`#`, or resolving local script paths.
+ */
+function decodeHtmlAttributeEntities(raw) {
+  return String(raw).replace(/&(?:#([0-9]+)|#[xX]([0-9a-fA-F]+)|([A-Za-z][A-Za-z0-9]+));/g, (full, dec, hex, named) => {
+    if (dec !== undefined) {
+      const cp = Number.parseInt(dec, 10);
+      if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return '\ufffd';
+      return String.fromCodePoint(cp);
+    }
+    if (hex !== undefined) {
+      const cp = Number.parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return '\ufffd';
+      return String.fromCodePoint(cp);
+    }
+    const mapped = NAMED_HTML_ENTITIES[named.toLowerCase()];
+    return mapped !== undefined ? mapped : full;
+  });
+}
+
 /**
  * Minimal zero-dependency HTML5 start-tag/attribute parser tailored for active `<script>`
  * extraction: properly skips comments, DOCTYPE, and nested inert `<template>`/`<noscript>`
@@ -126,9 +164,9 @@ function parseActiveScriptTags(html, htmlPath) {
           attrValue = html.slice(valStart, j);
         }
       }
-      // HTML5 spec: first occurrence of an attribute wins.
+      // HTML5 spec: first occurrence of an attribute wins; decode character references ONCE in attribute context!
       if (!attrs.has(attrName)) {
-        attrs.set(attrName, attrValue);
+        attrs.set(attrName, decodeHtmlAttributeEntities(attrValue));
       }
     }
 
@@ -147,9 +185,10 @@ function parseActiveScriptTags(html, htmlPath) {
     }
 
     if (tagName === 'script') {
-      // Consume rawtext body up to </script> (HTML5 script data state).
+      // B27-53: Consume rawtext body up to HTML5 script end tag (`</script>`, `</script >`,
+      // `</script/>`, etc. — HTML5 script-data end-tag state recognizes whitespace, `/`, and `>`).
       const rest = html.slice(j);
-      const closeMatch = rest.match(/<\/script(?:\s[^>]*)?>/i);
+      const closeMatch = rest.match(/<\/script(?:[\t\n\f\r /][^>]*)?>/i);
       if (!closeMatch) {
         throw new Error(`Unclosed <script> tag in ${htmlPath}`);
       }
@@ -168,12 +207,11 @@ function parseActiveScriptTags(html, htmlPath) {
       break;
     }
 
-    // B24-25 & B25-28: Skip HTML5 raw-text and escapable raw-text element bodies (textarea, title,
-    // style, xmp, iframe, noembed, noframes) regardless of any trailing `/` parse error on the
-    // start tag, so `<textarea/><script ...></script></textarea>` remains strictly inert!
+    // B24-25, B25-28 & B27-53: Skip HTML5 raw-text and escapable raw-text element bodies
+    // regardless of trailing `/` parse errors on start or end tags!
     if (tagName === 'textarea' || tagName === 'title' || tagName === 'style' || tagName === 'xmp' || tagName === 'iframe' || tagName === 'noembed' || tagName === 'noframes') {
       const rest = html.slice(j);
-      const closeRe = new RegExp(`</${tagName}(?:\\s[^>]*)?>`, 'i');
+      const closeRe = new RegExp(`</${tagName}(?:[\\t\\n\\f\\r /][^>]*)?>`, 'i');
       const closeMatch = rest.match(closeRe);
       if (closeMatch) {
         i = j + closeMatch.index + closeMatch[0].length;
@@ -208,10 +246,11 @@ function extractActiveLocalScripts(htmlPath) {
       throw new Error(`Inert nomodule <script> tag is not allowed in ${htmlPath}`);
     }
     if (tag.attrs.has('type')) {
-      const rawType = String(tag.attrs.get('type') || '').trim();
+      // B27-51: HTML classic-script MIME check matches the ENTIRE ASCII-trimmed type string
+      // without parameters (e.g. `text/javascript; charset=utf-8` is left inert by browsers!).
+      const rawType = String(tag.attrs.get('type') || '').replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
       if (rawType !== '') {
-        const mimeEssence = rawType.split(';', 1)[0].trim().toLowerCase();
-        if (!EXECUTABLE_JS_SCRIPT_MIME_TYPES.has(mimeEssence)) {
+        if (!EXECUTABLE_JS_SCRIPT_MIME_TYPES.has(rawType.toLowerCase())) {
           throw new Error(`Unsupported or inert <script type="${rawType}"> is not allowed in ${htmlPath}`);
         }
       }

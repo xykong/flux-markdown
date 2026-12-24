@@ -144,7 +144,8 @@ jobs:
             scripts/tests/round23-scripts-hardening.test.py \
             scripts/tests/round24-scripts-hardening.test.py \
             scripts/tests/round25-scripts-hardening.test.py \
-            scripts/tests/round26-scripts-hardening.test.py
+            scripts/tests/round26-scripts-hardening.test.py \
+            scripts/tests/round27-scripts-hardening.test.py
           do
             run_py_suite "$suite" python3
           done

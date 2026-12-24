@@ -1,4 +1,5 @@
 const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
@@ -131,6 +132,11 @@ function parseScalar(raw) {
       obj[k] = v;
     }
     return obj;
+  }
+  // B27-03: YAML 1.1/1.2 forbids unquoted ': ' (colon + space/tab) or trailing ':' inside plain
+  // scalars because they introduce a nested mapping in strict YAML parsers (including GitHub Actions).
+  if (/(?::[ \t]|:$)/.test(s)) {
+    throw new Error(`Invalid unquoted YAML plain scalar containing ': ' or trailing ':': ${s}`);
   }
   return s;
 }
@@ -1029,4 +1035,93 @@ test('feishu-upstream-watch workflow records authoritative generation artifacts 
   assert.match(String(deliver.if || ''), /steps\.record-pending-generation\.outcome\s*==\s*'success'/);
   assert.ok(recCommitted, 'must record committed generation artifact after committed cache verification');
   assert.match(String(recCommitted.uses), /^actions\/upload-artifact@[0-9a-f]{40}$/);
+});
+
+test('B27-03: every workflow YAML parses cleanly under strict YAML validation and unquoted ": " plain scalars are rejected', () => {
+  // 1. Parser regression: unquoted `none: exact` fails; quoted counterpart passes!
+  const invalidYaml = [
+    'on:',
+    '  workflow_dispatch:',
+    '    inputs:',
+    '      pending_id:',
+    '        description: Required when resolve_pending != none: exact pending transition identifier',
+    '        type: string',
+  ].join('\n');
+  assert.throws(
+    () => parseYamlDocument(invalidYaml),
+    /unquoted YAML plain scalar/i,
+    'Custom YAML parser must reject unquoted plain scalar containing ": "'
+  );
+  const validYaml = invalidYaml.replace(
+    'description: Required when resolve_pending != none: exact pending transition identifier',
+    'description: "Required when resolve_pending != none: exact pending transition identifier"'
+  );
+  const parsedValid = parseYamlDocument(validYaml);
+  assert.equal(
+    parsedValid.on.workflow_dispatch.inputs.pending_id.description,
+    'Required when resolve_pending != none: exact pending transition identifier'
+  );
+
+  // 2. Validate ALL shipping workflow files under BOTH our strict parser AND PyYAML (when available).
+  const workflowFiles = fs.readdirSync(workflowDir).filter(f => f.endsWith('.yml') || f.endsWith('.yaml')).sort();
+  assert.ok(workflowFiles.length >= 6, 'expected shipping workflow files');
+  for (const name of workflowFiles) {
+    const doc = parseWorkflowYaml(name);
+    assert.ok(doc && typeof doc === 'object', `workflow ${name} must parse to an object`);
+  }
+  const pyCheck = execFileSync(
+    '/usr/bin/python3',
+    [
+      '-B', '-c',
+      [
+        'import pathlib, sys',
+        'try:',
+        '    import yaml',
+        'except ImportError:',
+        '    print("NO_PYYAML")',
+        '    raise SystemExit(0)',
+        'for p in sorted(pathlib.Path(sys.argv[1]).glob("*.yml")):',
+        '    doc = yaml.load(p.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)',
+        '    assert isinstance(doc, dict) and "jobs" in doc, f"invalid workflow {p.name}"',
+        'print("PYYAML_OK")',
+      ].join('\n'),
+      workflowDir,
+    ],
+    { encoding: 'utf8', env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } }
+  ).trim();
+  assert.ok(pyCheck === 'PYYAML_OK' || pyCheck === 'NO_PYYAML', `unexpected PyYAML probe result: ${pyCheck}`);
+});
+
+test('B27-25: label-merged-pr excludes matched GFM strikethrough spans while preserving unmatched literal tildes', async () => {
+  const wf = parseWorkflowYaml('label-merged-pr.yml');
+  const step = wf.jobs['mark-pending-release-on-merge'].steps[0];
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', step.with.script);
+
+  const runBody = async (body) => {
+    const labeled = [];
+    const github = {
+      rest: {
+        issues: {
+          get: async ({ issue_number }) => ({ data: { number: issue_number, labels: [] } }),
+          addLabels: async ({ issue_number }) => { labeled.push(issue_number); },
+        },
+      },
+    };
+    const context = {
+      repo: { owner: 'xykong', repo: 'flux-markdown' },
+      payload: {
+        repository: { default_branch: 'master' },
+        pull_request: { number: 300, merged: true, base: { ref: 'master' }, body },
+      },
+    };
+    await runScript(github, context, { info: () => {} });
+    return labeled;
+  };
+
+  assert.deepEqual(await runBody('~~Fixes #27~~ Actually fixes #28.'), [28]);
+  assert.deepEqual(await runBody('~Closes #29~ Resolves #30.'), [30]);
+  assert.deepEqual(await runBody('~~Fixes #31 with `~~` inside~~ Fixes #32.'), [32]);
+  assert.deepEqual(await runBody('Latency ~10ms. Fixes #33.'), [33]);
+  assert.deepEqual(await runBody('~~unmatched prefix Fixes #34.'), [34]);
 });

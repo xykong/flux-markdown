@@ -183,18 +183,12 @@ for aux_name, aux_p, aux_c in aux_targets:
                     "64-hex Portfile digest receipt; preserving file untouched."
                 )
         else:
-            try:
-                parsed = json.loads(raw_existing) if raw_existing else {}
-            except Exception:
-                parsed = None
-            if raw_existing and (
-                not isinstance(parsed, dict)
-                or not isinstance(parsed.get("rendered_portfile_sha256"), str)
-                or not isinstance(parsed.get("staged_tarball_sha256"), str)
-            ):
+            # B27-23: Refuse to overwrite ANY non-empty pre-existing export intent record from
+            # another transaction before even starting staging!
+            if raw_existing:
                 sys.exit(
-                    f"❌ Refusing MacPorts export: pre-existing {aux_name} ({aux_p}) is not a recognized "
-                    "MacPorts export intent record; preserving file untouched."
+                    f"❌ Refusing MacPorts export: outstanding {aux_name} already exists at {aux_p}; "
+                    "reconcile or resume that transaction instead of overwriting it."
                 )
 PY_PREFLIGHT_COLLIDE
 
@@ -753,16 +747,14 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     if txt and not re.fullmatch(r"[0-9a-f]{64}", txt):
                         raise ValueError(f"Pre-existing {aux_label} ({aux_p}) is not a recognized 64-hex digest receipt")
                 else:
-                    try:
-                        parsed = json.loads(txt) if txt else {}
-                    except Exception:
-                        parsed = None
-                    if txt and (
-                        not isinstance(parsed, dict)
-                        or not isinstance(parsed.get("rendered_portfile_sha256"), str)
-                        or not isinstance(parsed.get("staged_tarball_sha256"), str)
-                    ):
-                        raise ValueError(f"Pre-existing {aux_label} ({aux_p}) is not a recognized MacPorts export intent")
+                    # B27-23: NEVER overwrite an existing non-empty MacPorts export intent from
+                    # another transaction (even if it looks JSON-shaped)! Only an absent or empty
+                    # destination may be claimed exclusively.
+                    if txt:
+                        raise ValueError(
+                            f"Outstanding MacPorts export intent already exists at {aux_p}; "
+                            "reconcile or resume that transaction instead of overwriting it."
+                        )
 
         try:
             for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
@@ -852,11 +844,30 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     ih.write(intent_payload)
                     ih.flush()
                     os.fsync(ih.fileno())
-                os.replace(itmp, cand_intent_path)
+                # B27-23: Claim the export intent exclusively (removing an empty 0-byte placeholder
+                # only if still 0 bytes, never replacing a non-empty intent from another transaction)!
+                if os.path.lexists(cand_intent_path):
+                    if os.path.islink(cand_intent_path) or os.path.isdir(cand_intent_path) or os.lstat(cand_intent_path).st_size != 0:
+                        raise ValueError(
+                            f"Outstanding MacPorts export intent appeared at {cand_intent_path}; refusing to overwrite."
+                        )
+                    os.replace(itmp, cand_intent_path)
+                else:
+                    try:
+                        os.link(itmp, cand_intent_path)
+                    except FileExistsError:
+                        raise ValueError(
+                            f"Concurrent MacPorts export intent appeared at {cand_intent_path}; refusing to overwrite."
+                        )
+                    try:
+                        os.unlink(itmp)
+                    except OSError:
+                        pass
                 export_intent_path = cand_intent_path
                 intent_installed_by_this_run = True
                 ist = os.lstat(export_intent_path)
                 installed_intent_dev_ino = (ist.st_dev, ist.st_ino)
+                installed_intent_bytes = intent_payload.encode("utf-8")
             except BaseException:
                 try:
                     os.unlink(itmp)
@@ -991,13 +1002,23 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                         pass
                     raise
 
-            # B20-08: Make export intent retirement a checked transition! Retain the displaced
-            # original Portfile (`ptmp`) and backup tarball if retiring `export_intent_path` fails
-            # (including across the `finally` cleanup!) so `--resume` can still verify the surviving intent.
+            # B20-08 & B27-23: Make export intent retirement a checked transition verifying BOTH
+            # installed identity (dev, ino) AND exact payload bytes so a concurrently replaced file
+            # at `export_intent_path` is NEVER unlinked!
             try:
                 if os.environ.get("FLUX_TEST_FAIL_MACPORTS_INTENT_UNLINK") == "1":
                     raise OSError("injected export intent unlink failure")
-                export_intent_path.unlink(missing_ok=True)
+                if os.path.lexists(export_intent_path):
+                    if os.path.islink(export_intent_path) or not export_intent_path.is_file():
+                        raise OSError(f"export intent {export_intent_path} changed type before retirement")
+                    cur_ist = os.lstat(export_intent_path)
+                    if (
+                        installed_intent_dev_ino is None
+                        or (cur_ist.st_dev, cur_ist.st_ino) != installed_intent_dev_ino
+                        or export_intent_path.read_bytes() != installed_intent_bytes
+                    ):
+                        raise OSError(f"export intent {export_intent_path} was replaced concurrently before retirement")
+                    export_intent_path.unlink()
             except OSError as unlink_err:
                 portfile_swapped = False
                 tar_replaced = False

@@ -208,6 +208,10 @@ class _PreLaunchDeadlineExpired(Exception):
     """B24-07: Distinct pre-launch deadline sentinel that can never collide with child exit code 126."""
 
 
+class _PreLaunchSpawnError(Exception):
+    """B27-12: Distinct pre-exec local spawn error (Popen failed before child existed)."""
+
+
 def run_bounded(
     argv: list[str],
     *,
@@ -223,19 +227,26 @@ def run_bounded(
         return 124, '', 'shared remote release build deadline exceeded before launch'
     stdout_target = subprocess.PIPE if capture_stdout else (sys.stderr if stream_to_stderr else subprocess.DEVNULL)
     stderr_target = subprocess.PIPE if capture_stdout else sys.stderr
-    # B19-18, B22-18, B23-13: Reset _deferred_sig BEFORE enabling deferral, recompute remaining
+    # B19-18, B22-18, B23-13, B27-12: Reset _deferred_sig BEFORE enabling deferral, isolate local
+    # Popen spawn errors (proc is still None -> child never launched!), recompute remaining
     # monotonic wait budget immediately AFTER Popen, and recheck deadline after child cleanup!
     proc: subprocess.Popen | None = None
     _deferred_sig = None
     _defer_signals = True
     try:
-        proc = subprocess.Popen(
-            argv,
-            stdout=stdout_target,
-            stderr=stderr_target,
-            text=True,
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdout=stdout_target,
+                stderr=stderr_target,
+                text=True,
+                start_new_session=True,
+            )
+        except OSError as spawn_exc:
+            _defer_signals = False
+            if raise_on_prelaunch:
+                raise _PreLaunchSpawnError(f'local spawn failed before launching {argv[0]!r}: {spawn_exc}') from spawn_exc
+            raise
         _defer_signals = False
         if _deferred_sig is not None:
             sig_hit = _deferred_sig
@@ -912,6 +923,17 @@ def _run_remote_build() -> None:
                 'cleared unlaunched dispatch intent for this commit only.\n'
             )
             raise SystemExit(124)
+        except _PreLaunchSpawnError as spawn_exc:
+            # B27-12: Local Popen failed before exec (proc was never created) — zero remote
+            # dispatch happened! Retire ONLY this identity's unlaunched dispatch intent so retries
+            # can dispatch cleanly while preserving all other commit partitions.
+            records.pop(cur_key, None)
+            _persist_partitioned_state(run_state_path, records)
+            sys.stderr.write(
+                f'❌ Failed to spawn local gh process before dispatching workflow for {expected_commit[:12]} '
+                f'({spawn_exc}); cleared unlaunched dispatch intent for this commit only.\n'
+            )
+            raise SystemExit(1)
         if rc == 124:
             sys.stderr.write(
                 f'❌ Timed out dispatching remote release build after {timeout_total:.1f}s '
@@ -1021,11 +1043,42 @@ def _run_remote_build() -> None:
         if version_txt != expected_version:
             sys.stderr.write(f'❌ Downloaded artifact version.txt ({version_txt!r}) does not match expected {expected_version!r}\n')
             raise SystemExit(1)
-        sums_tokens = _require_fresh_file('SHA256SUMS').read_text(encoding='utf-8').split()
-        if not sums_tokens or not re.fullmatch(r'[0-9a-fA-F]{64}', sums_tokens[0]):
-            sys.stderr.write(f'❌ Downloaded artifact SHA256SUMS is malformed for run {run_id}\n')
+        # B27-39: Parse complete shasum records (`<64-hex>  <path>` or `<64-hex> *<path>`),
+        # reject malformed/nameless lines or conflicting duplicate records, and require a single
+        # unambiguous checksum entry for the producer's FluxMarkdown.app.zip artifact!
+        sums_raw = _require_fresh_file('SHA256SUMS').read_text(encoding='utf-8')
+        sums_lines = [ln for ln in sums_raw.splitlines() if ln.strip()]
+        if not sums_lines:
+            sys.stderr.write(f'❌ Downloaded artifact SHA256SUMS is empty for run {run_id}\n')
             raise SystemExit(1)
-        checksum = sums_tokens[0].lower()
+        by_norm_name: dict[str, str] = {}
+        matched_zip_digests: list[tuple[str, str]] = []
+        for raw_ln in sums_lines:
+            m = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](.+)', raw_ln.rstrip('\r'))
+            if not m:
+                sys.stderr.write(f'❌ Downloaded artifact SHA256SUMS contains malformed record {raw_ln!r} for run {run_id}\n')
+                raise SystemExit(1)
+            rec_hex = m.group(1).lower()
+            rec_name = m.group(2).strip()
+            if not rec_name:
+                sys.stderr.write(f'❌ Downloaded artifact SHA256SUMS record is missing filename for run {run_id}\n')
+                raise SystemExit(1)
+            norm_name = rec_name[2:] if rec_name.startswith('./') else rec_name
+            if norm_name in by_norm_name:
+                sys.stderr.write(
+                    f'❌ Downloaded artifact SHA256SUMS contains duplicate record for {norm_name!r} in run {run_id}\n'
+                )
+                raise SystemExit(1)
+            by_norm_name[norm_name] = rec_hex
+            if norm_name in ('build/artifacts/FluxMarkdown.app.zip', 'FluxMarkdown.app.zip'):
+                matched_zip_digests.append((norm_name, rec_hex))
+        if len(matched_zip_digests) != 1:
+            sys.stderr.write(
+                f'❌ Downloaded artifact SHA256SUMS must contain exactly one entry for FluxMarkdown.app.zip '
+                f'(found {matched_zip_digests!r}) for run {run_id}\n'
+            )
+            raise SystemExit(1)
+        checksum = matched_zip_digests[0][1]
         zip_path = _require_fresh_file('FluxMarkdown.app.zip')
         zip_bytes = zip_path.read_bytes()
         actual_zip_sha = hashlib.sha256(zip_bytes).hexdigest()
@@ -1123,83 +1176,135 @@ def _run_remote_build() -> None:
 
         global _defer_signals, _deferred_sig
         stale_dir: Path | None = None
+        stale_dir_id = ''
+        prev_dev_ino = ''
         restored_prev = False
         _deferred_sig = None
         _defer_signals = True
+
+        def _cleanup_verified_stale_under_lock(*, remove_prev: bool) -> None:
+            """B27-13: Validate stale_dir identity, sibling inventory, and displaced prev identity
+            under the promotion lock before deleting anything; retire promo_state_path LAST."""
+            if stale_dir is None:
+                return
+            prev_loc = stale_dir / 'prev'
+            cur_stale_id = _dir_identity_or_none(stale_dir)
+            if cur_stale_id is None or (stale_dir_id and cur_stale_id != stale_dir_id):
+                raise RuntimeError(
+                    f'stale recovery directory {stale_dir} identity mismatch '
+                    f'(live={cur_stale_id!r}, expected={stale_dir_id!r}); preserving directory and sidecar'
+                )
+            allowed_entries = {'prev'} if remove_prev else set()
+            unexpected_siblings = sorted(set(os.listdir(stale_dir)) - allowed_entries)
+            if unexpected_siblings:
+                raise RuntimeError(
+                    f'unexpected sibling entries {unexpected_siblings!r} inside {stale_dir}; '
+                    'preserving recovery directory and sidecar untouched'
+                )
+            if remove_prev and (prev_loc.exists() or prev_loc.is_symlink()):
+                cur_prev_id = _dir_identity_or_none(prev_loc)
+                if cur_prev_id is None or not prev_dev_ino or cur_prev_id != prev_dev_ino:
+                    raise RuntimeError(
+                        f'displaced previous directory {prev_loc} identity mismatch '
+                        f'(live={cur_prev_id!r}, expected={prev_dev_ino!r}); preserving directory and sidecar'
+                    )
+                if os.environ.get('FLUX_TEST_FAIL_STALE_CLEANUP') == '1':
+                    raise OSError('injected remote fallback stale cleanup failure')
+                shutil.rmtree(prev_loc)
+            remaining = os.listdir(stale_dir)
+            if remaining:
+                raise RuntimeError(
+                    f'stale recovery directory {stale_dir} not empty after verified cleanup ({remaining!r}); retaining sidecar'
+                )
+            os.rmdir(stale_dir)
+            promo_state_path.unlink(missing_ok=True)
+
         try:
             with acquire_promotion_lock(build_root):
                 # B26-06: Recheck monotonic deadline under the promotion lock immediately before the first mutation!
                 if remaining_budget() <= 0:
                     sys.stderr.write(f'❌ Shared remote release build deadline exceeded under promotion lock for run {run_id}; preserving previous extraction.\n')
                     raise SystemExit(124)
-                if output_dir.exists() or output_dir.is_symlink():
-                    if _atomic_swap_dirs(extract_dir, output_dir):
-                        published_extract = True
-                        # Old output_dir now lives at extract_dir and is cleaned up in finally!
-                        shutil.rmtree(extract_dir, ignore_errors=True)
+                try:
+                    if output_dir.exists() or output_dir.is_symlink():
+                        if _atomic_swap_dirs(extract_dir, output_dir):
+                            published_extract = True
+                            # Old output_dir now lives at extract_dir and is cleaned up in finally!
+                            shutil.rmtree(extract_dir, ignore_errors=True)
+                        else:
+                            stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
+                            stale_target = stale_dir / 'prev'
+                            stale_dir_id = _dir_identity_or_none(stale_dir) or ''
+                            cand_dev_ino = _dir_identity_or_none(extract_dir) or ''
+                            cand_plist_sha = _bundle_plist_sha_or_none(extract_dir) or ''
+                            prev_dev_ino = _dir_identity_or_none(output_dir) or ''
+                            atomic_write_json(promo_state_path, {
+                                'version': expected_version,
+                                'run_id': run_id,
+                                'phase': 'displacing_prev',
+                                'output_dir': str(output_dir),
+                                'displaced_prev': str(stale_target),
+                                'stale_dir_dev_ino': stale_dir_id,
+                                'prev_dev_ino': prev_dev_ino,
+                                'candidate_dir': str(extract_dir),
+                                'candidate_dev_ino': cand_dev_ino,
+                                'candidate_plist_sha256': cand_plist_sha,
+                            })
+                            os.replace(output_dir, stale_target)
+                            atomic_write_json(promo_state_path, {
+                                'version': expected_version,
+                                'run_id': run_id,
+                                'phase': 'placing_candidate',
+                                'output_dir': str(output_dir),
+                                'displaced_prev': str(stale_target),
+                                'stale_dir_dev_ino': stale_dir_id,
+                                'prev_dev_ino': prev_dev_ino,
+                                'candidate_dir': str(extract_dir),
+                                'candidate_dev_ino': cand_dev_ino,
+                                'candidate_plist_sha256': cand_plist_sha,
+                            })
+                            # Optional deterministic test barrier right before placing candidate (B27-13).
+                            if os.environ.get('FLUX_TEST_REMOTE_PROMOTE_BEFORE_PLACE_READY_FILE'):
+                                Path(os.environ['FLUX_TEST_REMOTE_PROMOTE_BEFORE_PLACE_READY_FILE']).write_text(
+                                    str(stale_dir) + '\n', encoding='utf-8'
+                                )
+                            if os.environ.get('FLUX_TEST_REMOTE_PROMOTE_BEFORE_PLACE_RELEASE_FILE'):
+                                _dl_bp = time.monotonic() + 10.0
+                                while time.monotonic() < _dl_bp and not Path(os.environ['FLUX_TEST_REMOTE_PROMOTE_BEFORE_PLACE_RELEASE_FILE']).exists():
+                                    time.sleep(0.02)
+                            if os.environ.get('FLUX_TEST_REMOTE_PROMOTE_SIGNAL_AFTER_FIRST_RENAME') == '1':
+                                os.kill(os.getpid(), signal.SIGTERM)
+                            os.replace(extract_dir, output_dir)
+                            published_extract = True
+                            # B27-13: Run verified identity + inventory cleanup under the promotion
+                            # lock and retire promo_state_path LAST (never ignore errors or blindly rmtree!).
+                            _cleanup_verified_stale_under_lock(remove_prev=True)
                     else:
-                        stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
-                        stale_target = stale_dir / 'prev'
-                        stale_dir_id = _dir_identity_or_none(stale_dir) or ''
-                        cand_dev_ino = _dir_identity_or_none(extract_dir) or ''
-                        cand_plist_sha = _bundle_plist_sha_or_none(extract_dir) or ''
-                        prev_dev_ino = _dir_identity_or_none(output_dir) or ''
-                        atomic_write_json(promo_state_path, {
-                            'version': expected_version,
-                            'run_id': run_id,
-                            'phase': 'displacing_prev',
-                            'output_dir': str(output_dir),
-                            'displaced_prev': str(stale_target),
-                            'stale_dir_dev_ino': stale_dir_id,
-                            'prev_dev_ino': prev_dev_ino,
-                            'candidate_dir': str(extract_dir),
-                            'candidate_dev_ino': cand_dev_ino,
-                            'candidate_plist_sha256': cand_plist_sha,
-                        })
-                        os.replace(output_dir, stale_target)
-                        atomic_write_json(promo_state_path, {
-                            'version': expected_version,
-                            'run_id': run_id,
-                            'phase': 'placing_candidate',
-                            'output_dir': str(output_dir),
-                            'displaced_prev': str(stale_target),
-                            'stale_dir_dev_ino': stale_dir_id,
-                            'prev_dev_ino': prev_dev_ino,
-                            'candidate_dir': str(extract_dir),
-                            'candidate_dev_ino': cand_dev_ino,
-                            'candidate_plist_sha256': cand_plist_sha,
-                        })
-                        if os.environ.get('FLUX_TEST_REMOTE_PROMOTE_SIGNAL_AFTER_FIRST_RENAME') == '1':
-                            os.kill(os.getpid(), signal.SIGTERM)
                         os.replace(extract_dir, output_dir)
                         published_extract = True
-                        promo_state_path.unlink(missing_ok=True)
-                else:
-                    os.replace(extract_dir, output_dir)
-                    published_extract = True
-        except BaseException:
-            if stale_dir is not None and (stale_dir / 'prev').exists():
-                if not output_dir.exists() and not output_dir.is_symlink():
-                    try:
-                        os.replace(stale_dir / 'prev', output_dir)
-                        restored_prev = output_dir.exists() and not (stale_dir / 'prev').exists()
-                        if restored_prev:
-                            promo_state_path.unlink(missing_ok=True)
-                    except OSError as restore_exc:
-                        sys.stderr.write(
-                            f'⚠️  Failed to restore previous remote extraction to {output_dir} ({restore_exc}); '
-                            f'preserving previous bundle at {stale_dir / "prev"}.\n'
-                        )
-                else:
-                    sys.stderr.write(
-                        f'⚠️  Destination {output_dir} is now occupied after failed promotion; '
-                        f'preserving previous bundle untouched at {stale_dir / "prev"}.\n'
-                    )
-            raise
+                except BaseException:
+                    if not published_extract and stale_dir is not None and (stale_dir / 'prev').exists():
+                        if not output_dir.exists() and not output_dir.is_symlink():
+                            try:
+                                if _dir_identity_or_none(stale_dir / 'prev') != prev_dev_ino:
+                                    raise RuntimeError('displaced previous directory identity mismatch before restore')
+                                os.replace(stale_dir / 'prev', output_dir)
+                                restored_prev = output_dir.exists() and not (stale_dir / 'prev').exists()
+                                if restored_prev:
+                                    _cleanup_verified_stale_under_lock(remove_prev=False)
+                            except Exception as restore_exc:
+                                sys.stderr.write(
+                                    f'⚠️  Failed to restore/clean previous remote extraction to {output_dir} ({restore_exc}); '
+                                    f'preserving previous bundle and recovery record at {stale_dir}.\n'
+                                )
+                        else:
+                            sys.stderr.write(
+                                f'⚠️  Destination {output_dir} is now occupied after failed promotion; '
+                                f'preserving previous bundle untouched at {stale_dir / "prev"}.\n'
+                            )
+                    raise
         finally:
             _defer_signals = False
-            if stale_dir is not None and (published_extract or restored_prev):
-                shutil.rmtree(stale_dir, ignore_errors=True)
         if _deferred_sig is not None:
             sig_hit = _deferred_sig
             _deferred_sig = None

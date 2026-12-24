@@ -315,7 +315,16 @@ elif cmd == "delete":
             exe.chmod(0o755)
             subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(src)], check=True, capture_output=True)
 
-            env = dict(os.environ, FLUX_QL_USER_LOCK_FILE=str(apps.parent / 'ql-user.flock'), FLUX_DEFAULTS_BIN=str(defaults_shim), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(noop))
+            # B27-37: Strip inherited FLUX_QL_USER_* variables so caller commit state/markers stay untouched!
+            env = {k: v for k, v in os.environ.items() if not k.startswith('FLUX_QL_USER_')}
+            env.update({
+                'FLUX_QL_USER_LOCK_FILE': str(apps.parent / 'ql-user.flock'),
+                'FLUX_QL_USER_COMMIT_STATE_FILE': str(apps.parent / 'ql-user-commit.state'),
+                'FLUX_QL_USER_UNRESOLVED_FILE': str(apps.parent / 'ql-user-unresolved.marker'),
+                'FLUX_DEFAULTS_BIN': str(defaults_shim),
+                'FLUX_LSREGISTER_BIN': str(noop),
+                'FLUX_PLUGINKIT_BIN': str(noop),
+            })
             res = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(apps)],
                 env=env, capture_output=True, text=True, timeout=30,

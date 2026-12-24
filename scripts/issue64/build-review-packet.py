@@ -572,22 +572,27 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
         while time.monotonic() < dl and not Path(pause_release).exists():
             time.sleep(0.02)
 
-    # B15-33, B17-26, B23-43: Re-verify ALL review inputs AND outputs (index, crops, receipt) on disk
-    # immediately before publishing ANY positive approval flag (`reviewerSignOff` OR `visualPageApproved`)
-    # so a withdrawn review or replaced input during a same-page rebuild can NEVER publish positive approval!
-    if manifest['reviewerSignOff'] or manifest['visualPageApproved']:
-        for input_path, expected_digest in input_digests.items():
-            if not input_path.is_file() or hashlib.sha256(input_path.read_bytes()).hexdigest() != expected_digest:
-                raise SystemExit(
-                    f'{input_path.name} mutated on disk before final manifest approval; refusing stale approval.'
-                )
-        if hashlib.sha256(index_path.read_bytes()).hexdigest() != expected_page_sha:
-            raise SystemExit('index.html mutated on disk before final manifest approval; refusing stale approval.')
-        for crop_path, expected_buf in crop_buffers.items():
-            if hashlib.sha256(crop_path.read_bytes()).hexdigest() != hashlib.sha256(expected_buf).hexdigest():
-                raise SystemExit(f'{crop_path.name} mutated on disk before final manifest approval; refusing stale approval.')
+    # B15-33, B17-26, B23-43 & B27-49: ALWAYS re-verify ALL referenced inputs, rendered index.html,
+    # and crop buffers on disk immediately before publishing ANY review packet (pending, rejected,
+    # invalid, partial, stale-build-binding, or approved!) so no packet can ever publish stale file
+    # hashes, and apply receipt-specific verification whenever a receipt was read or appeared!
+    is_approved_packet = bool(manifest['reviewerSignOff'] or manifest['visualPageApproved'])
+    stage_desc = 'approval' if is_approved_packet else 'publication'
+    for input_path, expected_digest in input_digests.items():
+        if not input_path.is_file() or hashlib.sha256(input_path.read_bytes()).hexdigest() != expected_digest:
+            raise SystemExit(
+                f'{input_path.name} mutated on disk before final manifest {stage_desc}; refusing stale {stage_desc}.'
+            )
+    if not index_path.is_file() or hashlib.sha256(index_path.read_bytes()).hexdigest() != expected_page_sha:
+        raise SystemExit(f'index.html mutated on disk before final manifest {stage_desc}; refusing stale {stage_desc}.')
+    for crop_path, expected_buf in crop_buffers.items():
+        if not crop_path.is_file() or hashlib.sha256(crop_path.read_bytes()).hexdigest() != hashlib.sha256(expected_buf).hexdigest():
+            raise SystemExit(f'{crop_path.name} mutated on disk before final manifest {stage_desc}; refusing stale {stage_desc}.')
+    if is_approved_packet or manifest.get('reviewReceiptSha256') is not None:
         if not receipt_path.is_file() or hashlib.sha256(receipt_path.read_bytes()).hexdigest() != manifest.get('reviewReceiptSha256'):
-            raise SystemExit('human-review.json mutated on disk before final manifest approval; refusing stale approval.')
+            raise SystemExit(f'human-review.json mutated on disk before final manifest {stage_desc}; refusing stale {stage_desc}.')
+    elif os.path.lexists(receipt_path):
+        raise SystemExit(f'human-review.json appeared on disk before final manifest {stage_desc}; refusing stale {stage_desc}.')
 
     # Atomically write + fsync final manifest.json last so it can never be truncated mid-write!
     _atomic_write_bytes(manifest_path, (json.dumps(manifest, indent=2) + '\n').encode('utf-8'))

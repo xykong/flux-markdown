@@ -469,6 +469,8 @@ start_supervised_child() {
             exit 125 if kill(0, -$cpid);
         }
         $write_quiesced->();
+        # B27-27: Never drop a latched interruption signal received while draining descendants!
+        exit(128 + $stop_sig) if $stop_sig;
         exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
     ' -- "$stop_file" "$max_life_sec" "$out_file" "$err_file" "${PS_BIN:-/bin/ps}" "$@" </dev/null >/dev/null 2>&1 &
 }
@@ -613,7 +615,11 @@ if ! kill -0 "$LOG_PID" 2>/dev/null; then
     LOG_PID=""
     LOG_LSTART=""
     echo "❌ Log stream exited prematurely (rc=$LOG_RC): $(cat "$LOG_ERR" 2>/dev/null || true)" >&2
-    exit "${LOG_RC:-1}"
+    # B27-26: Never report success (exit 0) when log stream terminates before attachment!
+    if [ -z "${LOG_RC:-}" ] || [ "$LOG_RC" -eq 0 ]; then
+        exit 1
+    fi
+    exit "$LOG_RC"
 fi
 
 echo "Triggering QuickLook for probe copy $PROBE_FILE (expected readLimit=$EXPECTED_READ_LIMIT)..."

@@ -27,11 +27,11 @@ on:
           - retry
           - reprepare
       pending_generation:
-        description: Required when resolve_pending != none: exact pending generation number from the pending notice
+        description: "Required when resolve_pending != none: exact pending generation number from the pending notice"
         type: string
         default: ''
       pending_id:
-        description: Required when resolve_pending != none: exact pending transition identifier from the pending notice
+        description: "Required when resolve_pending != none: exact pending transition identifier from the pending notice"
         type: string
         default: ''
       legacy_cursor:

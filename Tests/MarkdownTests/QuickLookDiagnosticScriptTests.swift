@@ -199,6 +199,20 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         """.write(to: hungPK, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hungPK.path)
 
+        // B27-54: Provide deterministic fast substitutes for preliminary system checks (sw_vers,
+        // uname, PlistBuddy, codesign, spctl) while preserving the real supervisor and slow
+        // pluginkit child so machine load on Gatekeeper/codesign can never prevent startup!
+        func makeFastShim(_ name: String, body: String) throws -> URL {
+            let url = directory.appendingPathComponent(name)
+            try ("#!/bin/bash\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return url
+        }
+        let fastSwVers = try makeFastShim("fast-sw_vers", body: "echo 15.0")
+        let fastUname = try makeFastShim("fast-uname", body: "echo arm64")
+        let fastPlist = try makeFastShim("fast-plistbuddy", body: "echo 1.0.0")
+        let fastPass = try makeFastShim("fast-pass", body: "exit 0")
+
         let root = URL(fileURLWithPath: #file).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -206,6 +220,11 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         var env = ProcessInfo.processInfo.environment
         env["FLUX_DIAG_MOCK_MODE"] = "0"
         env["FLUX_DIAG_CMD_TIMEOUT"] = "20"
+        env["FLUX_DIAG_SW_VERS_BIN"] = fastSwVers.path
+        env["FLUX_DIAG_UNAME_BIN"] = fastUname.path
+        env["FLUX_DIAG_PLISTBUDDY_BIN"] = fastPlist.path
+        env["FLUX_DIAG_CODESIGN_BIN"] = fastPass.path
+        env["FLUX_DIAG_SPCTL_BIN"] = fastPass.path
         env["FLUX_DIAG_PLUGINKIT_BIN"] = hungPK.path
         process.environment = env
 
@@ -314,5 +333,68 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
             }
         }
         XCTFail("Slow pluginkit helper (pid=\(helperPID)) did not confirm exit after collector SIGTERM; lastProbe=\(lastProbe)")
+    }
+
+    /// B27-54: Verify a slow/timing-out preliminary check (spctl) is cleanly distinguished from a
+    /// pluginkit interruption, completes within its bounded timeout, and never silently passes.
+    func testSlowPreliminaryCheckFailureIsDistinguishedFromPluginkitInterruption() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ql-prelim-slow-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let app = directory.appendingPathComponent("FluxMarkdown.app")
+        try FileManager.default.createDirectory(at: app.appendingPathComponent("Contents"), withIntermediateDirectories: true)
+        let info = app.appendingPathComponent("Contents/Info.plist")
+        let metadata: [String: Any] = ["CFBundleShortVersionString": "1.0.0", "CFBundleVersion": "1"]
+        try PropertyListSerialization.data(fromPropertyList: metadata, format: .xml, options: 0).write(to: info)
+
+        func makeShim(_ name: String, body: String) throws -> URL {
+            let url = directory.appendingPathComponent(name)
+            try ("#!/bin/bash\n" + body + "\n").write(to: url, atomically: true, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            return url
+        }
+        let fastSwVers = try makeShim("fast-sw_vers", body: "echo 15.0")
+        let fastUname = try makeShim("fast-uname", body: "echo arm64")
+        let fastPlist = try makeShim("fast-plistbuddy", body: "echo 1.0.0")
+        let fastPass = try makeShim("fast-pass", body: "exit 0")
+        let slowSpctl = try makeShim("slow-spctl", body: "sleep 10")
+        let pkMarker = directory.appendingPathComponent("pk-ran")
+        let fastPK = try makeShim("fast-pk", body: "touch \"\(pkMarker.path)\"; echo '+ com.xykong.Markdown.QuickLook(1.0.0)'")
+
+        let root = URL(fileURLWithPath: #file).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = [root.appendingPathComponent("scripts/diagnose-quicklook.sh").path, "--app", app.path]
+        var env = ProcessInfo.processInfo.environment
+        env["FLUX_DIAG_MOCK_MODE"] = "0"
+        env["FLUX_DIAG_CMD_TIMEOUT"] = "1"
+        env["FLUX_DIAG_SW_VERS_BIN"] = fastSwVers.path
+        env["FLUX_DIAG_UNAME_BIN"] = fastUname.path
+        env["FLUX_DIAG_PLISTBUDDY_BIN"] = fastPlist.path
+        env["FLUX_DIAG_CODESIGN_BIN"] = fastPass.path
+        env["FLUX_DIAG_SPCTL_BIN"] = slowSpctl.path
+        env["FLUX_DIAG_PLUGINKIT_BIN"] = fastPK.path
+        process.environment = env
+
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let exited = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            process.waitUntilExit()
+            exited.signal()
+        }
+        defer {
+            if process.isRunning {
+                kill(process.processIdentifier, SIGKILL)
+                _ = exited.wait(timeout: .now() + 2.0)
+            }
+            try? pipe.fileHandleForReading.close()
+        }
+        XCTAssertEqual(exited.wait(timeout: .now() + 8.0), .success, "Collector with 1s bounded command timeout must finish promptly")
+        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        XCTAssertEqual(process.terminationStatus, 0, "Bounded preliminary timeout must not look like a SIGTERM interruption (143)")
+        XCTAssertTrue(output.contains("gatekeeper_assessment=timeout"), "Slow preliminary spctl check must be explicitly recorded as gatekeeper_assessment=timeout; output=\(output)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pkMarker.path), "After bounded preliminary timeout, pluginkit must still execute cleanly")
     }
 }

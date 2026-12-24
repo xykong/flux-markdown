@@ -341,12 +341,19 @@ function renderReleaseNotes(changelog, version) {
 }
 
 function decodeHtmlEntities(raw) {
-    return String(raw || '')
-        .replace(/&amp;/g, '&')
-        .replace(/&quot;/g, '"')
-        .replace(/&#39;|&apos;/g, "'")
-        .replace(/&lt;/g, '<')
-        .replace(/&gt;/g, '>');
+    // B27-40: Decode HTML character references in ONE single pass so nested entities such as
+    // `&amp;quot;` decode to `&quot;` rather than being double-decoded into `"`!
+    return String(raw || '').replace(/&(amp|quot|#39|apos|lt|gt);/gi, (match, name) => {
+        switch (name.toLowerCase()) {
+            case 'amp': return '&';
+            case 'quot': return '"';
+            case '#39':
+            case 'apos': return "'";
+            case 'lt': return '<';
+            case 'gt': return '>';
+            default: return match;
+        }
+    });
 }
 
 function extractHtmlLinkHrefs(htmlText) {

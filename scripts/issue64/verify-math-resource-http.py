@@ -32,6 +32,18 @@ class MathResourceObservationServer(ThreadingHTTPServer):
         self.active_sockets: set[socket.socket] = set()
         self.observation_incomplete = False
         self.incomplete_reasons: list[str] = []
+    def __init__(self, server_address, *, socket_timeout: float = 2.0):
+        import uuid as _uuid
+        self.socket_timeout = socket_timeout
+        self.requests_lock = threading.Lock()
+        self.request_records: list[dict] = []
+        self.in_flight = 0
+        self.in_flight_idle = threading.Condition(self.requests_lock)
+        self.active_sockets: set[socket.socket] = set()
+        self.observation_incomplete = False
+        self.incomplete_reasons: list[str] = []
+        self._barrier_path = f'/__flux_drain_barrier__{_uuid.uuid4().hex}'
+        self._barrier_event = threading.Event()
         self._closed = False
         self._thread: threading.Thread | None = None
         super().__init__(server_address, _MathResourceHandler)
@@ -39,6 +51,62 @@ class MathResourceObservationServer(ThreadingHTTPServer):
     def start_background(self) -> None:
         self._thread = threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
         self._thread.start()
+
+    def _socket_has_pending_connection(self) -> bool:
+        import select as _select
+        sock = getattr(self, 'socket', None)
+        if sock is None:
+            return False
+        try:
+            fd = sock.fileno()
+        except Exception:
+            fd = -1
+        if fd < 0:
+            # Support test doubles exposing a pending queue without a real OS file descriptor.
+            pending_q = getattr(sock, 'pending_queue', None)
+            if pending_q is not None:
+                return len(pending_q) > 0
+            return False
+        try:
+            r, _, _ = _select.select([sock], [], [], 0.0)
+            return bool(r)
+        except Exception:
+            return False
+
+    def _run_shutdown_barrier(self, timeout: float) -> bool:
+        """B27-34: Send a bounded end-of-observation sentinel through the live accept loop so any
+        connection already queued in the kernel listen backlog is accepted and counted BEFORE
+        `shutdown()` / `server_close()` runs."""
+        if self._thread is None or not self._thread.is_alive():
+            if self._socket_has_pending_connection():
+                self.mark_incomplete('Unaccepted connection(s) remained queued on listening socket before shutdown')
+                return False
+            return True
+        host, port = self.server_address[0], self.server_address[1]
+        connect_host = '127.0.0.1' if host in ('', '0.0.0.0') else host
+        deadline = time.monotonic() + max(0.05, float(timeout))
+        self._barrier_event.clear()
+        try:
+            with socket.create_connection((connect_host, port), timeout=max(0.05, deadline - time.monotonic())) as probe_sock:
+                probe_sock.settimeout(max(0.05, deadline - time.monotonic()))
+                req = (
+                    f'GET {self._barrier_path} HTTP/1.1\r\n'
+                    f'Host: {connect_host}:{port}\r\n'
+                    f'Connection: close\r\n\r\n'
+                ).encode('ascii')
+                probe_sock.sendall(req)
+                while time.monotonic() < deadline:
+                    chunk = probe_sock.recv(1024)
+                    if not chunk:
+                        break
+        except OSError as exc:
+            self.mark_incomplete(f'End-of-observation HTTP drain barrier failed: {exc}')
+            return False
+        rem = max(0.01, deadline - time.monotonic())
+        if not self._barrier_event.wait(timeout=rem):
+            self.mark_incomplete('End-of-observation HTTP drain barrier timed out before accept loop processed sentinel')
+            return False
+        return True
 
     def process_request(self, request, client_address):
         # B23-45: Count the accepted connection BEFORE handing it to the worker thread so a slow
@@ -78,19 +146,36 @@ class MathResourceObservationServer(ThreadingHTTPServer):
             self.incomplete_reasons.append(reason)
 
     def shutdown_and_drain(self, *, drain_timeout: float = 5.0) -> tuple[bool, list[str]]:
+        deadline = time.monotonic() + max(0.05, float(drain_timeout))
+        reasons: list[str] = []
         if not self._closed:
             self._closed = True
-            self.shutdown()
+            # B27-34: Establish end-of-observation barrier BEFORE stopping accept loop so already
+            # queued backlog connections are dispatched and counted instead of silently discarded!
+            barrier_ok = self._run_shutdown_barrier(max(0.05, deadline - time.monotonic()))
+            if self._thread is not None and self._thread.is_alive():
+                self.shutdown()
+            # Drain any late connection that arrived in the narrow window right as shutdown ran!
+            while self._socket_has_pending_connection():
+                if time.monotonic() >= deadline:
+                    self.mark_incomplete('Queued HTTP connection(s) could not be drained before server close deadline')
+                    break
+                try:
+                    self._handle_request_noblock()
+                except Exception as exc:
+                    self.mark_incomplete(f'Failed to drain queued HTTP connection before close: {exc}')
+                    break
             self.server_close()
-        reasons: list[str] = []
+            if not barrier_ok:
+                pass  # reason already recorded in self.incomplete_reasons via mark_incomplete
         if self._thread is not None:
-            self._thread.join(timeout=max(0.05, float(drain_timeout)))
+            self._thread.join(timeout=max(0.05, deadline - time.monotonic()))
             if self._thread.is_alive():
                 reasons.append('HTTP server accept loop thread did not exit before drain deadline')
         with self.in_flight_idle:
             drained = self.in_flight_idle.wait_for(
                 lambda: self.in_flight == 0,
-                timeout=max(0.05, float(drain_timeout)),
+                timeout=max(0.05, deadline - time.monotonic()),
             )
             remaining = self.in_flight
             lingering = list(self.active_sockets) if not drained else []
@@ -237,6 +322,19 @@ class _MathResourceHandler(BaseHTTPRequestHandler):
                 self.server.request_records.append({'method': cmd, 'path': pth, 'incomplete': True})
             self.server.mark_incomplete(f'Premature EOF or unterminated HTTP header before blank terminator for {cmd} {pth}')
             return
+        if self.command == 'GET' and self.path == self.server._barrier_path:
+            # B27-34: Internal end-of-observation drain barrier sentinel — acknowledge without
+            # polluting observed application request records!
+            self.close_connection = True
+            self.server._barrier_event.set()
+            try:
+                self.send_response(204)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                self.wfile.flush()
+            except OSError:
+                pass
+            return
         with self.server.requests_lock:
             self.server.request_records.append({'method': str(self.command or ''), 'path': str(self.path or '')})
         mname = 'do_' + self.command
@@ -294,10 +392,69 @@ class _ProbeInterrupted(BaseException):
         self.signum = signum
 
 
+def _register_stage_child_pgid(pgid: int) -> None:
+    """B27-35: Publish the nested probe PGID to the outer stage supervisor via
+    FLUX_STAGE_CHILD_PGIDS_FILE so even an outer SIGKILL of Python cleans up the probe session."""
+    pgids_file = os.environ.get('FLUX_STAGE_CHILD_PGIDS_FILE', '').strip()
+    if not pgids_file:
+        return
+    try:
+        p = Path(pgids_file)
+        if p.is_symlink():
+            return
+        lstart = ''
+        try:
+            r = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pgid)], capture_output=True, text=True, timeout=1.0)
+            if r.returncode == 0:
+                lstart = ' '.join(r.stdout.strip().split())
+        except Exception:
+            pass
+        tmp = p.parent / f'.{p.name}.{os.getpid()}.tmp'
+        existing = p.read_text(encoding='utf-8') if p.is_file() else ''
+        lines = [ln for ln in existing.splitlines() if ln.strip() and not ln.startswith(f'{pgid}|')]
+        lines.append(f'{pgid}|{lstart}')
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            fh.write('\n'.join(lines) + '\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _unregister_stage_child_pgid(pgid: int) -> None:
+    pgids_file = os.environ.get('FLUX_STAGE_CHILD_PGIDS_FILE', '').strip()
+    if not pgids_file:
+        return
+    try:
+        p = Path(pgids_file)
+        if not p.is_file() or p.is_symlink():
+            return
+        lines = [ln for ln in p.read_text(encoding='utf-8').splitlines() if ln.strip() and not ln.startswith(f'{pgid}|')]
+        tmp = p.parent / f'.{p.name}.{os.getpid()}.tmp'
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8') as fh:
+            if lines:
+                fh.write('\n'.join(lines) + '\n')
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
 def _quiesce_probe_group(proc: subprocess.Popen, pgid: int) -> bool:
-    """B24-31, B24-33, B25-41: Terminate and reap an entire probe process group with bounded
-    TERM -> KILL waits while deferring any second HUP/INT/TERM signal across the entire teardown
-    so escalation and group verification always complete atomically."""
+    """B24-31, B24-33, B25-41 & B27-35: Terminate and reap an entire probe process group with
+    coordinated bounded TERM -> KILL waits (default 0.5s TERM grace so inner escalation finishes
+    well within the outer 1.5s stage-supervisor TERM window!) while deferring secondary signals."""
+    raw_grace = os.environ.get('FLUX_HTTP_PROBE_TERM_GRACE_SEC', '0.5')
+    try:
+        term_grace = float(raw_grace)
+        if not (0.05 <= term_grace <= 5.0):
+            term_grace = 0.5
+    except ValueError:
+        term_grace = 0.5
     shielded: dict[int, object] = {}
     for _s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
         try:
@@ -312,7 +469,7 @@ def _quiesce_probe_group(proc: subprocess.Popen, pgid: int) -> bool:
             pass
         except OSError:
             pass
-        td = time.monotonic() + 1.5
+        td = time.monotonic() + term_grace
         while time.monotonic() < td and (proc.poll() is None or _group_alive(pgid)):
             time.sleep(0.02)
         if proc.poll() is None or _group_alive(pgid):
@@ -330,7 +487,10 @@ def _quiesce_probe_group(proc: subprocess.Popen, pgid: int) -> bool:
                 proc.wait(timeout=0.2)
             except subprocess.TimeoutExpired:
                 pass
-        return proc.poll() is not None and not _group_alive(pgid)
+        quiesced = proc.poll() is not None and not _group_alive(pgid)
+        if quiesced:
+            _unregister_stage_child_pgid(pgid)
+        return quiesced
     finally:
         for _s, _h in shielded.items():
             try:
@@ -376,6 +536,7 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
             start_new_session=True,
         )
         pgid = proc.pid
+        _register_stage_child_pgid(pgid)
         in_critical_launch = False
         if interrupted_sig is not None:
             raise _ProbeInterrupted(interrupted_sig)
@@ -417,6 +578,7 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
                 return 125, stdout or '', (stderr or '') + f'\n{note}\n'
         # B26-29: Normalize negative Python signal return codes to `128 + signal` so the outer
         # runner and stage supervisor classify child signals as `interrupted`!
+        _unregister_stage_child_pgid(pgid)
         if rc is None:
             rc = 1
         elif rc < 0:

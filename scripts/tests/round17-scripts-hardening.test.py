@@ -1915,9 +1915,15 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
     # MARK: - B17-27: round11/12/13 clean_git_env unconditionally isolates caller FLUX_QL_USER_LOCK_FILE
 
     def test_b17_27_installer_test_suites_ignore_ambient_caller_ql_lock(self):
-        prev = os.environ.get('FLUX_QL_USER_LOCK_FILE')
-        ambient = '/tmp/ambient-parent-caller-ql.flock'
-        os.environ['FLUX_QL_USER_LOCK_FILE'] = ambient
+        prev_lock = os.environ.get('FLUX_QL_USER_LOCK_FILE')
+        prev_state = os.environ.get('FLUX_QL_USER_COMMIT_STATE_FILE')
+        prev_marker = os.environ.get('FLUX_QL_USER_UNRESOLVED_FILE')
+        ambient_lock = '/tmp/ambient-parent-caller-ql.flock'
+        ambient_state = '/tmp/ambient-parent-caller-ql.state'
+        ambient_marker = '/tmp/ambient-parent-caller-ql.marker'
+        os.environ['FLUX_QL_USER_LOCK_FILE'] = ambient_lock
+        os.environ['FLUX_QL_USER_COMMIT_STATE_FILE'] = ambient_state
+        os.environ['FLUX_QL_USER_UNRESOLVED_FILE'] = ambient_marker
         try:
             for fname in (
                 'round11-scripts-hardening.test.py',
@@ -1930,16 +1936,39 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                 default_env = mod.clean_git_env()
                 self.assertNotEqual(
                     default_env['FLUX_QL_USER_LOCK_FILE'],
-                    ambient,
+                    ambient_lock,
                     f'B17-27: {fname} inherited ambient caller FLUX_QL_USER_LOCK_FILE',
                 )
-                explicit_env = mod.clean_git_env(FLUX_QL_USER_LOCK_FILE='/tmp/explicit-case.flock')
+                self.assertNotEqual(
+                    default_env.get('FLUX_QL_USER_COMMIT_STATE_FILE'),
+                    ambient_state,
+                    f'B27-37: {fname} inherited ambient caller FLUX_QL_USER_COMMIT_STATE_FILE',
+                )
+                self.assertNotEqual(
+                    default_env.get('FLUX_QL_USER_UNRESOLVED_FILE'),
+                    ambient_marker,
+                    f'B27-37: {fname} inherited ambient caller FLUX_QL_USER_UNRESOLVED_FILE',
+                )
+                self.assertEqual(
+                    Path(default_env['FLUX_QL_USER_COMMIT_STATE_FILE']).parent,
+                    Path(default_env['FLUX_QL_USER_LOCK_FILE']).parent,
+                )
+                explicit_env = mod.clean_git_env(
+                    FLUX_QL_USER_LOCK_FILE='/tmp/explicit-case.flock',
+                    FLUX_QL_USER_COMMIT_STATE_FILE='/tmp/explicit-case.state',
+                )
                 self.assertEqual(explicit_env['FLUX_QL_USER_LOCK_FILE'], '/tmp/explicit-case.flock')
+                self.assertEqual(explicit_env['FLUX_QL_USER_COMMIT_STATE_FILE'], '/tmp/explicit-case.state')
         finally:
-            if prev is None:
-                os.environ.pop('FLUX_QL_USER_LOCK_FILE', None)
-            else:
-                os.environ['FLUX_QL_USER_LOCK_FILE'] = prev
+            for k, prev in (
+                ('FLUX_QL_USER_LOCK_FILE', prev_lock),
+                ('FLUX_QL_USER_COMMIT_STATE_FILE', prev_state),
+                ('FLUX_QL_USER_UNRESOLVED_FILE', prev_marker),
+            ):
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
 
 
 if __name__ == '__main__':

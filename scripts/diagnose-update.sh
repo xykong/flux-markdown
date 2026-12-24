@@ -591,13 +591,15 @@ stop_tree() {
 # child with positional arguments so supervised `/bin/sh -c 'exec "$@"'` execution actually launches it
 # (never failing with rc=127 trying to exec a Bash shell function name) while failing closed if ps fails!
 process_snapshot() {
-  /bin/bash -o pipefail -c '"$1" -axo pid=,ppid=,etime=,comm= 2>/dev/null | /usr/bin/awk -v app="$2/Contents/" -v cache="$3" '\''index($0,app) || index($0,cache)'\''' _ \
+  # B27-43: Pass literal paths through environment variables (`ENVIRON`) instead of awk `-v`
+  # so valid paths containing backslashes (e.g. `\t`) are never escape-interpreted by awk!
+  /bin/bash -o pipefail -c '"$1" -axo pid=,ppid=,etime=,comm= 2>/dev/null | FLUX_AWK_APP="$2/Contents/" FLUX_AWK_CACHE="$3" /usr/bin/awk '\''index($0,ENVIRON["FLUX_AWK_APP"]) || index($0,ENVIRON["FLUX_AWK_CACHE"])'\''' _ \
     "${PS_BIN:-/bin/ps}" "$app" "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/"
 }
 capture_process_snapshot() {
   local label=$1
-  # B25-29: Use capture_stdout_only so ps stderr is separated and never reaches the process extractor!
-  capture_stdout_only "$label" /bin/bash -o pipefail -c '"$1" -axo pid=,ppid=,etime=,comm= | /usr/bin/awk -v app="$2/Contents/" -v cache="$3" '\''index($0,app) || index($0,cache)'\''' _ \
+  # B25-29 & B27-43: Separate ps stderr and pass literal paths via ENVIRON (not awk -v)!
+  capture_stdout_only "$label" /bin/bash -o pipefail -c '"$1" -axo pid=,ppid=,etime=,comm= | FLUX_AWK_APP="$2/Contents/" FLUX_AWK_CACHE="$3" /usr/bin/awk '\''index($0,ENVIRON["FLUX_AWK_APP"]) || index($0,ENVIRON["FLUX_AWK_CACHE"])'\''' _ \
     "${PS_BIN:-/bin/ps}" "$app" "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/"
 }
 # B15-21: Parent-owned supervisor for open-ended background collectors (e.g. `log stream`) with an
@@ -708,6 +710,8 @@ start_supervised_stream() {
       exit 125 if kill(0, -$cpid);
     }
     $write_quiesced->();
+    # B27-27: Never drop a latched interruption signal received while draining descendants!
+    exit(128 + $stop_sig) if $stop_sig;
     exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
   ' -- "$stop_file" "$max_life_sec" "$out_file" "$@" &
 }
@@ -1291,8 +1295,10 @@ artifacts_and_crashes() {
   local candidate i=0 before after hash cp_rc=0
   local cache_root="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle"
   local crash_root="$HOME/Library/Logs/DiagnosticReports"
-  if capture_stdout_only archive-index /usr/bin/find "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle" -maxdepth 6 -type f -mmin -10 \( -name '*.dmg' -o -name '*.zip' \) -print; then
-    while IFS= read -r candidate && [ "$i" -lt 2 ]; do
+  # B27-45: Use NUL-delimited `-print0` / `read -r -d ''` so filenames containing newlines can
+  # never split and select an unrelated prefix sentinel file!
+  if capture_stdout_only archive-index /usr/bin/find "$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle" -maxdepth 6 -type f -mmin -10 \( -name '*.dmg' -o -name '*.zip' \) -print0; then
+    while IFS= read -r -d '' candidate && [ "$i" -lt 2 ]; do
       case "$candidate" in "$cache_root"/*) ;; *) continue;; esac
       [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
       before=$(/usr/bin/stat -f '%z:%m' "$candidate" 2>/dev/null) || continue
@@ -1308,9 +1314,9 @@ artifacts_and_crashes() {
       i=$((i+1))
     done < "$raw/archive-index.txt"
   fi
-  if capture_stdout_only final-crash-index /usr/bin/find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -type f -mmin -10 \( -name 'Updater*.ips' -o -name 'Autoupdate*.ips' -o -name 'FluxMarkdown*.ips' -o -name 'Updater*.crash' -o -name 'Autoupdate*.crash' -o -name 'FluxMarkdown*.crash' \) -print; then
+  if capture_stdout_only final-crash-index /usr/bin/find "$HOME/Library/Logs/DiagnosticReports" -maxdepth 1 -type f -mmin -10 \( -name 'Updater*.ips' -o -name 'Autoupdate*.ips' -o -name 'FluxMarkdown*.ips' -o -name 'Updater*.crash' -o -name 'Autoupdate*.crash' -o -name 'FluxMarkdown*.crash' \) -print0; then
     i=0
-    while IFS= read -r candidate && [ "$i" -lt 3 ]; do
+    while IFS= read -r -d '' candidate && [ "$i" -lt 3 ]; do
       case "$candidate" in "$crash_root"/*) ;; *) continue;; esac
       [ -f "$candidate" ] && [ ! -L "$candidate" ] || continue
       cp_rc=0; capture "crash-$i-prefix" /usr/bin/head -c 30000 "$candidate" || cp_rc=$?
@@ -1745,11 +1751,16 @@ while true; do
   CAPTURE_BUDGET_SEC="$rem_sec" capture_process_snapshot "sample-$sample-processes" || snap_rc=$?
   # B15-24: Only feed verified exit=0 process snapshots into pids.txt and safe/processes.txt!
   if [ "$snap_rc" -eq 0 ]; then
-    # B25-29 & B26-36: Enforce strict PID, PPID, and ps etime grammar INCLUDING component ranges
-    # (seconds <= 59, minutes <= 59, hours <= 23 with day prefix or H:MM:SS, rejecting `89:99` and
-    # `1-25:10:00` and day-prefix without hours!), escape literal Updater\.app dot, and emit a fixed
-    # marker on malformed rows without attributing PIDs!
-    /usr/bin/awk -v sample="$sample" -v app="$app" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" '
+    # B25-29, B26-36 & B27-43: Enforce strict PID, PPID, and ps etime grammar INCLUDING component
+    # ranges, escape literal Updater\.app dot, emit a fixed marker on malformed rows without
+    # attributing PIDs, and pass literal paths via ENVIRON so backslashes never get unescaped!
+    FLUX_AWK_APP="$app" FLUX_AWK_CACHE="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" FLUX_AWK_PIDS="$raw/pids.txt" \
+    /usr/bin/awk -v sample="$sample" '
+      BEGIN {
+        app = ENVIRON["FLUX_AWK_APP"]
+        cache = ENVIRON["FLUX_AWK_CACHE"]
+        pids = ENVIRON["FLUX_AWK_PIDS"]
+      }
       function valid_etime(et,    rest, parts, n, hh, mm, ss) {
         if (et ~ /^[0-9]+-/) {
           if (et !~ /^[0-9]+-[0-9]{1,2}:[0-9]{2}:[0-9]{2}$/) return 0
@@ -1795,7 +1806,7 @@ while true; do
         if (malformed) {
           print "sample=" sample " processRowMalformed=true"
         }
-      }' pids="$raw/pids.txt" "$raw/sample-$sample-processes.txt" >> "$safe/processes.txt"
+      }' "$raw/sample-$sample-processes.txt" >> "$safe/processes.txt"
   else
     printf 'sample=%s processSnapshotFailed=true exit=%s\n' "$sample" "$snap_rc" >> "$safe/processes.txt"
   fi
@@ -1808,11 +1819,10 @@ while true; do
       job_rc=0
       CAPTURE_BUDGET_SEC="$rem_sec" capture_stdout_only "sample-$sample-$domain-$job" "${FLUX_LAUNCHCTL_BIN:-/bin/launchctl}" print "$domain/$uid/com.xykong.Markdown-sparkle-$job" || job_rc=$?
       if [ "$job_rc" -eq 0 ] && [ "$(/usr/bin/stat -f %z "$raw/sample-$sample-$domain-$job.txt")" -lt 32768 ]; then
-        # B24-21 & B25-30: Parse ONLY direct top-level fields of the launchd job block by recognizing
-        # structural block openers (`= {$` / `^{$`, excluding `=>` arrow scalars and scalar-map blocks
-        # like `environment = {`) and structural closers (`^}$`) separately from scalar values so
-        # literal `{` or `}` in environment values can NEVER promote nested fields or break depth!
-        /usr/bin/awk -v sample="$sample" -v domain="$domain" -v job="$job" '
+        # B24-21, B25-30, B27-43 & B27-44: Parse ONLY direct top-level fields of the launchd job
+        # block, pass pids via ENVIRON, and flag balanced-but-uninformative roots (0 top-level
+        # recognized fields) as launchctlAmbiguous=true instead of dropping the sample silently!
+        FLUX_AWK_PIDS="$raw/pids.txt" /usr/bin/awk -v sample="$sample" -v domain="$domain" -v job="$job" '
           function is_struct_close(s) {
             return (s ~ /^[[:space:]]*\}[[:space:]]*$/)
           }
@@ -1948,6 +1958,7 @@ while true; do
             }
           }
           END {
+            pids = ENVIRON["FLUX_AWK_PIDS"]
             if (saw_brace) {
               if (!seen_root || !root_closed || depth != 0 || malformed) {
                 print "sample=" sample " domain=" domain " job=" job " launchctlAmbiguous=true"
@@ -1960,10 +1971,10 @@ while true; do
               state_count = f_state_count; state_val = f_state_val; state_conflict = f_state_conflict
               pid_count = f_pid_count; pid_val = f_pid_val; pid_conflict = f_pid_conflict
               exit_count = f_exit_count; exit_val = f_exit_val; exit_conflict = f_exit_conflict
-              if ((state_count + pid_count + exit_count) == 0) {
-                print "sample=" sample " domain=" domain " job=" job " launchctlAmbiguous=true"
-                exit 0
-              }
+            }
+            if ((state_count + pid_count + exit_count) == 0) {
+              print "sample=" sample " domain=" domain " job=" job " launchctlAmbiguous=true"
+              exit 0
             }
             if (state_conflict) {
               print "sample=" sample " domain=" domain " job=" job " state=ambiguous"
@@ -1982,7 +1993,7 @@ while true; do
               print "sample=" sample " domain=" domain " job=" job " lastExit=" exit_val
             }
           }
-        ' pids="$raw/pids.txt" "$raw/sample-$sample-$domain-$job.txt" >> "$safe/jobs.txt"
+        ' "$raw/sample-$sample-$domain-$job.txt" >> "$safe/jobs.txt"
       else
         printf 'sample=%s domain=%s job=%s launchctlFailed=true exit=%s\n' "$sample" "$domain" "$job" "$job_rc" >> "$safe/jobs.txt"
       fi

@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from diagnostic_summary import leak_summary
-from process_identity import normalize_lstart, process_lstart, process_ppid
+from process_identity import extract_memphase_records, normalize_lstart, process_lstart, process_ppid
 
 
 class _DriverTerminationSignal(BaseException):
@@ -41,26 +41,13 @@ signal.signal(signal.SIGINT, _handle_driver_signal)
 signal.signal(signal.SIGHUP, _handle_driver_signal)
 
 
-def read_memphases(trace_path: Path):
-    phases = []
+def read_memphases(trace_path: Path, *, allow_partial_trailing: bool = True):
+    """B27-50: Read ONLY complete physical LF-terminated MEMPHASE lines anchored at the exact
+    emitted prefix (`JS: MEMPHASE ` or line-start `MEMPHASE `), deferring incomplete live lines."""
     if not trace_path.exists():
-        return phases
-    for line in trace_path.read_text(encoding='utf-8', errors='replace').splitlines():
-        if 'MEMPHASE ' not in line:
-            continue
-        _, rest = line.split('MEMPHASE ', 1)
-        parts = rest.strip().split(' ', 1)
-        if not parts:
-            continue
-        phase_name = parts[0]
-        payload = None
-        if len(parts) > 1:
-            try:
-                payload = json.loads(parts[1].strip())
-            except ValueError:
-                payload = None
-        phases.append((phase_name, payload, parts[1] if len(parts) > 1 else ''))
-    return phases
+        return []
+    raw_trace = trace_path.read_text(encoding='utf-8', errors='replace')
+    return extract_memphase_records(raw_trace, allow_partial_trailing=allow_partial_trailing)
 
 
 here = Path(__file__).resolve().parent
@@ -131,7 +118,9 @@ with (out / 'monitor.log').open('w') as log:
                         raise RuntimeError(f'Malformed MEMPHASE cleared-0 payload: {raw_json!r}')
                     if (
                         parsed.get('cleared') is not True
+                        or type(parsed.get('math')) is not int
                         or parsed.get('math') != 0
+                        or type(parsed.get('stages')) is not int
                         or parsed.get('stages') != 0
                         or parsed.get('heading') != 'Cleared'
                     ):

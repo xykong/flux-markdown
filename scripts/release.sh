@@ -118,8 +118,75 @@ if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', cur_ver):
 
 head = git_out('rev-parse', '--verify', 'HEAD').strip()
 
+def _reconcile_interrupted_portfile_commit_index(path_s: str, expected_bytes: bytes | None = None) -> bool:
+    """B27-22: If a previous Portfile commit succeeded in advancing HEAD via `update-ref` and was
+    interrupted BEFORE updating the real git index, reconcile ONLY that exact recorded state under
+    the git index lock and retire the marker! Genuine differing staged edits are left untouched."""
+    marker = Path('build/artifacts/.portfile-commit-intent.json')
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        rec = json.loads(marker.read_text(encoding='utf-8'))
+    except Exception:
+        return False
+    if not isinstance(rec, dict) or rec.get('path') != path_s:
+        return False
+    cur_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+    if cur_head != rec.get('new_commit'):
+        # HEAD did not advance to new_commit (e.g. interrupted before update-ref): retire stale marker if at old_head.
+        if cur_head == rec.get('old_head'):
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
+    tree_lines = [l for l in git_out('ls-tree', 'HEAD', '--', path_s).splitlines() if l.strip()]
+    stage_lines = [l for l in git_out('ls-files', '--stage', '--', path_s).splitlines() if l.strip()]
+    if len(tree_lines) != 1 or len(stage_lines) != 1:
+        return False
+    head_meta = tree_lines[0].split('\t', 1)[0].split()
+    idx_meta = stage_lines[0].split('\t', 1)[0].split()
+    if len(head_meta) < 3 or len(idx_meta) < 3 or idx_meta[2] != '0':
+        return False
+    head_mode, head_oid = head_meta[0], head_meta[2]
+    idx_mode, idx_oid = idx_meta[0], idx_meta[1]
+    if head_mode != rec.get('head_mode') or head_oid != rec.get('blob_oid'):
+        return False
+    wt_bytes = Path(path_s).read_bytes() if Path(path_s).is_file() and not Path(path_s).is_symlink() else None
+    if wt_bytes is None or hashlib.sha256(wt_bytes).hexdigest() != rec.get('expected_sha256'):
+        return False
+    if expected_bytes is not None and wt_bytes != expected_bytes:
+        return False
+    if idx_mode == head_mode and idx_oid == head_oid:
+        marker.unlink(missing_ok=True)
+        return True
+    if idx_mode == rec.get('orig_idx_mode') and idx_oid == rec.get('orig_idx_oid'):
+        subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{head_oid},{path_s}'], check=True)
+        subprocess.run(['git', 'update-index', '--refresh', '--', path_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        marker.unlink(missing_ok=True)
+        return True
+    return False
+
+
+# B27-22: Reconcile an exact interrupted Portfile index update (after HEAD already advanced via
+# `update-ref`) BEFORE checking dirty_paths or entering pre-commit cases, so we never reject or
+# duplicate-commit an already-committed Portfile while genuinely differing staged edits stay rejected!
+if _reconcile_interrupted_portfile_commit_index('macports/Portfile'):
+    raw_after = git_bytes('status', '--porcelain=v1', '-z', '--untracked-files=no')
+    dirty_paths = {
+        e[3:].decode('utf-8', 'surrogateescape')
+        for e in raw_after.split(b'\0')
+        if len(e) >= 4
+    }
+    if not dirty_paths:
+        sys.stderr.write('ℹ️  Reconciled interrupted git index update for committed macports/Portfile.\n')
+        raise SystemExit(0)
+
+
 def check_index_matches_worktree(path_s: str, expected_bytes: bytes) -> tuple[str, str, str]:
-    """B25-16: Verify full stage-0 entry (mode + stage uniqueness + blob) against HEAD and expected bytes."""
+    """B25-16 & B27-22: Reconcile any exact interrupted Portfile index update first, then verify
+    full stage-0 entry (mode + stage uniqueness + blob) against HEAD and expected bytes."""
+    _reconcile_interrupted_portfile_commit_index(path_s, expected_bytes)
     tree_lines = [l for l in git_out('ls-tree', 'HEAD', '--', path_s).splitlines() if l.strip()]
     if len(tree_lines) != 1:
         sys.exit(f'❌ Unexpected HEAD tree entry for {path_s}: {tree_lines!r}')
@@ -181,7 +248,35 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
         _, pre_ref_mode, pre_ref_oid = check_index_matches_worktree(path_s, expected_bytes)
         if (pre_ref_mode, pre_ref_oid) != (orig_idx_mode, orig_idx_oid):
             sys.exit(f'❌ Concurrent staged index edit detected on {path_s} right before commit; leaving HEAD and index untouched.')
+        # B27-22: Record exact commit/index transition BEFORE moving HEAD so an interruption between
+        # `update-ref` and `update-index` can safely reconcile the real index on resume!
+        pf_marker = Path('build/artifacts/.portfile-commit-intent.json')
+        pf_marker.parent.mkdir(parents=True, exist_ok=True)
+        mfd, mtmp = _tf.mkstemp(prefix='.pf-commit-', suffix='.tmp', dir=str(pf_marker.parent))
+        try:
+            with os.fdopen(mfd, 'w', encoding='utf-8') as mfh:
+                mfh.write(json.dumps({
+                    'path': path_s,
+                    'old_head': old_head,
+                    'new_commit': new_commit,
+                    'head_mode': head_mode,
+                    'blob_oid': blob_oid,
+                    'orig_idx_mode': orig_idx_mode,
+                    'orig_idx_oid': orig_idx_oid,
+                    'expected_sha256': hashlib.sha256(expected_bytes).hexdigest(),
+                }, sort_keys=True) + '\n')
+                mfh.flush()
+                os.fsync(mfh.fileno())
+            os.replace(mtmp, pf_marker)
+        except BaseException:
+            try:
+                os.unlink(mtmp)
+            except OSError:
+                pass
+            raise
         subprocess.run(['git', 'update-ref', '-m', f'commit: {commit_msg}', 'HEAD', new_commit, old_head], check=True)
+        if os.environ.get('FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF') == '1':
+            os._exit(96)
     finally:
         try:
             os.unlink(tmp_idx)
@@ -194,6 +289,10 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
         if len(cm) >= 3 and cm[2] == '0' and cm[0] == orig_idx_mode and cm[1] == orig_idx_oid:
             subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{blob_oid},{path_s}'], check=True)
             subprocess.run(['git', 'update-index', '--refresh', '--', path_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                Path('build/artifacts/.portfile-commit-intent.json').unlink(missing_ok=True)
+            except OSError:
+                pass
         else:
             sys.stderr.write(f'⚠️  Real index for {path_s} changed concurrently after commit {new_commit[:12]}; preserved real index untouched.\n')
     return new_commit
@@ -1838,7 +1937,7 @@ if RELEASE_HOLDING_LOCK=1 FLUX_PORTFILE_DIGEST_OUT="$PORTFILE_DIGEST_FILE" FLUX_
             # commit verified Portfile bytes through an isolated index, leaving any concurrent
             # staged edit untouched!
             PORTFILE_PUSH_COMMIT=$(python3 - "$TAG" "$EXPECTED_PORTFILE_SHA" <<'PY_COMMIT_PF'
-import hashlib, os, re, subprocess, sys, tempfile
+import hashlib, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 tag, expected_sha = sys.argv[1:3]
@@ -1890,7 +1989,33 @@ try:
     _, pre_m, pre_o = verify_stage0()
     if (pre_m, pre_o) != (orig_idx_mode, orig_idx_oid):
         sys.exit(f'❌ Concurrent staged index edit on {path_s} right before commit; leaving HEAD and index untouched.')
+    pf_marker = Path('build/artifacts/.portfile-commit-intent.json')
+    pf_marker.parent.mkdir(parents=True, exist_ok=True)
+    mfd, mtmp = tempfile.mkstemp(prefix='.pf-commit-', suffix='.tmp', dir=str(pf_marker.parent))
+    try:
+        with os.fdopen(mfd, 'w', encoding='utf-8') as mfh:
+            mfh.write(json.dumps({
+                'path': path_s,
+                'old_head': old_head,
+                'new_commit': new_commit,
+                'head_mode': head_mode,
+                'blob_oid': blob_oid,
+                'orig_idx_mode': orig_idx_mode,
+                'orig_idx_oid': orig_idx_oid,
+                'expected_sha256': hashlib.sha256(pf_bytes).hexdigest(),
+            }, sort_keys=True) + '\n')
+            mfh.flush()
+            os.fsync(mfh.fileno())
+        os.replace(mtmp, pf_marker)
+    except BaseException:
+        try:
+            os.unlink(mtmp)
+        except OSError:
+            pass
+        raise
     subprocess.run(['git', 'update-ref', '-m', f'commit: {msg}', 'HEAD', new_commit, old_head], check=True)
+    if os.environ.get('FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF') == '1':
+        os._exit(96)
 finally:
     try:
         os.unlink(tmp_idx)
@@ -1902,6 +2027,10 @@ if len(cur_stage) == 1:
     if len(cm) >= 3 and cm[2] == '0' and cm[0] == orig_idx_mode and cm[1] == orig_idx_oid:
         subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{blob_oid},{path_s}'], check=True)
         subprocess.run(['git', 'update-index', '--refresh', '--', path_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            Path('build/artifacts/.portfile-commit-intent.json').unlink(missing_ok=True)
+        except OSError:
+            pass
 print(new_commit)
 PY_COMMIT_PF
             )
