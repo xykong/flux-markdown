@@ -1125,3 +1125,142 @@ test('B27-25: label-merged-pr excludes matched GFM strikethrough spans while pre
   assert.deepEqual(await runBody('Latency ~10ms. Fixes #33.'), [33]);
   assert.deepEqual(await runBody('~~unmatched prefix Fixes #34.'), [34]);
 });
+
+test('B28-25: classify-issues preserves manual removals and detects existing type case-insensitively', async () => {
+  const wf = parseWorkflowYaml('classify-issues.yml');
+  const script = wf.jobs['classify-issue'].steps[0].with.script;
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', 'fetch', 'process', script);
+
+  const repoLabels = [
+    { name: 'Bug' },
+    { name: 'question' },
+    { name: 'renderer' },
+    { name: 'quicklook' },
+  ];
+  const makeFetch = (payload) => async () => ({
+    ok: true,
+    json: async () => ({
+      status: 'completed',
+      output: [{ type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text: JSON.stringify(payload) }] }],
+    }),
+  });
+  const makeProc = (title, body) => ({
+    env: {
+      AZURE_OPENAI_API_KEY: 'test',
+      AZURE_OPENAI_ENDPOINT: 'https://example.invalid/responses',
+      ISSUE_TITLE: title,
+      ISSUE_BODY: body,
+    },
+  });
+
+  // 1. Maintainer removed `renderer` while model ran -> must NOT re-add `renderer`!
+  const added1 = [];
+  const gh1 = {
+    paginate: async () => repoLabels,
+    rest: {
+      issues: {
+        listLabelsForRepo: () => {},
+        get: async () => ({ data: { title: 'T', body: 'B', labels: [{ name: 'question' }] } }),
+        addLabels: async ({ labels }) => { added1.push(...labels); },
+      },
+    },
+  };
+  await runScript(
+    gh1,
+    { repo: { owner: 'xykong', repo: 'flux-markdown' }, payload: { issue: { number: 1, labels: [{ name: 'question' }, { name: 'renderer' }] } } },
+    {},
+    makeFetch({ type: 'question', components: ['renderer', 'quicklook'], platforms: [] }),
+    makeProc('T', 'B')
+  );
+  assert.deepEqual(added1, ['quicklook'], 'Manually removed renderer must not be re-added while new component quicklook is added');
+
+  // 2. Existing manual `Bug` label (capitalized) prevents adding `question` as a second type!
+  const added2 = [];
+  const gh2 = {
+    paginate: async () => repoLabels,
+    rest: {
+      issues: {
+        listLabelsForRepo: () => {},
+        get: async () => ({ data: { title: 'T', body: 'B', labels: [{ name: 'Bug' }] } }),
+        addLabels: async ({ labels }) => { added2.push(...labels); },
+      },
+    },
+  };
+  await runScript(
+    gh2,
+    { repo: { owner: 'xykong', repo: 'flux-markdown' }, payload: { issue: { number: 2, labels: [{ name: 'Bug' }] } } },
+    {},
+    makeFetch({ type: 'question', components: [], platforms: [] }),
+    makeProc('T', 'B')
+  );
+  assert.deepEqual(added2, [], 'Existing capitalized Bug label must prevent adding a second type label');
+});
+
+test('B28-26: label-merged-pr excludes <del>/<s> spans and bare refs in negated series while keeping affirmative sentences', async () => {
+  const wf = parseWorkflowYaml('label-merged-pr.yml');
+  const script = wf.jobs['mark-pending-release-on-merge'].steps[0].with.script;
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', script);
+
+  const runBody = async (body) => {
+    const labeled = [];
+    const github = {
+      rest: {
+        issues: {
+          get: async ({ issue_number }) => ({ data: { number: issue_number, labels: [] } }),
+          addLabels: async ({ issue_number }) => { labeled.push(issue_number); },
+        },
+      },
+    };
+    const context = {
+      repo: { owner: 'xykong', repo: 'flux-markdown' },
+      payload: {
+        repository: { default_branch: 'master' },
+        pull_request: { number: 301, merged: true, base: { ref: 'master' }, body },
+      },
+    };
+    await runScript(github, context, { info: () => {} });
+    return labeled;
+  };
+
+  assert.deepEqual(await runBody('Still open <del>Fixes #11</del> and <s>Closes #12</s>.'), []);
+  assert.deepEqual(await runBody('Does not fix #25, #26 or resolve #27.'), []);
+  assert.deepEqual(await runBody('Still open <del>Fixes #11</del>. Does not fix #25, #26 or resolve #27. Fixes #28.'), [28]);
+});
+
+test('B28-27 & B28-28: go/check.cjs rejects directory script URLs and case-folded HTML entities while keeping valid controls', () => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const repoRoot = path.resolve(__dirname, '../..');
+  const checkSrc = fs.readFileSync(path.join(repoRoot, 'go/check.cjs'), 'utf8');
+  const redirectJs = fs.readFileSync(path.join(repoRoot, 'go/redirect.js'), 'utf8');
+  const mod = { exports: {} };
+  // Load check.cjs functions into an isolated module helper by appending exports
+  const fn = new Function('require', 'module', 'exports', '__dirname', '__filename', checkSrc + '\nmodule.exports = { verifyRedirectPage, extractActiveLocalScripts, decodeHtmlAttributeEntities };');
+  fn(require, mod, mod.exports, path.join(repoRoot, 'go'), path.join(repoRoot, 'go/check.cjs'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flux-b28-go-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'redirect.js'), redirectJs);
+    const runHtml = (srcAttr) => {
+      const p = path.join(tmpDir, 'index.html');
+      fs.writeFileSync(p, `<!doctype html><script src="${srcAttr}"></script>\n`);
+      return mod.exports.verifyRedirectPage(p);
+    };
+
+    // B28-27: Reject directory URLs `redirect.js/` and `redirect.js/.`, accept query `redirect.js?rev=2`!
+    assert.throws(() => runHtml('redirect.js/'), /Directory|non-file/i);
+    assert.throws(() => runHtml('redirect.js/.'), /Directory|non-file/i);
+    assert.equal(runHtml('redirect.js?rev=2').length, 1);
+
+    // B28-28: Case-sensitive HTML named entities (`&period;` works, `&PERIOD;` rejected; numeric works, double-encoded rejected)!
+    assert.equal(runHtml('redirect&period;js').length, 1);
+    assert.throws(() => runHtml('redirect&PERIOD;js'), /does not exist/i);
+    assert.equal(runHtml('redirect&#46;js').length, 1);
+    assert.throws(() => runHtml('redirect&amp;period;js'), /does not exist/i);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -1569,7 +1569,8 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
                 'probe_pid_f.write_text(str(probe.pid), encoding="utf-8")\n'
                 'pgids_file = os.environ.get("FLUX_STAGE_CHILD_PGIDS_FILE", "")\n'
                 'if pgids_file:\n'
-                '    Path(pgids_file).write_text(f"{probe.pid}|test\\n", encoding="utf-8")\n'
+                '    ls = " ".join(subprocess.check_output(["/bin/ps", "-o", "lstart=", "-p", str(probe.pid)], text=True).strip().split())\n'
+                '    Path(pgids_file).write_text(f"{probe.pid}|{ls}\\n", encoding="utf-8")\n'
                 'ready_f.write_text("ready\\n", encoding="utf-8")\n'
                 'time.sleep(60)\n',
                 encoding='utf-8',

@@ -224,8 +224,9 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual((prev / 'FluxMarkdown.app/Contents/Info.plist').read_bytes(), b'PREV-PLIST')
             self.assertEqual((out_dir / 'FluxMarkdown.app/Contents/Info.plist').read_bytes(), b'UNRELATED-OCCUPANT')
 
-            # Successful second-rename case: output_dir matches recorded candidate dev:ino AND plist SHA -> retires stale prev cleanly!
+            # Successful second-rename case: output_dir matches recorded candidate dev:ino, plist SHA, AND full tree SHA -> retires stale prev cleanly!
             (out_dir / 'FluxMarkdown.app/Contents/Info.plist').write_bytes(b'CANDIDATE-PLIST')
+            tree_sha = ns['_bundle_tree_inventory_sha_or_none'](out_dir)
             sidecar.write_text(json.dumps({
                 'version': '1.2.3',
                 'run_id': '901',
@@ -236,6 +237,7 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
                 'prev_dev_ino': dir_id(prev),
                 'candidate_dev_ino': dir_id(out_dir),
                 'candidate_plist_sha256': hashlib.sha256(b'CANDIDATE-PLIST').hexdigest(),
+                'candidate_tree_sha256': tree_sha,
             }), encoding='utf-8')
             recover(build_root, owner_version='1.2.3')
             self.assertFalse(sidecar.exists())
@@ -946,29 +948,39 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
               assert.equal(saves, 0);
               assert.equal(sends, 0);
 
-              // B25-26: Digestless pending transition to T2 clears stale D1 so unchanged T2 does NOT requeue,
-              // while subsequent real edit at T2 fires ONE comment_edited!
+              // B25-26 & B28-24: Digestless pending transition to T2 clears stale D1; same-timestamp
+              // resolution requires explicit content digest confirmation so same-second edits are never
+              // absorbed, while subsequent real edit at T2 fires ONE comment_edited!
               const d1 = '1'.repeat(64);
+              const d2 = w.commentContentDigest(c12);
               const stDelivered = {{
                 version: 1, generation: 2, metadata: meta,
                 comments: {{ '12': '2026-12-22T01:00:00Z' }},
                 commentDigests: {{ '12': d1 }},
                 pending: {{ url: c12.html_url, text: 'legacy', eventKind: 'comment_edited', nextState: {{ commentId: '12', updatedAt: c12.updated_at }} }},
               }};
+              assert.throws(() => w.prepareNextDelivery(stDelivered, issue, [c12], () => {{}}, {{
+                allowBaselineInit: false,
+                resolvePending: 'delivered',
+                expectedPendingGeneration: String(stDelivered.generation),
+                expectedPendingId: w.computePendingTransitionId(stDelivered.pending),
+              }}), /same-second edit/i);
               const res1 = w.prepareNextDelivery(stDelivered, issue, [c12], () => {{}}, {{
                 allowBaselineInit: false,
                 resolvePending: 'delivered',
                 expectedPendingGeneration: String(stDelivered.generation),
                 expectedPendingId: w.computePendingTransitionId(stDelivered.pending),
+                legacyCursor: `comment:12:${{c12.updated_at}}:${{d2}}`,
               }});
-              assert.equal(res1.hasPending, false, 'Digestless delivered T2 must NOT immediately requeue comment_edited!');
+              assert.equal(res1.hasPending, false, 'Confirmed delivered T2 with matching digest must NOT requeue comment_edited!');
               const res2 = w.prepareNextDelivery(stDelivered, issue, [c12], () => {{}}, {{ allowBaselineInit: false }});
               assert.equal(res2.hasPending, false);
               const res3 = w.prepareNextDelivery(stDelivered, issue, [c12v3], () => {{}}, {{ allowBaselineInit: false }});
               assert.equal(res3.status, 'pending-prepared');
               assert.equal(stDelivered.pending.eventKind, 'comment_edited');
 
-              // Same for deliverPending retry path!
+              // Same for deliverPending retry path: digestless delivery clears stale D1 and marks T2
+              // unverified so same-timestamp upstream is NOT silently absorbed, while a newer timestamp T3 queues cleanly!
               const stDeliver = {{
                 version: 1, generation: 2, metadata: meta,
                 comments: {{ '12': '2026-12-22T01:00:00Z' }},
@@ -977,9 +989,10 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
               }};
               await w.deliverPending(stDeliver, async () => {{}}, () => {{}});
               assert.equal(stDeliver.commentDigests['12'], undefined);
-              const res4 = w.prepareNextDelivery(stDeliver, issue, [c12], () => {{}}, {{ allowBaselineInit: false }});
-              assert.equal(res4.hasPending, false);
-              const res5 = w.prepareNextDelivery(stDeliver, issue, [c12v3], () => {{}}, {{ allowBaselineInit: false }});
+              assert.equal(stDeliver.unverifiedCommentTimestamps['12'], c12.updated_at);
+              assert.throws(() => w.prepareNextDelivery(stDeliver, issue, [c12], () => {{}}, {{ allowBaselineInit: false }}), /without a content digest/i);
+              const c12Later = {{ ...c12v3, updated_at: '2026-12-22T03:00:00Z' }};
+              const res5 = w.prepareNextDelivery(stDeliver, issue, [c12Later], () => {{}}, {{ allowBaselineInit: false }});
               assert.equal(res5.status, 'pending-prepared');
             }})().catch(err => {{ console.error(err); process.exit(1); }});
         """)
@@ -1178,7 +1191,10 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
         self.assertEqual(ac._evaluate_screen_media_query('screen and (min-width: 400px) and (max-width: 1200px)'), (True, None))
         self.assertEqual(ac._evaluate_screen_media_query('print, screen and (min-width: 400px) and (max-width: 1200px)'), (True, None))
         self.assertEqual(ac._evaluate_screen_media_query('not (min-width: 100px) and (max-width: 2000px)'), (False, None))
-        self.assertEqual(ac._evaluate_screen_media_query('not (min-width: 1200px) and (max-width: 400px)'), (True, None))
+        # B28-38: Ungrouped condition-only `not (a) and (b)` is invalid per CSS MQ4 (`not all` -> False),
+        # while typed `not screen and (min-width: 1200px) and (max-width: 400px)` is valid and matches screen!
+        self.assertEqual(ac._evaluate_screen_media_query('not (min-width: 1200px) and (max-width: 400px)'), (False, None))
+        self.assertEqual(ac._evaluate_screen_media_query('not screen and (min-width: 1200px) and (max-width: 400px)'), (True, None))
 
     # MARK: - B25-38..B25-48: Issue 64 instrumentation, fonts, memory monitor, HTTP probe, supervisor, review packet, JS diagnostics
     def test_b25_38_to_48_issue64_harnesses(self):

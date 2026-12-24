@@ -604,6 +604,48 @@ def _bundle_plist_sha_or_none(dir_path: Path) -> str | None:
         return None
 
 
+def _bundle_tree_inventory_sha_or_none(dir_path: Path) -> str | None:
+    """B28-09 & B28-10: Hash the complete relative-path, entry-type, mode, symlink-target, and
+    file-content inventory under `dir_path` (followlinks=False) so replacing or deleting an
+    executable/renderer/resource while keeping Info.plist and the root inode is always rejected."""
+    try:
+        st = os.lstat(dir_path)
+        if not os.path.isdir(dir_path) or os.path.islink(dir_path):
+            return None
+        h = hashlib.sha256()
+        for cur_dir, dirnames, filenames in os.walk(dir_path, topdown=True, followlinks=False):
+            dirnames.sort()
+            filenames.sort()
+            cur_p = Path(cur_dir)
+            for name in dirnames + filenames:
+                fp = cur_p / name
+                rel = fp.relative_to(dir_path).as_posix()
+                fst = os.lstat(fp)
+                h.update(rel.encode('utf-8', 'surrogateescape') + b'\0')
+                if os.path.islink(fp):
+                    h.update(b'L' + os.readlink(fp).encode('utf-8', 'surrogateescape') + b'\0')
+                elif os.path.isdir(fp):
+                    h.update(f'D:{fst.st_mode & 0o7777:o}'.encode('ascii') + b'\0')
+                elif os.path.isfile(fp):
+                    fh = hashlib.sha256()
+                    with open(fp, 'rb') as fobj:
+                        while True:
+                            chunk = fobj.read(65536)
+                            if not chunk:
+                                break
+                            fh.update(chunk)
+                    h.update(f'F:{fst.st_mode & 0o7777:o}:{fst.st_size}:'.encode('ascii') + fh.digest() + b'\0')
+                else:
+                    return None
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+class _PromotionTimeoutExpired(Exception):
+    pass
+
+
 @contextlib.contextmanager
 def acquire_promotion_lock(build_root: Path):
     """B25-10 & B26-06: Dedicated build-root promotion lock serializing cross-version promotion
@@ -684,8 +726,10 @@ def _recover_interrupted_promotions(
                 out_raw = str(pstate.get('output_dir') or '').strip()
                 prev_raw = str(pstate.get('displaced_prev') or '').strip()
                 rec_run_id = str(pstate.get('run_id') or '').strip()
+                cand_raw = str(pstate.get('candidate_dir') or '').strip()
                 cand_dev_ino = str(pstate.get('candidate_dev_ino') or '').strip()
                 cand_plist_sha = str(pstate.get('candidate_plist_sha256') or '').strip()
+                cand_tree_sha = str(pstate.get('candidate_tree_sha256') or '').strip()
                 prev_dev_ino = str(pstate.get('prev_dev_ino') or '').strip()
                 stale_dir_dev_ino = str(pstate.get('stale_dir_dev_ino') or '').strip()
                 if not out_raw or not prev_raw:
@@ -720,6 +764,7 @@ def _recover_interrupted_promotions(
                             'refusing to delete or trust modified recovery directory'
                         )
 
+                restored_or_prev_live = False
                 if not output_dir.exists() and not output_dir.is_symlink():
                     if not prev_loc.exists() or prev_loc.is_symlink():
                         raise FileNotFoundError(f'displaced previous directory missing or symlinked at {prev_loc}')
@@ -737,28 +782,51 @@ def _recover_interrupted_promotions(
                         raise OSError(f'exclusive restore from {prev_loc} to {output_dir} failed (destination may be occupied)')
                     if _dir_identity_or_none(output_dir) != prev_dev_ino:
                         raise RuntimeError(f'restored output {output_dir} identity mismatch after restore')
+                    restored_or_prev_live = True
                     sys.stderr.write(f'ℹ️  Recovered interrupted remote extraction {output_dir} from {prev_loc}.\n')
                 else:
-                    # B25-03 & B26-08: Destination is occupied! Verify occupant identity AND displaced
-                    # `prev` directory identity BEFORE retiring `prev_loc`!
+                    # B25-03, B26-08 & B28-10: Destination is occupied! Verify occupant identity AND
+                    # FULL bundle tree inventory (or rerun bundle verification when legacy sidecar
+                    # lacks candidate_tree_sha256!) AND displaced `prev` directory identity BEFORE
+                    # retiring `prev_loc`!
                     live_id = _dir_identity_or_none(output_dir)
                     live_plist_sha = _bundle_plist_sha_or_none(output_dir)
-                    candidate_verified = (
-                        bool(cand_dev_ino)
-                        and live_id == cand_dev_ino
-                        and (not cand_plist_sha or live_plist_sha == cand_plist_sha)
-                    )
                     prev_already_live = (
                         not prev_loc.exists()
                         and not prev_loc.is_symlink()
                         and bool(prev_dev_ino)
                         and live_id == prev_dev_ino
                     )
+                    candidate_verified = False
+                    if (
+                        not prev_already_live
+                        and bool(cand_dev_ino)
+                        and live_id == cand_dev_ino
+                        and (not cand_plist_sha or live_plist_sha == cand_plist_sha)
+                    ):
+                        if cand_tree_sha:
+                            live_tree_sha = _bundle_tree_inventory_sha_or_none(output_dir)
+                            candidate_verified = (live_tree_sha == cand_tree_sha)
+                        else:
+                            # Legacy sidecar without candidate_tree_sha256: rerun original bundle
+                            # verification against installed candidate before retiring `prev`!
+                            staged_app_cand = output_dir / 'FluxMarkdown.app'
+                            v_script = globals().get('verify_script')
+                            rb_fn = globals().get('run_bounded')
+                            if v_script and callable(rb_fn) and staged_app_cand.is_dir() and not staged_app_cand.is_symlink():
+                                v_args = [v_script]
+                                if rec_version:
+                                    v_args.extend(['--expected-version', rec_version])
+                                v_args.append(str(staged_app_cand))
+                                v_rc, _, _ = rb_fn(v_args, capture_stdout=False, stream_to_stderr=True)
+                                candidate_verified = (v_rc == 0)
                     if not candidate_verified and not prev_already_live:
                         raise RuntimeError(
-                            f'ambiguous occupied destination {output_dir} (live_id={live_id!r}, '
+                            f'ambiguous or unverified occupied destination {output_dir} (live_id={live_id!r}, '
                             f'expected candidate_dev_ino={cand_dev_ino!r}); refusing to discard displaced bundle at {prev_loc}'
                         )
+                    if prev_already_live:
+                        restored_or_prev_live = True
                     if prev_loc.exists() or prev_loc.is_symlink():
                         cur_prev_id = _dir_identity_or_none(prev_loc)
                         if cur_prev_id is None or not prev_dev_ino or cur_prev_id != prev_dev_ino:
@@ -775,6 +843,34 @@ def _recover_interrupted_promotions(
                             f'stale parent {stale_parent} is not empty after verified cleanup ({remaining_entries!r}); retaining sidecar'
                         )
                     os.rmdir(stale_parent)
+                # B28-11: When `prev` was restored (or already live), resolve and verify any recorded
+                # orphaned `candidate_dir` before dropping the sidecar; reclaim ONLY the exact verified
+                # candidate directory and preserve any unexpected/replaced occupant with an explicit warning!
+                if restored_or_prev_live and cand_raw:
+                    cand_path = Path(cand_raw)
+                    if cand_path.exists() or cand_path.is_symlink():
+                        if cand_path.parent.resolve() != build_root_real or not cand_path.name.startswith('.remote-release-'):
+                            raise RuntimeError(
+                                f'recorded candidate_dir {cand_path} lies outside {build_root_real} or has unexpected prefix; '
+                                'preserving occupant and sidecar untouched'
+                            )
+                        cur_cand_id = _dir_identity_or_none(cand_path)
+                        cur_cand_plist = _bundle_plist_sha_or_none(cand_path)
+                        cur_cand_tree = _bundle_tree_inventory_sha_or_none(cand_path) if cand_tree_sha else None
+                        if (
+                            cur_cand_id is None
+                            or not cand_dev_ino
+                            or cur_cand_id != cand_dev_ino
+                            or (cand_plist_sha and cur_cand_plist != cand_plist_sha)
+                            or (cand_tree_sha and cur_cand_tree != cand_tree_sha)
+                        ):
+                            raise RuntimeError(
+                                f'recorded orphaned candidate_dir {cand_path} does not match expected identity/contents '
+                                f'(live_id={cur_cand_id!r}, expected={cand_dev_ino!r}); preserving occupant untouched and retaining sidecar'
+                            )
+                        import shutil as _shutil_cand
+                        _shutil_cand.rmtree(cand_path)
+                        sys.stderr.write(f'ℹ️  Reclaimed verified orphaned remote candidate extraction {cand_path}.\n')
                 promo_state_path.unlink(missing_ok=True)
             except Exception as exc:
                 sys.stderr.write(
@@ -1174,6 +1270,22 @@ def _run_remote_build() -> None:
             except Exception:
                 return False
 
+        def _rename_excl_dirs(src_dir: Path, dst_dir: Path) -> bool:
+            libc = _ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+            libc.renameatx_np.argtypes = [_ctypes.c_int, _ctypes.c_char_p, _ctypes.c_int, _ctypes.c_char_p, _ctypes.c_uint]
+            libc.renameatx_np.restype = _ctypes.c_int
+            return libc.renameatx_np(-2, os.fsencode(str(src_dir)), -2, os.fsencode(str(dst_dir)), 0x00000004) == 0
+
+        # B28-09 & B28-10: Capture the complete verified candidate identity and full bundle tree
+        # inventory immediately after final verification so any subsequent tampering/substitution
+        # before or during promotion is detected before retiring the previous extraction!
+        verified_cand_dev_ino = _dir_identity_or_none(extract_dir) or ''
+        verified_cand_plist_sha = _bundle_plist_sha_or_none(extract_dir) or ''
+        verified_cand_tree_sha = _bundle_tree_inventory_sha_or_none(extract_dir) or ''
+        if not verified_cand_dev_ino or not verified_cand_plist_sha or not verified_cand_tree_sha:
+            sys.stderr.write(f'❌ Could not capture complete verified candidate inventory for {extract_dir}; aborting promotion.\n')
+            raise SystemExit(1)
+
         global _defer_signals, _deferred_sig
         stale_dir: Path | None = None
         stale_dir_id = ''
@@ -1227,7 +1339,11 @@ def _run_remote_build() -> None:
                     raise SystemExit(124)
                 try:
                     if output_dir.exists() or output_dir.is_symlink():
+                        if _dir_identity_or_none(extract_dir) != verified_cand_dev_ino or _bundle_tree_inventory_sha_or_none(extract_dir) != verified_cand_tree_sha:
+                            raise RuntimeError(f'verified candidate extraction {extract_dir} changed before promotion; preserving previous output')
                         if _atomic_swap_dirs(extract_dir, output_dir):
+                            if _dir_identity_or_none(output_dir) != verified_cand_dev_ino or _bundle_tree_inventory_sha_or_none(output_dir) != verified_cand_tree_sha:
+                                raise RuntimeError(f'promoted output {output_dir} failed post-swap verification')
                             published_extract = True
                             # Old output_dir now lives at extract_dir and is cleaned up in finally!
                             shutil.rmtree(extract_dir, ignore_errors=True)
@@ -1235,8 +1351,9 @@ def _run_remote_build() -> None:
                             stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
                             stale_target = stale_dir / 'prev'
                             stale_dir_id = _dir_identity_or_none(stale_dir) or ''
-                            cand_dev_ino = _dir_identity_or_none(extract_dir) or ''
-                            cand_plist_sha = _bundle_plist_sha_or_none(extract_dir) or ''
+                            cand_dev_ino = verified_cand_dev_ino
+                            cand_plist_sha = verified_cand_plist_sha
+                            cand_tree_sha = verified_cand_tree_sha
                             prev_dev_ino = _dir_identity_or_none(output_dir) or ''
                             atomic_write_json(promo_state_path, {
                                 'version': expected_version,
@@ -1249,6 +1366,7 @@ def _run_remote_build() -> None:
                                 'candidate_dir': str(extract_dir),
                                 'candidate_dev_ino': cand_dev_ino,
                                 'candidate_plist_sha256': cand_plist_sha,
+                                'candidate_tree_sha256': cand_tree_sha,
                             })
                             os.replace(output_dir, stale_target)
                             atomic_write_json(promo_state_path, {
@@ -1262,6 +1380,7 @@ def _run_remote_build() -> None:
                                 'candidate_dir': str(extract_dir),
                                 'candidate_dev_ino': cand_dev_ino,
                                 'candidate_plist_sha256': cand_plist_sha,
+                                'candidate_tree_sha256': cand_tree_sha,
                             })
                             # Optional deterministic test barrier right before placing candidate (B27-13).
                             if os.environ.get('FLUX_TEST_REMOTE_PROMOTE_BEFORE_PLACE_READY_FILE'):
@@ -1274,22 +1393,73 @@ def _run_remote_build() -> None:
                                     time.sleep(0.02)
                             if os.environ.get('FLUX_TEST_REMOTE_PROMOTE_SIGNAL_AFTER_FIRST_RENAME') == '1':
                                 os.kill(os.getpid(), signal.SIGTERM)
-                            os.replace(extract_dir, output_dir)
+                            # B28-12: Re-check absolute monotonic deadline immediately BEFORE placing
+                            # candidate! If exhausted, restore `prev` and return 124 (never report success!).
+                            if remaining_budget() <= 0:
+                                raise _PromotionTimeoutExpired(
+                                    f'Shared remote release build deadline exceeded after displacement for run {run_id}'
+                                )
+                            # B28-09: Re-verify exact candidate identity AND full bundle inventory
+                            # immediately BEFORE exclusive placement AND immediately AFTER placement
+                            # before retiring the displaced previous bundle!
+                            if (
+                                _dir_identity_or_none(extract_dir) != cand_dev_ino
+                                or _bundle_plist_sha_or_none(extract_dir) != cand_plist_sha
+                                or _bundle_tree_inventory_sha_or_none(extract_dir) != cand_tree_sha
+                            ):
+                                raise RuntimeError(
+                                    f'candidate extraction {extract_dir} changed or was substituted before placement; '
+                                    f'restoring/preserving previous extraction at {stale_target}'
+                                )
+                            if not _rename_excl_dirs(extract_dir, output_dir):
+                                raise OSError(f'exclusive placement of candidate into {output_dir} failed (destination occupied)')
+                            if (
+                                _dir_identity_or_none(output_dir) != cand_dev_ino
+                                or _bundle_plist_sha_or_none(output_dir) != cand_plist_sha
+                                or _bundle_tree_inventory_sha_or_none(output_dir) != cand_tree_sha
+                            ):
+                                raise RuntimeError(
+                                    f'promoted destination {output_dir} failed post-placement identity/inventory verification; '
+                                    f'preserving previous extraction at {stale_target}'
+                                )
                             published_extract = True
                             # B27-13: Run verified identity + inventory cleanup under the promotion
                             # lock and retire promo_state_path LAST (never ignore errors or blindly rmtree!).
                             _cleanup_verified_stale_under_lock(remove_prev=True)
                     else:
-                        os.replace(extract_dir, output_dir)
+                        if (
+                            _dir_identity_or_none(extract_dir) != verified_cand_dev_ino
+                            or _bundle_tree_inventory_sha_or_none(extract_dir) != verified_cand_tree_sha
+                        ):
+                            raise RuntimeError(f'verified candidate extraction {extract_dir} changed before placement')
+                        if remaining_budget() <= 0:
+                            raise _PromotionTimeoutExpired(
+                                f'Shared remote release build deadline exceeded before placement for run {run_id}'
+                            )
+                        if not _rename_excl_dirs(extract_dir, output_dir):
+                            raise OSError(f'exclusive placement of candidate into {output_dir} failed (destination occupied)')
+                        if (
+                            _dir_identity_or_none(output_dir) != verified_cand_dev_ino
+                            or _bundle_tree_inventory_sha_or_none(output_dir) != verified_cand_tree_sha
+                        ):
+                            raise RuntimeError(f'promoted destination {output_dir} failed post-placement verification')
                         published_extract = True
-                except BaseException:
+                    # B28-12: Final monotonic deadline check AFTER mandatory cleanup before reporting success!
+                    if remaining_budget() <= 0:
+                        sys.stderr.write(
+                            f'❌ Shared remote release build deadline exceeded after promotion cleanup for run {run_id}; '
+                            'returning timeout without reporting success.\n'
+                        )
+                        raise SystemExit(124)
+                except BaseException as prom_exc:
                     if not published_extract and stale_dir is not None and (stale_dir / 'prev').exists():
                         if not output_dir.exists() and not output_dir.is_symlink():
                             try:
                                 if _dir_identity_or_none(stale_dir / 'prev') != prev_dev_ino:
                                     raise RuntimeError('displaced previous directory identity mismatch before restore')
-                                os.replace(stale_dir / 'prev', output_dir)
-                                restored_prev = output_dir.exists() and not (stale_dir / 'prev').exists()
+                                if not _rename_excl_dirs(stale_dir / 'prev', output_dir):
+                                    raise OSError(f'exclusive restore from {stale_dir / "prev"} to {output_dir} failed')
+                                restored_prev = (_dir_identity_or_none(output_dir) == prev_dev_ino) and not (stale_dir / 'prev').exists()
                                 if restored_prev:
                                     _cleanup_verified_stale_under_lock(remove_prev=False)
                             except Exception as restore_exc:
@@ -1302,6 +1472,9 @@ def _run_remote_build() -> None:
                                 f'⚠️  Destination {output_dir} is now occupied after failed promotion; '
                                 f'preserving previous bundle untouched at {stale_dir / "prev"}.\n'
                             )
+                    if isinstance(prom_exc, _PromotionTimeoutExpired):
+                        sys.stderr.write(f'❌ {prom_exc}; preserving/restoring previous extraction.\n')
+                        raise SystemExit(124)
                     raise
         finally:
             _defer_signals = False

@@ -100,7 +100,17 @@ else:
         sys.exit(f"❌ Missing release manifest for v{ver} under {art_dir}; refusing Homebrew checkpoint finalization.")
 orig_mf_bytes = mf_path.read_bytes()
 mf_sha = hashlib.sha256(orig_mf_bytes).hexdigest()
-mf = json.loads(orig_mf_bytes.decode("utf-8"))
+def _no_dup_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+try:
+    mf = json.loads(orig_mf_bytes.decode("utf-8"), object_pairs_hook=_no_dup_pairs)
+except ValueError as exc:
+    sys.exit(f"❌ Release manifest {mf_path} is malformed or contains duplicate keys ({exc}).")
 if not isinstance(mf, dict) or mf.get("version") != ver:
     sys.exit(f"❌ Release manifest {mf_path} does not match v{ver}.")
 sha_map = mf.get("sha256")

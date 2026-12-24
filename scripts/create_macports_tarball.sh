@@ -183,13 +183,26 @@ for aux_name, aux_p, aux_c in aux_targets:
                     "64-hex Portfile digest receipt; preserving file untouched."
                 )
         else:
-            # B27-23: Refuse to overwrite ANY non-empty pre-existing export intent record from
-            # another transaction before even starting staging!
+            # B27-23 & B28-21: Refuse to overwrite ANY non-empty pre-existing export intent record
+            # from another transaction UNLESS it is a verified `tarball_rollback_pending` record
+            # for this exact version (which we reconcile cleanly under the export lock below!).
             if raw_existing:
-                sys.exit(
-                    f"❌ Refusing MacPorts export: outstanding {aux_name} already exists at {aux_p}; "
-                    "reconcile or resume that transaction instead of overwriting it."
-                )
+                allow_pending_rb = False
+                try:
+                    existing_obj = json.loads(raw_existing)
+                    if (
+                        isinstance(existing_obj, dict)
+                        and existing_obj.get("version") == version
+                        and existing_obj.get("rollback_phase") == "tarball_rollback_pending"
+                    ):
+                        allow_pending_rb = True
+                except Exception:
+                    allow_pending_rb = False
+                if not allow_pending_rb:
+                    sys.exit(
+                        f"❌ Refusing MacPorts export: outstanding {aux_name} already exists at {aux_p}; "
+                        "reconcile or resume that transaction instead of overwriting it."
+                    )
 PY_PREFLIGHT_COLLIDE
 
 echo "📦 Creating MacPorts source tarball for v${VERSION}..."
@@ -714,6 +727,106 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     f"size={size} sha256={sha256}, observed size={actual_size} sha256={actual_sha}"
                 )
 
+        def _persist_export_intent_update(path_obj: Path, updated_payload: dict) -> tuple[tuple[int, int], bytes]:
+            encoded = (json.dumps(updated_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            ufd, utmp = tempfile.mkstemp(prefix=".pf-intent-upd.", suffix=".tmp", dir=str(path_obj.parent))
+            try:
+                with os.fdopen(ufd, "wb") as ufh:
+                    ufh.write(encoded)
+                    ufh.flush()
+                    os.fsync(ufh.fileno())
+                os.replace(utmp, path_obj)
+            except BaseException:
+                try:
+                    os.unlink(utmp)
+                except OSError:
+                    pass
+                raise
+            ust = os.lstat(path_obj)
+            return (ust.st_dev, ust.st_ino), encoded
+
+        # B28-21: Before preflight staging, reconcile any durable `tarball_rollback_pending` intent
+        # left when Portfile rollback succeeded but archive rollback failed on an earlier attempt!
+        _pre_intent_raw = os.environ.get("FLUX_PORTFILE_INTENT_OUT", "").strip()
+        _pre_intent_path = (
+            Path(_pre_intent_raw)
+            if _pre_intent_raw
+            else (final_tarball.parent / f".portfile-export-intent-v{version}.json")
+        )
+        if _pre_intent_path.is_file() and not _pre_intent_path.is_symlink():
+            try:
+                _pre_intent_obj = json.loads(_pre_intent_path.read_text(encoding="utf-8"))
+            except Exception:
+                _pre_intent_obj = None
+            if (
+                isinstance(_pre_intent_obj, dict)
+                and _pre_intent_obj.get("version") == version
+                and _pre_intent_obj.get("rollback_phase") == "tarball_rollback_pending"
+            ):
+                _orig_pf_sha_rb = str(_pre_intent_obj.get("original_portfile_sha256") or "")
+                _cur_pf_sha_rb = hashlib.sha256(portfile.read_bytes()).hexdigest() if portfile.is_file() else ""
+                if not re.fullmatch(r"[0-9a-f]{64}", _orig_pf_sha_rb) or _cur_pf_sha_rb != _orig_pf_sha_rb:
+                    sys.exit(
+                        f"❌ Pending tarball rollback intent {_pre_intent_path} does not match live macports/Portfile; "
+                        "preserving archive and intent untouched."
+                    )
+                _rb_had_existing = (_pre_intent_obj.get("had_existing_tar") is True)
+                _rb_bak_raw = str(_pre_intent_obj.get("tarball_backup_path") or "")
+                _rb_orig_tar_sha = str(_pre_intent_obj.get("original_tarball_sha256") or "")
+                _rb_staged_sha = str(_pre_intent_obj.get("staged_tarball_sha256") or "")
+                _rb_placed_id = str(_pre_intent_obj.get("placed_tarball_dev_ino") or "")
+                _rb_staged_path = str(_pre_intent_obj.get("staged_tarball_path") or "")
+                if _rb_had_existing:
+                    _live_tar_sha = hashlib.sha256(final_tarball.read_bytes()).hexdigest() if (final_tarball.is_file() and not final_tarball.is_symlink()) else ""
+                    if _live_tar_sha != _rb_orig_tar_sha:
+                        _bak_p = Path(_rb_bak_raw) if _rb_bak_raw else None
+                        if _bak_p is None or not _bak_p.is_file() or _bak_p.is_symlink() or hashlib.sha256(_bak_p.read_bytes()).hexdigest() != _rb_orig_tar_sha:
+                            sys.exit(f"❌ Missing or mismatched backup archive {_rb_bak_raw!r} for pending tarball rollback; preserving {_pre_intent_path}.")
+                        _cur_live_st = os.lstat(final_tarball) if os.path.lexists(final_tarball) else None
+                        if _cur_live_st is None:
+                            if not _rename_excl(str(_bak_p), str(final_tarball)):
+                                sys.exit(f"❌ Could not restore backup archive into {final_tarball}; preserving {_pre_intent_path}.")
+                        else:
+                            if (
+                                os.path.islink(final_tarball)
+                                or not final_tarball.is_file()
+                                or (_rb_placed_id and f"{_cur_live_st.st_dev}:{_cur_live_st.st_ino}" != _rb_placed_id)
+                                or (_rb_staged_sha and _live_tar_sha != _rb_staged_sha)
+                            ):
+                                sys.exit(f"❌ Live tarball {final_tarball} changed during pending tarball rollback; preserving occupant and {_pre_intent_path}.")
+                            if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") == "1" or not _rename_swap(str(_bak_p), str(final_tarball)):
+                                sys.exit(f"❌ Failed to restore backup archive into {final_tarball}; preserving {_bak_p} and {_pre_intent_path}.")
+                            try:
+                                if hashlib.sha256(_bak_p.read_bytes()).hexdigest() == _rb_staged_sha:
+                                    _bak_p.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                    else:
+                        if _rb_bak_raw and Path(_rb_bak_raw).is_file() and not Path(_rb_bak_raw).is_symlink():
+                            try:
+                                if hashlib.sha256(Path(_rb_bak_raw).read_bytes()).hexdigest() == _rb_orig_tar_sha:
+                                    Path(_rb_bak_raw).unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                else:
+                    if os.path.lexists(final_tarball) and not os.path.islink(final_tarball) and final_tarball.is_file():
+                        _cur_live_st = os.lstat(final_tarball)
+                        _live_tar_sha = hashlib.sha256(final_tarball.read_bytes()).hexdigest()
+                        if (not _rb_placed_id or f"{_cur_live_st.st_dev}:{_cur_live_st.st_ino}" == _rb_placed_id) and _live_tar_sha == _rb_staged_sha:
+                            if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") == "1":
+                                sys.exit(f"❌ Injected tarball rollback failure; preserving {_pre_intent_path}.")
+                            final_tarball.unlink()
+                if _rb_staged_path and Path(_rb_staged_path).is_file() and not Path(_rb_staged_path).is_symlink():
+                    try:
+                        if hashlib.sha256(Path(_rb_staged_path).read_bytes()).hexdigest() == _rb_staged_sha:
+                            Path(_rb_staged_path).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                _pre_intent_path.unlink(missing_ok=True)
+                sys.stderr.write(f"ℹ️  Completed pending MacPorts archive rollback from {_pre_intent_path}.\n")
+                if os.environ.get("FLUX_TEST_MACPORTS_RECONCILE_ONLY") == "1":
+                    raise SystemExit(0)
+
         def _validate_aux_output_path(aux_p: Path, aux_label: str) -> None:
             def _canon(p: Path) -> str:
                 pr = os.path.realpath(str(p.parent if str(p.parent) else "."))
@@ -822,7 +935,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             cand_intent_path.parent.mkdir(parents=True, exist_ok=True)
             ifd, itmp = tempfile.mkstemp(prefix=".pf-intent.", suffix=".tmp", dir=str(cand_intent_path.parent))
             try:
-                intent_payload = json.dumps({
+                export_intent_dict = {
                     "version": version,
                     "original_portfile_sha256": orig_pf_sha,
                     "original_portfile_dev_ino": orig_pf_dev_ino,
@@ -839,7 +952,8 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     "original_tarball_sha256": orig_tar_sha256,
                     "had_existing_tar": had_existing_tar,
                     "digest_out_path": digest_out or None,
-                }, indent=2, sort_keys=True) + "\n"
+                }
+                intent_payload = json.dumps(export_intent_dict, indent=2, sort_keys=True) + "\n"
                 with os.fdopen(ifd, "w", encoding="utf-8") as ih:
                     ih.write(intent_payload)
                     ih.flush()
@@ -874,6 +988,9 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 except OSError:
                     pass
                 raise
+
+            if os.environ.get("FLUX_TEST_MACPORTS_KILL_AFTER_INTENT_INSTALL") == "1":
+                os._exit(137)
 
             # Atomically exchange staged Portfile with working Portfile so any last-microsecond edit
             # lands safely in `ptmp` instead of being discarded!
@@ -1088,35 +1205,68 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     ptmp = None
             if tar_replaced:
                 if portfile_swapped or retain_export_intent:
-                    # B22-36 (P1): Portfile rollback FAILED while the export intent remains active!
+                    # B22-36 & B28-20: Portfile rollback FAILED while the export intent remains active!
                     # NEVER destroy the validated new tarball required by the retained intent!
+                    # Move verified new tarball back to staging exclusively, restore old archive via
+                    # RENAME_EXCL (respecting any concurrent occupant), and durably record the restored
+                    # copy's dev:ino in export_intent_path so `--resume` converges cleanly while still
+                    # rejecting any genuine later substitution!
                     preserve_tmp_tar = True
                     preserve_tar_backup = True
                     preserved_new_ok = False
-                    if "staged_tar_recorded_path" in locals() and staged_tar_recorded_path and final_tarball.is_file():
+                    if "staged_tar_recorded_path" in locals() and staged_tar_recorded_path and final_tarball.is_file() and not final_tarball.is_symlink():
                         try:
                             cur_st = os.lstat(final_tarball)
                             if f"{cur_st.st_dev}:{cur_st.st_ino}" == placed_tar_dev_ino:
-                                os.replace(final_tarball, staged_tar_recorded_path)
-                                tmp_tar = staged_tar_recorded_path
-                                preserved_new_ok = True
+                                if _rename_excl(str(final_tarball), staged_tar_recorded_path):
+                                    tmp_tar = staged_tar_recorded_path
+                                    preserved_new_ok = True
                         except OSError as pres_err:
                             sys.stderr.write(
                                 f"⚠️  Could not move validated new tarball to {staged_tar_recorded_path} ({pres_err}); "
                                 f"leaving new tarball intact at {final_tarball} for --resume.\n"
                             )
                     if preserved_new_ok and had_existing_tar and tar_backup is not None and os.path.exists(tar_backup):
+                        rfd_rb, rtmp_rb = tempfile.mkstemp(prefix=f".{final_tarball.name}.restore.", dir=str(final_tarball.parent))
                         try:
-                            shutil.copy2(tar_backup, final_tarball)
+                            os.fchmod(rfd_rb, tar_mode)
+                            with os.fdopen(rfd_rb, "wb") as rfh_rb:
+                                rfh_rb.write(Path(tar_backup).read_bytes())
+                                rfh_rb.flush()
+                                os.fsync(rfh_rb.fileno())
+                            if not _rename_excl(rtmp_rb, str(final_tarball)):
+                                try:
+                                    os.unlink(rtmp_rb)
+                                except OSError:
+                                    pass
+                                sys.stderr.write(
+                                    f"⚠️  Validated new tarball preserved at {staged_tar_recorded_path}; "
+                                    f"destination {final_tarball} was occupied concurrently; preserving occupant and backup at {tar_backup}.\n"
+                                )
+                            else:
+                                rst_rb = os.lstat(final_tarball)
+                                restored_dev_ino = f"{rst_rb.st_dev}:{rst_rb.st_ino}"
+                                if export_intent_path is not None and intent_installed_by_this_run:
+                                    updated_intent = dict(export_intent_dict)
+                                    updated_intent["original_tarball_dev_ino"] = restored_dev_ino
+                                    updated_intent["original_tarball_sha256"] = orig_tar_sha256
+                                    installed_intent_dev_ino, installed_intent_bytes = _persist_export_intent_update(export_intent_path, updated_intent)
                         except OSError as cp_err:
+                            try:
+                                if os.path.exists(rtmp_rb):
+                                    os.unlink(rtmp_rb)
+                            except OSError:
+                                pass
                             sys.stderr.write(
                                 f"⚠️  Validated new tarball preserved at {staged_tar_recorded_path}; "
-                                f"failed to copy old tarball back to {final_tarball} ({cp_err}); old backup preserved at {tar_backup}.\n"
+                                f"failed to restore old tarball back to {final_tarball} ({cp_err}); old backup preserved at {tar_backup}.\n"
                             )
                 elif had_existing_tar:
                     if tar_backup is not None and os.path.exists(tar_backup):
-                        # B25-14: Restore via atomic RENAME_SWAP and verify displaced bytes match
-                        # our newly placed tarball BEFORE unlinking tar_backup!
+                        # B25-14 & B28-21: Restore via atomic RENAME_SWAP and verify displaced bytes
+                        # match our newly placed tarball BEFORE unlinking tar_backup; if archive
+                        # rollback fails, RETAIN export_intent_path with `tarball_rollback_pending`
+                        # so retry restores a consistent pair instead of dropping the recovery record!
                         if (
                             os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") != "1"
                             and _rename_swap(tar_backup, str(final_tarball))
@@ -1132,12 +1282,23 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                                 preserve_tar_backup = True
                         else:
                             preserve_tar_backup = True
+                            retain_export_intent = True
+                            if export_intent_path is not None and intent_installed_by_this_run:
+                                updated_intent = dict(export_intent_dict)
+                                updated_intent["rollback_phase"] = "tarball_rollback_pending"
+                                updated_intent["placed_tarball_dev_ino"] = placed_tar_dev_ino
+                                try:
+                                    installed_intent_dev_ino, installed_intent_bytes = _persist_export_intent_update(export_intent_path, updated_intent)
+                                except OSError:
+                                    pass
                             sys.stderr.write(
                                 f"❌ Failed to restore previous tarball {final_tarball} after failure; "
-                                f"backup preserved at: {tar_backup}\n"
+                                f"backup preserved at: {tar_backup} and recovery intent retained at: {export_intent_path}\n"
                             )
                 else:
-                    # B25-14: Only unlink newly created tarball if it STILL matches our placed (dev:ino) and sha256!
+                    # B25-14 & B28-21: Only unlink newly created tarball if it STILL matches our
+                    # placed (dev:ino) and sha256; if removal fails, retain export_intent_path with
+                    # `tarball_rollback_pending` so retry can finish restoring a consistent state!
                     try:
                         if final_tarball.is_file() and not final_tarball.is_symlink():
                             cur_st = os.lstat(final_tarball)
@@ -1145,14 +1306,26 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                                 f"{cur_st.st_dev}:{cur_st.st_ino}" == placed_tar_dev_ino
                                 and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == sha256
                             ):
+                                if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") == "1":
+                                    raise OSError("injected tarball rollback unlink failure")
                                 os.unlink(final_tarball)
                             else:
                                 sys.stderr.write(
                                     f"⚠️  {final_tarball} changed after placement; preserving concurrent occupant untouched.\n"
                                 )
                     except OSError as rm_err:
+                        retain_export_intent = True
+                        if export_intent_path is not None and intent_installed_by_this_run:
+                            updated_intent = dict(export_intent_dict)
+                            updated_intent["rollback_phase"] = "tarball_rollback_pending"
+                            updated_intent["placed_tarball_dev_ino"] = placed_tar_dev_ino
+                            try:
+                                installed_intent_dev_ino, installed_intent_bytes = _persist_export_intent_update(export_intent_path, updated_intent)
+                            except OSError:
+                                pass
                         sys.stderr.write(
-                            f"⚠️  Failed to remove newly created tarball {final_tarball} after Portfile failure: {rm_err}\n"
+                            f"⚠️  Failed to remove newly created tarball {final_tarball} after Portfile failure ({rm_err}); "
+                            f"retained recovery intent at {export_intent_path}.\n"
                         )
             # B26-03: Retire export intent ONLY if THIS execution actually installed that exact
             # inode AND Portfile was rolled back cleanly (never unlink a rejected or pre-existing file!).

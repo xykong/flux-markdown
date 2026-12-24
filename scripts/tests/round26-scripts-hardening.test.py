@@ -1374,7 +1374,7 @@ class Round26ScriptsHardeningTests(unittest.TestCase):
                     if (sel === 'mglyph,svg image,img') return null;
                     if (sel === '.math-resource-unsupported') return unsupportedEl;
                     if (sel === '.error-feedback-controls [data-feedback-action="inspect"]') return { getAttribute: (a) => a === 'aria-haspopup' ? 'dialog' : null };
-                    if (sel === 'h1, h2, h3, p') return { textContent: 'After' };
+                    if (sel === 'h1, h2, h3') return { textContent: 'After' };
                     return null;
                   },
                 };

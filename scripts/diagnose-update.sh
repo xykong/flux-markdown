@@ -5,27 +5,72 @@ umask 077
 export LC_ALL=C
 VERSION=1
 summarize() {
-  "${FLUX_AWK_BIN:-/usr/bin/awk}" -v allowed="${2:-}" -v app="${3:-}" '
-  BEGIN { print "format=1\noutcome=unconfirmed\nattribution=process-name candidates; correlate with private PID/job evidence" }
+  # B28-34: Parse sender & PID strictly from the compact log prefix (never greedy across message
+  # text), pass literal app path & allowlist via ENVIRON (preventing awk -v backslash expansion),
+  # and require delimited job/bundle matches so `.backup` suffixes never pass substring checks!
+  FLUX_DIAG_ALLOWED="${2:-}" FLUX_DIAG_APP="${3:-}" "${FLUX_AWK_BIN:-/usr/bin/awk}" '
+  BEGIN {
+    allowed = ENVIRON["FLUX_DIAG_ALLOWED"]
+    app = ENVIRON["FLUX_DIAG_APP"]
+    print "format=1\noutcome=unconfirmed\nattribution=process-name candidates; correlate with private PID/job evidence"
+  }
+  function has_delimited_path(text, target,    pos, tlen, before, after, rest) {
+    if (target == "") return 0
+    tlen = length(target)
+    rest = text
+    while ((pos = index(rest, target)) > 0) {
+      before = (pos > 1) ? substr(rest, pos - 1, 1) : ""
+      after = substr(rest, pos + tlen, 1)
+      if ((before == "" || before ~ /[[:space:]"'"'"'(=:,\[{]/) &&
+          (after == "" || after == "/" || after ~ /[[:space:]"'"'"')=:,\]};]/)) {
+        return 1
+      }
+      rest = substr(rest, pos + 1)
+    }
+    return 0
+  }
+  function has_delimited_job(text, prefix,    pos, plen, before, tail, rest) {
+    plen = length(prefix)
+    rest = text
+    while ((pos = index(rest, prefix)) > 0) {
+      before = (pos > 1) ? substr(rest, pos - 1, 1) : ""
+      tail = substr(rest, pos + plen)
+      if ((before == "" || before == "/" || before ~ /[[:space:]"'"'"'(=:,\[{]/) &&
+          tail ~ /^(updater|progress)($|[[:space:]"'"'"')=:,\]};\/])/) {
+        return 1
+      }
+      rest = substr(rest, pos + 1)
+    }
+    return 0
+  }
   {
     if ($1 !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ || $2 !~ /^[0-9:.]+$/) { unknown++; next }
-    related=($0 ~ / (Autoupdate|Updater|FluxMarkdown|launchd|amfid|syspolicyd|sandboxd|taskgated-helper)\[/)
-    if (!related) { unknown++; next }
-    # Live exports require a PID observed at the expected executable/job, or an
-    # explicit app job identifier. Standalone replay remains candidate evidence.
-    if (allowed != "") {
-      pid=$0; sub(/^.* (Autoupdate|Updater|FluxMarkdown)\[/,"",pid); sub(/:.*/,"",pid)
-      if (index(allowed,"," pid ",") == 0 && index($0,"com.xykong.Markdown-sparkle-") == 0 && !(app != "" && index($0,app) > 0)) { unknown++; next }
+    sender_tok = ""
+    if ($3 ~ /^[A-Za-z]{1,2}$/ && $4 ~ /^(Autoupdate|Updater|FluxMarkdown|launchd|amfid|syspolicyd|sandboxd|taskgated-helper)\[[0-9]+:[0-9a-fA-Fx]+\]$/) {
+      sender_tok = $4
+    } else if ($3 ~ /^(Autoupdate|Updater|FluxMarkdown|launchd|amfid|syspolicyd|sandboxd|taskgated-helper)\[[0-9]+:[0-9a-fA-Fx]+\]$/) {
+      sender_tok = $3
     }
-    if ($0 ~ / launchd\[/) launch++
-    if ($0 ~ / Updater\[/) agent++
+    if (sender_tok == "") { unknown++; next }
+    sender_name = sender_tok; sub(/\[.*/, "", sender_name)
+    sender_pid = sender_tok; sub(/^[^\[]*\[/, "", sender_pid); sub(/:.*/, "", sender_pid)
+    # Live exports require a PID observed at the expected executable/job, or an
+    # explicit delimited app job/bundle identifier. Standalone replay remains candidate evidence.
+    if (allowed != "") {
+      pid_ok = ((sender_name == "Autoupdate" || sender_name == "Updater" || sender_name == "FluxMarkdown") && index(allowed, "," sender_pid ",") > 0)
+      job_ok = has_delimited_job($0, "com.xykong.Markdown-sparkle-")
+      app_ok = (app != "" && has_delimited_path($0, app))
+      if (!pid_ok && !job_ok && !app_ok) { unknown++; next }
+    }
+    if (sender_name == "launchd") launch++
+    if (sender_name == "Updater") agent++
     category=""
     if (index($0,"OK: EdDSA signature is correct")) category="archiveSignatureAccepted"
     if (index($0,"Code signature of the new version doesn")) category="identityMismatchWarning"
     if (index($0,"Timeout: agent connection was never initiated")) category="agentConnectionTimeout"
     if (index($0,"Timeout: installation data was never received")) category="installationDataTimeout"
     if (index($0,"Agent Invalidating without having the chance to reply to installer")) category="agentInvalidated"
-    if (index($0,"pending spawn, domain in on-demand-only mode:") && index($0,"com.xykong.Markdown-sparkle-")) category="onDemandPending"
+    if (index($0,"pending spawn, domain in on-demand-only mode:") && has_delimited_job($0,"com.xykong.Markdown-sparkle-")) category="onDemandPending"
     if (index($0,"No space left on device")) category="diskFullObservation"
     if (index($0,"Permission denied") || index($0,"Operation not permitted")) category="permissionDeniedObservation"
     if (index($0,"EdDSA signature is invalid") || index($0,"EdDSA signature verification failed")) category="archiveSignatureRejectedObservation"
@@ -163,18 +208,28 @@ bounded_ps_field() {
         elsif ($wp < 0) { $status = 1 << 8; $reaped = 1; }
       }
     }
-    if (!$reaped || !$eof) {
+    my $group_alive = sub {
+      my ($pg) = @_;
+      $! = 0;
+      return kill(0, -$pg) > 0 || $! == POSIX::EPERM;
+    };
+    if (!$reaped || !$eof || $group_alive->($cpid)) {
       $kill_grp->();
       close($r);
-      my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
-      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-        my $wp = waitpid($cpid, WNOHANG);
-        if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+      my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.25;
+      while ((!$reaped || $group_alive->($cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+        if (!$reaped) {
+          my $wp = waitpid($cpid, WNOHANG);
+          if ($wp == $cpid || $wp < 0) { $reaped = 1; }
+        }
+        last if $reaped && !$group_alive->($cpid);
         sleep 0.01;
       }
-      exit 0;
+      exit 125 if !$reaped || $group_alive->($cpid);
+      exit 0 if !$eof;
+    } else {
+      close($r);
     }
-    close($r);
     exit 0 if $status != 0;
     if ($field eq "lstart") {
       $out =~ s/\s+/ /g;
@@ -248,18 +303,28 @@ bounded_pgrep_children() {
         elsif ($wp < 0) { $status = 1 << 8; $reaped = 1; }
       }
     }
-    if (!$reaped || !$eof) {
+    my $group_alive = sub {
+      my ($pg) = @_;
+      $! = 0;
+      return kill(0, -$pg) > 0 || $! == POSIX::EPERM;
+    };
+    if (!$reaped || !$eof || $group_alive->($cpid)) {
       $kill_grp->();
       close($r);
-      my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
-      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-        my $wp = waitpid($cpid, WNOHANG);
-        if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+      my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.25;
+      while ((!$reaped || $group_alive->($cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+        if (!$reaped) {
+          my $wp = waitpid($cpid, WNOHANG);
+          if ($wp == $cpid || $wp < 0) { $reaped = 1; }
+        }
+        last if $reaped && !$group_alive->($cpid);
         sleep 0.01;
       }
-      exit 0;
+      exit 125 if !$reaped || $group_alive->($cpid);
+      exit 0 if !$eof;
+    } else {
+      close($r);
     }
-    close($r);
     exit 0 if $status != 0;
     my @pids = ($out =~ /\b(\d+)\b/g);
     print join("\n", @pids) if @pids;
@@ -366,7 +431,12 @@ wait_bounded_ms() {
           my $fl = fcntl($r, F_GETFL, 0);
           fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
           my $ps_dl = clock_gettime(CLOCK_MONOTONIC) + $ps_budget;
-          my ($reaped, $eof, $out, $ps_status) = (0, 0, "", 1 << 8);
+          my ($reaped, $eof, $out, $ps_status, $truncated) = (0, 0, "", 1 << 8, 0);
+          my $group_alive = sub {
+            my ($pg) = @_;
+            $! = 0;
+            return kill(0, -$pg) > 0 || $! == POSIX::EPERM;
+          };
           while (!$reaped || !$eof) {
             my $ps_rem = $ps_dl - clock_gettime(CLOCK_MONOTONIC);
             last if $ps_rem <= 0;
@@ -379,7 +449,15 @@ wait_bounded_ms() {
                 my $n = sysread($r, $buf, 1024);
                 if (!defined $n) { if ($! != EAGAIN && $! != EINTR) { $eof = 1; } }
                 elsif ($n == 0) { $eof = 1; }
-                else { $out .= substr($buf, 0, 1024 - length($out)) if length($out) < 1024; }
+                else {
+                  if (length($out) + length($buf) > 256) {
+                    $truncated = 1;
+                    my $room = 256 - length($out);
+                    $out .= substr($buf, 0, $room) if $room > 0;
+                  } else {
+                    $out .= $buf;
+                  }
+                }
               }
             } else {
               sleep($ps_rem < 0.01 ? $ps_rem : 0.01);
@@ -390,18 +468,28 @@ wait_bounded_ms() {
               elsif ($wp < 0) { $ps_status = 1 << 8; $reaped = 1; }
             }
           }
-          if (!$reaped || !$eof) {
+          my $ps_group_unresolved = 0;
+          if (!$reaped || !$eof || $group_alive->($ps_pid)) {
             $kill_ps->();
-            my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.1;
-            while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-              my $wp = waitpid($ps_pid, WNOHANG);
-              if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
+            my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.25;
+            while ((!$reaped || $group_alive->($ps_pid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+              if (!$reaped) {
+                my $wp = waitpid($ps_pid, WNOHANG);
+                if ($wp == $ps_pid || $wp < 0) { $reaped = 1; }
+              }
+              last if $reaped && !$group_alive->($ps_pid);
               sleep 0.01;
             }
-          } elsif ($ps_status == 0) {
-            # B22-41: Accept zombie state ONLY from a zero-exit, complete, well-formed ps status token.
-            $out =~ s/\s+//g;
-            $stat = $out if $out =~ /\AZ[A-Za-z+<Ls]*\z/;
+            $ps_group_unresolved = 1 if !$reaped || $group_alive->($ps_pid);
+          }
+          if ($ps_group_unresolved) {
+            $ps_pid = undef;
+            close($r);
+            exit 125;
+          }
+          if ($reaped && $eof && $ps_status == 0 && !$truncated) {
+            # B22-41 & B28-29: Accept zombie state ONLY from one complete, untruncated ps status row.
+            $stat = $1 if $out =~ /\A[ \t]*(Z[+<NLWsEXAV>]{0,12})[ \t]*\r?\n?\z/;
           }
         }
         $ps_pid = undef;
@@ -419,14 +507,25 @@ wait_bounded_ms() {
   wait "$active_wait_pid" || poll_rc=$?
   active_wait_pid=
   # B15-22: ONLY fall through to blocking `wait "$pid"` when poll_rc == 0 (confirmed exit/zombie).
-  # On ANY non-zero poll exit (124, 143, 130, etc.), treat wait as inconclusive/timed-out and return!
+  # On ANY non-zero poll exit (124, 125, 143, 130, etc.), treat wait as inconclusive/timed-out and return!
   if [ "$poll_rc" -ne 0 ]; then
     WAIT_TIMED_OUT=1
     WAIT_EXIT_CODE="$poll_rc"
     return "$poll_rc"
   fi
-  local rc=0
+  local rc=0 _wait_reap_to=0 _wait_alrm_pid=""
+  trap '_wait_reap_to=1' ALRM
+  /usr/bin/perl -MTime::HiRes=sleep -e 'my ($p,$s)=@ARGV; sleep($s); kill("ALRM",$p);' -- "$$" "${FLUX_WAIT_REAP_DEADLINE_SEC:-2.0}" &
+  _wait_alrm_pid=$!
   wait "$pid" 2>/dev/null || rc=$?
+  kill -KILL "$_wait_alrm_pid" 2>/dev/null || :
+  wait "$_wait_alrm_pid" 2>/dev/null || :
+  trap '' ALRM
+  if [ "$_wait_reap_to" -eq 1 ] && kill -0 "$pid" 2>/dev/null; then
+    WAIT_TIMED_OUT=1
+    WAIT_EXIT_CODE=124
+    return 124
+  fi
   WAIT_EXIT_CODE=$rc
   return 0
 }
@@ -1370,6 +1469,8 @@ finalize() {
   active_guard_pid=; active_guard_lstart=
   # B14-16 & B15-20: Drain retained timed-out captures before final collection!
   drain_unresolved_captures "$safe/checks.txt" "$safe/session.txt"
+  # B28-36: Classify EVERY stream exit (startup, main loop, finalize) through one helper so exit
+  # 125 or a missing `.quiesced` marker ALWAYS records streamCleanupUnresolved & unresolvedCleanupOwnership!
   if [ -n "$stream_pid" ] && [ "$stream_dead" = 0 ]; then
     # B15-21 & B22-40: Signal stop-file channel FIRST and wait the supervisor's full drain window
     # (3.5s) before escalating to stop_tree so its owned process group drains completely!
@@ -1381,16 +1482,11 @@ finalize() {
       fi
       wait_bounded_ms "$stream_pid" 1500 || :
     fi
-    # Separate true cleanup timeout from intentional SIGKILL/SIGTERM exit codes, AND preserve
-    # worker flush/crash failures returned during stop-file shutdown (B8-12, B22-40, B23-29).
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
       echo 'streamCleanupTimeout=true' >> "$safe/session.txt"
       echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
-    elif [ ! -f "$raw/stream.stop.quiesced" ] || [ "$WAIT_EXIT_CODE" -eq 125 ]; then
-      echo 'streamCleanupUnresolved=true' >> "$safe/session.txt"
-      echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
-    elif [ "$WAIT_EXIT_CODE" -ne 0 ]; then
-      printf 'streamExit=%s\nstreamIncomplete=true\n' "$WAIT_EXIT_CODE" >> "$safe/session.txt"
+    else
+      classify_stream_exit "$WAIT_EXIT_CODE" finalize
     fi
   fi
   stream_pid=; stream_lstart=
@@ -1690,6 +1786,21 @@ NOTE
     echo "Packaging failed at stage '$pkg_stage'; safe files remain at $safe" >&2
   fi
 }
+classify_stream_exit() {
+  local exit_code="$1" phase="$2"
+  if [ "$phase" = "startup" ]; then
+    printf 'stream=failed\nstreamExit=%s\n' "$exit_code" >> "$safe/session.txt"
+  elif [ "$phase" = "loop" ]; then
+    printf 'streamExit=%s\n' "$exit_code" >> "$safe/session.txt"
+    echo 'stream=exited-early-or-output-limit' >> "$safe/session.txt"
+  fi
+  if [ ! -f "$raw/stream.stop.quiesced" ] || [ "$exit_code" -eq 125 ]; then
+    echo 'streamCleanupUnresolved=true' >> "$safe/session.txt"
+    echo 'unresolvedCleanupOwnership=true' >> "$safe/session.txt"
+  elif [ "$phase" = "finalize" ] && [ "$exit_code" -ne 0 ]; then
+    printf 'streamExit=%s\nstreamIncomplete=true\n' "$exit_code" >> "$safe/session.txt"
+  fi
+}
 on_exit() {
   local rc=$?
   finalize
@@ -1716,7 +1827,7 @@ if kill -0 "$stream_pid" 2>/dev/null; then
 else
   stream_status=0; wait "$stream_pid" || stream_status=$?
   stream_dead=1; stream_pid=; stream_lstart=
-  printf 'stream=failed\nstreamExit=%s\n' "$stream_status" >> "$safe/session.txt"
+  classify_stream_exit "$stream_status" startup
   echo 'Log stream unavailable; collecting degraded process/job evidence. Do not repeat an update solely for this capture.'
 fi
 uid=$(/usr/bin/id -u)
@@ -1783,9 +1894,13 @@ while true; do
         }
         return 0
       }
+      function valid_pid(v, allow_zero) {
+        if (allow_zero && v == "0") return 1
+        return (v ~ /^[1-9][0-9]{0,5}$/)
+      }
       /^[[:space:]]*$/ { next }
       {
-        if (NF < 4 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || !valid_etime($3)) {
+        if (NF < 4 || !valid_pid($1, 0) || !valid_pid($2, 1) || !valid_etime($3)) {
           malformed = 1
           next
         }
@@ -1860,25 +1975,47 @@ while true; do
                 else if (f_state_val != norm) f_state_conflict = 1
                 f_state_count++
               }
-            } else if ($1 == "pid" && $2 == "=" && $3 ~ /^[0-9]+$/ && NF == 3) {
-              if (prefix == "b") {
-                if (b_pid_count == 0) b_pid_val = $3
-                else if (b_pid_val != $3) b_pid_conflict = 1
-                b_pid_count++
+            } else if ($1 == "pid" && $2 == "=") {
+              # B28-35: Require a positive in-range PID (1..999999) and mark malformed or duplicate
+              # scalar rows ambiguous BEFORE promoting any PID into pids.txt!
+              if (NF == 3 && $3 ~ /^[1-9][0-9]{0,5}$/) {
+                if (prefix == "b") {
+                  if (b_pid_count == 0) b_pid_val = $3
+                  else if (b_pid_val != $3) b_pid_conflict = 1
+                  b_pid_count++
+                } else {
+                  if (f_pid_count == 0) f_pid_val = $3
+                  else if (f_pid_val != $3) f_pid_conflict = 1
+                  f_pid_count++
+                }
               } else {
-                if (f_pid_count == 0) f_pid_val = $3
-                else if (f_pid_val != $3) f_pid_conflict = 1
-                f_pid_count++
+                if (prefix == "b") {
+                  b_pid_conflict = 1
+                  b_pid_count++
+                } else {
+                  f_pid_conflict = 1
+                  f_pid_count++
+                }
               }
-            } else if ($1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=" && $5 ~ /^-?[0-9]+$/ && NF == 5) {
-              if (prefix == "b") {
-                if (b_exit_count == 0) b_exit_val = $5
-                else if (b_exit_val != $5) b_exit_conflict = 1
-                b_exit_count++
+            } else if ($1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=") {
+              if (NF == 5 && $5 ~ /^-?[0-9]+$/) {
+                if (prefix == "b") {
+                  if (b_exit_count == 0) b_exit_val = $5
+                  else if (b_exit_val != $5) b_exit_conflict = 1
+                  b_exit_count++
+                } else {
+                  if (f_exit_count == 0) f_exit_val = $5
+                  else if (f_exit_val != $5) f_exit_conflict = 1
+                  f_exit_count++
+                }
               } else {
-                if (f_exit_count == 0) f_exit_val = $5
-                else if (f_exit_val != $5) f_exit_conflict = 1
-                f_exit_count++
+                if (prefix == "b") {
+                  b_exit_conflict = 1
+                  b_exit_count++
+                } else {
+                  f_exit_conflict = 1
+                  f_exit_count++
+                }
               }
             }
           }
@@ -1951,8 +2088,8 @@ while true; do
               # root closes (symmetric with flat fields appearing BEFORE the root opens), withholding
               # PID attribution and flagging launchctlAmbiguous=true!
               if (($1 == "state" && $2 == "=") ||
-                  ($1 == "pid" && $2 == "=" && $3 ~ /^[0-9]+$/ && NF == 3) ||
-                  ($1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=" && $5 ~ /^-?[0-9]+$/ && NF == 5)) {
+                  ($1 == "pid" && $2 == "=") ||
+                  ($1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=")) {
                 malformed = 1
               }
             }
@@ -2007,8 +2144,7 @@ while true; do
   if [ "$stream_dead" = 0 ] && [ -n "$stream_pid" ] && ! kill -0 "$stream_pid" 2>/dev/null; then
     stream_status=0; wait "$stream_pid" || stream_status=$?
     stream_dead=1; stream_pid=; stream_lstart=
-    printf 'streamExit=%s\n' "$stream_status" >> "$safe/session.txt"
-    echo 'stream=exited-early-or-output-limit' >> "$safe/session.txt"
+    classify_stream_exit "$stream_status" loop
     # Keep sampling jobs even if the log stream failed.
   fi
   now_ms=$(mono_now_ms)

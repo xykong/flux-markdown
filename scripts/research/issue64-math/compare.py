@@ -31,11 +31,15 @@ def _is_expected_chtml_math_family(norm_family: str) -> bool:
     return any(tok in norm_family for tok in ('mjx', 'mathjax', 'newcm', 'katex', 'stix', 'computer modern'))
 
 
-def _verify_font_status(font_status, expected_engine: str, label: str, used_font_families=None) -> None:
-    """B23-47, B24-37, B25-39: Reject error/loading/missing/malformed FontFace status records,
-    require every referenced/used font family to reach 'loaded', and for CHTML strictly require
-    at least one USED & LOADED expected math font family (rejecting fallback-only font evidence),
-    preserving SVG's separate policy!"""
+_MISSING = object()
+
+
+def _verify_font_status(font_status, expected_engine: str, label: str, used_font_families=_MISSING) -> None:
+    """B23-47, B24-37, B25-39 & B28-59: Reject error/loading/missing/malformed FontFace status
+    records, require explicit typed `usedFontFamilies` lists (never letting missing or null bypass
+    the agreement check!), require every referenced/used font family to reach 'loaded', and for
+    CHTML strictly require at least one USED & LOADED expected math font family while preserving
+    SVG's empty-font policy!"""
     if not isinstance(font_status, list):
         raise SystemExit(f'Missing or malformed fontStatus list in {label}: {font_status!r}')
     valid_statuses = {'loaded', 'unloaded'}
@@ -67,33 +71,34 @@ def _verify_font_status(font_status, expected_engine: str, label: str, used_font
     for norm_family, statuses in sorted(used_families.items()):
         if 'loaded' not in statuses:
             raise SystemExit(f'Referenced font family {norm_family!r} did not load in {label}: {sorted(statuses)!r}')
-    if used_font_families is not None:
-        if not isinstance(used_font_families, list) or not all(isinstance(f, str) and f.strip() for f in used_font_families):
-            raise SystemExit(f'Malformed usedFontFamilies in {label}: {used_font_families!r}')
-        if expected_engine == 'chtml':
-            expected_math_fams = {
-                f.strip().strip('"\'').lower()
-                for f in used_font_families
-                if _is_expected_chtml_math_family(f.strip().strip('"\'').lower())
-            }
-            if not expected_math_fams:
+    if used_font_families is _MISSING or used_font_families is None:
+        raise SystemExit(f'Missing or null usedFontFamilies in {label}: {used_font_families!r}')
+    if not isinstance(used_font_families, list) or not all(isinstance(f, str) and f.strip() for f in used_font_families):
+        raise SystemExit(f'Malformed usedFontFamilies in {label}: {used_font_families!r}')
+    if expected_engine == 'chtml':
+        expected_math_fams = {
+            f.strip().strip('"\'').lower()
+            for f in used_font_families
+            if _is_expected_chtml_math_family(f.strip().strip('"\'').lower())
+        }
+        if not expected_math_fams:
+            raise SystemExit(
+                f'CHTML run in {label} referenced zero expected math font families in usedFontFamilies: {used_font_families!r}'
+            )
+        # B26-27: Require the SAME normalized math font family set to qualify across BOTH
+        # `usedFontFamilies` AND `fontStatus` (used=True & status='loaded') so contradictory or
+        # disjoint family sets can never pass!
+        for fam in sorted(expected_math_fams):
+            if fam not in loaded_used_math_families:
                 raise SystemExit(
-                    f'CHTML run in {label} referenced zero expected math font families in usedFontFamilies: {used_font_families!r}'
+                    f'Expected CHTML math font family {fam!r} in usedFontFamilies is not marked BOTH used and loaded in fontStatus for {label}: '
+                    f'loaded_used={sorted(loaded_used_math_families)!r}'
                 )
-            # B26-27: Require the SAME normalized math font family set to qualify across BOTH
-            # `usedFontFamilies` AND `fontStatus` (used=True & status='loaded') so contradictory or
-            # disjoint family sets can never pass!
-            for fam in sorted(expected_math_fams):
-                if fam not in loaded_used_math_families:
-                    raise SystemExit(
-                        f'Expected CHTML math font family {fam!r} in usedFontFamilies is not marked BOTH used and loaded in fontStatus for {label}: '
-                        f'loaded_used={sorted(loaded_used_math_families)!r}'
-                    )
-            if not (expected_math_fams & loaded_used_math_families) or loaded_used_math_families != expected_math_fams:
-                raise SystemExit(
-                    f'CHTML font evidence disagreement in {label}: usedFontFamilies math={sorted(expected_math_fams)!r} '
-                    f'!= fontStatus loaded+used math={sorted(loaded_used_math_families)!r}'
-                )
+        if not (expected_math_fams & loaded_used_math_families) or loaded_used_math_families != expected_math_fams:
+            raise SystemExit(
+                f'CHTML font evidence disagreement in {label}: usedFontFamilies math={sorted(expected_math_fams)!r} '
+                f'!= fontStatus loaded+used math={sorted(loaded_used_math_families)!r}'
+            )
     if expected_engine == 'chtml':
         if not font_status:
             raise SystemExit(f'CHTML run in {label} reported empty fontStatus (no usable font evidence)')
@@ -124,13 +129,19 @@ def verify_sample_payload(payload: dict, expected_engine: str, label: str, *, re
     sample = payload.get('sample')
     if not isinstance(sample, dict):
         raise SystemExit(f'Missing sample object in {label}')
-    if not (sample.get('assistiveCount') == 13 and sample.get('mathCount') == 13 and sample.get('errors') == 1):
+    # B28-59: Enforce exact non-boolean `int` counters (rejecting JSON `true` for errors=1!) and
+    # require explicit typed `usedFontFamilies` presence on BOTH cold and warm samples!
+    if not (
+        type(sample.get('assistiveCount')) is int and sample['assistiveCount'] == 13
+        and type(sample.get('mathCount')) is int and sample['mathCount'] == 13
+        and type(sample.get('errors')) is int and sample['errors'] == 1
+    ):
         raise SystemExit(f'Unexpected math sample counts in {label}: {sample!r}')
     _verify_font_status(
         sample.get('fontStatus'),
         expected_engine,
         f'{label} sample',
-        used_font_families=sample.get('usedFontFamilies'),
+        used_font_families=sample.get('usedFontFamilies', _MISSING),
     )
     if require_warm:
         measurements = payload.get('measurements')
@@ -152,7 +163,7 @@ def verify_sample_payload(payload: dict, expected_engine: str, label: str, *, re
                 entry.get('fontStatus'),
                 expected_engine,
                 f'{label} warm[{size_key}]',
-                used_font_families=entry.get('usedFontFamilies'),
+                used_font_families=entry.get('usedFontFamilies', _MISSING),
             )
 
 

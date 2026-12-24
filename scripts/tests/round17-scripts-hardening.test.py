@@ -25,12 +25,15 @@ atexit.register(shutil.rmtree, _ISO_QL_LOCK_DIR, True)
 
 def clean_git_env(base=None, **overrides) -> dict[str, str]:
     src = os.environ if base is None else base
-    env = {k: v for k, v in src.items() if not k.startswith('GIT_')}
+    # B28-61: Strip ALL inherited FLUX_QL_USER_* vars and bind paired temp lock + state + unresolved files!
+    env = {k: v for k, v in src.items() if not k.startswith('GIT_') and not k.startswith('FLUX_QL_USER_')}
     env['LC_ALL'] = 'C'
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['FLUX_QL_USER_LOCK_FILE'] = str(Path(_ISO_QL_LOCK_DIR) / 'ql-user.flock')
+    env['FLUX_QL_USER_COMMIT_STATE_FILE'] = str(Path(_ISO_QL_LOCK_DIR) / 'ql-user-commit-state.json')
+    env['FLUX_QL_USER_UNRESOLVED_FILE'] = str(Path(_ISO_QL_LOCK_DIR) / 'ql-user-unresolved.marker')
     env.update(overrides)
     return env
 
@@ -1926,9 +1929,13 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
         os.environ['FLUX_QL_USER_UNRESOLVED_FILE'] = ambient_marker
         try:
             for fname in (
+                'round7-scripts-hardening.test.py',
                 'round11-scripts-hardening.test.py',
                 'round12-scripts-hardening.test.py',
                 'round13-scripts-hardening.test.py',
+                'round14-scripts-hardening.test.py',
+                'round15-scripts-hardening.test.py',
+                'round17-scripts-hardening.test.py',
             ):
                 spec = importlib.util.spec_from_file_location(f'r17_check_{fname}', ROOT / 'scripts/tests' / fname)
                 mod = importlib.util.module_from_spec(spec)

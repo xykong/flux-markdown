@@ -11,6 +11,42 @@ case "$configuration" in
     *) echo 'Configuration must be Debug or Release' >&2; exit 2 ;;
 esac
 [ ! -e "$output_app" ] && [ ! -L "$output_app" ] || { echo 'Output already exists' >&2; exit 2; }
+# B28-06: Resolve prospective output against existing ancestors BEFORE any mkdir and reject
+# equality or containment inside the source bundle (including through symlinked parent aliases)!
+python3 - "$source_app" "$output_app" <<'PY_CHK_OVERLAP'
+import os, sys
+from pathlib import Path
+
+def resolve_prospective(raw: str) -> Path:
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    # Walk up until longest existing ancestor, resolve symlinks there, then re-append remaining parts.
+    tail: list[str] = []
+    cur = p
+    while True:
+        if cur.exists() or cur.is_symlink():
+            base = cur.resolve()
+            for part in reversed(tail):
+                base = base / part
+            return Path(os.path.normpath(str(base)))
+        parent = cur.parent
+        if parent == cur:
+            return Path(os.path.normpath(str(p)))
+        tail.append(cur.name)
+        cur = parent
+
+src_raw, out_raw = sys.argv[1:3]
+src_path = Path(src_raw).expanduser()
+if not src_path.is_absolute():
+    src_path = Path.cwd() / src_path
+if not src_path.is_dir():
+    sys.exit(f"Source app bundle does not exist: {src_raw}")
+src_real = src_path.resolve()
+out_real = resolve_prospective(out_raw)
+if out_real == src_real or src_real in out_real.parents or out_real in src_real.parents:
+    sys.exit(f"Output path {out_raw!r} ({out_real}) overlaps source bundle {src_raw!r} ({src_real}); refusing to write inside source.")
+PY_CHK_OVERLAP
 output_parent=$(dirname "$output_app")
 mkdir -p "$output_parent"
 stage_dir=""

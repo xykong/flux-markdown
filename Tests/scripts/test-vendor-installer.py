@@ -17,6 +17,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='flux-installer-tests-')
+        # B28-62: Register temp-dir and env cleanups via addCleanup BEFORE mutating global env so a
+        # mid-setUp exception never leaks temporary directories or process-wide FLUX_QL_USER_* vars!
+        self.addCleanup(self.temp.cleanup)
         self.base = pathlib.Path(self.temp.name)
         self.apps = self.base / 'Applications'
         self.apps.mkdir()
@@ -112,6 +115,18 @@ elif cmd == "delete":
         self.ql_user_commit_state_file = self.base / 'ql-user-commit-state.json'
         self._prev_ql_user_lock = os.environ.get('FLUX_QL_USER_LOCK_FILE')
         self._prev_ql_user_commit_state = os.environ.get('FLUX_QL_USER_COMMIT_STATE_FILE')
+
+        def _restore_ql_env(prev_lock=self._prev_ql_user_lock, prev_state=self._prev_ql_user_commit_state):
+            if prev_lock is None:
+                os.environ.pop('FLUX_QL_USER_LOCK_FILE', None)
+            else:
+                os.environ['FLUX_QL_USER_LOCK_FILE'] = prev_lock
+            if prev_state is None:
+                os.environ.pop('FLUX_QL_USER_COMMIT_STATE_FILE', None)
+            else:
+                os.environ['FLUX_QL_USER_COMMIT_STATE_FILE'] = prev_state
+
+        self.addCleanup(_restore_ql_env)
         os.environ['FLUX_QL_USER_LOCK_FILE'] = str(self.ql_user_lock_file)
         os.environ['FLUX_QL_USER_COMMIT_STATE_FILE'] = str(self.ql_user_commit_state_file)
 
@@ -127,15 +142,7 @@ elif cmd == "delete":
         self.safe_dev_path = f'{self.blocked_tools_dir}:/usr/bin:/bin:/usr/sbin:/sbin'
 
     def tearDown(self):
-        if self._prev_ql_user_lock is None:
-            os.environ.pop('FLUX_QL_USER_LOCK_FILE', None)
-        else:
-            os.environ['FLUX_QL_USER_LOCK_FILE'] = self._prev_ql_user_lock
-        if self._prev_ql_user_commit_state is None:
-            os.environ.pop('FLUX_QL_USER_COMMIT_STATE_FILE', None)
-        else:
-            os.environ['FLUX_QL_USER_COMMIT_STATE_FILE'] = self._prev_ql_user_commit_state
-        self.temp.cleanup()
+        pass
 
     def write_open_ack_shim(self, path, expected_app=None):
         expected_bundle = str(expected_app) if expected_app is not None else str(self.apps / 'FluxMarkdown.app')

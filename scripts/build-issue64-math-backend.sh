@@ -54,16 +54,24 @@ def snapshot() -> dict:
     status_lines = subprocess.check_output(['git', '-C', str(root), 'status', '--porcelain', '--', 'web-renderer'], text=True).splitlines()
     lock_sha = hashlib.sha256((src / 'package-lock.json').read_bytes()).hexdigest()
     h = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(src):
-        dirnames[:] = sorted(d for d in dirnames if d not in ('node_modules', 'dist', '.git'))
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+        kept_dirs = []
+        for d in sorted(dirnames):
+            if d in ('node_modules', 'dist', '.git'):
+                continue
+            dp = Path(dirpath) / d
+            if dp.is_symlink():
+                rel = dp.relative_to(src).as_posix()
+                raise SystemExit(f'Refusing symlinked directory in profiled web-renderer input tree: {rel}')
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for fname in sorted(filenames):
             fp = Path(dirpath) / fname
             rel = fp.relative_to(src).as_posix()
-            h.update(rel.encode('utf-8') + b'\0')
             if fp.is_symlink():
-                h.update(b'L' + os.readlink(fp).encode('utf-8', 'surrogateescape') + b'\0')
-            else:
-                h.update(b'F' + hashlib.sha256(fp.read_bytes()).digest() + b'\0')
+                raise SystemExit(f'Refusing symlinked file in profiled web-renderer input tree: {rel}')
+            h.update(rel.encode('utf-8') + b'\0')
+            h.update(b'F' + hashlib.sha256(fp.read_bytes()).digest() + b'\0')
     return {
         'head': head,
         'statusSha256': hashlib.sha256(raw_status).hexdigest(),
@@ -104,16 +112,24 @@ post_raw_status = subprocess.check_output(['git', '-C', str(root), 'status', '--
 post_status_sha = hashlib.sha256(post_raw_status).hexdigest()
 post_lock_sha = hashlib.sha256((src / 'package-lock.json').read_bytes()).hexdigest()
 h = hashlib.sha256()
-for dirpath, dirnames, filenames in os.walk(src):
-    dirnames[:] = sorted(d for d in dirnames if d not in ('node_modules', 'dist', '.git'))
+for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+    kept_dirs = []
+    for d in sorted(dirnames):
+        if d in ('node_modules', 'dist', '.git'):
+            continue
+        dp = Path(dirpath) / d
+        if dp.is_symlink():
+            rel = dp.relative_to(src).as_posix()
+            raise SystemExit(f'Refusing symlinked directory in profiled web-renderer input tree: {rel}')
+        kept_dirs.append(d)
+    dirnames[:] = kept_dirs
     for fname in sorted(filenames):
         fp = Path(dirpath) / fname
         rel = fp.relative_to(src).as_posix()
-        h.update(rel.encode('utf-8') + b'\0')
         if fp.is_symlink():
-            h.update(b'L' + os.readlink(fp).encode('utf-8', 'surrogateescape') + b'\0')
-        else:
-            h.update(b'F' + hashlib.sha256(fp.read_bytes()).digest() + b'\0')
+            raise SystemExit(f'Refusing symlinked file in profiled web-renderer input tree: {rel}')
+        h.update(rel.encode('utf-8') + b'\0')
+        h.update(b'F' + hashlib.sha256(fp.read_bytes()).digest() + b'\0')
 post_tree = h.hexdigest()
 
 if (

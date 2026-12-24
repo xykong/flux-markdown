@@ -109,8 +109,26 @@ def _url_path_to_fs_rel(url_rel: str) -> str:
     return '/'.join(parts)
 
 
+_HTML_ASCII_WS = ' \t\n\f\r'
+
+
+def _strip_html_ascii_ws(value: str) -> str:
+    """B28-39: Strip ONLY HTML ASCII whitespace (U+0009, U+000A, U+000C, U+000D, U+0020),
+    never Unicode whitespace such as U+00A0 (&nbsp;)."""
+    return (value or '').strip(_HTML_ASCII_WS)
+
+
+def _split_html_ascii_ws(value: str) -> list[str]:
+    stripped = _strip_html_ascii_ws(value)
+    if not stripped:
+        return []
+    return [tok for tok in re.split(r'[ \t\n\f\r]+', stripped) if tok]
+
+
 def _normalize_fs_rel(fs_rel: str) -> str:
-    raw = (fs_rel or '').strip()
+    """B28-42: Preserve literal decoded filesystem characters (including trailing spaces from %20)
+    through lookup and hashing without calling .strip()."""
+    raw = fs_rel or ''
     while raw.startswith('./'):
         raw = raw[2:]
     if not raw or '\x00' in raw or raw.startswith('/'):
@@ -122,12 +140,14 @@ def _normalize_fs_rel(fs_rel: str) -> str:
 
 
 def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
-    """B24-29, B25-37 & B27-29: Evaluate CSS media query lists against the target screen renderer
-    environment space (screen, width in [320px, 1280px], prefers-color-scheme in {light, dark},
-    color, hover: hover, pointer: fine) by intersecting all constraints within each clause BEFORE
-    applying `not` or taking the union across comma-separated alternatives. Empty entries inside a
-    non-empty comma list and `only` without a media type are invalid (`not all`) per CSS MQ4."""
-    cleaned = ' '.join(media_raw.strip().lower().split())
+    """B24-29, B25-37, B27-29 & B28-38: Evaluate CSS media query lists against the target screen
+    renderer environment space (screen, width in [320px, 1280px], prefers-color-scheme in {light,
+    dark}, color, hover: hover, pointer: fine) by intersecting all constraints within each clause
+    BEFORE applying `not` or taking the union across comma-separated alternatives. Empty entries
+    inside a non-empty comma list, `only` without a media type, and ungrouped condition-only
+    negations such as `not (color) and (monochrome)` are invalid (`not all`) per CSS MQ4."""
+    # B28-39: Collapse ONLY CSS/HTML ASCII whitespace, preserving non-ASCII chars like U+00A0!
+    cleaned = ' '.join(_split_html_ascii_ws(media_raw.lower()))
     if not cleaned:
         return True, None
     depth = 0
@@ -235,6 +255,11 @@ def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
         # B27-29: CSS MQ4 requires a <media-type> immediately after `only` (e.g. `only (color)` is invalid!).
         if had_only and (tokens[0].startswith('(') or not tokens[0]):
             continue
+        # B28-38: Per CSS MQ4, condition-only `<media-not>` (`not (<cond>)`) takes exactly ONE
+        # parenthesized condition; an ungrouped continuation like `not (color) and (monochrome)` is
+        # invalid (`not all`), unlike typed `not print and (color)`!
+        if negated and tokens[0].startswith('(') and len(tokens) > 1:
+            continue
 
         type_ok = True
         other_ok = True
@@ -330,8 +355,11 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
     `url(\\66 ont.woff2)` are all resolved accurately while `content:"url(ghost.svg)"` stays ignored."""
     n = len(css_text)
 
-    def _is_local_ref(raw: str) -> str | None:
-        ref = _decode_css_escapes(raw).strip()
+    def _is_local_ref(raw: str, *, already_decoded: bool = False) -> str | None:
+        # B28-41: Decode CSS escapes ONCE (skipping re-decode for unquoted URLs already decoded
+        # during tokenization) and trim ONLY CSS ASCII whitespace!
+        decoded = raw if already_decoded else _decode_css_escapes(raw)
+        ref = decoded.strip(' \t\r\n\f')
         if not ref or ref.startswith('#') or ref.startswith('//'):
             return None
         parsed = urlsplit(ref)
@@ -387,17 +415,18 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
             pos += 1
         return css_text[start:pos], pos
 
-    def _read_url_arg(pos: int) -> tuple[str | None, int]:
-        # pos points just after `url(` (or escaped equivalent)
+    def _read_url_arg(pos: int) -> tuple[str | None, bool, int]:
+        # pos points just after `url(` (or escaped equivalent).
+        # Returns (value, already_decoded, next_pos) so unquoted URLs are never escape-decoded twice (B28-41).
         pos = _skip_ws_and_comments(pos)
         if pos >= n:
-            return None, pos
+            return None, False, pos
         if css_text[pos] in ('"', "'"):
             raw, pos = _read_string(pos)
             pos = _skip_ws_and_comments(pos)
             if pos < n and css_text[pos] == ')':
                 pos += 1
-            return raw, pos
+            return raw, False, pos
         parts: list[str] = []
         while pos < n:
             ch = css_text[pos]
@@ -406,16 +435,16 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
                 parts.append(decoded_ch)
                 continue
             if ch == ')':
-                return ''.join(parts).strip(), pos + 1
+                return ''.join(parts).strip(' \t\r\n\f'), True, pos + 1
             if ch in ' \t\r\n\f':
                 val = ''.join(parts)
                 pos = _skip_ws_and_comments(pos)
                 if pos < n and css_text[pos] == ')':
                     pos += 1
-                return val, pos
+                return val, True, pos
             parts.append(ch)
             pos += 1
-        return ''.join(parts).strip(), pos
+        return ''.join(parts).strip(' \t\r\n\f'), True, pos
 
     def _is_ident_char(ch: str) -> bool:
         return ch.isalnum() or ch in ('_', '-') or ord(ch) >= 0x80
@@ -466,9 +495,9 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
             if _is_ident_char(c) or _is_valid_escape_at(pos):
                 fn, after_fn = _read_ident_decoded(pos)
                 if fn.lower() == 'url' and after_fn < n and css_text[after_fn] == '(':
-                    raw_u, pos = _read_url_arg(after_fn + 1)
+                    raw_u, already_dec, pos = _read_url_arg(after_fn + 1)
                     if raw_u is not None:
-                        local_ref = _is_local_ref(raw_u)
+                        local_ref = _is_local_ref(raw_u, already_decoded=already_dec)
                         if local_ref:
                             urls.append(local_ref)
                     continue
@@ -479,6 +508,7 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
 
     def _skip_to_stmt_end(pos: int) -> tuple[int, bool]:
         """Advance across a top-level at-rule prelude until `;` (statement) or `{` (block).
+        Consumes CSS backslash escapes so escaped braces like `@layer foo\\{bar;` stay a statement (B28-40).
         Returns `(next_pos, hit_block)` without consuming `{`."""
         pdepth = 0
         while pos < n:
@@ -489,6 +519,9 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
                 continue
             if c in ('"', "'"):
                 _, pos = _read_string(pos)
+                continue
+            if _is_valid_escape_at(pos):
+                _, pos = _consume_escape(pos)
                 continue
             if c == '(':
                 pdepth += 1
@@ -558,9 +591,9 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
                     if pos < n and (_is_ident_char(css_text[pos]) or _is_valid_escape_at(pos)):
                         fn_name, after_fn = _read_ident_decoded(pos)
                         if fn_name.lower() == 'url' and after_fn < n and css_text[after_fn] == '(':
-                            raw_imp, after_ref = _read_url_arg(after_fn + 1)
+                            raw_imp, already_dec, after_ref = _read_url_arg(after_fn + 1)
                             if raw_imp is not None:
-                                local_ref = _is_local_ref(raw_imp)
+                                local_ref = _is_local_ref(raw_imp, already_decoded=already_dec)
                                 if local_ref:
                                     imports.append(local_ref)
                             i, _ = _skip_to_stmt_end(after_ref)
@@ -590,9 +623,9 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
             ident, after_ident = _read_ident_decoded(i)
             ident_l = ident.lower()
             if ident_l == 'url' and after_ident < n and css_text[after_ident] == '(':
-                raw_url, i = _read_url_arg(after_ident + 1)
+                raw_url, already_dec, i = _read_url_arg(after_ident + 1)
                 if raw_url is not None:
-                    local_ref = _is_local_ref(raw_url)
+                    local_ref = _is_local_ref(raw_url, already_decoded=already_dec)
                     if local_ref:
                         urls.append(local_ref)
                 continue
@@ -657,10 +690,11 @@ class EntryAssetParser(HTMLParser):
                 return
             src = attr_map['src']
             self.refs.append(src)
-            if (attr_map.get('type') or '').strip().lower() == 'module':
+            # B28-39: Match HTML ASCII whitespace only (nonbreaking spaces like `module\u00a0` are NOT module scripts!).
+            if _strip_html_ascii_ws(attr_map.get('type') or '').lower() == 'module':
                 self.module_scripts.append(src)
         elif tag_l == 'link' and attr_map.get('href'):
-            rel_tokens = set((attr_map.get('rel') or '').lower().split())
+            rel_tokens = set(_split_html_ascii_ws((attr_map.get('rel') or '').lower()))
             if rel_tokens & {'stylesheet', 'modulepreload', 'preload', 'icon'}:
                 if 'stylesheet' in rel_tokens:
                     # B22-51 & B23-44: Disabled stylesheets, unselected alternate stylesheets, and
@@ -668,7 +702,7 @@ class EntryAssetParser(HTMLParser):
                     # active screen stylesheets in WebKit and must never satisfy entry CSS closure!
                     if 'disabled' in attr_map or 'alternate' in rel_tokens:
                         return
-                    media_raw = (attr_map.get('media') or '').strip()
+                    media_raw = _strip_html_ascii_ws(attr_map.get('media') or '')
                     if media_raw:
                         matches_screen, unsupported_reason = _evaluate_screen_media_query(media_raw)
                         if unsupported_reason is not None:
@@ -741,7 +775,7 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
     parser.feed(index_html)
     effective_base = _SYNTHETIC_BASE
     if parser.base_href is not None:
-        raw_base = parser.base_href.strip()
+        raw_base = _strip_html_ascii_ws(parser.base_href)
         if raw_base.startswith('//') or urlsplit(raw_base).scheme:
             raise ValueError(f'Unexpected external or scheme-qualified <base href> in index.html: {raw_base!r}')
         resolved_base = urlsplit(urljoin(_SYNTHETIC_BASE, raw_base))
@@ -1058,6 +1092,14 @@ def resolve_renderer_root(candidate: Path) -> Path:
     contents_res = contents_dir / 'Resources'
     if contents_res.is_symlink():
         raise ValueError(f'Packaged bundle Contents/Resources must not be a symlink: {contents_res}')
+    # B28-37: Classify `.app` and `.appex` inputs as packaged bundles BEFORE any loose-directory
+    # fallback so a bundle missing `Contents/Resources` can never pass using misplaced top-level files!
+    if candidate.suffix.lower() in ('.app', '.appex'):
+        if not contents_dir.is_dir():
+            raise ValueError(f'Packaged bundle {candidate} is missing required Contents directory')
+        if not contents_res.is_dir():
+            raise ValueError(f'Packaged bundle {candidate} is missing required Contents/Resources directory')
+        return _resolve_from_resources(contents_res)
     if contents_res.is_dir():
         return _resolve_from_resources(contents_res)
     if candidate.name == 'Resources':

@@ -97,13 +97,15 @@ ACTIVATION_INTENT_FILE="$KEYS_DIR/.activation-intent.json"
 python3 - "$ACTIVATION_INTENT_FILE" "$PRIVATE_KEY_FILE" "$PUBLIC_KEY_FILE" "$KEYS_DIR/active-generation.json" <<'PY_RECONCILE_INTENT'
 from __future__ import annotations
 
-import hashlib, json, os, shutil, sys, tempfile
+import hashlib, json, os, shutil, stat, sys, tempfile
 from pathlib import Path
 
 intent_path = Path(sys.argv[1])
 priv_target = Path(sys.argv[2])
 pub_target = Path(sys.argv[3])
 active_gen_path = Path(sys.argv[4])
+keys_dir = priv_target.parent.resolve()
+cleanup_record_path = keys_dir / ".staging-cleanup-pending.json"
 
 if not os.path.lexists(intent_path):
     raise SystemExit(0)
@@ -148,10 +150,94 @@ had_existing = intent.get("had_existing")
 backup_dir = Path(intent["backup_dir"]) if isinstance(intent.get("backup_dir"), str) and intent.get("backup_dir") else None
 stage_priv = Path(intent["staging_priv"]) if isinstance(intent.get("staging_priv"), str) and intent.get("staging_priv") else None
 stage_pub = Path(intent["staging_pub"]) if isinstance(intent.get("staging_pub"), str) and intent.get("staging_pub") else None
+stage_dir_recorded = Path(intent["staging_dir"]) if isinstance(intent.get("staging_dir"), str) and intent.get("staging_dir") else (stage_priv.parent if stage_priv is not None else None)
+stage_dir_dev_ino = intent.get("staging_dir_dev_ino") if isinstance(intent.get("staging_dir_dev_ino"), str) else ""
+stage_file_inventory = intent.get("staging_file_inventory") if isinstance(intent.get("staging_file_inventory"), dict) else None
 gen_id = intent.get("generation")
 
 if not isinstance(new_priv_sha, str) or not isinstance(new_pub_sha, str) or type(had_existing) is not bool or not isinstance(gen_id, str):
     sys.exit(f"❌ Incomplete Sparkle activation intent {intent_path}; inspect and recover manually.")
+
+def cleanup_verified_staging_dir() -> None:
+    """B28-18: Remove ONLY a verified owned staging directory directly under keys_dir matching
+    its recorded dev:ino and exact regular-file inventory; preserve changed/replaced/unknown
+    contents untouched and retain a cleanup record!"""
+    if stage_dir_recorded is None or not os.path.lexists(stage_dir_recorded):
+        return
+    def _record_unresolved(reason: str) -> None:
+        sys.stderr.write(f"⚠️  Preserving Sparkle staging path {stage_dir_recorded} untouched ({reason}); recorded at {cleanup_record_path}.\n")
+        rec_bytes = (json.dumps({
+            "schema_version": 1,
+            "generation": gen_id,
+            "staging_dir": str(stage_dir_recorded),
+            "expected_dev_ino": stage_dir_dev_ino or None,
+            "reason": reason,
+        }, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        try:
+            atomic_write(cleanup_record_path, rec_bytes, 0o600)
+        except OSError:
+            pass
+    try:
+        st = os.lstat(stage_dir_recorded)
+    except OSError as exc:
+        _record_unresolved(f"lstat failed: {exc}")
+        return
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        _record_unresolved("not a regular directory")
+        return
+    if stage_dir_recorded.parent.resolve() != keys_dir or not stage_dir_recorded.name.startswith(".staging."):
+        _record_unresolved("unexpected parent directory or prefix")
+        return
+    if st.st_uid != os.getuid():
+        _record_unresolved(f"owner uid mismatch ({st.st_uid} != {os.getuid()})")
+        return
+    live_dev_ino = f"{st.st_dev}:{st.st_ino}"
+    if not stage_dir_dev_ino or live_dev_ino != stage_dir_dev_ino:
+        _record_unresolved(f"directory identity mismatch (live={live_dev_ino}, expected={stage_dir_dev_ino or '<unrecorded>'})")
+        return
+    try:
+        entries = sorted(os.listdir(stage_dir_recorded))
+    except OSError as exc:
+        _record_unresolved(f"listdir failed: {exc}")
+        return
+    known_names = set(stage_file_inventory.keys()) if stage_file_inventory is not None else {
+        "sparkle_private_key.pem", "sparkle_public_key.txt", "pub.der", "probe.bin", "probe.sig"
+    }
+    verified_files: list[Path] = []
+    for name in entries:
+        fp = stage_dir_recorded / name
+        if name not in known_names:
+            _record_unresolved(f"unexpected entry {name!r} inside staging directory")
+            return
+        try:
+            fst = os.lstat(fp)
+        except OSError as exc:
+            _record_unresolved(f"could not inspect entry {name!r}: {exc}")
+            return
+        if not stat.S_ISREG(fst.st_mode):
+            _record_unresolved(f"non-regular entry {name!r} inside staging directory")
+            return
+        if stage_file_inventory is not None:
+            exp_meta = stage_file_inventory.get(name)
+            if not isinstance(exp_meta, dict):
+                _record_unresolved(f"malformed inventory entry for {name!r}")
+                return
+            exp_fsha = exp_meta.get("sha256")
+            if isinstance(exp_fsha, str) and sha256_or_none(fp) != exp_fsha:
+                _record_unresolved(f"modified staging file {name!r}")
+                return
+        verified_files.append(fp)
+    for fp in verified_files:
+        try:
+            fp.unlink()
+        except OSError as exc:
+            _record_unresolved(f"failed to unlink verified staging file {fp.name!r}: {exc}")
+            return
+    try:
+        os.rmdir(stage_dir_recorded)
+    except OSError as exc:
+        _record_unresolved(f"failed to rmdir staging directory: {exc}")
+        return
 
 def restore_prior_generation_metadata() -> None:
     """B23-19: Ensure active-generation.json matches the restored pre-activation pair and never
@@ -204,8 +290,7 @@ if cur_priv_sha == new_priv_sha and cur_pub_sha == new_pub_sha:
     }, indent=2, sort_keys=True) + "\n"
     atomic_write(active_gen_path, gen_meta.encode("utf-8"), 0o600)
     intent_path.unlink(missing_ok=True)
-    if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
-        shutil.rmtree(stage_priv.parent, ignore_errors=True)
+    cleanup_verified_staging_dir()
     sys.stderr.write(f"ℹ️  Completed interrupted Sparkle key generation record ({gen_id}) from intent.\n")
     raise SystemExit(0)
 
@@ -215,8 +300,7 @@ if (not had_existing and cur_priv_sha is None and cur_pub_sha is None) or (
 ):
     restore_prior_generation_metadata()
     intent_path.unlink(missing_ok=True)
-    if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
-        shutil.rmtree(stage_priv.parent, ignore_errors=True)
+    cleanup_verified_staging_dir()
     sys.stderr.write("ℹ️  Cleaned incomplete Sparkle activation intent; previous key generation remained intact.\n")
     raise SystemExit(0)
 
@@ -235,8 +319,7 @@ if not had_existing:
         sys.exit(f"❌ Failed to roll back partial initial Sparkle key pair from {intent_path}.")
     restore_prior_generation_metadata()
     intent_path.unlink(missing_ok=True)
-    if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
-        shutil.rmtree(stage_priv.parent, ignore_errors=True)
+    cleanup_verified_staging_dir()
     sys.stderr.write("ℹ️  Rolled back incomplete initial Sparkle key pair activation cleanly.\n")
     raise SystemExit(0)
 
@@ -258,8 +341,7 @@ if backup_dir is not None and backup_dir.is_dir():
             sys.exit(f"❌ Post-rollback verification failed for Sparkle keys from {backup_dir}.")
         restore_prior_generation_metadata()
         intent_path.unlink(missing_ok=True)
-        if stage_priv is not None and stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
-            shutil.rmtree(stage_priv.parent, ignore_errors=True)
+        cleanup_verified_staging_dir()
         sys.stderr.write(f"ℹ️  Restored consistent previous Sparkle key pair from {backup_dir} after interrupted activation.\n")
         raise SystemExit(0)
 
@@ -282,8 +364,7 @@ if (
     }, indent=2, sort_keys=True) + "\n"
     atomic_write(active_gen_path, gen_meta.encode("utf-8"), 0o600)
     intent_path.unlink(missing_ok=True)
-    if stage_priv.parent.name.startswith(".staging.") and stage_priv.parent.exists():
-        shutil.rmtree(stage_priv.parent, ignore_errors=True)
+    cleanup_verified_staging_dir()
     sys.stderr.write(f"ℹ️  Rolled forward interrupted Sparkle activation to consistent generation {gen_id}.\n")
     raise SystemExit(0)
 
@@ -470,11 +551,22 @@ try:
         sys.stderr.write("❌ Interrupted before activating candidate key pair; existing keys preserved.\n")
         raise SystemExit(128 + deferred_sig[0])
 
-    # B22-22: Persist restartable activation intent BEFORE replacing either active key!
+    # B22-22 & B28-18: Persist restartable activation intent INCLUDING staging directory dev:ino
+    # and exact staging file inventory BEFORE replacing either active key!
+    stage_dir = stage_priv.parent
+    stage_dir_st = os.lstat(stage_dir)
+    stage_file_inv = {}
+    for fname in sorted(os.listdir(stage_dir)):
+        fp = stage_dir / fname
+        if fp.is_file() and not fp.is_symlink():
+            stage_file_inv[fname] = {"sha256": hashlib.sha256(fp.read_bytes()).hexdigest()}
     intent_payload = json.dumps({
         "schema_version": 1,
         "state": "activating",
         "generation": gen_id,
+        "staging_dir": str(stage_dir),
+        "staging_dir_dev_ino": f"{stage_dir_st.st_dev}:{stage_dir_st.st_ino}",
+        "staging_file_inventory": stage_file_inv,
         "staging_priv": str(stage_priv),
         "staging_pub": str(stage_pub),
         "new_priv_sha256": new_priv_sha,

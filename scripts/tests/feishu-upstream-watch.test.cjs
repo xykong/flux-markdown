@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { prepareNextDelivery, deliverPending, computePendingTransitionId, verifyRemoteCheckpoint, reconcile, buildUpstreamMessage, makeSender } = require('../feishu-upstream-watch.cjs');
+const { prepareNextDelivery, deliverPending, computePendingTransitionId, commentContentDigest, verifyRemoteCheckpoint, reconcile, buildUpstreamMessage, makeSender } = require('../feishu-upstream-watch.cjs');
 
 const pendingTarget = (state) => ({
   expectedPendingGeneration: String(Number.isInteger(state.generation) ? state.generation : 0),
@@ -220,13 +220,24 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
   );
   assert.equal(v1LegacyPending.pending, comment.html_url, 'legacy pending must stay intact when bare delivered is rejected');
 
-  // 1) Legacy delivered with exact cursor (unchanged comment) -> advances cursor, returns up-to-date, NO resend!
+  // 1) Legacy delivered with exact cursor + digest (unchanged comment) -> advances cursor, returns up-to-date, NO resend!
+  //    Omitting digest when live comment shares the identical timestamp MUST request content confirmation (B28-24)!
+  const v1DeliveredNoDigest = structuredClone(v1LegacyPending);
+  assert.throws(
+    () => prepareNextDelivery(v1DeliveredNoDigest, issue, [comment], () => {}, {
+      allowBaselineInit: false,
+      resolvePending: 'delivered',
+      ...pendingTarget(v1DeliveredNoDigest),
+      legacyCursor: `comment:${comment.id}:${comment.updated_at}`,
+    }),
+    /without a content digest/i
+  );
   const v1DeliveredUnchanged = structuredClone(v1LegacyPending);
   const resUnchanged = prepareNextDelivery(v1DeliveredUnchanged, issue, [comment], () => {}, {
     allowBaselineInit: false,
     resolvePending: 'delivered',
     ...pendingTarget(v1DeliveredUnchanged),
-    legacyCursor: `comment:${comment.id}:${comment.updated_at}`,
+    legacyCursor: `comment:${comment.id}:${comment.updated_at}:${commentContentDigest(comment)}`,
   });
   assert.equal(resUnchanged.status, 'up-to-date');
   assert.equal(resUnchanged.hasPending, false);
@@ -655,7 +666,7 @@ test('B12-39: malformed structured pending updatedAt is rejected without clearin
   tzState.pending = {
     url: comment.html_url,
     text: 'Comment pending',
-    nextState: { commentId: '1', updatedAt: '2026-11-12T08:00:00+08:00' },
+    nextState: { commentId: '1', updatedAt: '2026-11-12T08:00:00+08:00', contentSha256: commentContentDigest(comment) },
   };
   const res = prepareNextDelivery(tzState, issue, [comment], () => {}, { resolvePending: 'delivered', ...pendingTarget(tzState) });
   assert.equal(res.status, 'up-to-date');
@@ -1131,4 +1142,67 @@ test('B27-42: malformed stored metadata fails closed and semantically identical 
   const res = prepareNextDelivery(formattedState, multiLabelIssue, [], () => {}, { allowBaselineInit: false });
   assert.equal(res.status, 'up-to-date');
   assert.equal(res.hasPending, false);
+});
+
+test('B28-24: legacy URL-only and digestless structured delivered resolution never silently absorbs same-second edit B', async () => {
+  const commentA = { ...comment, id: 77, body: 'Version A', updated_at: '2026-12-24T10:00:00Z', html_url: `${issue.html_url}#issuecomment-77` };
+  const commentB = { ...commentA, body: 'Version B edited in same second' };
+  const digestA = commentContentDigest(commentA);
+  const digestB = commentContentDigest(commentB);
+  assert.notEqual(digestA, digestB);
+  const meta = JSON.stringify([issue.title, issue.state, null, ['hosting-request']]);
+
+  // 1. Legacy URL-only pending: omitting digest at same timestamp must fail requesting content confirmation.
+  const urlPendingNoDigest = { version: 1, generation: 2, metadata: meta, comments: {}, pending: commentA.html_url };
+  assert.throws(
+    () => prepareNextDelivery(urlPendingNoDigest, issue, [commentB], () => {}, {
+      allowBaselineInit: false,
+      resolvePending: 'delivered',
+      ...pendingTarget(urlPendingNoDigest),
+      legacyCursor: `comment:77:${commentA.updated_at}`,
+    }),
+    /without a content digest/i
+  );
+  assert.equal(urlPendingNoDigest.pending, commentA.html_url, 'Ambiguous legacy pending must stay intact');
+
+  // 2. Legacy URL-only pending resolved with A's exact digest when upstream now holds B at same timestamp -> queues B!
+  const urlPendingA = { version: 1, generation: 2, metadata: meta, comments: {}, pending: commentA.html_url };
+  const resQueueB = prepareNextDelivery(urlPendingA, issue, [commentB], () => {}, {
+    allowBaselineInit: false,
+    resolvePending: 'delivered',
+    ...pendingTarget(urlPendingA),
+    legacyCursor: `comment:77:${commentA.updated_at}:${digestA}`,
+  });
+  assert.equal(resQueueB.status, 'pending-prepared');
+  assert.equal(resQueueB.hasPending, true);
+  assert.equal(urlPendingA.pending.eventKind, 'comment_edited');
+  assert.match(urlPendingA.pending.text, /Version B edited in same second/);
+
+  // 3. Matching digest (A delivered, upstream still A) -> idempotent up-to-date!
+  const urlPendingMatch = { version: 1, generation: 2, metadata: meta, comments: {}, pending: commentA.html_url };
+  const resMatch = prepareNextDelivery(urlPendingMatch, issue, [commentA], () => {}, {
+    allowBaselineInit: false,
+    resolvePending: 'delivered',
+    ...pendingTarget(urlPendingMatch),
+    legacyCursor: `comment:77:${commentA.updated_at}:${digestA}`,
+  });
+  assert.equal(resMatch.status, 'up-to-date');
+  assert.equal(resMatch.hasPending, false);
+  assert.equal(urlPendingMatch.commentDigests['77'], digestA);
+  const resIdempotent = prepareNextDelivery(urlPendingMatch, issue, [commentA], () => {}, { allowBaselineInit: false });
+  assert.equal(resIdempotent.status, 'up-to-date');
+
+  // 4. Digestless structured pending resolved via deliverPending marks timestamp unverified so same-second edit B is NEVER silently absorbed!
+  const structDigestless = {
+    version: 1,
+    generation: 2,
+    metadata: meta,
+    comments: {},
+    pending: { url: commentA.html_url, text: 'Version A', eventKind: 'comment_created', nextState: { commentId: '77', updatedAt: commentA.updated_at } },
+  };
+  await deliverPending(structDigestless, async () => {}, () => {});
+  assert.throws(
+    () => prepareNextDelivery(structDigestless, issue, [commentB], () => {}, { allowBaselineInit: false }),
+    /without a content digest/i
+  );
 });

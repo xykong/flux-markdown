@@ -78,10 +78,14 @@ if $RESUME; then
     RELEASE_VERSION_LOCK_HELD="$EARLY_RESUME_VERSION"
 fi
 
-# B16-04: On --resume, recognize verified interrupted pre-commit version-bump (.version/CHANGELOG.md)
-# or pre-commit MacPorts Portfile states BEFORE applying the generic clean-tree check. Validate exact
-# base, digests, index agreement, and zero unrelated edits before completing a path-limited commit.
-if $RESUME && [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+# B16-04, B28-19 & B28-21: On --resume, recognize verified interrupted pre-commit version-bump
+# (.version/CHANGELOG.md), pre-commit MacPorts Portfile states, OR clean-tree pre-swap /
+# rollback-pending MacPorts export intents BEFORE applying the generic clean-tree check!
+HAS_PENDING_EXPORT_INTENT=false
+if [ -f "build/artifacts/.portfile-commit-intent.json" ] || compgen -G "build/artifacts/.portfile-export-intent-v*.json" >/dev/null 2>&1; then
+    HAS_PENDING_EXPORT_INTENT=true
+fi
+if $RESUME && { [ -n "$(git status --porcelain --untracked-files=no)" ] || [ "$HAS_PENDING_EXPORT_INTENT" = true ]; }; then
     python3 - "$VERSION_FILE" "$CHANGELOG_FILE" <<'PY_RESUME_PRECOMMIT'
 from __future__ import annotations
 import hashlib, json, os, re, subprocess, sys
@@ -107,9 +111,6 @@ for entry in entries:
     path_str = entry[3:].decode('utf-8', 'surrogateescape')
     dirty_paths.add(path_str)
 
-if not dirty_paths:
-    raise SystemExit(0)
-
 if not Path(version_file).is_file():
     sys.exit('❌ Missing .version file during --resume pre-commit check.')
 cur_ver = Path(version_file).read_text(encoding='utf-8').strip()
@@ -117,6 +118,125 @@ if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', cur_ver):
     sys.exit(f'❌ Invalid version in .version ({cur_ver!r}) during --resume.')
 
 head = git_out('rev-parse', '--verify', 'HEAD').strip()
+
+# B28-19 & B28-21: Reconcile a valid pre-swap or rollback-pending MacPorts export intent even when
+# the tracked git worktree is completely clean so neither an interrupted pre-swap crash nor a failed
+# archive rollback strands `--resume`!
+def _reconcile_clean_tree_macports_intent() -> None:
+    export_intent_path = Path(f'build/artifacts/.portfile-export-intent-v{cur_ver}.json')
+    if not export_intent_path.exists() and not export_intent_path.is_symlink():
+        return
+    if export_intent_path.is_symlink() or not export_intent_path.is_file():
+        sys.exit(f'❌ Invalid MacPorts export intent path {export_intent_path}; resolve manually.')
+    try:
+        exp_intent = json.loads(export_intent_path.read_text(encoding='utf-8'))
+    except Exception as exc:
+        sys.exit(f'❌ Unreadable MacPorts export intent {export_intent_path}: {exc}')
+    if not isinstance(exp_intent, dict) or exp_intent.get('version') != cur_ver:
+        sys.exit(f'❌ MacPorts export intent {export_intent_path} does not match v{cur_ver}; resolve manually.')
+    pf_path = Path('macports/Portfile')
+    if not pf_path.is_file() or pf_path.is_symlink():
+        sys.exit('❌ Missing macports/Portfile while reconciling MacPorts export intent.')
+    pf_st = os.lstat(pf_path)
+    pf_id = f'{pf_st.st_dev}:{pf_st.st_ino}'
+    pf_sha = hashlib.sha256(pf_path.read_bytes()).hexdigest()
+    orig_pf_sha = str(exp_intent.get('original_portfile_sha256') or '')
+    orig_pf_id = str(exp_intent.get('original_portfile_dev_ino') or '')
+    rendered_pf_sha = str(exp_intent.get('rendered_portfile_sha256') or '')
+    if not re.fullmatch(r'[0-9a-f]{64}', orig_pf_sha) or pf_sha != orig_pf_sha:
+        sys.exit(
+            f'❌ Live macports/Portfile ({pf_sha[:12]}) disagrees with clean-tree MacPorts export intent '
+            f'original digest ({orig_pf_sha[:12]}); preserving intent and files untouched.'
+        )
+    tar_path = Path(str(exp_intent.get('final_tarball_path') or f'build/artifacts/FluxMarkdown-{cur_ver}-macports-source.tar.gz'))
+    had_existing = (exp_intent.get('had_existing_tar') is True)
+    orig_tar_sha = str(exp_intent.get('original_tarball_sha256') or '')
+    orig_tar_id = str(exp_intent.get('original_tarball_dev_ino') or '')
+    staged_tar_raw = str(exp_intent.get('staged_tarball_path') or '')
+    staged_tar_sha = str(exp_intent.get('staged_tarball_sha256') or '')
+    bak_tar_raw = str(exp_intent.get('tarball_backup_path') or '')
+    bak_tar_sha = str(exp_intent.get('tarball_backup_sha256') or orig_tar_sha)
+    displaced_pf_raw = str(exp_intent.get('displaced_portfile_path') or '')
+    rollback_phase = str(exp_intent.get('rollback_phase') or '')
+
+    if rollback_phase == 'tarball_rollback_pending':
+        import ctypes as _ct_rb
+        _libc_rb = _ct_rb.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+        _libc_rb.renameatx_np.argtypes = [_ct_rb.c_int, _ct_rb.c_char_p, _ct_rb.c_int, _ct_rb.c_char_p, _ct_rb.c_uint]
+        _libc_rb.renameatx_np.restype = _ct_rb.c_int
+        placed_id = str(exp_intent.get('placed_tarball_dev_ino') or '')
+        if had_existing:
+            live_tar_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest() if (tar_path.is_file() and not tar_path.is_symlink()) else ''
+            if live_tar_sha != orig_tar_sha:
+                bak_p = Path(bak_tar_raw) if bak_tar_raw else None
+                if bak_p is None or not bak_p.is_file() or bak_p.is_symlink() or hashlib.sha256(bak_p.read_bytes()).hexdigest() != orig_tar_sha:
+                    sys.exit(f'❌ Missing or mismatched backup archive {bak_tar_raw!r} for pending tarball rollback; preserving {export_intent_path}.')
+                if not os.path.lexists(tar_path):
+                    if _libc_rb.renameatx_np(-2, os.fsencode(str(bak_p)), -2, os.fsencode(str(tar_path)), 0x00000004) != 0:
+                        sys.exit(f'❌ Failed to restore backup archive to {tar_path}; preserving {export_intent_path}.')
+                else:
+                    lst = os.lstat(tar_path)
+                    if os.path.islink(tar_path) or not tar_path.is_file() or (placed_id and f'{lst.st_dev}:{lst.st_ino}' != placed_id) or (staged_tar_sha and live_tar_sha != staged_tar_sha):
+                        sys.exit(f'❌ Live tarball {tar_path} changed during pending tarball rollback; preserving occupant and {export_intent_path}.')
+                    if _libc_rb.renameatx_np(-2, os.fsencode(str(bak_p)), -2, os.fsencode(str(tar_path)), 0x00000002) != 0:
+                        sys.exit(f'❌ Atomic swap restore failed for {tar_path}; preserving {bak_p} and {export_intent_path}.')
+                    if hashlib.sha256(bak_p.read_bytes()).hexdigest() == staged_tar_sha:
+                        bak_p.unlink(missing_ok=True)
+            elif bak_tar_raw and Path(bak_tar_raw).is_file() and not Path(bak_tar_raw).is_symlink():
+                if hashlib.sha256(Path(bak_tar_raw).read_bytes()).hexdigest() == orig_tar_sha:
+                    Path(bak_tar_raw).unlink(missing_ok=True)
+        elif os.path.lexists(tar_path) and not os.path.islink(tar_path) and tar_path.is_file():
+            lst = os.lstat(tar_path)
+            if (not placed_id or f'{lst.st_dev}:{lst.st_ino}' == placed_id) and hashlib.sha256(tar_path.read_bytes()).hexdigest() == staged_tar_sha:
+                tar_path.unlink()
+            else:
+                sys.exit(f'❌ Live tarball {tar_path} diverged from pending rollback intent; preserving occupant and {export_intent_path}.')
+        if staged_tar_raw and Path(staged_tar_raw).is_file() and not Path(staged_tar_raw).is_symlink():
+            if hashlib.sha256(Path(staged_tar_raw).read_bytes()).hexdigest() == staged_tar_sha:
+                Path(staged_tar_raw).unlink(missing_ok=True)
+        export_intent_path.unlink(missing_ok=True)
+        sys.stderr.write(f'ℹ️  Reconciled pending MacPorts archive rollback for v{cur_ver}.\n')
+        return
+
+    # Pre-swap crash reconciliation (B28-19): live Portfile is still exact original inode/sha AND
+    # live tarball is still in its exact pre-swap state -> verify & retire ONLY verified unused staging files!
+    if orig_pf_id and pf_id != orig_pf_id:
+        sys.exit(
+            f'❌ Live macports/Portfile identity ({pf_id}) disagrees with pre-swap intent ({orig_pf_id}); '
+            'preserving intent and staging files untouched.'
+        )
+    if had_existing:
+        if os.path.islink(tar_path) or not tar_path.is_file():
+            sys.exit(f'❌ Pre-swap MacPorts intent expects existing archive {tar_path}; preserving intent untouched.')
+        tst = os.lstat(tar_path)
+        tsha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+        if tsha != orig_tar_sha or (orig_tar_id and f'{tst.st_dev}:{tst.st_ino}' != orig_tar_id):
+            sys.exit(f'❌ Archive {tar_path} changed relative to pre-swap intent; preserving intent untouched.')
+    else:
+        if os.path.lexists(tar_path):
+            sys.exit(f'❌ Unexpected archive appeared at {tar_path} relative to pre-swap intent; preserving occupant and intent.')
+
+    for label, raw_p, exp_sha in (
+        ('staged Portfile', displaced_pf_raw, rendered_pf_sha),
+        ('staged tarball', staged_tar_raw, staged_tar_sha),
+        ('tarball backup', bak_tar_raw, bak_tar_sha),
+    ):
+        if not raw_p:
+            continue
+        p_obj = Path(raw_p)
+        if not os.path.lexists(p_obj):
+            continue
+        if os.path.islink(p_obj) or not p_obj.is_file():
+            sys.exit(f'❌ Pre-swap {label} {p_obj} is not a regular file; preserving intent untouched.')
+        if not re.fullmatch(r'[0-9a-f]{64}', exp_sha) or hashlib.sha256(p_obj.read_bytes()).hexdigest() != exp_sha:
+            sys.exit(f'❌ Pre-swap {label} {p_obj} diverged from recorded digest; preserving file and intent untouched.')
+        p_obj.unlink()
+    export_intent_path.unlink(missing_ok=True)
+    sys.stderr.write(f'ℹ️  Cleaned verified pre-swap MacPorts export intent for v{cur_ver}.\n')
+
+if not dirty_paths:
+    _reconcile_clean_tree_macports_intent()
+    raise SystemExit(0)
 
 def _reconcile_interrupted_portfile_commit_index(path_s: str, expected_bytes: bytes | None = None) -> bool:
     """B27-22: If a previous Portfile commit succeeded in advancing HEAD via `update-ref` and was

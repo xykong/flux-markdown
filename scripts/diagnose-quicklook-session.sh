@@ -348,16 +348,29 @@ _run_bounded_inspect(){
     elsif ($wp < 0) { $status = 1 << 8; $reaped = 1; }
    }
   }
-  if (!$reaped || !$eof || $int_hit) {
+  my $group_alive = sub {
+   my ($pg) = @_;
+   $! = 0;
+   return kill(0, -$pg) > 0 || $! == POSIX::EPERM;
+  };
+  if (!$reaped || !$eof || $int_hit || $group_alive->($cpid)) {
    $kill_grp->();
    close($r);
-   my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
-   while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-    my $wp = waitpid($cpid, WNOHANG);
-    if ($wp == $cpid || $wp < 0) { $reaped = 1; last; }
+   my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.25;
+   while ((!$reaped || $group_alive->($cpid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+    if (!$reaped) {
+     my $wp = waitpid($cpid, WNOHANG);
+     if ($wp == $cpid || $wp < 0) { $reaped = 1; }
+    }
+    last if $reaped && !$group_alive->($cpid);
     sleep 0.01;
    }
-   exit($int_hit ? $int_hit : 124);
+   exit($int_hit) if $int_hit;
+   exit 125 if !$reaped || $group_alive->($cpid);
+   exit 124 if !$eof;
+   exit 1 if $status != 0;
+   print $out;
+   exit 0;
   }
   close($r);
   exit 1 if $status != 0;
@@ -461,7 +474,12 @@ wait_bounded_ms(){
      my $fl = fcntl($r, F_GETFL, 0);
      fcntl($r, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
      my $ps_dl = clock_gettime(CLOCK_MONOTONIC) + $ps_budget;
-     my ($reaped, $eof, $out, $ps_status) = (0, 0, "", 1 << 8);
+     my ($reaped, $eof, $out, $ps_status, $truncated) = (0, 0, "", 1 << 8, 0);
+     my $group_alive = sub {
+      my ($pg) = @_;
+      $! = 0;
+      return kill(0, -$pg) > 0 || $! == POSIX::EPERM;
+     };
      while (!$reaped || !$eof) {
       last if $int_hit;
       my $ps_rem = $ps_dl - clock_gettime(CLOCK_MONOTONIC);
@@ -475,7 +493,15 @@ wait_bounded_ms(){
         my $n = sysread($r, $buf, 1024);
         if (!defined $n) { if ($! != EAGAIN && $! != EINTR) { $eof = 1; } }
         elsif ($n == 0) { $eof = 1; }
-        else { $out .= substr($buf, 0, 1024 - length($out)) if length($out) < 1024; }
+        else {
+         if (length($out) + length($buf) > 256) {
+          $truncated = 1;
+          my $room = 256 - length($out);
+          $out .= substr($buf, 0, $room) if $room > 0;
+         } else {
+          $out .= $buf;
+         }
+        }
        }
       } else {
        sleep($ps_rem < 0.01 ? $ps_rem : 0.01);
@@ -486,18 +512,29 @@ wait_bounded_ms(){
        elsif ($wp < 0) { $ps_status = 1 << 8; $reaped = 1; }
       }
      }
-     if (!$reaped || !$eof || $int_hit) {
-      $kill_ps->();
-      my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.1;
-      while (!$reaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
-       my $wp = waitpid($ps_pid, WNOHANG);
-       if ($wp == $ps_pid || $wp < 0) { $reaped = 1; last; }
+     my $ps_group_unresolved = 0;
+     if (!$reaped || !$eof || $int_hit || $group_alive->($ps_pid)) {
+      $kill_grp->();
+      my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.25;
+      while ((!$reaped || $group_alive->($ps_pid)) && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+       if (!$reaped) {
+        my $wp = waitpid($ps_pid, WNOHANG);
+        if ($wp == $ps_pid || $wp < 0) { $reaped = 1; }
+       }
+       last if $reaped && !$group_alive->($ps_pid);
        sleep 0.01;
       }
-     } elsif ($ps_status == 0) {
-      # B22-41: Accept zombie state ONLY from a zero-exit, complete, well-formed ps status token.
-      $out =~ s/\s+//g;
-      $stat = $out if $out =~ /\AZ[A-Za-z+<Ls]*\z/;
+      $ps_group_unresolved = 1 if !$reaped || $group_alive->($ps_pid);
+     }
+     if ($ps_group_unresolved && !$int_hit) {
+      $ps_pid = undef;
+      close($r);
+      exit 125;
+     }
+     if ($reaped && $eof && !$int_hit && $ps_status == 0 && !$truncated) {
+      # B22-41 & B28-29: Accept zombie state ONLY from one complete, untruncated ps status row
+      # matching exact macOS BSD stat flags (rejecting multi-line rows like `Z\nS` and words like `Zombie`).
+      $stat = $1 if $out =~ /\A[ \t]*(Z[+<NLWsEXAV>]{0,12})[ \t]*\r?\n?\z/;
      }
     }
     $ps_pid = undef;
@@ -522,8 +559,21 @@ wait_bounded_ms(){
   WAIT_EXIT_CODE="$poll_rc"
   return "$poll_rc"
  fi
- local rc=0
+ # B28-29: Retain an independent bounded deadline around final `wait "$pid"` so even a misleading
+ # status provider cannot wedge the shell indefinitely!
+ local rc=0 _wait_reap_to=0 _wait_alrm_pid=""
+ trap '_wait_reap_to=1' ALRM
+ /usr/bin/perl -MTime::HiRes=sleep -e 'my ($p,$s)=@ARGV; sleep($s); kill("ALRM",$p);' -- "$$" "${FLUX_WAIT_REAP_DEADLINE_SEC:-2.0}" &
+ _wait_alrm_pid=$!
  wait "$pid" 2>/dev/null || rc=$?
+ kill -KILL "$_wait_alrm_pid" 2>/dev/null || :
+ wait "$_wait_alrm_pid" 2>/dev/null || :
+ trap '' ALRM
+ if [ "$_wait_reap_to" -eq 1 ] && kill -0 "$pid" 2>/dev/null; then
+  WAIT_TIMED_OUT=1
+  WAIT_EXIT_CODE=124
+  return 124
+ fi
  if [ "$rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
  WAIT_EXIT_CODE=$rc
  return 0

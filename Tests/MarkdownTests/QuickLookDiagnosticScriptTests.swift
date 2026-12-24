@@ -361,9 +361,6 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         let fastPK = try makeShim("fast-pk", body: "touch \"\(pkMarker.path)\"; echo '+ com.xykong.Markdown.QuickLook(1.0.0)'")
 
         let root = URL(fileURLWithPath: #file).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/bash")
-        process.arguments = [root.appendingPathComponent("scripts/diagnose-quicklook.sh").path, "--app", app.path]
         var env = ProcessInfo.processInfo.environment
         env["FLUX_DIAG_MOCK_MODE"] = "0"
         env["FLUX_DIAG_CMD_TIMEOUT"] = "1"
@@ -373,28 +370,172 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         env["FLUX_DIAG_CODESIGN_BIN"] = fastPass.path
         env["FLUX_DIAG_SPCTL_BIN"] = slowSpctl.path
         env["FLUX_DIAG_PLUGINKIT_BIN"] = fastPK.path
-        process.environment = env
+
+        // B28-63: Drain stdout/stderr concurrently in a dedicated process group and take an explicit
+        // timeout branch that terminates and reaps the group before returning (never calling blocking
+        // `readDataToEndOfFile()` after a failed wait assertion or full pipe!).
+        let runResult = try runBoundedDiagnosticProcess(
+            executablePath: "/bin/bash",
+            arguments: [root.appendingPathComponent("scripts/diagnose-quicklook.sh").path, "--app", app.path],
+            environment: env,
+            timeout: 8.0
+        )
+        guard !runResult.timedOut else {
+            XCTFail("Collector with 1s bounded command timeout did not finish within 8.0s; output=\(runResult.output)")
+            return
+        }
+        let output = runResult.output
+        XCTAssertEqual(runResult.terminationStatus, 0, "Bounded preliminary timeout must not look like a SIGTERM interruption (143)")
+        XCTAssertTrue(output.contains("gatekeeper_assessment=timeout"), "Slow preliminary spctl check must be explicitly recorded as gatekeeper_assessment=timeout; output=\(output)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: pkMarker.path), "After bounded preliminary timeout, pluginkit must still execute cleanly")
+    }
+
+    struct BoundedDiagnosticResult {
+        let timedOut: Bool
+        let terminationStatus: Int32
+        let output: String
+    }
+
+    func runBoundedDiagnosticProcess(
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String],
+        timeout: TimeInterval
+    ) throws -> BoundedDiagnosticResult {
+        // Launch inside its own POSIX process group via perl wrapper so timeout cleanup can kill
+        // BOTH the leader and any pipe-holding descendants cleanly without leaving survivors!
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        process.arguments = [
+            "-MPOSIX",
+            "-e",
+            "POSIX::setpgid(0, 0); exec { $ARGV[0] } @ARGV; exit 127;",
+            "--",
+            executablePath,
+        ] + arguments
+        process.environment = environment
 
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
         try process.run()
+        let childPGID = process.processIdentifier
+
+        var captured = Data()
+        let dataLock = NSLock()
+        let readDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let chunk = pipe.fileHandleForReading.readDataToEndOfFile()
+            dataLock.lock()
+            captured.append(chunk)
+            dataLock.unlock()
+            readDone.signal()
+        }
+
         let exited = DispatchSemaphore(value: 0)
         DispatchQueue.global(qos: .userInitiated).async {
             process.waitUntilExit()
             exited.signal()
         }
-        defer {
+
+        let killGroupAndReap: () -> Void = {
+            if childPGID > 0 {
+                _ = kill(-childPGID, SIGTERM)
+                if exited.wait(timeout: .now() + 0.5) == .timedOut {
+                    _ = kill(-childPGID, SIGKILL)
+                    _ = exited.wait(timeout: .now() + 2.0)
+                }
+            }
             if process.isRunning {
-                kill(process.processIdentifier, SIGKILL)
-                _ = exited.wait(timeout: .now() + 2.0)
+                process.terminate()
+                if exited.wait(timeout: .now() + 0.5) == .timedOut {
+                    _ = kill(childPGID, SIGKILL)
+                    _ = exited.wait(timeout: .now() + 2.0)
+                }
             }
             try? pipe.fileHandleForReading.close()
         }
-        XCTAssertEqual(exited.wait(timeout: .now() + 8.0), .success, "Collector with 1s bounded command timeout must finish promptly")
-        let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        XCTAssertEqual(process.terminationStatus, 0, "Bounded preliminary timeout must not look like a SIGTERM interruption (143)")
-        XCTAssertTrue(output.contains("gatekeeper_assessment=timeout"), "Slow preliminary spctl check must be explicitly recorded as gatekeeper_assessment=timeout; output=\(output)")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: pkMarker.path), "After bounded preliminary timeout, pluginkit must still execute cleanly")
+
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            killGroupAndReap()
+            _ = readDone.wait(timeout: .now() + 1.0)
+            dataLock.lock()
+            let partial = String(decoding: captured, as: UTF8.self)
+            dataLock.unlock()
+            return BoundedDiagnosticResult(timedOut: true, terminationStatus: 124, output: partial)
+        }
+
+        // Leader exited; wait boundedly for stdout/stderr EOF (if an orphaned descendant holds the
+        // pipe open, kill the group boundedly instead of hanging forever!).
+        if readDone.wait(timeout: .now() + 2.0) == .timedOut {
+            killGroupAndReap()
+            _ = readDone.wait(timeout: .now() + 1.0)
+            dataLock.lock()
+            let partial = String(decoding: captured, as: UTF8.self)
+            dataLock.unlock()
+            return BoundedDiagnosticResult(timedOut: true, terminationStatus: 125, output: partial)
+        }
+        try? pipe.fileHandleForReading.close()
+        dataLock.lock()
+        let output = String(decoding: captured, as: UTF8.self)
+        dataLock.unlock()
+        return BoundedDiagnosticResult(timedOut: false, terminationStatus: process.terminationStatus, output: output)
+    }
+
+    /// B28-63: Verify bounded diagnostic helper returns promptly without hanging when a helper
+    /// leaves a stdout-holding descendant behind OR writes output exceeding the OS pipe buffer.
+    func testBoundedDiagnosticHelperHandlesPipeHoldingDescendantAndLargeOutput() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ql-b28-63-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        // 1. Leader exits immediately while a descendant keeps stdout open -> bounded timeout, zero surviving children!
+        let holderPidFile = dir.appendingPathComponent("holder.pid")
+        let leakScript = dir.appendingPathComponent("leak.sh")
+        try """
+        #!/bin/bash
+        sleep 30 &
+        echo $! > "\(holderPidFile.path)"
+        exit 0
+        """.write(to: leakScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: leakScript.path)
+
+        let start1 = ProcessInfo.processInfo.systemUptime
+        let r1 = try runBoundedDiagnosticProcess(
+            executablePath: leakScript.path,
+            arguments: [],
+            environment: ProcessInfo.processInfo.environment,
+            timeout: 4.0
+        )
+        let elapsed1 = ProcessInfo.processInfo.systemUptime - start1
+        XCTAssertTrue(r1.timedOut, "Pipe-holding descendant after leader exit must fail boundedly instead of hanging")
+        XCTAssertLessThan(elapsed1, 8.0, "Bounded cleanup must complete promptly")
+        if let pidStr = try? String(contentsOf: holderPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let hpid = Int32(pidStr), hpid > 0 {
+            let dl = ProcessInfo.processInfo.systemUptime + 2.0
+            while ProcessInfo.processInfo.systemUptime < dl && kill(hpid, 0) == 0 {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            XCTAssertNotEqual(kill(hpid, 0), 0, "Pipe-holding descendant pid=\(hpid) must not survive bounded cleanup")
+        }
+
+        // 2. Output larger than the macOS 64 KiB pipe buffer (256 KiB) must drain concurrently without deadlocking!
+        let bigScript = dir.appendingPathComponent("big.sh")
+        try """
+        #!/bin/bash
+        /usr/bin/perl -e 'print "X" x (256 * 1024);'
+        exit 0
+        """.write(to: bigScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: bigScript.path)
+
+        let r2 = try runBoundedDiagnosticProcess(
+            executablePath: bigScript.path,
+            arguments: [],
+            environment: ProcessInfo.processInfo.environment,
+            timeout: 5.0
+        )
+        XCTAssertFalse(r2.timedOut, "256 KiB output must drain concurrently without pipe-buffer deadlock")
+        XCTAssertEqual(r2.terminationStatus, 0)
+        XCTAssertEqual(r2.output.count, 256 * 1024)
     }
 }

@@ -41,10 +41,36 @@ for(const entry of [
     assert(!root.querySelector('mglyph,svg image,img'),'Resource node survived inside rendered DOM');
     const followingFormulas=root.querySelectorAll('mjx-container');
     assert(followingFormulas.length===1,'Following formula failed to render');
-    const followingText=String(followingFormulas[0]?.textContent || root.textContent || '');
-    const headingNode=typeof root.querySelector==='function' ? root.querySelector('h1, h2, h3, p') : null;
-    const afterPresent=headingNode ? String(headingNode.textContent || '').includes('After') : String(root.textContent || '').includes('After');
-    assert(afterPresent,'Following content After was lost');
+    // B28-43: Verify the single rendered following formula actually represents `x=1` (using
+    // assistive MathML/data-latex/rendered text) AND select the `# After` heading explicitly
+    // (`h1, h2, h3`, never matching the inline formula's enclosing `<p>` first!).
+    const formulaNode=followingFormulas[0];
+    const assistiveMath=typeof formulaNode?.querySelector==='function'
+        ? formulaNode.querySelector('mjx-assistive-mml math')
+        : null;
+    const formulaLatex=String(
+        assistiveMath?.getAttribute?.('data-latex')
+        || formulaNode?.getAttribute?.('data-latex')
+        || ''
+    ).replace(/\s+/g,'');
+    const formulaText=String(
+        assistiveMath?.textContent
+        ?? formulaNode?.textContent
+        ?? ''
+    ).replace(/\s+/g,'');
+    assert(
+        formulaLatex==='x=1' || formulaText==='x=1',
+        `Following formula did not render expected x=1 (latex=${formulaLatex}, text=${formulaText})`
+    );
+    const headingNode=typeof root.querySelector==='function' ? root.querySelector('h1, h2, h3') : null;
+    assert(
+        headingNode && String(headingNode.textContent || '').trim()==='After',
+        'Following content After was lost'
+    );
+    if (typeof errorNodes[0]?.compareDocumentPosition==='function' && typeof formulaNode?.compareDocumentPosition==='function') {
+        assert((errorNodes[0].compareDocumentPosition(formulaNode) & 4) !== 0, 'Following formula did not follow MathML error node');
+        assert((formulaNode.compareDocumentPosition(headingNode) & 4) !== 0, 'Following heading After did not follow x=1 formula');
+    }
     const unsupported=root.querySelector('.math-resource-unsupported');
     const inspectButton=root.querySelector('.error-feedback-controls [data-feedback-action="inspect"]');
     assert(unsupported && unsupported.getAttribute('data-math-failure')==='unsupported-resource','Mathematical image error lacks unsupported-resource classification');

@@ -521,7 +521,16 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
         manifest['reviewReceipt'] = str(receipt_path.relative_to(root))
         manifest['reviewReceiptSha256'] = receipt_sha
         try:
-            receipt = json.loads(receipt_bytes.decode('utf-8'))
+            def _no_duplicate_keys_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+                obj: dict[str, object] = {}
+                for k, v in pairs:
+                    if k in obj:
+                        raise ValueError(f'Duplicate JSON key {k!r} in human-review.json')
+                    obj[k] = v
+                return obj
+            # B28-48: Reject duplicate JSON object keys in human-review.json so hand-merged
+            # contradictory receipts (e.g. `"approved": false, "approved": true`) are invalid!
+            receipt = json.loads(receipt_bytes.decode('utf-8'), object_pairs_hook=_no_duplicate_keys_hook)
         except Exception:
             receipt = None
         if not isinstance(receipt, dict):

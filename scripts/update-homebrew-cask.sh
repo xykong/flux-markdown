@@ -101,6 +101,14 @@ repo_root = Path(repo_root_raw)
 versioned_mf = art_dir / f"release-manifest-v{version}.json"
 latest_mf = art_dir / "release-manifest.json"
 
+def _reject_dup_json_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key {k!r}")
+        out[k] = v
+    return out
+
 def load_matching_manifest(path: Path, *, required_version_match: bool):
     if not (path.exists() or path.is_symlink()):
         return None, ""
@@ -108,7 +116,7 @@ def load_matching_manifest(path: Path, *, required_version_match: bool):
         sys.exit(f"❌ Error: Invalid release manifest entry {path}; refusing Homebrew cask update.")
     try:
         raw = path.read_bytes()
-        data = json.loads(raw.decode("utf-8"))
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_reject_dup_json_pairs)
         if not isinstance(data, dict):
             raise ValueError("manifest root is not a JSON object")
     except Exception as exc:
@@ -592,19 +600,184 @@ PY_EXTRA_DIRTY
         printf '%s\n' "$EXTRA_DIRTY" >&2
         exit 1
     fi
-    # B23-23, B25-18, B26-18 & B27-19: AFTER git fetch, re-verify working-tree bytes + modes +
-    # HEAD + stage-0 index entries for BOTH casks, and commit the exact verified blobs through an
-    # isolated GIT_INDEX_FILE (guarding HEAD and index with CAS) so edits made during `git fetch`
-    # can NEVER be committed or alter local HEAD/index!
+    # B23-23, B25-18, B26-18, B27-19, B28-22 & B28-23: AFTER git fetch, first reconcile any
+    # interrupted commit-index sync journal atomically under Git's real `index.lock` (repairing
+    # ONLY exact recorded stale base blobs while preserving independent user edits!). Then
+    # re-verify working-tree bytes + modes + HEAD + stage-0 entries for BOTH casks, journal old/new
+    # commits + exact pre-commit stage-0 entries BEFORE moving HEAD, commit via isolated index,
+    # advance HEAD via update-ref CAS, and synchronize the real index atomically under ONE exclusive
+    # `index.lock` (never overwriting concurrent index edits!).
     COMMITTED_TAP_OID=$(python3 - "$TAP_DIR" "$EXPECTED_BASE_OID" "$CUR_HEAD_OID" "$COMMIT_MSG" "$CASK_REL" "$RENDERED_TAP_SHA256" "$EXPECTED_TAP_TREE_MODE" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" "$EXPECTED_OFF_TREE_MODE" <<'PY_CHECK_AND_COMMIT_TAP'
-import hashlib, os, stat, subprocess, sys, tempfile
+import errno, hashlib, json, os, shutil, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
 tap_dir, exp_base_oid, cur_head_oid, commit_msg, c_rel, c_sha, c_mode, o_rel, o_sha, o_mode = sys.argv[1:11]
 targets = [(c_rel, c_sha, c_mode), (o_rel, o_sha, o_mode)]
 
-def git_out(*args: str) -> str:
-    return subprocess.check_output(["git", "-C", tap_dir, *args], text=True)
+def git_out(*args: str, env=None) -> str:
+    return subprocess.check_output(["git", "-C", tap_dir, *args], text=True, env=env)
+
+git_dir = Path(git_out("rev-parse", "--git-dir").strip())
+if not git_dir.is_absolute():
+    git_dir = (Path(tap_dir) / git_dir).resolve()
+sync_marker = git_dir / "flux-hb-index-sync.json"
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+def _sync_real_index_atomically(entries_map: dict, *, allow_test_partial: bool = False) -> tuple[bool, list[str]]:
+    """B28-22 & B28-23: Acquire Git's real `index.lock` exclusively (O_CREAT|O_EXCL), copy the live
+    index into a private scratch index, inspect EVERY recorded target entry under that single lock,
+    update ONLY entries whose live stage-0 `(mode, oid)` still equals the exact recorded pre-commit
+    entry (leaving any concurrent user staged blob untouched!), write back via `index.lock` + atomic
+    `os.replace`, and report any skipped competing entries without losing unrelated staged files."""
+    if not entries_map:
+        return True, []
+    index_path = git_dir / "index"
+    lock_path = git_dir / "index.lock"
+    lock_fd = None
+    deadline = time.monotonic() + 5.0
+    while True:
+        try:
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                sys.stderr.write(f"⚠️  Timed out waiting for Git index lock {lock_path}; retaining sync journal {sync_marker}.\n")
+                return False, []
+            time.sleep(0.05)
+
+    scratch_idx = None
+    updated_any = False
+    incomplete_rels: list[str] = []
+    synced_rels: list[str] = []
+    lock_replaced = False
+    try:
+        sfd, scratch_idx = tempfile.mkstemp(prefix="flux-hb-sync-", dir=str(git_dir))
+        os.close(sfd)
+        if index_path.is_file():
+            shutil.copy2(index_path, scratch_idx)
+        else:
+            os.unlink(scratch_idx)
+        sync_env = os.environ.copy()
+        sync_env["GIT_INDEX_FILE"] = scratch_idx
+        ordered_rels = sorted(entries_map.keys())
+        for idx_pos, rel in enumerate(ordered_rels):
+            spec = entries_map[rel]
+            orig_m, orig_o = spec["orig_idx_mode"], spec["orig_idx_oid"]
+            new_m, new_o = spec["new_mode"], spec["new_oid"]
+            stage_lines = [l for l in git_out("ls-files", "--stage", "--", rel, env=sync_env).splitlines() if l.strip()]
+            if len(stage_lines) != 1:
+                incomplete_rels.append(rel)
+                continue
+            pm = stage_lines[0].split("\t", 1)[0].split()
+            if len(pm) < 3 or pm[2] != "0":
+                incomplete_rels.append(rel)
+                continue
+            cur_m, cur_o = pm[0], pm[1]
+            if cur_m == new_m and cur_o == new_o:
+                synced_rels.append(rel)
+                continue
+            if cur_m == orig_m and cur_o == orig_o:
+                subprocess.run(
+                    ["git", "-C", tap_dir, "update-index", "--cacheinfo", f"{new_m},{new_o},{rel}"],
+                    env=sync_env, check=True,
+                )
+                updated_any = True
+                synced_rels.append(rel)
+                if allow_test_partial and idx_pos == 0 and len(ordered_rels) > 1 and os.environ.get("FLUX_TEST_HB_STOP_BETWEEN_INDEX_ENTRIES") == "1":
+                    # Write partial index cleanly under lock, keep sync_marker intact, and exit!
+                    new_bytes = Path(scratch_idx).read_bytes()
+                    os.lseek(lock_fd, 0, os.SEEK_SET)
+                    os.ftruncate(lock_fd, 0)
+                    os.write(lock_fd, new_bytes)
+                    os.fsync(lock_fd)
+                    os.close(lock_fd)
+                    lock_fd = None
+                    os.replace(lock_path, index_path)
+                    lock_replaced = True
+                    os._exit(97)
+            else:
+                # Concurrent index-only edit occurred BEFORE we acquired index.lock; keep it intact!
+                incomplete_rels.append(rel)
+        if updated_any:
+            subprocess.run(
+                ["git", "-C", tap_dir, "update-index", "-q", "--refresh"],
+                env=sync_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            new_bytes = Path(scratch_idx).read_bytes()
+            os.lseek(lock_fd, 0, os.SEEK_SET)
+            os.ftruncate(lock_fd, 0)
+            os.write(lock_fd, new_bytes)
+            os.fsync(lock_fd)
+            os.close(lock_fd)
+            lock_fd = None
+            os.replace(lock_path, index_path)
+            lock_replaced = True
+        else:
+            os.close(lock_fd)
+            lock_fd = None
+            os.unlink(lock_path)
+            lock_replaced = True
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        if not lock_replaced:
+            try:
+                os.unlink(lock_path)
+            except OSError:
+                pass
+        if scratch_idx is not None:
+            try:
+                os.unlink(scratch_idx)
+            except OSError:
+                pass
+    if incomplete_rels:
+        sys.stderr.write(
+            f"⚠️  Preserved concurrent index edit(s) on {incomplete_rels!r} during Homebrew index synchronization.\n"
+        )
+    return True, incomplete_rels
+
+# B28-22: Reconcile any prior interrupted commit-index sync marker BEFORE verifying targets!
+if sync_marker.is_file() and not sync_marker.is_symlink():
+    try:
+        rec = json.loads(sync_marker.read_text(encoding="utf-8"))
+    except Exception:
+        rec = None
+    if isinstance(rec, dict):
+        if rec.get("new_commit") == cur_head_oid and isinstance(rec.get("entries"), dict):
+            # Verify HEAD tree actually matches recorded new blobs before repairing stale index!
+            head_ok = True
+            for rel_k, spec_v in rec["entries"].items():
+                t_lines = [l for l in git_out("ls-tree", "HEAD", "--", rel_k).splitlines() if l.strip()]
+                if len(t_lines) != 1:
+                    head_ok = False
+                    break
+                hm = t_lines[0].split("\t", 1)[0].split()
+                if len(hm) < 3 or hm[0] != spec_v.get("new_mode") or hm[2] != spec_v.get("new_oid"):
+                    head_ok = False
+                    break
+            if head_ok:
+                sync_ok, _ = _sync_real_index_atomically(rec["entries"])
+                if sync_ok:
+                    sync_marker.unlink(missing_ok=True)
+        elif rec.get("old_head") == cur_head_oid:
+            sync_marker.unlink(missing_ok=True)
 
 def verify_all_targets():
     captured = {}
@@ -669,21 +842,25 @@ if not to_commit:
 if cur_head_oid != exp_base_oid:
     sys.exit(f"❌ Local homebrew-tap HEAD ({cur_head_oid}) moved past expected manual-handoff base ({exp_base_oid}); refusing to mix intervening commits.")
 
-git_dir = Path(git_out("rev-parse", "--git-dir").strip())
-if not git_dir.is_absolute():
-    git_dir = (Path(tap_dir) / git_dir).resolve()
 tfd, tmp_idx = tempfile.mkstemp(prefix="flux-hb-idx-", dir=str(git_dir))
 os.close(tfd)
 blob_oids = {}
+sync_entries = {}
 try:
     os.unlink(tmp_idx)
     iso_env = os.environ.copy()
     iso_env["GIT_INDEX_FILE"] = tmp_idx
     subprocess.run(["git", "-C", tap_dir, "read-tree", cur_head_oid], env=iso_env, check=True)
     for rel in to_commit:
-        wt_bytes, expected_mode, _, _, _ = cap[rel]
+        wt_bytes, expected_mode, orig_m, orig_o, _ = cap[rel]
         b_oid = subprocess.check_output(["git", "-C", tap_dir, "hash-object", "-w", "--stdin"], input=wt_bytes).decode("utf-8").strip()
         blob_oids[rel] = (expected_mode, b_oid)
+        sync_entries[rel] = {
+            "orig_idx_mode": orig_m,
+            "orig_idx_oid": orig_o,
+            "new_mode": expected_mode,
+            "new_oid": b_oid,
+        }
         subprocess.run(["git", "-C", tap_dir, "update-index", "--cacheinfo", f"{expected_mode},{b_oid},{rel}"], env=iso_env, check=True)
     tree_oid = subprocess.check_output(["git", "-C", tap_dir, "write-tree"], env=iso_env, text=True).strip()
     new_commit = subprocess.check_output(
@@ -695,22 +872,32 @@ try:
     for rel in to_commit:
         if recheck[rel][2:4] != cap[rel][2:4]:
             sys.exit(f"❌ Concurrent staged index edit detected on {rel} right before commit; leaving HEAD and index untouched.")
+    # B28-22: Persist exact old/new commit + pre-commit stage-0 entries BEFORE moving HEAD!
+    _atomic_write_json(sync_marker, {
+        "old_head": cur_head_oid,
+        "new_commit": new_commit,
+        "entries": sync_entries,
+    })
     subprocess.run(["git", "-C", tap_dir, "update-ref", "-m", f"commit: {commit_msg}", "HEAD", new_commit, cur_head_oid], check=True)
+    if os.environ.get("FLUX_TEST_HB_STOP_AFTER_UPDATE_REF") == "1":
+        os._exit(96)
 finally:
     try:
         os.unlink(tmp_idx)
     except OSError:
         pass
 
-for rel in to_commit:
-    expected_mode, b_oid = blob_oids[rel]
-    orig_idx_mode, orig_idx_oid = cap[rel][2], cap[rel][3]
-    post_lines = [l for l in git_out("ls-files", "--stage", "--", rel).splitlines() if l.strip()]
-    if len(post_lines) == 1:
-        pm = post_lines[0].split("\t", 1)[0].split()
-        if len(pm) >= 3 and pm[2] == "0" and pm[0] == orig_idx_mode and pm[1] == orig_idx_oid:
-            subprocess.run(["git", "-C", tap_dir, "update-index", "--cacheinfo", f"{expected_mode},{b_oid},{rel}"], check=True)
-            subprocess.run(["git", "-C", tap_dir, "update-index", "--refresh", "--", rel], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# Optional deterministic test barrier right before taking real index.lock (B28-23).
+if os.environ.get("FLUX_TEST_HB_BEFORE_INDEX_SYNC_READY_FILE"):
+    Path(os.environ["FLUX_TEST_HB_BEFORE_INDEX_SYNC_READY_FILE"]).write_text("ready\n", encoding="utf-8")
+if os.environ.get("FLUX_TEST_HB_BEFORE_INDEX_SYNC_RELEASE_FILE"):
+    _dl_is = time.monotonic() + 10.0
+    while time.monotonic() < _dl_is and not Path(os.environ["FLUX_TEST_HB_BEFORE_INDEX_SYNC_RELEASE_FILE"]).exists():
+        time.sleep(0.02)
+
+sync_ok, _ = _sync_real_index_atomically(sync_entries, allow_test_partial=True)
+if sync_ok:
+    sync_marker.unlink(missing_ok=True)
 print(new_commit)
 PY_CHECK_AND_COMMIT_TAP
     )

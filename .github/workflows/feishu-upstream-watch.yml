@@ -35,7 +35,7 @@ on:
         type: string
         default: ''
       legacy_cursor:
-        description: Required when resolving a legacy URL-only pending record as delivered (e.g. comment:<id>:<updated_at>, deleted:<id>, or metadata:<json>)
+        description: Required when resolving a legacy URL-only or digestless comment pending record as delivered (e.g. comment:<id>:<updated_at>:<sha256>, comment:<id>:<updated_at> for older timestamps, deleted:<id>, or metadata:<json>)
         type: string
         default: ''
 

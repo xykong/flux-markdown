@@ -986,58 +986,39 @@ def _build_anchored_slot_segments(
     lang_end: int | None,
     chan_close: int | None,
 ) -> list[list[str]]:
-    """Partition `xml_text` into `len(retained_indices) + 1` anchored gap slots separated by
-    retained historical items, splitting each slot only at excluded (target/pruned) item spans and
-    at `lang_end` (slot 0) / `chan_close` (final slot) so moving comments or channel metadata
-    across ANY retained item or across `<language>`/`</channel>` is rejected (B27-41)."""
+    """Partition the item region `(lang_end .. chan_close)` of `xml_text` into
+    `len(retained_indices) + 1` anchored gap slots separated by retained historical items,
+    splitting each slot ONLY at excluded (target/pruned) item spans so whitespace differences are
+    permitted exclusively at item boundaries while pre-`lang_end` and post-`chan_close` regions
+    are compared byte-for-byte in `verify_baseline_diff` (B27-41, B28-16)."""
+    region_start = lang_end if lang_end is not None else 0
+    region_end = chan_close if chan_close is not None else len(xml_text)
     ordered_retained = sorted(retained_indices)
     slot_bounds: list[tuple[int, int]] = []
-    prev_end = 0
+    prev_end = region_start
     for idx in ordered_retained:
         _, _, s, e = items[idx]
         slot_bounds.append((prev_end, s))
         prev_end = e
-    slot_bounds.append((prev_end, len(xml_text)))
+    slot_bounds.append((prev_end, region_end))
 
     excluded_spans = [
         (s, e) for idx, (_, _, s, e) in enumerate(items) if idx not in retained_indices
     ]
-    num_slots = len(slot_bounds)
     ws_chars = ' \t\r\n'
     slots: list[list[str]] = []
-    for slot_idx, (sl_s, sl_e) in enumerate(slot_bounds):
-        raw_pieces: list[tuple[int, int]] = []
+    for sl_s, sl_e in slot_bounds:
+        pieces: list[tuple[int, int]] = []
         cursor = sl_s
         for es, ee in excluded_spans:
             if es >= sl_s and ee <= sl_e:
-                raw_pieces.append((cursor, es))
+                pieces.append((cursor, es))
                 cursor = ee
-        raw_pieces.append((cursor, sl_e))
-
-        split_points: list[int] = []
-        if slot_idx == 0 and lang_end is not None and sl_s <= lang_end <= sl_e:
-            split_points.append(lang_end)
-        if slot_idx == num_slots - 1 and chan_close is not None and sl_s <= chan_close <= sl_e:
-            split_points.append(chan_close)
-
-        pieces: list[tuple[int, int]] = []
-        for ps, pe in raw_pieces:
-            sub_cuts = [pt for pt in split_points if ps < pt < pe]
-            c = ps
-            for pt in sorted(set(sub_cuts)):
-                pieces.append((c, pt))
-                c = pt
-            pieces.append((c, pe))
+        pieces.append((cursor, sl_e))
 
         segs: list[str] = []
-        for pidx, (ps, pe) in enumerate(pieces):
-            chunk = xml_text[ps:pe]
-            is_bof = slot_idx == 0 and pidx == 0 and ps == 0
-            is_eof = slot_idx == num_slots - 1 and pidx == len(pieces) - 1 and pe == len(xml_text)
-            if not is_bof:
-                chunk = chunk.lstrip(ws_chars)
-            if not is_eof:
-                chunk = chunk.rstrip(ws_chars)
+        for ps, pe in pieces:
+            chunk = xml_text[ps:pe].strip(ws_chars)
             if chunk:
                 segs.append(chunk)
         slots.append(segs)
@@ -1314,8 +1295,16 @@ def verify_baseline_diff(
         if curr_others != base_others[:len(curr_others)] or len(curr_others) not in (len(base_others), expected_other_count):
             raise ValueError('Unexpected edits to unrelated historical items in appcast.xml')
 
-        # B27-41: Compare gap slots anchored to the exact retained historical items so relocating
-        # channel metadata elements or XML comments across items is rejected!
+        # B28-16: Compare the XML header/channel prologue (through `</language>`) AND the
+        # trailing root/closing segment (`</channel>...</rss>` including final line ending and
+        # any bytes after `</rss>`) strictly byte-for-byte!
+        if base_lang_end is None or curr_lang_end is None or base_text[:base_lang_end] != curr_text[:curr_lang_end]:
+            raise ValueError('Unexpected edits to XML/channel header before </language> in appcast.xml')
+        if base_chan_close is None or curr_chan_close is None or base_text[base_chan_close:] != curr_text[curr_chan_close:]:
+            raise ValueError('Unexpected edits or trailing bytes at/after </channel> and </rss> in appcast.xml')
+
+        # B27-41 & B28-16: Compare gap slots anchored to the exact retained historical items inside
+        # `(lang_end .. chan_close)` so relocating comments/elements or adding non-boundary edits is rejected!
         retained_base_set = set(base_other_indices[:len(curr_others)])
         retained_curr_set = set(curr_other_indices)
         base_slots = _build_anchored_slot_segments(

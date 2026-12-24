@@ -14,13 +14,18 @@ const GENERIC_FONT_FAMILIES = new Set([
   'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong',
 ]);
 function isVisibleRenderedElement(el, container) {
+  // B28-58: Walk BOTH `el`, `container` itself, AND every rendered ancestor up to the document
+  // root so opacity:0 / display:none / visibility:hidden on the benchmark root or its parent
+  // never passes as visible math-font evidence!
   let cur = el;
-  while (cur && cur !== container) {
+  while (cur) {
+    if (cur.nodeType !== undefined && cur.nodeType !== 1) break;
     const cs = getComputedStyle(cur);
-    if (!cs) break;
-    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
-    if (cs.opacity !== undefined && cs.opacity !== '' && parseFloat(cs.opacity) === 0) return false;
-    cur = cur.parentElement;
+    if (cs) {
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+      if (cs.opacity !== undefined && cs.opacity !== '' && parseFloat(cs.opacity) === 0) return false;
+    }
+    cur = cur.parentElement || null;
   }
   if (typeof el.getBoundingClientRect === 'function') {
     const rect = el.getBoundingClientRect();
@@ -47,20 +52,27 @@ function hasGeneratedGlyphContent(pseudoStyle) {
   const unquoted = raw.replace(/^["']|["']$/g, '');
   return /\S/.test(unquoted);
 }
-function selectPrimaryFamily(fontFamilyRaw, loadedSet) {
+function selectPrimaryFamily(fontFamilyRaw, loadedSet, unloadedMathSet) {
   const parts = String(fontFamilyRaw || '').split(',').map(normalizeFontFamily).filter(Boolean);
   if (parts.length === 0) return null;
+  // B28-57: NEVER skip past an earlier unverified local/system font family (e.g. `Helvetica, MJX-A`)
+  // to credit a trailing fallback math font! Only skip an explicitly registered `unloaded` MathJax
+  // spacer webfont (e.g. `MJXZERO` in `MJXZERO, MJXTEX`); any other leading family stays primary.
   for (const part of parts) {
     if (GENERIC_FONT_FAMILIES.has(part)) {
       return part;
     }
-    if (!loadedSet || loadedSet.size === 0 || loadedSet.has(part)) {
+    if (loadedSet && loadedSet.has(part)) {
       return part;
     }
+    if (unloadedMathSet && unloadedMathSet.has(part) && isExpectedMathFontFamily(part)) {
+      continue;
+    }
+    return part;
   }
   return parts[0];
 }
-function collectUsedFontFamilies(container, loadedFamilySet) {
+function collectUsedFontFamilies(container, loadedFamilySet, unloadedMathFamilySet) {
   // B26-27: Collect font evidence strictly from visible, glyph-bearing nodes (direct non-whitespace
   // text or non-empty generated ::before/::after glyph content), excluding hidden/empty elements
   // and distinguishing a selected face from trailing unreachable fallback names!
@@ -70,7 +82,7 @@ function collectUsedFontFamilies(container, loadedFamilySet) {
     if (!isVisibleRenderedElement(el, container)) continue;
     const cs = getComputedStyle(el);
     if (hasRenderedDirectText(el)) {
-      const selected = selectPrimaryFamily(cs?.fontFamily, loadedFamilySet);
+      const selected = selectPrimaryFamily(cs?.fontFamily, loadedFamilySet, unloadedMathFamilySet);
       if (selected) used.add(selected);
     }
     for (const pseudo of ['::before', '::after']) {
@@ -81,7 +93,7 @@ function collectUsedFontFamilies(container, loadedFamilySet) {
         pcs = null;
       }
       if (hasGeneratedGlyphContent(pcs)) {
-        const selected = selectPrimaryFamily(pcs.fontFamily || cs?.fontFamily, loadedFamilySet);
+        const selected = selectPrimaryFamily(pcs.fontFamily || cs?.fontFamily, loadedFamilySet, unloadedMathFamilySet);
         if (selected) used.add(selected);
       }
     }
@@ -96,7 +108,13 @@ function inspectFonts(container) {
       .map(f => normalizeFontFamily(f.family))
       .filter(Boolean)
   );
-  const usedFamilies = collectUsedFontFamilies(container, loadedFaceFamilies);
+  const unloadedMathFaceFamilies = new Set(
+    faces
+      .filter(f => f && f.status === 'unloaded')
+      .map(f => normalizeFontFamily(f.family))
+      .filter(fam => fam && !loadedFaceFamilies.has(fam) && isExpectedMathFontFamily(fam))
+  );
+  const usedFamilies = collectUsedFontFamilies(container, loadedFaceFamilies, unloadedMathFaceFamilies);
   const validStatuses = new Set(['loaded', 'unloaded', 'loading', 'error']);
   const statusByFamily = new Map();
   const records = faces.map(f => {

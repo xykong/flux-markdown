@@ -545,8 +545,9 @@ jobs:
                     if (closeIdx !== -1) { out += ' '; i = closeIdx + 3; continue; }
                   }
                   const rest = paragraph.slice(i);
-                  // Suppress inline <code>...</code> element contents just like backtick code spans (B11-22).
-                  const codeElem = rest.match(/^<code\b[^>]*>[\s\S]*?<\/code\s*>/i);
+                  // Suppress inline <code>...</code> and inline deletion (<del>, <s>, <strike>) element
+                  // contents just like backtick code spans and ~~strikethrough~~ (B11-22, B28-26).
+                  const codeElem = rest.match(/^<(code|del|s|strike)\b[^>]*>[\s\S]*?<\/\1\s*>/i);
                   if (codeElem) {
                     out += ' ';
                     i += codeElem[0].length;
@@ -900,9 +901,10 @@ jobs:
             const standaloneNegQualifier = `(?:\\b(?:unlikely|unable|insufficient|fail(?:s|ed|ing)?|refus(?:es|ed|ing)|declin(?:es|ed|ing)|hesitat(?:es|ed|ing))\\s+(?:${advPhrase}\\s+){0,2}to\\s+(?:${advPhrase}\\s+){0,2})`;
             const issueRefTok = '(?:(?:https:\\/\\/github\\.com\\/xykong\\/flux-markdown\\/issues\\/|xykong\\/flux-markdown#)|#)\\d+';
             const negHead = `(?:(?:\\b(?:neither|nor|not|no\\s+longer|no|never|without|doesn['’]t|does\\s+not|don['’]t|do\\s+not|didn['’]t|did\\s+not|won['’]t|will\\s+not|cannot|can\\s+not|can['’]t|couldn['’]t|could\\s+not|wouldn['’]t|would\\s+not|shouldn['’]t|should\\s+not|mightn['’]t|might\\s+not|mustn['’]t|must\\s+not|hasn['’]t|has\\s+not|haven['’]t|have\\s+not|hadn['’]t|had\\s+not|isn['’]t|is\\s+not|aren['’]t|are\\s+not|wasn['’]t|was\\s+not|weren['’]t|were\\s+not)(?:\\s+|(?=,\\s*))(?:${parentheticalQual})?(?:${advPhrase}\\s+){0,3}(?:${intent}\\s+(?:${advPhrase}\\s+){0,2}){0,2})|${standaloneNegQualifier})`;
-            const commaIssueItem = `(?:[a-z][a-z'’-]*\\s+(?:(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${listAdvPhrase})\\s+){0,2}${issueRefTok}\\s*,\\s*(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+(?:${listAdvPhrase}\\s+){0,2})?)`;
-            const coordOrPhrase = `(?:[a-z][a-z'’-]*\\s+(?:${issueRefTok}(?:\\s+|(?=,))|(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${advPhrase})\\s+){0,4}(?:,\\s*)?(?:or|nor)\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?)`;
-            const coordAndPhrase = `(?:[a-z][a-z'’-]*\\s+(?:${issueRefTok}(?:\\s+|(?=,))|(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${advPhrase})\\s+){0,4}(?:,\\s*)?and\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?)`;
+            const bareIssueListTail = `(?:(?:\\s*,\\s*|\\s+(?:or|nor)\\s+)(?:(?:a|an|the|this|that|these|those|issue|bug|problem|report)\\s+)?${issueRefTok}){0,5}`;
+            const commaIssueItem = `(?:[a-z][a-z'’-]*\\s+(?:(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${listAdvPhrase})\\s+){0,2}${issueRefTok}${bareIssueListTail}\\s*,\\s*(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+(?:${listAdvPhrase}\\s+){0,2})?)`;
+            const coordOrPhrase = `(?:[a-z][a-z'’-]*\\s+(?:${issueRefTok}${bareIssueListTail}(?:\\s+|(?=,))|(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${advPhrase})\\s+){0,4}(?:,\\s*)?(?:or|nor)\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?)`;
+            const coordAndPhrase = `(?:[a-z][a-z'’-]*\\s+(?:${issueRefTok}${bareIssueListTail}(?:\\s+|(?=,))|(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${advPhrase})\\s+){0,4}(?:,\\s*)?and\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?)`;
             const negationRe = new RegExp(
               `${negHead}(?:(?:${commaIssueItem}){0,5}${coordOrPhrase}){0,3}$`,
               'i'
@@ -917,17 +919,18 @@ jobs:
               `${negHead}(?:${commaIssueItem}){1,5}$`,
               'i'
             );
-            const trailingItemNoFinalComma = `(?:[a-z][a-z'’-]*\\s+(?:(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${listAdvPhrase})\\s+){0,2}${issueRefTok}\\s*,?\\s*(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+(?:${listAdvPhrase}\\s+){0,2})?)`;
-            // B19-27 & B25-27: Accept coordinated negative lists WITH or WITHOUT an Oxford comma
-            // before final `or`/`nor` (and `and` when sharing a negative auxiliary with a base verb),
+            const trailingItemNoFinalComma = `(?:[a-z][a-z'’-]*\\s+(?:(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${listAdvPhrase})\\s+){0,2}${issueRefTok}${bareIssueListTail}\\s*,?\\s*(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+(?:${listAdvPhrase}\\s+){0,2})?)`;
+            // B19-27, B25-27 & B28-26: Accept coordinated negative lists WITH or WITHOUT an Oxford comma
+            // and with bare intermediate issue refs (`Does not fix #25, #26 or resolve #27`) before
+            // final `or`/`nor` (and `and` when sharing a negative auxiliary with a base verb),
             // while keeping affirmative comma clauses (`Does not fix #99, closes #46`) and finite
             // second predicates (`This no longer closes #47 and fixes #48`) labeled!
             const trailingOrSeriesRe = new RegExp(
-              `^(?:\\s*,?\\s*|\\s*,\\s*(?:(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${commaIssueItem}){0,3}(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${trailingItemNoFinalComma})(?:or|nor)\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\\s+${issueRefTok}\\b`,
+              `^(?:${bareIssueListTail}(?:\\s*,?\\s*|\\s*,\\s*(?:(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${commaIssueItem}){0,3}(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${trailingItemNoFinalComma}))(?:or|nor)\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?|refs?|tracks?)\\s+${issueRefTok}\\b`,
               'i'
             );
             const trailingAndBaseSeriesRe = new RegExp(
-              `^(?:\\s*,?\\s*|\\s*,\\s*(?:(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${commaIssueItem}){0,3}(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${trailingItemNoFinalComma})and\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?(?:close|fix|resolve|ref|track)\\s+${issueRefTok}\\b`,
+              `^(?:${bareIssueListTail}(?:\\s*,?\\s*|\\s*,\\s*(?:(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${commaIssueItem}){0,3}(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+)?${trailingItemNoFinalComma}))and\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?(?:close|fix|resolve|ref|track)\\s+${issueRefTok}\\b`,
               'i'
             );
             const advNoOnly = '(?:currently|presently|still|now|yet|fully|partially|completely|entirely|actually|really|directly|indirectly|necessarily|alone|automatically|quite|even|properly|reliably|consistently|strictly|truly|intentionally|ever|always|immediately|merely|simply|here|itself)';

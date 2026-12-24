@@ -15,6 +15,23 @@ ALLOWED_POST_TAG_FILES = {b'macports/Portfile', b'appcast.xml'}
 ALLOWED_PREP_POST_TAG_FILES = {b'macports/Portfile'}
 
 
+def _reject_duplicate_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """B28-14: Reject duplicate JSON object keys at every nesting level."""
+    obj: dict[str, object] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f'Duplicate JSON key {k!r} in release manifest')
+        obj[k] = v
+    return obj
+
+
+def loads_unique_json(text: str, *, context: str = 'release manifest') -> object:
+    try:
+        return json.loads(text, object_pairs_hook=_reject_duplicate_json_pairs)
+    except ValueError as exc:
+        sys.exit(f'Malformed or duplicate-key JSON in {context}: {exc}')
+
+
 def git_text(*args: str) -> str:
     return subprocess.check_output(['git', *args], text=True).strip()
 
@@ -559,7 +576,7 @@ def main(argv=None) -> int:
             frozen_versioned_bytes: bytes | None = None
             if versioned_record.is_file():
                 frozen_versioned_bytes = versioned_record.read_bytes()
-                existing = json.loads(frozen_versioned_bytes.decode('utf-8'))
+                existing = loads_unique_json(frozen_versioned_bytes.decode('utf-8'), context=str(versioned_record))
                 if existing != manifest:
                     sys.exit(
                         f'Existing {versioned_record} differs from newly built manifest; '
@@ -567,7 +584,7 @@ def main(argv=None) -> int:
                     )
             if latest_record.is_file():
                 latest_raw_bytes = latest_record.read_bytes()
-                existing_latest = json.loads(latest_raw_bytes.decode('utf-8'))
+                existing_latest = loads_unique_json(latest_raw_bytes.decode('utf-8'), context=str(latest_record))
                 if isinstance(existing_latest, dict) and existing_latest.get('version') == version:
                     if existing_latest != manifest:
                         sys.exit(
@@ -597,7 +614,7 @@ def main(argv=None) -> int:
                         frozen_versioned_bytes = payload_bytes
                     except FileExistsError:
                         frozen_versioned_bytes = versioned_record.read_bytes()
-                        existing = json.loads(frozen_versioned_bytes.decode('utf-8'))
+                        existing = loads_unique_json(frozen_versioned_bytes.decode('utf-8'), context=str(versioned_record))
                         if existing != manifest:
                             sys.exit(
                                 f'Existing {versioned_record} differs from newly built manifest; '
@@ -646,7 +663,9 @@ def main(argv=None) -> int:
                 f'Manifest {record} bytes changed (expected sha256={expected_manifest_sha}, '
                 f'got {record_sha256}); refusing publication'
             )
-        stored = json.loads(raw_record_bytes.decode('utf-8'))
+        stored = loads_unique_json(raw_record_bytes.decode('utf-8'), context=str(record))
+        if not isinstance(stored, dict):
+            sys.exit(f'Manifest {record} root must be a JSON object')
         require_prep = ('prep_notes_sha256' in stored) or ('prep_changelog_sha256' in stored)
         stored_dmg_path = stored.get('dmg_path')
         if not stored_dmg_path:
@@ -724,7 +743,9 @@ def main(argv=None) -> int:
             if latest_record.is_symlink():
                 sys.exit(f'Refusing symlinked manifest record {latest_record}')
             latest_raw_bytes = latest_record.read_bytes()
-            latest_stored = json.loads(latest_raw_bytes.decode('utf-8'))
+            latest_stored = loads_unique_json(latest_raw_bytes.decode('utf-8'), context=str(latest_record))
+            if not isinstance(latest_stored, dict):
+                sys.exit(f'Manifest {latest_record} root must be a JSON object')
             if latest_stored.get('version') == version:
                 if latest_stored != manifest:
                     sys.exit('Shared release-manifest.json disagrees with versioned manifest')
@@ -753,7 +774,10 @@ def main(argv=None) -> int:
                                 locked_latest_bytes = latest_record.read_bytes()
                                 if locked_latest_bytes != latest_raw_bytes:
                                     try:
-                                        locked_latest_obj = json.loads(locked_latest_bytes.decode('utf-8'))
+                                        locked_latest_obj = json.loads(
+                                            locked_latest_bytes.decode('utf-8'),
+                                            object_pairs_hook=_reject_duplicate_json_pairs,
+                                        )
                                     except Exception:
                                         sys.exit(f'Shared {latest_record} changed to unreadable content during alias repair; leaving untouched')
                                     if isinstance(locked_latest_obj, dict) and locked_latest_obj.get('version') != version:

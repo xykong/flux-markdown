@@ -95,6 +95,10 @@ run_supervised_stage_rc() {
     [ -n "${DEVELOPER_DIR:-}" ] && env_args+=("DEVELOPER_DIR=${DEVELOPER_DIR}")
     [ -n "${SDKROOT:-}" ] && env_args+=("SDKROOT=${SDKROOT}")
     [ -n "${FLUX_TEST_WINDOW_POLICY:-}" ] && env_args+=("FLUX_TEST_WINDOW_POLICY=${FLUX_TEST_WINDOW_POLICY}")
+    [ -n "${NODE_OPTIONS:-}" ] && env_args+=("NODE_OPTIONS=${NODE_OPTIONS}")
+    [ -n "${NPM_CONFIG_CACHE:-}" ] && env_args+=("NPM_CONFIG_CACHE=${NPM_CONFIG_CACHE}")
+    [ -n "${CI:-}" ] && env_args+=("CI=${CI}")
+    [ -n "${FLUX_STAGE_PS_BIN:-}" ] && env_args+=("FLUX_STAGE_PS_BIN=${FLUX_STAGE_PS_BIN}")
     while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
         env_args+=("$1")
         shift
@@ -122,7 +126,7 @@ run_supervised_stage_rc() {
     local safe_stage_name="${stage_name//[^A-Za-z0-9._-]/_}"
     local extra_pgids_file="$run_dir/.stage-${safe_stage_name}-child-pgids.$$"
     rm -f "$extra_pgids_file"
-    FLUX_STAGE_CHILD_PGIDS_FILE="$extra_pgids_file" /usr/bin/perl -e '
+    FLUX_STAGE_PS_BIN="${FLUX_STAGE_PS_BIN:-/bin/ps}" FLUX_STAGE_CHILD_PGIDS_FILE="$extra_pgids_file" /usr/bin/perl -e '
         use strict;
         use warnings;
         use Cwd qw(abs_path);
@@ -236,6 +240,62 @@ run_supervised_stage_rc() {
         };
 
         my $extra_pgid_file = $ENV{FLUX_STAGE_CHILD_PGIDS_FILE} // "";
+        my $ps_bin = $ENV{FLUX_STAGE_PS_BIN} || "/bin/ps";
+        my $read_pgid_lstart = sub {
+            my ($pg) = @_;
+            return undef unless defined($pg) && $pg =~ /\A[1-9][0-9]*\z/;
+            pipe(my $pr, my $pw) or return undef;
+            my $pp = fork();
+            if (!defined $pp) { close($pr); close($pw); return undef; }
+            if ($pp == 0) {
+                close($pr);
+                setpgid(0, 0);
+                open(STDOUT, ">&", $pw) or exit 127;
+                open(STDERR, ">", "/dev/null");
+                exec { $ps_bin } ($ps_bin, "-p", $pg, "-o", "lstart=");
+                exit 127;
+            }
+            close($pw);
+            setpgid($pp, $pp);
+            my $pdl = clock_gettime(CLOCK_MONOTONIC) + 0.4;
+            my ($preaped, $peof, $pout, $pst) = (0, 0, "", 1 << 8);
+            while ((!$preaped || !$peof) && clock_gettime(CLOCK_MONOTONIC) < $pdl) {
+                if (!$peof) {
+                    my $rin = "";
+                    vec($rin, fileno($pr), 1) = 1;
+                    if (select($rin, undef, undef, 0.02) > 0) {
+                        my $buf = "";
+                        my $n = sysread($pr, $buf, 256);
+                        if (!defined($n) || $n == 0) { $peof = 1; }
+                        else { $pout .= $buf if length($pout) < 512; }
+                    }
+                } else {
+                    sleep(0.01);
+                }
+                if (!$preaped) {
+                    my $wp = waitpid($pp, WNOHANG);
+                    if ($wp == $pp) { $pst = $?; $preaped = 1; }
+                    elsif ($wp < 0) { $preaped = 1; }
+                }
+            }
+            close($pr);
+            if (!$preaped || !$peof || kill(0, -$pp) > 0) {
+                kill("KILL", -$pp);
+                kill("KILL", $pp) if !$preaped;
+                my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.2;
+                while (!$preaped && clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                    my $wp = waitpid($pp, WNOHANG);
+                    if ($wp == $pp || $wp < 0) { $preaped = 1; last; }
+                    sleep(0.01);
+                }
+                return undef;
+            }
+            return undef if $pst != 0;
+            $pout =~ s/\s+/ /g;
+            $pout =~ s/^ //;
+            $pout =~ s/ $//;
+            return length($pout) ? $pout : undef;
+        };
         my $read_extra_pgids = sub {
             my @res;
             return @res unless length($extra_pgid_file) && -f $extra_pgid_file && !-l $extra_pgid_file;
@@ -244,6 +304,9 @@ run_supervised_stage_rc() {
                     chomp $ln;
                     next unless $ln =~ /^([1-9][0-9]*)\|(.*)$/;
                     my ($epg, $elstart) = ($1 + 0, $2);
+                    $elstart =~ s/\s+/ /g;
+                    $elstart =~ s/^ //;
+                    $elstart =~ s/ $//;
                     next if $epg == $pid;
                     push @res, [$epg, $elstart];
                 }
@@ -256,6 +319,15 @@ run_supervised_stage_rc() {
             $! = 0;
             return (kill(0, -$pg) > 0 || $!{EPERM}) ? 1 : 0;
         };
+        # B28-50: Verify recorded non-empty leader `lstart` immediately before EVERY signal so a
+        # reused PGID or blank identity is NEVER signaled and instead reported unresolved (125)!
+        my $verify_extra_owner = sub {
+            my ($epg, $elstart) = @_;
+            return "dead" unless $pgid_alive->($epg);
+            return "unverified" unless defined($elstart) && length($elstart);
+            my $cur = $read_pgid_lstart->($epg);
+            return (defined($cur) && $cur eq $elstart) ? "verified" : "unverified";
+        };
         my $extra_groups_alive = sub {
             for my $rec ($read_extra_pgids->()) {
                 return 1 if $pgid_alive->($rec->[0]);
@@ -265,27 +337,49 @@ run_supervised_stage_rc() {
         my $quiesce_extra_groups = sub {
             my @extras = $read_extra_pgids->();
             return 1 unless @extras;
+            my $unresolved = 0;
+            my @verified_for_term;
             for my $rec (@extras) {
                 my ($epg, $elstart) = @$rec;
-                next unless $pgid_alive->($epg);
+                my $st = $verify_extra_owner->($epg, $elstart);
+                next if $st eq "dead";
+                if ($st ne "verified") {
+                    $unresolved = 1;
+                    next;
+                }
                 kill("TERM", -$epg);
+                push @verified_for_term, $rec;
             }
-            my $et_dl = clock_gettime(CLOCK_MONOTONIC) + 0.6;
-            while (clock_gettime(CLOCK_MONOTONIC) < $et_dl) {
-                last unless grep { $pgid_alive->($_->[0]) } @extras;
-                sleep(0.02);
+            if (@verified_for_term) {
+                my $et_dl = clock_gettime(CLOCK_MONOTONIC) + 0.6;
+                while (clock_gettime(CLOCK_MONOTONIC) < $et_dl) {
+                    last unless grep { $pgid_alive->($_->[0]) } @verified_for_term;
+                    sleep(0.02);
+                }
             }
+            my @verified_for_kill;
             for my $rec (@extras) {
-                my ($epg) = @$rec;
-                next unless $pgid_alive->($epg);
+                my ($epg, $elstart) = @$rec;
+                my $st = $verify_extra_owner->($epg, $elstart);
+                next if $st eq "dead";
+                if ($st ne "verified") {
+                    $unresolved = 1;
+                    next;
+                }
                 kill("KILL", -$epg);
+                push @verified_for_kill, $rec;
             }
-            my $ek_dl = clock_gettime(CLOCK_MONOTONIC) + 2.0;
-            while (clock_gettime(CLOCK_MONOTONIC) < $ek_dl) {
-                last unless grep { $pgid_alive->($_->[0]) } @extras;
-                sleep(0.02);
+            if (@verified_for_kill) {
+                my $ek_dl = clock_gettime(CLOCK_MONOTONIC) + 2.0;
+                while (clock_gettime(CLOCK_MONOTONIC) < $ek_dl) {
+                    last unless grep { $pgid_alive->($_->[0]) } @verified_for_kill;
+                    sleep(0.02);
+                }
+                for my $rec (@verified_for_kill) {
+                    $unresolved = 1 if $pgid_alive->($rec->[0]);
+                }
             }
-            return (grep { $pgid_alive->($_->[0]) } @extras) ? 0 : 1;
+            return $unresolved ? 0 : 1;
         };
 
         while (!$sig_hit && !$poll_leader->()) {

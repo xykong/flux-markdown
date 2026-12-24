@@ -20,6 +20,12 @@ def format_js_diagnostic(body: str) -> str:
     return f'JS: {escaped}\n'
 
 
+def read_trace_text_raw(trace_path) -> str:
+    """B28-55: Read raw trace bytes and decode UTF-8 WITHOUT Python universal newline translation
+    so bare CR (`\\r`) progress updates or split CRLF writes are never converted into synthetic LF!"""
+    return trace_path.read_bytes().decode('utf-8', errors='replace')
+
+
 def split_physical_lines(trace: str, *, allow_partial_trailing: bool = False) -> list[str]:
     """B26-28: Frame native records strictly on physical LF delimiters (matching main.swift),
     NEVER Python `str.splitlines()` (which splits on \\x0b, \\x0c, \\x1c-\\x1e, \\x85, U+2028/2029!).

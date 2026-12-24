@@ -336,6 +336,34 @@ function assertPendingPayloadIntegrity(pending, context = 'pending delivery') {
   }
 }
 
+function parseCommentLegacyCursor(cursor, commentId, target) {
+  const prefix = `comment:${commentId}:`;
+  if (!cursor.startsWith(prefix) || cursor.length <= prefix.length) {
+    throw new Error(
+      `Invalid legacy_cursor for ${target}: expected '${prefix}<updated_at>:<sha256>', '${prefix}<updated_at>', or 'deleted:${commentId}'.`
+    );
+  }
+  const rest = cursor.slice(prefix.length).trim();
+  let rawTs = rest;
+  let confirmedDigest = null;
+  const digestMatch = rest.match(/^(.*):([0-9a-fA-F]{64})$/);
+  if (digestMatch) {
+    rawTs = digestMatch[1].trim();
+    confirmedDigest = digestMatch[2].toLowerCase();
+  }
+  const confirmedUpdatedAt = validateIsoTimestamp(rawTs, target);
+  return { confirmedUpdatedAt, confirmedDigest };
+}
+
+function clearUnverifiedCommentTimestamp(state, commentId) {
+  if (isPlainObject(state.unverifiedCommentTimestamps) && Object.prototype.hasOwnProperty.call(state.unverifiedCommentTimestamps, commentId)) {
+    delete state.unverifiedCommentTimestamps[commentId];
+    if (Object.keys(state.unverifiedCommentTimestamps).length === 0) {
+      delete state.unverifiedCommentTimestamps;
+    }
+  }
+}
+
 function resolvePendingIfRequested(
   state,
   issue,
@@ -406,16 +434,52 @@ function resolvePendingIfRequested(
       if (canonicalTransition.kind === 'metadata') {
         state.metadata = canonicalTransition.metadata;
       } else {
-        // B25-26: Update comment timestamp and digest atomically as one cursor tuple; clear any
-        // stale prior contentSha256 when acknowledging a digestless legacy transition so the
-        // already-acknowledged revision is migrated cleanly without requeuing `comment_edited`!
+        // B25-26 & B28-24: Update comment timestamp and digest atomically as one cursor tuple.
+        // For digestless legacy structured transitions, NEVER let a same-second edit be silently
+        // absorbed by the migration branch: require explicit content confirmation via
+        // `legacy_cursor=comment:<id>:<updated_at>:<sha256>` whenever the live comment shares the
+        // same timestamp, and record `unverifiedCommentTimestamps` if live is absent!
+        const cid = canonicalTransition.commentId;
+        const liveComment = (comments || []).find(c => String(c.id) === cid);
+        let resolvedDigest = canonicalTransition.contentSha256 || null;
+        if (!resolvedDigest) {
+          const cursor = String(legacyCursor || '').trim();
+          if (cursor) {
+            const parsed = parseCommentLegacyCursor(cursor, cid, target);
+            if (!sameTimestampInstant(parsed.confirmedUpdatedAt, canonicalTransition.updatedAt)) {
+              throw new Error(
+                `legacy_cursor timestamp (${parsed.confirmedUpdatedAt}) does not match pending transition ` +
+                `(${canonicalTransition.updatedAt}) for comment #${cid}.`
+              );
+            }
+            if (parsed.confirmedDigest) {
+              resolvedDigest = parsed.confirmedDigest;
+            }
+          }
+          if (!resolvedDigest && liveComment && sameTimestampInstant(liveComment.updated_at, canonicalTransition.updatedAt)) {
+            const liveDigest = commentContentDigest(liveComment);
+            throw new Error(
+              `Digestless pending transition for comment #${cid} at ${canonicalTransition.updatedAt} matches the live ` +
+              `upstream timestamp and cannot distinguish unchanged content from a same-second edit; verify what Feishu ` +
+              `received and re-run with resolve_pending=delivered and ` +
+              `legacy_cursor=comment:${cid}:${canonicalTransition.updatedAt}:${liveDigest} (or the exact delivered sha256).`
+            );
+          }
+        }
         if (!isPlainObject(state.comments)) state.comments = {};
-        state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
-        if (canonicalTransition.contentSha256) {
+        state.comments[cid] = canonicalTransition.updatedAt;
+        if (resolvedDigest) {
           if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
-          state.commentDigests[canonicalTransition.commentId] = canonicalTransition.contentSha256;
-        } else if (isPlainObject(state.commentDigests)) {
-          delete state.commentDigests[canonicalTransition.commentId];
+          state.commentDigests[cid] = resolvedDigest;
+          clearUnverifiedCommentTimestamp(state, cid);
+        } else {
+          if (isPlainObject(state.commentDigests)) delete state.commentDigests[cid];
+          if (!liveComment) {
+            if (!isPlainObject(state.unverifiedCommentTimestamps)) state.unverifiedCommentTimestamps = {};
+            state.unverifiedCommentTimestamps[cid] = canonicalTransition.updatedAt;
+          } else {
+            clearUnverifiedCommentTimestamp(state, cid);
+          }
         }
       }
       delete state.pending;
@@ -430,7 +494,8 @@ function resolvePendingIfRequested(
       );
     }
     // Legacy URL-only pending record (lacking nextState): require explicit cursor confirmation
-    // so marking delivered can NEVER silently clear and re-send the same item (P2-13).
+    // so marking delivered can NEVER silently clear and re-send the same item (P2-13) or silently
+    // absorb a same-second edit without delivered content confirmation (B28-24).
     const cursor = String(legacyCursor || '').trim();
     const commentMatch = String(target).match(/#issuecomment-(\d+)$/);
     if (commentMatch) {
@@ -438,44 +503,54 @@ function resolvePendingIfRequested(
       const liveComment = (comments || []).find(c => String(c.id) === commentId);
       if (!cursor) {
         const hint = liveComment
-          ? `comment:${commentId}:${liveComment.updated_at}`
+          ? `comment:${commentId}:${liveComment.updated_at}:${commentContentDigest(liveComment)}`
           : `deleted:${commentId}`;
         throw new Error(
           `Legacy pending record (${target}) has no saved cursor transition (nextState); ` +
           `refusing to clear and re-prepare automatically. Verify what Feishu received and re-run with ` +
-          `resolve_pending=delivered and legacy_cursor=${hint} (or the exact delivered updated_at).`
+          `resolve_pending=delivered and legacy_cursor=${hint} (or the exact delivered updated_at[:sha256]).`
         );
       }
       if (cursor === `deleted:${commentId}`) {
         if (liveComment) {
           throw new Error(
             `Legacy cursor ${cursor} rejected because comment #${commentId} still exists upstream ` +
-            `(updated_at=${liveComment.updated_at}); confirm exact delivered timestamp instead.`
+            `(updated_at=${liveComment.updated_at}); confirm exact delivered timestamp and content digest instead.`
           );
         }
         delete state.pending;
         save();
         return 'cleared';
       }
-      const prefix = `comment:${commentId}:`;
-      if (!cursor.startsWith(prefix) || cursor.length <= prefix.length) {
-        throw new Error(
-          `Invalid legacy_cursor for ${target}: expected '${prefix}<updated_at>' or 'deleted:${commentId}'.`
-        );
-      }
-      const confirmedUpdatedAt = validateIsoTimestamp(cursor.slice(prefix.length).trim(), target);
+      const { confirmedUpdatedAt, confirmedDigest } = parseCommentLegacyCursor(cursor, commentId, target);
       assertCursorTransitionMonotonic(
         state,
         { kind: 'comment', commentId, updatedAt: confirmedUpdatedAt },
         'legacy resolve_pending=delivered'
       );
+      if (!confirmedDigest && liveComment && sameTimestampInstant(liveComment.updated_at, confirmedUpdatedAt)) {
+        const liveDigest = commentContentDigest(liveComment);
+        throw new Error(
+          `Legacy cursor for ${target} at ${confirmedUpdatedAt} matches the live upstream timestamp without a content ` +
+          `digest and cannot distinguish unchanged content from a same-second edit; verify what Feishu received and ` +
+          `re-run with resolve_pending=delivered and legacy_cursor=comment:${commentId}:${confirmedUpdatedAt}:${liveDigest} ` +
+          `(or the exact delivered content sha256).`
+        );
+      }
       if (!isPlainObject(state.comments)) state.comments = {};
       state.comments[commentId] = confirmedUpdatedAt;
-      if (liveComment && sameTimestampInstant(liveComment.updated_at, confirmedUpdatedAt)) {
+      if (confirmedDigest) {
         if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
-        state.commentDigests[commentId] = commentContentDigest(liveComment);
-      } else if (isPlainObject(state.commentDigests)) {
-        delete state.commentDigests[commentId];
+        state.commentDigests[commentId] = confirmedDigest;
+        clearUnverifiedCommentTimestamp(state, commentId);
+      } else {
+        if (isPlainObject(state.commentDigests)) delete state.commentDigests[commentId];
+        if (!liveComment) {
+          if (!isPlainObject(state.unverifiedCommentTimestamps)) state.unverifiedCommentTimestamps = {};
+          state.unverifiedCommentTimestamps[commentId] = confirmedUpdatedAt;
+        } else {
+          clearUnverifiedCommentTimestamp(state, commentId);
+        }
       }
       delete state.pending;
       save();
@@ -839,6 +914,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
 
   if (explicitResetBaseline || needsReconcileBaseline) {
     delete state.pending;
+    delete state.unverifiedCommentTimestamps;
     Object.assign(state, {
       version: 1,
       generation: advanceGeneration(state, effectiveFloor),
@@ -961,11 +1037,27 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     const tsMatches = hasStoredTs && tsCmp === 0;
     const storedDigest = isPlainObject(state.commentDigests) ? state.commentDigests[cid] : undefined;
     if (tsMatches) {
-      if (storedDigest === curDigest) continue;
+      if (storedDigest === curDigest) {
+        clearUnverifiedCommentTimestamp(state, cid);
+        continue;
+      }
       if (storedDigest === undefined) {
-        // B22-76 & B23-49: Explicit migration of legacy timestamp-only cursor entries: record the
-        // current content digest without re-sending an already-seen comment, AND persist the
-        // migrated digests via a bumped generation so CI commits them between runs!
+        // B28-24: If this timestamp came from a digestless legacy delivery/confirmation, NEVER
+        // silently absorb current upstream bytes into commentDigests (a same-second edit could be
+        // hidden!); fail closed requesting explicit content confirmation!
+        const unverifiedTs = isPlainObject(state.unverifiedCommentTimestamps)
+          ? state.unverifiedCommentTimestamps[cid]
+          : undefined;
+        if (unverifiedTs && sameTimestampInstant(unverifiedTs, storedTs)) {
+          throw new Error(
+            `Comment #${cid} at ${storedTs} was acknowledged without a content digest and cannot ` +
+            `be distinguished from a same-second edit (current sha256=${curDigest}); verify Feishu ` +
+            `and reconcile explicitly (initialize_baseline=true if already received).`
+          );
+        }
+        // B22-76 & B23-49: Explicit migration of pre-digest v2 timestamp-only cursor entries:
+        // record the current content digest without re-sending an already-seen comment, AND
+        // persist the migrated digests via a bumped generation so CI commits them between runs!
         if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
         state.commentDigests[cid] = curDigest;
         migratedCommentDigests = true;
@@ -973,6 +1065,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       }
       // Same timestamp, DIFFERENT content digest -> genuine same-second comment edit!
     }
+    clearUnverifiedCommentTimestamp(state, cid);
     const isEdit = hasStoredTs;
     const bodyOnly = clean(`Parameter Foundry 上游申请 · ${isEdit ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${String(c.body || '').slice(0, 700)}`);
     advanceGeneration(state, effectiveFloor);
@@ -1082,15 +1175,21 @@ async function deliverPending(state, send, save) {
   if (canonicalTransition.kind === 'metadata') {
     state.metadata = canonicalTransition.metadata;
   } else {
-    // B25-26: Update timestamp + digest atomically as one tuple; clear stale prior digest on
-    // digestless legacy transitions!
+    // B25-26 & B28-24: Update timestamp + digest atomically as one tuple. When a digestless legacy
+    // pending transition is delivered, clear stale prior digest AND mark this timestamp unverified
+    // so a same-second edit at that timestamp is never silently absorbed by digest migration!
     if (!isPlainObject(state.comments)) state.comments = {};
     state.comments[canonicalTransition.commentId] = canonicalTransition.updatedAt;
     if (canonicalTransition.contentSha256) {
       if (!isPlainObject(state.commentDigests)) state.commentDigests = {};
       state.commentDigests[canonicalTransition.commentId] = canonicalTransition.contentSha256;
-    } else if (isPlainObject(state.commentDigests)) {
-      delete state.commentDigests[canonicalTransition.commentId];
+      clearUnverifiedCommentTimestamp(state, canonicalTransition.commentId);
+    } else {
+      if (isPlainObject(state.commentDigests)) {
+        delete state.commentDigests[canonicalTransition.commentId];
+      }
+      if (!isPlainObject(state.unverifiedCommentTimestamps)) state.unverifiedCommentTimestamps = {};
+      state.unverifiedCommentTimestamps[canonicalTransition.commentId] = canonicalTransition.updatedAt;
     }
   }
   delete state.pending;

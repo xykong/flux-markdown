@@ -30,15 +30,23 @@ case "$INSTALL_MODE" in
 esac
 
 APP_DIR="${FLUX_INSTALL_APPDIR:-/Applications}"
-# B27-05: Resolve relative FLUX_INSTALL_APPDIR once against the caller's original working directory
-# BEFORE constructing any lock, target, or user-wide pending_commit journal paths so reconciliation
-# from another checkout never misresolves a relative path!
-if [ -n "$APP_DIR" ] && [[ "$APP_DIR" != /* ]]; then
+# B27-05, B28-02 & B28-05: Resolve BOTH relative FLUX_INSTALL_APPDIR (and normalize trailing slashes)
+# AND any explicitly supplied relative EXPLICIT_APP_PATH / APP_PATH against the caller's original
+# working directory BEFORE constructing journal paths or locating the built bundle!
+if [ -n "$APP_DIR" ]; then
     APP_DIR=$(python3 - "$ORIG_PWD" "$APP_DIR" <<'PY_ABS_APPDIR'
+import os, sys
+base, raw = sys.argv[1], sys.argv[2]
+print(os.path.normpath(raw if os.path.isabs(raw) else os.path.join(base, raw)))
+PY_ABS_APPDIR
+    )
+fi
+if [ -n "$EXPLICIT_APP_PATH" ] && [[ "$EXPLICIT_APP_PATH" != /* ]]; then
+    EXPLICIT_APP_PATH=$(python3 - "$ORIG_PWD" "$EXPLICIT_APP_PATH" <<'PY_ABS_SRCAPP'
 import os, sys
 base, rel = sys.argv[1], sys.argv[2]
 print(os.path.normpath(os.path.join(base, rel)))
-PY_ABS_APPDIR
+PY_ABS_SRCAPP
     )
 fi
 DEFAULTS_BIN="${FLUX_DEFAULTS_BIN:-/usr/bin/defaults}"
@@ -67,6 +75,7 @@ QL_COMMIT_TX_ID=""
 LOCK_FILE="$APP_DIR/.flux-install.flock"
 LOCK_ACQUIRED=false
 TXN_FILE="$APP_DIR/.flux-install.txn.json"
+QUARANTINE_JOURNAL_FILE="$APP_DIR/.flux-install.quarantine.json"
 TXN_OWNED_BY_THIS_RUN=false
 TARGET_APP="$APP_DIR/FluxMarkdown.app"
 STAGE_DIR_ID=""
@@ -900,6 +909,22 @@ import json, os, secrets, sys, tempfile
 from pathlib import Path
 p = Path(sys.argv[1])
 cur_uid = sys.argv[2]
+def _targets_equivalent(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if os.path.basename(a) != os.path.basename(b):
+        return False
+    ap = os.path.realpath(os.path.dirname(a))
+    bp = os.path.realpath(os.path.dirname(b))
+    if not ap or ap != bp:
+        return False
+    try:
+        ast = os.lstat(ap)
+        bst = os.lstat(bp)
+        return (ast.st_dev, ast.st_ino) == (bst.st_dev, bst.st_ino)
+    except OSError:
+        return False
+
 if not os.path.lexists(p):
     raise SystemExit(0)
 if os.path.islink(p) or not os.path.isfile(p):
@@ -931,14 +956,36 @@ if isinstance(pc_uid, str) and pc_uid and pc_uid != cur_uid:
 if os.path.islink(pc_txn_file) or not os.path.isfile(pc_txn_file):
     sys.exit(f"❌ Pending commit destination journal {pc_txn_file} is missing or invalid; refusing to admit rollback until reconciled.")
 try:
+    tf_st = os.lstat(pc_txn_file)
     trec = json.loads(Path(pc_txn_file).read_text(encoding="utf-8"))
 except Exception as exc:
     sys.exit(f"❌ Corrupt pending commit journal {pc_txn_file}: {exc}")
-if not isinstance(trec, dict) or trec.get("target") != pc_target:
+# B28-01 & B28-02: Require explicit phase and matching tx_id, target (or canonical equivalent
+# parent+basename), owner/uid, base commit sequence, and base commit epoch before clearing or
+# advancing pending_commit; preserve pending_commit on any missing field or contradiction!
+if not isinstance(trec, dict) or not isinstance(trec.get("target"), str) or not trec["target"] or not _targets_equivalent(trec["target"], pc_target):
     sys.exit(f"❌ Pending commit journal {pc_txn_file} target mismatch.")
-t_phase = trec.get("phase") or "install"
-t_tx = trec.get("tx_id") or ""
+t_phase = trec.get("phase")
+if not isinstance(t_phase, str) or t_phase not in ("committed", "install", "rollback"):
+    sys.exit(f"❌ Missing or invalid phase {t_phase!r} in pending commit journal {pc_txn_file}.")
+t_tx = trec.get("tx_id")
+if not isinstance(t_tx, str) or not t_tx or t_tx != pc_tx:
+    sys.exit(f"❌ Missing or mismatched tx_id {t_tx!r} in pending commit journal {pc_txn_file} (expected {pc_tx!r}).")
+t_uid_raw = trec["user_uid"] if "user_uid" in trec else (trec["uid"] if "uid" in trec else None)
+if t_uid_raw is not None:
+    if isinstance(t_uid_raw, bool) or not isinstance(t_uid_raw, (str, int)) or not str(t_uid_raw).isdigit():
+        sys.exit(f"❌ Malformed owner uid {t_uid_raw!r} in pending commit journal {pc_txn_file}.")
+    t_uid_str = str(t_uid_raw)
+    if t_uid_str != cur_uid or (isinstance(pc_uid, str) and pc_uid and t_uid_str != pc_uid):
+        sys.exit(f"❌ Owner uid mismatch ({t_uid_str} != {cur_uid}) in pending commit journal {pc_txn_file}.")
+elif str(tf_st.st_uid) != cur_uid:
+    sys.exit(f"❌ Pending commit journal {pc_txn_file} disk owner uid={tf_st.st_uid} != {cur_uid}.")
+t_bseq = trec.get("ql_base_commit_seq")
+if type(t_bseq) is not int or t_bseq != pc_bseq:
+    sys.exit(f"❌ Missing or mismatched ql_base_commit_seq {t_bseq!r} in pending commit journal {pc_txn_file} (expected {pc_bseq}).")
 t_bepoch = trec.get("ql_base_commit_epoch") if isinstance(trec.get("ql_base_commit_epoch"), str) else ""
+if pc_bepoch and t_bepoch != pc_bepoch:
+    sys.exit(f"❌ Missing or mismatched ql_base_commit_epoch {t_bepoch!r} in pending commit journal {pc_txn_file} (expected {pc_bepoch!r}).")
 live_epoch = obj.get("epoch") if isinstance(obj.get("epoch"), str) else ""
 next_seq = obj["commit_seq"]
 next_target = obj.get("last_target") if isinstance(obj.get("last_target"), str) else ""
@@ -949,7 +996,7 @@ if live_epoch and pc_bepoch and pc_bepoch != live_epoch:
     epoch_matches = False
 if live_epoch and t_bepoch and t_bepoch != live_epoch:
     epoch_matches = False
-if t_phase == "committed" and (not t_tx or t_tx == pc_tx):
+if t_phase == "committed":
     if not epoch_matches:
         sys.stderr.write(f"ℹ️  Cleared cross-epoch pending Quick Look commit ({pc_tx}) for {pc_target} without advancing live epoch {live_epoch}.\n")
     elif next_seq < pc_bseq:
@@ -1165,10 +1212,10 @@ PY_WAIT_DEL
     # rollback-on-delete-failure, and empty-quarantine rmdir ENTIRELY inside Python using the exact
     # argv strings (never splitting paths on tabs/LF in Bash and never running `rm -rf "$q_path"`!).
     local q_rc=0
-    python3 - "$bundle_path" "$expected_id" "$parent_dir" "$expected_parent" "$expected_parent_id" "$base_name" <<'PY_Q_REMOVE' || q_rc=$?
-import ctypes, os, shutil, subprocess, sys, tempfile
+    python3 - "$bundle_path" "$expected_id" "$parent_dir" "$expected_parent" "$expected_parent_id" "$base_name" "$QUARANTINE_JOURNAL_FILE" <<'PY_Q_REMOVE' || q_rc=$?
+import ctypes, json, os, shutil, signal, subprocess, sys, tempfile
 
-bpath, exp_id, pdir, exp_pdir, exp_pid, base_name = sys.argv[1:7]
+bpath, exp_id, pdir, exp_pdir, exp_pid, base_name, qjournal = sys.argv[1:8]
 if os.path.islink(pdir) or not os.path.isdir(pdir):
     raise SystemExit(2)
 if os.path.realpath(pdir) != os.path.realpath(exp_pdir):
@@ -1189,6 +1236,43 @@ os.chmod(qdir, 0o700)
 qst = os.lstat(qdir)
 qid = f"{qst.st_dev}:{qst.st_ino}"
 qtgt = os.path.join(qdir, base_name)
+
+# B28-03: Persist quarantine directory, its identity, and the moved bundle identity BEFORE
+# moving the bundle so an interruption after the rename resumes verified removal cleanly!
+def _write_qjournal() -> None:
+    payload = {
+        "schema_version": 1,
+        "quarantine_dir": qdir,
+        "quarantine_dir_id": qid,
+        "target_name": base_name,
+        "expected_bundle_id": exp_id,
+        "parent_dir": pdir,
+        "parent_dir_id": f"{pst.st_dev}:{pst.st_ino}",
+        "user_uid": str(os.getuid()),
+    }
+    fd, tmp = tempfile.mkstemp(prefix=".qjournal.", suffix=".tmp", dir=os.path.dirname(qjournal))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, qjournal)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+try:
+    _write_qjournal()
+except OSError:
+    try:
+        os.rmdir(qdir)
+    except OSError:
+        pass
+    raise SystemExit(3)
+
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
 libc.renameatx_np.restype = ctypes.c_int
@@ -1196,9 +1280,14 @@ libc.renameatx_np.restype = ctypes.c_int
 if libc.renameatx_np(-2, os.fsencode(bpath), -2, os.fsencode(qtgt), 0x00000004) != 0:
     try:
         os.rmdir(qdir)
+        os.unlink(qjournal)
     except OSError:
         pass
     raise SystemExit(2)
+
+if os.environ.get("FLUX_TEST_KILL_AFTER_QUARANTINE_MOVE") == "1":
+    os.kill(os.getppid(), signal.SIGKILL)
+    os.kill(os.getpid(), signal.SIGKILL)
 
 qst2 = os.lstat(qdir)
 tst2 = os.lstat(qtgt)
@@ -1208,11 +1297,12 @@ if (
     or os.path.islink(qtgt) or not os.path.isdir(qtgt)
     or f"{tst2.st_dev}:{tst2.st_ino}" != exp_id
 ):
-    libc.renameatx_np(-2, os.fsencode(qtgt), -2, os.fsencode(bpath), 0x00000004)
-    try:
-        os.rmdir(qdir)
-    except OSError:
-        pass
+    if libc.renameatx_np(-2, os.fsencode(qtgt), -2, os.fsencode(bpath), 0x00000004) == 0:
+        try:
+            os.rmdir(qdir)
+            os.unlink(qjournal)
+        except OSError:
+            pass
     raise SystemExit(2)
 
 rm_cmd = os.environ.get("FLUX_TEST_QUARANTINE_RM_BIN", "").strip() or "rm"
@@ -1221,21 +1311,25 @@ try:
     if res.returncode != 0:
         raise OSError(f"rm failed rc={res.returncode}")
 except BaseException:
-    libc.renameatx_np(-2, os.fsencode(qtgt), -2, os.fsencode(bpath), 0x00000004)
-    try:
-        os.rmdir(qdir)
-    except OSError:
-        pass
+    if libc.renameatx_np(-2, os.fsencode(qtgt), -2, os.fsencode(bpath), 0x00000004) == 0:
+        try:
+            os.rmdir(qdir)
+            os.unlink(qjournal)
+        except OSError:
+            pass
     raise SystemExit(3)
 
-# Remove ONLY the verified empty quarantine container (NEVER recursive rm on qdir!).
+# B28-03: Remove ONLY the verified empty quarantine container (NEVER recursive rm on qdir!),
+# retiring qjournal ONLY once qdir is confirmed absent!
 try:
     qst3 = os.lstat(qdir)
     if not os.path.islink(qdir) and os.path.isdir(qdir) and qst3.st_uid == os.getuid() and f"{qst3.st_dev}:{qst3.st_ino}" == qid:
         os.rmdir(qdir)
+        os.unlink(qjournal)
+        raise SystemExit(0)
 except OSError:
-    pass
-raise SystemExit(0)
+    raise SystemExit(2)
+raise SystemExit(2)
 PY_Q_REMOVE
     if [ "$q_rc" -eq 2 ]; then
         echo "❌ Refusing removal of $bundle_path: quarantined identity/parent verification failed (rc=$q_rc, expected $expected_id); preserving untouched." >&2
@@ -1244,6 +1338,77 @@ PY_Q_REMOVE
         return "$q_rc"
     fi
     return 0
+}
+
+# B28-03: Resume any interrupted quarantined bundle removal recorded in $QUARANTINE_JOURNAL_FILE
+# BEFORE transaction/staging cleanup so a crash after quarantine rename never orphans the bundle!
+reconcile_pending_quarantine_cleanup() {
+    if [ ! -e "$QUARANTINE_JOURNAL_FILE" ] && [ ! -L "$QUARANTINE_JOURNAL_FILE" ]; then
+        return 0
+    fi
+    if [ -L "$QUARANTINE_JOURNAL_FILE" ] || [ ! -f "$QUARANTINE_JOURNAL_FILE" ]; then
+        echo "❌ Invalid quarantine cleanup journal $QUARANTINE_JOURNAL_FILE; resolve manually." >&2
+        return 1
+    fi
+    python3 - "$QUARANTINE_JOURNAL_FILE" "$APP_DIR" <<'PY_Q_RECONCILE'
+import json, os, shutil, sys
+from pathlib import Path
+
+jpath, app_dir = Path(sys.argv[1]), sys.argv[2]
+try:
+    rec = json.loads(jpath.read_text(encoding="utf-8"))
+except Exception as exc:
+    sys.exit(f"❌ Corrupt quarantine cleanup journal {jpath}: {exc}")
+if not isinstance(rec, dict):
+    sys.exit(f"❌ Malformed quarantine cleanup journal {jpath}")
+for key in ("quarantine_dir", "quarantine_dir_id", "target_name", "expected_bundle_id", "parent_dir", "user_uid"):
+    if not isinstance(rec.get(key), str) or not rec[key]:
+        sys.exit(f"❌ Malformed quarantine cleanup journal {jpath} (missing {key})")
+cur_uid = str(os.getuid())
+if rec["user_uid"] != cur_uid:
+    sys.exit(f"❌ Quarantine journal {jpath} belongs to uid={rec['user_uid']} (current uid={cur_uid}); preserving untouched.")
+qdir = rec["quarantine_dir"]
+qid = rec["quarantine_dir_id"]
+tname = rec["target_name"]
+bid = rec["expected_bundle_id"]
+pdir = rec["parent_dir"]
+pid = rec.get("parent_dir_id") if isinstance(rec.get("parent_dir_id"), str) else ""
+if tname in (".", "..") or "/" in tname:
+    sys.exit(f"❌ Invalid target_name {tname!r} in quarantine journal {jpath}")
+if not os.path.basename(qdir).startswith(".flux-quarantine."):
+    sys.exit(f"❌ Unexpected quarantine directory prefix in {jpath}: {qdir}")
+if not os.path.lexists(qdir):
+    os.unlink(jpath)
+    raise SystemExit(0)
+qst = os.lstat(qdir)
+if os.path.islink(qdir) or not os.path.isdir(qdir) or qst.st_uid != os.getuid() or f"{qst.st_dev}:{qst.st_ino}" != qid:
+    sys.exit(f"❌ Quarantine directory {qdir} failed identity/ownership verification; retaining {jpath} untouched.")
+qp_real = os.path.realpath(os.path.dirname(qdir))
+p_real = os.path.realpath(pdir)
+app_real = os.path.realpath(app_dir)
+if not qp_real or qp_real != p_real or not (qp_real == app_real or qp_real.startswith(app_real + "/")):
+    sys.exit(f"❌ Quarantine parent mismatch for {qdir}; retaining {jpath} untouched.")
+if pid:
+    pst = os.lstat(qp_real)
+    if f"{pst.st_dev}:{pst.st_ino}" != pid:
+        sys.exit(f"❌ Quarantine parent identity mismatch for {qdir}; retaining {jpath} untouched.")
+entries = os.listdir(qdir)
+for name in entries:
+    if name != tname:
+        sys.exit(f"❌ Unexpected foreign entry {name!r} inside quarantine directory {qdir}; retaining {qdir} and {jpath} untouched.")
+    full = os.path.join(qdir, name)
+    est = os.lstat(full)
+    if os.path.islink(full) or not os.path.isdir(full) or f"{est.st_dev}:{est.st_ino}" != bid:
+        sys.exit(f"❌ Quarantined bundle {full} identity mismatch (expected {bid}); retaining {qdir} and {jpath} untouched.")
+if entries:
+    full = os.path.join(qdir, tname)
+    shutil.rmtree(full, ignore_errors=False)
+    if os.path.lexists(full):
+        sys.exit(f"❌ Verified quarantined bundle {full} remained after removal; retaining {jpath}.")
+os.rmdir(qdir)
+os.unlink(jpath)
+sys.stderr.write(f"ℹ️  Resumed and completed verified quarantined bundle removal for {qdir}.\n")
+PY_Q_RECONCILE
 }
 
 # B22-01 & B22-11: Single ownership/identity/contents-verified dev staging cleanup helper
@@ -1261,7 +1426,7 @@ cleanup_verified_dev_stage_dir() {
         return 0
     fi
     python3 - "$sdir" "$sdir_id" "$TARGET_APP" "$owner_uid" "$staged_id" "$bak_id" "$allow_prev_backup" <<'PY_DEV_STAGE_CLEAN'
-import os, shutil, sys
+import os, shutil, stat, sys
 stage_dir, stage_dir_id, target_app, owner_uid_str, staged_id, bak_id, allow_prev = sys.argv[1:8]
 allow_previous_backup = (allow_prev == "1")
 if not stage_dir or not os.path.lexists(stage_dir):
@@ -1339,8 +1504,15 @@ for name in entries:
             sys.stderr.write(f"⚠️  Unverified rollback slot {full} inside {stage_dir}; retaining {stage_dir} untouched.\n")
             raise SystemExit(2)
     elif name in known_files:
-        if os.path.islink(full):
-            sys.stderr.write(f"⚠️  Unexpected symlink scratch entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n")
+        # B28-04: Require a regular file (never a directory, symlink, or special object) for
+        # every non-bundle scratch entry before recursive stage cleanup!
+        try:
+            est = os.lstat(full)
+            is_reg = stat.S_ISREG(est.st_mode)
+        except OSError:
+            is_reg = False
+        if not is_reg:
+            sys.stderr.write(f"⚠️  Unexpected non-regular-file scratch entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n")
             raise SystemExit(2)
     else:
         sys.stderr.write(f"⚠️  Ambiguous entry {name!r} found in staging directory {stage_dir}; retaining {stage_dir} untouched.\n")
@@ -1952,11 +2124,12 @@ reconcile_interrupted_install_txn() {
         return 1
     fi
     local rec_exports=""
-    if ! rec_exports=$(python3 - "$TXN_FILE" "$TARGET_APP" "$QL_USER_COMMIT_STATE_FILE" <<'PY_TXN_REC'
-import ctypes, json, os, plistlib, shutil, shlex, sys, tempfile
+    if ! rec_exports=$(python3 - "$TXN_FILE" "$TARGET_APP" "$QL_USER_COMMIT_STATE_FILE" "$QUARANTINE_JOURNAL_FILE" <<'PY_TXN_REC'
+import ctypes, json, os, plistlib, shutil, shlex, signal, stat, sys, tempfile
 from pathlib import Path
 
 txn_path, target_app, commit_state_path = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+qjournal_path = sys.argv[4] if len(sys.argv) > 4 and sys.argv[4] else str(txn_path.parent / ".flux-install.quarantine.json")
 try:
     rec = json.loads(txn_path.read_text(encoding="utf-8"))
 except Exception as exc:
@@ -1982,7 +2155,23 @@ if writer is None and ("ql_work_dir" in rec or "ql_change_ledger" in rec):
         f"re-run install-flux-markdown.sh to finish recovery. Preserving {txn_path} byte-for-byte untouched."
     )
 
-if rec.get("target") != target_app or not isinstance(rec.get("backup"), str) or not isinstance(rec.get("backup_id"), str):
+def _targets_equivalent(a: str, b: str) -> bool:
+    if a == b:
+        return True
+    if os.path.basename(a) != os.path.basename(b):
+        return False
+    ap = os.path.realpath(os.path.dirname(a))
+    bp = os.path.realpath(os.path.dirname(b))
+    if not ap or ap != bp:
+        return False
+    try:
+        ast = os.lstat(ap)
+        bst = os.lstat(bp)
+        return (ast.st_dev, ast.st_ino) == (bst.st_dev, bst.st_ino)
+    except OSError:
+        return False
+
+if not isinstance(rec.get("target"), str) or not _targets_equivalent(rec["target"], target_app) or not isinstance(rec.get("backup"), str) or not isinstance(rec.get("backup_id"), str):
     sys.exit(f"❌ Malformed interrupted-install transaction record {txn_path}; inspect manually.")
 
 phase = rec.get("phase", "install")
@@ -2133,9 +2322,16 @@ def cleanup_verified_stage_dir(allow_previous_backup: bool = False) -> int:
                 )
                 return 2
         elif name in known_files:
-            if os.path.islink(full):
+            # B28-04: Require a regular file (never a directory, symlink, or special object) for
+            # every non-bundle scratch entry before recursive stage cleanup!
+            try:
+                est = os.lstat(full)
+                is_reg = stat.S_ISREG(est.st_mode)
+            except OSError:
+                is_reg = False
+            if not is_reg:
                 sys.stderr.write(
-                    f"⚠️  Unexpected symlink scratch entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n"
+                    f"⚠️  Unexpected non-regular-file scratch entry {name!r} in {stage_dir}; retaining {stage_dir} untouched.\n"
                 )
                 return 2
         else:
@@ -2181,38 +2377,79 @@ def remove_verified_bundle_quarantined_py(bundle_path: str, expected_id: str, ex
     qst = os.lstat(qdir)
     qid = f"{qst.st_dev}:{qst.st_ino}"
     qtgt = os.path.join(qdir, os.path.basename(bundle_path))
-    if libc.renameatx_np(-2, os.fsencode(bundle_path), -2, os.fsencode(qtgt), RENAME_EXCL) != 0:
+    # B28-03: Persist quarantine directory, its identity, and the moved bundle identity BEFORE
+    # moving the bundle so an interruption after the rename resumes verified removal cleanly!
+    try:
+        qpayload = {
+            "schema_version": 1,
+            "quarantine_dir": qdir,
+            "quarantine_dir_id": qid,
+            "target_name": os.path.basename(bundle_path),
+            "expected_bundle_id": expected_id,
+            "parent_dir": pdir,
+            "parent_dir_id": f"{pst.st_dev}:{pst.st_ino}",
+            "user_uid": str(os.getuid()),
+        }
+        qfd, qtmp = tempfile.mkstemp(prefix=".qjournal.", suffix=".tmp", dir=os.path.dirname(qjournal_path))
+        try:
+            with os.fdopen(qfd, "w", encoding="utf-8") as qfh:
+                qfh.write(json.dumps(qpayload, sort_keys=True) + "\n")
+                qfh.flush()
+                os.fsync(qfh.fileno())
+            os.replace(qtmp, qjournal_path)
+        except BaseException:
+            try:
+                os.unlink(qtmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
         try:
             os.rmdir(qdir)
         except OSError:
             pass
+        return 3
+    if libc.renameatx_np(-2, os.fsencode(bundle_path), -2, os.fsencode(qtgt), RENAME_EXCL) != 0:
+        try:
+            os.rmdir(qdir)
+            os.unlink(qjournal_path)
+        except OSError:
+            pass
         return 2
+    if os.environ.get("FLUX_TEST_KILL_AFTER_QUARANTINE_MOVE") == "1":
+        os.kill(os.getppid(), signal.SIGKILL)
+        os.kill(os.getpid(), signal.SIGKILL)
     qst2 = os.lstat(qdir)
     if (
         os.path.islink(qdir) or not os.path.isdir(qdir) or qst2.st_uid != os.getuid()
         or f"{qst2.st_dev}:{qst2.st_ino}" != qid
         or os.path.islink(qtgt) or not os.path.isdir(qtgt) or dev_ino(qtgt) != expected_id
     ):
-        libc.renameatx_np(-2, os.fsencode(qtgt), -2, os.fsencode(bundle_path), RENAME_EXCL)
-        try:
-            os.rmdir(qdir)
-        except OSError:
-            pass
+        if libc.renameatx_np(-2, os.fsencode(qtgt), -2, os.fsencode(bundle_path), RENAME_EXCL) == 0:
+            try:
+                os.rmdir(qdir)
+                os.unlink(qjournal_path)
+            except OSError:
+                pass
         sys.stderr.write(f"❌ Refusing quarantined removal of {bundle_path}: post-move identity mismatch; preserving replacement untouched.\n")
         return 2
     try:
         shutil.rmtree(qtgt, ignore_errors=False)
     except OSError:
-        libc.renameatx_np(-2, os.fsencode(qtgt), -2, os.fsencode(bundle_path), RENAME_EXCL)
-        try:
-            os.rmdir(qdir)
-        except OSError:
-            pass
+        if libc.renameatx_np(-2, os.fsencode(qtgt), -2, os.fsencode(bundle_path), RENAME_EXCL) == 0:
+            try:
+                os.rmdir(qdir)
+                os.unlink(qjournal_path)
+            except OSError:
+                pass
         return 3
+    # B28-03: Only rmdir verified empty quarantine container (never recursive rmtree on qdir!).
     try:
         os.rmdir(qdir)
+        os.unlink(qjournal_path)
     except OSError:
-        shutil.rmtree(qdir, ignore_errors=True)
+        sys.stderr.write(f"❌ Quarantine directory {qdir} was not empty after removing verified bundle; retaining {qjournal_path}.\n")
+        return 2
     return 0
 
 
@@ -3956,8 +4193,10 @@ echo "📋 Configuration: $CONFIGURATION"
 echo "📋 Acquiring installer lock and staging bundle on target volume..."
 
 acquire_install_lock
-# B23-03: Reconcile ANY user-wide pending_commit from ANY destination BEFORE admitting rollback!
+# B23-03 & B28-03: Reconcile ANY user-wide pending_commit and pending quarantine cleanup BEFORE
+# reconciling interrupted install transactions or admitting rollback!
 reconcile_ql_user_pending_commit
+reconcile_pending_quarantine_cleanup
 reconcile_interrupted_install_txn
 # B23-07: Initialize/read durable per-user commit state (seq + epoch) AFTER reconciling prior journals!
 IFS=$'\t' read -r QL_BASE_COMMIT_SEQ QL_BASE_COMMIT_EPOCH < <(ensure_ql_user_commit_state_initialized)

@@ -865,11 +865,13 @@ for cand in candidates:
     gh_step = (steps_obj or {}).get("github_release")
     if gh_step is not None and not isinstance(gh_step, str):
         sys.exit(f"❌ Malformed steps.github_release ({gh_step!r}) in deletion recovery journal {cand}; preserving evidence and aborting.")
-    # B27-15: Validate every persisted step state against allowed values; any unsupported or
-    # whitespace-corrupted string (e.g. `"unknown "`) MUST be treated as unresolved rather than
-    # silently rewritten to `"skipped"`!
+    # B27-15 & B28-15: Validate every persisted step state against allowed values; any unsupported,
+    # whitespace-corrupted, or missing/null github_release status on a journal carrying a positive
+    # release_id MUST be treated as unresolved unless independently confirmed deleted!
     ALLOWED_GH_STEPS = {"pending", "deleted", "skipped", "unknown", "still-present"}
-    if gh_step is not None and gh_step not in ALLOWED_GH_STEPS:
+    if gh_step is None and validated_rid is not None:
+        gh_step = "unknown"
+    elif gh_step is not None and gh_step not in ALLOWED_GH_STEPS:
         gh_step = "unknown"
     for tag_step_key in ("remote_tag", "local_tag"):
         tval = (steps_obj or {}).get(tag_step_key)
@@ -1201,14 +1203,20 @@ PY_PRIOR_LT
     esac
 fi
 
-# B23-21: Verify ALL persisted steps in $DELETE_RECOVERY_FILE are terminally resolved (deleted|skipped)
-# BEFORE announcing completion!
+# B23-21 & B28-15: Verify ALL mandatory persisted steps in $DELETE_RECOVERY_FILE are present
+# and terminally resolved (deleted|skipped) BEFORE announcing completion!
 python3 - "$DELETE_RECOVERY_FILE" <<'PY_VERIFY_COMPLETE'
 import json, sys
 from pathlib import Path
 p = Path(sys.argv[1])
 data = json.loads(p.read_text(encoding="utf-8"))
-steps = data.get("steps") or {}
+steps = data.get("steps")
+if not isinstance(steps, dict):
+    sys.exit(f"❌ Refusing to report deletion complete with missing/malformed steps map ({p})")
+required_keys = ("github_release", "remote_tag", "local_tag")
+missing_keys = [k for k in required_keys if k not in steps]
+if missing_keys:
+    sys.exit(f"❌ Refusing to report deletion complete with missing mandatory step key(s): {missing_keys!r} ({p})")
 unresolved = {k: v for k, v in steps.items() if v not in ("deleted", "skipped")}
 if unresolved:
     sys.exit(f"❌ Refusing to report deletion complete while persisted steps remain unresolved: {unresolved!r} ({p})")

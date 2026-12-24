@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 from diagnostic_summary import leak_summary
-from process_identity import extract_memphase_records, normalize_lstart, process_lstart, process_ppid
+from process_identity import extract_memphase_records, normalize_lstart, process_lstart, process_ppid, read_trace_text_raw
 
 
 class _DriverTerminationSignal(BaseException):
@@ -42,11 +42,11 @@ signal.signal(signal.SIGHUP, _handle_driver_signal)
 
 
 def read_memphases(trace_path: Path, *, allow_partial_trailing: bool = True):
-    """B27-50: Read ONLY complete physical LF-terminated MEMPHASE lines anchored at the exact
-    emitted prefix (`JS: MEMPHASE ` or line-start `MEMPHASE `), deferring incomplete live lines."""
+    """B27-50 & B28-55: Read raw UTF-8 bytes without universal newline translation and parse ONLY
+    complete physical LF-terminated MEMPHASE lines anchored at the exact emitted prefix."""
     if not trace_path.exists():
         return []
-    raw_trace = trace_path.read_text(encoding='utf-8', errors='replace')
+    raw_trace = read_trace_text_raw(trace_path)
     return extract_memphase_records(raw_trace, allow_partial_trailing=allow_partial_trailing)
 
 

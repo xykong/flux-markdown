@@ -50,9 +50,28 @@ for(const context of ['app','quicklook','finder']) {
  const rect=formula.getBoundingClientRect();
  const controls=document.getElementById('reading-controls');
  const clearance=controls&&getComputedStyle(controls).display!=='none'?controls.getBoundingClientRect().bottom:0;
- if(!Number.isFinite(rect.top)||!Number.isFinite(rect.bottom)||!Number.isFinite(rect.width)||!Number.isFinite(rect.height)||rect.width<=0||rect.height<=0)
-  throw new Error(JSON.stringify({context,reason:'non-positive-or-non-finite-geometry',top:rect.top,bottom:rect.bottom,width:rect.width,height:rect.height}));
+ // B28-45: Validate finite horizontal AND vertical coordinates, useful visible intersection with
+ // the viewport, AND positive intersection with every clipping scroll ancestor!
+ if(!Number.isFinite(rect.top)||!Number.isFinite(rect.bottom)||!Number.isFinite(rect.left)||!Number.isFinite(rect.right)||!Number.isFinite(rect.width)||!Number.isFinite(rect.height)||rect.width<=0||rect.height<=0)
+  throw new Error(JSON.stringify({context,reason:'non-positive-or-non-finite-geometry',top:rect.top,bottom:rect.bottom,left:rect.left,right:rect.right,width:rect.width,height:rect.height}));
  if(rect.top<clearance || rect.bottom>innerHeight)throw new Error(JSON.stringify({context,reason:'out-of-viewport',top:rect.top,bottom:rect.bottom,clearance,height:innerHeight}));
- results.push({context,initialTop,top:rect.top,bottom:rect.bottom,width:rect.width,height:rect.height,stable,toolbarBottom:clearance,viewportHeight:innerHeight});
+ const visibleHorizontalOverlap=Math.min(rect.right,innerWidth)-Math.max(rect.left,0);
+ if(!Number.isFinite(visibleHorizontalOverlap)||visibleHorizontalOverlap<=0||rect.left>=innerWidth||rect.right<=0)
+  throw new Error(JSON.stringify({context,reason:'horizontally-out-of-viewport',left:rect.left,right:rect.right,viewportWidth:innerWidth}));
+ let ancestor=formula.parentElement;
+ while(ancestor && ancestor!==document.documentElement){
+  const acs=typeof getComputedStyle==='function'?getComputedStyle(ancestor):null;
+  const clipsX=acs && /^(?:hidden|clip|scroll|auto)$/.test(String(acs.overflowX||acs.overflow||''));
+  const clipsY=acs && /^(?:hidden|clip|scroll|auto)$/.test(String(acs.overflowY||acs.overflow||''));
+  if((clipsX||clipsY)&&typeof ancestor.getBoundingClientRect==='function'){
+   const ar=ancestor.getBoundingClientRect();
+   if(clipsX && (Math.min(rect.right,ar.right)-Math.max(rect.left,ar.left))<=0)
+    throw new Error(JSON.stringify({context,reason:'clipped-horizontally-by-ancestor',left:rect.left,right:rect.right,ancestorLeft:ar.left,ancestorRight:ar.right}));
+   if(clipsY && (Math.min(rect.bottom,ar.bottom)-Math.max(rect.top,ar.top))<=0)
+    throw new Error(JSON.stringify({context,reason:'clipped-vertically-by-ancestor',top:rect.top,bottom:rect.bottom,ancestorTop:ar.top,ancestorBottom:ar.bottom}));
+  }
+  ancestor=ancestor.parentElement;
+ }
+ results.push({context,initialTop,top:rect.top,bottom:rect.bottom,left:rect.left,right:rect.right,width:rect.width,height:rect.height,stable,toolbarBottom:clearance,viewportHeight:innerHeight,viewportWidth:innerWidth});
 }
 return {cases:results};

@@ -194,7 +194,7 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
           resolvePending: 'delivered',
           expectedPendingGeneration: '0',
           expectedPendingId: watch.computePendingTransitionId(state1.pending),
-          legacyCursor: 'comment:5:2026-12-22T08:00:00+08:00'
+          legacyCursor: 'comment:5:2026-12-22T08:00:00+08:00:' + watch.commentContentDigest(comments[0])
         });
         if (res1.status !== 'up-to-date') throw new Error('Expected up-to-date for equivalent +08:00 instant, got ' + res1.status);
 

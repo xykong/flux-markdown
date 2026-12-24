@@ -136,10 +136,10 @@ def verify_oracle(oracle: Path) -> None:
         labels = parse_aux_newlabels((oracle / (filename + '.aux')).read_text(), filename)
         require(labels == expected, f'{filename}.aux labels mismatch: {labels!r}')
         log = (oracle / (filename + '.log')).read_text()
-        # B21-30 & B22-63: Require job-specific `Output written on <filename>.pdf` confirmation
-        # (never accepting transcript-only logs or swapped job logs) AND zero fatal TeX errors/warnings!
+        # B21-30, B22-63 & B28-60: Require exact job-specific `Output written on <filename>.pdf`
+        # token followed by whitespace/parenthesis or EOL (rejecting `.pdf.bak` / `.pdf-old`)!
         require(bool(log.strip()), f'{filename}.log is empty')
-        output_re = re.compile(rf'(?m)^Output written on\s+(?:\./)?{re.escape(filename)}\.pdf\b')
+        output_re = re.compile(rf'(?m)^Output written on\s+(?:\./)?{re.escape(filename)}\.pdf(?=[ \t]*(?:\(|$))')
         require(
             bool(output_re.search(log)),
             f'{filename}.log missing job-specific PDF output confirmation ("Output written on {filename}.pdf")',

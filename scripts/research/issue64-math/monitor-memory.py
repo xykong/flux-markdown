@@ -11,7 +11,7 @@ import subprocess
 import sys
 import time
 import uuid
-from process_identity import extract_memphase_lines, normalize_lstart, process_lstart, split_physical_lines, web_content_pid
+from process_identity import extract_memphase_lines, normalize_lstart, process_lstart, read_trace_text_raw, split_physical_lines, web_content_pid
 
 root = Path(__file__).resolve().parents[3]
 out = Path(sys.argv[2]); out.mkdir(parents=True, exist_ok=True)
@@ -547,19 +547,28 @@ try:
                 remaining = monitor_deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError(f'Memory monitor exceeded overall deadline ({max_probe_seconds + grace_seconds:.1f}s)')
-                trace_before = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
+                trace_before = read_trace_text_raw(out / 'stderr.log')
                 reported_before = web_content_pid(trace_before, allow_partial_trailing=True)
                 phases_before = extract_memphase_lines(trace_before, allow_partial_trailing=True)
                 phase_before = phases_before[-1] if phases_before else 'startup'
                 sample_t_before = time.monotonic() - start
                 procs = processes(timeout=min(5.0, remaining))
                 sample_t_after = time.monotonic() - start
-                trace_after = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
+                trace_after = read_trace_text_raw(out / 'stderr.log')
                 reported_after = web_content_pid(trace_after, allow_partial_trailing=True)
                 phases_after = extract_memphase_lines(trace_after, allow_partial_trailing=True)
                 phase_after = phases_after[-1] if phases_after else 'startup'
                 if p.poll() is not None:
                     break
+                # B28-56: Require matching positive native PID on BOTH sides of the snapshot bracket
+                # before counting a snapshot as a confirmed live sample! When `reported_before` is
+                # None and `reported_after` first supplies the PID, establish identity for following
+                # brackets while marking THIS unbracketed snapshot ambiguous (excluded from liveSampleCount).
+                pid_bracket_confirmed = (
+                    reported_before is not None
+                    and reported_after is not None
+                    and reported_before == reported_after
+                )
                 reported = reported_after if reported_after is not None else reported_before
                 if reported is not None:
                     inspect_reported(reported, procs, post_exit=False)
@@ -571,11 +580,10 @@ try:
                         and proc_info['startedAt'] == verified_started_at
                         and 'com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent' in proc_info['executable']
                     )
-                    # B24-38: Bracket EVERY RSS snapshot with phase & PID markers on BOTH sides of
-                    # `processes()` so a phase transition (e.g. loaded-0 -> cleared-0) occurring
-                    # during process collection is explicitly flagged as ambiguous rather than
-                    # misattributed to the preceding phase!
-                    phase_ambiguous = (phase_before != phase_after) or (
+                    # B24-38 & B28-56: Bracket EVERY RSS snapshot with phase & PID markers on BOTH sides
+                    # of `processes()` so phase transitions or unbracketed first-PID discovery are
+                    # explicitly flagged as ambiguous rather than credited as confirmed live samples!
+                    phase_ambiguous = (not pid_bracket_confirmed) or (phase_before != phase_after) or (
                         reported_before is not None and reported_after is not None and reported_before != reported_after
                     )
                     samples.append({
@@ -583,6 +591,7 @@ try:
                         'secondsBefore': round(sample_t_before, 2),
                         'rssKiB': proc_info['rssKiB'] if alive else 0,
                         'processExists': alive,
+                        'identityBracketConfirmed': pid_bracket_confirmed,
                         'phase': 'ambiguous-transition' if phase_ambiguous else phase_after,
                         'phaseBefore': phase_before,
                         'phaseAfter': phase_after,
@@ -611,7 +620,7 @@ try:
                     raise RuntimeError(
                         f'Probe leader exited (rc={exit_code}) while descendant process group pgid={probe_pgid}/{worker_pgid} remained running (groupQuiesced={quiesced})'
                     )
-            final_trace = (out / 'stderr.log').read_text(encoding='utf-8', errors='replace')
+            final_trace = read_trace_text_raw(out / 'stderr.log')
             final_reported = web_content_pid(final_trace)
             if final_reported is not None:
                 final_remaining = monitor_deadline - time.monotonic()
@@ -673,7 +682,10 @@ try:
                 if exit_code is None:
                     exit_code = p.returncode
 
-            live_samples = [s for s in samples if s.get('processExists')]
+            live_samples = [
+                s for s in samples
+                if s.get('processExists') and s.get('identityBracketConfirmed') is True
+            ]
             final_verified = identity_verified and not pid_reused and (process_error is None or isinstance(process_error, SystemExit))
             # Compute final measurement verdict ONCE before writing JSON so zero live samples or
             # non-zero probe exits NEVER produce contradictory `monitorStatus: "ok"` (B8-14).
@@ -738,7 +750,7 @@ try:
         raise SystemExit(exit_code if exit_code > 0 else 1)
     if pid_reused or not identity_verified:
         raise SystemExit(f'Owned WebContent identity was not verified ({identity_failure_reason or "no live WebContent process observed"})')
-    if not any(s.get('processExists') for s in samples):
+    if not any(s.get('processExists') and s.get('identityBracketConfirmed') is True for s in samples):
         raise SystemExit('No live WebContent memory sample was captured during workload execution')
 finally:
     try:

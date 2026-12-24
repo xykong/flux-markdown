@@ -20,7 +20,16 @@ identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$source_app
 # Keep $source_app strictly read-only: quarantine removal happens ONLY on the private
 # staged copy after acquiring the installer lock (B8-11).
 mkdir -p "$app_dir"
+# B28-02: Normalize trailing slashes and redundant path components once after ensuring parent exists
+# so journaling uses a stable path while recovery accepts equivalent spellings after checking parent identity.
+app_dir=$(/usr/bin/perl -MFile::Spec -e '
+    my $d = $ARGV[0];
+    my $n = File::Spec->canonpath($d);
+    die "Invalid appdir\n" unless defined($n) && length($n);
+    print $n;
+' -- "$app_dir")
 target="$app_dir/FluxMarkdown.app"
+quarantine_journal_file="$app_dir/.flux-install.quarantine.json"
 editor_state=""
 
 defaults_bin="${FLUX_DEFAULTS_BIN:-/usr/bin/defaults}"
@@ -669,7 +678,7 @@ clear_ql_user_pending_commit() {
 reconcile_ql_user_pending_commit() {
     local cur_uid
     cur_uid=$(id -u)
-    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
+    /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -MCwd=abs_path -MFile::Basename=dirname,basename -e '
         my ($path, $cur_uid) = @ARGV;
         my $gen_id = sub {
             open(my $uf, "<:raw", "/dev/urandom") or die "urandom open failed: $!\n";
@@ -678,6 +687,19 @@ reconcile_ql_user_pending_commit() {
             close($uf);
             die "urandom read failed\n" unless defined($n) && $n == 16;
             return unpack("H*", $buf);
+        };
+        my $targets_equivalent = sub {
+            my ($a_str, $b_str) = @_;
+            return 1 if $a_str eq $b_str;
+            my $a_fs = Encode::encode("UTF-8", $a_str, Encode::FB_CROAK | Encode::LEAVE_SRC);
+            my $b_fs = Encode::encode("UTF-8", $b_str, Encode::FB_CROAK | Encode::LEAVE_SRC);
+            return 0 unless basename($a_fs) eq basename($b_fs);
+            my $ap = abs_path(dirname($a_fs));
+            my $bp = abs_path(dirname($b_fs));
+            return 0 unless defined($ap) && defined($bp) && $ap eq $bp;
+            my @ast = lstat($ap);
+            my @bst = lstat($bp);
+            return (@ast && @bst && "$ast[0]:$ast[1]" eq "$bst[0]:$bst[1]") ? 1 : 0;
         };
         exit 0 if !-e $path && !-l $path;
         die "Invalid Quick Look user commit state path $path\n" if -l $path || !-f $path;
@@ -711,16 +733,42 @@ reconcile_ql_user_pending_commit() {
         if (-l $pc_txn_file_fs || !-f $pc_txn_file_fs) {
             die "Pending commit destination journal $pc_txn_file_fs is missing or invalid; refusing to admit rollback until reconciled.\n";
         }
+        my @tf_st = lstat($pc_txn_file_fs);
+        die "Could not inspect pending commit journal $pc_txn_file_fs\n" unless @tf_st;
         open(my $tfh, "<:raw", $pc_txn_file_fs) or die "Could not read pending commit journal $pc_txn_file_fs: $!\n";
         my $traw = do { local $/; <$tfh> };
         close($tfh);
         my $trec = eval { JSON::PP->new->utf8->decode($traw) };
         die "Corrupt pending commit journal $pc_txn_file_fs\n" unless ref($trec) eq "HASH";
-        my $t_target = $trec->{target} // "";
-        my $t_phase = $trec->{phase} // "install";
-        my $t_tx = $trec->{tx_id} // "";
+        # B28-01 & B28-02: Require explicit phase and matching tx_id, target (or canonical
+        # equivalent parent+basename), owner/uid, base commit sequence, and base commit epoch
+        # before clearing or advancing pending_commit; preserve pending_commit on any contradiction!
+        my $t_target = $trec->{target};
+        die "Pending commit journal $pc_txn_file_fs target mismatch\n"
+            unless defined($t_target) && !ref($t_target) && length($t_target) > 0 && $targets_equivalent->($t_target, $pc_target);
+        my $t_phase = $trec->{phase};
+        die "Missing or invalid phase in pending commit journal $pc_txn_file_fs\n"
+            unless defined($t_phase) && !ref($t_phase) && ($t_phase eq "committed" || $t_phase eq "install" || $t_phase eq "rollback");
+        my $t_tx = $trec->{tx_id};
+        die "Missing or mismatched tx_id in pending commit journal $pc_txn_file_fs\n"
+            unless defined($t_tx) && !ref($t_tx) && length($t_tx) > 0 && $t_tx eq $pc_tx;
+        my $t_uid_raw = exists($trec->{user_uid}) ? $trec->{user_uid} : (exists($trec->{uid}) ? $trec->{uid} : undef);
+        if (defined($t_uid_raw)) {
+            die "Malformed owner uid in pending commit journal $pc_txn_file_fs\n"
+                if ref($t_uid_raw) || "$t_uid_raw" !~ /\A\d+\z/;
+            die "Owner uid mismatch in pending commit journal $pc_txn_file_fs\n"
+                if "$t_uid_raw" ne "$cur_uid" || (defined($pc_uid) && !ref($pc_uid) && length($pc_uid) > 0 && "$t_uid_raw" ne "$pc_uid");
+        } elsif ("$tf_st[4]" ne "$cur_uid") {
+            die "Pending commit journal $pc_txn_file_fs disk owner uid=$tf_st[4] != $cur_uid\n";
+        }
+        my $t_bseq = $trec->{ql_base_commit_seq};
+        die "Missing or mismatched ql_base_commit_seq in pending commit journal $pc_txn_file_fs\n"
+            unless defined($t_bseq) && !ref($t_bseq) && "$t_bseq" =~ /\A\d+\z/ && int($t_bseq) == int($pc_bseq);
         my $t_bepoch = defined($trec->{ql_base_commit_epoch}) && !ref($trec->{ql_base_commit_epoch}) ? $trec->{ql_base_commit_epoch} : "";
-        die "Pending commit journal $pc_txn_file_fs target mismatch\n" unless $t_target eq $pc_target;
+        if ($pc_bepoch ne "") {
+            die "Missing or mismatched ql_base_commit_epoch in pending commit journal $pc_txn_file_fs\n"
+                unless $t_bepoch ne "" && $t_bepoch eq $pc_bepoch;
+        }
         my $live_epoch = defined($obj->{epoch}) && !ref($obj->{epoch}) ? $obj->{epoch} : "";
         my $next_seq = int($seq);
         my $next_target = defined($obj->{last_target}) && !ref($obj->{last_target}) ? $obj->{last_target} : "";
@@ -733,7 +781,7 @@ reconcile_ql_user_pending_commit() {
         if ($live_epoch ne "" && $t_bepoch ne "" && $t_bepoch ne $live_epoch) {
             $epoch_matches = 0;
         }
-        if ($t_phase eq "committed" && ($t_tx eq "" || $t_tx eq $pc_tx)) {
+        if ($t_phase eq "committed") {
             if (!$epoch_matches) {
                 warn "Cleared cross-epoch pending Quick Look commit ($pc_tx) for $pc_target_bytes without advancing live epoch $live_epoch.\n";
             } elsif ($next_seq < int($pc_bseq)) {
@@ -993,6 +1041,37 @@ remove_verified_bundle_quarantined() {
     local qdir_id=""
     qdir_id=$(/usr/bin/stat -f '%d:%i' "$qdir" 2>/dev/null || true)
     local q_target="$qdir/$base_name"
+    local cur_uid_q
+    cur_uid_q=$(id -u)
+    local parent_real_id=""
+    parent_real_id=$(/usr/bin/stat -f '%d:%i' "$parent_dir" 2>/dev/null || true)
+    # B28-03: Persist quarantine directory, its identity, and the moved bundle identity BEFORE
+    # moving the bundle so an interruption after the rename resumes verified removal cleanly!
+    if ! /usr/bin/perl -MEncode -MJSON::PP -MIO::Handle -e '
+        my ($jpath, $qdir_raw, $qid, $tname_raw, $bid, $pdir_raw, $pid, $uid) = @ARGV;
+        my $dec = sub { Encode::decode("UTF-8", $_[0], Encode::FB_CROAK | Encode::LEAVE_SRC) };
+        my $payload = {
+            schema_version => 1,
+            quarantine_dir => $dec->($qdir_raw),
+            quarantine_dir_id => $qid,
+            target_name => $dec->($tname_raw),
+            expected_bundle_id => $bid,
+            parent_dir => $dec->($pdir_raw),
+            parent_dir_id => $pid,
+            user_uid => "$uid",
+        };
+        my $json = JSON::PP->new->utf8->canonical->encode($payload);
+        my $tmp = "$jpath.tmp.$$";
+        open(my $fh, ">:raw", $tmp) or exit 1;
+        print $fh "$json\n" or exit 1;
+        $fh->flush() and defined($fh->sync()) or exit 1;
+        close($fh) or exit 1;
+        rename($tmp, $jpath) or do { unlink($tmp); exit 1; };
+    ' -- "$quarantine_journal_file" "$qdir" "$qdir_id" "$base_name" "$expected_id" "$parent_dir" "$parent_real_id" "$cur_uid_q"; then
+        rmdir "$qdir" 2>/dev/null || true
+        printf 'Failed to persist quarantine cleanup record for %s; preserving untouched.\n' "$bundle_path" >&2
+        return 3
+    fi
     local move_rc=0
     /usr/bin/osascript -l JavaScript - "$bundle_path" "$q_target" "$expected_id" "$qdir" "$qdir_id" <<'JXA_QUARANTINE_MOVE' >/dev/null 2>&1 || move_rc=$?
 ObjC.import('Foundation');
@@ -1016,9 +1095,14 @@ function run(argv) {
 }
 JXA_QUARANTINE_MOVE
     if [ "$move_rc" -ne 0 ]; then
-        rmdir "$qdir" 2>/dev/null || true
+        if [ "$move_rc" -eq 1 ] || [ "$move_rc" -eq 2 ]; then
+            rmdir "$qdir" 2>/dev/null && rm -f "$quarantine_journal_file" 2>/dev/null || true
+        fi
         printf 'Refusing removal of %s: quarantined move identity verification failed (rc=%s, expected %s); preserving untouched.\n' "$bundle_path" "$move_rc" "$expected_id" >&2
         return 2
+    fi
+    if [ "${FLUX_TEST_KILL_AFTER_QUARANTINE_MOVE:-0}" = "1" ]; then
+        kill -9 $$
     fi
     # Final post-move check (symlink + owner + dev:ino) immediately before deletion!
     local post_ok=0
@@ -1036,7 +1120,7 @@ ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) { $.renameatx_np(-2, argv[0], -2, argv[1], 4); }
 JXA_QUARANTINE_UNDO
-        rmdir "$qdir" 2>/dev/null || true
+        rmdir "$qdir" 2>/dev/null && rm -f "$quarantine_journal_file" 2>/dev/null || true
         printf 'Refusing removal of %s: post-quarantine verification failed; preserving untouched.\n' "$bundle_path" >&2
         return 2
     fi
@@ -1047,11 +1131,94 @@ ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) { $.renameatx_np(-2, argv[0], -2, argv[1], 4); }
 JXA_QUARANTINE_RESTORE
-        rmdir "$qdir" 2>/dev/null || true
+        rmdir "$qdir" 2>/dev/null && rm -f "$quarantine_journal_file" 2>/dev/null || true
         return 3
     fi
-    rmdir "$qdir" 2>/dev/null || rm -rf "$qdir" 2>/dev/null || true
-    return 0
+    # B28-03: Only rmdir the verified empty quarantine container (NEVER rm -rf $qdir!); retain
+    # cleanup record if unexpected contents prevent rmdir.
+    if rmdir "$qdir" 2>/dev/null; then
+        rm -f "$quarantine_journal_file" 2>/dev/null || true
+        return 0
+    fi
+    printf 'Quarantine directory %s was not empty after removing verified bundle; retaining %s.\n' "$qdir" "$quarantine_journal_file" >&2
+    return 2
+}
+
+# B28-03: Resume any interrupted quarantined bundle removal recorded in $quarantine_journal_file
+# BEFORE transaction/staging cleanup so a crash after quarantine rename never orphans the bundle!
+reconcile_pending_quarantine_cleanup() {
+    if [ ! -e "$quarantine_journal_file" ] && [ ! -L "$quarantine_journal_file" ]; then
+        return 0
+    fi
+    if [ -L "$quarantine_journal_file" ] || [ ! -f "$quarantine_journal_file" ]; then
+        printf 'Invalid quarantine cleanup journal %s; resolve manually.\n' "$quarantine_journal_file" >&2
+        return 1
+    fi
+    local cur_uid_q
+    cur_uid_q=$(id -u)
+    /usr/bin/perl -MEncode -MJSON::PP -MCwd=abs_path -MFile::Basename=dirname,basename -MFile::Path=remove_tree -e '
+        my ($jpath, $app_dir_raw, $cur_uid) = @ARGV;
+        open(my $fh, "<:raw", $jpath) or die "Could not read quarantine journal $jpath: $!\n";
+        my $raw = do { local $/; <$fh> };
+        close($fh);
+        my $rec = eval { JSON::PP->new->utf8->decode($raw) };
+        die "Corrupt quarantine journal $jpath\n" unless ref($rec) eq "HASH";
+        for my $k (qw(quarantine_dir quarantine_dir_id target_name expected_bundle_id parent_dir user_uid)) {
+            die "Malformed quarantine journal $jpath (missing $k)\n"
+                unless defined($rec->{$k}) && !ref($rec->{$k}) && length($rec->{$k}) > 0;
+        }
+        die "Quarantine journal $jpath belongs to uid=$rec->{user_uid} (current uid=$cur_uid)\n"
+            unless "$rec->{user_uid}" eq "$cur_uid";
+        my $qdir = Encode::encode("UTF-8", $rec->{quarantine_dir}, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        my $qid = $rec->{quarantine_dir_id};
+        my $tname = Encode::encode("UTF-8", $rec->{target_name}, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        my $bid = $rec->{expected_bundle_id};
+        my $pdir = Encode::encode("UTF-8", $rec->{parent_dir}, Encode::FB_CROAK | Encode::LEAVE_SRC);
+        my $pid = defined($rec->{parent_dir_id}) && !ref($rec->{parent_dir_id}) ? $rec->{parent_dir_id} : "";
+        die "Invalid target_name in quarantine journal $jpath\n" if $tname eq "." || $tname eq ".." || $tname =~ m{/};
+        die "Invalid quarantine directory basename in $jpath\n" unless basename($qdir) =~ /^\.flux-quarantine\./;
+        if (!-e $qdir && !-l $qdir) {
+            unlink($jpath) or die "Could not retire settled quarantine journal $jpath: $!\n";
+            exit 0;
+        }
+        my @qst = lstat($qdir);
+        die "Quarantine path $qdir is not a verified owned directory; retaining $jpath untouched.\n"
+            unless @qst && !-l $qdir && -d _ && $qst[4] == $< && "$qst[0]:$qst[1]" eq $qid;
+        my $qp_real = abs_path(dirname($qdir)) // "";
+        my $p_real = abs_path($pdir) // "";
+        my $app_real = abs_path($app_dir_raw) // "";
+        die "Quarantine parent mismatch for $qdir; retaining $jpath untouched.\n"
+            unless $qp_real ne "" && $qp_real eq $p_real && ($qp_real eq $app_real || index($qp_real, "$app_real/") == 0);
+        if ($pid ne "") {
+            my @pst = lstat($qp_real);
+            die "Quarantine parent identity mismatch for $qdir; retaining $jpath untouched.\n"
+                unless @pst && "$pst[0]:$pst[1]" eq $pid;
+        }
+        opendir(my $dh, $qdir) or die "Could not list quarantine directory $qdir: $!\n";
+        my @entries = grep { $_ ne "." && $_ ne ".." } readdir($dh);
+        closedir($dh);
+        for my $name (@entries) {
+            if ($name ne $tname) {
+                die "Unexpected foreign entry \"$name\" inside quarantine directory $qdir; retaining $qdir and $jpath untouched.\n";
+            }
+            my $full = "$qdir/$name";
+            my @est = lstat($full);
+            die "Quarantined bundle $full identity mismatch (expected $bid); retaining $qdir and $jpath untouched.\n"
+                unless @est && !-l $full && -d _ && "$est[0]:$est[1]" eq $bid;
+        }
+        if (@entries) {
+            my $full = "$qdir/$tname";
+            my $rm_err;
+            remove_tree($full, { error => \$rm_err });
+            if ((ref($rm_err) eq "ARRAY" && @$rm_err) || -e $full || -l $full) {
+                die "Failed to remove verified quarantined bundle $full; retaining $jpath.\n";
+            }
+        }
+        rmdir($qdir) or die "Could not remove empty quarantine directory $qdir ($!); retaining $jpath.\n";
+        unlink($jpath) or die "Could not retire quarantine journal $jpath ($!).\n";
+        warn "Resumed and completed verified quarantined bundle removal for $qdir.\n";
+        exit 0;
+    ' -- "$quarantine_journal_file" "$app_dir" "$cur_uid_q"
 }
 
 # B22-01 & B22-11: Single ownership/identity/contents-verified staging directory cleanup helper
@@ -1158,8 +1325,10 @@ cleanup_verified_vendor_stage_dir() {
                     exit 2;
                 }
             } elsif ($known{$name}) {
-                if (-l $full) {
-                    warn "Unexpected symlink entry \"$name\" in $sdir; retaining $sdir untouched.\n";
+                # B28-04: Require a regular file (never a directory, symlink, or special object)
+                # for every non-bundle scratch entry before recursive stage cleanup!
+                if (!@est || -l $full || !-f _) {
+                    warn "Unexpected non-regular-file scratch entry \"$name\" in $sdir; retaining $sdir untouched.\n";
                     exit 2;
                 }
             } else {
@@ -1876,9 +2045,23 @@ JXA_TXN
         printf 'Corrupt interrupted-install transaction record %s; inspect and recover manually.\n' "$txn_file" >&2
         return 1
     fi
+    # B28-02: Accept equivalent target spellings (e.g. trailing slash or parent alias) ONLY after
+    # verifying identical canonical parent directory dev:ino and identical bundle basename!
     if [ "$rec_target" != "$target" ]; then
-        printf 'Interrupted-install transaction target mismatch (%s != %s); inspect manually.\n' "$rec_target" "$target" >&2
-        return 1
+        if ! /usr/bin/perl -MCwd=abs_path -MFile::Basename=dirname,basename -e '
+            my ($a, $b) = @ARGV;
+            exit 1 unless basename($a) eq basename($b);
+            my $ap = abs_path(dirname($a));
+            my $bp = abs_path(dirname($b));
+            exit 1 unless defined($ap) && defined($bp) && $ap eq $bp;
+            my @ast = lstat($ap);
+            my @bst = lstat($bp);
+            exit 1 unless @ast && @bst && "$ast[0]:$ast[1]" eq "$bst[0]:$bst[1]";
+            exit 0;
+        ' -- "$rec_target" "$target"; then
+            printf 'Interrupted-install transaction target mismatch (%s != %s); inspect manually.\n' "$rec_target" "$target" >&2
+            return 1
+        fi
     fi
 
     _cleanup_verified_vendor_stage_dir() {
@@ -3822,8 +4005,10 @@ trap 'on_signal 15' TERM
 trap cleanup EXIT
 
 acquire_lock
-# B23-03: Reconcile ANY user-wide pending_commit from ANY destination BEFORE admitting rollback!
+# B23-03 & B28-03: Reconcile ANY user-wide pending_commit and pending quarantine cleanup BEFORE
+# reconciling interrupted install transactions or admitting rollback!
 reconcile_ql_user_pending_commit
+reconcile_pending_quarantine_cleanup
 reconcile_interrupted_install_txn
 # B23-07: Initialize/read durable per-user commit state (seq + epoch) AFTER reconciling prior journals!
 IFS=$'\t' read -r ql_base_commit_seq ql_base_commit_epoch < <(ensure_ql_user_commit_state_initialized)

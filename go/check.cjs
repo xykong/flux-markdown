@@ -59,7 +59,10 @@ function decodeHtmlAttributeEntities(raw) {
       if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return '\ufffd';
       return String.fromCodePoint(cp);
     }
-    const mapped = NAMED_HTML_ENTITIES[named.toLowerCase()];
+    // B28-28: HTML named character references are strictly case-sensitive (`&period;` != `&PERIOD;`).
+    const mapped = Object.prototype.hasOwnProperty.call(NAMED_HTML_ENTITIES, named)
+      ? NAMED_HTML_ENTITIES[named]
+      : undefined;
     return mapped !== undefined ? mapped : full;
   });
 }
@@ -269,11 +272,43 @@ function extractActiveLocalScripts(htmlPath) {
     if (!rawSrc) {
       throw new Error(`Empty script src in ${htmlPath}`);
     }
-    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(rawSrc)) {
+    if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(rawSrc) || rawSrc.includes('\\')) {
       throw new Error(`External or scheme-qualified script src is not allowed in ${htmlPath}: ${rawSrc}`);
     }
-    const cleanRel = rawSrc.split('#', 1)[0].split('?', 1)[0];
-    const fullPath = path.resolve(dir, cleanRel);
+    // B28-27: Resolve against a static page URL first so directory URLs (`redirect.js/`,
+    // `redirect.js/.`, `redirect.js/..`) are rejected before mapping to local files!
+    const rawPathOnly = rawSrc.split('#', 1)[0].split('?', 1)[0];
+    if (!rawPathOnly || rawPathOnly.endsWith('/') || /(?:^|\/)\.\.?$/.test(rawPathOnly)) {
+      throw new Error(`Directory or non-file script src is not allowed in ${htmlPath}: ${rawSrc}`);
+    }
+    const baseUrl = new URL('https://redirect.local/');
+    let resolvedUrl;
+    try {
+      resolvedUrl = new URL(rawSrc, baseUrl);
+    } catch {
+      throw new Error(`Malformed script src URL in ${htmlPath}: ${rawSrc}`);
+    }
+    if (resolvedUrl.origin !== baseUrl.origin) {
+      throw new Error(`External or origin-changing script src is not allowed in ${htmlPath}: ${rawSrc}`);
+    }
+    if (!resolvedUrl.pathname || resolvedUrl.pathname.endsWith('/')) {
+      throw new Error(`Directory script src URL is not allowed in ${htmlPath}: ${rawSrc}`);
+    }
+    const relSegments = resolvedUrl.pathname.slice(1).split('/');
+    const decodedSegments = [];
+    for (const seg of relSegments) {
+      let dec;
+      try {
+        dec = decodeURIComponent(seg);
+      } catch {
+        throw new Error(`Malformed percent-encoding in script src in ${htmlPath}: ${rawSrc}`);
+      }
+      if (!dec || dec === '.' || dec === '..' || dec.includes('/') || dec.includes('\\') || dec.includes('\0')) {
+        throw new Error(`Invalid path segment in script src in ${htmlPath}: ${rawSrc}`);
+      }
+      decodedSegments.push(dec);
+    }
+    const fullPath = path.resolve(dir, ...decodedSegments);
     const relFromDir = path.relative(dir, fullPath);
     if (!relFromDir || relFromDir.startsWith('..') || path.isAbsolute(relFromDir)) {
       throw new Error(`Script src escapes redirect directory in ${htmlPath}: ${rawSrc}`);

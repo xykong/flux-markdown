@@ -1,5 +1,7 @@
+import tempfile
 import unittest
-from process_identity import format_js_diagnostic, normalize_lstart, split_physical_lines, web_content_pid
+from pathlib import Path
+from process_identity import extract_memphase_records, format_js_diagnostic, normalize_lstart, read_trace_text_raw, split_physical_lines, web_content_pid
 from diagnostic_summary import leak_summary
 
 class ProcessIdentityTests(unittest.TestCase):
@@ -37,6 +39,30 @@ class ProcessIdentityTests(unittest.TestCase):
         )
         self.assertEqual(normalize_lstart('Tue Dec 22 10:00:00 2026'), 'Tue Dec 22 10:00:00 2026')
         self.assertNotEqual(normalize_lstart('Tue Dec  1 10:00:00 2026'), normalize_lstart('Tue Dec  1 10:00:01 2026'))
+
+    def test_b28_55_raw_trace_reader_preserves_cr_and_defers_split_crlf(self):
+        with tempfile.TemporaryDirectory(prefix='flux-b28-55-') as d:
+            p = Path(d) / 'stderr.log'
+            # 1. Bare CR separators between progress text, PID, and MEMPHASE MUST NEVER split into lines!
+            p.write_bytes(b'progress\rPROBE_WEB_CONTENT_PID 81\rMEMPHASE cleared-0 {"cleared":true,"math":0,"stages":0,"heading":"Cleared"}\r')
+            raw1 = read_trace_text_raw(p)
+            self.assertIsNone(web_content_pid(raw1, allow_partial_trailing=True))
+            self.assertIsNone(web_content_pid(raw1, allow_partial_trailing=False))
+            self.assertEqual(extract_memphase_records(raw1, allow_partial_trailing=True), [])
+            self.assertEqual(extract_memphase_records(raw1, allow_partial_trailing=False), [])
+
+            # 2. CRLF split right after CR waits for LF while sampling!
+            p.write_bytes(b'PROBE_WEB_CONTENT_PID 81\r')
+            raw2 = read_trace_text_raw(p)
+            self.assertIsNone(web_content_pid(raw2, allow_partial_trailing=True))
+
+            # 3. Completed CRLF and LF lines parse cleanly!
+            p.write_bytes(b'PROBE_WEB_CONTENT_PID 81\r\nJS: MEMPHASE cleared-0 {"cleared":true,"math":0,"stages":0,"heading":"Cleared"}\n')
+            raw3 = read_trace_text_raw(p)
+            self.assertEqual(web_content_pid(raw3, allow_partial_trailing=True), 81)
+            recs = extract_memphase_records(raw3, allow_partial_trailing=True)
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0][0], 'cleared-0')
 
 class LeakSummaryTests(unittest.TestCase):
     def test_zero_one_and_multiple_leaks(self):

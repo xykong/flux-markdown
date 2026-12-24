@@ -258,10 +258,22 @@ jobs:
               repo: context.repo.repo,
               per_page: 100
             });
-            const validLabelNames = new Set(allRepoLabels.map(l => l.name));
+            const repoLabelByLower = new Map();
+            for (const l of allRepoLabels) {
+              if (l && typeof l.name === 'string' && l.name) {
+                const lower = l.name.toLowerCase();
+                if (!repoLabelByLower.has(lower)) repoLabelByLower.set(lower, l.name);
+              }
+            }
+            const ALLOWED_TYPES_LOWER = new Set([...ALLOWED_TYPES].map(l => l.toLowerCase()));
+            const FORBIDDEN_LIFECYCLE_LOWER = new Set([...FORBIDDEN_LIFECYCLE].map(l => l.toLowerCase()));
+            const eventLabelNames = (context.payload.issue?.labels || [])
+              .map(l => (typeof l === 'string' ? l : l?.name))
+              .filter(name => typeof name === 'string' && name.length > 0);
+            const eventLabelsLower = new Set(eventLabelNames.map(l => l.toLowerCase()));
 
             // Re-read the CURRENT live issue immediately before applying labels so an intervening
-            // edit or manual label change cannot be clobbered by a stale classification.
+            // edit or manual label change cannot be clobbered by a stale classification (B28-25).
             const { data: liveIssue } = await github.rest.issues.get({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -274,8 +286,14 @@ jobs:
               console.log('Issue title/body changed after this event snapshot; skipping superseded classification.');
               return;
             }
-            const currentLabels = (liveIssue.labels || []).map(l => (typeof l === 'string' ? l : l.name));
-            const hasExistingType = currentLabels.some(l => ALLOWED_TYPES.has(l));
+            const currentLabels = (liveIssue.labels || [])
+              .map(l => (typeof l === 'string' ? l : l?.name))
+              .filter(name => typeof name === 'string' && name.length > 0);
+            const currentLabelsLower = new Set(currentLabels.map(l => l.toLowerCase()));
+            const removedLabelsLower = new Set(
+              [...eventLabelsLower].filter(lower => !currentLabelsLower.has(lower))
+            );
+            const hasExistingType = [...currentLabelsLower].some(lower => ALLOWED_TYPES_LOWER.has(lower));
 
             const candidates = [];
             if (!hasExistingType && typeof classification.type === 'string' && ALLOWED_TYPES.has(classification.type)) {
@@ -292,9 +310,19 @@ jobs:
               }
             }
 
-            const newLabels = [...new Set(candidates)].filter(l =>
-              !FORBIDDEN_LIFECYCLE.has(l) && validLabelNames.has(l) && !currentLabels.includes(l)
-            );
+            const seenLower = new Set();
+            const newLabels = [];
+            for (const cand of candidates) {
+              const lower = cand.toLowerCase();
+              if (seenLower.has(lower)) continue;
+              seenLower.add(lower);
+              if (FORBIDDEN_LIFECYCLE_LOWER.has(lower)) continue;
+              if (currentLabelsLower.has(lower)) continue;
+              if (removedLabelsLower.has(lower)) continue;
+              const repoSpelling = repoLabelByLower.get(lower);
+              if (!repoSpelling) continue;
+              newLabels.push(repoSpelling);
+            }
 
             if (newLabels.length === 0) {
               console.log('No new labels to add.');

@@ -309,10 +309,11 @@ APPCAST_PATH="$SERVE_DIR/appcast.xml"
 SERVER_INFO="$WORK_DIR/server.json"
 SERVER_PID_FILE="$WORK_DIR/server.pid"
 HANDOFF_FILE="$WORK_DIR/server-handoff.ready"
+HANDOFF_ACK_FILE="$WORK_DIR/server-handoff.ack"
 
 python3 -c '
 import functools, http.server, json, math, os, pathlib, socketserver, subprocess, sys, threading, time
-serve_dir, info_path, pid_path, parent_pid_str, handoff_path, ps_bin = sys.argv[1:7]
+serve_dir, info_path, pid_path, parent_pid_str, handoff_path, handoff_ack_path, ps_bin = sys.argv[1:8]
 parent_pid = int(parent_pid_str)
 try:
     req_timeout = float(os.environ.get("FLUX_LOCAL_UPDATE_REQ_TIMEOUT", "10.0"))
@@ -340,10 +341,18 @@ class QuietServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
     block_on_close = False
 
 with QuietServer(("127.0.0.1", 0), handler) as httpd:
-    # B15-27 & B22-48: Start parent watcher BEFORE any blocking setup or ps query, bound each
-    # request socket with a finite timeout on daemon worker threads, and cap pre-handoff shutdown
-    # with an independent monotonic deadline so a stalled partial request can NEVER strand the server!
+    # B15-27, B22-48 & B28-07: Start parent watcher BEFORE any blocking setup or ps query, bound
+    # each request socket with a finite timeout on daemon worker threads, recheck handoff_path AFTER
+    # observing parent death, and write an atomic ack file once handoff is observed so parent never
+    # exits into a race where the watcher mistakes normal handoff completion for parent loss!
     serving = threading.Event()
+    def _ack_handoff():
+        try:
+            tmp_ack = handoff_ack_path + ".tmp"
+            pathlib.Path(tmp_ack).write_text("ok\n", encoding="utf-8")
+            os.replace(tmp_ack, handoff_ack_path)
+        except OSError:
+            pass
     def watch_parent():
         while not os.path.exists(handoff_path):
             alive = (os.getppid() == parent_pid)
@@ -353,6 +362,11 @@ with QuietServer(("127.0.0.1", 0), handler) as httpd:
                 except OSError:
                     alive = False
             if not alive:
+                # B28-07: Recheck handoff_path AFTER observing parent death in case parent created
+                # handoff_path and exited in the window between the loop check and kill(parent, 0)!
+                if os.path.exists(handoff_path):
+                    _ack_handoff()
+                    return
                 if serving.is_set():
                     sd_thread = threading.Thread(target=httpd.shutdown, daemon=True)
                     sd_thread.start()
@@ -366,7 +380,8 @@ with QuietServer(("127.0.0.1", 0), handler) as httpd:
                 else:
                     os._exit(0)
                 return
-            time.sleep(0.1)
+            time.sleep(0.05)
+        _ack_handoff()
     threading.Thread(target=watch_parent, daemon=True).start()
     port = httpd.server_address[1]
     pid = os.getpid()
@@ -383,7 +398,7 @@ with QuietServer(("127.0.0.1", 0), handler) as httpd:
     os.replace(tmp_info, info_path)
     serving.set()
     httpd.serve_forever()
-' "$SERVE_DIR" "$SERVER_INFO" "$SERVER_PID_FILE" "$$" "$HANDOFF_FILE" "$LOCAL_PS_BIN" >/dev/null 2>&1 &
+' "$SERVE_DIR" "$SERVER_INFO" "$SERVER_PID_FILE" "$$" "$HANDOFF_FILE" "$HANDOFF_ACK_FILE" "$LOCAL_PS_BIN" >/dev/null 2>&1 &
 HTTP_PID=$!
 # Capture child identity with ONE bounded monotonic budget BEFORE waiting for server.json (B8-25, B15-27).
 HTTP_LSTART=$(pid_lstart_retry "$HTTP_PID" 800)
@@ -828,6 +843,23 @@ PY_PRE_HANDOFF
         exit 1
     fi
     : > "$HANDOFF_FILE"
+    # B28-07: Wait boundedly for the server watcher to acknowledge handoff BEFORE reporting success
+    # and exiting so the server can never misclassify normal parent exit as abandonment!
+    HANDOFF_ACK_OK=0
+    for _ in $(seq 1 40); do
+        if [ -f "$HANDOFF_ACK_FILE" ]; then
+            HANDOFF_ACK_OK=1
+            break
+        fi
+        if ! kill -0 "$HTTP_PID" 2>/dev/null; then
+            break
+        fi
+        sleep 0.05
+    done
+    if [ "$HANDOFF_ACK_OK" -ne 1 ] || ! kill -0 "$HTTP_PID" 2>/dev/null; then
+        echo "❌ Loopback HTTP server did not confirm handoff or exited before completion." >&2
+        exit 1
+    fi
 fi
 
 SUCCESS=1

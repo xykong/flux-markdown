@@ -91,10 +91,13 @@ if [ -n "$EXPECTED_SHA256" ] && ! [[ "$EXPECTED_SHA256" =~ ^[0-9a-f]{64}$ ]]; th
 fi
 
 # Resolve package asset and bundle names across the v1.13.156 brand rename boundary.
+# B28-08: Validate --asset-name and --bundle-name strictly as single filenames (no `/`, `\`, `.`,
+# `..`, or NUL/control characters) and percent-encode the asset segment ONCE in the download URL
+# while keeping the literal filename locally!
 RESOLVED_META=$(python3 - "$OLD_VERSION" "$ASSET_NAME_OVERRIDE" "$BUNDLE_NAME_OVERRIDE" <<'PY'
 from __future__ import annotations
 
-import shlex, sys
+import shlex, sys, urllib.parse
 
 ver_str, asset_override, bundle_override = sys.argv[1:4]
 parts = tuple(int(p) for p in ver_str.split('.'))
@@ -107,9 +110,23 @@ else:
     default_asset = "FluxMarkdown.dmg"
     default_bundle = "FluxMarkdown.app"
 
-asset = asset_override or default_asset
-bundle = bundle_override or default_bundle
-url = f"https://github.com/xykong/flux-markdown/releases/download/v{ver_str}/{asset}"
+def _validate_single_filename(name: str, flag: str) -> str:
+    if (
+        not name
+        or name in (".", "..")
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+    ):
+        sys.stderr.write(f"❌ Invalid {flag} {name!r}: expected a single filename without path separators or control characters.\n")
+        raise SystemExit(2)
+    return name
+
+asset = _validate_single_filename(asset_override or default_asset, "--asset-name")
+bundle = _validate_single_filename(bundle_override or default_bundle, "--bundle-name")
+encoded_asset = urllib.parse.quote(asset, safe='')
+url = f"https://github.com/xykong/flux-markdown/releases/download/v{ver_str}/{encoded_asset}"
 print(f"ASSET_NAME={shlex.quote(asset)}")
 print(f"BUNDLE_NAME={shlex.quote(bundle)}")
 print(f"OLD_DMG_URL={shlex.quote(url)}")

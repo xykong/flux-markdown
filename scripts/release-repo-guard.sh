@@ -383,9 +383,12 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
                 if not ents and not img_explicit_conflict:
                     saw_uninterpretable = True
                 matched_usable_entity = False
+                image_has_usable_entity = False
                 for ent in ents:
-                    ent_mp = ent.get("mount-point")
+                    ent_mp = str(ent.get("mount-point") or "").strip()
                     ent_dev = str(ent.get("dev-entry") or "").strip()
+                    if ent_dev or ent_mp:
+                        image_has_usable_entity = True
                     if mp_raw and ent_mp and (ent_mp == mp_raw or os.path.realpath(ent_mp) == mp_real):
                         # B19-04 & B23-15: Never classify a mountpoint owned by a conflicting or
                         # missing backing image (when img_real was required) as unambiguously ours!
@@ -415,6 +418,10 @@ if info_rc == 0 and info_text.strip().startswith("<?xml"):
                     # cannot prove detachment — classify as unknown and retain snapshot!
                     print("unknown")
                     raise SystemExit(0)
+                # B28-13: An image with system-entities dicts lacking BOTH dev-entry and mount-point
+                # (e.g. `[{}]`) AND lacking an explicit conflicting image-path cannot prove detachment!
+                if not image_has_usable_entity and not img_explicit_conflict:
+                    saw_uninterpretable = True
     except Exception:
         plist_valid = False
 

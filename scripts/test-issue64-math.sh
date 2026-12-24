@@ -168,7 +168,11 @@ payload_text=json.dumps(payload,sort_keys=True)
     'verifiedAttachments':{k:hashlib.sha256(v).hexdigest() for k,v in sorted(verified_bytes.items())},
 },sort_keys=True,indent=2)+'\n',encoding='utf-8')
 PY
-npm run --prefix web-renderer build > "$ISSUE64_RUN/build.log" 2>&1
+# B28-52: Supervise renderer build and Jest under bounded stage budgets with descendant cleanup
+# and incomplete-stage evidence rather than running raw unsupervised npm commands!
+run_supervised_stage "renderer-build" "${ISSUE64_BUILD_TIMEOUT:-300}" \
+    "$ISSUE64_RUN/build.log" "$ISSUE64_RUN/build.log" "$ISSUE64_RUN" \
+    -- "${FLUX_NPM_BIN:-npm}" run --prefix web-renderer build
 # B15-30 & B27-31: Reject any symlink or non-regular entry in web-renderer/dist via lstat BEFORE
 # freezing, copy with symlinks=True (zero following), record entry types + digests in frozen-dist-pin,
 # and verify source inventory == frozen copy inventory!
@@ -221,7 +225,9 @@ pin = {
 }
 Path(pin_path).write_text(json.dumps(pin, sort_keys=True, indent=2) + '\n', encoding='utf-8')
 PY_FREEZE_DIST
-npm test --prefix web-renderer -- --runInBand --silent > "$ISSUE64_RUN/jest.log" 2>&1
+run_supervised_stage "renderer-jest" "${ISSUE64_JEST_TIMEOUT:-300}" \
+    "$ISSUE64_RUN/jest.log" "$ISSUE64_RUN/jest.log" "$ISSUE64_RUN" \
+    -- "${FLUX_NPM_BIN:-npm}" test --prefix web-renderer -- --runInBand --silent
 python3 - "$ISSUE64_RUN/start-pin.json" <<'PY_VERIFY_RENDERER_INPUTS'
 from pathlib import Path
 import hashlib, json, sys

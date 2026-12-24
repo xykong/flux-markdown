@@ -270,10 +270,57 @@ INITIAL_INSPECTOR_SHA=$(/usr/bin/shasum -a 256 "$FROZEN_INSPECTOR" | /usr/bin/aw
 # Freeze a private per-run copy of BOTH the candidate bundle AND the Markdown fixture/resources
 # BEFORE signature checks and all three PDF export runs so a concurrent working-tree edit can
 # never cause valid.pdf, recovery.pdf, and fixtureSha256 to describe different Markdown bytes (B9-31, B13-35).
+# B28-46: Also freeze BOTH explicit FLUX_CANDIDATE_PROVENANCE_JSON and adjacent `.provenance.json`
+# presence, canonical identities, and exact bytes alongside the candidate before any export runs!
 /usr/bin/ditto "$ISSUE64_APP" "$FROZEN_APP"
-if [ -f "${ISSUE64_APP}.provenance.json" ]; then
-    cp "${ISSUE64_APP}.provenance.json" "${FROZEN_APP}.provenance.json"
-fi
+FROZEN_PROVENANCE_DIR="$SNAPSHOT_DIR/provenance"
+FROZEN_PROVENANCE_META="$SNAPSHOT_DIR/frozen-provenance.json"
+mkdir -p "$FROZEN_PROVENANCE_DIR"
+python3 - "$ISSUE64_APP" "${FLUX_CANDIDATE_PROVENANCE_JSON:-}" "$FROZEN_PROVENANCE_DIR" "$FROZEN_PROVENANCE_META" <<'PY_FREEZE_PROV'
+import hashlib, json, os, sys
+from pathlib import Path
+
+orig_app = Path(sys.argv[1])
+env_prov_raw = sys.argv[2].strip()
+out_dir = Path(sys.argv[3])
+meta_path = Path(sys.argv[4])
+
+entries = []
+seen_identities: set[tuple[int, int] | str] = set()
+raw_sources: list[tuple[str, Path]] = []
+if env_prov_raw:
+    raw_sources.append(('env', Path(env_prov_raw).resolve()))
+raw_sources.append(('adjacent', Path(str(orig_app) + '.provenance.json').resolve()))
+
+for idx, (source_kind, src_path) in enumerate(raw_sources):
+    exists = src_path.is_file()
+    if exists:
+        st = os.stat(src_path)
+        ident: tuple[int, int] | str = (st.st_dev, st.st_ino)
+    else:
+        ident = str(src_path)
+    if ident in seen_identities:
+        continue
+    seen_identities.add(ident)
+    frozen_copy = None
+    sha = None
+    if exists:
+        data = src_path.read_bytes()
+        sha = hashlib.sha256(data).hexdigest()
+        frozen_copy_p = out_dir / f'{idx}-{source_kind}.json'
+        frozen_copy_p.write_bytes(data)
+        frozen_copy = str(frozen_copy_p)
+    entries.append({
+        'source': source_kind,
+        'originalPath': str(src_path),
+        'originalName': src_path.name,
+        'presentAtFreeze': exists,
+        'frozenCopyPath': frozen_copy,
+        'sha256': sha,
+    })
+
+meta_path.write_text(json.dumps(entries, indent=2) + '\n', encoding='utf-8')
+PY_FREEZE_PROV
 FROZEN_FIXTURE_DIR="$SNAPSHOT_DIR/fixture"
 /usr/bin/ditto "$PROJECT_ROOT/docs/research/issue64" "$FROZEN_FIXTURE_DIR"
 FROZEN_FIXTURE="$FROZEN_FIXTURE_DIR/valid-original-syntax.md"
@@ -369,7 +416,29 @@ PY_CHK_INV
 
 codesign --verify --deep --strict "$FROZEN_APP" > "$ISSUE64_EXPORT/signature.log" 2>&1
 cmp web-renderer/dist/index.html "$FROZEN_RENDERER_ROOT/index.html"
-python3 "$FROZEN_ASSET_CLOSURE" --renderer-dir "$PROJECT_ROOT/web-renderer" "$FROZEN_RENDERER_ROOT" > "$ISSUE64_EXPORT/asset-closure.json"
+# B28-47: Write asset-closure.py output to a private frozen path inside SNAPSHOT_DIR, validate its
+# schema and SHA-256 up front, copy it into ISSUE64_EXPORT/asset-closure.json, and verify no
+# tampering occurred before embedding it into the final report!
+FROZEN_ASSET_CLOSURE_OUT="$SNAPSHOT_DIR/frozen-asset-closure.json"
+python3 "$FROZEN_ASSET_CLOSURE" --renderer-dir "$PROJECT_ROOT/web-renderer" "$FROZEN_RENDERER_ROOT" > "$FROZEN_ASSET_CLOSURE_OUT"
+FROZEN_ASSET_CLOSURE_SHA=$(python3 - "$FROZEN_ASSET_CLOSURE_OUT" <<'PY_CHK_AC'
+import hashlib, json, sys
+from pathlib import Path
+raw = Path(sys.argv[1]).read_bytes()
+parsed = json.loads(raw.decode('utf-8'))
+if (
+    not isinstance(parsed, dict)
+    or parsed.get('mode') != 'host'
+    or not isinstance(parsed.get('entryScript'), str)
+    or not isinstance(parsed.get('modules'), list)
+    or len(parsed['modules']) < 40
+    or not isinstance(parsed.get('licenses'), dict)
+):
+    raise SystemExit(f'Invalid host asset-closure.json payload: {parsed!r}')
+print(hashlib.sha256(raw).hexdigest())
+PY_CHK_AC
+)
+cp "$FROZEN_ASSET_CLOSURE_OUT" "$ISSUE64_EXPORT/asset-closure.json"
 python3 - "$FROZEN_RENDERER_ROOT" <<'PY'
 from pathlib import Path
 import json,sys
@@ -449,7 +518,8 @@ run_supervised_step recovery-inspect "$INSPECTOR_TIMEOUT" "$ISSUE64_EXPORT/recov
 
 python3 - "$ISSUE64_EXPORT" "$FROZEN_APP" "$ISSUE64_INVALID_EXIT" "$ISSUE64_INVALID_REASON" \
     "$INITIAL_EXE_SHA" "$INITIAL_INDEX_SHA" "$FROZEN_FIXTURE" "$INITIAL_FIXTURE_SHA" \
-    "$START_RUNNER_COMMIT" "$START_RUNNER_STATUS_SHA" "$START_RUNNER_DIRTY" "$FROZEN_INSPECTOR" "$INITIAL_INSPECTOR_SHA" "$FROZEN_RENDERER_ROOT" <<'PY'
+    "$START_RUNNER_COMMIT" "$START_RUNNER_STATUS_SHA" "$START_RUNNER_DIRTY" "$FROZEN_INSPECTOR" "$INITIAL_INSPECTOR_SHA" \
+    "$FROZEN_RENDERER_ROOT" "$FROZEN_PROVENANCE_META" "$FROZEN_ASSET_CLOSURE_OUT" "$FROZEN_ASSET_CLOSURE_SHA" <<'PY'
 from pathlib import Path
 import hashlib, json, os, re, subprocess, sys
 
@@ -465,6 +535,9 @@ runner_dirty = (sys.argv[11].strip() == '1')
 frozen_inspector = Path(sys.argv[12])
 initial_inspector_sha = sys.argv[13].strip().lower()
 frozen_renderer_root = Path(sys.argv[14]) if len(sys.argv) > 14 else (app / 'Contents/Resources/dist')
+frozen_prov_meta = Path(sys.argv[15])
+frozen_asset_closure_path = Path(sys.argv[16])
+frozen_asset_closure_sha = sys.argv[17].strip().lower()
 digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 executable_sha = digest(app / 'Contents/MacOS/FluxMarkdown')
 index_sha = digest(frozen_renderer_root / 'index.html')
@@ -498,32 +571,27 @@ if end_runner_status_sha != start_runner_status_sha:
         'Runner checkout working-tree status changed during Issue 64 export validation; refusing mixed-state report.'
     )
 
-# B8-17 & B22-61: Separate checkout runnerCommit from candidate binary provenance AND reconcile
-# ALL supplied applicable provenance records! Require strict typed string aliases (rejecting
-# differing commit vs candidateCommit aliases or two matching records binding different commits),
-# and record the selected provenance record's SHA-256!
+# B8-17, B22-61 & B28-46: Derive candidate provenance EXCLUSIVELY from the frozen provenance
+# snapshots captured with the candidate before any export ran (deduplicated by original file
+# identity, preserving both explicit and adjacent inputs regardless of later live swaps/deletions!).
 candidate_commit = None
 candidate_provenance = 'unknown'
 candidate_provenance_sha256 = None
-provenance_candidates = []
-seen_prov_paths = set()
-env_prov = os.environ.get('FLUX_CANDIDATE_PROVENANCE_JSON', '').strip()
-if env_prov:
-    ep = Path(env_prov).resolve()
-    provenance_candidates.append(ep)
-    seen_prov_paths.add(ep)
-adj_prov = Path(str(app) + '.provenance.json').resolve()
-if adj_prov not in seen_prov_paths:
-    provenance_candidates.append(adj_prov)
-    seen_prov_paths.add(adj_prov)
+frozen_prov_entries = json.loads(frozen_prov_meta.read_text(encoding='utf-8'))
 
 matched_records = []
 provenance_conflict = False
-for prov_path in provenance_candidates:
-    if not prov_path.is_file():
+for entry in frozen_prov_entries:
+    if not entry.get('presentAtFreeze') or not entry.get('frozenCopyPath'):
         continue
+    frozen_p = Path(entry['frozenCopyPath'])
+    if not frozen_p.is_file():
+        provenance_conflict = True
+        continue
+    raw_prov_bytes = frozen_p.read_bytes()
+    if hashlib.sha256(raw_prov_bytes).hexdigest() != entry.get('sha256'):
+        raise SystemExit(f'Frozen provenance snapshot mutated mid-run: {frozen_p}')
     try:
-        raw_prov_bytes = prov_path.read_bytes()
         prov = json.loads(raw_prov_bytes.decode('utf-8'))
     except Exception:
         continue
@@ -557,7 +625,8 @@ for prov_path in provenance_candidates:
     import urllib.parse
     # B27-48: Python's RFC 3986 urllib.parse.quote leaves `~` unencoded even when omitted from
     # `safe=`; encode `~` explicitly as `%7E` so producer and review-packet regexes agree!
-    encoded_name = urllib.parse.quote(prov_path.name, safe='A-Za-z0-9._-').replace('~', '%7E')
+    orig_name = str(entry.get('originalName') or '')
+    encoded_name = urllib.parse.quote(orig_name, safe='A-Za-z0-9._-').replace('~', '%7E')
     if not encoded_name or not re.fullmatch(r'(?:[A-Za-z0-9._-]|%[0-9A-Fa-f]{2})+', encoded_name):
         provenance_conflict = True
         continue
@@ -654,7 +723,28 @@ r = {
     },
     'notCovered': ['visual review of this PDF', 'PDF viewer interaction/VoiceOver', 'actual selected QuickLook/Finder extension', 'minimum operating system'],
 }
-r['assetClosure'] = json.loads((out / 'asset-closure.json').read_text())
+# B28-47: Verify BOTH the private frozen asset-closure output AND the published copy in output dir
+# still match the exact pre-export SHA-256 before embedding into report.json!
+frozen_ac_bytes = frozen_asset_closure_path.read_bytes()
+if hashlib.sha256(frozen_ac_bytes).hexdigest() != frozen_asset_closure_sha:
+    raise SystemExit('Frozen asset-closure.json mutated mid-run; refusing report.')
+out_ac_path = out / 'asset-closure.json'
+if not out_ac_path.is_file() or hashlib.sha256(out_ac_path.read_bytes()).hexdigest() != frozen_asset_closure_sha:
+    raise SystemExit(
+        f'Published {out_ac_path} was modified or replaced after pre-export asset-closure verification; refusing report.'
+    )
+parsed_ac = json.loads(frozen_ac_bytes.decode('utf-8'))
+if (
+    not isinstance(parsed_ac, dict)
+    or parsed_ac.get('mode') != 'host'
+    or not isinstance(parsed_ac.get('entryScript'), str)
+    or not isinstance(parsed_ac.get('modules'), list)
+    or len(parsed_ac['modules']) < 40
+    or not isinstance(parsed_ac.get('licenses'), dict)
+):
+    raise SystemExit(f'Invalid frozen asset-closure payload: {parsed_ac!r}')
+r['assetClosure'] = parsed_ac
+r['assetClosureSha256'] = frozen_asset_closure_sha
 (out / 'report.json').write_text(json.dumps(r, ensure_ascii=False, indent=2) + '\n')
 PY
 printf 'PASS actual product PDF export structure, math-blocker rejection, and recovery: %s\n' "$ISSUE64_EXPORT"

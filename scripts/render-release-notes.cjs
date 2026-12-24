@@ -414,15 +414,17 @@ function isPureArtworkHtmlBlock(rawContent) {
     return false;
 }
 
-/// Returns the original normalized Markdown followed by every suffix produced by stripping
-/// 1, 2, ... leading pure celebration artwork blocks (Markdown image paragraphs or standalone
-/// raw HTML `<img>` / wrapper / HTML comment blocks at the top of a GitHub Release body),
-/// keeping `html: false` (B14-08, B16-09).
-function listAllowedArtworkSuffixes(markdownText) {
+/// Returns candidate views of the normalized Markdown after stripping 0, 1, 2, ... leading pure
+/// celebration artwork blocks (Markdown image paragraphs or standalone raw HTML `<img>` / wrapper
+/// / HTML comment blocks at the top of a GitHub Release body), keeping `html: false` AND
+/// preserving the FULL document's already-resolved AST tokens so reference definitions placed
+/// before an artwork block can NEVER be hidden by suffix reparsing (B14-08, B16-09, B28-17).
+function listAllowedArtworkCandidates(markdownText) {
     const normalized = String(markdownText || '').replace(/\r\n/g, '\n');
     const lines = normalized.split('\n');
-    const tokens = mdSafe.parse(normalized, {});
-    const suffixes = [normalized];
+    const fullEnv = {};
+    const tokens = mdSafe.parse(normalized, fullEnv);
+    const candidates = [{ text: normalized, tokens }];
     let i = 0;
     while (i < tokens.length) {
         const t = tokens[i];
@@ -431,9 +433,11 @@ function listAllowedArtworkSuffixes(markdownText) {
             continue;
         }
         let nextDropLine = null;
+        let nextTokIdx = null;
         if (t.type === 'html_block' && t.map && isPureArtworkHtmlBlock(t.content)) {
             nextDropLine = t.map[1];
-            i++;
+            nextTokIdx = i + 1;
+            i = nextTokIdx;
         } else if (t.type === 'paragraph_open' && t.map) {
             const inlineTok = tokens[i + 1];
             const closeTok = tokens[i + 2];
@@ -441,19 +445,22 @@ function listAllowedArtworkSuffixes(markdownText) {
                 const rawPara = lines.slice(t.map[0], t.map[1]).join('\n').trim();
                 if (isPureArtworkInline(inlineTok) || isPureArtworkHtmlBlock(rawPara)) {
                     nextDropLine = t.map[1];
-                    i += 3;
+                    nextTokIdx = i + 3;
+                    i = nextTokIdx;
                 }
             }
         }
-        if (nextDropLine === null) {
+        if (nextDropLine === null || nextTokIdx === null) {
             break;
         }
         const suffix = lines.slice(nextDropLine).join('\n').replace(/^\n+/, '');
-        if (suffix !== suffixes[suffixes.length - 1]) {
-            suffixes.push(suffix);
-        }
+        candidates.push({ text: suffix, tokens: tokens.slice(nextTokIdx) });
     }
-    return suffixes;
+    return candidates;
+}
+
+function listAllowedArtworkSuffixes(markdownText) {
+    return listAllowedArtworkCandidates(markdownText).map((c) => c.text);
 }
 
 function stripAllowedArtworkPrefix(markdownText) {
@@ -461,8 +468,8 @@ function stripAllowedArtworkPrefix(markdownText) {
     return suffixes[suffixes.length - 1];
 }
 
-function collectNormalizedSemantics(markdownText) {
-    const tokens = mdSafe.parse(markdownText, {});
+function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
+    const tokens = Array.isArray(preParsedTokens) ? preParsedTokens : mdSafe.parse(markdownText, {});
     const items = [];
     const blocks = [];
     const links = [];
@@ -594,10 +601,13 @@ function verifyPublishedReleaseBody(publishedBody, frozenNotesMarkdown, version)
     }
     const frozenNormalized = String(frozenNotesMarkdown || '').replace(/\r\n/g, '\n');
     const expected = collectNormalizedSemantics(frozenNormalized);
-    const candidateSuffixes = listAllowedArtworkSuffixes(rawPublished);
+    // B28-17: Evaluate EVERY artwork-stripped candidate directly from the FULL document's parsed
+    // token stream so reference definitions before the artwork still win identically to GitHub's render!
+    const candidates = listAllowedArtworkCandidates(rawPublished);
     let lastError = null;
-    for (const candidate of candidateSuffixes) {
-        const actual = collectNormalizedSemantics(candidate);
+    for (const candidateObj of candidates) {
+        const candidate = candidateObj.text;
+        const actual = collectNormalizedSemantics(candidate, candidateObj.tokens);
         const actualHrefs = new Set(actual.links.map((l) => l.href));
         let errMsg = null;
         for (const entry of expected.links) {

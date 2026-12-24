@@ -24,17 +24,8 @@ class MathResourceObservationServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, server_address, *, socket_timeout: float = 2.0):
-        self.socket_timeout = max(0.05, float(socket_timeout))
-        self.requests_lock = threading.Lock()
-        self.request_records: list[dict] = []
-        self.in_flight = 0
-        self.in_flight_idle = threading.Condition(self.requests_lock)
-        self.active_sockets: set[socket.socket] = set()
-        self.observation_incomplete = False
-        self.incomplete_reasons: list[str] = []
-    def __init__(self, server_address, *, socket_timeout: float = 2.0):
         import uuid as _uuid
-        self.socket_timeout = socket_timeout
+        self.socket_timeout = max(0.05, float(socket_timeout))
         self.requests_lock = threading.Lock()
         self.request_records: list[dict] = []
         self.in_flight = 0
@@ -44,12 +35,43 @@ class MathResourceObservationServer(ThreadingHTTPServer):
         self.incomplete_reasons: list[str] = []
         self._barrier_path = f'/__flux_drain_barrier__{_uuid.uuid4().hex}'
         self._barrier_event = threading.Event()
+        self._stop_event = threading.Event()
         self._closed = False
         self._thread: threading.Thread | None = None
         super().__init__(server_address, _MathResourceHandler)
 
+    def _accept_loop(self) -> None:
+        """B28-51: Stoppable, bounded-poll accept loop so shutdown never blocks in BaseServer.shutdown()."""
+        import select as _select
+        while not self._stop_event.is_set():
+            sock = getattr(self, 'socket', None)
+            if sock is None:
+                break
+            try:
+                fd = sock.fileno()
+            except Exception:
+                break
+            if fd < 0:
+                break
+            try:
+                readable, _, _ = _select.select([sock], [], [], 0.05)
+            except (OSError, ValueError):
+                if self._stop_event.is_set():
+                    break
+                continue
+            if self._stop_event.is_set():
+                break
+            if readable:
+                try:
+                    self._handle_request_noblock()
+                except OSError:
+                    if self._stop_event.is_set():
+                        break
+                    raise
+
     def start_background(self) -> None:
-        self._thread = threading.Thread(target=self.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
 
     def _socket_has_pending_connection(self) -> bool:
@@ -150,32 +172,41 @@ class MathResourceObservationServer(ThreadingHTTPServer):
         reasons: list[str] = []
         if not self._closed:
             self._closed = True
-            # B27-34: Establish end-of-observation barrier BEFORE stopping accept loop so already
-            # queued backlog connections are dispatched and counted instead of silently discarded!
-            barrier_ok = self._run_shutdown_barrier(max(0.05, deadline - time.monotonic()))
+            # B27-34 & B28-51: Establish end-of-observation barrier BEFORE stopping accept loop,
+            # then signal `_stop_event` and join boundedly by `deadline` (NEVER calling blocking
+            # `BaseServer.shutdown()`, which can hang past the drain deadline!).
+            rem_barrier = deadline - time.monotonic()
+            if rem_barrier > 0:
+                self._run_shutdown_barrier(rem_barrier)
+            else:
+                self.mark_incomplete('End-of-observation HTTP drain deadline expired before barrier')
+            self._stop_event.set()
             if self._thread is not None and self._thread.is_alive():
-                self.shutdown()
-            # Drain any late connection that arrived in the narrow window right as shutdown ran!
-            while self._socket_has_pending_connection():
-                if time.monotonic() >= deadline:
-                    self.mark_incomplete('Queued HTTP connection(s) could not be drained before server close deadline')
-                    break
-                try:
-                    self._handle_request_noblock()
-                except Exception as exc:
-                    self.mark_incomplete(f'Failed to drain queued HTTP connection before close: {exc}')
-                    break
-            self.server_close()
-            if not barrier_ok:
-                pass  # reason already recorded in self.incomplete_reasons via mark_incomplete
-        if self._thread is not None:
-            self._thread.join(timeout=max(0.05, deadline - time.monotonic()))
+                self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
+            if self._thread is None or not self._thread.is_alive():
+                # Drain any late connection that arrived in the narrow window right as loop stopped!
+                while self._socket_has_pending_connection():
+                    if time.monotonic() >= deadline:
+                        self.mark_incomplete('Queued HTTP connection(s) could not be drained before server close deadline')
+                        break
+                    try:
+                        self._handle_request_noblock()
+                    except Exception as exc:
+                        self.mark_incomplete(f'Failed to drain queued HTTP connection before close: {exc}')
+                        break
+            try:
+                self.server_close()
+            except Exception as exc:
+                self.mark_incomplete(f'Failed to close HTTP listening socket cleanly: {exc}')
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=max(0.0, deadline - time.monotonic()))
             if self._thread.is_alive():
                 reasons.append('HTTP server accept loop thread did not exit before drain deadline')
         with self.in_flight_idle:
+            rem_idle = max(0.0, deadline - time.monotonic())
             drained = self.in_flight_idle.wait_for(
                 lambda: self.in_flight == 0,
-                timeout=max(0.05, deadline - time.monotonic()),
+                timeout=rem_idle,
             )
             remaining = self.in_flight
             lingering = list(self.active_sockets) if not drained else []
@@ -392,23 +423,25 @@ class _ProbeInterrupted(BaseException):
         self.signum = signum
 
 
-def _register_stage_child_pgid(pgid: int) -> None:
-    """B27-35: Publish the nested probe PGID to the outer stage supervisor via
-    FLUX_STAGE_CHILD_PGIDS_FILE so even an outer SIGKILL of Python cleans up the probe session."""
+def _register_stage_child_pgid(pgid: int) -> bool:
+    """B27-35 & B28-49: Publish the nested probe PGID + non-empty `lstart` to the outer stage
+    supervisor via FLUX_STAGE_CHILD_PGIDS_FILE BEFORE gating child exec, returning False on any
+    registration failure (never silently ignoring errors or writing blank identities)."""
     pgids_file = os.environ.get('FLUX_STAGE_CHILD_PGIDS_FILE', '').strip()
     if not pgids_file:
-        return
+        return True
+    tmp = None
     try:
         p = Path(pgids_file)
         if p.is_symlink():
-            return
-        lstart = ''
-        try:
-            r = subprocess.run(['/bin/ps', '-o', 'lstart=', '-p', str(pgid)], capture_output=True, text=True, timeout=1.0)
-            if r.returncode == 0:
-                lstart = ' '.join(r.stdout.strip().split())
-        except Exception:
-            pass
+            return False
+        ps_bin = os.environ.get('FLUX_STAGE_PS_BIN', '/bin/ps')
+        r = subprocess.run([ps_bin, '-o', 'lstart=', '-p', str(pgid)], capture_output=True, text=True, timeout=1.0)
+        if r.returncode != 0:
+            return False
+        lstart = ' '.join(r.stdout.strip().split())
+        if not lstart:
+            return False
         tmp = p.parent / f'.{p.name}.{os.getpid()}.tmp'
         existing = p.read_text(encoding='utf-8') if p.is_file() else ''
         lines = [ln for ln in existing.splitlines() if ln.strip() and not ln.startswith(f'{pgid}|')]
@@ -419,8 +452,15 @@ def _register_stage_child_pgid(pgid: int) -> None:
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, p)
+        tmp = None
+        return True
     except Exception:
-        pass
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return False
 
 
 def _unregister_stage_child_pgid(pgid: int) -> None:
@@ -525,18 +565,50 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
 
     proc: subprocess.Popen | None = None
     pgid: int | None = None
+    gate_r: int | None = None
+    gate_w: int | None = None
     try:
         deadline = time.monotonic() + max(0.05, float(timeout_sec))
+        # B28-49: Gate child exec on a startup pipe so the probe NEVER executes until its PGID +
+        # lstart are durably registered with the outer supervisor; if the driver crashes or
+        # registration fails, closing the write end cancels the child before exec!
+        gate_r, gate_w = os.pipe()
+        os.set_inheritable(gate_r, True)
+        gate_perl = (
+            'my $fd = shift @ARGV; '
+            'open(my $gfh, "<&=", $fd) or exit 126; '
+            'my $b = ""; my $n = sysread($gfh, $b, 1); close($gfh); '
+            'exit 126 unless defined($n) && $n == 1 && $b eq "G"; '
+            'exec { $ARGV[0] } @ARGV; exit 127;'
+        )
         in_critical_launch = True
         proc = subprocess.Popen(
-            cmd,
+            ['/usr/bin/perl', '-e', gate_perl, '--', str(gate_r), *cmd],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             start_new_session=True,
+            pass_fds=(gate_r,),
         )
+        os.close(gate_r)
+        gate_r = None
         pgid = proc.pid
-        _register_stage_child_pgid(pgid)
+        registered = _register_stage_child_pgid(pgid)
+        if not registered:
+            os.close(gate_w)
+            gate_w = None
+            in_critical_launch = False
+            in_teardown = True
+            quiesced = _quiesce_probe_group(proc, pgid)
+            return 125, '', f'probe process-group registration failed before exec (groupQuiesced={quiesced})\n'
+        if interrupted_sig is not None:
+            os.close(gate_w)
+            gate_w = None
+            in_critical_launch = False
+            raise _ProbeInterrupted(interrupted_sig)
+        os.write(gate_w, b'G')
+        os.close(gate_w)
+        gate_w = None
         in_critical_launch = False
         if interrupted_sig is not None:
             raise _ProbeInterrupted(interrupted_sig)
@@ -598,6 +670,16 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
             _quiesce_probe_group(proc, pgid)
         raise
     finally:
+        if gate_r is not None:
+            try:
+                os.close(gate_r)
+            except OSError:
+                pass
+        if gate_w is not None:
+            try:
+                os.close(gate_w)
+            except OSError:
+                pass
         for sig, h in prev_handlers.items():
             try:
                 signal.signal(sig, h)
@@ -731,18 +813,35 @@ def main(argv: list[str]) -> int:
             (out / (name + '-result.json')).write_text(stdout)
             (out / (name + '.log')).write_text(stderr)
             if rc != 0:
+                # B28-53: Preserve and classify inner/outer timeout exit 124 as `timed-out` instead
+                # of collapsing it into an ordinary assertion failure!
+                stage_status = (
+                    'timed-out' if rc == 124 else
+                    'unresolved-group' if rc == 125 else
+                    'interrupted' if rc > 128 else
+                    'failed'
+                )
+                deadline_source = None
+                if rc == 124:
+                    deadline_source = (
+                        'inner-probe-watchdog'
+                        if 'Probe timeout' in (stderr or '')
+                        else 'http-probe-wrapper-timeout'
+                    )
                 (out / 'report.json').write_text(
                     json.dumps(
                         {
                             'complete': False,
+                            'status': stage_status,
                             'failedStage': name,
                             'exitCode': rc,
+                            'deadlineSource': deadline_source,
                             'transport': 'HTTP on 127.0.0.1 only',
                         },
                         indent=2,
                     ) + '\n'
                 )
-                sys.stderr.write(f'HTTP math resource probe failed for {name} (exit {rc}): {out}\n')
+                sys.stderr.write(f'HTTP math resource probe {stage_status} for {name} (exit {rc}): {out}\n')
                 return rc if rc in (124, 125) or rc > 128 else 1
 
         ok, snapshot, errors = evaluate_observation(server, drain_timeout=5.0)

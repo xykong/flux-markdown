@@ -177,9 +177,10 @@ func measureLocalContrast(on page: PDFPage, in pdfRect: CGRect, scale: CGFloat =
     return RegionContrastStats(foregroundPixels: fg, backgroundPixels: bg, maxHorizontalTransitions: maxTransitions, bgR: bgR, bgG: bgG, bgB: bgB)
 }
 
-// 1. B17-23: Verify clickable annotation covers the M10 `(1)` reference specifically!
-// Constrain matched text selections to the reviewed M10 region, and for vector-only PDFs require
-// meaningful overlap directly with the reviewed M10 bounds (never a wide 55x70pt margin).
+// 1. B17-23 & B28-44: Verify clickable annotation covers the M10 `(1)` reference specifically AND
+// is tightly bounded on ALL four sides relative to the matched `(1)` glyphs or reviewed crop (so a
+// page-wide clickable strip never passes!), and measure reference contrast locally independent of
+// annotation width!
 let annBounds = annotation.bounds
 let m10TextSearchRegion = expectedM10Rect.insetBy(dx: -18, dy: -18)
 let m10RefMatches = document.findString("(1)", withOptions: []).filter { sel in
@@ -187,19 +188,21 @@ let m10RefMatches = document.findString("(1)", withOptions: []).filter { sel in
     return sel.bounds(for: page2).intersects(m10TextSearchRegion)
 }
 let annotationCoversM10: Bool
+let m10AnchorRect: CGRect
 let m10VisibleCheckRect: CGRect
 if !m10RefMatches.isEmpty {
-    var matchedRect: CGRect?
+    var matchedSelRect: CGRect?
     for sel in m10RefMatches {
         let selRect = sel.bounds(for: page2)
         let overlap = annBounds.intersection(selRect.insetBy(dx: -4, dy: -4))
         if !overlap.isNull && overlap.width >= 4.0 && overlap.height >= 4.0 {
-            matchedRect = selRect.union(annBounds)
+            matchedSelRect = selRect
             break
         }
     }
-    annotationCoversM10 = (matchedRect != nil)
-    m10VisibleCheckRect = matchedRect ?? annBounds.intersection(expectedM10Rect)
+    annotationCoversM10 = (matchedSelRect != nil)
+    m10AnchorRect = matchedSelRect ?? expectedM10Rect
+    m10VisibleCheckRect = matchedSelRect ?? annBounds.intersection(expectedM10Rect)
 } else {
     // Vector-only fallback: require direct meaningful overlap with the reviewed M10 `(1)` crop box.
     let directOverlap = annBounds.intersection(expectedM10Rect)
@@ -208,6 +211,7 @@ if !m10RefMatches.isEmpty {
     annotationCoversM10 = !directOverlap.isNull
         && directOverlap.width >= max(4.0, minRequiredWidth)
         && directOverlap.height >= max(4.0, minRequiredHeight)
+    m10AnchorRect = expectedM10Rect
     m10VisibleCheckRect = directOverlap
 }
 guard annotationCoversM10 else {
@@ -216,8 +220,17 @@ guard annotationCoversM10 else {
     fputs("Equation-reference annotation bounds \(annBounds) do not cover M10 '(1)' reference at \(expectedM10Rect) (extracted=\(annText), m10RefMatches=\(m10RefMatches.count))\n", stderr)
     exit(1)
 }
+let maxAllowedM10HitRect = m10AnchorRect.insetBy(dx: -16.0, dy: -12.0)
+let maxAllowedM10Width = max(m10AnchorRect.width + 24.0, m10AnchorRect.width * 2.5)
+let maxAllowedM10Height = max(m10AnchorRect.height + 16.0, m10AnchorRect.height * 2.5)
+guard maxAllowedM10HitRect.contains(annBounds)
+    && annBounds.width <= maxAllowedM10Width
+    && annBounds.height <= maxAllowedM10Height else {
+    fputs("Equation-reference annotation bounds \(annBounds) exceed localized M10 '(1)' hit envelope \(maxAllowedM10HitRect) (anchor=\(m10AnchorRect), maxW=\(maxAllowedM10Width), maxH=\(maxAllowedM10Height)); refusing oversized clickable strip\n", stderr)
+    exit(1)
+}
 let m10Contrast = measureLocalContrast(on: page2, in: m10VisibleCheckRect.insetBy(dx: -4, dy: -4))
-let m10AnnContrast = measureLocalContrast(on: page2, in: annBounds.insetBy(dx: -2, dy: -2))
+let m10AnnContrast = measureLocalContrast(on: page2, in: annBounds.intersection(maxAllowedM10HitRect).insetBy(dx: -2, dy: -2))
 guard m10Contrast.foregroundPixels >= 8 && m10Contrast.backgroundPixels >= 16
     && m10AnnContrast.foregroundPixels >= 8 && m10AnnContrast.backgroundPixels >= 12 else {
     fputs("Equation-reference source M10 region \(m10VisibleCheckRect) / annotation \(annBounds) lacks localized contrast against background rgb(\(m10Contrast.bgR),\(m10Contrast.bgG),\(m10Contrast.bgB)) (fg=\(m10Contrast.foregroundPixels), annFg=\(m10AnnContrast.foregroundPixels), bg=\(m10Contrast.backgroundPixels)); refusing blank/uniform source verification\n", stderr)

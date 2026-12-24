@@ -37,7 +37,7 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         timer.setEventHandler {
             let msg = "Probe timeout\n"
             _ = msg.withCString { Darwin.write(STDERR_FILENO, $0, strlen($0)) }
-            Darwin._exit(2)
+            Darwin._exit(124)
         }
         timer.resume()
         watchdogTimer = timer

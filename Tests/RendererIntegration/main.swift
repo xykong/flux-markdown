@@ -1535,7 +1535,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
         watchdog.setEventHandler {
             fputs("FAIL integration timeout (watchdog \(timeoutSeconds)s)\n", stderr)
             fflush(stderr)
-            _exit(1)
+            _exit(124)
         }
         watchdog.resume()
         self.integrationWatchdog = watchdog
@@ -1544,7 +1544,7 @@ final class RendererIntegration: NSObject, WKScriptMessageHandler {
             self.webView = WKWebView(frame: CGRect(x: 0, y: 0, width: 800, height: 600), configuration: config)
             self.webView.load(URLRequest(url: RendererBundleSchemeHandler.rendererURL()))
             // The 2 MiB Follow and progressive-commit cases take about 70 s on a shared CI runner.
-            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) { fputs("FAIL integration timeout\n", stderr); self.exitProbe(1) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds) { fputs("FAIL integration timeout\n", stderr); self.exitProbe(124) }
         }
         if ProcessInfo.processInfo.environment["FLUX_WEBKIT_ALLOW_NETWORK"] == "1" {
             launchWebView()
