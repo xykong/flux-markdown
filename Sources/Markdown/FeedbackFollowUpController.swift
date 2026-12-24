@@ -1778,6 +1778,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             completion?(false)
             return
         }
+        // H28-09: Invalidate any in-flight or deferred manual link verification for this incident
+        // so a late response from an earlier manual link cannot override this explicit unlink!
+        invalidatePendingManualLink(for: incident)
         pendingUnlinkedIssues[incident] = expectedIssueNumber
         pendingRelinkedIssues.removeValue(forKey: incident)
         pendingConflictResolutions.removeValue(forKey: incident)
@@ -2621,6 +2624,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         deferredManualLinksDuringFreeze.removeAll { $0.incident == incident }
         linkAttemptSequence &+= 1
         let attemptGen = linkAttemptSequence
+        let capturedMutationRev = incidentMutationRevision[incident] ?? 0
         latestLinkIntentGenByIncident[incident] = attemptGen
         if freezingMergesForTermination {
             deferredManualLinksDuringFreeze.append((incident: incident, input: input))
@@ -2643,6 +2647,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 !Task.isCancelled
                     && self.activeLinkAttemptByIncident[incident]?.generation == attemptGen
                     && self.latestLinkIntentGenByIncident[incident] == attemptGen
+                    && (self.incidentMutationRevision[incident] ?? 0) == capturedMutationRev
             }
             do {
                 let data = try await self.github.fetch("issues/\(number)")

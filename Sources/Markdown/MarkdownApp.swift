@@ -177,6 +177,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// window-placement stores per canonical document (H26-10).
     private static let openRequestSequenceLock = NSLock()
 
+    /// Injectable presenter hook for isolated open-failure tests so superseded URL requests can be
+    /// verified without opening modal alerts (`H28-13`).
+    internal static var presentOpenFailureForTesting: ((ErrorIncident, String) -> Void)?
+
     internal func handleDocumentOpenRequest(
         _ request: DocumentOpenRequest,
         positionStore: DocumentPositionStore = .shared,
@@ -233,11 +237,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             if let id { positionStore.discard(for: resolvedURL, id: id, canonicalPath: canonicalPath) }
                             if let searchID { searchStore.discard(for: resolvedURL, id: searchID, canonicalPath: canonicalPath) }
                             if let placementID { placementStore.discard(for: resolvedURL, id: placementID, canonicalPath: canonicalPath) }
+                            // H28-13: Check canonical arrival sequence BEFORE starting failure capture
+                            // AND immediately before presenting so a superseded open never displays a
+                            // stale error over a newer open that succeeded!
+                            guard Self.isDocumentOpenArrivalCurrent(
+                                arrivalSeq,
+                                forCanonicalPath: canonicalPath,
+                                positionStore: positionStore,
+                                searchStore: searchStore,
+                                placementStore: placementStore
+                            ) else {
+                                onSuperseded?()
+                                return
+                            }
                             DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
+                                guard Self.isDocumentOpenArrivalCurrent(
+                                    arrivalSeq,
+                                    forCanonicalPath: canonicalPath,
+                                    positionStore: positionStore,
+                                    searchStore: searchStore,
+                                    placementStore: placementStore
+                                ) else {
+                                    onSuperseded?()
+                                    return
+                                }
                                 let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: resolvedURL) {
                                     NSDocumentController.shared.openDocument(nil)
                                 }
-                                ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                                if let testPresenter = Self.presentOpenFailureForTesting {
+                                    testPresenter(incident, recovery.title)
+                                } else {
+                                    ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                                }
                             }
                             return
                         }

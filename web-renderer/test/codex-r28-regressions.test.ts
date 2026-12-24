@@ -720,4 +720,59 @@ describe('Round 28 Codex audit regressions (W28-01..W28-15)', () => {
         expect(document.documentElement.getAttribute('data-theme')).toBe('dark');
         expect(preview.querySelector('.source-diff-wrap')?.classList.contains('source-view-dark')).toBe(true);
     });
+
+    test('H28-06: bindReadingDocumentIdentity binds resolved documentId onto mounted source render, enables native Back and saves, and rejects stale generations', () => {
+        const readingMessages: Array<Record<string, unknown>> = [];
+        window.webkit = {
+            ...(window.webkit || {}),
+            messageHandlers: {
+                ...(window.webkit?.messageHandlers || {}),
+                readingJourney: {
+                    postMessage: (msg: unknown) => {
+                        readingMessages.push(msg as Record<string, unknown>);
+                    },
+                },
+            },
+        };
+
+        // Mount an uncached Source render with NO initial documentId (mirrors uncached source render before storage answers).
+        window.setFeedbackGeneration('gen-source-1', { sameDocument: false });
+        window.renderSource('# Source Page\n\nLine 1\nLine 2\n', 'light', undefined, {
+            context: 'app',
+            documentGeneration: 'gen-source-1',
+        });
+        window.updateReadingNavigation(true, false);
+
+        // Before delayed binding completes, navigating Back cannot post a native message with empty documentId.
+        window.navigateReadingHistory(-1);
+        expect(readingMessages).toHaveLength(0);
+
+        // Wrong generation is rejected cleanly.
+        expect(window.bindReadingDocumentIdentity('doc-id-A', 'gen-wrong')).toBe(false);
+        expect(readingMessages).toHaveLength(0);
+
+        // Matching generation binds documentId cleanly; Back posts exactly one native navigate message with doc-id-A & gen-source-1.
+        expect(window.bindReadingDocumentIdentity('doc-id-A', 'gen-source-1')).toBe(true);
+        window.navigateReadingHistory(-1);
+        const navMessages = readingMessages.filter(m => m.action === 'navigate');
+        expect(navMessages).toHaveLength(1);
+        expect(navMessages[0].documentId).toBe('doc-id-A');
+        expect(navMessages[0].generation).toBe('gen-source-1');
+        expect(navMessages[0].direction).toBe(-1);
+
+        // Subsequent reading saves carry doc-id-A as well.
+        window.dispatchEvent(new Event('pagehide'));
+        const saveMessages = readingMessages.filter(m => m.action === 'save');
+        expect(saveMessages.length).toBeGreaterThanOrEqual(1);
+        expect(saveMessages[saveMessages.length - 1].documentId).toBe('doc-id-A');
+        expect(saveMessages[saveMessages.length - 1].generation).toBe('gen-source-1');
+
+        // After switching documents (new generation), binding the old document onto the old generation is rejected.
+        window.setFeedbackGeneration('gen-source-2', { sameDocument: false });
+        window.renderSource('# Second Document\n', 'light', undefined, {
+            context: 'app',
+            documentGeneration: 'gen-source-2',
+        });
+        expect(window.bindReadingDocumentIdentity('doc-id-A', 'gen-source-1')).toBe(false);
+    });
 });

@@ -183,6 +183,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let expectedExportedInventory: FeedbackMaterialWindow.ExportedMaterialInventory?
         let evictedDraft: ArchivedDraft?
         let inventoryChanged: Bool
+        let expectedMaterialEditRevision: UInt64?
 
         init(
             id: UUID,
@@ -191,7 +192,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             includeDiagnostics: Bool,
             expectedExportedInventory: FeedbackMaterialWindow.ExportedMaterialInventory? = nil,
             evictedDraft: ArchivedDraft? = nil,
-            inventoryChanged: Bool = false
+            inventoryChanged: Bool = false,
+            expectedMaterialEditRevision: UInt64? = nil
         ) {
             self.id = id
             self.label = label
@@ -200,6 +202,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             self.expectedExportedInventory = expectedExportedInventory
             self.evictedDraft = evictedDraft
             self.inventoryChanged = inventoryChanged
+            self.expectedMaterialEditRevision = expectedMaterialEditRevision
         }
     }
 
@@ -517,7 +520,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     /// Thread-safe coordination state shared between MainActor and `failedSaveSpillIOQueue` for
     /// unpublished payloads (`H27-05`) and latest consent overlays (`H27-06`, `H27-07`).
     private nonisolated let spillCoordinatorLock = NSLock()
-    private nonisolated(unsafe) var pendingUnindexedRecordsByID: [UUID: (record: PersistedFailedSaveRecord, strippedRecord: PersistedFailedSaveRecord, fileURL: URL)] = [:]
+    private struct PendingSpillOwnershipMarker: Codable {
+        let version: Int
+        let id: UUID
+        let spilledFilename: String
+        let storageGeneration: UInt64
+        let snapshotByteSize: Int
+        let snapshotDigestSHA256: String
+        let ownerPID: Int32
+    }
+
+    private nonisolated(unsafe) var pendingUnindexedRecordsByID: [UUID: (record: PersistedFailedSaveRecord, strippedRecord: PersistedFailedSaveRecord, fileURL: URL, snapshot: String)] = [:]
     private nonisolated(unsafe) var latestConsentOverlayByID: [UUID: (includeFailureDiagnostics: Bool, metadataRevision: UInt64)] = [:]
     var failedSpillCleanupURLs: [URL] { failedSpillCleanupFailures.map(\.url) }
     /// Contextual copy/browser failure record preserved across draft switches & settings changes (H22-45).
@@ -568,7 +581,70 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     private nonisolated static let failedSaveInFlightLock = NSLock()
     private nonisolated(unsafe) static var activeInFlightSpillFilenamesByDir: [String: [String: Int]] = [:]
     private static let failedSaveIndexFilename = "failed-saves-index.json"
+    private nonisolated static let failedSavePendingMarkerPrefix = "failed-save-pending-"
     private static var maxFailedSaveInMemoryBytes: Int { maxFailedSaveInMemoryBytesForTesting ?? (8 * 1024 * 1024) }
+
+    private nonisolated static func pendingMarkerURL(for id: UUID, generation: UInt64, in dir: URL) -> URL {
+        dir.appendingPathComponent("\(failedSavePendingMarkerPrefix)\(id.uuidString)-g\(generation).json")
+    }
+
+    private nonisolated static func writePendingMarkerLocked(_ record: PersistedFailedSaveRecord, in dir: URL) {
+        let marker = PendingSpillOwnershipMarker(
+            version: 1,
+            id: record.id,
+            spilledFilename: record.spilledFilename,
+            storageGeneration: record.effectiveStorageGeneration,
+            snapshotByteSize: record.snapshotByteSize,
+            snapshotDigestSHA256: record.snapshotDigestSHA256,
+            ownerPID: getpid()
+        )
+        guard let data = try? JSONEncoder().encode(marker) else { return }
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? PrivateFileWriter.writeAtomic(data, to: pendingMarkerURL(for: record.id, generation: record.effectiveStorageGeneration, in: dir))
+    }
+
+    private nonisolated static func removePendingMarkersLocked(
+        for id: UUID,
+        upToGeneration maxGeneration: UInt64? = nil,
+        in dir: URL
+    ) {
+        let prefix = "\(failedSavePendingMarkerPrefix)\(id.uuidString)-g"
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        for file in files {
+            let name = file.lastPathComponent
+            guard name.hasPrefix(prefix), name.hasSuffix(".json") else { continue }
+            if let maxGeneration {
+                let genStart = name.index(name.startIndex, offsetBy: prefix.count)
+                let genEnd = name.index(name.endIndex, offsetBy: -5)
+                if let gen = UInt64(name[genStart..<genEnd]), gen > maxGeneration {
+                    continue
+                }
+            }
+            try? FileManager.default.removeItem(at: file)
+        }
+    }
+
+    private nonisolated static func verifySpillPayloadOnWorker(
+        at url: URL,
+        expectedByteSize: Int,
+        expectedDigest: String,
+        reader: ((URL) throws -> Data)?
+    ) -> Bool {
+        let maxAllowedBytes = max(32 * 1024 * 1024, expectedByteSize)
+        do {
+            let data: Data
+            if let reader {
+                data = try reader(url)
+            } else {
+                data = try BoundedFileReader.read(url, maxBytes: maxAllowedBytes, rejectSymlink: true)
+            }
+            return data.count == expectedByteSize
+                && FeedbackAttachmentClient.digest(data) == expectedDigest
+                && String(data: data, encoding: .utf8) != nil
+        } catch {
+            return false
+        }
+    }
     private static var maxFailedSaveIndexBytes: Int { maxFailedSaveIndexBytesForTesting ?? (4 * 1024 * 1024) }
     private static let maxInlineParentNotesInIndexBytes = 64 * 1024
 
@@ -911,12 +987,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         for evictedID: UUID,
         label: String,
         expectedExportedInventory: FeedbackMaterialWindow.ExportedMaterialInventory? = nil,
-        evictedDraft: ArchivedDraft? = nil
+        evictedDraft: ArchivedDraft? = nil,
+        expectedMaterialEditRevision: UInt64? = nil
     ) {
         FeedbackMaterialWindow.discardArchivedMaterials(
             for: evictedID,
             isEvictedCleanup: true,
-            expectedExportedInventory: expectedExportedInventory
+            expectedExportedInventory: expectedExportedInventory,
+            expectedMaterialEditRevision: expectedMaterialEditRevision
         ) { [weak self] removed, error in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -945,7 +1023,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         includeDiagnostics: currentInclude,
                         expectedExportedInventory: expectedExportedInventory,
                         evictedDraft: evictedDraft,
-                        inventoryChanged: inventoryChanged
+                        inventoryChanged: inventoryChanged,
+                        expectedMaterialEditRevision: expectedMaterialEditRevision
                     )
                     if let idx = self.archivedMaterialCleanupFailures.firstIndex(where: { $0.id == evictedID }) {
                         self.archivedMaterialCleanupFailures[idx] = record
@@ -965,21 +1044,49 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     /// Retries ONLY disk cleanup for a previously evicted/archived incident without repeating
     /// any already-completed export, carrying the exported inventory into retries, versioning
-    /// retries per incident, and honoring live diagnostics opt-out changes made while cleanup ran (H19-07, H22-47, H26-03).
+    /// retries per incident, honoring live diagnostics opt-out changes made while cleanup ran,
+    /// and refusing automatic retirement if the draft was restored or edited since export
+    /// (H19-07, H22-47, H26-03, H28-02).
     func retryArchivedMaterialCleanup(_ evictedID: UUID, onFinished: ((Bool) -> Void)? = nil) {
         guard let existing = archivedMaterialCleanupFailures.first(where: { $0.id == evictedID }) else {
+            onFinished?(false)
+            return
+        }
+        // H28-02: Bind automatic archived cleanup strictly to archived ownership and exported
+        // material/parent revisions. If the draft was restored to active OR edited since export,
+        // invalidate automatic retirement and keep the live editor and edits intact!
+        let restoredToActive = (trackingIncident.id == evictedID)
+        let parentEditedInArchive: Bool = {
+            guard let exportedDraft = existing.evictedDraft,
+                  let archivedNow = previousDrafts.first(where: { $0.id == evictedID }) else {
+                return false
+            }
+            return archivedNow.notesEditRevision != exportedDraft.notesEditRevision
+                || archivedNow.diagnosticsEditRevision != exportedDraft.diagnosticsEditRevision
+                || archivedNow.diagnosticsContentRevision != exportedDraft.diagnosticsContentRevision
+        }()
+        let materialEditedSinceExport: Bool = {
+            guard let expectedMatRev = existing.expectedMaterialEditRevision else { return false }
+            return FeedbackMaterialWindow.currentMaterialEditRevision(for: evictedID) != expectedMatRev
+        }()
+        if restoredToActive || parentEditedInArchive || materialEditedSinceExport {
+            archivedMaterialCleanupFailures.removeAll { $0.id == evictedID }
+            dismissedArchivedCleanupFailures.removeAll { $0.id == evictedID }
+            setManagedStatusKey("Reproduction materials changed on disk after export. The draft and newer files were kept for review.")
             onFinished?(false)
             return
         }
         let label = existing.label
         let expectedInventory = existing.expectedExportedInventory
         let evictedDraft = existing.evictedDraft
+        let expectedMatRev = existing.expectedMaterialEditRevision
         archivedCleanupRetrySeqByIncident[evictedID, default: 0] &+= 1
         let capturedSeq = archivedCleanupRetrySeqByIncident[evictedID]!
         FeedbackMaterialWindow.discardArchivedMaterials(
             for: evictedID,
             isEvictedCleanup: true,
-            expectedExportedInventory: expectedInventory
+            expectedExportedInventory: expectedInventory,
+            expectedMaterialEditRevision: expectedMatRev
         ) { [weak self] removed, error in
             MainActor.assumeIsolated {
                 guard let self else { onFinished?(false); return }
@@ -1021,7 +1128,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         includeDiagnostics: liveIncludeDiagnostics,
                         expectedExportedInventory: expectedInventory,
                         evictedDraft: evictedDraft,
-                        inventoryChanged: inventoryChanged
+                        inventoryChanged: inventoryChanged,
+                        expectedMaterialEditRevision: expectedMatRev
                     )
                     self.archivedMaterialCleanupFailures[idx] = updated
                     self.setManagedStatusKey(
@@ -1625,6 +1733,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let indexGeneration = allocateRecoveryIndexGeneration()
         let index = buildPersistedFailedSaveIndexSnapshot()
         let strippedFallback = buildPersistedFailedSaveIndexSnapshot(stripOversizedParentNotes: true)
+        var pendingIDsFromLocal = Set<UUID>()
+        var pendingSnapshotsFromMain: [UUID: String] = [:]
+        for entry in allFailedReportSaves where entry.spilledSnapshotURL == nil && entry.pendingUnindexedSpillURL != nil {
+            pendingIDsFromLocal.insert(entry.id)
+            if !entry.snapshot.isEmpty {
+                pendingSnapshotsFromMain[entry.id] = entry.snapshot
+            }
+        }
         let retainedUnreadable = retainedUnreadablePersistedRecords
         let removedIDs = pendingExplicitlyRemovedFailedSaveIDs
         let spillDir = Self.failedSaveSpillDirectory
@@ -1632,7 +1748,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let maxIndexBytes = Self.maxFailedSaveIndexBytes
         let customIndexReader = Self.failedSaveIndexReaderForTesting
         let customIndexWriter = Self.failedSaveIndexWriterForTesting
+        let customReader = Self.failedSaveSpillReaderForTesting
         let customRemover = Self.failedSaveSpillRemoverForTesting
+        let spillWriter = Self.failedSaveSpillWriterForTesting ?? { data, dest in
+            try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try PrivateFileWriter.writeAtomic(data, to: dest)
+        }
         let lockTimeout = Self.failedSaveLockTimeoutForTesting ?? 5.0
         let useRealLock = (customIndexReader == nil && customIndexWriter == nil)
         let effectiveRemover = customRemover ?? { try FileManager.default.removeItem(at: $0) }
@@ -1642,9 +1763,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             var committedEntries: [PersistedFailedSaveRecord] = []
             var committedPendingIDs: [UUID] = []
             var committedPendingByID: [UUID: (url: URL, generation: UInt64)] = [:]
+            var unverifiedPendingIDs: [UUID] = []
             do {
                 try Self.withFailedSaveSpillLock(in: spillDir, enabled: useRealLock, timeout: lockTimeout) {
-                    let pendingSnapshot: [UUID: (record: PersistedFailedSaveRecord, strippedRecord: PersistedFailedSaveRecord, fileURL: URL)]
+                    let pendingSnapshot: [UUID: (record: PersistedFailedSaveRecord, strippedRecord: PersistedFailedSaveRecord, fileURL: URL, snapshot: String)]
                     let consentOverlays: [UUID: (includeFailureDiagnostics: Bool, metadataRevision: UInt64)]
                     if let self {
                         self.spillCoordinatorLock.lock()
@@ -1655,13 +1777,85 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         pendingSnapshot = [:]
                         consentOverlays = [:]
                     }
-                    let pendingList = pendingSnapshot.values.map(\.record)
-                    let strippedPendingList = pendingSnapshot.values.map(\.strippedRecord)
+
+                    // H28-03: Under the lock, verify EVERY pending unindexed payload file matches its
+                    // expected generation, byte length, and SHA-256 digest before indexing or clearing RAM.
+                    // Recreate missing/damaged bytes from the retained snapshot when possible; otherwise
+                    // refuse to promote that pending record and keep recovery explicitly pending!
+                    var verifiedPendingRecords: [PersistedFailedSaveRecord] = []
+                    var verifiedStrippedPendingRecords: [PersistedFailedSaveRecord] = []
+                    var verifiedPendingByID: [UUID: (record: PersistedFailedSaveRecord, strippedRecord: PersistedFailedSaveRecord, fileURL: URL, snapshot: String)] = [:]
+                    var unverifiedIDs = Set<UUID>()
+
+                    func ensurePendingPayloadVerified(
+                        _ rec: PersistedFailedSaveRecord,
+                        fileURL: URL,
+                        retainedSnapshot: String?
+                    ) -> Bool {
+                        if Self.verifySpillPayloadOnWorker(
+                            at: fileURL,
+                            expectedByteSize: rec.snapshotByteSize,
+                            expectedDigest: rec.snapshotDigestSHA256,
+                            reader: customReader
+                        ) {
+                            return true
+                        }
+                        if let snap = retainedSnapshot, !snap.isEmpty {
+                            let snapData = Data(snap.utf8)
+                            if snapData.count == rec.snapshotByteSize
+                                && FeedbackAttachmentClient.digest(snapData) == rec.snapshotDigestSHA256 {
+                                do {
+                                    try spillWriter(snapData, fileURL)
+                                    Self.writePendingMarkerLocked(rec, in: spillDir)
+                                    return Self.verifySpillPayloadOnWorker(
+                                        at: fileURL,
+                                        expectedByteSize: rec.snapshotByteSize,
+                                        expectedDigest: rec.snapshotDigestSHA256,
+                                        reader: customReader
+                                    )
+                                } catch {
+                                    return false
+                                }
+                            }
+                        }
+                        return false
+                    }
+
+                    for (pendingID, pendingVal) in pendingSnapshot where !removedIDs.contains(pendingID) {
+                        let candidateSnap = !pendingVal.snapshot.isEmpty ? pendingVal.snapshot : pendingSnapshotsFromMain[pendingID]
+                        if ensurePendingPayloadVerified(pendingVal.record, fileURL: pendingVal.fileURL, retainedSnapshot: candidateSnap) {
+                            verifiedPendingRecords.append(pendingVal.record)
+                            verifiedStrippedPendingRecords.append(pendingVal.strippedRecord)
+                            verifiedPendingByID[pendingID] = pendingVal
+                        } else {
+                            unverifiedIDs.insert(pendingID)
+                        }
+                    }
+
+                    var filteredLocalRecords: [PersistedFailedSaveRecord] = []
+                    var filteredStrippedLocalRecords: [PersistedFailedSaveRecord] = []
+                    for (rec, strippedRec) in zip(index.entries, strippedFallback.entries) {
+                        if pendingIDsFromLocal.contains(rec.id) && verifiedPendingByID[rec.id] == nil {
+                            let fileURL = spillDir.appendingPathComponent(rec.spilledFilename)
+                            let candidateSnap = pendingSnapshotsFromMain[rec.id] ?? pendingSnapshot[rec.id]?.snapshot
+                            if ensurePendingPayloadVerified(rec, fileURL: fileURL, retainedSnapshot: candidateSnap) {
+                                filteredLocalRecords.append(rec)
+                                filteredStrippedLocalRecords.append(strippedRec)
+                            } else {
+                                unverifiedIDs.insert(rec.id)
+                            }
+                        } else if !unverifiedIDs.contains(rec.id) {
+                            filteredLocalRecords.append(rec)
+                            filteredStrippedLocalRecords.append(strippedRec)
+                        }
+                    }
+                    unverifiedPendingIDs = Array(unverifiedIDs)
+
                     committedEntries = try Self.mergeAndPublishIndexLocked(
-                        localRecords: index.entries,
-                        strippedLocalRecords: strippedFallback.entries,
-                        pendingUnindexedRecords: pendingList,
-                        strippedPendingUnindexedRecords: strippedPendingList,
+                        localRecords: filteredLocalRecords,
+                        strippedLocalRecords: filteredStrippedLocalRecords,
+                        pendingUnindexedRecords: verifiedPendingRecords,
+                        strippedPendingUnindexedRecords: verifiedStrippedPendingRecords,
                         latestConsentOverlays: consentOverlays,
                         retainedUnreadableRecords: retainedUnreadable,
                         explicitlyRemovedIDs: removedIDs,
@@ -1672,15 +1866,26 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         customIndexWriter: customIndexWriter
                     )
                     indexSaved = true
+                    for removedID in removedIDs {
+                        Self.removePendingMarkersLocked(for: removedID, upToGeneration: nil, in: spillDir)
+                    }
+                    let committedByID = Dictionary(committedEntries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
                     if let self {
-                        let committedByID = Dictionary(committedEntries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
                         self.spillCoordinatorLock.lock()
                         for (pendingID, pendingVal) in pendingSnapshot {
                             if removedIDs.contains(pendingID) {
                                 self.pendingUnindexedRecordsByID.removeValue(forKey: pendingID)
-                            } else if let committed = committedByID[pendingID],
-                                      committed.effectiveStorageGeneration >= pendingVal.record.effectiveStorageGeneration {
+                            } else if verifiedPendingByID[pendingID] != nil,
+                                      let committed = committedByID[pendingID],
+                                      committed.effectiveStorageGeneration >= pendingVal.record.effectiveStorageGeneration,
+                                      Self.verifySpillPayloadOnWorker(
+                                        at: spillDir.appendingPathComponent(committed.spilledFilename),
+                                        expectedByteSize: committed.snapshotByteSize,
+                                        expectedDigest: committed.snapshotDigestSHA256,
+                                        reader: customReader
+                                      ) {
                                 self.pendingUnindexedRecordsByID.removeValue(forKey: pendingID)
+                                Self.removePendingMarkersLocked(for: pendingID, upToGeneration: committed.effectiveStorageGeneration, in: spillDir)
                                 committedPendingIDs.append(pendingID)
                                 committedPendingByID[pendingID] = (
                                     url: spillDir.appendingPathComponent(committed.spilledFilename),
@@ -1689,6 +1894,22 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             }
                         }
                         self.spillCoordinatorLock.unlock()
+                    }
+                    for localPendingID in pendingIDsFromLocal where !removedIDs.contains(localPendingID) && committedPendingByID[localPendingID] == nil && !unverifiedIDs.contains(localPendingID) {
+                        if let committed = committedByID[localPendingID],
+                           Self.verifySpillPayloadOnWorker(
+                            at: spillDir.appendingPathComponent(committed.spilledFilename),
+                            expectedByteSize: committed.snapshotByteSize,
+                            expectedDigest: committed.snapshotDigestSHA256,
+                            reader: customReader
+                           ) {
+                            Self.removePendingMarkersLocked(for: localPendingID, upToGeneration: committed.effectiveStorageGeneration, in: spillDir)
+                            committedPendingIDs.append(localPendingID)
+                            committedPendingByID[localPendingID] = (
+                                url: spillDir.appendingPathComponent(committed.spilledFilename),
+                                generation: committed.effectiveStorageGeneration
+                            )
+                        }
                     }
                     if let retiredURL = retiringSpillURLAfterCommit {
                         do {
@@ -1704,7 +1925,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 indexSaved = false
             }
             let effectiveSucceededIDs = indexSaved ? Array(Set(succeededEntryIDs + committedPendingIDs)) : []
-            let fullyDurable = priorSpillSucceeded && indexSaved
+            let effectiveFailedIDs = Array(Set(failedEntryIDs + unverifiedPendingIDs))
+            let effectiveIndexSaved = indexSaved && unverifiedPendingIDs.isEmpty
+            let fullyDurable = priorSpillSucceeded && effectiveIndexSaved
             Task { @MainActor [weak self] in
                 if let self {
                     if indexSaved {
@@ -1727,8 +1950,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 self.failedSpillCleanupFailures.removeAll { $0.url.standardizedFileURL == retiredURL.standardizedFileURL }
                             }
                         }
-                        if self.statusKey == "Could not save recovery metadata for failed reports. Keep this window open and save a copy." {
-                            self.setManagedStatusKey(nil)
+                        if unverifiedPendingIDs.isEmpty {
+                            if self.statusKey == "Could not save recovery metadata for failed reports. Keep this window open and save a copy." {
+                                self.setManagedStatusKey(nil)
+                            }
+                        } else {
+                            self.setManagedStatusKey("Could not save recovery metadata for failed reports. Keep this window open and save a copy.")
                         }
                     } else {
                         self.setManagedStatusKey("Could not save recovery metadata for failed reports. Keep this window open and save a copy.")
@@ -1737,9 +1964,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         effectiveToken,
                         durable: fullyDurable,
                         indexGeneration: indexGeneration,
-                        indexSaved: indexSaved,
+                        indexSaved: effectiveIndexSaved,
                         succeededEntryIDs: effectiveSucceededIDs,
-                        failedEntryIDs: failedEntryIDs
+                        failedEntryIDs: effectiveFailedIDs
                     )
                 }
                 completion?()
@@ -1886,6 +2113,42 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         listedURLs = (try? enumerator(spillDir)) ?? []
                     } else {
                         listedURLs = (try? FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)) ?? []
+                    }
+                    // H28-03: Inspect cross-process durable pending ownership markers under the lock
+                    // BEFORE sweeping unlisted spill files so a second launch never deletes a pending
+                    // payload still owned by another instance whose index write failed!
+                    let committedGenByID: [UUID: UInt64] = Dictionary(
+                        retainedRecordsForIndex.map { ($0.id, $0.effectiveStorageGeneration) },
+                        uniquingKeysWith: { max($0, $1) }
+                    )
+                    for fileURL in listedURLs {
+                        let name = fileURL.lastPathComponent
+                        guard name.hasPrefix(Self.failedSavePendingMarkerPrefix), name.hasSuffix(".json") else { continue }
+                        guard let markerData = try? BoundedFileReader.read(fileURL, maxBytes: 64 * 1024, rejectSymlink: true),
+                              let marker = try? JSONDecoder().decode(PendingSpillOwnershipMarker.self, from: markerData),
+                              marker.version == 1,
+                              !marker.spilledFilename.contains("/"),
+                              marker.spilledFilename.hasPrefix("failed-save-"),
+                              marker.spilledFilename.hasSuffix(".md") else {
+                            continue
+                        }
+                        if let committedGen = committedGenByID[marker.id], committedGen >= marker.storageGeneration {
+                            try? FileManager.default.removeItem(at: fileURL)
+                            continue
+                        }
+                        let ownerAlive = (marker.ownerPID > 0) && (Darwin.kill(marker.ownerPID, 0) == 0 || errno == EPERM)
+                        let payloadURL = spillDir.appendingPathComponent(marker.spilledFilename)
+                        let payloadIntact = Self.verifySpillPayloadOnWorker(
+                            at: payloadURL,
+                            expectedByteSize: marker.snapshotByteSize,
+                            expectedDigest: marker.snapshotDigestSHA256,
+                            reader: reader
+                        )
+                        if ownerAlive || payloadIntact {
+                            keptFilenames.insert(marker.spilledFilename)
+                        } else {
+                            try? FileManager.default.removeItem(at: fileURL)
+                        }
                     }
                     for fileURL in listedURLs {
                         let name = fileURL.lastPathComponent
@@ -2125,10 +2388,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             var payloadSucceededByEntryID: [UUID: Bool] = Dictionary(uniqueKeysWithValues: candidates.map { ($0.entryID, false) })
             var duplicateOutcome: (request: DuplicateSpillVerifyRequest, finalURL: URL?, repaired: Bool, payloadSucceeded: Bool)? =
                 duplicateSpillVerifyRequest.map { ($0, nil, false, false) }
-            var newlyWrittenUnindexed: [UUID: (record: PersistedFailedSaveRecord, strippedRecord: PersistedFailedSaveRecord, fileURL: URL)] = [:]
+            var newlyWrittenUnindexed: [UUID: (record: PersistedFailedSaveRecord, strippedRecord: PersistedFailedSaveRecord, fileURL: URL, snapshot: String)] = [:]
             var publishedMetadataRevByID: [UUID: UInt64] = [:]
             var committedPendingIDs: [UUID] = []
             var committedPendingByID: [UUID: (url: URL, generation: UInt64)] = [:]
+            var unverifiedPendingIDs: [UUID] = []
             var indexSaved = false
             var cleanupErrors: [(URL, Error)] = []
 
@@ -2137,34 +2401,26 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 var extraStrippedByID: [UUID: PersistedFailedSaveRecord] = [:]
                 var obsoleteToRemoveAfterCommit: [URL] = Array(remainingObsolete.values)
 
-                // H26-08: Verify existing spilled copy for duplicate failed saves before touching it;
-                // reuse verified bytes in place, or repair to a new generation and retire the broken
-                // copy ONLY after replacement bytes AND index commit are both durable!
+                // H26-08, H28-03, H28-10: Verify existing spilled copy for duplicate failed saves before touching it;
+                // reuse verified bytes in place, or repair to a new generation (writing a durable pending ownership
+                // marker under the lock before indexing) and retire the broken copy ONLY after replacement bytes
+                // AND index commit are both durable!
                 if let dup = duplicateSpillVerifyRequest {
-                    let maxAllowedBytes = max(32 * 1024 * 1024, dup.expectedByteSize)
-                    let existingValid: Bool = {
-                        do {
-                            let data: Data
-                            if let customReader {
-                                data = try customReader(dup.existingURL)
-                            } else {
-                                data = try BoundedFileReader.read(dup.existingURL, maxBytes: maxAllowedBytes, rejectSymlink: true)
-                            }
-                            return data.count == dup.expectedByteSize
-                                && FeedbackAttachmentClient.digest(data) == dup.expectedDigest
-                                && String(data: data, encoding: .utf8) != nil
-                        } catch {
-                            return false
-                        }
-                    }()
+                    let existingValid = Self.verifySpillPayloadOnWorker(
+                        at: dup.existingURL,
+                        expectedByteSize: dup.expectedByteSize,
+                        expectedDigest: dup.expectedDigest,
+                        reader: customReader
+                    )
                     if existingValid {
                         duplicateOutcome = (dup, dup.existingURL, false, true)
                     } else {
                         do {
                             try writer(Data(dup.incomingSnapshot.utf8), dup.replacementURL)
+                            Self.writePendingMarkerLocked(dup.replacementRecord, in: spillDir)
                             extraRecordsByID[dup.entryID] = dup.replacementRecord
                             extraStrippedByID[dup.entryID] = dup.strippedReplacementRecord
-                            newlyWrittenUnindexed[dup.entryID] = (dup.replacementRecord, dup.strippedReplacementRecord, dup.replacementURL)
+                            newlyWrittenUnindexed[dup.entryID] = (dup.replacementRecord, dup.strippedReplacementRecord, dup.replacementURL, dup.incomingSnapshot)
                             if dup.existingURL.standardizedFileURL != dup.replacementURL.standardizedFileURL {
                                 obsoleteToRemoveAfterCommit.append(dup.existingURL)
                             }
@@ -2179,10 +2435,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     let data = Data(candidate.snapshot.utf8)
                     do {
                         try writer(data, candidate.targetURL)
+                        Self.writePendingMarkerLocked(candidate.record, in: spillDir)
                         payloadSucceededByEntryID[candidate.entryID] = true
                         extraRecordsByID[candidate.entryID] = candidate.record
                         extraStrippedByID[candidate.entryID] = candidate.strippedRecord
-                        newlyWrittenUnindexed[candidate.entryID] = (candidate.record, candidate.strippedRecord, candidate.targetURL)
+                        newlyWrittenUnindexed[candidate.entryID] = (candidate.record, candidate.strippedRecord, candidate.targetURL, candidate.snapshot)
                         if let oldURL = candidate.obsoleteURL,
                            oldURL.standardizedFileURL != candidate.targetURL.standardizedFileURL {
                             obsoleteToRemoveAfterCommit.append(oldURL)
@@ -2211,7 +2468,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     return result
                 }
 
-                let pendingSnapshot: [UUID: (record: PersistedFailedSaveRecord, strippedRecord: PersistedFailedSaveRecord, fileURL: URL)]
+                let pendingSnapshot: [UUID: (record: PersistedFailedSaveRecord, strippedRecord: PersistedFailedSaveRecord, fileURL: URL, snapshot: String)]
                 let consentOverlays: [UUID: (includeFailureDiagnostics: Bool, metadataRevision: UInt64)]
                 if let self {
                     self.spillCoordinatorLock.lock()
@@ -2223,13 +2480,51 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     consentOverlays = [:]
                 }
 
-                let combinedLocal = applyExtras(existingLocalRecords, extras: extraRecordsByID)
-                let combinedStripped = applyExtras(existingStrippedLocalRecords, extras: extraStrippedByID)
+                // H28-03: Verify every pending record's payload under the lock before merging it
+                // into the index (recreating from retained snapshot if needed).
+                var verifiedPendingList: [PersistedFailedSaveRecord] = []
+                var verifiedStrippedPendingList: [PersistedFailedSaveRecord] = []
+                var verifiedPendingByID: [UUID: (record: PersistedFailedSaveRecord, strippedRecord: PersistedFailedSaveRecord, fileURL: URL, snapshot: String)] = [:]
+                var unverifiedIDs = Set<UUID>()
+                for (pendingID, pendingVal) in pendingSnapshot where !removedIDs.contains(pendingID) && extraRecordsByID[pendingID] == nil {
+                    var ok = Self.verifySpillPayloadOnWorker(
+                        at: pendingVal.fileURL,
+                        expectedByteSize: pendingVal.record.snapshotByteSize,
+                        expectedDigest: pendingVal.record.snapshotDigestSHA256,
+                        reader: customReader
+                    )
+                    if !ok, !pendingVal.snapshot.isEmpty {
+                        let snapData = Data(pendingVal.snapshot.utf8)
+                        if snapData.count == pendingVal.record.snapshotByteSize
+                            && FeedbackAttachmentClient.digest(snapData) == pendingVal.record.snapshotDigestSHA256 {
+                            if (try? writer(snapData, pendingVal.fileURL)) != nil {
+                                Self.writePendingMarkerLocked(pendingVal.record, in: spillDir)
+                                ok = Self.verifySpillPayloadOnWorker(
+                                    at: pendingVal.fileURL,
+                                    expectedByteSize: pendingVal.record.snapshotByteSize,
+                                    expectedDigest: pendingVal.record.snapshotDigestSHA256,
+                                    reader: customReader
+                                )
+                            }
+                        }
+                    }
+                    if ok {
+                        verifiedPendingList.append(pendingVal.record)
+                        verifiedStrippedPendingList.append(pendingVal.strippedRecord)
+                        verifiedPendingByID[pendingID] = pendingVal
+                    } else {
+                        unverifiedIDs.insert(pendingID)
+                    }
+                }
+                unverifiedPendingIDs = Array(unverifiedIDs)
+
+                let combinedLocal = applyExtras(existingLocalRecords.filter { !unverifiedIDs.contains($0.id) }, extras: extraRecordsByID)
+                let combinedStripped = applyExtras(existingStrippedLocalRecords.filter { !unverifiedIDs.contains($0.id) }, extras: extraStrippedByID)
                 let committedEntries = try Self.mergeAndPublishIndexLocked(
                     localRecords: combinedLocal,
                     strippedLocalRecords: combinedStripped,
-                    pendingUnindexedRecords: pendingSnapshot.values.map(\.record),
-                    strippedPendingUnindexedRecords: pendingSnapshot.values.map(\.strippedRecord),
+                    pendingUnindexedRecords: verifiedPendingList,
+                    strippedPendingUnindexedRecords: verifiedStrippedPendingList,
                     latestConsentOverlays: consentOverlays,
                     retainedUnreadableRecords: retainedUnreadable,
                     explicitlyRemovedIDs: removedIDs,
@@ -2242,6 +2537,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 indexSaved = true
                 for rec in committedEntries {
                     publishedMetadataRevByID[rec.id] = rec.effectiveMetadataRevision
+                    Self.removePendingMarkersLocked(for: rec.id, upToGeneration: rec.effectiveStorageGeneration, in: spillDir)
+                }
+                for removedID in removedIDs {
+                    Self.removePendingMarkersLocked(for: removedID, upToGeneration: nil, in: spillDir)
                 }
                 if let self {
                     let committedByID = Dictionary(committedEntries.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
@@ -2249,8 +2548,15 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     for (pendingID, pendingVal) in pendingSnapshot {
                         if removedIDs.contains(pendingID) {
                             self.pendingUnindexedRecordsByID.removeValue(forKey: pendingID)
-                        } else if let committed = committedByID[pendingID],
-                                  committed.effectiveStorageGeneration >= pendingVal.record.effectiveStorageGeneration {
+                        } else if verifiedPendingByID[pendingID] != nil,
+                                  let committed = committedByID[pendingID],
+                                  committed.effectiveStorageGeneration >= pendingVal.record.effectiveStorageGeneration,
+                                  Self.verifySpillPayloadOnWorker(
+                                    at: spillDir.appendingPathComponent(committed.spilledFilename),
+                                    expectedByteSize: committed.snapshotByteSize,
+                                    expectedDigest: committed.snapshotDigestSHA256,
+                                    reader: customReader
+                                  ) {
                             self.pendingUnindexedRecordsByID.removeValue(forKey: pendingID)
                             committedPendingIDs.append(pendingID)
                             committedPendingByID[pendingID] = (
@@ -2314,8 +2620,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             if indexSaved {
                 succeededEntryIDs.append(contentsOf: committedPendingIDs)
             }
+            failedEntryIDs.append(contentsOf: unverifiedPendingIDs)
             let allSpillsOK = failedEntryIDs.isEmpty
-            let fullyDurable = allSpillsOK && indexSaved
+            let effectiveIndexSaved = indexSaved && unverifiedPendingIDs.isEmpty
+            let fullyDurable = allSpillsOK && effectiveIndexSaved
 
             Task { @MainActor [weak self] in
                 guard let self else { completion?(); return }
@@ -2359,9 +2667,22 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                         needsPostCommitMetadataPublish = true
                                     }
                                 } else if dupOut.repaired {
+                                    // H28-10: Keep usable incoming snapshot AND generation-matched
+                                    // pending URL when replacement write succeeded but index failed!
                                     item.pendingUnindexedSpillURL = finalURL
                                     item.pendingUnindexedSpillGeneration = dupOut.request.storageGeneration
+                                    if item.snapshot.isEmpty {
+                                        item.snapshot = dupOut.request.incomingSnapshot
+                                    }
+                                } else if item.snapshot.isEmpty {
+                                    item.snapshot = dupOut.request.incomingSnapshot
                                 }
+                            } else {
+                                // H28-10: Replacement write failed for a broken committed spill file:
+                                // retain the usable incoming snapshot against the active generation so
+                                // immediate copy/retry recovers the exact original report!
+                                item.snapshot = dupOut.request.incomingSnapshot
+                                item.lastRetryErrorKey = "Could not save recovery metadata for failed reports. Keep this window open and save a copy."
                             }
                         }
                     } else if dupOut.repaired, let finalURL = dupOut.finalURL {
@@ -2416,7 +2737,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     effectiveRecoveryToken,
                     durable: fullyDurable,
                     indexGeneration: indexGeneration,
-                    indexSaved: indexSaved,
+                    indexSaved: effectiveIndexSaved,
                     succeededEntryIDs: succeededEntryIDs,
                     failedEntryIDs: failedEntryIDs
                 )
@@ -2433,7 +2754,18 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             completion(entry.snapshot)
             return
         }
-        guard let spillURL = entry.spilledSnapshotURL else {
+        // H28-10: Try a generation-matched pending replacement copy before falling back to
+        // `spilledSnapshotURL`, applying identical length, SHA-256, and UTF-8 verification!
+        var candidateURLs: [URL] = []
+        if let pendingURL = entry.pendingUnindexedSpillURL,
+           entry.pendingUnindexedSpillGeneration == entry.storageGeneration {
+            candidateURLs.append(pendingURL)
+        }
+        if let spillURL = entry.spilledSnapshotURL,
+           !candidateURLs.contains(where: { $0.standardizedFileURL == spillURL.standardizedFileURL }) {
+            candidateURLs.append(spillURL)
+        }
+        guard !candidateURLs.isEmpty else {
             completion(nil)
             return
         }
@@ -2443,23 +2775,26 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         Self.failedSaveSpillIOQueue.async {
             let maxAllowedBytes = max(32 * 1024 * 1024, expectedByteSize)
             let decoded: String? = {
-                do {
-                    // H23-18 / H24-20: Read & verify >32 MiB self-written snapshots off-main!
-                    let data: Data
-                    if let reader {
-                        data = try reader(spillURL)
-                    } else {
-                        data = try BoundedFileReader.read(spillURL, maxBytes: maxAllowedBytes, rejectSymlink: true)
+                for candidateURL in candidateURLs {
+                    do {
+                        // H23-18 / H24-20: Read & verify >32 MiB self-written snapshots off-main!
+                        let data: Data
+                        if let reader {
+                            data = try reader(candidateURL)
+                        } else {
+                            data = try BoundedFileReader.read(candidateURL, maxBytes: maxAllowedBytes, rejectSymlink: true)
+                        }
+                        guard data.count == expectedByteSize,
+                              FeedbackAttachmentClient.digest(data) == expectedDigest,
+                              let text = String(data: data, encoding: .utf8) else {
+                            continue
+                        }
+                        return text
+                    } catch {
+                        continue
                     }
-                    guard data.count == expectedByteSize,
-                          FeedbackAttachmentClient.digest(data) == expectedDigest,
-                          let text = String(data: data, encoding: .utf8) else {
-                        return nil
-                    }
-                    return text
-                } catch {
-                    return nil
                 }
+                return nil
             }()
             Task { @MainActor in
                 completion(decoded)
@@ -2488,6 +2823,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         if let existingIdx = failedReportSaves.firstIndex(where: matchesSamePayload) {
             failedReportSaves[existingIdx].lastRetryErrorKey = entry.lastRetryErrorKey
             if let existingSpillURL = failedReportSaves[existingIdx].spilledSnapshotURL, !entry.snapshot.isEmpty {
+                // H28-10: Retain incoming snapshot against the active generation until verified/committed!
+                failedReportSaves[existingIdx].snapshot = entry.snapshot
                 failedReportSaves[existingIdx].storageGeneration &+= 1
                 failedReportSaves[existingIdx].isSpillWriteInFlight = true
                 let nextGen = failedReportSaves[existingIdx].storageGeneration
@@ -2521,6 +2858,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             var existing = overflowFailedReportSaves.remove(at: overflowIdx)
             existing.lastRetryErrorKey = entry.lastRetryErrorKey
             if let existingSpillURL = existing.spilledSnapshotURL, !entry.snapshot.isEmpty {
+                // H28-10: Retain incoming snapshot for overflow duplicate rows as well!
+                existing.snapshot = entry.snapshot
                 existing.storageGeneration &+= 1
                 existing.isSpillWriteInFlight = true
                 let nextGen = existing.storageGeneration
@@ -2811,8 +3150,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         latestFailedSaveRetryReqByID[id, default: 0] &+= 1
         let capturedRetryReq = latestFailedSaveRetryReqByID[id]!
         let beforeHook = Self.beforeReportWriteHookForTesting
+        let replaceConfirmProvider = replaceConfirmationProviderForTesting
         // Capture destination expectation AT confirmation so independent files created or changed
-        // before queued write execution are never overwritten silently (H25-04).
+        // before queued write execution are never overwritten silently (H25-04, H28-04).
         let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
         let performWrite: (FailedReportSave, String) -> Void = { [weak self] liveEntry, finalSnapshot in
             let finalBytes = Data(finalSnapshot.utf8)
@@ -2822,8 +3162,43 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     Task { @MainActor in completion?(false) }
                     return
                 }
+                let resolvedExp: DestinationExpectation
+                if writer == nil {
+                    switch DestinationPublicationQueue.shared.resolveEffectiveExpectationOffMain(
+                        targetURL: url,
+                        expectation: expectation,
+                        selfPublishedRevision: selfPubRev,
+                        hostWindow: nil,
+                        confirmationProvider: replaceConfirmProvider
+                    ) {
+                    case .success(let exp):
+                        resolvedExp = exp
+                    case .failure(let resolveError):
+                        if (resolveError as? CocoaError)?.code == .userCancelled {
+                            releaseQueue(.cancelled, nil)
+                            Task { @MainActor in completion?(false) }
+                            return
+                        }
+                        releaseQueue(.failed, nil)
+                        Task { @MainActor [weak self] in
+                            guard let self else { completion?(false); return }
+                            self.mutateFailedReportSave(id) { item in
+                                item.lastRetryErrorKey = "Could not save the report. You can copy it instead."
+                            }
+                            completion?(false)
+                        }
+                        return
+                    }
+                    if isSuperseded() {
+                        releaseQueue(.superseded, nil)
+                        Task { @MainActor in completion?(false) }
+                        return
+                    }
+                } else {
+                    resolvedExp = expectation
+                }
                 let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
-                if expectation == .captureTimedOut {
+                if resolvedExp == .captureTimedOut {
                     writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
                 } else if let writer {
                     writeResult = Result {
@@ -2836,7 +3211,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         try PrivateFileWriter.writeAtomicWithExpectation(
                             finalBytes,
                             to: url,
-                            expectation: expectation,
+                            expectation: resolvedExp,
                             selfPublishedRevision: selfPubRev
                         )
                     }
@@ -2982,6 +3357,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     var confirmOldestDraftEvictionForTesting: ((ArchivedDraft) -> DraftEvictionChoice)?
     var saveArchivedDraftDestinationProviderForTesting: ((ArchivedDraft) -> URL?)?
     var archivedDraftWriterForTesting: ((String, URL) throws -> Void)?
+    /// Injectable replacement confirmation provider for report/archive save flows (`H28-04`).
+    var replaceConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
 
     /// Unlocks a stalled parent `Discard Draft` operation when app termination is cancelled or the
     /// bounded discard deadline expires so rescue actions (Copy, Save, Edit, Retry Discard) become
@@ -3449,8 +3826,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         latestSaveRequestID &+= 1
         let saveReqID = latestSaveRequestID
         let beforeHook = Self.beforeReportWriteHookForTesting
+        let replaceConfirmProvider = replaceConfirmationProviderForTesting
         // Serialize report saves per destination with destination expectation captured at
-        // confirmation so an independent file created/changed before execution is never overwritten (H11-16, H25-04).
+        // confirmation so an independent file created/changed before execution is never overwritten (H11-16, H25-04, H28-04).
         let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
         DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, releaseQueue in
             if isSuperseded() {
@@ -3460,8 +3838,43 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 }
                 return
             }
+            let resolvedExp: DestinationExpectation
+            var resolveErr: Error? = nil
+            if writer == nil {
+                switch DestinationPublicationQueue.shared.resolveEffectiveExpectationOffMain(
+                    targetURL: url,
+                    expectation: expectation,
+                    selfPublishedRevision: selfPubRev,
+                    hostWindow: nil,
+                    confirmationProvider: replaceConfirmProvider
+                ) {
+                case .success(let exp):
+                    resolvedExp = exp
+                case .failure(let err):
+                    if (err as? CocoaError)?.code == .userCancelled {
+                        releaseQueue(.cancelled, nil)
+                        Task { @MainActor in
+                            completion?(false, false)
+                        }
+                        return
+                    }
+                    resolvedExp = expectation
+                    resolveErr = err
+                }
+                if resolveErr == nil && isSuperseded() {
+                    releaseQueue(.superseded, nil)
+                    Task { @MainActor in
+                        completion?(false, false)
+                    }
+                    return
+                }
+            } else {
+                resolvedExp = expectation
+            }
             let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
-            if expectation == .captureTimedOut {
+            if let resolveErr {
+                writeResult = .failure(resolveErr)
+            } else if resolvedExp == .captureTimedOut {
                 writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
             } else if let writer {
                 writeResult = Result {
@@ -3474,7 +3887,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     try PrivateFileWriter.writeAtomicWithExpectation(
                         expectedBytes,
                         to: url,
-                        expectation: expectation,
+                        expectation: resolvedExp,
                         selfPublishedRevision: selfPubRev
                     )
                 }
@@ -3739,6 +4152,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let defaultFilename = url.lastPathComponent.isEmpty ? "FluxMarkdown-oldest-draft.md" : url.lastPathComponent
             let customArchivedWriter = archivedDraftWriterForTesting
             let beforeHook = Self.beforeReportWriteHookForTesting
+            let replaceConfirmProvider = replaceConfirmationProviderForTesting
 
             let writeExportBody: (String, Bool, UInt64, Bool, Bool, FeedbackMaterialWindow.ExportedMaterialInventory?) -> Void = { [weak self] reportBody, hadIncludedMaterials, capturedMaterialEditRev, hadSelectedResources, hadDistinctAlternateDiagnostics, exportedInventory in
                 let reportBytes = Data(reportBody.utf8)
@@ -3777,8 +4191,39 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         }
                         return
                     }
+                    let resolvedExp: DestinationExpectation
+                    var resolveErr: Error? = nil
+                    if customArchivedWriter == nil {
+                        switch DestinationPublicationQueue.shared.resolveEffectiveExpectationOffMain(
+                            targetURL: url,
+                            expectation: expectation,
+                            selfPublishedRevision: selfPubRev,
+                            hostWindow: nil,
+                            confirmationProvider: replaceConfirmProvider
+                        ) {
+                        case .success(let exp):
+                            resolvedExp = exp
+                        case .failure(let err):
+                            if (err as? CocoaError)?.code == .userCancelled {
+                                releaseQueue(.cancelled, nil)
+                                Task { @MainActor in completion(false) }
+                                return
+                            }
+                            resolvedExp = expectation
+                            resolveErr = err
+                        }
+                        if resolveErr == nil && isSuperseded() {
+                            releaseQueue(.superseded, nil)
+                            Task { @MainActor in completion(false) }
+                            return
+                        }
+                    } else {
+                        resolvedExp = expectation
+                    }
                     let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
-                    if expectation == .captureTimedOut {
+                    if let resolveErr {
+                        writeResult = .failure(resolveErr)
+                    } else if resolvedExp == .captureTimedOut {
                         writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
                     } else if let customArchivedWriter {
                         writeResult = Result {
@@ -3791,7 +4236,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             try PrivateFileWriter.writeAtomicWithExpectation(
                                 reportBytes,
                                 to: url,
-                                expectation: expectation,
+                                expectation: resolvedExp,
                                 selfPublishedRevision: selfPubRev
                             )
                         }
@@ -3859,7 +4304,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                         for: oldestID,
                                         label: oldestLabel,
                                         expectedExportedInventory: exportedInventory,
-                                        evictedDraft: oldest
+                                        evictedDraft: oldest,
+                                        expectedMaterialEditRevision: capturedMaterialEditRev
                                     )
                                 }
                                 self.setManagedStatusKey("Oldest draft saved. Started a new report.")
@@ -3872,7 +4318,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                             for: oldestID,
                                             label: oldestLabel,
                                             expectedExportedInventory: exportedInventory,
-                                            evictedDraft: oldest
+                                            evictedDraft: oldest,
+                                            expectedMaterialEditRevision: capturedMaterialEditRev
                                         )
                                     }
                                 }
@@ -3981,6 +4428,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         guard let idx = previousDrafts.firstIndex(where: { $0.id == id }) else { return false }
         let target = previousDrafts.remove(at: idx)
         archiveMutationGeneration &+= 1
+        // H28-02: Restoring an archived draft transfers it back to live ownership and invalidates
+        // any pending automatic archived cleanup action from an earlier export!
+        archivedCleanupRetrySeqByIncident[id, default: 0] &+= 1
+        archivedMaterialCleanupFailures.removeAll { $0.id == id }
+        dismissedArchivedCleanupFailures.removeAll { $0.id == id }
         if hasUnsavedEditableContent {
             let outgoingOrder = allocateArchiveOrder(preserving: currentDraftArchiveOrder)
             let outgoing = ArchivedDraft(

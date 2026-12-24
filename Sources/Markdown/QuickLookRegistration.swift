@@ -3040,25 +3040,58 @@ enum QuickLookRegistration {
             }
         }
 
-        // H15-01, H22-22: For an app-owned repair that verified cleanly, durably persist terminal
-        // `transactionState = "committed"` BEFORE removing the ledger or returning success, and
-        // only expose `pluginElectionRollbackState == "committed"` AFTER durable persistence succeeds!
+        // H15-01, H22-22, H28-12: For an app-owned repair where all Quick Look changes succeeded:
+        // - If editor verification ALSO completed (`ledgerEditorsRestored == true`), durably persist
+        //   terminal `transactionState = "committed"` and remove the ledger.
+        // - If a non-self prior editor role stayed unconfirmed (`ledgerEditorsRestored == false`),
+        //   commit the successful Quick Look changes separately while retaining ONLY the active
+        //   pending editor-role baselines so startup reconciliation restores a confirmed FluxMarkdown
+        //   takeover without rolling back successful extension/order changes or overriding an
+        //   independent third-party choice!
         // Installer-owned `FLUX_QL_CHANGE_LEDGER` keeps its separate pending-rollback contract.
         if ownsDefaultGUILedger, let effectiveLedgerPath {
             let targetURL = URL(fileURLWithPath: effectiveLedgerPath)
             if result.errors.isEmpty {
-                let previousTxState = transactionState
-                let previousElectionState = pluginElectionRollbackState
-                transactionState = "committed"
-                if pluginElectionRollbackState == "pending" {
-                    pluginElectionRollbackState = "committed"
-                }
-                if !writeUnifiedChangeLedger() {
-                    transactionState = previousTxState
-                    pluginElectionRollbackState = previousElectionState
-                    result.errors.append("repair-commit-ledger-failed")
-                } else if readTransactionID(at: targetURL) == transactionID {
-                    try? FileManager.default.removeItem(at: targetURL)
+                if ledgerEditorsRestored {
+                    let previousTxState = transactionState
+                    let previousElectionState = pluginElectionRollbackState
+                    transactionState = "committed"
+                    if pluginElectionRollbackState == "pending" {
+                        pluginElectionRollbackState = "committed"
+                    }
+                    if !writeUnifiedChangeLedger() {
+                        transactionState = previousTxState
+                        pluginElectionRollbackState = previousElectionState
+                        result.errors.append("repair-commit-ledger-failed")
+                    } else if readTransactionID(at: targetURL) == transactionID {
+                        try? FileManager.default.removeItem(at: targetURL)
+                    }
+                } else {
+                    let prevOrderWritten = ledgerOrderWritten
+                    let prevOrderIntent = ledgerOrderIntent
+                    let prevFlagWritten = ledgerFlagWritten
+                    let prevFlagIntent = ledgerFlagIntent
+                    let prevPluginWritten = ledgerPluginElectionWritten
+                    let prevElectionState = pluginElectionRollbackState
+                    // Commit successful Quick Look changes so startup reconciliation never rolls
+                    // them back, while keeping `transactionState = "active"` and `editorsRestored = false`.
+                    ledgerOrderWritten = false
+                    ledgerOrderIntent = false
+                    ledgerFlagWritten = false
+                    ledgerFlagIntent = false
+                    ledgerPluginElectionWritten = false
+                    if pluginElectionRollbackState == "pending" {
+                        pluginElectionRollbackState = "committed"
+                    }
+                    if !writeUnifiedChangeLedger() {
+                        ledgerOrderWritten = prevOrderWritten
+                        ledgerOrderIntent = prevOrderIntent
+                        ledgerFlagWritten = prevFlagWritten
+                        ledgerFlagIntent = prevFlagIntent
+                        ledgerPluginElectionWritten = prevPluginWritten
+                        pluginElectionRollbackState = prevElectionState
+                        result.errors.append("repair-commit-ledger-failed")
+                    }
                 }
             } else if ledgerEditorsRestored
                         && !ledgerOrderWritten && !ledgerOrderIntent

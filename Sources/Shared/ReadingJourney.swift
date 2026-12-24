@@ -169,11 +169,17 @@ final class ReadingJourneyStore:ObservableObject {
         return entry
     }
 
-    func consumeRestore(for url: URL, canonicalPath: String? = nil) -> ReadingSnapshot? {
-        let key = canonicalPath ?? Self.path(url)
-        guard let item = pending.removeValue(forKey: key) else { return nil }
+    /// Consumes a pending reading-state restore using an already-resolved canonical path with
+    /// ZERO synchronous filesystem/symlink resolution on the caller thread (`H28-05`).
+    func consumeRestore(canonicalPath: String) -> ReadingSnapshot? {
+        guard let item = pending.removeValue(forKey: canonicalPath) else { return nil }
         guard item.token == navigationToken else { return nil }
         return item.state
+    }
+
+    func consumeRestore(for url: URL, canonicalPath: String? = nil) -> ReadingSnapshot? {
+        let key = canonicalPath ?? Self.path(url)
+        return consumeRestore(canonicalPath: key)
     }
 
     func navigate(_ direction: Int, from url: URL, state: ReadingSnapshot, canonicalPath: String? = nil, controller: DocumentOpening = NSDocumentController.shared) {
@@ -266,10 +272,14 @@ final class ReadingJourneyBridge {
         let store=ReadingJourneyStore.shared
         webView.callAsyncJavaScript("window.updateReadingNavigation?.(back,forward)",arguments:["back":store.canBack,"forward":store.canForward],in:nil,in:.page,completionHandler:nil)
     }
-    static func restore(_ webView:WKWebView,url:URL,canonicalPath:String? = nil,store:ReadingJourneyStore = .shared) {
-        guard let state=store.consumeRestore(for:url,canonicalPath:canonicalPath) else{return}
+    static func restore(_ webView:WKWebView,canonicalPath:String,store:ReadingJourneyStore = .shared) {
+        guard let state=store.consumeRestore(canonicalPath:canonicalPath) else{return}
         webView.callAsyncJavaScript("window.closeDiagramFocus?.();window.restoreReadingState?.(state)",arguments:["state":state.object],in:nil,in:.page){_ in}
         (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom))
+    }
+    static func restore(_ webView:WKWebView,url:URL,canonicalPath:String? = nil,store:ReadingJourneyStore = .shared) {
+        let key = canonicalPath ?? ReadingJourneyStore.path(url)
+        restore(webView, canonicalPath: key, store: store)
     }
     static func handle(_ message:WKScriptMessage,url:URL?,canonicalPath:String? = nil,generation:String,allowNavigation:Bool,allowSave:Bool = true) {
         guard RendererBridgePolicy.accepts(message) else { return }

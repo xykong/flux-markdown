@@ -40,6 +40,7 @@ import {
     type ReadingState,
     refreshPreCommitReadingAnchor,
     restoreReadingState,
+    bindReadingDocumentIdentity,
     resyncScrollPosition,
     navigateReadingHistory,
     updateNavigation,
@@ -4867,6 +4868,7 @@ const windowBridgeExports: Pick<
     | 'diagramActionResult'
     | 'captureReadingState'
     | 'restoreReadingState'
+    | 'bindReadingDocumentIdentity'
     | 'resyncScrollPosition'
     | 'navigateReadingHistory'
     | 'updateReadingNavigation'
@@ -4905,6 +4907,7 @@ const windowBridgeExports: Pick<
     diagramActionResult,
     captureReadingState,
     restoreReadingState,
+    bindReadingDocumentIdentity,
     resyncScrollPosition,
     navigateReadingHistory: (direction: number) => {
         // Suppress background document history navigation while Help or Diagram Focus owns focus (W18-04).

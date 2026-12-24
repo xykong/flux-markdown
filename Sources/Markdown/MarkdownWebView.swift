@@ -853,6 +853,9 @@ struct MarkdownWebView: NSViewRepresentable {
             currentCanonicalFilePath = path
         }
         internal func bindForTesting(webView: NativeMagnifyingWebView, fileURL: URL?, rendererReady: Bool = true) {
+            if currentFileURL != fileURL {
+                documentURLIdentityGeneration &+= 1
+            }
             currentWebView = webView
             currentFileURL = fileURL
             committedDOMFileURL = rendererReady ? fileURL : nil
@@ -2258,7 +2261,8 @@ struct MarkdownWebView: NSViewRepresentable {
             frozenSettings: [String: Any],
             fileWriter: ((String, URL, @escaping (Result<Void, Error>) -> Void) -> Void)? = nil,
             beforeWriteHook: ((URL) -> Void)? = nil,
-            savePanelProvider: ((String, @escaping (URL?) -> Void) -> Void)? = nil
+            savePanelProvider: ((String, @escaping (URL?) -> Void) -> Void)? = nil,
+            replaceConfirmationProvider: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)? = nil
         ) {
             let expectedBytes = Data(htmlString.utf8)
             let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
@@ -2305,12 +2309,39 @@ struct MarkdownWebView: NSViewRepresentable {
                                         frozenSettings: frozenSettings,
                                         fileWriter: fileWriter,
                                         beforeWriteHook: beforeWriteHook,
-                                        savePanelProvider: savePanelProvider
+                                        savePanelProvider: savePanelProvider,
+                                        replaceConfirmationProvider: replaceConfirmationProvider
                                     )
                                 }
                             })
                         }
                     }
+                }
+                let resolvedExp: DestinationExpectation
+                if fileWriter == nil {
+                    switch DestinationPublicationQueue.shared.resolveEffectiveExpectationOffMain(
+                        targetURL: url,
+                        expectation: expectation,
+                        selfPublishedRevision: selfPubRev,
+                        hostWindow: nil,
+                        confirmationProvider: replaceConfirmationProvider
+                    ) {
+                    case .success(let exp):
+                        resolvedExp = exp
+                    case .failure(let resolveError):
+                        if (resolveError as? CocoaError)?.code == .userCancelled {
+                            releaseQueue(.cancelled, nil)
+                            return
+                        }
+                        finishWrite(.failure(resolveError))
+                        return
+                    }
+                    if isSuperseded() {
+                        releaseQueue(.superseded, nil)
+                        return
+                    }
+                } else {
+                    resolvedExp = expectation
                 }
                 if let fileWriter {
                     fileWriter(htmlString, url) { res in
@@ -2327,7 +2358,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         try PrivateFileWriter.writeAtomicWithExpectation(
                             expectedBytes,
                             to: url,
-                            expectation: expectation,
+                            expectation: resolvedExp,
                             selfPublishedRevision: selfPubRev
                         )
                     })
@@ -2337,12 +2368,19 @@ struct MarkdownWebView: NSViewRepresentable {
 
         /// Optional hook invoked right before expectation-checked default HTML publication (H25-04).
         internal var beforeHTMLWriteHookForTesting: ((URL) -> Void)?
+        /// Optional replacement confirmation providers for GUI HTML/PDF exports (H28-04).
+        internal var htmlReplaceConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
+        internal var pdfReplaceConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
+        /// Optional test observer for deferred canonical reading-identity binding on uncached source renders (H28-06).
+        internal var bindReadingIdentityEvaluatorForTesting: ((String, String, [String: Any]?) -> Void)?
+        internal var isDOMMountedForTesting: Bool { isDOMMountedForCurrentURL }
+        private var documentURLIdentityGeneration: UInt64 = 0
 
         /// Writes an already-validated HTML snapshot with frozen scope, settings, and snapshot-bound
         /// retry so a delayed write failure after reload, file switch, or teardown never attributes
         /// job A's error to a newer render B or drops recovery on subsequent failures (H8-07, H8-32, H9-13).
         /// Serialized per destination in confirmation order with destination expectation enforcement
-        /// so independent files created or modified after confirmation are never overwritten (H10-16, H25-04).
+        /// so independent files created or modified after confirmation are never overwritten (H10-16, H25-04, H28-04).
         internal func writeFrozenHTMLSnapshot(
             htmlString: String,
             to url: URL,
@@ -2357,9 +2395,11 @@ struct MarkdownWebView: NSViewRepresentable {
             let capturedFileWriter = htmlFileWriterForTesting
             let capturedBeforeHook = beforeHTMLWriteHookForTesting
             let capturedSavePanel = htmlSavePanelProviderForTesting
+            let capturedReplaceConfirm = htmlReplaceConfirmationProviderForTesting
+            weak let hostWindow = originWebView?.window
             let expectedBytes = Data(htmlString.utf8)
             let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
-            DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self, weak originWebView] isSuperseded, expectation, selfPubRev, releaseQueue in
+            DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self, weak originWebView, weak hostWindow] isSuperseded, expectation, selfPubRev, releaseQueue in
                 if isSuperseded() {
                     releaseQueue(.superseded, nil)
                     return
@@ -2424,7 +2464,8 @@ struct MarkdownWebView: NSViewRepresentable {
                                             frozenSettings: frozenSettings,
                                             fileWriter: capturedFileWriter,
                                             beforeWriteHook: capturedBeforeHook,
-                                            savePanelProvider: capturedSavePanel
+                                            savePanelProvider: capturedSavePanel,
+                                            replaceConfirmationProvider: capturedReplaceConfirm
                                         )
                                     }
                                 }
@@ -2453,6 +2494,32 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                     }
                 }
+                let resolvedExp: DestinationExpectation
+                if capturedFileWriter == nil {
+                    switch DestinationPublicationQueue.shared.resolveEffectiveExpectationOffMain(
+                        targetURL: url,
+                        expectation: expectation,
+                        selfPublishedRevision: selfPubRev,
+                        hostWindow: hostWindow,
+                        confirmationProvider: capturedReplaceConfirm
+                    ) {
+                    case .success(let exp):
+                        resolvedExp = exp
+                    case .failure(let resolveError):
+                        if (resolveError as? CocoaError)?.code == .userCancelled {
+                            releaseQueue(.cancelled, nil)
+                            return
+                        }
+                        finishWrite(.failure(resolveError))
+                        return
+                    }
+                    if isSuperseded() {
+                        releaseQueue(.superseded, nil)
+                        return
+                    }
+                } else {
+                    resolvedExp = expectation
+                }
                 if let capturedFileWriter {
                     capturedFileWriter(htmlString, url) { res in
                         switch res {
@@ -2468,7 +2535,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         try PrivateFileWriter.writeAtomicWithExpectation(
                             expectedBytes,
                             to: url,
-                            expectation: expectation,
+                            expectation: resolvedExp,
                             selfPublishedRevision: selfPubRev
                         )
                     })
@@ -2767,6 +2834,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 for notice in webView.subviews.compactMap({ $0 as? IncidentNotice }) where notice.failureKind != .rendererResources {
                     notice.removeFromSuperview()
                 }
+                documentURLIdentityGeneration &+= 1
                 currentFileURL = fileURL
                 // Track any queued position & search handoffs from initial binding WITHOUT calling
                 // synchronous `resolvingSymlinksInPath()` on the UI thread (H9-05, H10-06, H12-23).
@@ -3102,7 +3170,7 @@ struct MarkdownWebView: NSViewRepresentable {
             let customAnalysisProvider = self.renderAnalysisProviderForTesting
             let canonicalPathResolver = self.canonicalPathResolverForTesting ?? { ReadingJourneyStore.path($0) }
             let cachedCanonicalPathOnMain = self.currentCanonicalFilePath
-            let capturedScopeForDeferredCanonical = self.errorRegistry.scope
+            let capturedURLIdentityGen = self.documentURLIdentityGeneration
 
             activeRenderAnalysisTask = Task.detached(priority: .userInitiated) { [weak self, weak webView] in
                 defer { if acquiredAnalysisSlot { analysisLimiter.release() } }
@@ -3117,7 +3185,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 // canonical documentId, reading history, and Back navigation (H9-14, H24-30, H25-22, H26-11).
                 // For View Source (`viewMode == .source`), render in-memory text immediately without
                 // waiting on physical storage lookup, and defer optional canonical-path resolution
-                // through `analysisLimiter` ONLY when a worker slot is available (H27-13).
+                // through `analysisLimiter` ONLY when a worker slot is available (H27-13, H28-05, H28-06).
                 let resolvedCanonicalPath: String?
                 if let cachedCanonicalPathOnMain {
                     resolvedCanonicalPath = cachedCanonicalPathOnMain
@@ -3130,9 +3198,19 @@ struct MarkdownWebView: NSViewRepresentable {
                             await MainActor.run {
                                 guard let self,
                                       self.currentFileURL == url,
-                                      self.errorRegistry.scope == capturedScopeForDeferredCanonical,
-                                      self.currentCanonicalFilePath == nil else { return }
-                                self.currentCanonicalFilePath = resolved
+                                      self.documentURLIdentityGeneration == capturedURLIdentityGen else { return }
+                                if self.currentCanonicalFilePath == nil {
+                                    self.currentCanonicalFilePath = resolved
+                                }
+                                // H28-06: If an uncached source render already mounted while this
+                                // lookup was in flight, bind the resolved document ID and deferred
+                                // reading restore onto the still-current generation now!
+                                if let liveWebView = self.currentWebView,
+                                   self.committedDOMFileURL == url,
+                                   self.committedDOMCanonicalPath == nil,
+                                   self.isDOMMountedForCurrentURL {
+                                    self.bindResolvedCanonicalPathToCurrentRender(resolved, for: url, in: liveWebView)
+                                }
                             }
                         }
                     }
@@ -3225,6 +3303,8 @@ struct MarkdownWebView: NSViewRepresentable {
                     if let resolvedCanonicalPath {
                         self.currentCanonicalFilePath = resolvedCanonicalPath
                     }
+                    // Pick up a deferred canonical path if it already finished before options encoding (H28-06).
+                    let effectiveCanonicalPath = resolvedCanonicalPath ?? self.currentCanonicalFilePath
 
                     // Do not mutate the live WebView DOM if PDF printing began while image analysis was running.
                     if self.isExportingPDF {
@@ -3261,7 +3341,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
 
                     var renderedSnapshotZoom: Double? = nil
-                    if let canonicalPath = resolvedCanonicalPath {
+                    if let canonicalPath = effectiveCanonicalPath {
                         let journeyOptions = ReadingJourneyBridge.options(canonicalPath: canonicalPath)
                         if let readingState = journeyOptions["readingState"] as? [String: Any],
                            let z = readingState["zoom"] as? Double {
@@ -3488,7 +3568,9 @@ struct MarkdownWebView: NSViewRepresentable {
                             }
                             self.commitDOMGeneration(feedbackGeneration)
                             self.committedDOMFileURL = fileURL
-                            self.committedDOMCanonicalPath = self.currentCanonicalFilePath
+                            // Reflect whether this render actually sent `documentId` into JS so a
+                            // canonical lookup that finished mid-render still binds the mounted page (H28-06).
+                            self.committedDOMCanonicalPath = effectiveCanonicalPath
                             self.committedDOMGeneration = feedbackGeneration
                             self.isDOMMountedForCurrentURL = (self.currentFileURL == fileURL)
                             self.lastCommittedContentByURL = (url: fileURL, content: content)
@@ -3531,8 +3613,22 @@ struct MarkdownWebView: NSViewRepresentable {
                             self.starReminder?.rendered()
                             self.usage.rendered()
                             if let fileURL {
-                                ReadingJourneyBridge.restore(webView, url: fileURL, canonicalPath: resolvedCanonicalPath)
-                                self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: resolvedCanonicalPath)
+                                if let boundCanonical = effectiveCanonicalPath {
+                                    ReadingJourneyBridge.restore(webView, canonicalPath: boundCanonical)
+                                    self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: boundCanonical)
+                                } else if let lateCanonical = self.currentCanonicalFilePath {
+                                    // Canonical path resolved while JS was rendering: bind it now (H28-06).
+                                    self.bindResolvedCanonicalPathToCurrentRender(lateCanonical, for: fileURL, in: webView)
+                                } else if viewMode != .source {
+                                    ReadingJourneyBridge.restore(webView, url: fileURL, canonicalPath: nil)
+                                    self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: nil)
+                                } else {
+                                    // H28-05: Never call synchronous `ReadingJourneyStore.path(url)`
+                                    // on the main thread when finishing an uncached Source render!
+                                    // `applyPendingPosition` with `canonicalPath: nil` uses
+                                    // `allowBlockingResolve: false` and never blocks MainActor.
+                                    self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: nil)
+                                }
                             }
                             ReadingJourneyBridge.update(webView)
                             let reloadOutcome: Bool? = (effectiveIsDiskReload && effectiveReadGeneration < self.requestedReadGeneration) ? nil : true
@@ -3542,6 +3638,49 @@ struct MarkdownWebView: NSViewRepresentable {
                     }
                 }
             }
+        }
+
+        /// Binds an asynchronously resolved canonical path onto a still-current mounted render
+        /// (e.g., an uncached Source render that mounted before storage answered) so native Back
+        /// navigation, reading-state saves, and deferred history restores work without blocking
+        /// the main thread (`H28-05`, `H28-06`).
+        internal func bindResolvedCanonicalPathToCurrentRender(
+            _ canonicalPath: String,
+            for fileURL: URL,
+            in webView: WKWebView
+        ) {
+            guard currentWebView === webView,
+                  currentFileURL == fileURL,
+                  committedDOMFileURL == fileURL,
+                  isDOMMountedForCurrentURL,
+                  let boundGeneration = committedDOMGeneration,
+                  !boundGeneration.isEmpty,
+                  committedDOMCanonicalPath == nil || committedDOMCanonicalPath == canonicalPath else {
+                return
+            }
+            committedDOMCanonicalPath = canonicalPath
+            stagedDOMCanonicalPathByGeneration[boundGeneration] = canonicalPath
+            let docID = ReadingJourneyStore.documentID(canonicalPath: canonicalPath)
+            let savedState = ReadingJourneyStore.shared.state(canonicalPath: canonicalPath)
+            let savedObj = savedState?.object
+            bindReadingIdentityEvaluatorForTesting?(docID, boundGeneration, savedObj)
+            var jsArgs: [String: Any] = [
+                "docId": docID,
+                "generation": boundGeneration,
+            ]
+            if let savedObj {
+                jsArgs["saved"] = savedObj
+            }
+            webView.callAsyncJavaScript(
+                "return window.bindReadingDocumentIdentity?.(docId, generation, saved) ?? false;",
+                arguments: jsArgs,
+                in: nil,
+                in: .page,
+                completionHandler: nil
+            )
+            ReadingJourneyBridge.restore(webView, canonicalPath: canonicalPath)
+            applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
+            ReadingJourneyBridge.update(webView)
         }
 
         private func dispatchNextThemeUpdate(in webView: WKWebView) {
@@ -4765,7 +4904,7 @@ struct MarkdownWebView: NSViewRepresentable {
             }
 
             let protectedURLs = expectedFileURL.map { [$0] } ?? []
-            // Resolve protected input identity off the main thread inside WebRendererHost.exportPDF (H8-06, H11-03, H12-05, H14-09, H16-10).
+            // Resolve protected input identity off the main thread inside WebRendererHost.exportPDF (H8-06, H11-03, H12-05, H14-09, H16-10, H28-04).
             _ = WebRendererHost.exportPDF(
                 from: webView,
                 in: window,
@@ -4774,6 +4913,7 @@ struct MarkdownWebView: NSViewRepresentable {
                 protectedInputIdentity: nil,
                 arbiter: arbiter,
                 destinationTicket: destinationTicket,
+                replaceConfirmationProvider: pdfReplaceConfirmationProviderForTesting,
                 onRunnerCreatedWithOutcome: { cancelFn in
                     settleLock.lock()
                     let alreadySettled = settled
@@ -4789,6 +4929,15 @@ struct MarkdownWebView: NSViewRepresentable {
                     // Release WebView rendering & capture ownership for THIS attempt ONLY once
                     // NSPrintOperation capture is immutable (H14-09, H15-03).
                     releaseCaptureOwnership()
+                },
+                onCancelled: { [weak self] in
+                    guard claimSettlement() else { return }
+                    settleLock.lock()
+                    let timeoutWork = printTimeoutWorkItem
+                    printTimeoutWorkItem = nil
+                    settleLock.unlock()
+                    timeoutWork?.cancel()
+                    self?.finishPDFExportLifecycle(forAttemptID: captureAttemptID)
                 }
             ) { success in
                 settleOutcome(success, "print-pdf", .inline)

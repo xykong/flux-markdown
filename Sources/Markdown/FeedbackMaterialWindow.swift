@@ -918,6 +918,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         struct Entry: Codable, Equatable {
             let originalFilename: String
             let stagedFilename: String
+            var rollbackFilename: String? = nil
         }
         let version: Int
         let transactionID: String
@@ -928,6 +929,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
     private static let discardTransactionPrefix = ".flux-discard-tx-"
     private static let discardStagePrefix = ".flux-discard-stage-"
+    private static let discardRollbackPrefix = ".flux-discard-rollback-"
     private static let discardTxLock = NSLock()
     private static var activeDiscardTransactionIDs: Set<String> = []
     /// Test seams for inspecting or interrupting real discard staging before/after commit (`H26-19`).
@@ -1698,6 +1700,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             return
         }
         let adoptedSlotVersions = retained[incidentID] != nil ? (activeEditorAdoptedSlotVersions[incidentID] ?? [:]) : [:]
+        let liveAdoptedBackingFilename = retained[incidentID]?.adoptedBackingSpillOnDisk?.filename
         let dir = spillDirectory
         let maxTotal = maxSpillTotalBytes
         let reader = spillFileReaderForTesting
@@ -1708,22 +1711,35 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 var diskStates: [PreservedMaterialState] = []
                 var capturedDiskEntries: [ExportedMaterialInventory.DiskEntry] = []
                 for url in urls {
-                    // H19-04 & H26-03: Use the bounded spill loader and capture exact exported
-                    // `(filename, stateVersion, fileRevision)` identities for automatic cleanup!
+                    // H19-04, H26-03 & H28-01: Use the bounded spill loader and capture exact
+                    // exported `(filename, stateVersion, fileRevision)` identities for automatic
+                    // cleanup. A disk file may be skipped from `diskStates` (and still allowed
+                    // into `capturedDiskEntries`) ONLY when it is the single currently adopted
+                    // backing file represented by `inMemoryStates` — never skip an unchosen
+                    // distinct version or allow an unexported file into automatic cleanup!
                     switch Self.loadSpillStateOnWorker(at: url, maxTotalBytes: maxTotal, reader: reader) {
                     case .absent:
                         continue
                     case .restored(let decoded, _, let fileRev):
-                        capturedDiskEntries.append(ExportedMaterialInventory.DiskEntry(
-                            filename: url.lastPathComponent,
-                            stateVersion: decoded.stateVersion,
-                            fileRevision: fileRev
-                        ))
-                        if let adoptedVersion = adoptedSlotVersions[url.lastPathComponent],
-                           decoded.stateVersion == adoptedVersion {
+                        let name = url.lastPathComponent
+                        let isLiveAdoptedBacking = !inMemoryStates.isEmpty
+                            && liveAdoptedBackingFilename == name
+                            && decoded.stateVersion != nil
+                            && adoptedSlotVersions[name] == decoded.stateVersion
+                        if isLiveAdoptedBacking {
+                            capturedDiskEntries.append(ExportedMaterialInventory.DiskEntry(
+                                filename: name,
+                                stateVersion: decoded.stateVersion,
+                                fileRevision: fileRev
+                            ))
                             continue
                         }
                         diskStates.append(decoded)
+                        capturedDiskEntries.append(ExportedMaterialInventory.DiskEntry(
+                            filename: name,
+                            stateVersion: decoded.stateVersion,
+                            fileRevision: fileRev
+                        ))
                     case .unreadable(let err, _):
                         throw err
                     }
@@ -1827,6 +1843,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private static func reconcileInterruptedDiscardTransactionsLocked(in dir: URL) -> DiscardTransactionReconciliationResult {
         var reconResult = DiscardTransactionReconciliationResult()
         let renameHook = productionDiscardRenameForTesting
+        let lstatHook = productionDiscardLstatForTesting
         let files: [URL]
         do {
             files = try FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
@@ -1835,6 +1852,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 reconResult.hadUnparseableOrDirectoryError = true
             }
             return reconResult
+        }
+        func checkLstatErrno(at url: URL) -> Int32 {
+            if let lstatHook {
+                return lstatHook(url)
+            }
+            var st = stat()
+            return url.withUnsafeFileSystemRepresentation { p -> Int32 in
+                guard let p else { return EINVAL }
+                return Darwin.lstat(p, &st) == 0 ? 0 : errno
+            }
         }
         let activeTxIDs: Set<String> = discardTxLock.withLock { activeDiscardTransactionIDs }
         for txURL in files where txURL.lastPathComponent.hasPrefix(discardTransactionPrefix) && txURL.pathExtension == "json" {
@@ -1856,15 +1883,29 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             var allSettled = true
             if tx.committed {
                 for entry in tx.entries {
-                    guard !entry.stagedFilename.contains("/"),
-                          entry.stagedFilename.hasPrefix(discardStagePrefix),
-                          entry.stagedFilename.hasSuffix(".tmp") else { continue }
-                    let stagedURL = dir.appendingPathComponent(entry.stagedFilename)
-                    do {
-                        try FileManager.default.removeItem(at: stagedURL)
-                    } catch {
-                        if !isNoSuchFileError(error) {
-                            allSettled = false
+                    if !entry.stagedFilename.contains("/"),
+                       entry.stagedFilename.hasPrefix(discardStagePrefix),
+                       entry.stagedFilename.hasSuffix(".tmp") {
+                        let stagedURL = dir.appendingPathComponent(entry.stagedFilename)
+                        do {
+                            try FileManager.default.removeItem(at: stagedURL)
+                        } catch {
+                            if !isNoSuchFileError(error) {
+                                allSettled = false
+                            }
+                        }
+                    }
+                    if let rbName = entry.rollbackFilename,
+                       !rbName.contains("/"),
+                       rbName.hasPrefix(discardRollbackPrefix),
+                       rbName.hasSuffix(".bak") {
+                        let rbURL = dir.appendingPathComponent(rbName)
+                        do {
+                            try FileManager.default.removeItem(at: rbURL)
+                        } catch {
+                            if !isNoSuchFileError(error) {
+                                allSettled = false
+                            }
                         }
                     }
                 }
@@ -1877,24 +1918,51 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                           entry.originalFilename.hasSuffix(".json") else { continue }
                     let stagedURL = dir.appendingPathComponent(entry.stagedFilename)
                     let origURL = dir.appendingPathComponent(entry.originalFilename)
-                    var st = stat()
-                    let stagedExists = stagedURL.withUnsafeFileSystemRepresentation { p -> Bool in
-                        guard let p else { return false }
-                        return Darwin.lstat(p, &st) == 0
+                    let rbURL: URL? = entry.rollbackFilename.flatMap { rbName in
+                        guard !rbName.contains("/"),
+                              rbName.hasPrefix(discardRollbackPrefix),
+                              rbName.hasSuffix(".bak") else { return nil }
+                        return dir.appendingPathComponent(rbName)
                     }
-                    guard stagedExists else { continue }
-                    let rc = performProductionDiscardRename(from: stagedURL, to: origURL, exclusive: true, hook: renameHook)
-                    if rc == 0 { continue }
-                    let renameErr = errno
-                    if renameErr == EEXIST, let txIncidentUUID {
-                        // A newer draft now occupies `originalFilename`; restore uncommitted staged
-                        // draft to a fresh exclusive sibling name so BOTH survive!
-                        let fallbackURL = dir.appendingPathComponent(versionedSpillFilename(for: txIncidentUUID))
-                        let fallbackRC = performProductionDiscardRename(from: stagedURL, to: fallbackURL, exclusive: true, hook: renameHook)
-                        if fallbackRC != 0 {
+                    func restoreFileToOriginal(_ sourceURL: URL) -> Bool {
+                        let rc = performProductionDiscardRename(from: sourceURL, to: origURL, exclusive: true, hook: renameHook)
+                        if rc == 0 { return true }
+                        let renameErr = errno
+                        if renameErr == EEXIST, let txIncidentUUID {
+                            // A newer draft now occupies `originalFilename`; restore uncommitted staged
+                            // draft to a fresh exclusive sibling name so BOTH survive!
+                            let fallbackURL = dir.appendingPathComponent(versionedSpillFilename(for: txIncidentUUID))
+                            let fallbackRC = performProductionDiscardRename(from: sourceURL, to: fallbackURL, exclusive: true, hook: renameHook)
+                            return fallbackRC == 0
+                        }
+                        return renameErr == ENOENT
+                    }
+                    // H28-08: Distinguish presence (`0`), confirmed absence (`ENOENT`), and lookup
+                    // failure (e.g. `EIO`, `EINVAL`) so a failed staged-file lookup NEVER retires
+                    // the only recovery journal!
+                    let stagedErrno = checkLstatErrno(at: stagedURL)
+                    if stagedErrno == 0 {
+                        if restoreFileToOriginal(stagedURL) {
+                            if let rbURL {
+                                try? FileManager.default.removeItem(at: rbURL)
+                            }
+                        } else {
                             allSettled = false
                         }
-                    } else if renameErr != ENOENT {
+                    } else if stagedErrno == ENOENT {
+                        // H28-07: If `stagedURL` was already unlinked before the uncommitted
+                        // multi-file transaction crashed, restore from its durable rollback copy!
+                        if let rbURL {
+                            let rbErrno = checkLstatErrno(at: rbURL)
+                            if rbErrno == 0 {
+                                if !restoreFileToOriginal(rbURL) {
+                                    allSettled = false
+                                }
+                            } else if rbErrno != ENOENT {
+                                allSettled = false
+                            }
+                        }
+                    } else {
                         allSettled = false
                     }
                 }
@@ -1938,8 +2006,24 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         for incidentID: UUID,
         isEvictedCleanup: Bool = false,
         expectedExportedInventory: ExportedMaterialInventory? = nil,
+        expectedMaterialEditRevision: UInt64? = nil,
         completion: @escaping (Bool, Error?) -> Void
     ) -> UUID {
+        let baselineMaterialRev = currentMaterialEditRevision(for: incidentID)
+        // H28-02: Refuse automatic evicted-draft cleanup before touching or closing a live editor
+        // if materials changed after export!
+        if isEvictedCleanup, let expectedMaterialEditRevision, baselineMaterialRev != expectedMaterialEditRevision {
+            let err = NSError(
+                domain: "com.xykong.Markdown.FeedbackMaterialDiscard",
+                code: 3,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Reproduction materials changed after export.",
+                    "inventoryChanged": true,
+                ]
+            )
+            completion(false, err)
+            return UUID()
+        }
         // H24-07: Claim discard and collect any in-flight arbiters across rotated queues so
         // discard waits for any irrevocable / in-place write before scanning and deleting!
         let inFlightArbiters = claimDiscardAndCollectInFlightArbiters(for: incidentID)
@@ -1948,7 +2032,6 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let previousHadSpillFiles = incidentsWithSpillFiles.contains(incidentID)
         let previousSpillSummary = spillSummaryByIncident[incidentID]
         let previousPendingCleanupDebt = pendingSiblingCleanupDebtByIncident[incidentID]
-        let baselineMaterialRev = currentMaterialEditRevision(for: incidentID)
         // H27-11: Register the discard `cleanupToken` BEFORE closing `open.window` so settling
         // any active close verification token on `open` inside `windowWillClose` transfers quit
         // ownership cleanly to `cleanupToken` with ZERO gap where active tokens hit empty!
@@ -2221,66 +2304,123 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     struct StagedUnlinkEntry {
                         let original: URL
                         let staged: URL
+                        let rollback: URL?
                         let rawData: Data?
                         let decoded: PreservedMaterialState?
                     }
                     var orderedUnlinkEntries: [StagedUnlinkEntry] = []
+                    var createdRollbackURLs: [URL] = []
+                    let cleanupCreatedRollbacks: () -> Void = {
+                        for rbURL in createdRollbackURLs {
+                            try? FileManager.default.removeItem(at: rbURL)
+                        }
+                        createdRollbackURLs.removeAll()
+                    }
                     if stagedPairs.count > 1 {
                         var readableEntries: [StagedUnlinkEntry] = []
                         var unreadableEntries: [(pair: (original: URL, staged: URL), error: Error)] = []
                         for pair in stagedPairs {
                             if attemptHandle.isCancelled {
                                 cancelledBeforeMutation = true
+                                cleanupCreatedRollbacks()
                                 rollbackStagedPairs(stagedPairs)
                                 return
                             }
                             do {
                                 let raw = try BoundedFileReader.read(pair.staged, maxBytes: maxTotal, rejectSymlink: true)
                                 let decoded = try? JSONDecoder().decode(PreservedMaterialState.self, from: raw)
-                                readableEntries.append(StagedUnlinkEntry(original: pair.original, staged: pair.staged, rawData: raw, decoded: decoded))
+                                readableEntries.append(StagedUnlinkEntry(original: pair.original, staged: pair.staged, rollback: nil, rawData: raw, decoded: decoded))
                             } catch {
                                 unreadableEntries.append((pair, error))
                             }
                         }
-                        // If >= 2 staged files cannot be backed up into RAM, we cannot safely unlink
+                        // If >= 2 staged files cannot be backed up, we cannot safely unlink
                         // one before knowing the other unlinks cleanly; roll back all renames untouched!
                         if unreadableEntries.count > 1 {
                             firstError = unreadableEntries[0].error
                             rollbackStagedPairs(stagedPairs)
                             return
                         }
-                        orderedUnlinkEntries = readableEntries
+                        // H28-07: Persist a durable on-disk rollback copy for EVERY readable entry
+                        // and record it in the uncommitted journal BEFORE unlinking ANY staged file
+                        // so a crash/restart at any unlink boundary restores ALL original files!
+                        var durableReadableEntries: [StagedUnlinkEntry] = []
+                        for item in readableEntries {
+                            if attemptHandle.isCancelled {
+                                cancelledBeforeMutation = true
+                                cleanupCreatedRollbacks()
+                                rollbackStagedPairs(stagedPairs)
+                                return
+                            }
+                            let rbURL = dir.appendingPathComponent("\(Self.discardRollbackPrefix)\(UUID().uuidString).bak")
+                            do {
+                                try PrivateFileWriter.writeAtomic(item.rawData ?? Data(), to: rbURL)
+                                createdRollbackURLs.append(rbURL)
+                                durableReadableEntries.append(StagedUnlinkEntry(
+                                    original: item.original,
+                                    staged: item.staged,
+                                    rollback: rbURL,
+                                    rawData: item.rawData,
+                                    decoded: item.decoded
+                                ))
+                            } catch {
+                                firstError = error
+                                cleanupCreatedRollbacks()
+                                rollbackStagedPairs(stagedPairs)
+                                return
+                            }
+                        }
+                        orderedUnlinkEntries = durableReadableEntries
                         if let soleUnreadable = unreadableEntries.first {
                             // Placed LAST: if its unlink fails, `rename` restores it byte-for-byte
-                            // with original permissions; all earlier unlinked files have `rawData`!
+                            // with original permissions; all earlier unlinked files have durable rollback copies!
                             orderedUnlinkEntries.append(StagedUnlinkEntry(
                                 original: soleUnreadable.pair.original,
                                 staged: soleUnreadable.pair.staged,
+                                rollback: nil,
                                 rawData: nil,
                                 decoded: nil
                             ))
                         }
+                        transaction.entries = orderedUnlinkEntries.map {
+                            DiscardStagingTransaction.Entry(
+                                originalFilename: $0.original.lastPathComponent,
+                                stagedFilename: $0.staged.lastPathComponent,
+                                rollbackFilename: $0.rollback?.lastPathComponent
+                            )
+                        }
+                        do {
+                            let updatedTxData = try JSONEncoder().encode(transaction)
+                            try PrivateFileWriter.writeAtomic(updatedTxData, to: txURL)
+                        } catch {
+                            firstError = error
+                            cleanupCreatedRollbacks()
+                            rollbackStagedPairs(stagedPairs)
+                            return
+                        }
                     } else {
                         orderedUnlinkEntries = stagedPairs.map {
-                            StagedUnlinkEntry(original: $0.original, staged: $0.staged, rawData: nil, decoded: nil)
+                            StagedUnlinkEntry(original: $0.original, staged: $0.staged, rollback: nil, rawData: nil, decoded: nil)
                         }
                     }
 
                     beforeCommitHook?(incidentID)
                     if attemptHandle.isCancelled {
                         cancelledBeforeMutation = true
+                        cleanupCreatedRollbacks()
                         rollbackStagedPairs(orderedUnlinkEntries.map { ($0.original, $0.staged) })
                         return
                     }
 
-                    // H27-03: Keep the transaction journal `committed = false` while rollback is
-                    // still possible (before/during unlinks)! Only mark `committed = true` AFTER
-                    // all unlinks succeed so a read-only failure on the first unlink + rollback
-                    // rename NEVER leaves `committed = true` on disk to delete the draft later!
+                    // H27-03 & H28-07: Keep the transaction journal `committed = false` while rollback
+                    // is still possible (before/during unlinks), with durable rollback copies backing
+                    // every unlinked file! Mark `committed = true` atomically ONLY after all staged
+                    // unlinks succeed, then clean up rollback copies and retire the journal!
                     var unlinkedEntries: [StagedUnlinkEntry] = []
                     for (idx, entry) in orderedUnlinkEntries.enumerated() {
                         if unlinkedEntries.isEmpty && attemptHandle.isCancelled {
                             cancelledBeforeMutation = true
+                            cleanupCreatedRollbacks()
                             rollbackStagedPairs(orderedUnlinkEntries.map { ($0.original, $0.staged) })
                             return
                         }
@@ -2290,7 +2430,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         } catch {
                             if !isNoSuchFileError(error) {
                                 firstError = error
-                                // 1. Restore remaining un-unlinked staged files via atomic rename.
+                                // 1. Restore remaining un-unlinked staged files via atomic rename,
+                                //    removing their unused rollback copies once restored.
                                 for remaining in orderedUnlinkEntries[idx...].reversed() {
                                     let rc = Self.performProductionDiscardRename(
                                         from: remaining.staged,
@@ -2298,21 +2439,43 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                                         exclusive: false,
                                         hook: prodRename
                                     )
-                                    if rc != 0 { incompleteRollback = true }
+                                    if rc != 0 {
+                                        incompleteRollback = true
+                                    } else if let rbURL = remaining.rollback {
+                                        try? FileManager.default.removeItem(at: rbURL)
+                                    }
                                 }
-                                // 2. Restore EVERY earlier unlinked file byte-for-byte from its captured backup (`H25-05`)!
+                                // 2. Restore EVERY earlier unlinked file byte-for-byte from its durable
+                                //    rollback copy (or in-memory backup) (`H25-05`, `H28-07`)!
                                 for removed in unlinkedEntries.reversed() {
                                     if let decoded = removed.decoded {
                                         recoveredDiskStates.append(decoded)
                                     }
-                                    if let rawData = removed.rawData {
-                                        do {
-                                            try PrivateFileWriter.writeAtomic(rawData, to: removed.original)
-                                        } catch {
+                                    var restoredRemoved = false
+                                    if let rbURL = removed.rollback {
+                                        let rbRC = Self.performProductionDiscardRename(
+                                            from: rbURL,
+                                            to: removed.original,
+                                            exclusive: false,
+                                            hook: prodRename
+                                        )
+                                        if rbRC == 0 {
+                                            restoredRemoved = true
+                                        }
+                                    }
+                                    if !restoredRemoved {
+                                        if let rawData = removed.rawData {
+                                            do {
+                                                try PrivateFileWriter.writeAtomic(rawData, to: removed.original)
+                                                if let rbURL = removed.rollback {
+                                                    try? FileManager.default.removeItem(at: rbURL)
+                                                }
+                                            } catch {
+                                                incompleteRollback = true
+                                            }
+                                        } else {
                                             incompleteRollback = true
                                         }
-                                    } else {
-                                        incompleteRollback = true
                                     }
                                 }
                                 if !incompleteRollback {
@@ -2324,19 +2487,32 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     }
                     if firstError == nil && !cancelledBeforeMutation {
                         // All staged drafts are now unlinked; record durable commit marker before
-                        // retiring the transaction journal (`H26-19`, `H27-03`).
+                        // retiring rollback copies and the transaction journal (`H26-19`, `H27-03`, `H28-07`).
                         transaction.committed = true
                         transaction.entries = orderedUnlinkEntries.map {
                             DiscardStagingTransaction.Entry(
                                 originalFilename: $0.original.lastPathComponent,
-                                stagedFilename: $0.staged.lastPathComponent
+                                stagedFilename: $0.staged.lastPathComponent,
+                                rollbackFilename: $0.rollback?.lastPathComponent
                             )
                         }
                         if let committedData = try? JSONEncoder().encode(transaction) {
                             try? PrivateFileWriter.writeAtomic(committedData, to: txURL)
                         }
                         afterCommitHook?(incidentID)
-                        try? FileManager.default.removeItem(at: txURL)
+                        var allRollbacksRemoved = true
+                        for rbURL in createdRollbackURLs {
+                            do {
+                                try FileManager.default.removeItem(at: rbURL)
+                            } catch {
+                                if !isNoSuchFileError(error) {
+                                    allRollbacksRemoved = false
+                                }
+                            }
+                        }
+                        if allRollbacksRemoved {
+                            try? FileManager.default.removeItem(at: txURL)
+                        }
                     }
                     return
                 }
@@ -2806,9 +2982,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                                 throw CocoaError(.fileReadUnknown)
                             }
                             collected.append((file, vals.contentModificationDate ?? .distantPast, sz))
-                        } else if name.hasPrefix(Self.discardStagePrefix) && file.pathExtension == "tmp" {
-                            // H26-19: Count any active/pending staged discard bytes toward spill quota
-                            // without ever evicting files belonging to an active writer!
+                        } else if (name.hasPrefix(Self.discardStagePrefix) && file.pathExtension == "tmp")
+                            || (name.hasPrefix(Self.discardRollbackPrefix) && file.pathExtension == "bak") {
+                            // H26-19 & H28-07: Count any active/pending staged discard or rollback
+                            // bytes toward spill quota without ever evicting active writer files!
                             let vals = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
                             guard vals.isRegularFile == true, vals.isSymbolicLink != true else { continue }
                             guard let sz = vals.fileSize, sz >= 0 else {
@@ -3294,6 +3471,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// True once the user explicitly changed diagnostics inclusion in this live session so a
     /// restored spill with a higher numeric revision from a previous launch cannot reverse it (`H25-09`).
     private var sessionDiagnosticsToggleModified = false
+    /// Tracks revisions inherited purely from a provisional or explicit saved-version load (as
+    /// opposed to genuine subsequent user or live-parent edits) so choosing another saved version
+    /// adopts its matching notes and diagnostic content together while preserving explicit session
+    /// opt-outs and newer parent redactions (`H28-11`).
+    private var provisionalNotesRevision: UInt64? = nil
+    private var provisionalDiagToggleRevision: UInt64? = nil
+    private var provisionalDiagContentRevision: UInt64? = nil
+    /// Optional replacement confirmation providers for GUI reproduction ZIP and plain-text saves (`H28-04`).
+    var zipReplaceConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
+    var plainTextReplaceConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
     private struct DurableManualSaveEntry {
         let destinationKey: String
         let destinationURL: URL
@@ -4445,7 +4632,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         _ preserved: PreservedMaterialState,
         preserveLiveDiagToggle: Bool = false,
         preserveLiveDiagContent: Bool = false,
-        preserveLiveNotes: Bool = false
+        preserveLiveNotes: Bool = false,
+        replaceProvisionalMetadata: Bool = false,
+        markAsProvisional: Bool = false
     ) {
         let id = draft.incident.id
         ErrorFeedback.rebaseEditRevision(for: id, atLeast: Self.maxPersistedEditRevision(in: preserved))
@@ -4456,25 +4645,51 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         retainedAlternates = preserved.allAlternates
         activeModeIndex = preserved.activeModeIndex
         hasUserEditedLocalMaterials = true
-        if preserveLiveDiagToggle {
+
+        let shouldReplaceDiagToggle = replaceProvisionalMetadata
+            && !sessionDiagnosticsToggleModified
+            && provisionalDiagToggleRevision != nil
+            && provisionalDiagToggleRevision == draft.diagnosticsEditRevision
+        if preserveLiveDiagToggle || sessionDiagnosticsToggleModified {
             draft.diagnosticsEditRevision = max(draft.diagnosticsEditRevision, ErrorFeedback.nextEditRevision(for: id))
-        } else if preserved.diagnosticsEditRevision > draft.diagnosticsEditRevision {
+            provisionalDiagToggleRevision = nil
+        } else if preserved.diagnosticsEditRevision > draft.diagnosticsEditRevision || shouldReplaceDiagToggle {
             draft.includeDiagnostics = preserved.includeDiagnostics
             draft.diagnosticsEditRevision = preserved.diagnosticsEditRevision
             draft.explicitDiagnosticsChoice = preserved.explicitDiagnosticsChoice
+            if markAsProvisional || replaceProvisionalMetadata {
+                provisionalDiagToggleRevision = draft.diagnosticsEditRevision
+            }
         }
+
+        let shouldReplaceDiagContent = replaceProvisionalMetadata
+            && provisionalDiagContentRevision != nil
+            && provisionalDiagContentRevision == draft.diagnosticsContentRevision
         if preserveLiveDiagContent {
             draft.diagnosticsContentRevision = max(draft.diagnosticsContentRevision, ErrorFeedback.nextEditRevision(for: id))
-        } else if preserved.diagnosticsContentRevision > draft.diagnosticsContentRevision {
+            provisionalDiagContentRevision = nil
+        } else if preserved.diagnosticsContentRevision > draft.diagnosticsContentRevision || shouldReplaceDiagContent {
             draft.customDiagnostics = preserved.customDiagnostics
             draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
+            if markAsProvisional || replaceProvisionalMetadata {
+                provisionalDiagContentRevision = draft.diagnosticsContentRevision
+            }
         }
+
+        let shouldReplaceNotes = replaceProvisionalMetadata
+            && provisionalNotesRevision != nil
+            && provisionalNotesRevision == draft.textEditRevision
         if preserveLiveNotes {
             draft.textEditRevision = max(draft.textEditRevision, ErrorFeedback.nextEditRevision(for: id))
-        } else if preserved.textEditRevision > draft.textEditRevision {
+            provisionalNotesRevision = nil
+        } else if preserved.textEditRevision > draft.textEditRevision || shouldReplaceNotes {
             draft.restoreNotes(preserved.notes)
             draft.textEditRevision = preserved.textEditRevision
+            if markAsProvisional || replaceProvisionalMetadata {
+                provisionalNotesRevision = draft.textEditRevision
+            }
         }
+
         mode.selectItem(at: activeModeIndex)
         include.state = draft.includeDiagnostics ? .on : .off
         source.string = activeSlot?.text ?? ""
@@ -4736,7 +4951,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             preserveLiveNotes: userEditedNotesDuringProbe
                         )
                         if let v = single.state.stateVersion {
-                            Self.activeEditorAdoptedSlotVersions[id, default: [:]][single.url.lastPathComponent] = v
+                            Self.activeEditorAdoptedSlotVersions[id] = [single.url.lastPathComponent: v]
+                        } else {
+                            Self.activeEditorAdoptedSlotVersions.removeValue(forKey: id)
                         }
                         self.adoptedBackingSpillOnDisk = (
                             filename: single.url.lastPathComponent,
@@ -4780,7 +4997,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             restoredItems.last!.state,
                             preserveLiveDiagToggle: userEditedDiagToggleDuringProbe,
                             preserveLiveDiagContent: userEditedDiagContentDuringProbe,
-                            preserveLiveNotes: userEditedNotesDuringProbe
+                            preserveLiveNotes: userEditedNotesDuringProbe,
+                            markAsProvisional: true
                         )
                     }
                     self.materialEditRevisionAtUnreadableLoad = self.resourceSelectionRevision
@@ -4819,7 +5037,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         Self.incidentsWithSpillFiles.insert(id)
                         Self.recordSpillSummary(Self.spillSummary(for: single.state), for: id, mergeWithExisting: false)
                         if let v = single.state.stateVersion {
-                            Self.activeEditorAdoptedSlotVersions[id, default: [:]][single.url.lastPathComponent] = v
+                            Self.activeEditorAdoptedSlotVersions[id] = [single.url.lastPathComponent: v]
+                        } else {
+                            Self.activeEditorAdoptedSlotVersions.removeValue(forKey: id)
                         }
                         self.presentPendingSiblingCleanupRecoveryIfNeeded()
                         self.syncSpillRecoveryVisibility()
@@ -4856,7 +5076,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     preserveLiveNotes: userEditedNotesDuringProbe
                 )
                 if let v = single.state.stateVersion {
-                    Self.activeEditorAdoptedSlotVersions[id, default: [:]][single.url.lastPathComponent] = v
+                    Self.activeEditorAdoptedSlotVersions[id] = [single.url.lastPathComponent: v]
+                } else {
+                    Self.activeEditorAdoptedSlotVersions.removeValue(forKey: id)
                 }
                 self.adoptedBackingSpillOnDisk = (
                     filename: single.url.lastPathComponent,
@@ -5541,7 +5763,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                                                   vals.isSymbolicLink != true,
                                                   let sz = vals.fileSize, sz >= 0 else { continue }
                                             collected.append((file, vals.contentModificationDate ?? .distantPast, sz))
-                                        } else if name.hasPrefix(Self.discardStagePrefix) && file.pathExtension == "tmp" {
+                                        } else if (name.hasPrefix(Self.discardStagePrefix) && file.pathExtension == "tmp")
+                                            || (name.hasPrefix(Self.discardRollbackPrefix) && file.pathExtension == "bak") {
                                             guard let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
                                                   vals.isRegularFile == true,
                                                   vals.isSymbolicLink != true,
@@ -5797,16 +6020,22 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     .filter { $0.offset != chosenIndex }
                     .map { $0.element }
 
-                // H26-12: Preserve explicit session diagnostics opt-out on single-copy retry
-                // (without a conflict prompt) by rebasing live toggle above restored revisions!
-                let preserveSessionDiagToggle = !currentHasNewEdits && self.sessionDiagnosticsToggleModified
+                // H26-12 & H28-11: Preserve explicit session diagnostics opt-out across EVERY
+                // restore selection, while replacing provisional metadata loaded by the initial
+                // multi-file probe with the explicitly chosen version's matching notes & diagnostics!
+                let preserveSessionDiagToggle = self.sessionDiagnosticsToggleModified
                 self.adoptLoadedSpillState(
                     chosenItem.state,
-                    preserveLiveDiagToggle: preserveSessionDiagToggle
+                    preserveLiveDiagToggle: preserveSessionDiagToggle,
+                    replaceProvisionalMetadata: true
                 )
                 self.hasUnresolvedLocalSnapshotFromOpen = false
+                // H28-01: Replace (never accumulate!) adopted version mapping on full selection
+                // change, and clear it completely for an unversioned choice!
                 if let ver = chosenItem.state.stateVersion {
-                    Self.activeEditorAdoptedSlotVersions[id, default: [:]][chosenItem.url.lastPathComponent] = ver
+                    Self.activeEditorAdoptedSlotVersions[id] = [chosenItem.url.lastPathComponent: ver]
+                } else {
+                    Self.activeEditorAdoptedSlotVersions.removeValue(forKey: id)
                 }
                 self.hasProtectedUnreadableSpill = false
                 self.spillRecoveryIncident = nil
@@ -6191,6 +6420,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             cancelPendingCloseLeavingWindowOpen()
         }
         sessionDiagnosticsToggleModified = true
+        provisionalDiagToggleRevision = nil
         draft.includeDiagnostics = include.state == .on
         draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         draft.explicitDiagnosticsChoice = true
@@ -6245,6 +6475,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             if !Self.utf8Equal(draft.notes, incoming.notes) || draft.textEditRevision != incoming.textEditRevision {
                 draft.notes = incoming.notes
                 draft.textEditRevision = max(draft.textEditRevision, incoming.textEditRevision)
+                provisionalNotesRevision = nil
                 stateChanged = true
             }
         }
@@ -6266,6 +6497,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 draft.includeDiagnostics = incoming.includeDiagnostics
                 draft.diagnosticsEditRevision = max(draft.diagnosticsEditRevision, incoming.diagnosticsEditRevision)
                 draft.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice || incoming.explicitDiagnosticsChoice
+                provisionalDiagToggleRevision = nil
                 stateChanged = true
             }
         }
@@ -6286,6 +6518,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 draft.diagnosticsContentRevision != incoming.diagnosticsContentRevision {
                 draft.customDiagnostics = incoming.customDiagnostics
                 draft.diagnosticsContentRevision = max(draft.diagnosticsContentRevision, incoming.diagnosticsContentRevision)
+                provisionalDiagContentRevision = nil
                 stateChanged = true
             }
         }
@@ -6787,6 +7020,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let customWriter = zipWriterForTesting
         let detachedPresenter = detachedZIPSaveFailurePresenterForTesting
         let afterReleaseHook = afterZIPPublicationReleaseForTesting
+        let zipReplaceConfirm = zipReplaceConfirmationProviderForTesting
+        weak let hostWindow = self.window
         let detachedRetryDestProvider = Self.detachedZIPRetryDestinationProviderForTesting
         let detachedRetryCompletion = Self.detachedZIPRetryCompletionForTesting
         updateActionAvailability()
@@ -6812,7 +7047,35 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         DispatchQueue.main.async { detachedRetryCompletion?(.failure(CancellationError())) }
                         return
                     }
-                    if expectation == .captureTimedOut {
+                    let resolvedExp: DestinationExpectation
+                    switch DestinationPublicationQueue.shared.resolveEffectiveExpectationOffMain(
+                        targetURL: retryURL,
+                        expectation: expectation,
+                        selfPublishedRevision: selfPubRev,
+                        hostWindow: nil,
+                        confirmationProvider: zipReplaceConfirm
+                    ) {
+                    case .success(let exp):
+                        resolvedExp = exp
+                    case .failure(let resolveErr):
+                        if (resolveErr as? CocoaError)?.code == .userCancelled {
+                            done(.cancelled, nil)
+                            DispatchQueue.main.async { detachedRetryCompletion?(.failure(CancellationError())) }
+                            return
+                        }
+                        done(.failed, nil)
+                        DispatchQueue.main.async {
+                            presentDetachedZIPFailure(resolveErr, destination: retryURL)
+                            detachedRetryCompletion?(.failure(resolveErr))
+                        }
+                        return
+                    }
+                    guard !isSuperseded() else {
+                        done(.superseded, nil)
+                        DispatchQueue.main.async { detachedRetryCompletion?(.failure(CancellationError())) }
+                        return
+                    }
+                    if resolvedExp == .captureTimedOut {
                         let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                         done(.failed, nil)
                         DispatchQueue.main.async {
@@ -6826,7 +7089,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             to: retryURL,
                             shouldCancel: isSuperseded,
                             compressorURL: compressor,
-                            destinationExpectation: expectation,
+                            destinationExpectation: resolvedExp,
                             selfPublishedRevision: selfPubRev
                         )
                         return PrivateFileWriter.lstatRevision(at: retryURL)
@@ -6856,7 +7119,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
         }
 
-        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: pubTicket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, releaseQueue in
+        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: pubTicket, to: url) { [weak self, weak hostWindow] isSuperseded, expectation, selfPubRev, releaseQueue in
+            var userCancelledReplace = false
             let result: Result<(url: URL, digest: String, publishedRevision: BoundedFileReader.FileRevisionSnapshot?), Error> = Result {
                 if arbiter.isCancelled {
                     throw CancellationError()
@@ -6864,7 +7128,34 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 if isSuperseded() {
                     throw DestinationSupersededError()
                 }
-                if expectation == .captureTimedOut {
+                let resolvedExp: DestinationExpectation
+                if customWriterWithDigest == nil && customWriter == nil {
+                    switch DestinationPublicationQueue.shared.resolveEffectiveExpectationOffMain(
+                        targetURL: url,
+                        expectation: expectation,
+                        selfPublishedRevision: selfPubRev,
+                        hostWindow: hostWindow,
+                        confirmationProvider: zipReplaceConfirm
+                    ) {
+                    case .success(let exp):
+                        resolvedExp = exp
+                    case .failure(let resolveErr):
+                        if (resolveErr as? CocoaError)?.code == .userCancelled {
+                            userCancelledReplace = true
+                            throw CancellationError()
+                        }
+                        throw resolveErr
+                    }
+                    if arbiter.isCancelled {
+                        throw CancellationError()
+                    }
+                    if isSuperseded() {
+                        throw DestinationSupersededError()
+                    }
+                } else {
+                    resolvedExp = expectation
+                }
+                if resolvedExp == .captureTimedOut {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                 }
                 let beforeCommit: () -> Bool = {
@@ -6872,7 +7163,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
                 // Bind Show ZIP verification strictly to the exact staged archive digest returned by
                 // `writeZIP` BEFORE/AT atomic publication — never trust a post-publish destination readback
-                // that another process could have replaced in between (H12-14, H26-02).
+                // that another process could have replaced in between (H12-14, H26-02, H28-04).
                 let stagedDigest: String
                 if let customWriterWithDigest {
                     stagedDigest = try customWriterWithDigest(package, url, { arbiter.isCancelled || isSuperseded() }, beforeCommit)
@@ -6886,7 +7177,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         shouldCancel: { arbiter.isCancelled || isSuperseded() },
                         beforeCommit: beforeCommit,
                         compressorURL: compressor,
-                        destinationExpectation: expectation,
+                        destinationExpectation: resolvedExp,
                         selfPublishedRevision: selfPubRev
                     )
                 }
@@ -6924,6 +7215,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     && !self.isChoosingDocument
                     && self.zipOperationRevision == capturedOpRev
                     && self.resourceSelectionRevision == targetSelectionRev
+                if userCancelledReplace {
+                    if !self.isClosed && self.currentStatusKind == .key("Preparing ZIP…") {
+                        self.setStatus(.none)
+                    }
+                    self.updateActionAvailability()
+                    completion?(.failure(CancellationError()))
+                    return
+                }
                 if !stillCurrent {
                     // If the confirmed write finished after close or selection edit, surface real
                     // failures through a surviving owner and report committed saves accurately (H10-48, H11-02, H14-13).
@@ -7395,12 +7694,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let expectedByteCount = expectedData.count
         let customWriter = plainTextFileWriterForTesting
         let beforeWriteHook = beforePlainTextWriteHookForTesting
-        // H25-04 & Q27-01: Capture destination expectation immediately at confirmation so a file
-        // created or modified by another writer while the queue is busy is never overwritten without
-        // asking, while recognizing an unchanged file previously written by this same window!
+        let plainTextReplaceConfirm = plainTextReplaceConfirmationProviderForTesting
+        weak let hostWindow = self.window
+        // H25-04, Q27-01 & H28-04: Capture destination expectation immediately at confirmation so
+        // a file created or modified by another writer while the queue is busy is never overwritten
+        // without asking, while recognizing an unchanged file previously written by this same window!
         let knownOwnRevision = durablySavedByDestination[url.standardizedFileURL.path]?.fileRevision
         let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url, confirmedExistingRevision: knownOwnRevision)
-        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, done in
+        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self, weak hostWindow] isSuperseded, expectation, selfPubRev, done in
             beforeWriteHook?(url)
             guard !isSuperseded() else {
                 done(.superseded, nil)
@@ -7408,11 +7709,37 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 return
             }
             var effectiveExpectation = expectation
+            var resolveErr: Error? = nil
             if let selfPubRev {
                 effectiveExpectation = .replaceExisting(selfPubRev)
+            } else if customWriter == nil {
+                switch DestinationPublicationQueue.shared.resolveEffectiveExpectationOffMain(
+                    targetURL: url,
+                    expectation: expectation,
+                    selfPublishedRevision: selfPubRev,
+                    hostWindow: hostWindow,
+                    confirmationProvider: plainTextReplaceConfirm
+                ) {
+                case .success(let exp):
+                    effectiveExpectation = exp
+                case .failure(let err):
+                    if (err as? CocoaError)?.code == .userCancelled {
+                        done(.cancelled, nil)
+                        DispatchQueue.main.async { completion?(false) }
+                        return
+                    }
+                    resolveErr = err
+                }
+                if resolveErr == nil && isSuperseded() {
+                    done(.superseded, nil)
+                    DispatchQueue.main.async { completion?(false) }
+                    return
+                }
             }
             let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
-            if expectation == .captureTimedOut {
+            if let resolveErr {
+                writeResult = .failure(resolveErr)
+            } else if effectiveExpectation == .captureTimedOut {
                 writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
             } else if let customWriter {
                 writeResult = Result {

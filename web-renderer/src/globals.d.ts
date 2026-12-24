@@ -130,6 +130,7 @@ interface Window {
     diagramActionResult: (id: string, generation: string, status: string, effectiveAction?: string) => void;
     captureReadingState: () => import('./reading-state').ReadingState;
     restoreReadingState: (state: import('./reading-state').ReadingState) => boolean;
+    bindReadingDocumentIdentity: (documentId: string, expectedGeneration: string, saved?: import('./reading-state').ReadingState) => boolean;
     resyncScrollPosition: () => void;
     navigateReadingHistory: (direction: number) => void;
     updateReadingNavigation: (back?: boolean, forward?: boolean) => void;

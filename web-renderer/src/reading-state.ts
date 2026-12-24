@@ -640,6 +640,37 @@ export function finishReadingRender(saved?: ReadingState, preserved?: ReadingSta
     }
     installNavigation(); saveReadingState();
 }
+/**
+ * Binds a resolved native document ID onto an already-committed source render that mounted
+ * before off-main canonical path resolution finished (`H28-06`). Rejects stale generations or
+ * already-bound different identities, preserves the user's current scroll/zoom if they already
+ * moved, and otherwise applies any saved reading state cleanly.
+ */
+export function bindReadingDocumentIdentity(
+    nextDocumentId: string,
+    expectedGeneration: string,
+    saved?: ReadingState
+): boolean {
+    if (!nextDocumentId || !expectedGeneration) return false;
+    if (rendering || !isHistorySurfaceCommitted()) return false;
+    if (feedbackGeneration() !== expectedGeneration) return false;
+    if (committedDocumentId && committedDocumentId !== nextDocumentId) return false;
+    const alreadyBoundSame = committedDocumentId === nextDocumentId;
+    documentId = nextDocumentId;
+    committedDocumentId = nextDocumentId;
+    if (!alreadyBoundSame && saved) {
+        const navigatedSinceRender = readingNavigationRevision !== renderStartNavigationRev;
+        const scrolledByUser = Math.abs(window.scrollY) > 1 || Math.abs(window.scrollX) > 1;
+        const zoomChangedByUser = getReadingZoomRevision() !== renderStartZoomRev || hasQueuedDocumentZoom();
+        if (!navigatedSinceRender && !scrolledByUser) {
+            restoreReadingState(saved, { preserveQueuedZoom: zoomChangedByUser, skipZoom: zoomChangedByUser });
+        } else if (!zoomChangedByUser && Number.isFinite(saved.zoom)) {
+            setReadingZoom(saved.zoom, undefined, { silent: true, skipScrollAnchor: true, fromRestore: true });
+        }
+    }
+    updateNavigation();
+    return true;
+}
 function same(a: ReadingState, b: ReadingState): boolean {
     if (a.mode !== b.mode || a.id !== b.id || a.hash !== b.hash || a.zoom !== b.zoom) return false;
     if (Math.abs(a.top - b.top) >= 3 || Math.abs(a.scrollY - b.scrollY) >= 3) return false;
