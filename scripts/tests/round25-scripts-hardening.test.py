@@ -1276,7 +1276,10 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
             {'caseId': cid, 'sourcePreserved': True, 'followingFormulaRendered': True, 'exportRejected': True, 'feedbackTriggerPresent': True}
             for cid in ('html-image', 'mglyph', 'svg-image')
         ]
-        _, vm = http_mod.validate_probe_outputs('{"loaded":true}', json.dumps({'cases': perm, 'recovered': True}))
+        _, vm = http_mod.validate_probe_outputs(
+            '{"loaded":true}',
+            json.dumps({'cases': perm, 'recovered': True, 'recoveryFormulaRendered': True, 'recoveryFormulaText': 'y=2'}),
+        )
         self.assertEqual({c['caseId'] for c in vm['cases']}, {'mglyph', 'svg-image', 'html-image'})
         # B25-41: Second signal (HUP) delivered during TERM grace must NOT abort KILL escalation or lose 143!
         with tempfile.TemporaryDirectory(prefix='flux-b25-41-') as d:

@@ -857,7 +857,7 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual((apps / 'FluxMarkdown.app/Contents/Resources/marker').read_text(encoding='utf-8'), 'old-app')
             log_text = reg_log.read_text(encoding='utf-8')
             self.assertGreaterEqual(log_text.count('lsregister -f'), 2, f'Restored app must be re-registered via lsregister:\n{log_text}')
-            self.assertIn(f'pluginkit -a {ext_path}', log_text, f'Restored appex must be re-registered via pluginkit -a:\n{log_text}')
+            self.assertIn(f'pluginkit -a {ext_path.resolve()}', log_text, f'Restored appex must be re-registered via pluginkit -a:\n{log_text}')
 
             # B13-14 & B14-14: Now let open succeed with valid per-run host ack, but stall duti -> must time out boundedly AND leave new-app installed!
             make_open_ack_shim(tools / 'open')

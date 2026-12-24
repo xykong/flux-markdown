@@ -864,7 +864,7 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
             http_mod.validate_probe_outputs('{"loaded":true}', json.dumps({'cases': valid_cases, 'recovered': False}))
         ctrl, math_obj = http_mod.validate_probe_outputs(
             '{"loaded":true}',
-            json.dumps({'cases': valid_cases, 'recovered': True}),
+            json.dumps({'cases': valid_cases, 'recovered': True, 'recoveryFormulaRendered': True, 'recoveryFormulaText': 'y=2'}),
         )
         self.assertTrue(ctrl['loaded'])
         self.assertEqual(len(math_obj['cases']), 3)

@@ -220,9 +220,9 @@ class Round28ScriptsHardeningTests(unittest.TestCase):
             self.assertNotEqual(r_st.returncode, 0, 'Stage cleanup must reject non-regular entry at known metadata filename!')
             self.assertTrue((stage_dir / '.flux-stage-meta.json' / 'keep.txt').is_file(), 'Precious data must remain untouched!')
 
-        # B28-05: install.sh resolves relative EXPLICIT_APP_PATH / APP_PATH against ORIG_PWD before cd PROJECT_ROOT!
+        # B28-05 & B29-10: install.sh resolves relative EXPLICIT_APP_PATH / APP_PATH against ORIG_PWD before cd PROJECT_ROOT!
         self.assertIn('ORIG_PWD="$(pwd)"', dev_src)
-        self.assertIn('EXPLICIT_APP_PATH=$(python3 - "$ORIG_PWD" "$EXPLICIT_APP_PATH"', dev_src)
+        self.assertIn('EXPLICIT_APP_PATH=$(_resolve_install_path "$EXPLICIT_APP_PATH")', dev_src)
 
     def test_b28_06_to_08_update_harnesses(self):
         # B28-06: prepare-acceptance-app.sh and prepare.py reject overlapping output via symlinked parent BEFORE mkdir!
@@ -462,13 +462,11 @@ class Round28ScriptsHardeningTests(unittest.TestCase):
         self.assertIn('tarball_rollback_pending', mp_src)
         self.assertIn('tarball_rollback_pending', rel_src)
         self.assertIn('flux-hb-index-sync.json', hb_src)
-        self.assertIn('_sync_real_index_atomically', hb_src)
+        self.assertIn('sync_git_index_entries_atomically', hb_src)
 
-        # B28-22 & B28-23 live git fixture: verify `_sync_real_index_atomically` updates matching stale
-        # entries while preserving a competing staged blob AND unrelated staged file under index.lock!
-        py_hb = _extract_heredoc(ROOT / 'scripts/update-homebrew-cask.sh', 'PY_CHECK_AND_COMMIT_TAP')
-        cut = py_hb.index('\ndef verify_all_targets()')
-        hb_ns: dict[str, object] = {'__name__': 'hb_b28'}
+        # B28-22, B28-23 & B29-04 live git fixture: verify unified `sync_git_index_entries_atomically`
+        # updates matching stale entries while preserving a competing staged blob AND unrelated staged file under index.lock!
+        gis_mod = _load_py_module(ROOT / 'scripts/git_index_sync.py', 'gis_b28')
         with tempfile.TemporaryDirectory(prefix='flux-b28-22-') as d:
             repo = Path(d) / 'tap'
             repo.mkdir()
@@ -493,20 +491,8 @@ class Round28ScriptsHardeningTests(unittest.TestCase):
             competing_b_oid = subprocess.check_output(['git', 'hash-object', 'b.rb'], cwd=repo, env=env, text=True).strip()
             other_oid = subprocess.check_output(['git', 'hash-object', 'other.txt'], cwd=repo, env=env, text=True).strip()
 
-            # Load `_sync_real_index_atomically` bound to this repo
-            start_hb = py_hb.index('def _sync_real_index_atomically(')
-            hb_ns.update({
-                'Path': Path, 'os': os, 'shutil': shutil, 'subprocess': subprocess,
-                'sys': sys, 'tempfile': tempfile, 'time': time,
-                'tap_dir': str(repo),
-                'git_dir': repo / '.git',
-                'sync_marker': repo / '.git/flux-hb-index-sync.json',
-                'git_out': lambda *args, env=None: subprocess.check_output(['git', '-C', str(repo), *args], text=True, env=env),
-            })
-            exec(py_hb[start_hb:cut], hb_ns)
-            sync_fn = hb_ns['_sync_real_index_atomically']
             # Only a.rb matches expected pre-commit oid; b.rb has competing blob -> a.rb updated, b.rb & other.txt preserved!
-            ok_sync, incomplete_rels = sync_fn({
+            ok_sync, incomplete_rels = gis_mod.sync_git_index_entries_atomically(str(repo), {
                 'a.rb': {'orig_idx_mode': '100644', 'orig_idx_oid': old_a_oid, 'new_mode': '100644', 'new_oid': new_a_oid},
                 'b.rb': {'orig_idx_mode': '100644', 'orig_idx_oid': old_b_oid, 'new_mode': '100644', 'new_oid': new_b_oid},
             })
@@ -796,7 +782,14 @@ class Round28ScriptsHardeningTests(unittest.TestCase):
                 waitForExportReady: async () => { if (lastMd.includes('<math')) throw new Error('blocked'); },
               };
               const makeRoot = () => {
-                if (!lastMd.includes('<math')) return { querySelectorAll: () => [], querySelector: () => null, textContent: 'y=2' };
+                if (!lastMd.includes('<math')) return {
+                  querySelectorAll: (sel) => sel === 'mjx-container' ? [{
+                    textContent: 'y=2',
+                    querySelector: (s) => s === 'mjx-assistive-mml math' ? { getAttribute: () => 'y=2', textContent: 'y=2' } : null,
+                  }] : [],
+                  querySelector: () => null,
+                  textContent: 'y=2',
+                };
                 const firstLine = lastMd.split('\\n\\n')[0];
                 const unsupportedEl = { getAttribute: (a) => a === 'data-math-failure' ? 'unsupported-resource' : null, textContent: firstLine };
                 const formulaLatex = mode === 'wrong-formula' ? 'z=9' : 'x=1';

@@ -1121,6 +1121,8 @@ def _run_remote_build() -> None:
     os.chmod(sealed_dir, 0o700)
     extract_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-extract-', dir=str(build_root)))
     published_extract = False
+    preserve_extract_dir = False
+    swapped_with_prev = False
     try:
         rc, out, err = run_bounded(['gh', 'run', 'download', run_id, '--repo', target_repo, '-n', 'release-app', '-D', str(dl_dir)])
         if rc == 124:

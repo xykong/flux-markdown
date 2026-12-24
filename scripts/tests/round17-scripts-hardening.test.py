@@ -1136,6 +1136,7 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
                 git_run(repo, 'config', 'user.name', 'T')
                 (repo / 'scripts').mkdir()
                 shutil.copy2(ROOT / 'scripts/release-manifest.py', repo / 'scripts/release-manifest.py')
+                shutil.copy2(ROOT / 'scripts/release-repo-guard.sh', repo / 'scripts/release-repo-guard.sh')
                 (repo / 'macports').mkdir()
                 (repo / '.version').write_text('1.2.3\n', encoding='utf-8')
                 (repo / 'macports/Portfile').write_text(make_minimal_portfile('1.2.2'), encoding='utf-8')

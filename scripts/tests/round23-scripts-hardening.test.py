@@ -489,10 +489,10 @@ class Round23ScriptsHardeningTests(unittest.TestCase):
         self.assertIn('local_tag', del_txt)
         self.assertIn('still-present', del_txt)
 
-        # B23-22..B23-26: Homebrew cask resume manifest check, index check, 2-file recovery, remote match, live origin!
+        # B23-22..B23-26 & B29-04: Homebrew cask resume manifest check, atomic index sync check, 2-file recovery, remote match, live origin!
         hb_txt = (ROOT / 'scripts/update-homebrew-cask.sh').read_text(encoding='utf-8')
         self.assertIn('dmg_sha256', hb_txt)
-        self.assertIn('PY_CHECK_INDEX_INT', hb_txt)
+        self.assertIn('verify_live_index_reconciled', hb_txt)
         self.assertIn('B23-24', hb_txt)
 
     # MARK: - B23-27..B23-35: Diagnostics & process cleanup

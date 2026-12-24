@@ -144,6 +144,7 @@ def make_defaults_shim(path: Path, store: Path, log_path: Path | None = None) ->
 
 
 def make_strict_open_shim(path: Path, expected_app: Path) -> Path:
+    canonical_expected_app = expected_app.parent.resolve() / expected_app.name
     path.write_text(
         '#!/bin/bash\n'
         'set -euo pipefail\n'
@@ -156,7 +157,7 @@ def make_strict_open_shim(path: Path, expected_app: Path) -> Path:
         '    --args) saw_args=1; shift ;; -*) exit 64 ;; *) target_app="$1"; shift ;;\n'
         '  esac\n'
         'done\n'
-        f'[ "$saw_W" -eq 1 ] && [ "$saw_n" -eq 1 ] && [ "$saw_g" -eq 1 ] && [ "$saw_args" -eq 1 ] && [ -n "$ack_file" ] && [ "$target_app" = "{expected_app}" ]\n'
+        f'[ "$saw_W" -eq 1 ] && [ "$saw_n" -eq 1 ] && [ "$saw_g" -eq 1 ] && [ "$saw_args" -eq 1 ] && [ -n "$ack_file" ] && [ "$target_app" = "{canonical_expected_app}" ]\n'
         'case "$env_kv" in FLUX_REGISTER_ONLY_ACK_TOKEN=*) tok="${env_kv#FLUX_REGISTER_ONLY_ACK_TOKEN=}" ;; *) exit 67 ;; esac\n'
         'FLUX_REGISTER_ONLY_ACK_TOKEN="$tok" "$target_app/Contents/MacOS/FluxMarkdown" "${forwarded[@]}" > "$ack_file"\n',
         encoding='utf-8',

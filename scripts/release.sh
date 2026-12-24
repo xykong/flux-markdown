@@ -286,6 +286,12 @@ def _reconcile_interrupted_portfile_commit_index(path_s: str, expected_bytes: by
         _gis_ns = {}
         if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
             exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
+        elif Path('scripts/release-repo-guard.sh').is_file() and not Path('scripts/git_index_sync.py').is_file():
+            _g_txt = Path('scripts/release-repo-guard.sh').read_text(encoding='utf-8')
+            _gm = re.search(r"<<'PY_GIT_INDEX_SYNC'[^\n]*\n(.*?)\nPY_GIT_INDEX_SYNC(?:\n|$)", _g_txt, re.S)
+            if not _gm:
+                raise RuntimeError('scripts/release-repo-guard.sh missing PY_GIT_INDEX_SYNC')
+            exec(_gm.group(1), _gis_ns)
         else:
             sys.path.insert(0, str(Path('scripts').resolve()))
             import git_index_sync as _gis_mod
@@ -447,6 +453,12 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
     _gis_ns = {}
     if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
         exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
+    elif Path('scripts/release-repo-guard.sh').is_file() and not Path('scripts/git_index_sync.py').is_file():
+        _g_txt = Path('scripts/release-repo-guard.sh').read_text(encoding='utf-8')
+        _gm = re.search(r"<<'PY_GIT_INDEX_SYNC'[^\n]*\n(.*?)\nPY_GIT_INDEX_SYNC(?:\n|$)", _g_txt, re.S)
+        if not _gm:
+            raise RuntimeError('scripts/release-repo-guard.sh missing PY_GIT_INDEX_SYNC')
+        exec(_gm.group(1), _gis_ns)
     else:
         sys.path.insert(0, str(Path('scripts').resolve()))
         import git_index_sync as _gis_mod
@@ -2215,6 +2227,12 @@ finally:
 _gis_ns = {}
 if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
     exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
+elif Path('scripts/release-repo-guard.sh').is_file() and not Path('scripts/git_index_sync.py').is_file():
+    _g_txt = Path('scripts/release-repo-guard.sh').read_text(encoding='utf-8')
+    _gm = re.search(r"<<'PY_GIT_INDEX_SYNC'[^\n]*\n(.*?)\nPY_GIT_INDEX_SYNC(?:\n|$)", _g_txt, re.S)
+    if not _gm:
+        raise RuntimeError('scripts/release-repo-guard.sh missing PY_GIT_INDEX_SYNC')
+    exec(_gm.group(1), _gis_ns)
 else:
     sys.path.insert(0, str(Path('scripts').resolve()))
     import git_index_sync as _gis_mod

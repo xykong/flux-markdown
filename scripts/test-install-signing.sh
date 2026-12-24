@@ -166,7 +166,7 @@ sys.exit(0)
         t.write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
         t.chmod(0o755)
     open_shim = shims / "open"
-    expected_installed_app = apps / "FluxMarkdown.app"
+    expected_installed_app = (apps / "FluxMarkdown.app").resolve()
     open_shim.write_text(
         '#!/bin/bash\n'
         'set -euo pipefail\n'

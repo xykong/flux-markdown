@@ -60,7 +60,7 @@ def make_open_ack_shim(path: Path, *, emit_ack: bool = True, expected_app: Path 
         body = '#!/bin/bash\nexit 0\n'
     else:
         exp_check = (
-            f'if [ "$target_app" != "{expected_app}" ]; then echo "wrong open target: $target_app" >&2; exit 66; fi\n'
+            f'if [ "$target_app" != "{expected_app.resolve()}" ]; then echo "wrong open target: $target_app" >&2; exit 66; fi\n'
             if expected_app is not None else ''
         )
         body = (

@@ -145,7 +145,7 @@ elif cmd == "delete":
         pass
 
     def write_open_ack_shim(self, path, expected_app=None):
-        expected_bundle = str(expected_app) if expected_app is not None else str(self.apps / 'FluxMarkdown.app')
+        expected_bundle = str(Path(expected_app).resolve()) if expected_app is not None else str((self.apps / 'FluxMarkdown.app').resolve())
         path.write_text(
             '#!/bin/bash\n'
             'set -euo pipefail\n'

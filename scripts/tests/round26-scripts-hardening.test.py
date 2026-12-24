@@ -1354,7 +1354,10 @@ class Round26ScriptsHardeningTests(unittest.TestCase):
                 const isRecovery = !lastMd.includes('<math');
                 if (isRecovery) {
                   return {
-                    querySelectorAll: () => [],
+                    querySelectorAll: (sel) => sel === 'mjx-container' ? [{
+                      textContent: 'y=2',
+                      querySelector: (s) => s === 'mjx-assistive-mml math' ? { getAttribute: () => 'y=2', textContent: 'y=2' } : null,
+                    }] : [],
                     querySelector: () => null,
                     textContent: 'y=2',
                   };

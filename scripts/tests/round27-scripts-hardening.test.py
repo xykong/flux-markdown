@@ -1211,7 +1211,7 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
             # 1) Exact interrupted state -> resume precommit reconciles index cleanly!
             r_res = subprocess.run(
                 [sys.executable, '-c', resume_code, '.version', 'CHANGELOG.md'],
-                cwd=tmp, env=env, capture_output=True, text=True,
+                cwd=tmp, env={**env, 'PYTHONPATH': str(ROOT / 'scripts')}, capture_output=True, text=True,
             )
             self.assertEqual(r_res.returncode, 0, f'B27-22 exact resume failed: {r_res.stderr}')
             st_after = subprocess.check_output(['git', 'status', '--porcelain', '--untracked-files=no'], cwd=tmp, env=env, text=True).strip()
@@ -1231,7 +1231,7 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
             subprocess.run(['git', 'update-index', '--cacheinfo', f'100644,{other_oid},macports/Portfile'], cwd=tmp, env=env, check=True)
             r_refuse = subprocess.run(
                 [sys.executable, '-c', resume_code, '.version', 'CHANGELOG.md'],
-                cwd=tmp, env=env, capture_output=True, text=True,
+                cwd=tmp, env={**env, 'PYTHONPATH': str(ROOT / 'scripts')}, capture_output=True, text=True,
             )
             self.assertNotEqual(r_refuse.returncode, 0, 'B27-22: Differing staged blob must be refused!')
             staged_still = subprocess.check_output(['git', 'show', ':0:macports/Portfile'], cwd=tmp, env=env)
