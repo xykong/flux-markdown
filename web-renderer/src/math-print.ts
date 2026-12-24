@@ -66,7 +66,10 @@ export function prepareMathPrint(root: HTMLElement, printableWidthPx?: number): 
         const svg = node.querySelector<SVGSVGElement>('mjx-container > svg');
         if (!svg) return;
         const isInline = node.tagName === 'SPAN';
-        const availableWidthPx = isInline ? printableContainerWidthPx(node, root, targetWidthPx) : targetWidthPx;
+        // Apply narrower ancestor container widths (blockquote, list item, table cell) to display
+        // and transpiled equations as well as inline spans so scale and readable source fallback
+        // match the real printable column width (W26-09).
+        const availableWidthPx = printableContainerWidthPx(node, root, targetWidthPx);
         const measuredPx = measureMathSVGWidthPx(svg, rootFontSizePx);
         if (!Number.isFinite(measuredPx) || measuredPx <= availableWidthPx) return;
 

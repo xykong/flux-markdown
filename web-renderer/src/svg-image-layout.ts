@@ -196,8 +196,13 @@ function centerStandaloneSVG(img: HTMLImageElement): void {
 export function constrainSVGImage(img: HTMLImageElement, source: string): string {
     const { fragment } = splitDataURLFragment(source);
     const svg = readSVG(source);
-    const metrics = svg ? metricsForSVG(svg) : undefined;
-    if (metrics && svg) {
+    // Require the real SVG namespace and a CSS style interface before mutating dimensions so
+    // unqualified `<svg>` XML roots fall back cleanly to ordinary image loading/error paths (W26-01).
+    const validSvgRoot = !!svg
+        && svg.namespaceURI === 'http://www.w3.org/2000/svg'
+        && typeof svg.style?.setProperty === 'function';
+    const metrics = validSvgRoot ? metricsForSVG(svg!) : undefined;
+    if (metrics && svg && validSvgRoot) {
         img.classList.add('svg-image');
         centerStandaloneSVG(img);
         const limits = ['100%', `${metrics.width}px`];

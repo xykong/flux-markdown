@@ -22,6 +22,10 @@ let rendering=false;
 let renderDomCommitted=false;
 let committedScrollY=0;
 let committedScrollX=0;
+let renderStartScrollY=0;
+let renderStartScrollX=0;
+let preCommitSameDoc=false;
+let preCommitSameDocScrollMoved=false;
 let renderAnchor: ReadingState | undefined;
 let renderStartZoomRev = 0;
 let renderStartHadQueuedZoom = false;
@@ -238,8 +242,43 @@ export function restoreReadingState(
     // Prefer exact DOM `id` inside preview before falling back to author-anchor slug matching
     // so internal snapshots for `# Title` (`id="heading-title"`) never jump to `# Heading Title`
     // (`data-heading-slug="heading-title"`) (W5-10).
+    // On same-view restoration, if an inserted heading took over a generated heading ID (`data-import`
+    // -> `data-import-1`), prefer a heading in the same slug family whose fingerprint matches `state.hash`
+    // before falling back to the reassigned ID (W26-08).
     const byID = state.id ? (findElementByExactId(state.id) ?? findElementByAnchor(state.id)) : null;
     let target: HTMLElement | undefined = byID && root?.contains(byID) ? byID : undefined;
+    if (
+        sameView
+        && target
+        && state.hash
+        && /^H[1-6]$/.test(target.tagName)
+        && fingerprint(target) !== state.hash
+    ) {
+        const headingSlugFamily = (el: HTMLElement): string => {
+            const raw = (el.getAttribute('data-heading-slug') || el.getAttribute('id') || '').trim();
+            return raw.replace(/-\d+$/, '');
+        };
+        const savedFamily = (target.getAttribute('data-heading-slug') || state.id || '').trim().replace(/-\d+$/, '');
+        if (savedFamily) {
+            let bestFamilyMatch: HTMLElement | undefined;
+            let bestFamilyDistance = Number.POSITIVE_INFINITY;
+            for (let i = 0; i < list.length; i++) {
+                const el = list[i];
+                if (!/^H[1-6]$/.test(el.tagName)) continue;
+                if (headingSlugFamily(el) !== savedFamily) continue;
+                if (fingerprint(el) !== state.hash) continue;
+                const distance = Math.abs(i - state.index);
+                if (distance < bestFamilyDistance) {
+                    bestFamilyDistance = distance;
+                    bestFamilyMatch = el;
+                    if (distance === 0) break;
+                }
+            }
+            if (bestFamilyMatch) {
+                target = bestFamilyMatch;
+            }
+        }
+    }
 
     if (!target && root) {
         const hasLine = typeof state.sourceLine === 'number' && Number.isInteger(state.sourceLine) && state.sourceLine > 0;
@@ -360,8 +399,31 @@ export function markExplicitReadingNavigation(): void {
  */
 export function markCommittedViewportNavigation(): void {
     if (restoring || resyncing) return;
-    if (rendering && !renderDomCommitted) return;
+    if (rendering && !renderDomCommitted) {
+        // Explicit viewport scroll on a still-visible same-document surface during async preparation
+        // (e.g. MathJax or selection wait) must be re-sampled before DOM replacement (W26-07).
+        if (preCommitSameDoc) {
+            preCommitSameDocScrollMoved = true;
+        }
+        return;
+    }
     ++readingNavigationRevision;
+}
+
+/**
+ * Re-samples the preserved same-document reading anchor right before DOM replacement when the
+ * user scrolled the still-visible old surface during async preparation (W26-07).
+ */
+export function refreshPreCommitReadingAnchor(preserved?: ReadingState): ReadingState | undefined {
+    if (!rendering || renderDomCommitted || !preCommitSameDoc) return preserved;
+    const scrolledSinceStart = preCommitSameDocScrollMoved
+        || Math.abs(window.scrollY - renderStartScrollY) > 1
+        || Math.abs(window.scrollX - renderStartScrollX) > 1;
+    if (!scrolledSinceStart || !preserved || !blocks().length) return preserved;
+    const fresh = captureReadingState();
+    renderAnchor = fresh;
+    preCommitSameDocScrollMoved = false;
+    return fresh;
 }
 
 function post(action: string, extra: Record<string,unknown>={}): boolean {
@@ -406,9 +468,15 @@ window.addEventListener('scroll',()=>{
             clearScheduledScrollFrames();
             const helpOpen = !!document.querySelector('body > div#help-overlay[role="dialog"].help-overlay-visible');
             const focusOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');
-            if (rendering && renderDomCommitted && !helpOpen && !focusOpen) {
-                if (Math.abs(window.scrollY - committedScrollY) > 1 || Math.abs(window.scrollX - committedScrollX) > 1) {
-                    ++readingNavigationRevision;
+            if (rendering && !helpOpen && !focusOpen) {
+                if (renderDomCommitted) {
+                    if (Math.abs(window.scrollY - committedScrollY) > 1 || Math.abs(window.scrollX - committedScrollX) > 1) {
+                        ++readingNavigationRevision;
+                    }
+                } else if (preCommitSameDoc) {
+                    if (Math.abs(window.scrollY - renderStartScrollY) > 1 || Math.abs(window.scrollX - renderStartScrollX) > 1) {
+                        preCommitSameDocScrollMoved = true;
+                    }
                 }
             }
         }
@@ -453,6 +521,10 @@ export function beginReadingRender(
     localDocumentIdentity = nextLocalId;
     rendering = true;
     renderDomCommitted = false;
+    preCommitSameDoc = (sameNativeDoc || sameLocalDoc) && !options?.preserveScroll;
+    preCommitSameDocScrollMoved = false;
+    renderStartScrollY = window.scrollY;
+    renderStartScrollX = window.scrollX;
     return options?.preserveScroll ? undefined : renderAnchor;
 }
 /** Clears local Back/Forward history, pending anchor, and navigation availability on surface reset (W13-12, W22-36). */
@@ -472,11 +544,15 @@ export function resetReadingHistory(): void {
     cachedNativeNavigation = null;
     rendering = false;
     renderDomCommitted = false;
+    preCommitSameDoc = false;
+    preCommitSameDocScrollMoved = false;
     updateNavigation();
 }
 export function abortReadingRender(): void {
     rendering = false;
     renderDomCommitted = false;
+    preCommitSameDoc = false;
+    preCommitSameDocScrollMoved = false;
     committedDocumentId = '';
     committedLocalDocumentIdentity = '';
 }
@@ -484,6 +560,8 @@ export function abortReadingRender(): void {
 export function cancelDeferredReadingRender(): void {
     rendering = false;
     renderDomCommitted = true;
+    preCommitSameDoc = false;
+    preCommitSameDocScrollMoved = false;
 }
 export function finishReadingRender(saved?: ReadingState, preserved?: ReadingState, initialZoom?: number): void {
     const startZoomRev = renderStartZoomRev;
@@ -493,6 +571,8 @@ export function finishReadingRender(saved?: ReadingState, preserved?: ReadingSta
     committedLocalDocumentIdentity = localDocumentIdentity;
     rendering = false;
     renderDomCommitted = false;
+    preCommitSameDoc = false;
+    preCommitSameDocScrollMoved = false;
     renderAnchor = undefined;
     renderStartHadQueuedZoom = false;
     // Detect ANY direct or queued zoom gesture issued after render entry — on BOTH first open

@@ -197,45 +197,108 @@ export async function waitForSafeTargetsCommit(
     return isCurrent() && !anyTargetBlocked();
 }
 
+export interface PrefixContextToken {
+    type?: string;
+    content?: string;
+    map: [number, number] | null;
+}
+
 /**
  * Detects prefix constructs whose interpretation can change retroactively when later text is appended:
  * - Unmatched display math openers (`$$`, `\[`, `\begin{equation|align|gather}`)
+ * - Unclosed multiline HTML comments reaching the restart boundary
  * - Lettered typography sequences like `(a)` / `(b)` that protect subsequent `(c)` / `(r)` / `(tm)`
+ * When parsed markdown-it `tokens` are supplied, fenced-code and HTML-block ranges are derived
+ * directly from real block tokens so example fences inside HTML comments never hide an unfinished
+ * display equation beneath the comment (W26-04).
  */
-export function detectUnresolvedPrefixContext(text: string, restartLine: number | undefined): boolean {
+export function detectUnresolvedPrefixContext(
+    text: string,
+    restartLine: number | undefined,
+    tokens?: ReadonlyArray<PrefixContextToken>,
+    sourceLineOffset = 0
+): boolean {
     if (restartLine === undefined || restartLine <= 0) return false;
     // Match markdown-it / lineStart line splitting across CRLF, bare CR, and LF (W5-11).
     const lines = text.split(/\r\n|\r|\n/);
     const prefixLines = lines.slice(0, restartLine);
+
+    const opaqueTokenRanges: Array<[number, number]> = [];
+    if (tokens) {
+        for (const tok of tokens) {
+            if (!tok.map) continue;
+            if (tok.type !== 'fence' && tok.type !== 'code_block' && tok.type !== 'html_block') continue;
+            const start = tok.map[0] - sourceLineOffset;
+            const end = tok.map[1] - sourceLineOffset;
+            if (end <= 0 || start >= restartLine) continue;
+            // If an HTML block reaching the restart boundary contains an unclosed HTML comment,
+            // reject prefix reuse so subsequent `-->` reparses the full document cleanly.
+            if (tok.type === 'html_block' && end >= restartLine && tok.content) {
+                const lastOpen = tok.content.lastIndexOf('<!--');
+                const lastClose = tok.content.lastIndexOf('-->');
+                if (lastOpen >= 0 && lastOpen > lastClose) {
+                    return true;
+                }
+            }
+            opaqueTokenRanges.push([Math.max(0, start), Math.min(restartLine, end)]);
+        }
+    }
+    const isCoveredByOpaqueToken = (lineIdx: number): boolean => {
+        for (const [start, end] of opaqueTokenRanges) {
+            if (lineIdx >= start && lineIdx < end) return true;
+        }
+        return false;
+    };
+
     let inFence = false;
     let fenceChar = '';
     let fenceLen = 0;
+    let inHtmlComment = false;
     let openDisplayMath: string | null = null;
     let hasLetterSequence = false;
 
-    for (const rawLine of prefixLines) {
-        const trimmed = rawLine.trim();
-        const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
-        if (fenceMatch) {
-            const ch = fenceMatch[1][0];
-            const len = fenceMatch[1].length;
-            const info = fenceMatch[2];
-            if (!inFence) {
-                // CommonMark §4.5: backtick code-fence info strings cannot contain backticks
-                // (so inline code spans like ```` ```sample``` ```` never open a fence — W25-02).
-                if (!(ch === '`' && info.includes('`'))) {
-                    inFence = true;
-                    fenceChar = ch;
-                    fenceLen = len;
-                    continue;
+    for (let lineIdx = 0; lineIdx < prefixLines.length; lineIdx++) {
+        const rawLine = prefixLines[lineIdx];
+        if (tokens) {
+            if (isCoveredByOpaqueToken(lineIdx)) continue;
+        } else {
+            if (inHtmlComment) {
+                if (rawLine.includes('-->')) {
+                    inHtmlComment = false;
                 }
-            } else if (ch === fenceChar && len >= fenceLen && info.trim() === '') {
-                inFence = false;
                 continue;
             }
+            if (!inFence && /^ {0,3}<!--/.test(rawLine)) {
+                const openIdx = rawLine.indexOf('<!--');
+                const closeIdx = rawLine.indexOf('-->', openIdx + 4);
+                if (closeIdx < 0) {
+                    inHtmlComment = true;
+                }
+                continue;
+            }
+            const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+            if (fenceMatch) {
+                const ch = fenceMatch[1][0];
+                const len = fenceMatch[1].length;
+                const info = fenceMatch[2];
+                if (!inFence) {
+                    // CommonMark §4.5: backtick code-fence info strings cannot contain backticks
+                    // (so inline code spans like ```` ```sample``` ```` never open a fence — W25-02).
+                    if (!(ch === '`' && info.includes('`'))) {
+                        inFence = true;
+                        fenceChar = ch;
+                        fenceLen = len;
+                        continue;
+                    }
+                } else if (ch === fenceChar && len >= fenceLen && info.trim() === '') {
+                    inFence = false;
+                    continue;
+                }
+            }
+            if (inFence) continue;
         }
-        if (inFence) continue;
 
+        const trimmed = rawLine.trim();
         const stripComment = (lineText: string): string => {
             for (let idx = 0; idx < lineText.length; idx++) {
                 if (lineText[idx] === '%') {
@@ -266,7 +329,7 @@ export function detectUnresolvedPrefixContext(text: string, restartLine: number 
             hasLetterSequence = true;
         }
     }
-    return openDisplayMath !== null || hasLetterSequence;
+    return inHtmlComment || openDisplayMath !== null || hasLetterSequence;
 }
 
 const passiveWheelListeners = new Set<(event: WheelEvent) => void>();

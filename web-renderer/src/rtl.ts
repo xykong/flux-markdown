@@ -365,15 +365,17 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
  */
 export function extractVisibleProseFromElement(root: Element): string {
     const parts: string[] = [];
-    // Exclude generated Mermaid hosts ONLY when registered in diagram-source-store so raw author
-    // `<div class="mermaid">...</div>` prose matches `extractVisibleProseFromTokens` across Follow appends (W25-15).
-    const skipSelector = 'pre, code, script, style, noscript, template, svg, math, .flux-math, .flux-math-source, .vega-diagram, .graphviz-diagram, .typst-math-block, .typst-placeholder, .yaml-frontmatter, .front-matter-card, .markdown-alert-title, .diagram-tools, .mermaid-tools, .block-copy-tools, .selection-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, [data-flux-owned]';
+    // Exclude generated diagram and Typst hosts ONLY when registered in diagram-source-store or
+    // marked renderer-owned so raw author `<div class="mermaid|vega-diagram|graphviz-diagram|typst-math-block">`
+    // prose matches `extractVisibleProseFromTokens` across Follow appends (W25-15, W26-11).
+    const skipSelector = 'pre, code, script, style, noscript, template, svg, math, .flux-math, .flux-math-source, .yaml-frontmatter, .front-matter-card, .markdown-alert-title, .diagram-tools, .mermaid-tools, .block-copy-tools, .selection-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, [data-flux-owned]';
     const isExcludedAncestor = (el: Element | null): boolean => {
         let cur: Element | null = el;
         while (cur && cur !== root) {
             if (
                 cur.matches(skipSelector) ||
-                (cur.classList.contains('mermaid') && originalDiagramSource(cur) !== undefined) ||
+                originalDiagramSource(cur) !== undefined ||
+                isRendererOwned(cur, 'typst-placeholder') ||
                 isAuthorDisplayOrAttrHidden(cur) ||
                 isRendererOwned(cur, 'ui-control') ||
                 isRendererOwned(cur, 'blockquote-placeholder') ||

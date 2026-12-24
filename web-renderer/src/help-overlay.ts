@@ -40,7 +40,7 @@ const STRINGS: Record<Lang, I18n> = {
         contextBadgeQL: 'QuickLook 预览',
         contextBadgeApp: 'FluxMarkdown App',
         badgeApp: 'App',
-        qlBannerText: 'QuickLook 系统会拦截键盘事件。仅 <strong>Cmd+滚轮</strong> 和<strong>捏合手势</strong>可用；其余操作请点击右上角按钮，或双击文件用 App 打开。',
+        qlBannerText: 'QuickLook 宿主可能会拦截部分键盘事件。当预览收到快捷键时，缩放、视图切换和查找均可直接使用；<strong>Cmd+滚轮</strong>、<strong>捏合手势</strong>及右上角工具栏按钮始终可用，也可双击文件用 App 打开完整功能。',
         footerQL: '点击遮罩或右上角 <kbd>✕</kbd> 关闭',
         footerApp: '按 <kbd>?</kbd> 或 <kbd>Esc</kbd> 关闭 · 按住 <kbd>⌘</kbd> 2秒再次打开',
         toastText: '💡 按 <kbd>?</kbd> 或点击右上角 <strong>?</strong> 查看所有功能快捷键',
@@ -76,7 +76,7 @@ const STRINGS: Record<Lang, I18n> = {
         contextBadgeQL: 'QuickLook Preview',
         contextBadgeApp: 'FluxMarkdown App',
         badgeApp: 'App',
-        qlBannerText: 'QuickLook intercepts keyboard events. Only <strong>Cmd+scroll</strong> and <strong>pinch gesture</strong> work; use toolbar buttons or double-click to open in App for full access.',
+        qlBannerText: 'QuickLook hosts may intercept some keyboard events. Supported zoom, view-toggle, and Find shortcuts work when delivered; <strong>Cmd+scroll</strong>, <strong>pinch gesture</strong>, and toolbar buttons remain available, or double-click to open in App for full features.',
         footerQL: 'Click backdrop or <kbd>✕</kbd> to close',
         footerApp: 'Press <kbd>?</kbd> or <kbd>Esc</kbd> to close · Hold <kbd>⌘</kbd> 2s to reopen',
         toastText: '💡 Press <kbd>?</kbd> or click <strong>?</strong> in the toolbar to view all shortcuts',
@@ -112,7 +112,7 @@ const STRINGS: Record<Lang, I18n> = {
         contextBadgeQL: 'QuickLook-Vorschau',
         contextBadgeApp: 'FluxMarkdown-App',
         badgeApp: 'App',
-        qlBannerText: 'QuickLook fängt Tastatureingaben ab. Nur <strong>Cmd+Scrollen</strong> und <strong>Pinch-Geste</strong> funktionieren; benutze die Symbolleisten-Buttons oder öffne die Datei per Doppelklick in der App, um auf alle Funktionen zuzugreifen.',
+        qlBannerText: 'QuickLook-Hosts können einige Tastaturkürzel abfangen. Unterstützte Zoom-, Ansichts- und Suchkürzel funktionieren, sobald sie ankommen; <strong>Cmd+Scrollen</strong>, <strong>Pinch-Geste</strong> und die Symbolleisten-Buttons bleiben verfügbar, oder öffne die Datei per Doppelklick in der App.',
         footerQL: 'Klick auf den Hintergrund oder <kbd>✕</kbd>, um zu schließen',
         footerApp: '<kbd>?</kbd> oder <kbd>Esc</kbd> zum Schließen · <kbd>⌘</kbd> 2 Sek. halten zum erneuten Öffnen',
         toastText: '💡 Drücke <kbd>?</kbd> oder klicke auf <strong>?</strong> in der Symbolleiste, um alle Shortcuts zu sehen',
@@ -148,7 +148,7 @@ const STRINGS: Record<Lang, I18n> = {
         contextBadgeQL: 'Aperçu Coup d’œil',
         contextBadgeApp: 'FluxMarkdown App',
         badgeApp: 'App',
-        qlBannerText: 'Coup d’œil intercepte les événements clavier. Seuls <strong>Cmd+défilement</strong> et le <strong>geste de pincement</strong> fonctionnent ; utilisez les boutons de la barre d’outils ou double-cliquez pour ouvrir dans l’app et accéder à toutes les fonctions.',
+        qlBannerText: 'L’hôte Coup d’œil peut intercepter certains raccourcis clavier. Les raccourcis pris en charge de zoom, de vue et de recherche fonctionnent lorsqu’ils sont transmis ; <strong>Cmd+défilement</strong>, le <strong>pincement</strong> et la barre d’outils restent disponibles, ou double-cliquez pour ouvrir dans l’app.',
         footerQL: 'Cliquer sur le fond ou <kbd>✕</kbd> pour fermer',
         footerApp: '<kbd>?</kbd> ou <kbd>Esc</kbd> pour fermer · Maintenir <kbd>⌘</kbd> 2 s pour rouvrir',
         toastText: '💡 Appuyez sur <kbd>?</kbd> ou cliquez sur <strong>?</strong> dans la barre d’outils pour voir tous les raccourcis',
@@ -184,7 +184,7 @@ const STRINGS: Record<Lang, I18n> = {
         contextBadgeQL: 'Vista rápida',
         contextBadgeApp: 'App FluxMarkdown',
         badgeApp: 'App',
-        qlBannerText: 'Vista rápida intercepta los eventos de teclado. Solo funcionan <strong>Cmd+rueda</strong> y el <strong>gesto de pellizco</strong>; usa los botones de la barra o haz doble clic para abrir en la app.',
+        qlBannerText: 'El anfitrión de Vista rápida puede interceptar algunos atajos de teclado. Los atajos compatibles de zoom, vista y búsqueda funcionan cuando llegan; <strong>Cmd+rueda</strong>, el <strong>pellizco</strong> y los botones de la barra siguen disponibles, o haz doble clic para abrir en la app.',
         footerQL: 'Haz clic en el fondo o en <kbd>✕</kbd> para cerrar',
         footerApp: 'Pulsa <kbd>?</kbd> o <kbd>Esc</kbd> para cerrar · Mantén <kbd>⌘</kbd> 2 s para reabrir',
         toastText: '💡 Pulsa <kbd>?</kbd> o haz clic en <strong>?</strong> en la barra para ver todos los atajos',
@@ -220,7 +220,7 @@ const STRINGS: Record<Lang, I18n> = {
         contextBadgeQL: 'معاينة نظرة سريعة',
         contextBadgeApp: 'تطبيق FluxMarkdown',
         badgeApp: 'تطبيق',
-        qlBannerText: 'تعترض «نظرة سريعة» أحداث لوحة المفاتيح. يعمل فقط <strong>Cmd+التمرير</strong> و<strong>إيماءة الضغط</strong>؛ استخدم أزرار شريط الأدوات أو انقر نقرًا مزدوجًا لفتح الملف في التطبيق للوصول الكامل.',
+        qlBannerText: 'قد يعترض مضيف «نظرة سريعة» بعض اختصارات لوحة المفاتيح. تعمل اختصارات التكبير وتبديل العرض والبحث المدعومة عند وصولها؛ وتبقى <strong>Cmd+التمرير</strong> و<strong>إيماءة الضغط</strong> وأزرار شريط الأدوات متاحة دائمًا، أو انقر نقرًا مزدوجًا لفتح الملف في التطبيق.',
         footerQL: 'انقر على الخلفية أو <kbd>✕</kbd> للإغلاق',
         footerApp: 'اضغط <kbd>?</kbd> أو <kbd>Esc</kbd> للإغلاق · استمر بالضغط على <kbd>⌘</kbd> لثانيتين لإعادة الفتح',
         toastText: '💡 اضغط <kbd>?</kbd> أو انقر على <strong>?</strong> في شريط الأدوات لعرض كل الاختصارات',
@@ -271,7 +271,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
         icon: '🔍',
         groupKey: 'searchNav',
         items: [
-            { keys: ['⌘', 'F'], labelIdx: 0, qlDisabled: true },
+            { keys: ['⌘', 'F'], labelIdx: 0 },
             { keys: ['Enter'], labelIdx: 1, qlDisabled: true },
             { keys: ['⇧', 'Enter'], labelIdx: 2, qlDisabled: true },
             { keys: ['Esc'], labelIdx: 3, qlDisabled: true },
@@ -282,9 +282,9 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
         icon: '🔎',
         groupKey: 'zoom',
         items: [
-            { keys: ['⌘', '+'], labelIdx: 0, qlDisabled: true },
-            { keys: ['⌘', '-'], labelIdx: 1, qlDisabled: true },
-            { keys: ['⌘', '0'], labelIdx: 2, qlDisabled: true },
+            { keys: ['⌘', '+'], labelIdx: 0 },
+            { keys: ['⌘', '-'], labelIdx: 1 },
+            { keys: ['⌘', '0'], labelIdx: 2 },
             { keys: ['⌘', '⬆scroll'], labelIdx: 3 },
             { keys: ['Pinch'], labelIdx: 4 },
         ],
@@ -293,7 +293,7 @@ const SHORTCUT_GROUPS: ShortcutGroup[] = [
         icon: '📄',
         groupKey: 'view',
         items: [
-            { keys: ['⌘', '⇧', 'M'], labelIdx: 0, qlDisabled: true },
+            { keys: ['⌘', '⇧', 'M'], labelIdx: 0 },
             { keys: ['Click'], labelIdx: 1 },
             { keys: ['Click'], labelIdx: 2 },
         ],
@@ -404,7 +404,7 @@ export class HelpOverlay {
                 if (isAppOnlyDimmed || isQlDisabled) className += ' help-item-dimmed';
 
                 const badges: string[] = [];
-                if (item.appOnly || item.qlDisabled) {
+                if (item.appOnly) {
                     badges.push(`<span class="help-badge help-badge-app">${escapeHtml(s.badgeApp)}</span>`);
                 }
 

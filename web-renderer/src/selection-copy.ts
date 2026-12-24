@@ -304,7 +304,10 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
             }
             key.preventDefault();
         }
-        if (isAltOnly(key) && key.key.toLowerCase() === 'c' && snapshot && !editable(document.activeElement)) {
+        // Match Option+C by physical `code` when present so macOS Option-modified characters
+        // (e.g. `key: 'ç', code: 'KeyC'`) still focus the copy toolbar (W26-12).
+        const isOptionC = key.code ? key.code === 'KeyC' : key.key.toLowerCase() === 'c';
+        if (isAltOnly(key) && isOptionC && snapshot && !editable(document.activeElement)) {
             syncFormatAvailability();
             tools.hidden = false; position();
             (tools.querySelector<HTMLButtonElement>('button:not([disabled])') ?? tools.querySelector('button'))?.focus();

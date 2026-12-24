@@ -3,6 +3,8 @@ export interface DocumentPosition { line?: number; anchor?: string }
 export interface SourceLineLookupOptions {
     /** When progressive slices are still pending, suppress out-of-window nearest-line fallback (W23-08). */
     progressiveDirection?: 'none' | 'append' | 'prepend';
+    /** Returns true when an unmounted progressive slice or relocated footnote still covers `line` (W26-05). */
+    hasPendingLine?: (line: number) => boolean;
 }
 
 export function findSourceLineTarget(
@@ -25,6 +27,11 @@ export function findSourceLineTarget(
     });
     if (covering.length) return covering[0];
     const progressive = options?.progressiveDirection ?? 'none';
+    if (progressive !== 'none' && options?.hasPendingLine?.(line)) {
+        // An unmounted slice (e.g. relocated `<section class="footnotes">` at document end) holds
+        // an exact target covering `line`; defer instead of jumping to an unrelated later block (W26-05).
+        return null;
+    }
     const following = nodes.filter(node => Number(node.dataset.sourceLine) > line)
         .sort((a,b) => Number(a.dataset.sourceLine) - Number(b.dataset.sourceLine));
     if (progressive === 'append') {

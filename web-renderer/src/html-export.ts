@@ -582,15 +582,17 @@ function buildCleanPreviewCloneDom(
     };
 
     // Expand truncated preview YAML frontmatter to the complete escaped YAML within bounded
-    // export limits, or fail export explicitly when YAML exceeds the export limit (W24-03).
+    // export limits, or fail export explicitly when YAML exceeds the export limit or when an
+    // expected truncated frontmatter snapshot has no restorable owned preview node (W24-03, W26-03).
     let frontMatterTruncatedError = false;
+    let expandedTruncatedFrontMatterCount = 0;
     const revForFm = revisionProvider ? revisionProvider() : null;
+    const expectsTruncatedFrontMatter = activeFrontMatterSnapshot !== null
+        && activeFrontMatterSnapshot.truncated
+        && (revForFm === null || activeFrontMatterSnapshot.generation === revForFm.generation);
     for (const pre of Array.from(clone.querySelectorAll('pre[data-frontmatter-truncated="true"]'))) {
         if (!hasOwned(pre, 'frontmatter-truncated')) continue;
-        const snapshotValid = activeFrontMatterSnapshot !== null
-            && activeFrontMatterSnapshot.truncated
-            && (revForFm === null || activeFrontMatterSnapshot.generation === revForFm.generation);
-        if (!snapshotValid || activeFrontMatterSnapshot!.rawYaml.length > MAX_EXPORT_FRONTMATTER_YAML_CHARS) {
+        if (!expectsTruncatedFrontMatter || activeFrontMatterSnapshot!.rawYaml.length > MAX_EXPORT_FRONTMATTER_YAML_CHARS) {
             frontMatterTruncatedError = true;
             break;
         }
@@ -602,6 +604,10 @@ function buildCleanPreviewCloneDom(
         codeEl.textContent = activeFrontMatterSnapshot!.rawYaml;
         pre.removeAttribute('data-frontmatter-truncated');
         pre.classList.remove('line-numbers');
+        expandedTruncatedFrontMatterCount++;
+    }
+    if (!frontMatterTruncatedError && expectsTruncatedFrontMatter && expandedTruncatedFrontMatterCount === 0) {
+        frontMatterTruncatedError = true;
     }
     if (frontMatterTruncatedError) {
         return { clone: null, staticHTML: '', slots: [], hasBlobImages: false, frontMatterTruncatedError: true };

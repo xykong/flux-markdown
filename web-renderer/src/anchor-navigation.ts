@@ -51,10 +51,11 @@ export function findElementByExactId(elementId: string): HTMLElement | null {
 export function findElementByAnchorInRoot(
     anchorId: string,
     scope: ParentNode,
-    options?: { unambiguousOnly?: boolean }
+    options?: { unambiguousOnly?: boolean; exactOnly?: boolean }
 ): HTMLElement | null {
     if (!anchorId) return null;
     const unambiguousOnly = options?.unambiguousOnly === true;
+    const exactOnly = options?.exactOnly === true;
     const allElementsWithAnchor = Array.from(scope.querySelectorAll<HTMLElement>('[id], [data-heading-slug]'));
 
     // Level 1a: exact data-heading-slug match (preserves authored `#title` / `#heading-title` semantics).
@@ -76,6 +77,11 @@ export function findElementByAnchorInRoot(
     if (idMatches.length > 0) {
         return idMatches[0];
     }
+
+    // During partial progressive publication, refuse fuzzy hyphen/underscore matching so a
+    // partially mounted heading (`# A_B`) never steals navigation intended for a later exact
+    // heading (`# A-B`) that has not yet mounted (W26-05).
+    if (exactOnly) return null;
 
     const resolveLevel = (predicate: (key: string) => boolean): HTMLElement | null | 'ambiguous' => {
         const matches = allElementsWithAnchor.filter(el => elementAnchorKeys(el).some(predicate));
@@ -197,8 +203,8 @@ export function createUnambiguousAnchorResolver(scope: ParentNode): (anchorId: s
  * (such as "Search Container" or "Reading Controls") never collide with application chrome IDs,
  * and resolves both safe DOM `id` values and original `data-heading-slug` values (e.g. `title`, `body`, `name`).
  */
-export function findElementByAnchor(anchorId: string): HTMLElement | null {
+export function findElementByAnchor(anchorId: string, options?: { exactOnly?: boolean }): HTMLElement | null {
     if (!anchorId) return null;
     const previewRoot = shellElementById('markdown-preview');
-    return findElementByAnchorInRoot(anchorId, previewRoot ?? document);
+    return findElementByAnchorInRoot(anchorId, previewRoot ?? document, options);
 }

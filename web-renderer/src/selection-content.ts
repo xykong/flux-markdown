@@ -214,12 +214,33 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         return counts.get(key) ?? 0;
     }
 
+    const findFootnoteItemById = (id: string): Element | null => {
+        if (!id) return null;
+        for (const li of Array.from(root.querySelectorAll('section.footnotes li.footnote-item'))) {
+            if (li.id === id) return li;
+        }
+        return null;
+    };
+
     function hasExternalReferenceDependency(node: Element, rawText: string): boolean {
         if (!rendered?.hasReferences || !rawText.includes('[')) return false;
-        return Array.from(node.querySelectorAll('a[href], img')).some(el => {
-            if (el.tagName !== 'A') return true;
-            return !el.closest('sup.footnote-ref') && !el.classList.contains('footnote-backref');
-        });
+        const hasRefLinkOrImg = (container: Element): boolean =>
+            Array.from(container.querySelectorAll('a[href], img')).some(el => {
+                if (el.tagName !== 'A') return true;
+                return !el.closest('sup.footnote-ref') && !el.classList.contains('footnote-backref');
+            });
+        if (hasRefLinkOrImg(node)) return true;
+        // Include relocated inline-footnote bodies (`^[...]`) referenced from `node` so a
+        // reference-style link inside an inline footnote does not take the raw-source shortcut
+        // and lose its resolved destination (W26-06).
+        for (const refLink of Array.from(node.querySelectorAll('sup.footnote-ref a[href^="#"]'))) {
+            const href = refLink.getAttribute('href') || '';
+            const item = findFootnoteItemById(href.slice(1));
+            if (item && item.getAttribute('data-footnote-inline') === 'true' && hasRefLinkOrImg(item)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     const rendererOwnedOpaqueSelectors = '.block-copy-tools,.selection-copy-tools,.diagram-tools,.mermaid-tools,.error-feedback-controls,.diagram-action-error,.blockquote-placeholder,.source-diff-gutter,.flux-math,.flux-math-source,.mermaid,.vega-diagram,.graphviz-diagram,.typst-math-block,.markdown-alert > .markdown-alert-title';
@@ -287,13 +308,6 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
         return text && fullySelected ? text : undefined;
     }
     const emittedInlineFootnoteIds = new Set<string>();
-    const findFootnoteItemById = (id: string): Element | null => {
-        if (!id) return null;
-        for (const li of Array.from(root.querySelectorAll('section.footnotes li.footnote-item'))) {
-            if (li.id === id) return li;
-        }
-        return null;
-    };
     /**
      * Converts a footnote `<li>` item to Markdown while walking ORIGINAL DOM nodes so WeakMap-backed
      * math and diagram raw sources survive before Turndown runs (W9-05, W9-06).
