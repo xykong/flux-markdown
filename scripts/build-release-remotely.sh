@@ -595,25 +595,37 @@ def _bundle_plist_sha_or_none(dir_path: Path) -> str | None:
 
 @contextlib.contextmanager
 def acquire_promotion_lock(build_root: Path):
-    """B25-10: Dedicated build-root promotion lock serializing cross-version promotion sidecar
-    creation, two-rename publication, and startup recovery."""
+    """B25-10 & B26-06: Dedicated build-root promotion lock serializing cross-version promotion
+    sidecar creation, two-rename publication, and startup recovery, enforcing the monotonic
+    deadline BEFORE each flock attempt AND immediately AFTER acquisition before any mutation."""
     build_root.mkdir(parents=True, exist_ok=True)
     lock_path = build_root / '.remote-release-promotion.lock'
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     acquired = False
     try:
         while True:
+            if remaining_budget() <= 0:
+                sys.stderr.write(
+                    f'❌ Timed out waiting for remote promotion lock {lock_path} after {timeout_total:.1f}s.\n'
+                )
+                raise SystemExit(124)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 acquired = True
                 break
             except BlockingIOError:
-                if remaining_budget() <= 0:
+                rem = remaining_budget()
+                if rem <= 0:
                     sys.stderr.write(
                         f'❌ Timed out waiting for remote promotion lock {lock_path} after {timeout_total:.1f}s.\n'
                     )
                     raise SystemExit(124)
-                time.sleep(min(0.05, max(0.005, remaining_budget())))
+                time.sleep(min(0.05, rem))
+        if remaining_budget() <= 0:
+            sys.stderr.write(
+                f'❌ Shared remote release build deadline expired while acquiring promotion lock {lock_path}; preserving previous extraction.\n'
+            )
+            raise SystemExit(124)
         yield
     finally:
         if acquired:
@@ -629,13 +641,21 @@ def _recover_interrupted_promotions(
     target_run_id: str | None = None,
     owner_version: str | None = None,
 ) -> None:
-    """B24-08, B25-03, B25-10: Recover interrupted two-rename promotion sidecars offline under the
-    build-root promotion lock BEFORE any network work or new promotion! Partition recovery by
-    `owner_version` so another version's live promotion is never touched, and when the destination
-    is occupied, delete `displaced_prev` ONLY after positively verifying the occupant matches the
-    recorded candidate identity; preserve BOTH paths and the sidecar on any ambiguous occupancy."""
+    """B24-08, B25-03, B25-10, B26-08: Recover interrupted two-rename promotion sidecars offline
+    under the build-root promotion lock BEFORE any network work or new promotion! Partition recovery
+    by `owner_version`, bind recovery strictly to exact run paths, real directory dev:ino IDs, and
+    expected stale-parent inventory on BOTH missing-output and candidate-live paths, use exclusive
+    restore (`RENAME_EXCL`), and preserve BOTH objects and the sidecar on any ambiguity."""
     if not build_root.is_dir():
         return
+    import ctypes as _ct_rec
+    _libc_rec = _ct_rec.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    _libc_rec.renameatx_np.argtypes = [_ct_rec.c_int, _ct_rec.c_char_p, _ct_rec.c_int, _ct_rec.c_char_p, _ct_rec.c_uint]
+    _libc_rec.renameatx_np.restype = _ct_rec.c_int
+    def _rec_rename_excl(src_p: Path, dst_p: Path) -> bool:
+        return _libc_rec.renameatx_np(-2, os.fsencode(str(src_p)), -2, os.fsencode(str(dst_p)), 0x00000004) == 0
+
+    build_root_real = build_root.resolve()
     with acquire_promotion_lock(build_root):
         pattern = f'.remote-release-{target_run_id}.promotion.json' if target_run_id else '.remote-release-*.promotion.json'
         for promo_state_path in sorted(build_root.glob(pattern)):
@@ -656,19 +676,60 @@ def _recover_interrupted_promotions(
                 cand_dev_ino = str(pstate.get('candidate_dev_ino') or '').strip()
                 cand_plist_sha = str(pstate.get('candidate_plist_sha256') or '').strip()
                 prev_dev_ino = str(pstate.get('prev_dev_ino') or '').strip()
+                stale_dir_dev_ino = str(pstate.get('stale_dir_dev_ino') or '').strip()
                 if not out_raw or not prev_raw:
                     raise ValueError('promotion sidecar missing output_dir or displaced_prev')
                 output_dir = Path(out_raw)
                 prev_loc = Path(prev_raw)
+                stale_parent = prev_loc.parent
+
+                # B26-08: Bind output_dir and displaced_prev strictly to build_root and rec_run_id!
+                if output_dir.parent.resolve() != build_root_real:
+                    raise ValueError(f'output_dir {output_dir} escapes build root {build_root_real}')
+                if rec_run_id and output_dir.name != f'remote-release-{rec_run_id}':
+                    raise ValueError(f'output_dir {output_dir.name!r} does not match run_id {rec_run_id!r}')
+                if prev_loc.name != 'prev' or stale_parent.parent.resolve() != build_root_real:
+                    raise ValueError(f'displaced_prev {prev_loc} has unexpected path layout')
+                if rec_run_id and not stale_parent.name.startswith(f'.remote-release-{rec_run_id}-stale-'):
+                    raise ValueError(f'stale parent {stale_parent.name!r} does not match run_id {rec_run_id!r}')
+                if stale_parent.exists() or stale_parent.is_symlink():
+                    cur_stale_parent_id = _dir_identity_or_none(stale_parent)
+                    if cur_stale_parent_id is None:
+                        raise RuntimeError(f'stale parent {stale_parent} is not a real directory')
+                    if stale_dir_dev_ino and cur_stale_parent_id != stale_dir_dev_ino:
+                        raise RuntimeError(
+                            f'stale parent {stale_parent} identity mismatch '
+                            f'(live={cur_stale_parent_id!r}, expected={stale_dir_dev_ino!r})'
+                        )
+                    stale_entries = set(os.listdir(stale_parent))
+                    unexpected_siblings = sorted(stale_entries - {'prev'})
+                    if unexpected_siblings:
+                        raise RuntimeError(
+                            f'unexpected sibling entries {unexpected_siblings!r} inside {stale_parent}; '
+                            'refusing to delete or trust modified recovery directory'
+                        )
+
                 if not output_dir.exists() and not output_dir.is_symlink():
-                    if not prev_loc.exists():
-                        raise FileNotFoundError(f'displaced previous directory missing at {prev_loc}')
+                    if not prev_loc.exists() or prev_loc.is_symlink():
+                        raise FileNotFoundError(f'displaced previous directory missing or symlinked at {prev_loc}')
+                    cur_prev_id = _dir_identity_or_none(prev_loc)
+                    if cur_prev_id is None:
+                        raise RuntimeError(f'displaced previous object {prev_loc} is not a real directory')
+                    if not prev_dev_ino or cur_prev_id != prev_dev_ino:
+                        raise RuntimeError(
+                            f'displaced previous directory {prev_loc} identity mismatch '
+                            f'(live={cur_prev_id!r}, expected={prev_dev_ino!r}); refusing to promote substituted directory'
+                        )
                     if os.environ.get('FLUX_TEST_FAIL_PROMOTION_RESTORE') == '1':
                         raise OSError('injected promotion restore failure')
-                    os.replace(prev_loc, output_dir)
+                    if not _rec_rename_excl(prev_loc, output_dir):
+                        raise OSError(f'exclusive restore from {prev_loc} to {output_dir} failed (destination may be occupied)')
+                    if _dir_identity_or_none(output_dir) != prev_dev_ino:
+                        raise RuntimeError(f'restored output {output_dir} identity mismatch after restore')
                     sys.stderr.write(f'ℹ️  Recovered interrupted remote extraction {output_dir} from {prev_loc}.\n')
                 else:
-                    # B25-03: Destination is occupied! Verify occupant identity BEFORE retiring prev_loc!
+                    # B25-03 & B26-08: Destination is occupied! Verify occupant identity AND displaced
+                    # `prev` directory identity BEFORE retiring `prev_loc`!
                     live_id = _dir_identity_or_none(output_dir)
                     live_plist_sha = _bundle_plist_sha_or_none(output_dir)
                     candidate_verified = (
@@ -678,6 +739,7 @@ def _recover_interrupted_promotions(
                     )
                     prev_already_live = (
                         not prev_loc.exists()
+                        and not prev_loc.is_symlink()
                         and bool(prev_dev_ino)
                         and live_id == prev_dev_ino
                     )
@@ -686,11 +748,23 @@ def _recover_interrupted_promotions(
                             f'ambiguous occupied destination {output_dir} (live_id={live_id!r}, '
                             f'expected candidate_dev_ino={cand_dev_ino!r}); refusing to discard displaced bundle at {prev_loc}'
                         )
+                    if prev_loc.exists() or prev_loc.is_symlink():
+                        cur_prev_id = _dir_identity_or_none(prev_loc)
+                        if cur_prev_id is None or not prev_dev_ino or cur_prev_id != prev_dev_ino:
+                            raise RuntimeError(
+                                f'displaced previous directory {prev_loc} identity mismatch '
+                                f'(live={cur_prev_id!r}, expected={prev_dev_ino!r}); refusing to delete substituted directory'
+                            )
+                        import shutil as _shutil
+                        _shutil.rmtree(prev_loc)
+                if stale_parent.is_dir() and not stale_parent.is_symlink():
+                    remaining_entries = os.listdir(stale_parent)
+                    if remaining_entries:
+                        raise RuntimeError(
+                            f'stale parent {stale_parent} is not empty after verified cleanup ({remaining_entries!r}); retaining sidecar'
+                        )
+                    os.rmdir(stale_parent)
                 promo_state_path.unlink(missing_ok=True)
-                stale_parent = prev_loc.parent
-                if rec_run_id and stale_parent.name.startswith(f'.remote-release-{rec_run_id}-stale-') and stale_parent.is_dir():
-                    import shutil as _shutil
-                    _shutil.rmtree(stale_parent, ignore_errors=True)
             except Exception as exc:
                 sys.stderr.write(
                     f'❌ Failed to recover interrupted remote promotion sidecar {promo_state_path} ({exc}); '
@@ -918,6 +992,8 @@ def _run_remote_build() -> None:
     build_root = cwd / 'build'
     build_root.mkdir(parents=True, exist_ok=True)
     dl_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-dl-', dir=str(build_root)))
+    sealed_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-sealed-', dir=str(build_root)))
+    os.chmod(sealed_dir, 0o700)
     extract_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-extract-', dir=str(build_root)))
     published_extract = False
     try:
@@ -951,14 +1027,27 @@ def _run_remote_build() -> None:
             raise SystemExit(1)
         checksum = sums_tokens[0].lower()
         zip_path = _require_fresh_file('FluxMarkdown.app.zip')
-        actual_zip_sha = hashlib.sha256(zip_path.read_bytes()).hexdigest()
+        zip_bytes = zip_path.read_bytes()
+        actual_zip_sha = hashlib.sha256(zip_bytes).hexdigest()
         if actual_zip_sha != checksum:
             sys.stderr.write(f'❌ Downloaded FluxMarkdown.app.zip sha256 ({actual_zip_sha}) disagrees with SHA256SUMS ({checksum})\n')
             raise SystemExit(1)
 
+        # B26-07: Extract strictly from a private 0700/0400 sealed copy of the EXACT hashed ZIP
+        # bytes (never re-reading mutable `zip_path`), verifying sealed inode + digest before and
+        # after extraction so substituting `FluxMarkdown.app.zip` cannot swap extracted bytes!
+        sealed_zip = sealed_dir / 'verified-release-app.zip'
+        sfd = os.open(str(sealed_zip), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(sfd, 'wb') as sfh:
+            sfh.write(zip_bytes)
+            sfh.flush()
+            os.fsync(sfh.fileno())
+        os.chmod(sealed_zip, 0o400)
+        sealed_st_before = os.lstat(sealed_zip)
+
         # B18-08 & B21-08: Extract into the separate empty extract_dir and require the expected
         # top-level FluxMarkdown.app directory + Info.plist from THIS extraction only!
-        rc, _, err = run_bounded(['ditto', '-x', '-k', str(zip_path), str(extract_dir)])
+        rc, _, err = run_bounded(['ditto', '-x', '-k', str(sealed_zip), str(extract_dir)])
         if rc == 124:
             sys.stderr.write(f'❌ Timed out extracting remote release bundle for run {run_id}; recorded resumable run at {run_state_path}.\n')
             raise SystemExit(124)
@@ -966,6 +1055,14 @@ def _run_remote_build() -> None:
             if err:
                 sys.stderr.write(err)
             raise SystemExit(rc or 1)
+        sealed_st_after = os.lstat(sealed_zip)
+        if (
+            sealed_zip.is_symlink()
+            or (sealed_st_after.st_dev, sealed_st_after.st_ino) != (sealed_st_before.st_dev, sealed_st_before.st_ino)
+            or hashlib.sha256(sealed_zip.read_bytes()).hexdigest() != checksum
+        ):
+            sys.stderr.write(f'❌ Sealed ZIP snapshot mutated during extraction for run {run_id}; refusing promotion.\n')
+            raise SystemExit(1)
 
         staged_app_path = extract_dir / 'FluxMarkdown.app'
         if staged_app_path.is_symlink() or not staged_app_path.is_dir():
@@ -1031,6 +1128,10 @@ def _run_remote_build() -> None:
         _defer_signals = True
         try:
             with acquire_promotion_lock(build_root):
+                # B26-06: Recheck monotonic deadline under the promotion lock immediately before the first mutation!
+                if remaining_budget() <= 0:
+                    sys.stderr.write(f'❌ Shared remote release build deadline exceeded under promotion lock for run {run_id}; preserving previous extraction.\n')
+                    raise SystemExit(124)
                 if output_dir.exists() or output_dir.is_symlink():
                     if _atomic_swap_dirs(extract_dir, output_dir):
                         published_extract = True
@@ -1039,6 +1140,7 @@ def _run_remote_build() -> None:
                     else:
                         stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
                         stale_target = stale_dir / 'prev'
+                        stale_dir_id = _dir_identity_or_none(stale_dir) or ''
                         cand_dev_ino = _dir_identity_or_none(extract_dir) or ''
                         cand_plist_sha = _bundle_plist_sha_or_none(extract_dir) or ''
                         prev_dev_ino = _dir_identity_or_none(output_dir) or ''
@@ -1048,6 +1150,7 @@ def _run_remote_build() -> None:
                             'phase': 'displacing_prev',
                             'output_dir': str(output_dir),
                             'displaced_prev': str(stale_target),
+                            'stale_dir_dev_ino': stale_dir_id,
                             'prev_dev_ino': prev_dev_ino,
                             'candidate_dir': str(extract_dir),
                             'candidate_dev_ino': cand_dev_ino,
@@ -1060,6 +1163,7 @@ def _run_remote_build() -> None:
                             'phase': 'placing_candidate',
                             'output_dir': str(output_dir),
                             'displaced_prev': str(stale_target),
+                            'stale_dir_dev_ino': stale_dir_id,
                             'prev_dev_ino': prev_dev_ino,
                             'candidate_dir': str(extract_dir),
                             'candidate_dev_ino': cand_dev_ino,
@@ -1103,6 +1207,7 @@ def _run_remote_build() -> None:
         print(str(output_dir / 'FluxMarkdown.app'))
     finally:
         shutil.rmtree(dl_dir, ignore_errors=True)
+        shutil.rmtree(sealed_dir, ignore_errors=True)
         if not published_extract:
             shutil.rmtree(extract_dir, ignore_errors=True)
 

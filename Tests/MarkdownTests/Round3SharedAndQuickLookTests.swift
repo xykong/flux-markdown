@@ -34,6 +34,36 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
         return dir
     }
 
+    /// B26-31: Monotonic bounded TERM -> KILL -> reap helper with injectable clock/waiter so
+    /// child teardown NEVER uses wall-clock `Date()` and NEVER blocks indefinitely on `waitUntilExit()`.
+    static func terminateAndReapBounded(
+        isRunning: () -> Bool,
+        sendTerm: () -> Void,
+        sendKill: () -> Void,
+        nowNanos: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds },
+        sleepStep: (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) },
+        termGrace: TimeInterval = 1.0,
+        killGrace: TimeInterval = 1.5
+    ) -> Bool {
+        func deadlineNanos(_ sec: TimeInterval) -> UInt64 {
+            let (dl, ovf) = nowNanos().addingReportingOverflow(UInt64(max(0.01, sec) * 1_000_000_000.0))
+            return ovf ? UInt64.max : dl
+        }
+        if !isRunning() { return true }
+        sendTerm()
+        let termDl = deadlineNanos(termGrace)
+        while isRunning() && nowNanos() < termDl {
+            sleepStep(0.02)
+        }
+        if !isRunning() { return true }
+        sendKill()
+        let killDl = deadlineNanos(killGrace)
+        while isRunning() && nowNanos() < killDl {
+            sleepStep(0.02)
+        }
+        return !isRunning()
+    }
+
     // MARK: - R3-01 / H01: Cross-process flock spans read + merge + atomic write in SharedPreferenceStore
 
     func testSharedPreferenceStoreCrossProcessFlockPreventsLostUpdates() throws {
@@ -48,13 +78,13 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
 
         let aEnteredLock = DispatchSemaphore(value: 0)
         let releaseA = DispatchSemaphore(value: 0)
+        let aFinishedSem = DispatchSemaphore(value: 0)
         let lockPath = dir.appendingPathComponent(".\(plistURL.lastPathComponent).lock").path
 
         // Pause process A AFTER acquiring flock and reading disk, BEFORE atomic replacement.
         // Launch a real separate Python child process that attempts `fcntl.flock(LOCK_EX | LOCK_NB)`
         // on the exact lock file to prove the OS file lock is genuinely held across the transaction,
         // then blocks on `LOCK_EX` until A finishes, and writes `baseFontSize=19`!
-        let bExitExpectation = expectation(description: "Child process B waits on flock and writes baseFontSize")
         let nonBlockingFailed = LockedBox<Bool>(false)
         let childExitedOK = LockedBox<Bool>(false)
 
@@ -66,7 +96,21 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
         let aDone = expectation(description: "Store A synchronize completes")
         DispatchQueue.global(qos: .userInitiated).async {
             XCTAssertTrue(storeA.synchronize())
+            aFinishedSem.signal()
             aDone.fulfill()
+        }
+        // B26-31: Register writer-A release-and-join guard IMMEDIATELY after scheduling A (BEFORE
+        // any throwing operation such as `try proc.run()`) so spawn failure NEVER leaves A running
+        // against a deleted temp directory; preserve fixture if A remains unresolved!
+        var preserveFixtureOnUnresolved = false
+        defer {
+            releaseA.signal()
+            if aFinishedSem.wait(timeout: .now() + 5) != .success {
+                preserveFixtureOnUnresolved = true
+            }
+            if preserveFixtureOnUnresolved {
+                tempDirs.removeAll { $0 == dir }
+            }
         }
 
         XCTAssertEqual(aEnteredLock.wait(timeout: .now() + 5), .success)
@@ -106,17 +150,32 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
         proc.arguments = ["-c", pythonScript, lockPath, plistURL.path]
         proc.standardOutput = signalPipe
         proc.standardError = FileHandle.nullDevice
+        let bExitedSem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in
+            bExitedSem.signal()
+        }
         try proc.run()
         signalPipe.fileHandleForWriting.closeFile()
-        // B22-71: Guarantee child termination & reaping before temp dir cleanup even on timeout/assertion failure!
+        // B22-71 & B26-31: Single owner for B's wait/pipe lifecycle with monotonic bounded
+        // TERM -> KILL -> reap phases; preserve fixture instead of deleting if B cannot be reaped!
+        var childReaped = false
         defer {
             releaseA.signal()
-            if proc.isRunning {
-                proc.terminate()
-                let td = Date().addingTimeInterval(1.0)
-                while proc.isRunning && Date() < td { Thread.sleep(forTimeInterval: 0.02) }
-                if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
-                proc.waitUntilExit()
+            if !childReaped {
+                let reaped = Self.terminateAndReapBounded(
+                    isRunning: { proc.isRunning },
+                    sendTerm: { proc.terminate() },
+                    sendKill: {
+                        let pid = proc.processIdentifier
+                        if pid > 0 { _ = kill(pid, SIGKILL) }
+                    }
+                )
+                if reaped {
+                    _ = bExitedSem.wait(timeout: .now() + 0.5)
+                    childReaped = !proc.isRunning
+                } else {
+                    preserveFixtureOnUnresolved = true
+                }
             }
             try? signalPipe.fileHandleForReading.close()
         }
@@ -142,23 +201,78 @@ final class Round3SharedAndQuickLookTests: XCTestCase {
 
         // Release A so it finishes writing uiLanguage=de and unlocks; B then runs and adds baseFontSize=19.
         releaseA.signal()
-        DispatchQueue.global(qos: .userInitiated).async {
-            proc.waitUntilExit()
-            signalPipe.fileHandleForReading.closeFile()
+        let bWaitRes = bExitedSem.wait(timeout: .now() + 10)
+        if bWaitRes == .success && !proc.isRunning {
+            childReaped = true
             childExitedOK.set(proc.terminationStatus == 0)
-            bExitExpectation.fulfill()
         }
+        try? signalPipe.fileHandleForReading.close()
 
-        wait(for: [aDone, bExitExpectation], timeout: 10)
+        wait(for: [aDone], timeout: 10)
         XCTAssertEqual(waited, .success, "Child process must signal flock contention within timeout")
         XCTAssertEqual(childMessage.get(), "CONTENDED")
         XCTAssertTrue(nonBlockingFailed.get())
+        XCTAssertEqual(bWaitRes, .success, "Child process B must finish within bounded timeout")
         XCTAssertTrue(childExitedOK.get(), "Child process B should see EWOULDBLOCK first, then succeed after A unlocks")
 
         // A third fresh reader observes BOTH keys intact.
         let freshReader = SharedPreferenceStore(fileURL: plistURL, alwaysReload: false)
         XCTAssertEqual(freshReader.string(forKey: "uiLanguage"), "de")
         XCTAssertEqual(freshReader.double(forKey: "baseFontSize"), 19.0)
+    }
+
+    func testB26_31_BoundedChildTeardownReturnsExplicitFailureAndSpawnFailureJoinsWriterA() throws {
+        // 1. Unreaped child returns false within monotonic grace budget without blocking forever.
+        var fakeNow: UInt64 = 1_000_000_000
+        var termCount = 0
+        var killCount = 0
+        let reaped = Self.terminateAndReapBounded(
+            isRunning: { true },
+            sendTerm: { termCount += 1 },
+            sendKill: { killCount += 1 },
+            nowNanos: { fakeNow },
+            sleepStep: { dt in fakeNow &+= UInt64(dt * 1_000_000_000.0) },
+            termGrace: 0.1,
+            killGrace: 0.1
+        )
+        XCTAssertFalse(reaped, "Unreaped child must return explicit failure within monotonic grace budget")
+        XCTAssertEqual(termCount, 1)
+        XCTAssertEqual(killCount, 1)
+        XCTAssertLessThan(fakeNow - 1_000_000_000, 500_000_000, "Teardown must stay bounded by monotonic grace")
+
+        // 2. Spawn failure after lock barrier still releases and joins writer A BEFORE temp directory removal!
+        let dir = try makeTempDir("pref-flock-spawn-fail")
+        let plistURL = dir.appendingPathComponent("shared-preferences.plist")
+        let storeA = SharedPreferenceStore(fileURL: plistURL, alwaysReload: false)
+        storeA.set("fr", forKey: "uiLanguage")
+        let entered = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        let aCompletedFlag = LockedBox<Bool>(false)
+        storeA.afterDiskReadBeforeWriteInSynchronize = {
+            entered.signal()
+            _ = release.wait(timeout: .now() + 5)
+        }
+        var caughtSpawnError = false
+        do {
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = storeA.synchronize()
+                aCompletedFlag.set(true)
+                finished.signal()
+            }
+            defer {
+                release.signal()
+                XCTAssertEqual(finished.wait(timeout: .now() + 5), .success, "Writer A must join before scope unwinds")
+            }
+            XCTAssertEqual(entered.wait(timeout: .now() + 5), .success)
+            let badProc = Process()
+            badProc.executableURL = URL(fileURLWithPath: "/nonexistent/flux-b26-31-missing-bin")
+            try badProc.run()
+        } catch {
+            caughtSpawnError = true
+        }
+        XCTAssertTrue(caughtSpawnError)
+        XCTAssertTrue(aCompletedFlag.get(), "Writer A must finish BEFORE directory teardown runs")
     }
 
     // MARK: - R3-13: Reader never caches stale version 1 values under version 2 fingerprint

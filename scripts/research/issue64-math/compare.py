@@ -71,20 +71,29 @@ def _verify_font_status(font_status, expected_engine: str, label: str, used_font
         if not isinstance(used_font_families, list) or not all(isinstance(f, str) and f.strip() for f in used_font_families):
             raise SystemExit(f'Malformed usedFontFamilies in {label}: {used_font_families!r}')
         if expected_engine == 'chtml':
-            expected_math_fams = [
+            expected_math_fams = {
                 f.strip().strip('"\'').lower()
                 for f in used_font_families
                 if _is_expected_chtml_math_family(f.strip().strip('"\'').lower())
-            ]
+            }
             if not expected_math_fams:
                 raise SystemExit(
                     f'CHTML run in {label} referenced zero expected math font families in usedFontFamilies: {used_font_families!r}'
                 )
-            for fam in expected_math_fams:
-                if fam not in loaded_families:
+            # B26-27: Require the SAME normalized math font family set to qualify across BOTH
+            # `usedFontFamilies` AND `fontStatus` (used=True & status='loaded') so contradictory or
+            # disjoint family sets can never pass!
+            for fam in sorted(expected_math_fams):
+                if fam not in loaded_used_math_families:
                     raise SystemExit(
-                        f'Expected CHTML math font family {fam!r} is missing from loaded fontStatus in {label}: {sorted(loaded_families)!r}'
+                        f'Expected CHTML math font family {fam!r} in usedFontFamilies is not marked BOTH used and loaded in fontStatus for {label}: '
+                        f'loaded_used={sorted(loaded_used_math_families)!r}'
                     )
+            if not (expected_math_fams & loaded_used_math_families) or loaded_used_math_families != expected_math_fams:
+                raise SystemExit(
+                    f'CHTML font evidence disagreement in {label}: usedFontFamilies math={sorted(expected_math_fams)!r} '
+                    f'!= fontStatus loaded+used math={sorted(loaded_used_math_families)!r}'
+                )
     if expected_engine == 'chtml':
         if not font_status:
             raise SystemExit(f'CHTML run in {label} reported empty fontStatus (no usable font evidence)')

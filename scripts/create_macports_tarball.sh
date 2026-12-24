@@ -687,6 +687,9 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         placed_tar_dev_ino = None
         portfile_swapped = False
         retain_export_intent = False
+        export_intent_path = None
+        intent_installed_by_this_run = False
+        installed_intent_dev_ino = None
         deferred_sig = []
         prev_handlers = {}
 
@@ -807,23 +810,25 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     "aborting before replacing tarball or Portfile so your edits are preserved."
                 )
 
-            # B17-10, B18-14, B25-13, B25-14, B25-15: Recheck auxiliary output reservations and
-            # persist & fsync export intent with full prior/new identities and digests BEFORE swap!
+            # B17-10, B18-14, B25-13, B25-14, B25-15, B26-03: Recheck auxiliary output reservations
+            # BEFORE assigning or touching export_intent_path! Record ownership (dev:ino) ONLY AFTER
+            # this execution installs the intent so failed validation or mkstemp error can NEVER delete
+            # a pre-existing or substituted file!
             rendered_pf_sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
             orig_pf_sha = hashlib.sha256(pre_write_worktree_bytes).hexdigest()
             orig_pf_dev_ino = f"{pre_write_stat.st_dev}:{pre_write_stat.st_ino}"
             digest_out = os.environ.get("FLUX_PORTFILE_DIGEST_OUT", "").strip()
             intent_out_raw = os.environ.get("FLUX_PORTFILE_INTENT_OUT", "").strip()
-            export_intent_path = (
+            cand_intent_path = (
                 Path(intent_out_raw)
                 if intent_out_raw
                 else (final_tarball.parent / f".portfile-export-intent-v{version}.json")
             )
-            _validate_aux_output_path(export_intent_path, "FLUX_PORTFILE_INTENT_OUT")
+            _validate_aux_output_path(cand_intent_path, "FLUX_PORTFILE_INTENT_OUT")
             if digest_out:
                 _validate_aux_output_path(Path(digest_out), "FLUX_PORTFILE_DIGEST_OUT")
-            export_intent_path.parent.mkdir(parents=True, exist_ok=True)
-            ifd, itmp = tempfile.mkstemp(prefix=".pf-intent.", suffix=".tmp", dir=str(export_intent_path.parent))
+            cand_intent_path.parent.mkdir(parents=True, exist_ok=True)
+            ifd, itmp = tempfile.mkstemp(prefix=".pf-intent.", suffix=".tmp", dir=str(cand_intent_path.parent))
             try:
                 intent_payload = json.dumps({
                     "version": version,
@@ -847,7 +852,11 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     ih.write(intent_payload)
                     ih.flush()
                     os.fsync(ih.fileno())
-                os.rename(itmp, export_intent_path)
+                os.replace(itmp, cand_intent_path)
+                export_intent_path = cand_intent_path
+                intent_installed_by_this_run = True
+                ist = os.lstat(export_intent_path)
+                installed_intent_dev_ino = (ist.st_dev, ist.st_ino)
             except BaseException:
                 try:
                     os.unlink(itmp)
@@ -900,31 +909,58 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             else:
                 if not _rename_swap(tmp_tar, str(final_tarball)):
                     raise OSError(f"Atomic RENAME_SWAP failed for {final_tarball} (destination may have been removed concurrently)")
+                # B26-04: Immediately mark displaced-file ownership & intent retention BEFORE any
+                # fallible lstat/read! If inspecting `tmp_tar` raises EIO/OSError, BOTH the displaced
+                # file at `tmp_tar` AND the installed tarball + intent + backup stay preserved!
+                tar_replaced = True
+                preserve_tmp_tar = True
+                preserve_tar_backup = True
+                retain_export_intent = True
+                try:
+                    pst = os.lstat(final_tarball)
+                    placed_tar_dev_ino = f"{pst.st_dev}:{pst.st_ino}"
+                except OSError:
+                    placed_tar_dev_ino = None
                 displaced_tar_st = os.lstat(tmp_tar)
                 displaced_tar_id = f"{displaced_tar_st.st_dev}:{displaced_tar_st.st_ino}"
                 displaced_tar_bytes = Path(tmp_tar).read_bytes()
                 if displaced_tar_id != orig_tar_dev_ino or displaced_tar_bytes != orig_tar_bytes:
-                    # Concurrent tarball replacement detected! Restore the concurrent occupant immediately!
-                    if not _rename_swap(tmp_tar, str(final_tarball)):
-                        preserve_tmp_tar = True
+                    # Concurrent tarball replacement detected! Verify live candidate identity
+                    # BEFORE reversing so we never clobber a third concurrent write!
+                    live_cand_ok = False
+                    try:
+                        live_st = os.lstat(final_tarball)
+                        live_cand_ok = (
+                            placed_tar_dev_ino is not None
+                            and f"{live_st.st_dev}:{live_st.st_ino}" == placed_tar_dev_ino
+                            and hashlib.sha256(final_tarball.read_bytes()).hexdigest() == sha256
+                        )
+                    except OSError:
+                        live_cand_ok = False
+                    if live_cand_ok and _rename_swap(tmp_tar, str(final_tarball)):
+                        tar_replaced = False
+                        preserve_tmp_tar = False
+                        preserve_tar_backup = False
+                        retain_export_intent = False
+                    else:
                         sys.stderr.write(
-                            f"⚠️  Concurrent tarball edit detected at {final_tarball} and reverse-swap failed; "
+                            f"⚠️  Concurrent tarball edit detected at {final_tarball} and safe reverse-swap could not be verified; "
                             f"preserved displaced concurrent tarball untouched at {tmp_tar}\n"
                         )
                     raise ValueError(
                         f"Concurrent replacement detected at {final_tarball} during atomic exchange "
                         f"(id={displaced_tar_id} expected {orig_tar_dev_ino}); preserved concurrent file."
                     )
-                # Displaced file verified as exact recorded original; unlink the duplicate displaced swap temp
-                # (tar_backup still holds our verified backup until commit!).
+                # Displaced file verified as exact recorded original; retire the duplicate displaced
+                # swap temp (tar_backup still holds our verified backup until commit!).
+                preserve_tmp_tar = False
+                preserve_tar_backup = False
+                retain_export_intent = False
                 try:
                     os.unlink(tmp_tar)
                 except OSError:
                     pass
                 tmp_tar = None
-                tar_replaced = True
-                pst = os.lstat(final_tarball)
-                placed_tar_dev_ino = f"{pst.st_dev}:{pst.st_ino}"
 
             # B21-12: Verify published final tarball bytes on disk agree with Portfile checksums
             # before writing digest_out or retiring the export intent!
@@ -979,6 +1015,19 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 pass
             ptmp = None
         except BaseException:
+            # B26-04: When post-swap displaced inspection failed (`preserve_tmp_tar` and
+            # `retain_export_intent` both True while `tar_replaced` is True), preserve BOTH the
+            # displaced file at `tmp_tar`, the installed tarball at `final_tarball`, `ptmp`,
+            # `tar_backup`, and `export_intent_path` without overwriting `final_tarball` or
+            # creating an inconsistent Portfile/tarball pair!
+            if tar_replaced and preserve_tmp_tar and retain_export_intent:
+                preserve_tar_backup = True
+                ptmp = None
+                sys.stderr.write(
+                    f"⚠️  Post-swap displaced tarball inspection failed; preserving displaced file at {tmp_tar}, "
+                    f"installed tarball at {final_tarball}, backup at {tar_backup}, and intent at {export_intent_path}.\n"
+                )
+                raise
             if portfile_swapped and ptmp is not None:
                 rollback_swap_ok = (
                     os.environ.get("FLUX_TEST_MACPORTS_FAIL_PORTFILE_ROLLBACK") != "1"
@@ -1084,14 +1133,17 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                         sys.stderr.write(
                             f"⚠️  Failed to remove newly created tarball {final_tarball} after Portfile failure: {rm_err}\n"
                         )
-            # Retire export intent ONLY if Portfile was rolled back cleanly (otherwise preserve for recovery).
-            if not portfile_swapped and not retain_export_intent:
+            # B26-03: Retire export intent ONLY if THIS execution actually installed that exact
+            # inode AND Portfile was rolled back cleanly (never unlink a rejected or pre-existing file!).
+            if intent_installed_by_this_run and not portfile_swapped and not retain_export_intent:
                 try:
-                    if "export_intent_path" in locals() and export_intent_path is not None:
-                        export_intent_path.unlink(missing_ok=True)
+                    if export_intent_path is not None and os.path.lexists(export_intent_path) and not os.path.islink(export_intent_path):
+                        cur_ist = os.lstat(export_intent_path)
+                        if installed_intent_dev_ino is not None and (cur_ist.st_dev, cur_ist.st_ino) == installed_intent_dev_ino:
+                            export_intent_path.unlink(missing_ok=True)
                 except OSError:
                     pass
-            else:
+            elif portfile_swapped or retain_export_intent:
                 preserve_tmp_tar = True
                 preserve_tar_backup = True
             raise

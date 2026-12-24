@@ -1978,6 +1978,22 @@ JXA_TXN_RESTORE
         local cur_target_id=""
         cur_target_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
         if [ -n "$cur_target_id" ] && [ "$cur_target_id" = "$rec_backup_id" ] && [ -d "$target" ] && [ ! -L "$target" ] && validate_flux_bundle_at_path "$target"; then
+            # B26-05: Recognize exact post-swap rollback state where target already holds the
+            # restored backup_id while `rec_backup` inside our verified private stage directory
+            # holds the displaced unconfirmed staged_id! Quarantine and remove ONLY that exact
+            # verified object; retain the journal on failure and leave foreign replacements untouched.
+            if [ -n "$rec_backup" ] && [ -n "$rec_staged_id" ] && [ "$rec_staged_id" != "$rec_backup_id" ] && [ -n "$rec_stage_dir" ] && [ -n "$rec_stage_dir_id" ] && [ -e "$rec_backup" ] && [ ! -L "$rec_backup" ]; then
+                local post_swap_pdir post_swap_pid post_swap_bid
+                post_swap_pdir=$(/usr/bin/dirname "$rec_backup")
+                post_swap_pid=$(/usr/bin/stat -f '%d:%i' "$post_swap_pdir" 2>/dev/null || true)
+                post_swap_bid=$(/usr/bin/stat -f '%d:%i' "$rec_backup" 2>/dev/null || true)
+                if [ "$post_swap_pdir" = "$rec_stage_dir" ] && [ "$post_swap_pid" = "$rec_stage_dir_id" ] && [ "$post_swap_bid" = "$rec_staged_id" ]; then
+                    if ! remove_verified_bundle_quarantined "$rec_backup" "$rec_staged_id" "$rec_stage_dir" "$rec_stage_dir_id"; then
+                        printf 'Failed quarantined removal of post-swap displaced staged bundle %s; retaining %s.\n' "$rec_backup" "$txn_file" >&2
+                        return 1
+                    fi
+                fi
+            fi
             bundle_ok=true
             if [ "$rec_phase" = "install" ] && [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
                 rec_prefs_p="true"

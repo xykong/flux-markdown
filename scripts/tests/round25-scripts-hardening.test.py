@@ -232,6 +232,8 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
                 'phase': 'placing_candidate',
                 'output_dir': str(out_dir),
                 'displaced_prev': str(prev),
+                'stale_dir_dev_ino': dir_id(stale),
+                'prev_dev_ino': dir_id(prev),
                 'candidate_dev_ino': dir_id(out_dir),
                 'candidate_plist_sha256': hashlib.sha256(b'CANDIDATE-PLIST').hexdigest(),
             }), encoding='utf-8')
@@ -902,15 +904,15 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
 
         # B25-24: Empty `<language/>` before `<item>` or `</channel>` gives exact insertion offset BEFORE next tag!
         raw1 = b'<rss><channel><language/><item/></channel></rss>'
-        items1, langs1, close1 = ac_mod._locate_xml_structure_spans(raw1)
+        items1, langs1, close1, _ = ac_mod._locate_xml_structure_spans(raw1)
         self.assertEqual(raw1[langs1[0][0]:langs1[0][1]], b'<language/>')
         self.assertEqual(raw1[items1[0][0]:items1[0][1]], b'<item/>')
         self.assertEqual(langs1[0][1], items1[0][0])
         raw2 = b'<rss><channel><language/></channel></rss>'
-        _, langs2, close2 = ac_mod._locate_xml_structure_spans(raw2)
+        _, langs2, close2, _ = ac_mod._locate_xml_structure_spans(raw2)
         self.assertEqual(langs2[0][1], close2)
         raw3 = b'<rss><channel><language attr="a>b"/><item><child/></item><item></item></channel></rss>'
-        items3, langs3, close3 = ac_mod._locate_xml_structure_spans(raw3)
+        items3, langs3, close3, _ = ac_mod._locate_xml_structure_spans(raw3)
         self.assertEqual(raw3[langs3[0][0]:langs3[0][1]], b'<language attr="a>b"/>')
         self.assertEqual(raw3[items3[0][0]:items3[0][1]], b'<item><child/></item>')
         self.assertEqual(raw3[items3[1][0]:items3[1][1]], b'<item></item>')
@@ -953,7 +955,12 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
                 commentDigests: {{ '12': d1 }},
                 pending: {{ url: c12.html_url, text: 'legacy', eventKind: 'comment_edited', nextState: {{ commentId: '12', updatedAt: c12.updated_at }} }},
               }};
-              const res1 = w.prepareNextDelivery(stDelivered, issue, [c12], () => {{}}, {{ allowBaselineInit: false, resolvePending: 'delivered' }});
+              const res1 = w.prepareNextDelivery(stDelivered, issue, [c12], () => {{}}, {{
+                allowBaselineInit: false,
+                resolvePending: 'delivered',
+                expectedPendingGeneration: String(stDelivered.generation),
+                expectedPendingId: w.computePendingTransitionId(stDelivered.pending),
+              }});
               assert.equal(res1.hasPending, false, 'Digestless delivered T2 must NOT immediately requeue comment_edited!');
               const res2 = w.prepareNextDelivery(stDelivered, issue, [c12], () => {{}}, {{ allowBaselineInit: false }});
               assert.equal(res2.hasPending, false);

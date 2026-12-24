@@ -2,17 +2,38 @@
 # Resume publication of the exact artifacts recorded by release-manifest.py.
 set -euo pipefail
 
+PUBLISH_MODE="full"
 FEED_ONLY=0
+FINALIZE_HOMEBREW_SET=0
 FINALIZE_HOMEBREW_VERSION=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --feed-only)
+            if [ "$FINALIZE_HOMEBREW_SET" -eq 1 ]; then
+                echo "❌ Incompatible options: --feed-only cannot be combined with --finalize-homebrew" >&2
+                exit 1
+            fi
             FEED_ONLY=1
+            PUBLISH_MODE="feed-only"
             shift
             ;;
         --finalize-homebrew)
             [ "$#" -ge 2 ] || { echo "❌ Missing version argument for --finalize-homebrew" >&2; exit 1; }
+            if [ "$FINALIZE_HOMEBREW_SET" -eq 1 ]; then
+                echo "❌ Repeated option: --finalize-homebrew may only be specified once" >&2
+                exit 1
+            fi
+            if [ "$FEED_ONLY" -eq 1 ]; then
+                echo "❌ Incompatible options: --finalize-homebrew cannot be combined with --feed-only" >&2
+                exit 1
+            fi
+            if [ -z "$2" ] || ! [[ "$2" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "❌ Invalid version for --finalize-homebrew: '$2'" >&2
+                exit 1
+            fi
+            FINALIZE_HOMEBREW_SET=1
             FINALIZE_HOMEBREW_VERSION="$2"
+            PUBLISH_MODE="finalize-homebrew"
             shift 2
             ;;
         -h|--help)
@@ -30,10 +51,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/release-repo-guard.sh
 source "$SCRIPT_DIR/release-repo-guard.sh"
 
-# B24-18, B25-05, B25-19: Guarded checkpoint finalization for manual Homebrew tap completion (--resume-manual).
+# B24-18, B25-05, B25-19, B26-01, B26-19: Guarded checkpoint finalization for manual Homebrew tap completion (--resume-manual).
 # Enforces canonical xykong/homebrew-tap policy, verifies live canonical remote readback BEFORE
-# advancing the formal publication checkpoint, and holds both checkout + version release locks!
-if [ -n "$FINALIZE_HOMEBREW_VERSION" ]; then
+# advancing the formal publication checkpoint, holds both checkout + version release locks, and
+# revalidates manifest/receipt/checkpoint bytes under writer locks immediately before committing!
+if [ "$PUBLISH_MODE" = "finalize-homebrew" ]; then
     REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
     cd "$REPO_ROOT"
     if ! [[ "$FINALIZE_HOMEBREW_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -61,20 +83,24 @@ if [ -n "$FINALIZE_HOMEBREW_VERSION" ]; then
     acquire_release_operation_lock "xykong/flux-markdown" "$FINALIZE_HOMEBREW_VERSION"
     trap 'release_release_operation_lock' EXIT
     python3 - "$REPO_ROOT/build/artifacts" "$FINALIZE_HOMEBREW_VERSION" "$FINALIZE_TAP_DIR" "$CANONICAL_HOMEBREW_TAP_REPO" <<'PY_FINALIZE_HB'
-import hashlib, json, os, re, subprocess, sys, tempfile
+import fcntl, hashlib, json, os, re, subprocess, sys, tempfile
 from pathlib import Path
 
 art_dir, ver, tap_dir_str, canonical_tap_repo = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
-mf_path = art_dir / f"release-manifest-v{ver}.json"
-if not mf_path.is_file() or mf_path.is_symlink():
+versioned_mf_path = art_dir / f"release-manifest-v{ver}.json"
+used_versioned_mf = False
+if versioned_mf_path.is_file() and not versioned_mf_path.is_symlink():
+    mf_path = versioned_mf_path
+    used_versioned_mf = True
+else:
     latest_mf = art_dir / "release-manifest.json"
     if latest_mf.is_file() and not latest_mf.is_symlink():
         mf_path = latest_mf
     else:
         sys.exit(f"❌ Missing release manifest for v{ver} under {art_dir}; refusing Homebrew checkpoint finalization.")
-mf_bytes = mf_path.read_bytes()
-mf_sha = hashlib.sha256(mf_bytes).hexdigest()
-mf = json.loads(mf_bytes.decode("utf-8"))
+orig_mf_bytes = mf_path.read_bytes()
+mf_sha = hashlib.sha256(orig_mf_bytes).hexdigest()
+mf = json.loads(orig_mf_bytes.decode("utf-8"))
 if not isinstance(mf, dict) or mf.get("version") != ver:
     sys.exit(f"❌ Release manifest {mf_path} does not match v{ver}.")
 sha_map = mf.get("sha256") or {}
@@ -84,7 +110,8 @@ manifest_dmg_sha = sha_map.get(dmg_key, "")
 receipt_path = art_dir / f"homebrew-verified-v{ver}.json"
 if not receipt_path.is_file() or receipt_path.is_symlink():
     sys.exit(f"❌ Missing verified canonical Homebrew completion receipt {receipt_path}; run update-homebrew-cask.sh --resume-manual {ver} against {canonical_tap_repo} first.")
-receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+orig_receipt_bytes = receipt_path.read_bytes()
+receipt = json.loads(orig_receipt_bytes.decode("utf-8"))
 if not isinstance(receipt, dict) or receipt.get("version") != ver:
     sys.exit(f"❌ Homebrew completion receipt {receipt_path} version mismatch.")
 rec_tap_repo = receipt.get("tap_repo")
@@ -105,6 +132,16 @@ for field, pat in (
     val = receipt.get(field)
     if not (isinstance(val, str) and re.fullmatch(pat, val)):
         sys.exit(f"❌ Homebrew completion receipt {receipt_path} has invalid {field!r}.")
+
+cp_path = art_dir / f"publication-checkpoint-v{ver}.json"
+if not cp_path.is_file() or cp_path.is_symlink():
+    sys.exit(f"❌ Missing publication checkpoint {cp_path} for v{ver}.")
+orig_cp_bytes = cp_path.read_bytes()
+orig_cp = json.loads(orig_cp_bytes.decode("utf-8"))
+if not isinstance(orig_cp, dict) or orig_cp.get("version") != ver or orig_cp.get("manifest_sha256") != mf_sha:
+    sys.exit(f"❌ Publication checkpoint {cp_path} does not match manifest {mf_sha[:12]} for v{ver}.")
+if orig_cp.get("github") != "complete" or orig_cp.get("sparkle") != "complete":
+    sys.exit(f"❌ Cannot mark Homebrew complete for v{ver} while github={orig_cp.get('github')!r} sparkle={orig_cp.get('sparkle')!r}.")
 
 # B25-05: Independent live canonical remote readback verification before advancing the formal checkpoint!
 expected_oid = receipt["remote_master_oid"]
@@ -145,62 +182,98 @@ for label, raw in (("tap cask", rem_tap_bytes), ("official cask", rem_off_bytes)
     if manifest_dmg_sha and re.findall(r'^\s*sha256\s+"([0-9a-f]{64})"\s*$', text, re.M) != [manifest_dmg_sha]:
         sys.exit(f"❌ Canonical remote {label} at {expected_oid[:12]} does not declare manifest sha256 {manifest_dmg_sha!r}.")
 
-cp_path = art_dir / f"publication-checkpoint-v{ver}.json"
-if not cp_path.is_file() or cp_path.is_symlink():
-    sys.exit(f"❌ Missing publication checkpoint {cp_path} for v{ver}.")
-cp = json.loads(cp_path.read_text(encoding="utf-8"))
-if not isinstance(cp, dict) or cp.get("version") != ver or cp.get("manifest_sha256") != mf_sha:
-    sys.exit(f"❌ Publication checkpoint {cp_path} does not match manifest {mf_sha[:12]} for v{ver}.")
-if cp.get("github") != "complete" or cp.get("sparkle") != "complete":
-    sys.exit(f"❌ Cannot mark Homebrew complete for v{ver} while github={cp.get('github')!r} sparkle={cp.get('sparkle')!r}.")
-
-cp["homebrew"] = "complete"
-cp_payload = json.dumps(cp, indent=2, sort_keys=True) + "\n"
-fd, tmp = tempfile.mkstemp(prefix=".pub-cp-", suffix=".tmp", dir=str(art_dir))
+# B26-19: Acquire the manifest writer lock and revalidate the selected manifest path, its exact
+# bytes, the canonical receipt, and the publication checkpoint immediately BEFORE committing so a
+# superseded manifest or receipt replaced during remote readback can NEVER be marked complete!
+mf_lock_path = art_dir / ".release-manifest.lock"
+mf_lock_fd = os.open(str(mf_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
 try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(cp_payload)
-        fh.flush()
-        os.fsync(fh.fileno())
-    os.replace(tmp, cp_path)
-except BaseException:
-    try:
-        os.unlink(tmp)
-    except OSError:
-        pass
-    raise
+    fcntl.flock(mf_lock_fd, fcntl.LOCK_EX)
+    if not used_versioned_mf and (versioned_mf_path.exists() or versioned_mf_path.is_symlink()):
+        sys.exit(
+            f"❌ Versioned release manifest {versioned_mf_path} appeared during remote readback, "
+            "superseding fallback release-manifest.json; leaving formal checkpoint pending."
+        )
+    if not mf_path.is_file() or mf_path.is_symlink():
+        sys.exit(f"❌ Release manifest {mf_path} disappeared or became a symlink before checkpoint commit; leaving formal checkpoint pending.")
+    live_mf_bytes = mf_path.read_bytes()
+    if live_mf_bytes != orig_mf_bytes:
+        live_mf_sha = hashlib.sha256(live_mf_bytes).hexdigest()
+        sys.exit(
+            f"❌ Release manifest {mf_path} changed during remote readback "
+            f"(expected {mf_sha[:12]}, got {live_mf_sha[:12]}); refusing to mark superseded manifest complete."
+        )
+    if not receipt_path.is_file() or receipt_path.is_symlink():
+        sys.exit(f"❌ Canonical Homebrew completion receipt {receipt_path} disappeared or became a symlink before checkpoint commit; leaving formal checkpoint pending.")
+    live_receipt_bytes = receipt_path.read_bytes()
+    if live_receipt_bytes != orig_receipt_bytes:
+        sys.exit(
+            f"❌ Canonical Homebrew completion receipt {receipt_path} changed during remote readback; "
+            "refusing to advance formal checkpoint."
+        )
+    if not cp_path.is_file() or cp_path.is_symlink():
+        sys.exit(f"❌ Publication checkpoint {cp_path} disappeared or became a symlink before commit; refusing finalization.")
+    live_cp_bytes = cp_path.read_bytes()
+    cp = json.loads(live_cp_bytes.decode("utf-8"))
+    if not isinstance(cp, dict) or cp.get("version") != ver or cp.get("manifest_sha256") != mf_sha:
+        sys.exit(f"❌ Publication checkpoint {cp_path} changed to a different manifest/version before commit; refusing finalization.")
+    if cp.get("github") != "complete" or cp.get("sparkle") != "complete":
+        sys.exit(f"❌ Publication checkpoint {cp_path} channel state changed before commit (github={cp.get('github')!r} sparkle={cp.get('sparkle')!r}); refusing finalization.")
+    if live_cp_bytes != orig_cp_bytes and cp.get("homebrew") != "complete":
+        sys.exit(f"❌ Publication checkpoint {cp_path} mutated unexpectedly during remote readback; leaving pending state untouched.")
 
-status_line = f"github={cp['github']} sparkle={cp['sparkle']} homebrew=complete (v{ver})\n"
-for st_path in (art_dir / f"publication-status-v{ver}.txt",):
-    sfd, stmp = tempfile.mkstemp(prefix=".status-", suffix=".tmp", dir=str(art_dir))
+    cp["homebrew"] = "complete"
+    cp_payload = json.dumps(cp, indent=2, sort_keys=True) + "\n"
+    fd, tmp = tempfile.mkstemp(prefix=".pub-cp-", suffix=".tmp", dir=str(art_dir))
     try:
-        with os.fdopen(sfd, "w", encoding="utf-8") as sfh:
-            sfh.write(status_line)
-            sfh.flush()
-            os.fsync(sfh.fileno())
-        os.replace(stmp, st_path)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(cp_payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, cp_path)
     except BaseException:
         try:
-            os.unlink(stmp)
+            os.unlink(tmp)
         except OSError:
             pass
         raise
-latest_status = art_dir / "publication-status.txt"
-# B25-19: Match exact delimited version `(vX.Y.Z)` or `(vX.Y.Z, ...)` — never prefix-match `1.2.34` onto `1.2.345`!
-if latest_status.is_file() and re.search(rf"\(v{re.escape(ver)}(?:\)|[,\s])", latest_status.read_text(encoding="utf-8", errors="replace")):
-    sfd, stmp = tempfile.mkstemp(prefix=".status-", suffix=".tmp", dir=str(art_dir))
-    try:
-        with os.fdopen(sfd, "w", encoding="utf-8") as sfh:
-            sfh.write(status_line)
-            sfh.flush()
-            os.fsync(sfh.fileno())
-        os.replace(stmp, latest_status)
-    except BaseException:
+
+    status_line = f"github={cp['github']} sparkle={cp['sparkle']} homebrew=complete (v{ver})\n"
+    for st_path in (art_dir / f"publication-status-v{ver}.txt",):
+        sfd, stmp = tempfile.mkstemp(prefix=".status-", suffix=".tmp", dir=str(art_dir))
         try:
-            os.unlink(stmp)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(sfd, "w", encoding="utf-8") as sfh:
+                sfh.write(status_line)
+                sfh.flush()
+                os.fsync(sfh.fileno())
+            os.replace(stmp, st_path)
+        except BaseException:
+            try:
+                os.unlink(stmp)
+            except OSError:
+                pass
+            raise
+    latest_status = art_dir / "publication-status.txt"
+    # B25-19: Match exact delimited version `(vX.Y.Z)` or `(vX.Y.Z, ...)` — never prefix-match `1.2.34` onto `1.2.345`!
+    if latest_status.is_file() and re.search(rf"\(v{re.escape(ver)}(?:\)|[,\s])", latest_status.read_text(encoding="utf-8", errors="replace")):
+        sfd, stmp = tempfile.mkstemp(prefix=".status-", suffix=".tmp", dir=str(art_dir))
+        try:
+            with os.fdopen(sfd, "w", encoding="utf-8") as sfh:
+                sfh.write(status_line)
+                sfh.flush()
+                os.fsync(sfh.fileno())
+            os.replace(stmp, latest_status)
+        except BaseException:
+            try:
+                os.unlink(stmp)
+            except OSError:
+                pass
+            raise
+finally:
+    try:
+        fcntl.flock(mf_lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(mf_lock_fd)
 print(f"✅ Finalized publication checkpoint for v{ver}: github=complete sparkle=complete homebrew=complete (remote tap {receipt['remote_master_oid'][:12]}).")
 PY_FINALIZE_HB
     exit 0

@@ -32,14 +32,24 @@ atexit.register(shutil.rmtree, _ISOLATED_QL_LOCK_DIR, True)
 
 
 def clean_git_env(**extra: str) -> dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'GH_REPO'}
-    # B10-36: Isolate system/global git config (e.g. gpgSign/hooks) and disable interactive prompts.
+    # B10-36 & B26-30: Strip inherited Git AND installer Quick Look coordination path overrides
+    # so tests NEVER inherit an external FLUX_QL_USER_COMMIT_STATE_FILE or lock path!
+    stripped_keys = {
+        'GH_REPO',
+        'FLUX_QL_USER_LOCK_FILE',
+        'FLUX_QL_USER_COMMIT_STATE_FILE',
+        'FLUX_QL_USER_LOCK_TIMEOUT_SEC',
+        'FLUX_INSTALLER_TXN_DIR',
+        'FLUX_INSTALL_TXN_DIR',
+    }
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k not in stripped_keys}
     env['GIT_CONFIG_GLOBAL'] = '/dev/null'
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['LC_ALL'] = 'C'
     env['PYTHONDONTWRITEBYTECODE'] = '1'
-    env.setdefault('FLUX_QL_USER_LOCK_FILE', str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock'))
+    env['FLUX_QL_USER_LOCK_FILE'] = str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user.flock')
+    env['FLUX_QL_USER_COMMIT_STATE_FILE'] = str(Path(_ISOLATED_QL_LOCK_DIR) / 'ql-user-commit.state')
     env.update(extra)
     return env
 
@@ -375,9 +385,11 @@ elif cmd == "delete":
             noop = tmp / 'noop'
             noop.write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
             noop.chmod(0o755)
-            # B15-37: Always construct installer subprocess env through fixture helper isolating per-user lock!
+            # B15-37 & B26-30: Always construct installer subprocess env through fixture helper isolating
+            # BOTH the per-user lock AND commit-state file inside the per-test temporary directory!
             base_env = clean_git_env(
                 FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user.flock'),
+                FLUX_QL_USER_COMMIT_STATE_FILE=str(tmp / 'ql-user-commit.state'),
                 FLUX_DEFAULTS_BIN=str(defaults_shim),
                 FLUX_LSREGISTER_BIN=str(noop),
                 FLUX_PLUGINKIT_BIN=str(noop),

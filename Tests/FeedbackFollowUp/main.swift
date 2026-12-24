@@ -53,16 +53,86 @@ check(bundle.entries.contains { $0.name == "document.md" }, "neutral document fi
 check(bundle.entries.contains { $0.name == "image.png" }, "relative resource layout retained")
 let zip = root.appendingPathComponent("report.zip")
 try bundle.writeZIP(to: zip)
-// B23-37: Verify ZIP via monotonic posix_spawn process-group supervisor with bounded TERM/KILL/reap
-// (never wall-clock Date() or unbounded waitUntilExit()).
-func runBoundedUnzipVerify(zipPath: String, timeout: TimeInterval = 15.0) -> (status: Int32, timedOut: Bool, unresolved: Bool) {
-    func deadlineNanos(_ sec: TimeInterval) -> UInt64 {
-        let (dl, ovf) = DispatchTime.now().uptimeNanoseconds.addingReportingOverflow(UInt64(max(0.05, sec) * 1_000_000_000.0))
+// B23-37 & B26-37: Verify ZIP via monotonic posix_spawn process-group supervisor with bounded
+// TERM/KILL/reap, computing the absolute monotonic deadline BEFORE launch and checking elapsed
+// time on the successful reap path too so a late successful exit still returns (124, timedOut=true)!
+func waitForBoundedProcess(
+    deadlineNanos mainDl: UInt64,
+    nowNanos: () -> UInt64,
+    sleepStep: (TimeInterval) -> Void,
+    pollReap: () -> (reaped: Bool, statusValid: Bool, rawStatus: Int32),
+    groupAlive: () -> Bool,
+    sendTerm: () -> Void,
+    sendKill: () -> Void
+) -> (status: Int32, timedOut: Bool, unresolved: Bool) {
+    func offsetDeadline(_ sec: TimeInterval) -> UInt64 {
+        let (dl, ovf) = nowNanos().addingReportingOverflow(UInt64(max(0.05, sec) * 1_000_000_000.0))
         return ovf ? UInt64.max : dl
     }
-    func groupAlive(_ pgid: pid_t) -> Bool {
-        kill(-pgid, 0) == 0 || errno == EPERM
+    var reaped = false
+    var reapedStatusValid = false
+    var rawStatus: Int32 = 0
+    var timedOut = false
+
+    func pollOnce() -> Bool {
+        if reaped { return true }
+        let res = pollReap()
+        if res.reaped {
+            reaped = true
+            reapedStatusValid = res.statusValid
+            rawStatus = res.rawStatus
+            return true
+        }
+        return false
     }
+
+    while true {
+        if pollOnce() {
+            if nowNanos() > mainDl {
+                timedOut = true
+            }
+            break
+        }
+        if nowNanos() >= mainDl {
+            timedOut = true
+            break
+        }
+        sleepStep(0.01)
+    }
+
+    if !reaped || groupAlive() {
+        sendTerm()
+        let termDl = offsetDeadline(1.0)
+        while (!pollOnce() || groupAlive()) && nowNanos() < termDl {
+            sleepStep(0.01)
+        }
+        if !reaped || groupAlive() {
+            sendKill()
+            let killDl = offsetDeadline(1.5)
+            while (!pollOnce() || groupAlive()) && nowNanos() < killDl {
+                sleepStep(0.01)
+            }
+        }
+    }
+    if !reaped || groupAlive() {
+        return (125, timedOut, true)
+    }
+    if timedOut || nowNanos() > mainDl {
+        return (124, true, false)
+    }
+    if !reapedStatusValid {
+        return (125, false, false)
+    }
+    let low7 = rawStatus & 0x7f
+    let exitCode: Int32 = (low7 == 0) ? ((rawStatus >> 8) & 0xff) : (128 + low7)
+    return (exitCode, false, false)
+}
+
+func runBoundedUnzipVerify(zipPath: String, timeout: TimeInterval = 15.0) -> (status: Int32, timedOut: Bool, unresolved: Bool) {
+    let nowNanos: () -> UInt64 = { DispatchTime.now().uptimeNanoseconds }
+    let (mainDl, ovf) = nowNanos().addingReportingOverflow(UInt64(max(0.05, timeout) * 1_000_000_000.0))
+    let resolvedDl = ovf ? UInt64.max : mainDl
+
     var fa: posix_spawn_file_actions_t?
     check(posix_spawn_file_actions_init(&fa) == 0, "posix_spawn_file_actions_init failed")
     defer { posix_spawn_file_actions_destroy(&fa) }
@@ -83,58 +153,46 @@ func runBoundedUnzipVerify(zipPath: String, timeout: TimeInterval = 15.0) -> (st
 
     var pid: pid_t = 0
     check(posix_spawn(&pid, "/usr/bin/unzip", &fa, &attr, &argv, &envp) == 0 && pid > 0, "posix_spawn unzip failed")
-    var reaped = false
-    var reapedStatusValid = false
-    var rawStatus: Int32 = 0
-    func poll() -> Bool {
-        if reaped { return true }
-        while true {
-            errno = 0
-            let wp = waitpid(pid, &rawStatus, WNOHANG)
-            if wp == pid {
-                reaped = true
-                reapedStatusValid = true
-                return true
+    return waitForBoundedProcess(
+        deadlineNanos: resolvedDl,
+        nowNanos: nowNanos,
+        sleepStep: { Thread.sleep(forTimeInterval: $0) },
+        pollReap: {
+            var rawStatus: Int32 = 0
+            while true {
+                errno = 0
+                let wp = waitpid(pid, &rawStatus, WNOHANG)
+                if wp == pid { return (true, true, rawStatus) }
+                if wp == 0 { return (false, false, 0) }
+                if wp == -1 && errno == EINTR { continue }
+                // B25-45: ECHILD or waitpid error marks wait status unavailable; NEVER decode as exit 0!
+                return (true, false, 0)
             }
-            if wp == 0 { return false }
-            if wp == -1 && errno == EINTR { continue }
-            // B25-45: ECHILD or waitpid error marks wait status unavailable; NEVER decode as exit 0!
-            reaped = true
-            reapedStatusValid = false
-            return true
-        }
-    }
-    let mainDl = deadlineNanos(timeout)
-    while !poll() && DispatchTime.now().uptimeNanoseconds < mainDl {
-        Thread.sleep(forTimeInterval: 0.01)
-    }
-    let timedOut = !reaped
-    if !reaped || groupAlive(pid) {
-        _ = kill(-pid, SIGTERM)
-        let termDl = deadlineNanos(1.0)
-        while (!poll() || groupAlive(pid)) && DispatchTime.now().uptimeNanoseconds < termDl {
-            Thread.sleep(forTimeInterval: 0.01)
-        }
-        if !reaped || groupAlive(pid) {
-            _ = kill(-pid, SIGKILL)
-            let killDl = deadlineNanos(1.5)
-            while (!poll() || groupAlive(pid)) && DispatchTime.now().uptimeNanoseconds < killDl {
-                Thread.sleep(forTimeInterval: 0.01)
-            }
-        }
-    }
-    if !reaped || groupAlive(pid) {
-        return (125, timedOut, true)
-    }
-    if timedOut {
-        return (124, true, false)
-    }
-    if !reapedStatusValid {
-        return (125, false, false)
-    }
-    let low7 = rawStatus & 0x7f
-    let exitCode: Int32 = (low7 == 0) ? ((rawStatus >> 8) & 0xff) : (128 + low7)
-    return (exitCode, false, false)
+        },
+        groupAlive: { kill(-pid, 0) == 0 || errno == EPERM },
+        sendTerm: { _ = kill(-pid, SIGTERM) },
+        sendKill: { _ = kill(-pid, SIGKILL) }
+    )
+}
+// B26-37 self-test: injected clock crossing deadline during last sleep with successful reap returns (124, timedOut=true)!
+do {
+    var fakeClock: UInt64 = 1_000_000_000
+    let deadline: UInt64 = fakeClock + 50_000_000 // +50ms
+    var polls = 0
+    let lateRes = waitForBoundedProcess(
+        deadlineNanos: deadline,
+        nowNanos: { fakeClock },
+        sleepStep: { _ in fakeClock = deadline + 5_000_000 }, // cross deadline during sleep!
+        pollReap: {
+            polls += 1
+            if polls == 1 { return (false, false, 0) }
+            return (true, true, 0) // successful exit 0 observed AFTER deadline!
+        },
+        groupAlive: { false },
+        sendTerm: { },
+        sendKill: { }
+    )
+    check(lateRes.status == 124 && lateRes.timedOut && !lateRes.unresolved, "late successful reap after deadline must report 124 and timedOut=true")
 }
 let unzipRes = runBoundedUnzipVerify(zipPath: zip.path)
 if unzipRes.unresolved {

@@ -468,40 +468,56 @@ if dirty_paths == {'macports/Portfile'}:
             rendered_sha = str(exp_intent.get('rendered_portfile_sha256') or '')
             if not re.fullmatch(r'[0-9a-f]{64}', rendered_sha) or actual_sha != rendered_sha:
                 sys.exit('❌ Working macports/Portfile differs from recorded MacPorts export intent; preserving edits and aborting --resume.')
-            # B18-14: Verify the displaced Portfile exists, is readable, and matches the recorded
-            # original_portfile_sha256 (and dev:ino if recorded) BEFORE installing any tarball or
-            # deleting displaced files/intent so concurrent Portfile edits are NEVER discarded!
+            # B18-14 & B26-17: Verify the displaced Portfile exists, is readable, and matches the recorded
+            # original_portfile_sha256 (and dev:ino if recorded) across EITHER its original displaced
+            # path OR its journaled quarantine path (if an earlier resume crashed during cleanup!)
+            # BEFORE installing any tarball or deleting displaced files/intent!
             orig_pf_sha = str(exp_intent.get('original_portfile_sha256') or '')
             displaced_pf_raw = str(exp_intent.get('displaced_portfile_path') or '')
+            cleanup_phase_rec = str(exp_intent.get('cleanup_phase') or '')
+            cleanup_qmap_rec = exp_intent.get('cleanup_quarantine_paths') if isinstance(exp_intent.get('cleanup_quarantine_paths'), dict) else {}
             if not re.fullmatch(r'[0-9a-f]{64}', orig_pf_sha) or not displaced_pf_raw:
                 sys.exit(
                     f'❌ MacPorts export intent {export_intent_path} is missing original Portfile verification metadata; '
                     'preserving displaced files and intent for manual reconciliation.'
                 )
-            displaced_pf_p = Path(displaced_pf_raw)
-            if not displaced_pf_p.is_file() or displaced_pf_p.is_symlink():
-                sys.exit(
-                    f'❌ Displaced Portfile {displaced_pf_p} recorded by {export_intent_path} is missing or unreadable; '
-                    'preserving intent and tarball untouched for manual reconciliation.'
-                )
-            try:
-                displaced_st = os.lstat(displaced_pf_p)
-                displaced_bytes = displaced_pf_p.read_bytes()
-            except OSError as exc:
-                sys.exit(
-                    f'❌ Could not read displaced Portfile {displaced_pf_p} ({exc}); '
-                    f'preserving {displaced_pf_p} and {export_intent_path} untouched.'
-                )
-            recorded_orig_id = str(exp_intent.get('original_portfile_dev_ino') or '')
-            actual_displaced_id = f'{displaced_st.st_dev}:{displaced_st.st_ino}'
-            actual_displaced_sha = hashlib.sha256(displaced_bytes).hexdigest()
-            if actual_displaced_sha != orig_pf_sha or (recorded_orig_id and actual_displaced_id != recorded_orig_id):
-                sys.exit(
-                    f'❌ Displaced Portfile {displaced_pf_p} diverged from recorded original '
-                    f'(sha256={actual_displaced_sha[:12]} expected {orig_pf_sha[:12]}, '
-                    f'id={actual_displaced_id} expected {recorded_orig_id or "unrecorded"}); '
-                    f'preserving displaced edits at {displaced_pf_p} and intent at {export_intent_path} untouched.'
-                )
+            displaced_pf_candidates = [Path(displaced_pf_raw)]
+            q_displaced_raw = cleanup_qmap_rec.get('displaced_portfile_path')
+            if isinstance(q_displaced_raw, str) and q_displaced_raw.strip():
+                displaced_pf_candidates.append(Path(q_displaced_raw))
+            displaced_pf_p = next((p for p in displaced_pf_candidates if p.is_file() and not p.is_symlink()), None)
+            # If a prior resume ALREADY entered cleanup_phase=='retiring' AND receipt + tarball are
+            # already durable and verified, the displaced proof may already have been unlinked!
+            receipt_already_matches = (
+                receipt_path.is_file()
+                and not receipt_path.is_symlink()
+                and receipt_path.read_text(encoding='utf-8', errors='replace').strip() == actual_sha
+            )
+            if displaced_pf_p is None:
+                if not (cleanup_phase_rec == 'retiring' and receipt_already_matches):
+                    sys.exit(
+                        f'❌ Displaced Portfile {displaced_pf_candidates[0]} recorded by {export_intent_path} is missing or unreadable; '
+                        'preserving intent and tarball untouched for manual reconciliation.'
+                    )
+            else:
+                try:
+                    displaced_st = os.lstat(displaced_pf_p)
+                    displaced_bytes = displaced_pf_p.read_bytes()
+                except OSError as exc:
+                    sys.exit(
+                        f'❌ Could not read displaced Portfile {displaced_pf_p} ({exc}); '
+                        f'preserving {displaced_pf_p} and {export_intent_path} untouched.'
+                    )
+                recorded_orig_id = str(exp_intent.get('original_portfile_dev_ino') or '')
+                actual_displaced_id = f'{displaced_st.st_dev}:{displaced_st.st_ino}'
+                actual_displaced_sha = hashlib.sha256(displaced_bytes).hexdigest()
+                if actual_displaced_sha != orig_pf_sha or (recorded_orig_id and actual_displaced_id != recorded_orig_id):
+                    sys.exit(
+                        f'❌ Displaced Portfile {displaced_pf_p} diverged from recorded original '
+                        f'(sha256={actual_displaced_sha[:12]} expected {orig_pf_sha[:12]}, '
+                        f'id={actual_displaced_id} expected {recorded_orig_id or "unrecorded"}); '
+                        f'preserving displaced edits at {displaced_pf_p} and intent at {export_intent_path} untouched.'
+                    )
             staged_tar_sha = str(exp_intent.get('staged_tarball_sha256') or '')
             staged_tar_raw = str(exp_intent.get('staged_tarball_path') or '')
             staged_tar_p = Path(staged_tar_raw) if staged_tar_raw else None
@@ -557,6 +573,7 @@ if dirty_paths == {'macports/Portfile'}:
                 orig_tar_id_rec = str(exp_intent.get('original_tarball_dev_ino') or '')
                 tarball_path.parent.mkdir(parents=True, exist_ok=True)
                 tfd, ttmp = tempfile.mkstemp(prefix='.mp-resume-tar.', suffix='.tmp', dir=str(tarball_path.parent))
+                preserve_ttmp = False
                 try:
                     with os.fdopen(tfd, 'wb') as tfh:
                         tfh.write(tar_bytes)
@@ -568,6 +585,7 @@ if dirty_paths == {'macports/Portfile'}:
                                 f'❌ Unexpected tarball occupant exists at {tarball_path} during --resume '
                                 '(expected absent destination); preserving occupant and export intent untouched.'
                             )
+                        ttmp = None
                     else:
                         if os.path.islink(tarball_path) or os.path.isdir(tarball_path):
                             sys.exit(f'❌ Refusing --resume tarball replace over symlink/directory {tarball_path}.')
@@ -578,28 +596,48 @@ if dirty_paths == {'macports/Portfile'}:
                             )
                         if not _mp_swap(ttmp, str(tarball_path)):
                             sys.exit(f'❌ Atomic RENAME_SWAP failed for {tarball_path} during --resume.')
+                        # B26-04: Immediately preserve displaced `ttmp` BEFORE any fallible lstat/read!
+                        preserve_ttmp = True
+                        placed_resume_id = None
+                        try:
+                            pl_st = os.lstat(tarball_path)
+                            placed_resume_id = f'{pl_st.st_dev}:{pl_st.st_ino}'
+                        except OSError:
+                            placed_resume_id = None
                         disp_st = os.lstat(ttmp)
                         disp_id = f'{disp_st.st_dev}:{disp_st.st_ino}'
                         disp_sha = hashlib.sha256(Path(ttmp).read_bytes()).hexdigest()
                         if disp_sha != orig_tar_sha_rec or (orig_tar_id_rec and disp_id != orig_tar_id_rec):
-                            if not _mp_swap(ttmp, str(tarball_path)):
+                            live_ok = False
+                            try:
+                                l_st = os.lstat(tarball_path)
+                                live_ok = (
+                                    placed_resume_id is not None
+                                    and f'{l_st.st_dev}:{l_st.st_ino}' == placed_resume_id
+                                    and hashlib.sha256(tarball_path.read_bytes()).hexdigest() == staged_tar_sha
+                                )
+                            except OSError:
+                                live_ok = False
+                            if not live_ok or not _mp_swap(ttmp, str(tarball_path)):
                                 ttmp_keep = ttmp
                                 ttmp = None
                                 sys.exit(
-                                    f'❌ Concurrent tarball detected at {tarball_path} during --resume and reverse-swap failed; '
+                                    f'❌ Concurrent tarball detected at {tarball_path} during --resume and safe reverse-swap failed; '
                                     f'preserved concurrent tarball untouched at {ttmp_keep} and kept intent.'
                                 )
+                            preserve_ttmp = False
                             sys.exit(
                                 f'❌ Concurrent tarball replacement detected at {tarball_path} during --resume '
                                 f'(sha={disp_sha[:12]} expected {orig_tar_sha_rec[:12]}); restored concurrent file and kept intent.'
                             )
+                        preserve_ttmp = False
                         try:
                             os.unlink(ttmp)
                         except OSError:
                             pass
                         ttmp = None
                 except BaseException:
-                    if ttmp is not None:
+                    if ttmp is not None and not preserve_ttmp:
                         try:
                             os.unlink(ttmp)
                         except OSError:
@@ -608,10 +646,11 @@ if dirty_paths == {'macports/Portfile'}:
             if not tarball_path.is_file() or tarball_path.is_symlink() or hashlib.sha256(tarball_path.read_bytes()).hexdigest() != staged_tar_sha:
                 sys.exit('❌ Final installed MacPorts tarball failed post-install SHA-256 verification; preserving intent and recovery copies untouched.')
             write_receipt_atomic(receipt_path, actual_sha)
-            # B25-15: Quarantine and verify EVERY recovery cleanup candidate by expected SHA-256
-            # (and dev:ino where recorded) BEFORE retiring intent or unlinking any recovery file!
-            # Any replaced/unrecognized file is restored from quarantine and recorded in an
-            # ambiguous cleanup record without deleting it!
+            # B25-15, B26-16, B26-17: Persist cleanup_phase + planned quarantine paths in
+            # export_intent_path BEFORE moving any file into quarantine! Recognize EITHER the new
+            # staged SHA-256 OR (after an interrupted RENAME_SWAP exchange) the exact original
+            # (dev:ino, sha256) at staged_tarball_path! Reconcile both original and journaled
+            # quarantine paths on restart!
             import ctypes as _ct_q
             _libc_q = _ct_q.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
             _libc_q.renameatx_np.argtypes = [_ct_q.c_int, _ct_q.c_char_p, _ct_q.c_int, _ct_q.c_char_p, _ct_q.c_uint]
@@ -619,18 +658,47 @@ if dirty_paths == {'macports/Portfile'}:
             def _q_excl(src: str, dst: str) -> bool:
                 return _libc_q.renameatx_np(-2, os.fsencode(src), -2, os.fsencode(dst), 0x00000004) == 0
 
+            def _persist_export_intent(updated_dict: dict) -> None:
+                ifd_u, itmp_u = tempfile.mkstemp(prefix='.pf-intent-upd.', suffix='.tmp', dir=str(export_intent_path.parent))
+                try:
+                    with os.fdopen(ifd_u, 'w', encoding='utf-8') as ih_u:
+                        ih_u.write(json.dumps(updated_dict, indent=2, sort_keys=True) + '\n')
+                        ih_u.flush()
+                        os.fsync(ih_u.fileno())
+                    os.replace(itmp_u, export_intent_path)
+                except BaseException:
+                    try:
+                        os.unlink(itmp_u)
+                    except OSError:
+                        pass
+                    raise
+
+            orig_tar_sha_for_clean = str(exp_intent.get('original_tarball_sha256') or '')
+            orig_tar_id_for_clean = str(exp_intent.get('original_tarball_dev_ino') or '')
+            had_existing_for_clean = (exp_intent.get('had_existing_tar') is True)
             cleanup_specs = [
-                ('displaced_portfile_path', str(exp_intent.get('original_portfile_sha256') or ''), str(exp_intent.get('original_portfile_dev_ino') or '')),
-                ('tarball_backup_path', str(exp_intent.get('tarball_backup_sha256') or exp_intent.get('original_tarball_sha256') or ''), ''),
-                ('staged_tarball_path', str(exp_intent.get('staged_tarball_sha256') or ''), ''),
+                ('displaced_portfile_path', [(str(exp_intent.get('original_portfile_sha256') or ''), str(exp_intent.get('original_portfile_dev_ino') or ''))]),
+                ('tarball_backup_path', [(str(exp_intent.get('tarball_backup_sha256') or orig_tar_sha_for_clean), '')]),
+                ('staged_tarball_path', (
+                    [(staged_tar_sha, ''), (orig_tar_sha_for_clean, orig_tar_id_for_clean)]
+                    if had_existing_for_clean and re.fullmatch(r'[0-9a-f]{64}', orig_tar_sha_for_clean)
+                    else [(staged_tar_sha, '')]
+                )),
             ]
-            quarantined_verified: list[tuple[str, Path, Path, Path]] = []
+
+            planned_q_paths: dict[str, str] = dict(cleanup_qmap_rec)
+            active_cleanup_items: list[tuple[str, Path, Path, Path, list[tuple[str, str]]]] = []
             ambiguous_entries: list[dict[str, str]] = []
-            for cleanup_key, exp_c_sha, exp_c_id in cleanup_specs:
+            for cleanup_key, acceptable_identities in cleanup_specs:
                 cp_raw = str(exp_intent.get(cleanup_key) or '')
                 if not cp_raw:
                     continue
                 cp_path = Path(cp_raw)
+                existing_q_raw = planned_q_paths.get(cleanup_key)
+                existing_q_file = Path(existing_q_raw) if isinstance(existing_q_raw, str) and existing_q_raw.strip() else None
+                if existing_q_file is not None and os.path.lexists(existing_q_file):
+                    active_cleanup_items.append((cleanup_key, cp_path, existing_q_file.parent, existing_q_file, acceptable_identities))
+                    continue
                 if not os.path.lexists(cp_path):
                     continue
                 try:
@@ -641,15 +709,41 @@ if dirty_paths == {'macports/Portfile'}:
                 if os.path.islink(cp_path) or os.path.isdir(cp_path):
                     ambiguous_entries.append({'key': cleanup_key, 'path': str(cp_path), 'reason': 'symlink-or-directory'})
                     continue
-                q_dir = Path(tempfile.mkdtemp(prefix='.mp-quarantine.', dir=str(cp_path.parent)))
-                q_file = q_dir / cp_path.name
-                if not _q_excl(str(cp_path), str(q_file)):
-                    try:
-                        q_dir.rmdir()
-                    except OSError:
-                        pass
-                    if os.path.lexists(cp_path):
-                        ambiguous_entries.append({'key': cleanup_key, 'path': str(cp_path), 'reason': 'quarantine-move-failed'})
+                if existing_q_file is not None and existing_q_file.parent.is_dir():
+                    q_dir = existing_q_file.parent
+                    q_file = existing_q_file
+                else:
+                    q_dir = Path(tempfile.mkdtemp(prefix='.mp-quarantine.', dir=str(cp_path.parent)))
+                    q_file = q_dir / cp_path.name
+                planned_q_paths[cleanup_key] = str(q_file)
+                active_cleanup_items.append((cleanup_key, cp_path, q_dir, q_file, acceptable_identities))
+
+            if active_cleanup_items and not ambiguous_entries:
+                exp_intent['cleanup_phase'] = 'quarantining'
+                exp_intent['cleanup_quarantine_paths'] = planned_q_paths
+                _persist_export_intent(exp_intent)
+
+            quarantined_verified: list[tuple[str, Path, Path, Path]] = []
+            for cleanup_key, cp_path, q_dir, q_file, acceptable_identities in active_cleanup_items:
+                if not os.path.lexists(q_file):
+                    if not os.path.lexists(cp_path):
+                        try:
+                            q_dir.rmdir()
+                        except OSError:
+                            pass
+                        continue
+                    if not _q_excl(str(cp_path), str(q_file)):
+                        try:
+                            q_dir.rmdir()
+                        except OSError:
+                            pass
+                        if os.path.lexists(cp_path):
+                            ambiguous_entries.append({'key': cleanup_key, 'path': str(cp_path), 'reason': 'quarantine-move-failed'})
+                        continue
+                    if cleanup_key == 'displaced_portfile_path' and os.environ.get('FLUX_TEST_MACPORTS_RESUME_EXIT_AFTER_FIRST_QUARANTINE_MOVE') == '1':
+                        os._exit(137)
+                if os.path.islink(q_file) or os.path.isdir(q_file):
+                    ambiguous_entries.append({'key': cleanup_key, 'path': str(q_file), 'reason': 'symlink-or-directory'})
                     continue
                 try:
                     q_st = os.lstat(q_file)
@@ -663,9 +757,14 @@ if dirty_paths == {'macports/Portfile'}:
                         pass
                     ambiguous_entries.append({'key': cleanup_key, 'path': str(cp_path), 'reason': f'unreadable:{q_err}'})
                     continue
-                id_ok = (not exp_c_id) or (q_id == exp_c_id)
-                sha_ok = bool(re.fullmatch(r'[0-9a-f]{64}', exp_c_sha)) and (q_sha == exp_c_sha)
-                if not (sha_ok and id_ok):
+                matched_any = False
+                for exp_c_sha, exp_c_id in acceptable_identities:
+                    id_ok = (not exp_c_id) or (q_id == exp_c_id)
+                    sha_ok = bool(re.fullmatch(r'[0-9a-f]{64}', exp_c_sha)) and (q_sha == exp_c_sha)
+                    if sha_ok and id_ok:
+                        matched_any = True
+                        break
+                if not matched_any:
                     restored_to = str(cp_path)
                     if _q_excl(str(q_file), str(cp_path)):
                         try:
@@ -679,7 +778,7 @@ if dirty_paths == {'macports/Portfile'}:
                         'path': str(cp_path),
                         'preserved_at': restored_to,
                         'observed_sha256': q_sha,
-                        'expected_sha256': exp_c_sha,
+                        'expected_sha256': acceptable_identities[0][0],
                     })
                 else:
                     quarantined_verified.append((cleanup_key, cp_path, q_dir, q_file))
@@ -692,6 +791,8 @@ if dirty_paths == {'macports/Portfile'}:
                             q_dir.rmdir()
                         except OSError:
                             pass
+                exp_intent['cleanup_phase'] = 'ambiguous'
+                _persist_export_intent(exp_intent)
                 amb_path = Path(f'build/artifacts/.portfile-cleanup-ambiguous-v{cur_ver}.json')
                 amb_path.parent.mkdir(parents=True, exist_ok=True)
                 afd, atmp = tempfile.mkstemp(prefix='.mp-amb-clean.', suffix='.tmp', dir=str(amb_path.parent))
@@ -716,12 +817,12 @@ if dirty_paths == {'macports/Portfile'}:
                     f'(details: {amb_path}, mismatches={ambiguous_entries!r}); retaining export intent {export_intent_path}.'
                 )
 
-            # B19-09: Retire export_intent_path BEFORE unlinking verified quarantined files so a
-            # second crash after deleting the displaced proof never strands --resume on the
-            # intent branch when receipt + tarball are already durable!
-            export_intent_path.unlink(missing_ok=True)
-            if os.environ.get('FLUX_TEST_MACPORTS_RESUME_EXIT_AFTER_INTENT_UNLINK') == '1':
-                os._exit(137)
+            # B26-17: Record cleanup_phase='retiring' BEFORE unlinking verified quarantined files,
+            # unlink them while their paths are still durable in the intent, and retire
+            # export_intent_path LAST once recovery no longer depends on any volatile path!
+            exp_intent['cleanup_phase'] = 'retiring'
+            exp_intent['cleanup_quarantine_paths'] = planned_q_paths
+            _persist_export_intent(exp_intent)
             for cleanup_key, _orig_p, q_dir, q_file in quarantined_verified:
                 q_file.unlink(missing_ok=True)
                 try:
@@ -730,6 +831,11 @@ if dirty_paths == {'macports/Portfile'}:
                     pass
                 if cleanup_key == 'displaced_portfile_path' and os.environ.get('FLUX_TEST_MACPORTS_RESUME_EXIT_AFTER_DISPLACED_UNLINK') == '1':
                     os._exit(137)
+            if os.environ.get('FLUX_TEST_MACPORTS_RESUME_FAIL_INTENT_UNLINK') == '1':
+                raise OSError('injected MacPorts resume intent unlink failure')
+            export_intent_path.unlink(missing_ok=True)
+            if os.environ.get('FLUX_TEST_MACPORTS_RESUME_EXIT_AFTER_INTENT_UNLINK') == '1':
+                os._exit(137)
             expected_sha = actual_sha
             sys.stderr.write(f'ℹ️  Reconciled interrupted MacPorts export state for {tag}.\n')
         else:

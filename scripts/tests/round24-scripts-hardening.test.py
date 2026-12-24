@@ -397,11 +397,15 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
             (prev_dir / 'FluxMarkdown.app').mkdir()
             (prev_dir / 'FluxMarkdown.app/marker').write_text('good-prev', encoding='utf-8')
             out_dir = repo / 'build/remote-release-999'
+            st_stale = os.lstat(stale_dir)
+            st_prev = os.lstat(prev_dir)
             promo_file = repo / 'build/.remote-release-999.promotion.json'
             promo_file.write_text(json.dumps({
                 'run_id': '999',
                 'output_dir': str(out_dir),
                 'displaced_prev': str(prev_dir),
+                'stale_dir_dev_ino': f'{st_stale.st_dev}:{st_stale.st_ino}',
+                'prev_dev_ino': f'{st_prev.st_dev}:{st_prev.st_ino}',
             }), encoding='utf-8')
             # Make gh fail immediately so NO network work succeeds; offline recovery MUST still restore out_dir!
             (fake_bin / 'gh').write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')

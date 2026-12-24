@@ -814,7 +814,7 @@ exit 1
             rel_src = (ROOT / 'scripts/release.sh').read_text(encoding='utf-8')
             resume_py = re.search(r"<<'PY_RESUME_PRECOMMIT'\n(.*?)\nPY_RESUME_PRECOMMIT", rel_src, re.S).group(1)
 
-            # First resume crashes right AFTER unlinking intent & displaced Portfile!
+            # First resume crashes right AFTER unlinking displaced Portfile (B26-17 retires intent LAST)!
             r_c1 = subprocess.run(
                 [sys.executable, '-', '.version', 'CHANGELOG.md'],
                 cwd=repo, input=resume_py,
@@ -822,10 +822,25 @@ exit 1
                 text=True, capture_output=True,
             )
             self.assertEqual(r_c1.returncode, 137)
+            self.assertTrue((repo / 'build/artifacts/.portfile-export-intent-v1.2.3.json').is_file())
+            self.assertEqual(
+                json.loads((repo / 'build/artifacts/.portfile-export-intent-v1.2.3.json').read_text(encoding='utf-8')).get('cleanup_phase'),
+                'retiring',
+            )
+            self.assertTrue((repo / 'build/artifacts/.portfile-verified-v1.2.3.sha256').is_file())
+
+            # Second crash right AFTER intent unlink still converges cleanly via the durable receipt!
+            r_c1b = subprocess.run(
+                [sys.executable, '-', '.version', 'CHANGELOG.md'],
+                cwd=repo, input=resume_py,
+                env=clean_git_env(FLUX_TEST_MACPORTS_RESUME_EXIT_AFTER_INTENT_UNLINK='1'),
+                text=True, capture_output=True,
+            )
+            self.assertEqual(r_c1b.returncode, 137)
             self.assertFalse((repo / 'build/artifacts/.portfile-export-intent-v1.2.3.json').exists())
             self.assertTrue((repo / 'build/artifacts/.portfile-verified-v1.2.3.sha256').is_file())
 
-            # Second resume MUST converge cleanly using the durable receipt into ONE exact Portfile commit!
+            # Final resume MUST converge cleanly using the durable receipt into ONE exact Portfile commit!
             r_c2 = subprocess.run(
                 [sys.executable, '-', '.version', 'CHANGELOG.md'],
                 cwd=repo, input=resume_py, env=clean_git_env(), text=True, capture_output=True,

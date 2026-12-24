@@ -161,6 +161,13 @@ function parseActiveScriptTags(html, htmlPath) {
       continue;
     }
 
+    // B26-34: Handle HTML5 `<plaintext>` tokenizer state — all subsequent characters until EOF
+    // are inert raw text, so any later `<script>` tag is never parsed or executed by browsers.
+    if (tagName === 'plaintext') {
+      i = html.length;
+      break;
+    }
+
     // B24-25 & B25-28: Skip HTML5 raw-text and escapable raw-text element bodies (textarea, title,
     // style, xmp, iframe, noembed, noframes) regardless of any trailing `/` parse error on the
     // start tag, so `<textarea/><script ...></script></textarea>` remains strictly inert!
@@ -207,6 +214,13 @@ function extractActiveLocalScripts(htmlPath) {
         if (!EXECUTABLE_JS_SCRIPT_MIME_TYPES.has(mimeEssence)) {
           throw new Error(`Unsupported or inert <script type="${rawType}"> is not allowed in ${htmlPath}`);
         }
+      }
+    } else if (tag.attrs.has('language')) {
+      // B26-34: HTML5 `language` attribute fallback when `type` is absent (e.g. `language="vbscript"`
+      // is non-JS and left inert by browsers, whereas `language="javascript"` maps to `text/javascript`).
+      const rawLang = String(tag.attrs.get('language') || '').trim();
+      if (rawLang !== '' && !EXECUTABLE_JS_SCRIPT_MIME_TYPES.has('text/' + rawLang.toLowerCase())) {
+        throw new Error(`Unsupported or inert <script language="${rawLang}"> is not allowed in ${htmlPath}`);
       }
     }
     if (!tag.attrs.has('src')) {

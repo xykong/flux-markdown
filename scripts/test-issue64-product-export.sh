@@ -224,14 +224,21 @@ try:
             err_fh.flush()
             sys.stderr.write(msg)
             raise SystemExit(125)
-    # B24-35: Final monotonic deadline check before accepting completion!
+    # B24-35 & B26-29: Final monotonic deadline check before accepting completion, and normalize
+    # negative Python signal return codes to `128 + signal` so the enclosing stage supervisor
+    # classifies child signals as `interrupted` rather than `241` / ordinary failure!
     if time.monotonic() > deadline:
         msg = f"\n[issue64-timeout] stage={stage} exceeded {timeout:g}s deadline (groupQuiesced=True)\n"
         err_fh.write(msg.encode("utf-8"))
         err_fh.flush()
         sys.stderr.write(msg)
         raise SystemExit(124)
-    raise SystemExit(proc.returncode if proc.returncode is not None else 1)
+    final_rc = proc.returncode
+    if final_rc is None:
+        raise SystemExit(1)
+    if final_rc < 0:
+        raise SystemExit(128 + (-final_rc))
+    raise SystemExit(final_rc)
 except BaseException:
     if proc is not None and pgid is not None and (proc.poll() is None or _group_alive(pgid)):
         _quiesce_group(proc, pgid, allow_grace=False)
@@ -396,6 +403,10 @@ fi
 verify_frozen_inventory invalid-export
 if [ "$ISSUE64_INVALID_EXIT" -ne 1 ]; then
     printf 'Invalid formula export exited with unexpected code %s (expected 1; timeouts and crashes/signals are rejected)\n' "$ISSUE64_INVALID_EXIT" >&2
+    # B26-29: Propagate timeout (124), unresolved group (125), and interruption (>128) unchanged!
+    if [ "$ISSUE64_INVALID_EXIT" -eq 124 ] || [ "$ISSUE64_INVALID_EXIT" -eq 125 ] || [ "$ISSUE64_INVALID_EXIT" -gt 128 ]; then
+        exit "$ISSUE64_INVALID_EXIT"
+    fi
     exit 1
 fi
 test ! -e "$ISSUE64_EXPORT/invalid.pdf"

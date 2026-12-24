@@ -483,20 +483,20 @@ def main(argv=None) -> int:
         if feed_base is not None or print_snapshot or expected_manifest_sha is not None or repair_latest_alias:
             sys.exit('--feed-base, --print-snapshot, --expected-manifest-sha256, and --repair-latest-alias are only valid with verify')
         tag_commit = git_text('rev-parse', '--verify', f'refs/tags/v{version}^{{commit}}')
-        # B19-10: Whenever a commit-bound `portfile_commit` will be recorded in a newly written
-        # manifest (from explicit `--portfile-commit` or `--target-commit`), guarantee it satisfies
-        # `verify_post_tag_history(tag_commit, portfile_commit, prep_only=True)` BEFORE writing
-        # either manifest record, deriving the prep-only Portfile ancestor when target_commit
-        # already includes feed-only `appcast.xml` commits. When neither commit flag is given,
-        # keep working-tree Portfile binding so local verify detects working-tree tampering.
+        # B19-10 & B26-12: Whenever a commit-bound `portfile_commit` will be recorded in a newly
+        # written manifest (from explicit `--portfile-commit` or `--target-commit`), resolve ONE
+        # single effective target OID and use it consistently for ancestry, allowed paths, Portfile
+        # byte comparison, AND manifest construction before linking the immutable manifest!
         resolved_write_pf: str | None = None
+        effective_write_target: str | None = target_commit
         if portfile_commit is not None:
-            effective_target = target_commit or git_text('rev-parse', '--verify', 'HEAD')
+            effective_write_target = target_commit or git_text('rev-parse', '--verify', 'HEAD')
+            verify_post_tag_history(tag_commit, effective_write_target, prep_only=False)
             verify_post_tag_history(tag_commit, portfile_commit, prep_only=True)
-            if subprocess.run(['git', 'merge-base', '--is-ancestor', portfile_commit, effective_target]).returncode != 0:
+            if subprocess.run(['git', 'merge-base', '--is-ancestor', portfile_commit, effective_write_target]).returncode != 0:
                 sys.exit(
                     f'Explicit --portfile-commit {portfile_commit[:12]} is not an ancestor of '
-                    f'target commit {effective_target[:12]}; refusing manifest creation'
+                    f'target commit {effective_write_target[:12]}; refusing manifest creation'
                 )
             resolved_write_pf = portfile_commit
         elif target_commit is not None:
@@ -545,7 +545,7 @@ def main(argv=None) -> int:
             manifest = build_manifest(
                 version,
                 require_prep=True,
-                target_commit=target_commit,
+                target_commit=effective_write_target,
                 preferred_dmg_path=expected_dmg_path,
                 portfile_commit=resolved_write_pf,
                 expected_dmg_sha256=expected_dmg_sha,

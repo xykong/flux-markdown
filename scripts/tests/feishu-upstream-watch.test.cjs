@@ -3,7 +3,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { prepareNextDelivery, deliverPending, verifyRemoteCheckpoint, reconcile, buildUpstreamMessage, makeSender } = require('../feishu-upstream-watch.cjs');
+const { prepareNextDelivery, deliverPending, computePendingTransitionId, verifyRemoteCheckpoint, reconcile, buildUpstreamMessage, makeSender } = require('../feishu-upstream-watch.cjs');
+
+const pendingTarget = (state) => ({
+  expectedPendingGeneration: String(Number.isInteger(state.generation) ? state.generation : 0),
+  expectedPendingId: (typeof state.pending === 'object' && state.pending && state.pending.pendingId)
+    ? state.pending.pendingId
+    : computePendingTransitionId(state.pending),
+});
 
 const issue = {
   number: 5412,
@@ -105,6 +112,7 @@ test('simulated runner loss right after Feishu acceptance restores remote pendin
   const resolved = prepareNextDelivery(runner3, issue, [comment], () => {}, {
     allowBaselineInit: false,
     resolvePending: 'delivered',
+    ...pendingTarget(runner3),
   });
   assert.equal(resolved.hasPending, false);
   assert.equal(resolved.status, 'up-to-date');
@@ -137,6 +145,7 @@ test('resolve_pending=retry replays exact saved pending payload even if comment 
   const retryDeleted = prepareNextDelivery(stateDeleted, issue, [], () => {}, {
     allowBaselineInit: false,
     resolvePending: 'retry',
+    ...pendingTarget(stateDeleted),
   });
   assert.equal(retryDeleted.status, 'pending-retrying');
   assert.equal(retryDeleted.hasPending, true);
@@ -156,6 +165,7 @@ test('resolve_pending=retry replays exact saved pending payload even if comment 
   const retryEdited = prepareNextDelivery(stateEdited, issue, [cV2], () => {}, {
     allowBaselineInit: false,
     resolvePending: 'retry',
+    ...pendingTarget(stateEdited),
   });
   assert.equal(retryEdited.status, 'pending-retrying');
   assert.equal(retryEdited.hasPending, true);
@@ -200,12 +210,12 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
   // refuses bare delivered (never clears + auto-resends), and handles all 4 explicit cursor scenarios (P2-13).
   const v1LegacyPending = { ...structuredClone(v1Clean), pending: comment.html_url };
   assert.throws(
-    () => prepareNextDelivery(v1LegacyPending, issue, [comment], () => {}, { allowBaselineInit: false, resolvePending: 'retry' }),
+    () => prepareNextDelivery(v1LegacyPending, issue, [comment], () => {}, { allowBaselineInit: false, resolvePending: 'retry', ...pendingTarget(v1LegacyPending) }),
     /legacy_cursor/i
   );
   // Bare delivered on legacy URL-only comment MUST fail closed and NOT clear/resend!
   assert.throws(
-    () => prepareNextDelivery(v1LegacyPending, issue, [comment], () => {}, { allowBaselineInit: false, resolvePending: 'delivered' }),
+    () => prepareNextDelivery(v1LegacyPending, issue, [comment], () => {}, { allowBaselineInit: false, resolvePending: 'delivered', ...pendingTarget(v1LegacyPending) }),
     /refusing to clear and re-prepare/i
   );
   assert.equal(v1LegacyPending.pending, comment.html_url, 'legacy pending must stay intact when bare delivered is rejected');
@@ -215,6 +225,7 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
   const resUnchanged = prepareNextDelivery(v1DeliveredUnchanged, issue, [comment], () => {}, {
     allowBaselineInit: false,
     resolvePending: 'delivered',
+    ...pendingTarget(v1DeliveredUnchanged),
     legacyCursor: `comment:${comment.id}:${comment.updated_at}`,
   });
   assert.equal(resUnchanged.status, 'up-to-date');
@@ -227,6 +238,7 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
   const resEdited = prepareNextDelivery(v1DeliveredEdited, issue, [editedComment], () => {}, {
     allowBaselineInit: false,
     resolvePending: 'delivered',
+    ...pendingTarget(v1DeliveredEdited),
     legacyCursor: `comment:${comment.id}:${comment.updated_at}`,
   });
   assert.equal(resEdited.status, 'pending-prepared');
@@ -239,6 +251,7 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
     () => prepareNextDelivery(structuredClone(v1LegacyPending), issue, [comment], () => {}, {
       allowBaselineInit: false,
       resolvePending: 'delivered',
+      ...pendingTarget(v1LegacyPending),
       legacyCursor: `deleted:${comment.id}`,
     }),
     /still exists upstream/i
@@ -247,6 +260,7 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
   const resDeleted = prepareNextDelivery(v1DeliveredDeleted, issue, [], () => {}, {
     allowBaselineInit: false,
     resolvePending: 'delivered',
+    ...pendingTarget(v1DeliveredDeleted),
     legacyCursor: `deleted:${comment.id}`,
   });
   assert.equal(resDeleted.status, 'up-to-date');
@@ -257,13 +271,14 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
   const updatedIssue = { ...issue, state: 'closed', labels: [] };
   const v1LegacyMeta = { ...structuredClone(v1Clean), pending: issue.html_url };
   assert.throws(
-    () => prepareNextDelivery(v1LegacyMeta, updatedIssue, [], () => {}, { allowBaselineInit: false, resolvePending: 'delivered' }),
+    () => prepareNextDelivery(v1LegacyMeta, updatedIssue, [], () => {}, { allowBaselineInit: false, resolvePending: 'delivered', ...pendingTarget(v1LegacyMeta) }),
     /refusing to clear and re-prepare/i
   );
   const targetMetaJson = JSON.stringify([updatedIssue.title, updatedIssue.state, updatedIssue.state_reason, []]);
   const resMeta = prepareNextDelivery(v1LegacyMeta, updatedIssue, [], () => {}, {
     allowBaselineInit: false,
     resolvePending: 'delivered',
+    ...pendingTarget(v1LegacyMeta),
     legacyCursor: `metadata:${targetMetaJson}`,
   });
   assert.equal(resMeta.status, 'up-to-date');
@@ -274,6 +289,7 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
   const reprepared = prepareNextDelivery(v1LegacyPending, issue, [comment], () => {}, {
     allowBaselineInit: false,
     resolvePending: 'reprepare',
+    ...pendingTarget(v1LegacyPending),
   });
   assert.equal(reprepared.hasPending, true);
   assert.equal(reprepared.url, comment.html_url);
@@ -291,6 +307,7 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
     () => prepareNextDelivery(cursorlessPending, issue, [comment], () => {}, {
       allowBaselineInit: false,
       resolvePending: 'retry',
+      ...pendingTarget(cursorlessPending),
     }),
     /cursor transition \(nextState\)/i
   );
@@ -408,6 +425,7 @@ test('B5-19: legacy delivered cursor canonicalizes metadata JSON and rejects inv
   const prettyCursor = 'metadata:\n' + JSON.stringify(['Request', 'open', null, ['zeta', 'alpha']], null, 2);
   const resMeta = prepareNextDelivery(stateMeta, issue, comments, () => {}, {
     resolvePending: 'delivered',
+    ...pendingTarget(stateMeta),
     legacyCursor: prettyCursor,
   });
   assert.equal(resMeta.hasPending, false, 'Canonicalized metadata cursor must match current metadata without re-queueing');
@@ -418,6 +436,7 @@ test('B5-19: legacy delivered cursor canonicalizes metadata JSON and rejects inv
   assert.throws(
     () => prepareNextDelivery(stateBadMeta, issue, comments, () => {}, {
       resolvePending: 'delivered',
+      ...pendingTarget(stateBadMeta),
       legacyCursor: 'metadata:{"not":"an-array"}',
     }),
     /schema/i
@@ -429,6 +448,7 @@ test('B5-19: legacy delivered cursor canonicalizes metadata JSON and rejects inv
   assert.throws(
     () => prepareNextDelivery(stateBadTs, issue, comments, () => {}, {
       resolvePending: 'delivered',
+      ...pendingTarget(stateBadTs),
       legacyCursor: 'comment:5:typo',
     }),
     /ISO-8601/i
@@ -438,6 +458,7 @@ test('B5-19: legacy delivered cursor canonicalizes metadata JSON and rejects inv
   // 4. Valid older ISO-8601 timestamp IS accepted and queues the newer edit!
   const resOldTs = prepareNextDelivery(stateBadTs, issue, comments, () => {}, {
     resolvePending: 'delivered',
+    ...pendingTarget(stateBadTs),
     legacyCursor: 'comment:5:2026-12-21T00:00:00Z',
   });
   assert.equal(resOldTs.hasPending, true);
@@ -473,7 +494,7 @@ test('B8-24: upstream status changes, comment edits, new comments, retries, and 
   prepareNextDelivery(state, closedIssue, [edited], () => {}, { allowBaselineInit: false });
   assert.equal(state.pending.eventKind, 'comment_edited');
   // Also verify retry preserves exact eventKind and heading!
-  prepareNextDelivery(state, closedIssue, [edited], () => {}, { allowBaselineInit: false, resolvePending: 'retry' });
+  prepareNextDelivery(state, closedIssue, [edited], () => {}, { allowBaselineInit: false, resolvePending: 'retry', ...pendingTarget(state) });
   await deliverPending(state, recordingSender, () => {});
   assert.match(formatted[2], /Issue #5412 · 评论（已修改）/);
   assert.doesNotMatch(formatted[2], /Issue #5412 · 新评论/);
@@ -616,7 +637,7 @@ test('B12-39: malformed structured pending updatedAt is rejected without clearin
     },
   };
   assert.throws(
-    () => prepareNextDelivery(malformedState, issue, [comment], () => {}, { resolvePending: 'delivered' }),
+    () => prepareNextDelivery(malformedState, issue, [comment], () => {}, { resolvePending: 'delivered', ...pendingTarget(malformedState) }),
     /malformed cursor transition/i
   );
   assert.ok(malformedState.pending, 'Malformed structured pending must be retained for recovery');
@@ -636,7 +657,7 @@ test('B12-39: malformed structured pending updatedAt is rejected without clearin
     text: 'Comment pending',
     nextState: { commentId: '1', updatedAt: '2026-11-12T08:00:00+08:00' },
   };
-  const res = prepareNextDelivery(tzState, issue, [comment], () => {}, { resolvePending: 'delivered' });
+  const res = prepareNextDelivery(tzState, issue, [comment], () => {}, { resolvePending: 'delivered', ...pendingTarget(tzState) });
   assert.equal(res.status, 'up-to-date');
   assert.equal(tzState.pending, undefined);
   assert.equal(tzState.comments['1'], '2026-11-12T00:00:00Z');

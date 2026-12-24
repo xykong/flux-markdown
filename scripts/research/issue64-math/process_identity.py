@@ -20,9 +20,24 @@ def format_js_diagnostic(body: str) -> str:
     return f'JS: {escaped}\n'
 
 
-def web_content_pid(trace: str) -> int | None:
+def split_physical_lines(trace: str, *, allow_partial_trailing: bool = False) -> list[str]:
+    """B26-28: Frame native records strictly on physical LF delimiters (matching main.swift),
+    NEVER Python `str.splitlines()` (which splits on \\x0b, \\x0c, \\x1c-\\x1e, \\x85, U+2028/2029!).
+    Strip at most one trailing CR per line, and optionally defer an unterminated final fragment
+    while sampling an active log."""
+    if not trace:
+        return []
+    parts = trace.split('\n')
+    if trace.endswith('\n'):
+        parts = parts[:-1]
+    elif allow_partial_trailing:
+        parts = parts[:-1]
+    return [line[:-1] if line.endswith('\r') else line for line in parts]
+
+
+def web_content_pid(trace: str, *, allow_partial_trailing: bool = False) -> int | None:
     values = set()
-    for line in trace.splitlines():
+    for line in split_physical_lines(trace, allow_partial_trailing=allow_partial_trailing):
         if not line.startswith('PROBE_WEB_CONTENT_PID '):
             continue
         match = re.fullmatch(r'PROBE_WEB_CONTENT_PID ([1-9][0-9]*)', line)

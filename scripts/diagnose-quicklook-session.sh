@@ -845,8 +845,10 @@ start_supervised_bg(){
    my $wp = waitpid($cpid, WNOHANG);
    if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
    if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
-   if (-e $stop_file) { $stop_trigger = "stop-file"; last; }
+   # B26-21: Always evaluate a latched interruption signal BEFORE a stop file so an interrupted
+   # stream can NEVER be reclassified as a clean ordinary stop!
    if ($stop_sig) { $stop_trigger = "signal"; last; }
+   if (-e $stop_file) { $stop_trigger = "stop-file"; last; }
    if (getppid() != $orig_ppid) { $stop_trigger = "parent-lost"; last; }
    if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $stop_trigger = "timeout"; last; }
    sleep 0.05;
@@ -885,8 +887,10 @@ start_supervised_bg(){
    }
    exit 125 if !$reaped || kill(0, -$cpid);
    $write_quiesced->();
-   # B23-29 & B25-33: Inspect actual wait status on stop-file shutdown; on direct signal
-   # interruption report exact 128 + first latched signal (129 HUP / 130 INT / 143 TERM)!
+   # B23-29, B25-33, B26-21: Always report a latched interruption signal (128 + first signal)
+   # before classifying stop-file shutdown as clean; on stop-file without signal inspect actual
+   # wait status!
+   exit(128 + $stop_sig) if $stop_sig;
    if ($stop_trigger eq "stop-file") {
     my $sig = $st & 127;
     if ($sig == 0) {
@@ -1153,10 +1157,32 @@ finish(){
  bytes=$(/usr/bin/stat -f %z "$raw/events.jsonl" 2>/dev/null || echo 0)
  [ "$bytes" -lt 4194304 ] || stream_state=output-limit
  capture config 8 /usr/bin/osascript -l JavaScript -e 'function run(a){return JSON.stringify({expectedExecutable:a[0],version:a[1],build:a[2],selfToken:a[3],finderToken:a[4],observed:a[5],stream:a[6],selfTest:a[7],baselinePath:a[8],samplesPath:a[9],macOS:a[10],architecture:a[11],baselineState:a[12],baselineExit:a[13],streamExit:a[14],streamQuiesced:a[15]});}' "$ext" "$version" "$build" "$self_token" "$finder_token" "$observed" "$stream_state" "$self_state" "$raw/baseline.txt" "$raw/processes.txt" "$(/usr/bin/sw_vers -productVersion)" "$(/usr/bin/uname -m)" "$baseline_state" "$baseline_exit" "$stream_exit" "$stream_quiesced" || :
- if capture summary 10 /bin/bash "$0" --summarize "$raw/events.jsonl" "$raw/config.txt";then
-  /bin/cp "$raw/summary.txt" "$safe/report.json"
+ # B26-22: Stage report.json in a private temporary file, check BOTH summary & copy exit status,
+ # verify byte equality & valid JSON format BEFORE atomic rename, and on any failure publish an
+ # explicit unavailable record + collection-health marker (never archiving a partial prefix)!
+ local report_tmp="$raw/report.json.staged.$$"
+ local unavail_tmp="$raw/report.unavail.staged.$$"
+ local summary_ready=0
+ /bin/rm -f "$report_tmp" "$unavail_tmp"
+ if capture summary 10 /bin/bash "$0" --summarize "$raw/events.jsonl" "$raw/config.txt"; then
+  if "${FLUX_CP_BIN:-/bin/cp}" "$raw/summary.txt" "$report_tmp" \
+   && [ -s "$report_tmp" ] \
+   && /usr/bin/cmp -s "$raw/summary.txt" "$report_tmp" \
+   && /usr/bin/osascript -l JavaScript -e 'ObjC.import("Foundation"); function run(a){ var d=$.NSData.dataWithContentsOfFile(a[0]); if(!d||d.isNil()) throw new Error("read"); var s=$.NSString.alloc.initWithDataEncoding(d,$.NSUTF8StringEncoding); if(!s||s.isNil()) throw new Error("utf8"); var o=JSON.parse(ObjC.unwrap(s)); if(!o||typeof o!=="object"||Array.isArray(o)) throw new Error("obj"); return "ok"; }' "$report_tmp" >/dev/null 2>&1 \
+   && /bin/mv -f "$report_tmp" "$safe/report.json"; then
+   summary_ready=1
+  else
+   /bin/rm -f "$report_tmp"
+   printf 'summary-stage-failed=yes\n' >> "$safe/collection-health.txt"
+  fi
  else
-  printf '{"schema":1,"status":"summary-unavailable","absenceIsNotProof":true}\n' > "$safe/report.json"
+  printf 'summary-producer-failed=yes\n' >> "$safe/collection-health.txt"
+ fi
+ if [ "$summary_ready" -ne 1 ]; then
+  printf '{"schema":1,"status":"summary-unavailable","absenceIsNotProof":true}\n' > "$unavail_tmp" \
+   && /bin/mv -f "$unavail_tmp" "$safe/report.json" \
+   || { /bin/rm -f "$unavail_tmp" "$safe/report.json"; archive_failed=1; }
+  printf 'summary-unavailable=yes\n' >> "$safe/collection-health.txt"
   echo 'Summary failed; retain this folder. You can share collection-health.txt or rerun the tool.' >&2
  fi
  # B15-20: Drain ANY timed-out captures from config/summary BEFORE freezing shareable/!

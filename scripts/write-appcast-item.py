@@ -8,6 +8,7 @@ import email.utils
 import errno
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -15,6 +16,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+from xml.sax.saxutils import quoteattr
 
 SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
 DEFAULT_MAX_ITEMS = 15
@@ -302,11 +304,73 @@ def _verify_digest_snapshot_unchanged(appcast_path: Path, out_sha_target: Path |
             )
 
 
+def _receipt_recovery_path(out_sha_target: Path) -> Path:
+    return out_sha_target.parent / f'.{out_sha_target.name}.recovery.json'
+
+
+def _write_receipt_recovery(rec_map_path: Path, payload: dict) -> None:
+    rec_map_path.parent.mkdir(parents=True, exist_ok=True)
+    rfd, rtmp = tempfile.mkstemp(prefix=f'.{rec_map_path.name}.', suffix='.tmp', dir=str(rec_map_path.parent))
+    try:
+        with os.fdopen(rfd, 'w', encoding='utf-8') as rfh:
+            rfh.write(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+            rfh.flush()
+            os.fsync(rfh.fileno())
+        os.replace(rtmp, rec_map_path)
+    except BaseException:
+        try:
+            os.unlink(rtmp)
+        except OSError:
+            pass
+        raise
+
+
+def _reconcile_prior_receipt_recovery(out_sha_target: Path) -> None:
+    """B26-15: After a receipt is cleanly committed on retry, clean up any prior recovery mapping
+    and its verified displaced backup (leaving any unverified or mismatched file untouched)."""
+    rec_map_path = _receipt_recovery_path(out_sha_target)
+    if not rec_map_path.is_file() or rec_map_path.is_symlink():
+        return
+    try:
+        info = json.loads(rec_map_path.read_text(encoding='utf-8'))
+    except Exception:
+        return
+    if not isinstance(info, dict):
+        return
+    disp_raw = info.get('displaced_path')
+    prior_dev_ino = info.get('prior_dev_ino')
+    prior_sha = info.get('prior_sha256')
+    if isinstance(disp_raw, str) and disp_raw and disp_raw != str(out_sha_target):
+        disp_p = Path(disp_raw)
+        if disp_p.is_file() and not disp_p.is_symlink():
+            try:
+                st = os.lstat(disp_p)
+                id_ok = (
+                    isinstance(prior_dev_ino, list)
+                    and len(prior_dev_ino) == 2
+                    and (st.st_dev, st.st_ino) == (prior_dev_ino[0], prior_dev_ino[1])
+                )
+                body_ok = (
+                    isinstance(prior_sha, str)
+                    and disp_p.read_text(encoding='utf-8', errors='replace').strip() == prior_sha
+                )
+                if id_ok and body_ok:
+                    disp_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    try:
+        rec_map_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap) -> None:
-    """B25-23: Publish digest receipt using exclusive or reversible checked placement so a
-    concurrent file saved at out_sha_target is NEVER overwritten, reporting written_sha on conflict."""
+    """B25-23 & B26-15: Publish digest receipt using exclusive or reversible checked placement so a
+    concurrent file saved at out_sha_target is NEVER overwritten, preflighting link capability and
+    persisting a durable recovery mapping of BOTH digests and paths on non-swap fallback failures."""
     payload_bytes = (written_sha + '\n').encode('utf-8')
     out_sha_target.parent.mkdir(parents=True, exist_ok=True)
+    rec_map_path = _receipt_recovery_path(out_sha_target)
     fd, tmp_name = tempfile.mkstemp(prefix=f'.{out_sha_target.name}.', suffix='.tmp', dir=str(out_sha_target.parent))
     tmp_path = Path(tmp_name)
     preserve_tmp = False
@@ -323,10 +387,24 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                     f'Receipt conflict: {out_sha_target} was created concurrently after feed update '
                     f'(computed appcast sha256={written_sha}); preserving competing file untouched'
                 )
+            except OSError as link_err:
+                _write_receipt_recovery(rec_map_path, {
+                    'status': 'new-receipt-link-failed',
+                    'receipt_path': str(out_sha_target),
+                    'appcast_sha256': written_sha,
+                    'prior_sha256': None,
+                    'displaced_path': None,
+                    'error': str(link_err),
+                })
+                raise ValueError(
+                    f'Receipt placement failed for {out_sha_target} ({link_err}); '
+                    f'computed appcast sha256={written_sha} recorded in {rec_map_path}'
+                ) from link_err
             try:
                 os.unlink(tmp_name)
             except OSError:
                 pass
+            _reconcile_prior_receipt_recovery(out_sha_target)
             return
 
         # Pre-existing hash-shaped receipt: use RENAME_SWAP on macOS (or checked fallback) and
@@ -367,20 +445,105 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                 os.unlink(tmp_name)
             except OSError:
                 pass
+            _reconcile_prior_receipt_recovery(out_sha_target)
         else:
+            prior_sha_text = snap['bytes'].decode('utf-8', errors='replace').strip()
+            prior_dev_ino_list = [snap['dev_ino'][0], snap['dev_ino'][1]] if snap['dev_ino'] else None
+            # B26-15: Preflight hard-link placement capability BEFORE displacing the live receipt!
+            probe_link = str(out_sha_target.parent / f'.{out_sha_target.name}.linkprobe.{os.getpid()}.{time.time_ns()}')
+            try:
+                os.link(tmp_name, probe_link)
+            except OSError as preflight_err:
+                _write_receipt_recovery(rec_map_path, {
+                    'status': 'preflight-link-unavailable',
+                    'receipt_path': str(out_sha_target),
+                    'appcast_sha256': written_sha,
+                    'prior_sha256': prior_sha_text,
+                    'prior_dev_ino': prior_dev_ino_list,
+                    'displaced_path': str(out_sha_target),
+                    'error': str(preflight_err),
+                })
+                raise ValueError(
+                    f'Receipt fallback cannot hard-link onto {out_sha_target} ({preflight_err}); '
+                    f'prior receipt left untouched at {out_sha_target} and computed appcast sha256={written_sha} '
+                    f'recorded in {rec_map_path}'
+                ) from preflight_err
+            else:
+                try:
+                    os.unlink(probe_link)
+                except OSError:
+                    pass
+
             rec_name = str(out_sha_target.parent / f'.{out_sha_target.name}.displaced.{os.getpid()}.{time.time_ns()}.bak')
             rec_path = Path(rec_name)
+            # Persist durable recovery mapping BEFORE displacing live receipt so neither EIO nor EPERM
+            # can ever strand the prior receipt without a recorded recovery path and both digests!
+            _write_receipt_recovery(rec_map_path, {
+                'status': 'displaced',
+                'receipt_path': str(out_sha_target),
+                'appcast_sha256': written_sha,
+                'prior_sha256': prior_sha_text,
+                'prior_dev_ino': prior_dev_ino_list,
+                'displaced_path': rec_name,
+            })
             os.rename(out_sha_target, rec_path)
-            disp_st = os.lstat(rec_path)
-            disp_bytes = rec_path.read_bytes()
+
+            def _restore_displaced_or_record(reason_label: str, exc_obj: BaseException) -> None:
+                restored_loc = rec_name
+                status_label = f'displaced-preserved-{reason_label}'
+                try:
+                    os.link(rec_name, str(out_sha_target))
+                    st_r = os.lstat(out_sha_target)
+                    if snap['dev_ino'] is None or (st_r.st_dev, st_r.st_ino) == snap['dev_ino']:
+                        try:
+                            os.unlink(rec_name)
+                        except OSError:
+                            pass
+                        restored_loc = str(out_sha_target)
+                        status_label = f'restored-{reason_label}'
+                except FileExistsError:
+                    status_label = f'concurrent-occupant-{reason_label}'
+                except OSError:
+                    pass
+                _write_receipt_recovery(rec_map_path, {
+                    'status': status_label,
+                    'receipt_path': str(out_sha_target),
+                    'appcast_sha256': written_sha,
+                    'prior_sha256': prior_sha_text,
+                    'prior_dev_ino': prior_dev_ino_list,
+                    'displaced_path': restored_loc,
+                    'error': str(exc_obj),
+                })
+                raise ValueError(
+                    f'Receipt fallback failed ({reason_label}: {exc_obj}); '
+                    f'prior receipt preserved at {restored_loc}, computed appcast sha256={written_sha}, '
+                    f'recovery mapping recorded at {rec_map_path}'
+                ) from exc_obj
+
+            try:
+                disp_st = os.lstat(rec_path)
+                disp_bytes = rec_path.read_bytes()
+            except OSError as read_err:
+                _restore_displaced_or_record('displaced-read-error', read_err)
+
             if (disp_st.st_dev, disp_st.st_ino) != snap['dev_ino'] or disp_bytes != snap['bytes']:
                 try:
                     os.link(rec_name, str(out_sha_target))
                     os.unlink(rec_name)
+                    rec_map_path.unlink(missing_ok=True)
                 except OSError:
+                    _write_receipt_recovery(rec_map_path, {
+                        'status': 'concurrent-conflict-preserved',
+                        'receipt_path': str(out_sha_target),
+                        'appcast_sha256': written_sha,
+                        'prior_sha256': prior_sha_text,
+                        'prior_dev_ino': prior_dev_ino_list,
+                        'displaced_path': rec_name,
+                    })
                     raise ValueError(
                         f'Receipt conflict: {out_sha_target} changed concurrently '
-                        f'(computed appcast sha256={written_sha}); competing file preserved at {rec_path}'
+                        f'(computed appcast sha256={written_sha}); competing file preserved at {rec_path} '
+                        f'(recovery mapping: {rec_map_path})'
                     )
                 raise ValueError(
                     f'Receipt conflict: {out_sha_target} was replaced concurrently after feed update '
@@ -393,10 +556,13 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                     os.unlink(rec_name)
                 except OSError:
                     pass
+                rec_map_path.unlink(missing_ok=True)
                 raise ValueError(
                     f'Receipt conflict: {out_sha_target} was recreated concurrently after feed update '
                     f'(computed appcast sha256={written_sha}); preserving competing file untouched'
                 )
+            except OSError as link_err:
+                _restore_displaced_or_record('candidate-link-error', link_err)
             try:
                 os.unlink(tmp_name)
             except OSError:
@@ -405,6 +571,11 @@ def _atomic_publish_checked_digest(out_sha_target: Path, written_sha: str, snap)
                 os.unlink(rec_name)
             except OSError:
                 pass
+            try:
+                rec_map_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            _reconcile_prior_receipt_recovery(out_sha_target)
     finally:
         if not preserve_tmp and tmp_path.exists():
             try:
@@ -470,9 +641,10 @@ def _expand_span_across_real_ws(
 
 
 def _locate_xml_structure_spans(raw_bytes: bytes):
-    """B24-15: Locate exact UTF-8 byte spans of real `./channel/item` children, `./channel/language`,
-    and the real closing `</channel>` tag using `xml.parsers.expat`, completely immune to CDATA
-    sections, comments, processing instructions, and attribute values."""
+    """B24-15 & B26-14: Locate exact UTF-8 byte spans of real `./channel/item` children,
+    `./channel/language`, and the real closing `</channel>` tag using `xml.parsers.expat`,
+    capturing exact inherited `xmlns`/`xmlns:*` declarations on `<rss>` and `<channel>` so
+    items using inherited namespaces (e.g. `xmlns:dc`, alternate Sparkle prefixes) parse cleanly!"""
     import xml.parsers.expat as expat
 
     parser = expat.ParserCreate()
@@ -482,6 +654,7 @@ def _locate_xml_structure_spans(raw_bytes: bytes):
     lang_start: int | None = None
     lang_spans: list[tuple[int, int]] = []
     channel_close_start: int | None = None
+    in_scope_ns: dict[str, str] = {}
 
     def _find_open_tag_close(start_idx: int) -> int:
         i = start_idx
@@ -515,9 +688,13 @@ def _locate_xml_structure_spans(raw_bytes: bytes):
             return gt + 1
         raise ValueError(f'Unexpected XML element end boundary at byte offset {end_cb_idx}')
 
-    def on_start(name, _attrs):
+    def on_start(name, attrs):
         nonlocal lang_start
         byte_idx = parser.CurrentByteIndex
+        if (stack == [] and name == 'rss') or (stack == ['rss'] and name == 'channel'):
+            for k, v in attrs.items():
+                if k == 'xmlns' or k.startswith('xmlns:'):
+                    in_scope_ns[k] = v
         if stack == ['rss', 'channel'] and name == 'item':
             item_starts[len(stack)] = byte_idx
         elif stack == ['rss', 'channel'] and name == 'language':
@@ -542,7 +719,14 @@ def _locate_xml_structure_spans(raw_bytes: bytes):
     parser.StartElementHandler = on_start
     parser.EndElementHandler = on_end
     parser.Parse(raw_bytes, True)
-    return item_spans, lang_spans, channel_close_start
+    return item_spans, lang_spans, channel_close_start, in_scope_ns
+
+
+def _format_ns_wrapper_attrs(in_scope_ns: dict[str, str]) -> str:
+    merged = dict(in_scope_ns)
+    if 'xmlns:sparkle' not in merged:
+        merged['xmlns:sparkle'] = SPARKLE
+    return ' '.join(f'{k}={quoteattr(v)}' for k, v in sorted(merged.items()))
 
 
 def _bytes_to_char_offset(raw_bytes: bytes, byte_idx: int) -> int:
@@ -551,23 +735,25 @@ def _bytes_to_char_offset(raw_bytes: bytes, byte_idx: int) -> int:
 
 def _find_verified_channel_item_spans(xml_text: str, *, include_ws: bool = False):
     """Locate exact (start, end) character spans of real `./channel/item` children via Expat byte
-    offsets, expanding only over actual original whitespace so adjacent XML comments and CDATA
-    sections are preserved byte-for-byte (B10-28, B13-42, B24-15)."""
+    offsets, expanding only over actual original whitespace and carrying exact in-scope namespace
+    bindings from `<rss>`/`<channel>` so inherited namespaces (e.g. `xmlns:dc` or alternate Sparkle
+    prefixes) are preserved byte-for-byte (B10-28, B13-42, B24-15, B26-14)."""
     raw_bytes = xml_text.encode('utf-8')
     root = ET.fromstring(raw_bytes)
     channel_items = root.findall('./channel/item')
-    byte_spans, _, _ = _locate_xml_structure_spans(raw_bytes)
+    byte_spans, _, _, in_scope_ns = _locate_xml_structure_spans(raw_bytes)
     if len(byte_spans) != len(channel_items):
         raise ValueError(
             f'Ambiguous appcast item boundaries (Expat located {len(byte_spans)}, XML channel has {len(channel_items)} items)'
         )
+    ns_attrs = _format_ns_wrapper_attrs(in_scope_ns)
     spans = []
     identities = []
     for idx, ((bs, be), xml_node) in enumerate(zip(byte_spans, channel_items)):
         cs = _bytes_to_char_offset(raw_bytes, bs)
         ce = _bytes_to_char_offset(raw_bytes, be)
         raw_slice = xml_text[cs:ce]
-        parsed = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_slice}</rss>')
+        parsed = ET.fromstring(f'<rss {ns_attrs}>{raw_slice}</rss>')
         if len(parsed) != 1 or parsed[0].tag != 'item':
             raise ValueError(f'Ambiguous appcast item block at index {idx}')
         expected_id = _channel_item_identity(xml_node)
@@ -621,7 +807,7 @@ def prune_items(xml_text, max_items):
     # B24-15: Collapse trailing blank lines ONLY immediately before the REAL closing `</channel>`
     # tag (located via Expat) so textual `</channel>` inside CDATA is NEVER rewritten!
     raw_after = xml_text.encode('utf-8')
-    _, _, chan_close_byte = _locate_xml_structure_spans(raw_after)
+    _, _, chan_close_byte, _ = _locate_xml_structure_spans(raw_after)
     if chan_close_byte is not None:
         chan_close_char = _bytes_to_char_offset(raw_after, chan_close_byte)
         prefix = xml_text[:chan_close_char]
@@ -681,20 +867,18 @@ def _normalized_short_version(node: ET.Element) -> str:
 
 
 def _extract_item_blocks(xml_text: str):
-    """B25-20: Extract channel items and compare untouched non-item XML verbatim, normalizing ONLY
-    the pure-whitespace item/channel separator seams immediately outside item spans (after
-    `<language>` and immediately before `</channel>` or between removed items) so meaningful
-    whitespace/blank-line differences inside channel text, `<description><![CDATA[...]]>`, or
-    comments are NEVER erased!"""
+    """B25-20 & B26-14: Extract channel items using already-parsed full-document nodes (preserving
+    all inherited XML namespaces verbatim!) and compare untouched non-item XML verbatim, normalizing
+    ONLY the pure-whitespace item/channel separator seams immediately outside item spans."""
+    raw_bytes = xml_text.encode('utf-8')
+    doc_items = ET.fromstring(raw_bytes).findall('./channel/item')
     bare_spans, _ = _find_verified_channel_item_spans(xml_text, include_ws=False)
     items = []
-    for s, e in bare_spans:
+    for (s, e), node in zip(bare_spans, doc_items):
         raw = xml_text[s:e]
-        node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw}</rss>')[0]
         items.append((_normalized_short_version(node), raw))
     ws_spans, _ = _find_verified_channel_item_spans(xml_text, include_ws=True)
-    raw_bytes = xml_text.encode('utf-8')
-    _, lang_byte_spans, channel_close_byte = _locate_xml_structure_spans(raw_bytes)
+    _, lang_byte_spans, channel_close_byte, _ = _locate_xml_structure_spans(raw_bytes)
     lang_end = _bytes_to_char_offset(raw_bytes, lang_byte_spans[0][1]) if len(lang_byte_spans) == 1 else None
     chan_close = _bytes_to_char_offset(raw_bytes, channel_close_byte) if channel_close_byte is not None else None
 
@@ -913,8 +1097,9 @@ def _validate_managed_target_item(
     expected_enclosure_length: int | None = None,
     expected_build: str | None = None,
     expected_link: str | None = None,
+    parsed_node: ET.Element | None = None,
 ) -> None:
-    node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_item}</rss>')[0]
+    node = parsed_node if parsed_node is not None else ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_item}</rss>')[0]
     validate_managed_item_element(
         node,
         target_version,
@@ -976,6 +1161,10 @@ def verify_baseline_diff(
         base_skel, base_items = _extract_item_blocks(base_text)
         curr_skel, curr_items = _extract_item_blocks(curr_text)
         curr_targets = [raw for ver, raw in curr_items if ver == target_version]
+        curr_target_nodes = [
+            n for n in curr_root.findall('./channel/item')
+            if _normalized_short_version(n) == target_version
+        ]
         if require_target and len(curr_targets) != 1:
             raise ValueError(f'Expected exactly 1 appcast item for target version {target_version} (found {len(curr_targets)})')
         if len(curr_targets) == 1:
@@ -986,6 +1175,7 @@ def verify_baseline_diff(
                 expected_enclosure_length=expected_enclosure_length,
                 expected_build=expected_build,
                 expected_link=expected_link,
+                parsed_node=curr_target_nodes[0] if len(curr_target_nodes) == 1 else None,
             )
         if base_text == curr_text:
             return
@@ -1041,7 +1231,8 @@ def write_item(
         if eol == '\r\n':
             item_clean = item_clean.replace('\r\n', '\n').replace('\n', '\r\n')
         root = ET.fromstring(original)
-        incoming = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{item_clean}</rss>')
+        _, _, _, orig_ns = _locate_xml_structure_spans(raw_bytes)
+        incoming = ET.fromstring(f'<rss {_format_ns_wrapper_attrs(orig_ns)}>{item_clean}</rss>')
         if len(incoming) != 1 or incoming[0].tag != 'item':
             raise ValueError('Expected exactly one release item')
         version_tag = f'{{{SPARKLE}}}shortVersionString'
@@ -1052,15 +1243,15 @@ def write_item(
         # description, minimumSystemVersion, enclosure) on the incoming managed item BEFORE mutating!
         validate_managed_item_element(incoming[0], version_norm)
         bare_spans, _ = _find_verified_channel_item_spans(original, include_ws=False)
+        existing_nodes = root.findall('./channel/item')
 
-        # Preserve all unrelated bytes (including exact CRLF/LF line endings and adjacent XML comments!),
-        # expanding removal bounds ONLY across actual original whitespace, matching normalized
-        # shortVersionString so whitespace-padded entries are cleanly replaced instead of duplicated (B9-73, B10-28, B13-42, B16-08).
+        # Preserve all unrelated bytes (including exact CRLF/LF line endings, inherited XML
+        # namespaces, and adjacent XML comments!), expanding removal bounds ONLY across actual
+        # original whitespace and matching normalized shortVersionString using already-parsed nodes
+        # (B9-73, B10-28, B13-42, B16-08, B26-14).
         rebuilt = []
         pos = 0
-        for bare_s, bare_e in bare_spans:
-            raw_bare = original[bare_s:bare_e]
-            node = ET.fromstring(f'<rss xmlns:sparkle="{SPARKLE}">{raw_bare}</rss>')[0]
+        for (bare_s, bare_e), node in zip(bare_spans, existing_nodes):
             if _normalized_short_version(node) == version_norm:
                 # Expand strictly over real original leading whitespace/blank lines, never over adjacent comments!
                 rem_s, rem_e = _expand_span_across_real_ws(
@@ -1079,7 +1270,7 @@ def write_item(
         updated_bytes = updated.encode('utf-8')
         updated_root = ET.fromstring(updated_bytes)
         channel_langs = updated_root.findall('./channel/language')
-        _, lang_byte_spans, _ = _locate_xml_structure_spans(updated_bytes)
+        _, lang_byte_spans, _, _ = _locate_xml_structure_spans(updated_bytes)
         if len(channel_langs) != 1 or len(lang_byte_spans) != 1:
             raise ValueError(
                 f'Ambiguous or missing appcast language insertion point '

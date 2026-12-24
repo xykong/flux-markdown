@@ -134,16 +134,86 @@ jobs:
                 throw new Error('No assistant output_text found in Responses API payload');
               }
 
-              // B22-79: Parse the ENTIRE trimmed response strictly as JSON (no regex extraction out of
-              // surrounding prose) and validate the complete schema (required valid type + array-typed
-              // components & platforms of strings) BEFORE comparing candidates or writing ANY labels!
+              // B22-79 & B26-32: Parse the ENTIRE trimmed response strictly as JSON (no regex extraction
+              // out of surrounding prose), reject duplicate keys inside any JSON object BEFORE JSON.parse
+              // collapses them (so `{"type":"bug","type":"question",...}` is rejected cleanly), and
+              // validate the complete schema before comparing candidates or writing ANY labels!
+              const assertNoDuplicateJsonKeys = (src) => {
+                let idx = 0;
+                const len = src.length;
+                const skipWs = () => {
+                  while (idx < len && (src[idx] === ' ' || src[idx] === '\t' || src[idx] === '\n' || src[idx] === '\r')) idx++;
+                };
+                const readString = () => {
+                  if (src[idx] !== '"') throw new Error('Expected JSON string');
+                  const start = idx;
+                  idx++;
+                  while (idx < len) {
+                    const c = src[idx];
+                    if (c === '\\') { idx += 2; continue; }
+                    if (c === '"') { idx++; return JSON.parse(src.slice(start, idx)); }
+                    idx++;
+                  }
+                  throw new Error('Unterminated JSON string');
+                };
+                const readValue = () => {
+                  skipWs();
+                  if (idx >= len) throw new Error('Unexpected end of JSON');
+                  const ch = src[idx];
+                  if (ch === '{') {
+                    idx++;
+                    skipWs();
+                    const seen = new Set();
+                    if (src[idx] === '}') { idx++; return; }
+                    while (true) {
+                      skipWs();
+                      const key = readString();
+                      if (seen.has(key)) {
+                        throw new Error(`Duplicate JSON key ${JSON.stringify(key)} in classification response`);
+                      }
+                      seen.add(key);
+                      skipWs();
+                      if (src[idx] !== ':') throw new Error('Expected : after JSON key');
+                      idx++;
+                      readValue();
+                      skipWs();
+                      if (src[idx] === ',') { idx++; continue; }
+                      if (src[idx] === '}') { idx++; return; }
+                      throw new Error('Expected , or } in JSON object');
+                    }
+                  } else if (ch === '[') {
+                    idx++;
+                    skipWs();
+                    if (src[idx] === ']') { idx++; return; }
+                    while (true) {
+                      readValue();
+                      skipWs();
+                      if (src[idx] === ',') { idx++; continue; }
+                      if (src[idx] === ']') { idx++; return; }
+                      throw new Error('Expected , or ] in JSON array');
+                    }
+                  } else if (ch === '"') {
+                    readString();
+                  } else {
+                    const rem = src.slice(idx);
+                    const m = rem.match(/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/);
+                    if (!m) throw new Error('Invalid JSON primitive');
+                    idx += m[0].length;
+                  }
+                };
+                readValue();
+                skipWs();
+                if (idx !== len) throw new Error('Trailing characters after JSON value');
+              };
+
               const parseClassificationPayload = (text) => {
                 const trimmed = String(text || '').trim();
                 let parsed;
                 try {
+                  assertNoDuplicateJsonKeys(trimmed);
                   parsed = JSON.parse(trimmed);
                 } catch (parseErr) {
-                  throw new Error('Response is not strict standalone JSON: ' + trimmed);
+                  throw new Error('Response is not strict standalone JSON: ' + parseErr.message + ' (' + trimmed + ')');
                 }
                 if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
                   throw new Error('Classification JSON must be a plain object: ' + trimmed);

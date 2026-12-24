@@ -166,6 +166,33 @@ class _MathResourceHandler(BaseHTTPRequestHandler):
         req_tokens = decoded_reqline.split()
         observed_method = req_tokens[0] if len(req_tokens) >= 1 else '<INVALID>'
         observed_path = req_tokens[1] if len(req_tokens) >= 2 else ''
+
+        # B26-25: Wrap rfile during BaseHTTPRequestHandler.parse_request() to verify that an actual
+        # empty terminator line (\r\n or \n) ended the HTTP headers rather than premature EOF!
+        class _HeaderTerminatorTracker:
+            def __init__(self, inner):
+                self._inner = inner
+                self.saw_blank_terminator = False
+                self.saw_eof_before_blank = False
+                self.saw_unterminated_line = False
+
+            def readline(self, limit=-1):
+                line = self._inner.readline(limit)
+                if not line:
+                    if not self.saw_blank_terminator:
+                        self.saw_eof_before_blank = True
+                elif line in (b'\r\n', b'\n'):
+                    self.saw_blank_terminator = True
+                elif not line.endswith(b'\n'):
+                    self.saw_unterminated_line = True
+                return line
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        orig_rfile = self.rfile
+        header_tracker = _HeaderTerminatorTracker(orig_rfile)
+        self.rfile = header_tracker
         try:
             parsed = self.parse_request()
         except (socket.timeout, TimeoutError):
@@ -186,12 +213,29 @@ class _MathResourceHandler(BaseHTTPRequestHandler):
                 self.server.request_records.append({'method': observed_method, 'path': observed_path, 'incomplete': True})
             self.server.mark_incomplete(f'Unexpected error parsing HTTP request {observed_method} {observed_path}: {exc}')
             return
+        finally:
+            self.rfile = orig_rfile
         if not parsed:
             cmd = str(getattr(self, 'command', None) or observed_method or '<INVALID>')
             pth = str(getattr(self, 'path', None) or observed_path or '')
             with self.server.requests_lock:
                 self.server.request_records.append({'method': cmd, 'path': pth, 'incomplete': True})
             self.server.mark_incomplete(f'Invalid HTTP request ({cmd} {pth})')
+            return
+        if (
+            getattr(self, 'request_version', '') != 'HTTP/0.9'
+            and (
+                not header_tracker.saw_blank_terminator
+                or header_tracker.saw_eof_before_blank
+                or header_tracker.saw_unterminated_line
+            )
+        ):
+            self.close_connection = True
+            cmd = str(getattr(self, 'command', None) or observed_method or '<INVALID>')
+            pth = str(getattr(self, 'path', None) or observed_path or '')
+            with self.server.requests_lock:
+                self.server.request_records.append({'method': cmd, 'path': pth, 'incomplete': True})
+            self.server.mark_incomplete(f'Premature EOF or unterminated HTTP header before blank terminator for {cmd} {pth}')
             return
         with self.server.requests_lock:
             self.server.request_records.append({'method': str(self.command or ''), 'path': str(self.path or '')})
@@ -371,6 +415,12 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
                     else 'probe leader exited while surviving descendants remained unresolved'
                 )
                 return 125, stdout or '', (stderr or '') + f'\n{note}\n'
+        # B26-29: Normalize negative Python signal return codes to `128 + signal` so the outer
+        # runner and stage supervisor classify child signals as `interrupted`!
+        if rc is None:
+            rc = 1
+        elif rc < 0:
+            rc = 128 + (-rc)
         return rc, stdout or '', stderr or ''
     except _ProbeInterrupted as exc:
         in_teardown = True
@@ -393,13 +443,29 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
                 pass
 
 
-EXPECTED_MATH_CASE_IDS = frozenset({'mglyph', 'svg-image', 'html-image'})
+EXPECTED_MATH_CASE_BODIES = {
+    'mglyph': '<mglyph src="issue64-forbidden-math-glyph.svg" width="10px" height="10px"/>',
+    'svg-image': '<mtext><svg xmlns="http://www.w3.org/2000/svg"><image href="issue64-forbidden-math-glyph.svg" width="10" height="10"/></svg></mtext>',
+    'html-image': '<mtext><img src="issue64-forbidden-math-glyph.svg" alt="glyph"/></mtext>',
+}
+EXPECTED_MATH_CASE_IDS = frozenset(EXPECTED_MATH_CASE_BODIES.keys())
 
 
-def validate_probe_outputs(control_raw: str, math_raw: str) -> tuple[dict, dict]:
-    """B24-32 & B25-47: Strictly validate BOTH control-result.json and math-result.json payloads,
-    requiring the exact 3 distinct MathML case IDs (`mglyph`, `svg-image`, `html-image`) with zero
-    duplicates or unknown IDs plus all invariant flags!"""
+def expected_math_case_source(case_id: str, resource_url: str) -> str:
+    body = EXPECTED_MATH_CASE_BODIES[case_id].replace('issue64-forbidden-math-glyph.svg', resource_url)
+    return f'<math xmlns="http://www.w3.org/1998/Math/MathML">{body}</math>'
+
+
+def validate_probe_outputs(
+    control_raw: str,
+    math_raw: str,
+    *,
+    resource_url: str | None = None,
+) -> tuple[dict, dict]:
+    """B24-32, B25-47, B26-26: Strictly validate BOTH control-result.json and math-result.json
+    payloads, requiring the exact 3 distinct MathML case IDs (`mglyph`, `svg-image`, `html-image`),
+    all invariant flags, AND exact per-case preserved MathML source verification when `resource_url`
+    (or `observedSource`) is present!"""
     try:
         control_obj = json.loads(control_raw)
     except Exception as exc:
@@ -436,6 +502,14 @@ def validate_probe_outputs(control_raw: str, math_raw: str) -> tuple[dict, dict]
             if case.get(flag) is not True:
                 raise ValueError(
                     f'Math resource probe cases[{idx}] ({cid}) failed invariant {flag}=true (got {case.get(flag)!r})'
+                )
+        if resource_url is not None:
+            expected_src = expected_math_case_source(cid, resource_url)
+            obs_src = case.get('observedSource')
+            if not isinstance(obs_src, str) or obs_src.strip() != expected_src:
+                raise ValueError(
+                    f'Math resource probe cases[{idx}] ({cid}) observedSource mismatch: '
+                    f'expected {expected_src!r}, got {obs_src!r}'
                 )
     if seen_ids != EXPECTED_MATH_CASE_IDS:
         raise ValueError(
@@ -515,6 +589,7 @@ def main(argv: list[str]) -> int:
             _, validated_math = validate_probe_outputs(
                 (out / 'control-result.json').read_text(encoding='utf-8'),
                 (out / 'math-result.json').read_text(encoding='utf-8'),
+                resource_url=origin + '/issue64-forbidden-math-glyph.svg',
             )
         except ValueError as val_exc:
             ok = False

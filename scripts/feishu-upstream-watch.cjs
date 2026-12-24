@@ -263,16 +263,79 @@ function assertCursorTransitionMonotonic(state, transition, context = 'pending t
   }
 }
 
-function resolvePendingIfRequested(state, issue, comments, save, resolvePending, legacyCursor = '') {
-  if (!state.pending) return 'none';
+function computePendingTransitionId(pending) {
+  if (typeof pending === 'string') {
+    return crypto.createHash('sha256').update(`legacy:${pending}`, 'utf8').digest('hex').slice(0, 24);
+  }
+  if (!pending || typeof pending !== 'object') return '';
+  const canonical = {
+    eventKind: typeof pending.eventKind === 'string' ? pending.eventKind : '',
+    action: typeof pending.action === 'string' ? pending.action : '',
+    url: typeof pending.url === 'string' ? pending.url : '',
+    text: typeof pending.text === 'string' ? pending.text : '',
+    nextState: pending.nextState ?? null,
+  };
+  return crypto.createHash('sha256').update(JSON.stringify(canonical), 'utf8').digest('hex').slice(0, 24);
+}
+
+function resolvePendingIfRequested(
+  state,
+  issue,
+  comments,
+  save,
+  resolvePending,
+  legacyCursor = '',
+  { expectedPendingGeneration = '', expectedPendingId = '' } = {}
+) {
   const action = String(resolvePending || '').trim().toLowerCase();
+  const hasAction = Boolean(action && action !== 'none');
+  const currentGen = Number.isInteger(state.generation) ? state.generation : 0;
+
+  if (!state.pending) {
+    if (hasAction) {
+      // B26-20: Replaying a manual resolution decision when no pending record exists (e.g. an
+      // already-cleared earlier generation) must fail visibly without modifying any state field!
+      throw new Error(
+        `No pending delivery to resolve for resolve_pending=${action} ` +
+        `(current generation=${currentGen}, requested pending_generation=${String(expectedPendingGeneration || '<unset>')}, ` +
+        `pending_id=${String(expectedPendingId || '<unset>')}); refusing state change.`
+      );
+    }
+    return 'none';
+  }
   const isStructured = typeof state.pending === 'object' && typeof state.pending.text === 'string' && state.pending.text.length > 0;
   const canonicalTransition = parseCanonicalCursorTransition(state.pending);
   const hasNextState = canonicalTransition !== null;
   const hasRawNextState = typeof state.pending === 'object' && state.pending !== null && state.pending.nextState !== undefined;
   const target = typeof state.pending === 'string' ? state.pending : (state.pending?.url || 'unknown');
-  if (!action || action === 'none') {
-    throw new Error(`Delivery pending manual verification: ${target}`);
+  const actualPendingId = (typeof state.pending === 'object' && typeof state.pending.pendingId === 'string' && state.pending.pendingId.trim())
+    ? state.pending.pendingId.trim()
+    : computePendingTransitionId(state.pending);
+  if (!hasAction) {
+    throw new Error(
+      `Delivery pending manual verification: ${target} ` +
+      `(pending_generation=${currentGen}, pending_id=${actualPendingId})`
+    );
+  }
+  // B26-20: Require BOTH the exact expected pending_generation AND the stable pending_id for EVERY
+  // manual resolve_pending action BEFORE mutating any state field, so replaying an older dispatch
+  // (e.g. acknowledging notification A) can NEVER consume or skip a newer pending notification B!
+  const expGenRaw = String(expectedPendingGeneration ?? '').trim();
+  const expIdRaw = String(expectedPendingId ?? '').trim();
+  if (!/^(?:0|[1-9]\d*)$/.test(expGenRaw) || !expIdRaw) {
+    throw new Error(
+      `Manual resolve_pending=${action} requires both pending_generation and pending_id ` +
+      `(current pending_generation=${currentGen}, pending_id=${actualPendingId}); refusing to modify state.`
+    );
+  }
+  const expGen = Number(expGenRaw);
+  if (expGen !== currentGen || expIdRaw !== actualPendingId) {
+    throw new Error(
+      `Pending target mismatch for resolve_pending=${action}: ` +
+      `requested (generation=${expGen}, pending_id=${expIdRaw}) does not match active pending ` +
+      `(generation=${currentGen}, pending_id=${actualPendingId}, url=${target}); ` +
+      `leaving active pending notification untouched.`
+    );
   }
   if (action === 'delivered') {
     if (hasNextState) {
@@ -727,7 +790,11 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     comments,
     save,
     options.resolvePending,
-    options.legacyCursor
+    options.legacyCursor,
+    {
+      expectedPendingGeneration: options.expectedPendingGeneration,
+      expectedPendingId: options.expectedPendingId,
+    }
   );
 
   if (pendingAction === 'replay') {
@@ -794,8 +861,9 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       issueTitle: issue.title,
       nextState: { metadata: currentMeta },
     };
+    state.pending.pendingId = computePendingTransitionId(state.pending);
     save();
-    return { status: 'pending-prepared', hasPending: true, url: issue.html_url, generation: state.generation };
+    return { status: 'pending-prepared', hasPending: true, url: issue.html_url, generation: state.generation, pendingId: state.pending.pendingId };
   }
 
   if (!isPlainObject(state.comments)) state.comments = {};
@@ -862,8 +930,9 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       issueTitle: issue.title,
       nextState: { commentId: cid, updatedAt: c.updated_at, contentSha256: curDigest },
     };
+    state.pending.pendingId = computePendingTransitionId(state.pending);
     save();
-    return { status: 'pending-prepared', hasPending: true, url: c.html_url, generation: state.generation };
+    return { status: 'pending-prepared', hasPending: true, url: c.html_url, generation: state.generation, pendingId: state.pending.pendingId };
   }
 
   const afterInconsistentJson = JSON.stringify(isPlainObject(state.inconsistentObservations) ? state.inconsistentObservations : null);
@@ -1063,15 +1132,17 @@ async function runPrepare({ github, context, core, stateStore = null, sendImpl =
     || context.payload?.inputs?.reconcile_v1_migration === true
     || process.env.UPSTREAM_RECONCILE_V1_MIGRATION === 'true';
   const resolvePending = String(context.payload?.inputs?.resolve_pending || process.env.UPSTREAM_RESOLVE_PENDING || 'none').trim();
+  const pendingGeneration = String(context.payload?.inputs?.pending_generation ?? process.env.UPSTREAM_PENDING_GENERATION ?? '').trim();
+  const pendingId = String(context.payload?.inputs?.pending_id ?? process.env.UPSTREAM_PENDING_ID ?? '').trim();
   const legacyCursor = String(context.payload?.inputs?.legacy_cursor || process.env.UPSTREAM_LEGACY_CURSOR || '').trim();
 
   // B16-11: Isolate test_connection into a pure test-only mode BEFORE touching state, cursor, or
   // real deliveries; reject conflicting reconciliation inputs before sending anything!
   if (testConnection) {
-    if (allowBaselineInit || reconcileV1Migration || resolvePending.toLowerCase() !== 'none' || legacyCursor.length > 0) {
+    if (allowBaselineInit || reconcileV1Migration || resolvePending.toLowerCase() !== 'none' || pendingGeneration.length > 0 || pendingId.length > 0 || legacyCursor.length > 0) {
       throw new Error(
         'Refusing to combine test_connection=true with state reconciliation options ' +
-        '(initialize_baseline, reconcile_v1_migration, resolve_pending, or legacy_cursor); ' +
+        '(initialize_baseline, reconcile_v1_migration, resolve_pending, pending_generation, pending_id, or legacy_cursor); ' +
         'run test_connection alone to isolate the connection check.'
       );
     }
@@ -1109,6 +1180,8 @@ async function runPrepare({ github, context, core, stateStore = null, sendImpl =
     allowBaselineInit,
     reconcileV1Migration,
     resolvePending,
+    expectedPendingGeneration: pendingGeneration,
+    expectedPendingId: pendingId,
     legacyCursor,
     restoredFromV1,
     authoritativeGeneration,
@@ -1143,6 +1216,7 @@ async function run(ctx) {
 module.exports = {
   prepareNextDelivery,
   deliverPending,
+  computePendingTransitionId,
   verifyRemoteCheckpoint,
   verifyAuthoritativeGenerationUpload,
   queryAuthoritativeMaxGeneration,

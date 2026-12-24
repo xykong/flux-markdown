@@ -275,10 +275,10 @@ start_supervised_child() {
         my ($stop_file, $max_life, $out_file, $err_file, $ps_bin, @cmd) = @ARGV;
         $max_life = 20 unless defined $max_life && $max_life =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $max_life > 0;
         my $orig_ppid = getppid();
-        my $stop_req = 0;
-        $SIG{TERM} = sub { $stop_req = 1; };
-        $SIG{INT}  = sub { $stop_req = 1; };
-        $SIG{HUP}  = sub { $stop_req = 1; };
+        my $stop_sig = 0;
+        $SIG{HUP}  = sub { $stop_sig ||= 1; };
+        $SIG{INT}  = sub { $stop_sig ||= 2; };
+        $SIG{TERM} = sub { $stop_sig ||= 15; };
         my $group_alive = sub {
             my ($pg) = @_;
             $! = 0;
@@ -309,7 +309,7 @@ start_supervised_child() {
         my $quiesced_file = $stop_file . ".quiesced";
         my $wlstart = "";
         my $probe_rem = $dl - clock_gettime(CLOCK_MONOTONIC);
-        if ($probe_rem > 0 && !$stop_req && !-e $stop_file && getppid() == $orig_ppid) {
+        if ($probe_rem > 0 && !$stop_sig && !-e $stop_file && getppid() == $orig_ppid) {
             my $probe_budget = $probe_rem < 0.4 ? $probe_rem : 0.4;
             if (pipe(my $pr, my $pw)) {
                 my $pp = fork();
@@ -324,7 +324,7 @@ start_supervised_child() {
                     my $fl = fcntl($pr, F_GETFL, 0); fcntl($pr, F_SETFL, $fl | O_NONBLOCK) if defined $fl;
                     my $pdl = clock_gettime(CLOCK_MONOTONIC) + $probe_budget;
                     my ($preaped, $peof, $pout, $pst) = (0, 0, "", 1 << 8);
-                    while ((!$preaped || !$peof) && clock_gettime(CLOCK_MONOTONIC) < $pdl && !$stop_req && !-e $stop_file) {
+                    while ((!$preaped || !$peof) && clock_gettime(CLOCK_MONOTONIC) < $pdl && !$stop_sig && !-e $stop_file) {
                         if (!$peof) {
                             my $rin = ""; vec($rin, fileno($pr), 1) = 1;
                             if (select($rin, undef, undef, 0.02) > 0) {
@@ -379,8 +379,16 @@ start_supervised_child() {
             }
             exit 125;
         };
-        if ($stop_req || -e $stop_file || getppid() != $orig_ppid) {
-            $abort_pre_gate->(-e $stop_file ? 0 : 143);
+        # B26-21: Always resolve a latched interruption signal BEFORE an ordinary stop file,
+        # preserving exact 128 + first signal (129 HUP / 130 INT / 143 TERM) and 125 for unresolved cleanup!
+        if ($stop_sig) {
+            $abort_pre_gate->(128 + $stop_sig);
+        }
+        if (-e $stop_file) {
+            $abort_pre_gate->(0);
+        }
+        if (getppid() != $orig_ppid) {
+            $abort_pre_gate->(143);
         }
         if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
             $abort_pre_gate->(124);
@@ -390,14 +398,15 @@ start_supervised_child() {
         if (!defined($nw) || $nw != 1) {
             $abort_pre_gate->(125);
         }
-        my ($reaped, $st, $stopped_clean, $timed_out) = (0, 0, 0, 0);
+        my ($reaped, $st, $stopped_clean, $timed_out, $stop_trigger) = (0, 0, 0, 0, "");
         while (!$reaped) {
             my $wp = waitpid($cpid, WNOHANG);
             if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
             if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
-            if (-e $stop_file) { $stopped_clean = 1; last; }
-            if ($stop_req || getppid() != $orig_ppid) { last; }
-            if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $timed_out = 1; last; }
+            if ($stop_sig) { $stop_trigger = "signal"; last; }
+            if (-e $stop_file) { $stopped_clean = 1; $stop_trigger = "stop-file"; last; }
+            if (getppid() != $orig_ppid) { $stop_trigger = "parent-lost"; last; }
+            if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $timed_out = 1; $stop_trigger = "timeout"; last; }
             sleep 0.02;
         }
         if (!$reaped) {
@@ -426,12 +435,13 @@ start_supervised_child() {
                     sleep 0.02;
                 }
             }
+            exit 125 if !$reaped || kill(0, -$cpid);
+            $write_quiesced->();
+            exit(128 + $stop_sig) if $stop_sig;
             if ($stopped_clean) {
                 # B10-20 & B21-21: Require confirmed reaping + group quiescence, propagate nonzero
                 # exit codes, and accept ONLY expected shutdown signals actually sent (SIGTERM/SIGKILL),
                 # propagating unexpected crash signals such as SIGABRT (6) or SIGSEGV (11)!
-                exit 125 if !$reaped || kill(0, -$cpid);
-                $write_quiesced->();
                 my $sig = $st & 127;
                 if ($sig == 0) {
                     exit($st >> 8);
@@ -441,8 +451,6 @@ start_supervised_child() {
                 }
                 exit(128 + $sig);
             }
-            exit 125 if !$reaped || kill(0, -$cpid);
-            $write_quiesced->();
             exit($timed_out ? 124 : 143);
         }
         if (kill(0, -$cpid)) {
@@ -605,7 +613,7 @@ if ! kill -0 "$LOG_PID" 2>/dev/null; then
     LOG_PID=""
     LOG_LSTART=""
     echo "❌ Log stream exited prematurely (rc=$LOG_RC): $(cat "$LOG_ERR" 2>/dev/null || true)" >&2
-    exit 1
+    exit "${LOG_RC:-1}"
 fi
 
 echo "Triggering QuickLook for probe copy $PROBE_FILE (expected readLimit=$EXPECTED_READ_LIMIT)..."
@@ -631,37 +639,36 @@ if kill -0 "$QL_PID" 2>/dev/null; then
     fi
     if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
         # B13-33: Keep QL_PID/QL_LSTART intact so EXIT trap can revalidate once more if ps recovers!
-        cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || true
+        cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || UNRESOLVED_CLEANUP=1
         echo "❌ qlmanage did not terminate within cleanup deadline; aborting without blocking." >&2
-        exit 1
+        exit "$([ "$UNRESOLVED_CLEANUP" -ne 0 ] && echo 125 || echo 124)"
     fi
     QL_RC="$WAIT_EXIT_CODE"
-    # B22-47: NEVER map forced supervisor death (143/137) to 0 without a verified worker shutdown
-    # receipt! If the supervisor died without confirming worker group quiescence, clean up the
-    # recorded worker group and fail verification explicitly.
+    # B22-47 & B26-21: NEVER map forced supervisor death (143/137) to 0 without a verified worker shutdown
+    # receipt! Preserve distinct supervisor exit codes (124/125/>128) when failing verification.
     if [ ! -f "${QL_STOP_FILE}.quiesced" ] || [ "$QL_FORCED_SUPERVISOR_KILL" -eq 1 ]; then
-        cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || true
+        cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || UNRESOLVED_CLEANUP=1
         echo "❌ qlmanage supervisor terminated without verified worker shutdown receipt (rc=$QL_RC, unresolved cleanup); refusing verification." >&2
         QL_PID=""
         QL_LSTART=""
-        exit 1
+        exit "$([ "$UNRESOLVED_CLEANUP" -ne 0 ] && echo 125 || { [ "${QL_RC:-0}" -ne 0 ] && echo "$QL_RC" || echo 125; })"
     fi
 else
     wait_bounded "$QL_PID" 15 || true
     QL_RC="$WAIT_EXIT_CODE"
     if [ ! -f "${QL_STOP_FILE}.quiesced" ]; then
-        cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || true
+        cleanup_recorded_worker_group "${QL_STOP_FILE}.worker" || UNRESOLVED_CLEANUP=1
         echo "❌ qlmanage supervisor exited without verified worker shutdown receipt (rc=$QL_RC, unresolved cleanup); refusing verification." >&2
         QL_PID=""
         QL_LSTART=""
-        exit 1
+        exit "$([ "$UNRESOLVED_CLEANUP" -ne 0 ] && echo 125 || { [ "${QL_RC:-0}" -ne 0 ] && echo "$QL_RC" || echo 125; })"
     fi
 fi
 QL_PID=""
 QL_LSTART=""
 if [ "$QL_RC" -ne 0 ]; then
     echo "❌ qlmanage failed (rc=$QL_RC): $(cat "$QL_ERR" 2>/dev/null || true)" >&2
-    exit 1
+    exit "$QL_RC"
 fi
 
 echo "Waiting for log stream to finish..."
@@ -672,21 +679,23 @@ if [ "$WAIT_TIMED_OUT" -eq 1 ]; then
     if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
         LOG_PID=""
         LOG_LSTART=""
+    else
+        UNRESOLVED_CLEANUP=1
     fi
     # B13-33: Retain LOG_PID/LOG_LSTART when still alive so EXIT trap can revalidate once more!
     echo "❌ Log stream did not exit within bounded deadline: $(cat "$LOG_ERR" 2>/dev/null || true)" >&2
-    exit 1
+    exit "$([ "$UNRESOLVED_CLEANUP" -ne 0 ] && echo 125 || echo 124)"
 fi
 LOG_RC="$WAIT_EXIT_CODE"
 LOG_PID=""
 LOG_LSTART=""
 if [ ! -f "${LOG_STOP_FILE}.quiesced" ]; then
     echo "❌ Log stream supervisor terminated without verified worker shutdown receipt (rc=$LOG_RC, unresolved cleanup)." >&2
-    exit 1
+    exit "$([ "${LOG_RC:-0}" -ne 0 ] && echo "$LOG_RC" || echo 125)"
 fi
 if [ "$LOG_RC" -ne 0 ]; then
     echo "❌ Log capture failed (rc=$LOG_RC): $(cat "$LOG_ERR" 2>/dev/null || true)" >&2
-    exit 1
+    exit "$LOG_RC"
 fi
 
 echo "--- LOG OUTPUT ---"

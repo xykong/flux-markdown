@@ -68,9 +68,25 @@ cleanup() {
             cur_stage_uid=$(/usr/bin/stat -f '%u' "$TMP_DMG_STAGE_DIR" 2>/dev/null || true)
             if [ "$cur_stage_id" = "$TMP_DMG_STAGE_DIR_ID" ] && [ "$cur_stage_uid" = "$(id -u)" ]; then
                 if [ -n "${TMP_DMG:-}" ] && [ -f "$TMP_DMG" ]; then
-                    rm -f "$TMP_DMG"
+                    # B26-02: Only remove TMP_DMG if its (dev:ino) still matches our staged snapshot
+                    # (or before snapshot capture), never deleting a foreign/unverified object!
+                    local ok_rm_tmp=true
+                    if [ -n "${STAGED_DMG_SNAPSHOT:-}" ]; then
+                        local cur_dmg_id="" exp_dmg_id=""
+                        cur_dmg_id=$(/usr/bin/stat -f '%d:%i' "$TMP_DMG" 2>/dev/null || true)
+                        exp_dmg_id=$(python3 -c 'import json, sys; d=json.loads(sys.argv[1]); print(f"{d[\"dev\"]}:{d[\"ino\"]}")' "$STAGED_DMG_SNAPSHOT" 2>/dev/null || true)
+                        if [ -n "$exp_dmg_id" ] && [ "$cur_dmg_id" != "$exp_dmg_id" ]; then
+                            ok_rm_tmp=false
+                            echo "⚠️  Refusing to delete staged DMG $TMP_DMG: identity ($cur_dmg_id) no longer matches owned stage ($exp_dmg_id)." >&2
+                        fi
+                    fi
+                    if [ "$ok_rm_tmp" = true ]; then
+                        rm -f "$TMP_DMG"
+                        rmdir "$TMP_DMG_STAGE_DIR" 2>/dev/null || true
+                    fi
+                else
+                    rmdir "$TMP_DMG_STAGE_DIR" 2>/dev/null || true
                 fi
-                rm -rf "$TMP_DMG_STAGE_DIR"
             else
                 echo "⚠️  Refusing to delete staging directory $TMP_DMG_STAGE_DIR: identity or ownership changed." >&2
             fi
@@ -134,7 +150,7 @@ else
 fi
 if [ -n "$EXPECTED_VERSION" ] && { [ "$HOLDING_LOCK" != "1" ] || [ -n "${FLUX_DMG_DIGEST_OUT:-}" ]; }; then
     python3 - "$DMG_OUTPUT" "$EXPECTED_VERSION" "${FLUX_DMG_DIGEST_OUT:-}" "$HOLDING_LOCK" <<'PY_FROZEN_DMG'
-import hashlib, json, os, sys
+import hashlib, json, os, re, sys
 from pathlib import Path
 
 repo_root = Path.cwd().resolve()
@@ -160,6 +176,8 @@ def canonical_path(raw: str) -> Path:
 def same_target(p1: Path, p2: Path) -> bool:
     if p1 == p2:
         return True
+    if p1.parent == p2.parent and p1.name.casefold() == p2.name.casefold():
+        return True
     try:
         if p1.exists() and p2.exists():
             s1, s2 = os.stat(p1), os.stat(p2)
@@ -169,11 +187,51 @@ def same_target(p1: Path, p2: Path) -> bool:
     return False
 
 
+def is_recognized_dmg_digest_receipt(path: Path) -> bool:
+    raw = path.read_text(encoding="utf-8", errors="replace").strip()
+    if not raw:
+        return True
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    if set(obj.keys()) != {"dmg_path", "sha256", "size"}:
+        return False
+    return (
+        isinstance(obj.get("dmg_path"), str)
+        and bool(obj["dmg_path"].strip())
+        and isinstance(obj.get("sha256"), str)
+        and bool(re.fullmatch(r"[0-9a-f]{64}", obj["sha256"]))
+        and isinstance(obj.get("size"), int)
+        and not isinstance(obj.get("size"), bool)
+        and obj["size"] >= 0
+    )
+
+
 dmg_target_canon = canonical_path(sys.argv[1])
 version = sys.argv[2]
 digest_raw = sys.argv[3].strip() if len(sys.argv) > 3 else ""
 holding_lock = (len(sys.argv) > 4 and sys.argv[4] == "1")
 digest_target_canon = canonical_path(digest_raw) if digest_raw else None
+
+# B26-11: Validate FLUX_DMG_DIGEST_OUT BEFORE staging even when build/artifacts does not yet exist!
+if digest_target_canon is not None:
+    if os.path.islink(digest_target_canon) or (digest_target_canon.exists() and digest_target_canon.is_dir()):
+        sys.exit(f"❌ Invalid FLUX_DMG_DIGEST_OUT destination (symlink or directory): {digest_raw}")
+    if same_target(digest_target_canon, dmg_target_canon):
+        sys.exit(f"❌ FLUX_DMG_DIGEST_OUT ({digest_raw}) collides with DMG output path ({sys.argv[1]}).")
+    pub_intent_canon = dmg_target_canon.parent / f".{dmg_target_canon.name}.pub-intent.json"
+    if same_target(digest_target_canon, pub_intent_canon):
+        sys.exit(
+            f"❌ Refusing to write FLUX_DMG_DIGEST_OUT to DMG publication intent path {pub_intent_canon}."
+        )
+    if digest_target_canon.is_file() and not is_recognized_dmg_digest_receipt(digest_target_canon):
+        sys.exit(
+            f"❌ Refusing to overwrite unrecognized file at FLUX_DMG_DIGEST_OUT ({digest_target_canon}); "
+            "destination must be absent, empty, or an existing DMG digest receipt."
+        )
 
 art_dir = repo_root / "build/artifacts"
 if not art_dir.is_dir():
@@ -184,14 +242,17 @@ latest = art_dir / "release-manifest.json"
 if latest.is_file():
     candidates.append(latest)
 
-# B25-02: Protect release evidence files (manifests, checkpoints, prep records, status files)
-# from ever being overwritten by FLUX_DMG_DIGEST_OUT!
+# B25-02 & B26-11: Protect ALL release evidence files (including prep-intent-v*.json, manifests,
+# checkpoints, prep records, status files, and Homebrew receipts) from FLUX_DMG_DIGEST_OUT!
 if digest_target_canon is not None:
     reserved_evidence = list(candidates)
     reserved_evidence.extend(sorted(art_dir.glob("publication-checkpoint-v*.json")))
     reserved_evidence.extend(sorted(art_dir.glob("prep-v*.json")))
+    reserved_evidence.extend(sorted(art_dir.glob("prep-intent-v*.json")))
     reserved_evidence.extend(sorted(art_dir.glob("publication-status*.txt")))
-    reserved_evidence.extend(sorted(art_dir.glob("homebrew-verified-v*.json")))
+    reserved_evidence.extend(sorted(art_dir.glob("homebrew-verified*.json")))
+    reserved_evidence.append(art_dir / f"prep-intent-v{version}.json")
+    reserved_evidence.append(art_dir / f"prep-v{version}.json")
     for ev in reserved_evidence:
         if same_target(digest_target_canon, canonical_path(str(ev))):
             sys.exit(
@@ -418,15 +479,17 @@ fi
 VERIFY_MOUNT=""
 VERIFY_DEV=""
 
-# B12-35, B13-18, B23-01, B24-10, B24-11, B25-01, B25-02, B25-08:
+# B12-35, B13-18, B23-01, B24-10, B24-11, B25-01, B25-02, B25-08, B26-02, B26-09, B26-10, B26-11:
 # Verify staged file identity & SHA-256 right before placement, re-verify FLUX_DMG_DIGEST_OUT
-# is not bound by any frozen release manifest, journal intended pair before mutation, rollback
-# first-time placement (verified inode only) on receipt failure, and NEVER delete prev_backup
-# when rollback restoration fails!
+# against ALL frozen artifacts, prep-intent-v*.json, .pub-intent.json, and non-receipt files,
+# reconcile any existing pub-intent before reusing it, persist planned backup + identities BEFORE
+# displacing any prior DMG, isolate live occupants into a preserved quarantine on rollback (never
+# moving a foreign replacement into `src` where exit cleanup deletes it!), and separate receipt
+# commit from post-commit intent cleanup!
 DMG_DIGEST_OUT="${FLUX_DMG_DIGEST_OUT:-}"
 python3 - "$TMP_DMG" "$DMG_OUTPUT" "$STAGED_DMG_SNAPSHOT" "$DMG_DIGEST_OUT" <<'PY_PUB_DMG'
 from __future__ import annotations
-import hashlib, json, os, stat, sys, tempfile
+import ctypes, hashlib, json, os, re, stat, sys, tempfile
 from pathlib import Path
 src, dst, snap_raw, digest_out = sys.argv[1:5]
 expected = json.loads(snap_raw)
@@ -452,12 +515,61 @@ if (
 if os.path.isdir(dst) and not os.path.islink(dst):
     sys.exit(f"❌ Refusing to publish DMG onto directory destination: {dst}")
 
+_libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+_libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+_libc.renameatx_np.restype = ctypes.c_int
+
+def _rename_swap(a: str, b: str) -> bool:
+    return _libc.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), 0x00000002) == 0
+
+def _rename_excl(a: str, b: str) -> bool:
+    return _libc.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), 0x00000004) == 0
+
+def _file_sha256(p: Path) -> str:
+    hh = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for ch in iter(lambda: fh.read(1024 * 1024), b""):
+            hh.update(ch)
+    return hh.hexdigest()
+
+def _parse_dmg_digest_receipt(p: Path) -> dict | None:
+    try:
+        raw = p.read_text(encoding="utf-8", errors="strict").strip()
+    except OSError:
+        return None
+    if not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or set(obj.keys()) != {"dmg_path", "sha256", "size"}:
+        return None
+    if (
+        not isinstance(obj.get("dmg_path"), str)
+        or not obj["dmg_path"].strip()
+        or not isinstance(obj.get("sha256"), str)
+        or not re.fullmatch(r"[0-9a-f]{64}", obj["sha256"])
+        or not isinstance(obj.get("size"), int)
+        or isinstance(obj.get("size"), bool)
+        or obj["size"] < 0
+    ):
+        return None
+    return obj
+
 repo_root = Path.cwd().resolve()
 
 def _canon_for_collision(p: Path) -> str:
     parent_real = os.path.realpath(str(p.parent if str(p.parent) else "."))
     cand = os.path.join(parent_real, p.name)
     return os.path.realpath(cand) if os.path.lexists(cand) else os.path.normpath(cand)
+
+def _collides(p1: Path, p2: Path) -> bool:
+    c1, c2 = _canon_for_collision(p1), _canon_for_collision(p2)
+    return c1 == c2 or (
+        os.path.dirname(c1) == os.path.dirname(c2)
+        and os.path.basename(c1).casefold() == os.path.basename(c2).casefold()
+    )
 
 def _canonical_path(raw: str) -> Path:
     p = Path(raw)
@@ -476,6 +588,8 @@ def _canonical_path(raw: str) -> Path:
 def _same_target(p1: Path, p2: Path) -> bool:
     if p1 == p2:
         return True
+    if p1.parent == p2.parent and p1.name.casefold() == p2.name.casefold():
+        return True
     try:
         if p1.exists() and p2.exists():
             s1, s2 = os.stat(p1), os.stat(p2)
@@ -485,21 +599,28 @@ def _same_target(p1: Path, p2: Path) -> bool:
     return False
 
 dst_p = Path(dst)
+pub_intent_candidate = dst_p.parent / f".{dst_p.name}.pub-intent.json"
 dp: Path | None = None
 dtmp: str | None = None
+dp_orig_snap: tuple[int, int, bytes] | None = None
 if digest_out:
     dp = Path(digest_out)
     if dp.is_symlink() or (dp.exists() and dp.is_dir()):
         sys.exit(f"❌ Invalid FLUX_DMG_DIGEST_OUT destination (symlink or directory): {digest_out}")
-    c_dst = _canon_for_collision(dst_p)
-    c_dp = _canon_for_collision(dp)
-    same_parent_case = (
-        os.path.dirname(c_dst) == os.path.dirname(c_dp)
-        and os.path.basename(c_dst).casefold() == os.path.basename(c_dp).casefold()
-    )
-    if c_dst == c_dp or same_parent_case:
+    if _collides(dst_p, dp):
         sys.exit(f"❌ FLUX_DMG_DIGEST_OUT ({digest_out}) collides with DMG output path ({dst})")
-    # B25-02: Re-verify FLUX_DMG_DIGEST_OUT against frozen manifests & evidence immediately before placement!
+    if _collides(pub_intent_candidate, dp):
+        sys.exit(f"❌ FLUX_DMG_DIGEST_OUT ({digest_out}) aliases DMG publication intent path ({pub_intent_candidate})")
+    if dp.is_file():
+        if _parse_dmg_digest_receipt(dp) is None:
+            sys.exit(
+                f"❌ Refusing to overwrite unrecognized regular file at FLUX_DMG_DIGEST_OUT ({digest_out}); "
+                "destination must be absent, empty, or an existing DMG digest receipt."
+            )
+        st_dp = os.lstat(dp)
+        dp_orig_snap = (st_dp.st_dev, st_dp.st_ino, dp.read_bytes())
+    # B25-02 & B26-11: Re-verify FLUX_DMG_DIGEST_OUT against ALL frozen manifests & evidence
+    # (including prep-intent-v*.json, publication-status*.txt, homebrew-verified*.json) right before placement!
     art_dir = repo_root / "build/artifacts"
     if art_dir.is_dir():
         dp_canon = _canonical_path(digest_out)
@@ -507,7 +628,15 @@ if digest_out:
         latest_mf = art_dir / "release-manifest.json"
         if latest_mf.is_file():
             mfs.append(latest_mf)
-        for ev in mfs + sorted(art_dir.glob("publication-checkpoint-v*.json")) + sorted(art_dir.glob("prep-v*.json")) + sorted(art_dir.glob("homebrew-verified-v*.json")):
+        reserved_ev = (
+            mfs
+            + sorted(art_dir.glob("publication-checkpoint-v*.json"))
+            + sorted(art_dir.glob("prep-v*.json"))
+            + sorted(art_dir.glob("prep-intent-v*.json"))
+            + sorted(art_dir.glob("publication-status*.txt"))
+            + sorted(art_dir.glob("homebrew-verified*.json"))
+        )
+        for ev in reserved_ev:
             if _same_target(dp_canon, _canonical_path(str(ev))):
                 sys.exit(f"❌ Refusing to overwrite release evidence file via FLUX_DMG_DIGEST_OUT: {dp_canon}")
         for mf in mfs:
@@ -521,6 +650,123 @@ if digest_out:
                     bpaths.append(_canonical_path(str(mdata["dmg_path"])))
                 if any(_same_target(dp_canon, bp) for bp in bpaths):
                     sys.exit(f"❌ Refusing to overwrite frozen manifest-bound artifact via FLUX_DMG_DIGEST_OUT: {dp_canon} (manifest {mf})")
+
+    # B26-09 & B26-10: Reconcile any pre-existing publication intent BEFORE reusing that pathname!
+    if os.path.islink(pub_intent_candidate) or os.path.isdir(pub_intent_candidate):
+        sys.exit(f"❌ Invalid existing DMG publication intent (symlink or directory): {pub_intent_candidate}")
+    if pub_intent_candidate.is_file():
+        try:
+            old_int = json.loads(pub_intent_candidate.read_text(encoding="utf-8"))
+        except Exception as exc:
+            sys.exit(f"❌ Unreadable prior DMG publication intent {pub_intent_candidate} ({exc}); refusing to overwrite.")
+        if not isinstance(old_int, dict) or not isinstance(old_int.get("sha256"), str):
+            sys.exit(f"❌ Malformed prior DMG publication intent {pub_intent_candidate}; refusing to overwrite.")
+        old_sha = old_int["sha256"]
+        old_size = old_int.get("size")
+        old_prev = old_int.get("prev_backup")
+        old_prev_dev = old_int.get("prev_dev")
+        old_prev_ino = old_int.get("prev_ino")
+        old_stg_dev = old_int.get("staged_dev")
+        old_stg_ino = old_int.get("staged_ino")
+        old_dp_raw = old_int.get("digest_path")
+        old_dp = Path(old_dp_raw) if isinstance(old_dp_raw, str) and old_dp_raw else dp
+
+        def _cleanup_verified_old_prev() -> None:
+            if not isinstance(old_prev, str) or not old_prev or not os.path.lexists(old_prev):
+                return
+            if os.path.islink(old_prev) or os.path.isdir(old_prev):
+                return
+            if old_prev_dev is not None and old_prev_ino is not None:
+                st_op = os.lstat(old_prev)
+                if (st_op.st_dev, st_op.st_ino) != (old_prev_dev, old_prev_ino):
+                    return
+            try:
+                os.unlink(old_prev)
+            except OSError:
+                pass
+
+        # Case 1 (B26-10 cleanup-only retry): Both live DMG and live receipt already match old_int!
+        live_dst_matches_old = (
+            dst_p.is_file()
+            and not dst_p.is_symlink()
+            and dst_p.stat().st_size == old_size
+            and _file_sha256(dst_p) == old_sha
+        )
+        old_rec = _parse_dmg_digest_receipt(old_dp) if old_dp.is_file() and not old_dp.is_symlink() else None
+        live_dp_matches_old = (
+            isinstance(old_rec, dict)
+            and old_rec.get("sha256") == old_sha
+            and old_rec.get("size") == old_size
+        )
+        if live_dst_matches_old and live_dp_matches_old:
+            _cleanup_verified_old_prev()
+            pub_intent_candidate.unlink(missing_ok=True)
+            if old_sha == actual_sha and old_size == expected["size"]:
+                # Exact same image+receipt already committed; cleanup-only retry succeeded!
+                raise SystemExit(0)
+            # Refresh pre-existing receipt snapshot if dp was updated by the reconciled commit.
+            if dp.is_file():
+                st_dp = os.lstat(dp)
+                dp_orig_snap = (st_dp.st_dev, st_dp.st_ino, dp.read_bytes())
+        elif not os.path.lexists(dst_p) and isinstance(old_prev, str) and old_prev and os.path.isfile(old_prev) and not os.path.islink(old_prev):
+            # Case 2 (B26-09 interrupted between backup move and candidate placement): restore verified backup!
+            st_op = os.lstat(old_prev)
+            if old_prev_dev is not None and old_prev_ino is not None and (st_op.st_dev, st_op.st_ino) != (old_prev_dev, old_prev_ino):
+                sys.exit(f"❌ Prior DMG backup {old_prev} identity mismatch during intent recovery; preserving untouched.")
+            if not _rename_excl(old_prev, str(dst_p)):
+                sys.exit(f"❌ Could not restore prior DMG backup {old_prev} to {dst_p} during intent recovery; preserving untouched.")
+            pub_intent_candidate.unlink(missing_ok=True)
+        elif (
+            dst_p.is_file()
+            and not dst_p.is_symlink()
+            and old_prev_dev is not None
+            and old_prev_ino is not None
+            and (os.lstat(dst_p).st_dev, os.lstat(dst_p).st_ino) == (old_prev_dev, old_prev_ino)
+            and (not old_prev or not os.path.lexists(old_prev))
+        ):
+            # Case 3 (interrupted before displacing previous DMG): retire stale planned intent.
+            pub_intent_candidate.unlink(missing_ok=True)
+        elif (
+            dst_p.is_file()
+            and not dst_p.is_symlink()
+            and old_stg_dev is not None
+            and old_stg_ino is not None
+            and (os.lstat(dst_p).st_dev, os.lstat(dst_p).st_ino) == (old_stg_dev, old_stg_ino)
+            and _file_sha256(dst_p) == old_sha
+        ):
+            # Case 4 (interrupted after placing candidate DMG before receipt rename): roll back safely!
+            q_dir = Path(tempfile.mkdtemp(prefix=".dmg-reconcile.", dir=str(dst_p.parent)))
+            q_file = q_dir / dst_p.name
+            if not _rename_excl(str(dst_p), str(q_file)):
+                try:
+                    q_dir.rmdir()
+                except OSError:
+                    pass
+                sys.exit(f"❌ Could not quarantine uncommitted DMG {dst_p} during intent recovery; preserving untouched.")
+            st_q = os.lstat(q_file)
+            if (st_q.st_dev, st_q.st_ino) != (old_stg_dev, old_stg_ino):
+                _rename_excl(str(q_file), str(dst_p))
+                sys.exit(f"❌ Live DMG at {dst_p} changed during intent recovery; preserving untouched.")
+            if isinstance(old_prev, str) and old_prev and os.path.isfile(old_prev) and not os.path.islink(old_prev):
+                st_op = os.lstat(old_prev)
+                if old_prev_dev is not None and old_prev_ino is not None and (st_op.st_dev, st_op.st_ino) != (old_prev_dev, old_prev_ino):
+                    _rename_excl(str(q_file), str(dst_p))
+                    sys.exit(f"❌ Prior DMG backup {old_prev} identity mismatch during intent recovery; preserving untouched.")
+                if not _rename_excl(old_prev, str(dst_p)):
+                    _rename_excl(str(q_file), str(dst_p))
+                    sys.exit(f"❌ Could not restore prior DMG backup {old_prev} to {dst_p}; preserving untouched.")
+            try:
+                q_file.unlink(missing_ok=True)
+                q_dir.rmdir()
+            except OSError:
+                pass
+            pub_intent_candidate.unlink(missing_ok=True)
+        else:
+            sys.exit(
+                f"❌ Unresolved ambiguous DMG publication intent exists at {pub_intent_candidate}; "
+                "resolve manually before overwriting."
+            )
+
     # B24-11: Stage and fsync the digest receipt BEFORE touching the existing DMG at dst!
     dp.parent.mkdir(parents=True, exist_ok=True)
     dfd, dtmp = tempfile.mkstemp(prefix=".dmg-sha.", suffix=".tmp", dir=str(dp.parent))
@@ -537,10 +783,13 @@ if digest_out:
             pass
         raise
 
-# Preserve any pre-existing DMG in a sibling backup slot until BOTH DMG and receipt are placed!
+# B26-09: Plan the backup pathname and record recovery metadata in pub-intent BEFORE moving any
+# pre-existing DMG! Never displace `dst` before durable recovery information exists on disk!
 prev_backup: str | None = None
 prev_backup_dev_ino: tuple[int, int] | None = None
+prev_displaced = False
 pub_intent_path: Path | None = None
+intent_installed_by_this_run = False
 dst_p.parent.mkdir(parents=True, exist_ok=True)
 if os.path.lexists(dst) and dp is not None:
     st_prev = os.lstat(dst)
@@ -548,27 +797,30 @@ if os.path.lexists(dst) and dp is not None:
     bfd, prev_backup = tempfile.mkstemp(prefix=".dmg-prev.", suffix=".bak", dir=str(dst_p.parent))
     os.close(bfd)
     os.unlink(prev_backup)
-    os.replace(dst, prev_backup)
 
-# B25-08: Persist publication intent before placing DMG when a receipt is paired so an abrupt stop
-# between DMG placement and receipt rename leaves explicit recovery evidence!
 if dp is not None:
-    pub_intent_path = dst_p.parent / f".{dst_p.name}.pub-intent.json"
     ifd, itmp = tempfile.mkstemp(prefix=".dmg-intent.", suffix=".tmp", dir=str(dst_p.parent))
     try:
         with os.fdopen(ifd, "w", encoding="utf-8") as ih:
             ih.write(json.dumps({
                 "dmg_path": str(dst_p),
                 "digest_path": str(dp),
+                "staged_path": str(src),
                 "staged_dev": st_src.st_dev,
                 "staged_ino": st_src.st_ino,
                 "sha256": actual_sha,
                 "size": expected["size"],
                 "prev_backup": prev_backup,
+                "prev_dev": prev_backup_dev_ino[0] if prev_backup_dev_ino else None,
+                "prev_ino": prev_backup_dev_ino[1] if prev_backup_dev_ino else None,
             }, sort_keys=True) + "\n")
             ih.flush()
             os.fsync(ih.fileno())
-        os.replace(itmp, pub_intent_path)
+        if os.environ.get("FLUX_TEST_FAIL_DMG_INTENT_RENAME") == "1":
+            raise OSError("injected DMG intent rename failure")
+        os.replace(itmp, pub_intent_candidate)
+        pub_intent_path = pub_intent_candidate
+        intent_installed_by_this_run = True
     except BaseException:
         try:
             os.unlink(itmp)
@@ -580,8 +832,32 @@ dmg_replaced = False
 publication_committed = False
 rollback_verified = False
 try:
-    os.replace(src, dst)
+    if prev_backup is not None:
+        if not _rename_excl(dst, prev_backup):
+            raise OSError(f"Could not displace previous DMG {dst} to exclusive backup {prev_backup}")
+        st_bak = os.lstat(prev_backup)
+        if prev_backup_dev_ino is not None and (st_bak.st_dev, st_bak.st_ino) != prev_backup_dev_ino:
+            _rename_excl(prev_backup, dst)
+            raise RuntimeError(f"Displaced previous DMG identity changed at {prev_backup}; restored")
+        prev_displaced = True
+        if os.environ.get("FLUX_TEST_STOP_AFTER_DMG_BACKUP") == "1":
+            os._exit(98)
+
+    if dp is not None:
+        if not _rename_excl(src, dst):
+            raise OSError(f"Refusing to overwrite concurrent DMG occupant at {dst}")
+    else:
+        os.replace(src, dst)
     dmg_replaced = True
+
+    if os.environ.get("FLUX_TEST_DMG_READY_FILE"):
+        Path(os.environ["FLUX_TEST_DMG_READY_FILE"]).write_text("ready\n", encoding="utf-8")
+    if os.environ.get("FLUX_TEST_DMG_RELEASE_FILE"):
+        import time as _t_dmg
+        _dl_dmg = _t_dmg.monotonic() + 10.0
+        while _t_dmg.monotonic() < _dl_dmg and not Path(os.environ["FLUX_TEST_DMG_RELEASE_FILE"]).exists():
+            _t_dmg.sleep(0.02)
+
     st_dst = os.lstat(dst)
     if not stat.S_ISREG(st_dst.st_mode) or (st_dst.st_dev, st_dst.st_ino) != (st_src.st_dev, st_src.st_ino):
         raise RuntimeError(f"Published DMG at {dst} does not match staged file identity")
@@ -591,31 +867,112 @@ try:
             os._exit(99)
         if os.environ.get("FLUX_TEST_FAIL_DMG_RECEIPT_RENAME") == "1":
             raise OSError("injected DMG receipt rename failure")
-        os.replace(dtmp, dp)
+        if dp_orig_snap is not None:
+            if not dp.is_file() or dp.is_symlink():
+                raise OSError(f"Pre-existing DMG receipt {dp} changed type or disappeared before commit")
+            st_dp_now = os.lstat(dp)
+            if (st_dp_now.st_dev, st_dp_now.st_ino) != (dp_orig_snap[0], dp_orig_snap[1]) or dp.read_bytes() != dp_orig_snap[2]:
+                raise OSError(f"Pre-existing DMG receipt {dp} was modified concurrently before commit")
+            os.replace(dtmp, dp)
+        else:
+            if not _rename_excl(dtmp, str(dp)):
+                raise OSError(f"Concurrent file appeared at FLUX_DMG_DIGEST_OUT ({dp}) before commit")
         dtmp = None
+    # B26-10: Receipt replacement is the irrevocable commit point! Any post-commit intent cleanup
+    # failure runs OUTSIDE this rollback handler so a verified published pair is NEVER rolled back!
     publication_committed = True
-    if pub_intent_path is not None:
-        pub_intent_path.unlink(missing_ok=True)
-        pub_intent_path = None
 except BaseException:
     if dtmp is not None:
         try:
             os.unlink(dtmp)
         except OSError:
             pass
-    if prev_backup is not None and os.path.lexists(prev_backup):
+    if dmg_replaced and os.path.lexists(dst):
+        # B26-02: Isolate whatever currently occupies `dst` into a preserved quarantine via
+        # exclusive rename and check its identity THERE before allowing cleanup or restoring
+        # `prev_backup`! NEVER move another writer's replacement into `src`!
+        q_dir: Path | None = None
+        q_file: Path | None = None
         try:
-            if dmg_replaced and os.path.lexists(dst):
-                # Restore displaced previous DMG so previous image+receipt pair stays intact!
-                os.replace(dst, src)
+            q_dir = Path(tempfile.mkdtemp(prefix=".dmg-quarantine.", dir=str(dst_p.parent)))
+            q_file = q_dir / dst_p.name
+            if not _rename_excl(dst, str(q_file)):
+                raise OSError(f"Could not quarantine live DMG at {dst}")
+            st_q = os.lstat(q_file)
+            if stat.S_ISREG(st_q.st_mode) and (st_q.st_dev, st_q.st_ino) == (st_src.st_dev, st_src.st_ino):
+                # Verified OUR staged DMG! Move back to src (or unlink) and restore prev_backup exclusively!
+                if not _rename_excl(str(q_file), src):
+                    q_file.unlink(missing_ok=True)
+                try:
+                    q_dir.rmdir()
+                except OSError:
+                    pass
+                q_dir = None
+                q_file = None
+                if prev_displaced and prev_backup is not None and os.path.lexists(prev_backup):
+                    if os.environ.get("FLUX_TEST_FAIL_DMG_ROLLBACK_RESTORE") == "1":
+                        raise OSError("injected DMG rollback restore failure")
+                    if not _rename_excl(prev_backup, dst):
+                        raise OSError(f"Destination {dst} reoccupied concurrently before backup restore")
+                    st_restored = os.lstat(dst)
+                    if prev_backup_dev_ino is None or (st_restored.st_dev, st_restored.st_ino) == prev_backup_dev_ino:
+                        rollback_verified = True
+                        prev_backup = None
+                        if intent_installed_by_this_run and pub_intent_path is not None:
+                            pub_intent_path.unlink(missing_ok=True)
+                            pub_intent_path = None
+                    else:
+                        raise OSError("restored DMG identity verification mismatch")
+                elif dp is not None:
+                    rollback_verified = not os.path.lexists(dst)
+                    if rollback_verified and intent_installed_by_this_run and pub_intent_path is not None:
+                        pub_intent_path.unlink(missing_ok=True)
+                        pub_intent_path = None
+            else:
+                # B26-02: Foreign replacement by another writer! Restore it to `dst` without
+                # overwriting any third occupant; if `dst` is already reoccupied, preserve it in `q_file`!
+                if _rename_excl(str(q_file), dst):
+                    try:
+                        q_dir.rmdir()
+                    except OSError:
+                        pass
+                    preserved_foreign = dst
+                else:
+                    preserved_foreign = str(q_file)
+                sys.stderr.write(
+                    f"⚠️  Concurrent replacement detected at {dst} during DMG rollback; preserved replacement at {preserved_foreign}"
+                    + (f" and preserving backup at {prev_backup}." if (prev_displaced and prev_backup) else ".")
+                    + "\n"
+                )
+        except OSError as rb_exc:
+            if q_file is not None and q_file.exists():
+                if _rename_excl(str(q_file), dst):
+                    try:
+                        if q_dir is not None:
+                            q_dir.rmdir()
+                    except OSError:
+                        pass
+            if prev_displaced and prev_backup is not None and os.path.lexists(prev_backup):
+                sys.stderr.write(
+                    f"⚠️  Could not restore previous DMG from {prev_backup} to {dst} ({rb_exc}); "
+                    f"preserving backup at {prev_backup}.\n"
+                )
+            else:
+                sys.stderr.write(
+                    f"⚠️  Could not roll back DMG at {dst} after receipt failure ({rb_exc}); "
+                    f"preserving publication intent at {pub_intent_path}.\n"
+                )
+    elif prev_displaced and prev_backup is not None and os.path.lexists(prev_backup):
+        try:
             if os.environ.get("FLUX_TEST_FAIL_DMG_ROLLBACK_RESTORE") == "1":
                 raise OSError("injected DMG rollback restore failure")
-            os.replace(prev_backup, dst)
+            if not _rename_excl(prev_backup, dst):
+                raise OSError(f"Destination {dst} occupied before backup restore")
             st_restored = os.lstat(dst)
             if prev_backup_dev_ino is None or (st_restored.st_dev, st_restored.st_ino) == prev_backup_dev_ino:
                 rollback_verified = True
                 prev_backup = None
-                if pub_intent_path is not None:
+                if intent_installed_by_this_run and pub_intent_path is not None:
                     pub_intent_path.unlink(missing_ok=True)
                     pub_intent_path = None
             else:
@@ -625,33 +982,36 @@ except BaseException:
                 f"⚠️  Could not restore previous DMG from {prev_backup} to {dst} ({rb_exc}); "
                 f"preserving backup at {prev_backup}.\n"
             )
-    elif dmg_replaced and dp is not None and os.path.lexists(dst):
-        # B25-08: First-time DMG publication failed at receipt rename! Verify `dst` still holds
-        # ONLY our exact newly installed inode before rolling it back so no orphan DMG remains!
+    elif not dmg_replaced and not prev_displaced and intent_installed_by_this_run and pub_intent_path is not None:
         try:
-            st_cur = os.lstat(dst)
-            if stat.S_ISREG(st_cur.st_mode) and (st_cur.st_dev, st_cur.st_ino) == (st_src.st_dev, st_src.st_ino):
-                try:
-                    os.replace(dst, src)
-                except OSError:
-                    os.unlink(dst)
-                rollback_verified = not os.path.lexists(dst)
-                if rollback_verified and pub_intent_path is not None:
-                    pub_intent_path.unlink(missing_ok=True)
-                    pub_intent_path = None
-        except OSError as rb_first_exc:
-            sys.stderr.write(
-                f"⚠️  Could not roll back first-time DMG at {dst} after receipt failure ({rb_first_exc}); "
-                f"preserving publication intent at {pub_intent_path}.\n"
-            )
-    raise
-finally:
-    # B25-01: NEVER delete prev_backup unless publication committed OR restoration was verified!
-    if (publication_committed or rollback_verified) and prev_backup is not None and os.path.lexists(prev_backup):
-        try:
-            os.unlink(prev_backup)
+            pub_intent_path.unlink(missing_ok=True)
+            pub_intent_path = None
         except OSError:
             pass
+    raise
+finally:
+    # B25-01 & B26-10: NEVER delete prev_backup unless publication committed OR restoration was verified!
+    if (publication_committed or rollback_verified) and prev_displaced and prev_backup is not None and os.path.lexists(prev_backup):
+        try:
+            st_pb = os.lstat(prev_backup)
+            if prev_backup_dev_ino is None or (st_pb.st_dev, st_pb.st_ino) == prev_backup_dev_ino:
+                os.unlink(prev_backup)
+        except OSError:
+            pass
+
+# B26-10: Post-commit intent retirement happens strictly AFTER the commit point and rollback block
+# so an intent unlink error NEVER rolls back the verified committed DMG+receipt pair!
+if publication_committed and intent_installed_by_this_run and pub_intent_path is not None:
+    try:
+        if os.environ.get("FLUX_TEST_FAIL_DMG_INTENT_UNLINK") == "1":
+            raise OSError("injected DMG intent unlink failure")
+        pub_intent_path.unlink(missing_ok=True)
+    except OSError as cleanup_exc:
+        sys.stderr.write(
+            f"❌ DMG and receipt were committed and verified, but failed to retire publication intent "
+            f"{pub_intent_path} ({cleanup_exc}); keeping verified pair intact for cleanup-only retry.\n"
+        )
+        raise SystemExit(1)
 PY_PUB_DMG
 TMP_DMG=""
 rmdir "$TMP_DMG_STAGE_DIR" 2>/dev/null || true

@@ -125,26 +125,41 @@ def _evaluate_screen_media_query(media_raw: str) -> tuple[bool, str | None]:
         inner = expr.strip()
         if inner.startswith('(') and inner.endswith(')'):
             inner = inner[1:-1].strip()
-        if inner in ('color', 'hover: hover', 'pointer: fine'):
+        # B26-23: Tokenize feature name, optional colon, and value cleanly so minified queries
+        # like `(hover:hover)` / `(prefers-color-scheme:dark)` are accepted while unitless
+        # nonzero widths like `(min-width:600)` and spaced units like `(min-width: 600 px)` are rejected!
+        if ':' not in inner:
+            if inner == 'color':
+                return ('bool', True)
+            if inner == 'monochrome':
+                return ('bool', False)
+            return None
+        feat_name, feat_val = inner.split(':', 1)
+        feat_name = feat_name.strip()
+        feat_val = feat_val.strip()
+        if feat_name == 'hover' and feat_val == 'hover':
             return ('bool', True)
-        if inner == 'monochrome':
-            return ('bool', False)
-        if inner == 'prefers-color-scheme: light':
+        if feat_name == 'pointer' and feat_val == 'fine':
+            return ('bool', True)
+        if feat_name == 'prefers-color-scheme' and feat_val == 'light':
             return ('scheme', {'light'})
-        if inner == 'prefers-color-scheme: dark':
+        if feat_name == 'prefers-color-scheme' and feat_val == 'dark':
             return ('scheme', {'dark'})
-        m_min_w = re.fullmatch(r'min-width\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(px|em|rem)?', inner)
-        if m_min_w:
-            val = float(m_min_w.group(1))
-            unit = m_min_w.group(2) or 'px'
-            px = val * (16.0 if unit in ('em', 'rem') else 1.0)
-            return ('min_w', px)
-        m_max_w = re.fullmatch(r'max-width\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*(px|em|rem)?', inner)
-        if m_max_w:
-            val = float(m_max_w.group(1))
-            unit = m_max_w.group(2) or 'px'
-            px = val * (16.0 if unit in ('em', 'rem') else 1.0)
-            return ('max_w', px)
+        if feat_name in ('min-width', 'max-width'):
+            m_len = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(px|em|rem)?', feat_val)
+            if not m_len:
+                return None
+            val = float(m_len.group(1))
+            unit = m_len.group(2)
+            # CSS Values & Units: unitless lengths are valid ONLY for zero! Nonzero lengths MUST
+            # carry an immediately attached dimension unit (no whitespace between number and unit).
+            if unit is None:
+                if val != 0.0:
+                    return None
+                px = 0.0
+            else:
+                px = val * (16.0 if unit in ('em', 'rem') else 1.0)
+            return ('min_w' if feat_name == 'min-width' else 'max_w', px)
         return None
 
     unsupported: list[str] = []
@@ -271,9 +286,10 @@ def _decode_css_escapes(text: str) -> str:
 
 
 def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]]:
-    """B24-28 & B25-36: Tokenize emitted CSS outside comments and string literals so compact
-    `@import"foo.css";` is scanned recursively while `content:"url(ghost.svg)"` inside strings
-    is NEVER mistaken for an asset URL."""
+    """B24-28, B25-36, B26-24: Tokenize emitted CSS outside comments and string literals,
+    decoding CSS backslash & hex escapes (including hex whitespace terminators) while tokenizing
+    at-keywords, function names, and unquoted URL values so `@\\69mport`, `u\\72l(...)`, and
+    `url(\\66 ont.woff2)` are all resolved accurately while `content:"url(ghost.svg)"` stays ignored."""
     n = len(css_text)
 
     def _is_local_ref(raw: str) -> str | None:
@@ -296,6 +312,24 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
                 break
         return pos
 
+    def _consume_escape(pos: int) -> tuple[str, int]:
+        # pos points to '\'
+        if pos + 1 >= n:
+            return '\ufffd', n
+        nxt = css_text[pos + 1]
+        if nxt == '\n':
+            return '', pos + 2
+        if nxt == '\r':
+            return '', pos + (3 if (pos + 2 < n and css_text[pos + 2] == '\n') else 2)
+        if nxt == '\f':
+            return '', pos + 2
+        m_hex = re.match(r'[0-9a-fA-F]{1,6}(?:\r\n|[ \t\r\n\f])?', css_text[pos + 1:])
+        if m_hex:
+            code = int(m_hex.group(0).strip(), 16)
+            ch = chr(code) if 0 < code <= 0x10FFFF else '\ufffd'
+            return ch, pos + 1 + len(m_hex.group(0))
+        return nxt, pos + 2
+
     def _read_string(pos: int) -> tuple[str, int]:
         quote = css_text[pos]
         pos += 1
@@ -303,7 +337,10 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
         while pos < n:
             ch = css_text[pos]
             if ch == '\\' and pos + 1 < n:
-                pos += 2
+                if css_text[pos + 1] == '\r' and pos + 2 < n and css_text[pos + 2] == '\n':
+                    pos += 3
+                else:
+                    pos += 2
                 continue
             if ch == quote:
                 return css_text[start:pos], pos + 1
@@ -313,7 +350,7 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
         return css_text[start:pos], pos
 
     def _read_url_arg(pos: int) -> tuple[str | None, int]:
-        # pos points just after `url(`
+        # pos points just after `url(` (or escaped equivalent)
         pos = _skip_ws_and_comments(pos)
         if pos >= n:
             return None, pos
@@ -323,25 +360,44 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
             if pos < n and css_text[pos] == ')':
                 pos += 1
             return raw, pos
-        start = pos
+        parts: list[str] = []
         while pos < n:
             ch = css_text[pos]
-            if ch == '\\' and pos + 1 < n:
-                pos += 2
+            if ch == '\\':
+                decoded_ch, pos = _consume_escape(pos)
+                parts.append(decoded_ch)
                 continue
             if ch == ')':
-                return css_text[start:pos].strip(), pos + 1
+                return ''.join(parts).strip(), pos + 1
             if ch in ' \t\r\n\f':
-                val = css_text[start:pos]
+                val = ''.join(parts)
                 pos = _skip_ws_and_comments(pos)
                 if pos < n and css_text[pos] == ')':
                     pos += 1
                 return val, pos
+            parts.append(ch)
             pos += 1
-        return css_text[start:pos].strip(), pos
+        return ''.join(parts).strip(), pos
 
     def _is_ident_char(ch: str) -> bool:
         return ch.isalnum() or ch in ('_', '-') or ord(ch) >= 0x80
+
+    def _is_valid_escape_at(pos: int) -> bool:
+        return pos + 1 < n and css_text[pos] == '\\' and css_text[pos + 1] not in ('\n', '\r', '\f')
+
+    def _read_ident_decoded(pos: int) -> tuple[str, int]:
+        parts: list[str] = []
+        while pos < n:
+            ch = css_text[pos]
+            if _is_ident_char(ch):
+                parts.append(ch)
+                pos += 1
+            elif _is_valid_escape_at(pos):
+                decoded_ch, pos = _consume_escape(pos)
+                parts.append(decoded_ch)
+            else:
+                break
+        return ''.join(parts), pos
 
     imports: list[str] = []
     urls: list[str] = []
@@ -357,37 +413,40 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
         if ch in ('"', "'"):
             _, i = _read_string(i)
             continue
-        # At-rule `@import` (with optional zero or more whitespace before quote or url())
-        if ch == '@' and css_text[i:i + 7].lower() == '@import':
-            after_kw = i + 7
-            if after_kw < n and _is_ident_char(css_text[after_kw]):
-                i += 1
-                continue
-            pos = _skip_ws_and_comments(after_kw)
-            if pos < n and css_text[pos] in ('"', "'"):
-                raw_imp, i = _read_string(pos)
-                local_ref = _is_local_ref(raw_imp)
-                if local_ref:
-                    imports.append(local_ref)
-                continue
-            if css_text[pos:pos + 4].lower() == 'url(':
-                raw_imp, i = _read_url_arg(pos + 4)
-                if raw_imp is not None:
+        # At-rule `@import` (including CSS-escaped `@\69mport`!)
+        if ch == '@' and i + 1 < n and (_is_ident_char(css_text[i + 1]) or _is_valid_escape_at(i + 1)):
+            kw, after_kw = _read_ident_decoded(i + 1)
+            if kw.lower() == 'import':
+                pos = _skip_ws_and_comments(after_kw)
+                if pos < n and css_text[pos] in ('"', "'"):
+                    raw_imp, i = _read_string(pos)
                     local_ref = _is_local_ref(raw_imp)
                     if local_ref:
                         imports.append(local_ref)
-                continue
+                    continue
+                if pos < n and (_is_ident_char(css_text[pos]) or _is_valid_escape_at(pos)):
+                    fn_name, after_fn = _read_ident_decoded(pos)
+                    if fn_name.lower() == 'url' and after_fn < n and css_text[after_fn] == '(':
+                        raw_imp, i = _read_url_arg(after_fn + 1)
+                        if raw_imp is not None:
+                            local_ref = _is_local_ref(raw_imp)
+                            if local_ref:
+                                imports.append(local_ref)
+                        continue
             i = after_kw
             continue
-        # Function token `url(...)` outside strings/comments and not preceded by ident char
-        if ch in ('u', 'U') and css_text[i:i + 4].lower() == 'url(':
-            if i == 0 or not _is_ident_char(css_text[i - 1]):
-                raw_url, i = _read_url_arg(i + 4)
+        # Identifier / function token `url(...)` (including CSS-escaped `u\72l(...)`!)
+        if _is_ident_char(ch) or _is_valid_escape_at(i):
+            ident, after_ident = _read_ident_decoded(i)
+            if ident.lower() == 'url' and after_ident < n and css_text[after_ident] == '(':
+                raw_url, i = _read_url_arg(after_ident + 1)
                 if raw_url is not None:
                     local_ref = _is_local_ref(raw_url)
                     if local_ref:
                         urls.append(local_ref)
                 continue
+            i = after_ident
+            continue
         i += 1
     return imports, urls
 

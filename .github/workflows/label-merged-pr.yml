@@ -372,6 +372,59 @@ jobs:
               return -1;
             };
 
+            // B26-33: Decode CommonMark HTML character references in visible prose text BEFORE
+            // clause splitting so entities like `&rsquo;` (`Doesn&rsquo;t fix #42`) or `&nbsp;`
+            // (`Does not&nbsp;fix #42`) never split sentences on their trailing `;` while leaving
+            // code spans and backslash-escaped ampersands (`\&rsquo;`) untouched!
+            const NAMED_HTML_ENTITIES = {
+              amp: '&',
+              lt: '<',
+              gt: '>',
+              quot: '"',
+              apos: "'",
+              nbsp: ' ',
+              rsquo: '\u2019',
+              lsquo: '\u2018',
+              ldquo: '\u201C',
+              rdquo: '\u201D',
+              ndash: '\u2013',
+              mdash: '\u2014',
+              hellip: '\u2026',
+              thinsp: ' ',
+              ensp: ' ',
+              emsp: ' ',
+              shy: '',
+            };
+            const tryDecodeHtmlEntityAt = (text, start) => {
+              const rest = text.slice(start);
+              const dec = rest.match(/^&#([0-9]{1,7});/);
+              if (dec) {
+                const cp = parseInt(dec[1], 10);
+                if (cp === 0x00A0) return { decoded: ' ', length: dec[0].length };
+                const ch = (cp > 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF))
+                  ? String.fromCodePoint(cp)
+                  : '\uFFFD';
+                return { decoded: ch, length: dec[0].length };
+              }
+              const hex = rest.match(/^&#[xX]([0-9a-fA-F]{1,6});/);
+              if (hex) {
+                const cp = parseInt(hex[1], 16);
+                if (cp === 0x00A0) return { decoded: ' ', length: hex[0].length };
+                const ch = (cp > 0 && cp <= 0x10FFFF && !(cp >= 0xD800 && cp <= 0xDFFF))
+                  ? String.fromCodePoint(cp)
+                  : '\uFFFD';
+                return { decoded: ch, length: hex[0].length };
+              }
+              const named = rest.match(/^&([A-Za-z][A-Za-z0-9]{1,31});/);
+              if (named) {
+                const key = named[1].toLowerCase();
+                if (Object.prototype.hasOwnProperty.call(NAMED_HTML_ENTITIES, key)) {
+                  return { decoded: NAMED_HTML_ENTITIES[key], length: named[0].length };
+                }
+              }
+              return null;
+            };
+
             const extractInlineProse = (paragraph) => {
               let out = '';
               let i = 0;
@@ -382,6 +435,14 @@ jobs:
                   out += paragraph[i + 1];
                   i += 2;
                   continue;
+                }
+                if (ch === '&') {
+                  const ent = tryDecodeHtmlEntityAt(paragraph, i);
+                  if (ent) {
+                    out += ent.decoded;
+                    i += ent.length;
+                    continue;
+                  }
                 }
                 // Code spans take precedence over links and inline HTML.
                 if (ch === '`') {

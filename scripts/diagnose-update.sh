@@ -5,7 +5,7 @@ umask 077
 export LC_ALL=C
 VERSION=1
 summarize() {
-  /usr/bin/awk -v allowed="${2:-}" -v app="${3:-}" '
+  "${FLUX_AWK_BIN:-/usr/bin/awk}" -v allowed="${2:-}" -v app="${3:-}" '
   BEGIN { print "format=1\noutcome=unconfirmed\nattribution=process-name candidates; correlate with private PID/job evidence" }
   {
     if ($1 !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]$/ || $2 !~ /^[0-9:.]+$/) { unknown++; next }
@@ -637,8 +637,10 @@ start_supervised_stream() {
       my $wp = waitpid($cpid, WNOHANG);
       if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
       if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
-      if (-e $stop_file) { $stop_trigger = "stop-file"; last; }
+      # B26-21: Always evaluate a latched interruption signal BEFORE a stop file so an interrupted
+      # stream is never silently recorded as a clean ordinary stop!
       if ($stop_sig) { $stop_trigger = "signal"; last; }
+      if (-e $stop_file) { $stop_trigger = "stop-file"; last; }
       if (getppid() != $orig_ppid) { $stop_trigger = "parent-lost"; last; }
       if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $stop_trigger = "timeout"; last; }
       sleep 0.05;
@@ -671,8 +673,9 @@ start_supervised_stream() {
       }
       exit 125 if !$reaped || kill(0, -$cpid);
       $write_quiesced->();
-      # B23-29 & B25-33: On stop-file shutdown, inspect worker actual wait status; on direct
-      # supervisor interruption, report exact 128 + first latched signal (129 HUP / 130 INT / 143 TERM)!
+      # B23-29, B25-33, B26-21: Report a latched interruption signal BEFORE classifying stop-file
+      # shutdown as clean; on stop-file without signal inspect worker actual wait status!
+      exit(128 + $stop_sig) if $stop_sig;
       if ($stop_trigger eq "stop-file") {
         my $sig = $st & 127;
         if ($sig == 0) {
@@ -1510,7 +1513,32 @@ JXA_VALID
   drain_unresolved_captures "$safe/checks.txt" "$safe/session.txt"
   allowed=","
   if [ -f "$raw/pids.txt" ]; then allowed=",$(/usr/bin/sort -un "$raw/pids.txt" | /usr/bin/tr '\n' ',')"; fi
-  summarize "$raw/events.log" "$allowed" "$app" > "$safe/events.txt"
+  # B26-22: Stage events.txt in a private temporary file, check summarize exit status AND verify
+  # complete header/footer format BEFORE renaming into shareable/! On failure publish a deliberate
+  # unavailable record with session/checks health rather than archiving a truncated prefix!
+  local events_tmp="$raw/events.txt.staged.$$"
+  local events_unavail_tmp="$raw/events.unavail.staged.$$"
+  local sum_rc=0 events_ready=0
+  /bin/rm -f "$events_tmp" "$events_unavail_tmp"
+  summarize "$raw/events.log" "$allowed" "$app" > "$events_tmp" || sum_rc=$?
+  if [ "$sum_rc" -eq 0 ] \
+    && [ -s "$events_tmp" ] \
+    && /usr/bin/head -n 1 "$events_tmp" | /usr/bin/grep -qx 'format=1' \
+    && /usr/bin/tail -n 1 "$events_tmp" | /usr/bin/grep -qx 'absenceDoesNotProveNonexistence=true' \
+    && /bin/mv -f "$events_tmp" "$safe/events.txt"; then
+    events_ready=1
+  else
+    /bin/rm -f "$events_tmp"
+    printf 'eventsSummaryUnavailable=true\neventsSummaryExit=%s\n' "$sum_rc" >> "$safe/session.txt"
+    printf 'eventsSummaryUnavailable=true exit=%s\n' "$sum_rc" >> "$safe/checks.txt"
+    if printf 'format=1\noutcome=summary-unavailable\neventsSummaryUnavailable=true\nabsenceDoesNotProveNonexistence=true\n' > "$events_unavail_tmp" \
+      && /bin/mv -f "$events_unavail_tmp" "$safe/events.txt"; then
+      :
+    else
+      /bin/rm -f "$events_unavail_tmp" "$safe/events.txt"
+      packaging_failed=1
+    fi
+  fi
   printf 'artifactHash=see-artifacts-if-available-completeness-unconfirmed\nexpectedTarget=see-incidents-if-captured\ncrashCause=see-crash-candidates-if-available-not-proven-causal\n' >> "$safe/session.txt"
   cat > "$safe/README.txt" <<'NOTE'
 No data was uploaded. This is an allowlisted summary; raw logs are excluded.
@@ -1717,12 +1745,36 @@ while true; do
   CAPTURE_BUDGET_SEC="$rem_sec" capture_process_snapshot "sample-$sample-processes" || snap_rc=$?
   # B15-24: Only feed verified exit=0 process snapshots into pids.txt and safe/processes.txt!
   if [ "$snap_rc" -eq 0 ]; then
-    # B25-29: Enforce strict PID, PPID, and ps etime grammar before copying any field into
-    # safe/processes.txt, escape literal Updater\.app dot, and emit a fixed marker on malformed rows!
+    # B25-29 & B26-36: Enforce strict PID, PPID, and ps etime grammar INCLUDING component ranges
+    # (seconds <= 59, minutes <= 59, hours <= 23 with day prefix or H:MM:SS, rejecting `89:99` and
+    # `1-25:10:00` and day-prefix without hours!), escape literal Updater\.app dot, and emit a fixed
+    # marker on malformed rows without attributing PIDs!
     /usr/bin/awk -v sample="$sample" -v app="$app" -v cache="$HOME/Library/Caches/com.xykong.Markdown/org.sparkle-project.Sparkle/Launcher/" '
+      function valid_etime(et,    rest, parts, n, hh, mm, ss) {
+        if (et ~ /^[0-9]+-/) {
+          if (et !~ /^[0-9]+-[0-9]{1,2}:[0-9]{2}:[0-9]{2}$/) return 0
+          rest = et
+          sub(/^[0-9]+-/, "", rest)
+          n = split(rest, parts, ":")
+          if (n != 3) return 0
+          hh = parts[1] + 0; mm = parts[2] + 0; ss = parts[3] + 0
+          return (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59)
+        }
+        if (et ~ /^[0-9]{1,2}:[0-9]{2}:[0-9]{2}$/) {
+          n = split(et, parts, ":")
+          hh = parts[1] + 0; mm = parts[2] + 0; ss = parts[3] + 0
+          return (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59)
+        }
+        if (et ~ /^[0-9]{1,2}:[0-9]{2}$/) {
+          n = split(et, parts, ":")
+          mm = parts[1] + 0; ss = parts[2] + 0
+          return (mm >= 0 && mm <= 59 && ss >= 0 && ss <= 59)
+        }
+        return 0
+      }
       /^[[:space:]]*$/ { next }
       {
-        if (NF < 4 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || $3 !~ /^([0-9]+-)?([0-9]{1,2}:)?[0-9]{1,2}:[0-9]{2}$/) {
+        if (NF < 4 || $1 !~ /^[0-9]+$/ || $2 !~ /^[0-9]+$/ || !valid_etime($3)) {
           malformed = 1
           next
         }
@@ -1884,6 +1936,15 @@ while true; do
               record_scalar(line, "f")
             } else if (seen_root && !root_closed && depth == 1) {
               record_scalar(line, "b")
+            } else if (root_closed) {
+              # B26-35: Reject recognized top-level status fields appearing AFTER the single braced
+              # root closes (symmetric with flat fields appearing BEFORE the root opens), withholding
+              # PID attribution and flagging launchctlAmbiguous=true!
+              if (($1 == "state" && $2 == "=") ||
+                  ($1 == "pid" && $2 == "=" && $3 ~ /^[0-9]+$/ && NF == 3) ||
+                  ($1 == "last" && $2 == "exit" && $3 == "code" && $4 == "=" && $5 ~ /^-?[0-9]+$/ && NF == 5)) {
+                malformed = 1
+              }
             }
           }
           END {

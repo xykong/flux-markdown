@@ -192,6 +192,8 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
         const state1 = { version: 1, metadata: meta, comments: {}, pending: 'https://example.test/i/1#issuecomment-5' };
         const res1 = watch.prepareNextDelivery(state1, issue, comments, () => {}, {
           resolvePending: 'delivered',
+          expectedPendingGeneration: '0',
+          expectedPendingId: watch.computePendingTransitionId(state1.pending),
           legacyCursor: 'comment:5:2026-12-22T08:00:00+08:00'
         });
         if (res1.status !== 'up-to-date') throw new Error('Expected up-to-date for equivalent +08:00 instant, got ' + res1.status);
@@ -201,6 +203,8 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
         try {
           watch.prepareNextDelivery(state2, issue, comments, () => {}, {
             resolvePending: 'delivered',
+            expectedPendingGeneration: '0',
+            expectedPendingId: watch.computePendingTransitionId(state2.pending),
             legacyCursor: 'comment:5:2026-02-30T12:00:00Z'
           });
         } catch (e) { threwBadDate = true; }

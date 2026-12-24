@@ -9,21 +9,94 @@ function isExpectedMathFontFamily(normFamily) {
   return /^(?:mjx|mathjax|katex|stix|newcm|computer\s*modern)/.test(normFamily)
     || /mjx|mathjax|newcm/.test(normFamily);
 }
-function collectUsedFontFamilies(container) {
+const GENERIC_FONT_FAMILIES = new Set([
+  'serif', 'sans-serif', 'monospace', 'cursive', 'fantasy', 'system-ui',
+  'ui-serif', 'ui-sans-serif', 'ui-monospace', 'ui-rounded', 'math', 'emoji', 'fangsong',
+]);
+function isVisibleRenderedElement(el, container) {
+  let cur = el;
+  while (cur && cur !== container) {
+    const cs = getComputedStyle(cur);
+    if (!cs) break;
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+    if (cs.opacity !== undefined && cs.opacity !== '' && parseFloat(cs.opacity) === 0) return false;
+    cur = cur.parentElement;
+  }
+  if (typeof el.getBoundingClientRect === 'function') {
+    const rect = el.getBoundingClientRect();
+    if (rect && rect.width === 0 && rect.height === 0) return false;
+  }
+  return true;
+}
+function hasRenderedDirectText(el) {
+  if (Array.isArray(el.childNodes) || (el.childNodes && typeof el.childNodes[Symbol.iterator] === 'function')) {
+    for (const node of el.childNodes) {
+      if (node && node.nodeType === 3 && /\S/.test(String(node.nodeValue || ''))) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // Minimal unit-test mock elements without childNodes may expose direct textContent on leaf nodes
+  return !el.children?.length && /\S/.test(String(el.textContent || ''));
+}
+function hasGeneratedGlyphContent(pseudoStyle) {
+  if (!pseudoStyle || typeof pseudoStyle.content !== 'string') return false;
+  const raw = pseudoStyle.content.trim();
+  if (!raw || raw === 'none' || raw === 'normal' || raw === '""' || raw === "''") return false;
+  const unquoted = raw.replace(/^["']|["']$/g, '');
+  return /\S/.test(unquoted);
+}
+function selectPrimaryFamily(fontFamilyRaw, loadedSet) {
+  const parts = String(fontFamilyRaw || '').split(',').map(normalizeFontFamily).filter(Boolean);
+  if (parts.length === 0) return null;
+  for (const part of parts) {
+    if (GENERIC_FONT_FAMILIES.has(part)) {
+      return part;
+    }
+    if (!loadedSet || loadedSet.size === 0 || loadedSet.has(part)) {
+      return part;
+    }
+  }
+  return parts[0];
+}
+function collectUsedFontFamilies(container, loadedFamilySet) {
+  // B26-27: Collect font evidence strictly from visible, glyph-bearing nodes (direct non-whitespace
+  // text or non-empty generated ::before/::after glyph content), excluding hidden/empty elements
+  // and distinguishing a selected face from trailing unreachable fallback names!
   const used = new Set();
   for (const el of container.querySelectorAll('mjx-container, mjx-container *')) {
-    if (el.closest('mjx-assistive-mml')) continue;
-    const ff = getComputedStyle(el).fontFamily || '';
-    for (const part of ff.split(',')) {
-      const norm = normalizeFontFamily(part);
-      if (norm) used.add(norm);
+    if (typeof el.closest === 'function' && el.closest('mjx-assistive-mml')) continue;
+    if (!isVisibleRenderedElement(el, container)) continue;
+    const cs = getComputedStyle(el);
+    if (hasRenderedDirectText(el)) {
+      const selected = selectPrimaryFamily(cs?.fontFamily, loadedFamilySet);
+      if (selected) used.add(selected);
+    }
+    for (const pseudo of ['::before', '::after']) {
+      let pcs = null;
+      try {
+        pcs = getComputedStyle(el, pseudo);
+      } catch {
+        pcs = null;
+      }
+      if (hasGeneratedGlyphContent(pcs)) {
+        const selected = selectPrimaryFamily(pcs.fontFamily || cs?.fontFamily, loadedFamilySet);
+        if (selected) used.add(selected);
+      }
     }
   }
   return used;
 }
 function inspectFonts(container) {
-  const usedFamilies = collectUsedFontFamilies(container);
   const faces = [...document.fonts];
+  const loadedFaceFamilies = new Set(
+    faces
+      .filter(f => f && f.status === 'loaded')
+      .map(f => normalizeFontFamily(f.family))
+      .filter(Boolean)
+  );
+  const usedFamilies = collectUsedFontFamilies(container, loadedFaceFamilies);
   const validStatuses = new Set(['loaded', 'unloaded', 'loading', 'error']);
   const statusByFamily = new Map();
   const records = faces.map(f => {

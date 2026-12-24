@@ -2627,10 +2627,32 @@ if not os.path.lexists(target_app):
     emit_post_steps(rec, cleanup_stage_if_done=True)
     raise SystemExit(0)
 
-# B15-11 & B17-04: Target exists — positively classify its dev:ino against backup_id / staged_id!
+# B15-11, B17-04, B26-05: Target exists — positively classify its dev:ino against backup_id / staged_id!
+def cleanup_post_swap_displaced_staged_in_backup_slot() -> None:
+    """B26-05: When target already holds restored bak_id and `bak` inside our verified private
+    stage_dir holds the displaced unconfirmed staged_id (interrupted immediately after rollback
+    RENAME_SWAP before quarantined removal), quarantine and remove ONLY that exact verified object!
+    Retain recovery state on removal failure; leave any foreign replacement untouched."""
+    if not bak or not staged_id or not bak_id or staged_id == bak_id or not stage_dir or not stage_dir_id:
+        return
+    if not os.path.lexists(bak) or os.path.islink(bak):
+        return
+    bak_pdir = os.path.dirname(os.path.abspath(bak))
+    if os.path.realpath(bak_pdir) != os.path.realpath(stage_dir) or dev_ino(bak_pdir) != stage_dir_id:
+        return
+    if dev_ino(bak) != staged_id:
+        return
+    if remove_verified_bundle_quarantined_py(bak, staged_id, stage_dir, stage_dir_id) != 0:
+        sys.exit(
+            f"❌ Failed quarantined removal of post-swap displaced staged bundle {bak}; "
+            f"retaining {bak} and {txn_path} untouched."
+        )
+
+
 cur_target_id = dev_ino(target_app)
 if phase == "rollback":
     if cur_target_id == bak_id and is_valid_flux_bundle(target_app):
+        cleanup_post_swap_displaced_staged_in_backup_slot()
         emit_post_steps(rec, cleanup_stage_if_done=True)
         raise SystemExit(0)
     if staged_id and cur_target_id == staged_id and is_valid_flux_bundle(target_app):
@@ -2648,6 +2670,7 @@ if phase == "rollback":
 # - If target is the unconfirmed staged_id -> hard stop hit BEFORE registration finished! Roll back to verified
 #   backup_id, re-register, and replay any QL preference/election journals BEFORE taking new snapshots!
 if cur_target_id == bak_id and is_valid_flux_bundle(target_app):
+    cleanup_post_swap_displaced_staged_in_backup_slot()
     rec = detect_pending_ql_on_disk(rec)
     emit_post_steps(rec, cleanup_stage_if_done=True)
     raise SystemExit(0)

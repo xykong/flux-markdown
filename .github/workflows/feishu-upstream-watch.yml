@@ -18,7 +18,7 @@ on:
         type: boolean
         default: false
       resolve_pending:
-        description: Reconcile an interrupted delivery after checking Feishu (none, delivered, retry, or reprepare for legacy v1 records; cannot be combined with initialize_baseline=true on stale state)
+        description: Reconcile an interrupted delivery after checking Feishu (none, delivered, retry, or reprepare for legacy v1 records; requires pending_generation and pending_id; cannot be combined with initialize_baseline=true on stale state)
         type: choice
         default: none
         options:
@@ -26,6 +26,14 @@ on:
           - delivered
           - retry
           - reprepare
+      pending_generation:
+        description: Required when resolve_pending != none: exact pending generation number from the pending notice
+        type: string
+        default: ''
+      pending_id:
+        description: Required when resolve_pending != none: exact pending transition identifier from the pending notice
+        type: string
+        default: ''
       legacy_cursor:
         description: Required when resolving a legacy URL-only pending record as delivered (e.g. comment:<id>:<updated_at>, deleted:<id>, or metadata:<json>)
         type: string
@@ -70,6 +78,8 @@ jobs:
           UPSTREAM_ALLOW_BASELINE_INIT: ${{ github.event.inputs.initialize_baseline || 'false' }}
           UPSTREAM_RECONCILE_V1_MIGRATION: ${{ github.event.inputs.reconcile_v1_migration || 'false' }}
           UPSTREAM_RESOLVE_PENDING: ${{ github.event.inputs.resolve_pending || 'none' }}
+          UPSTREAM_PENDING_GENERATION: ${{ github.event.inputs.pending_generation || '' }}
+          UPSTREAM_PENDING_ID: ${{ github.event.inputs.pending_id || '' }}
           UPSTREAM_LEGACY_CURSOR: ${{ github.event.inputs.legacy_cursor || '' }}
         with:
           script: |

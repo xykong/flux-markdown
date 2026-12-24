@@ -626,13 +626,22 @@ if existing is not None:
     for x in (existing.get("reconciled_release_ids") or []):
         if isinstance(x, int) and x > 0 and x not in reconciled_ids:
             reconciled_ids.append(x)
-# Also incorporate cross-archive reconciled IDs supplied by the startup scanner so normalized
-# unresolved state never retains an ID already confirmed deleted in an archive (B14-04).
+# Also incorporate cross-archive reconciled AND unresolved IDs supplied by the startup scanner so
+# archive-only unresolved IDs are persisted into every journal write (preventing MISSING_ID on retry!)
+# and already-confirmed reconciled IDs are subtracted atomically (B14-04, B26-13).
 env_extra_reconciled = os.environ.get("FLUX_ALL_RECONCILED_RELEASE_IDS", "").strip()
 for tok in env_extra_reconciled.split(","):
     tok = tok.strip()
     if tok.isdigit() and int(tok) > 0 and int(tok) not in reconciled_ids:
         reconciled_ids.append(int(tok))
+
+env_extra_unresolved = os.environ.get("FLUX_ALL_UNRESOLVED_RELEASE_IDS", "").strip()
+for tok in env_extra_unresolved.split(","):
+    tok = tok.strip()
+    if tok.isdigit() and int(tok) > 0:
+        uid_int = int(tok)
+        if uid_int not in reconciled_ids and uid_int not in prior_unresolved_ids:
+            prior_unresolved_ids.append(uid_int)
 
 id_statuses = {}
 if existing is not None and isinstance(existing.get("release_id_statuses"), dict):
@@ -889,9 +898,14 @@ if missing_id_unresolved:
 PY_PRIOR_UNRES
 )
 PRIOR_RECONCILED_CSV=""
+PRIOR_UNRESOLVED_CSV=""
 while IFS= read -r line; do
     case "$line" in
-        ID:*) PRIOR_UNRESOLVED_RELEASE_IDS+=("${line#ID:}") ;;
+        ID:*)
+            _unres_id="${line#ID:}"
+            PRIOR_UNRESOLVED_RELEASE_IDS+=("$_unres_id")
+            PRIOR_UNRESOLVED_CSV="${PRIOR_UNRESOLVED_CSV:+${PRIOR_UNRESOLVED_CSV},}${_unres_id}"
+            ;;
         RECONCILED:*)
             _rec_id="${line#RECONCILED:}"
             PRIOR_RECONCILED_CSV="${PRIOR_RECONCILED_CSV:+${PRIOR_RECONCILED_CSV},}${_rec_id}"
@@ -900,6 +914,7 @@ while IFS= read -r line; do
     esac
 done <<< "$PRIOR_SCAN_OUT"
 export FLUX_ALL_RECONCILED_RELEASE_IDS="$PRIOR_RECONCILED_CSV"
+export FLUX_ALL_UNRESOLVED_RELEASE_IDS="$PRIOR_UNRESOLVED_CSV"
 
 if [ "$PRIOR_UNRESOLVED_MISSING_ID" = true ]; then
     echo "❌ Prior delete recovery journal has an unresolved GitHub release state without a positive release_id; refusing automatic tag deletion (manual recovery required). Inspect $DELETE_RECOVERY_FILE" >&2
@@ -973,6 +988,8 @@ if [ "${#PRIOR_UNRESOLVED_RELEASE_IDS[@]}" -gt 0 ]; then
         else
             GH_STEP_STATUS="unknown"
         fi
+        PRIOR_RECONCILED_CSV="${PRIOR_RECONCILED_CSV:+${PRIOR_RECONCILED_CSV},}${PRIOR_UNRESOLVED_RELEASE_ID}"
+        export FLUX_ALL_RECONCILED_RELEASE_IDS="$PRIOR_RECONCILED_CSV"
         FLUX_RECONCILED_RELEASE_ID="$PRIOR_UNRESOLVED_RELEASE_ID" update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "reconcile-confirmed-404"
         echo "   ✅ Prior GitHub Release id=$PRIOR_UNRESOLVED_RELEASE_ID confirmed deleted (HTTP 404)."
     done
