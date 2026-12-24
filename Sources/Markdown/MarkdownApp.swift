@@ -127,6 +127,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if !FeedbackPanelStyle.isRunningUnderXCTest {
             Task { @MainActor in
                 GeneralFeedbackDraftStore.shared.reconcilePersistedFailedSavesOnLaunch()
+                FeedbackMaterialWindow.reconcileInterruptedDiscardTransactionsAsync()
             }
             QuickLookRepairController.shared.runStartupReconciliation()
         }
@@ -172,6 +173,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Monotonic arrival sequence assigned on URL-event receipt BEFORE async path resolution
     /// so a slow symlink alias never overtakes a newer document handoff (H22-06).
     private var nextURLEventArrivalSequence: UInt64 = 0
+    /// Serializes unified arrival-sequence checks and mutations across position, search, and
+    /// window-placement stores per canonical document (H26-10).
+    private static let openRequestSequenceLock = NSLock()
 
     internal func handleDocumentOpenRequest(
         _ request: DocumentOpenRequest,
@@ -202,28 +206,39 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             case .success(let resolved):
                 let resolvedURL = resolved.url
-                // Use the worker-resolved physical canonical path consistently across position,
-                // search, window placement, and notification delivery, gated by arrival sequence (H10-05, H22-06).
+                // Sequence every request ONCE per canonical document across position, search, and
+                // window-placement stores, clearing omitted older intents whenever a newer arrival
+                // supersedes them so delayed aliases never apply stale Find or frame state (H10-05, H22-06, H26-10).
                 let canonicalPath = resolved.canonicalPath
-                let hadIntent = request.position != nil || request.wantsSearch || request.windowPlacement != nil
-                let id = request.position.flatMap { positionStore.setIfNewer($0, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) }
-                let searchID = request.wantsSearch ? searchStore.setIfNewer(.search, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) : nil
-                let placementID = request.windowPlacement.flatMap { placementStore.setIfNewer($0, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) }
-                if !hadIntent {
-                    // Sequence plain document opens against the same canonical position store so a
-                    // slower alias with `line=...` cannot override a newer plain open, and an older
-                    // plain open cannot erase a newer explicit jump (H25-21).
-                    guard positionStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq) else {
-                        onSuperseded?()
-                        return
+                var id: UUID? = nil
+                var searchID: UUID? = nil
+                var placementID: UUID? = nil
+                let accepted: Bool = Self.openRequestSequenceLock.withLock {
+                    guard positionStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath),
+                          searchStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath),
+                          placementStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath) else {
+                        return false
                     }
-                } else {
-                    let acceptedAnyIntent = (id != nil) || (searchID != nil) || (placementID != nil)
-                    if !acceptedAnyIntent {
-                        // Every requested intent was superseded by a newer arrival for the same canonical document (H22-06).
-                        onSuperseded?()
-                        return
+                    if let position = request.position {
+                        id = positionStore.setIfNewer(position, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
+                    } else {
+                        _ = positionStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
                     }
+                    if request.wantsSearch {
+                        searchID = searchStore.setIfNewer(.search, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
+                    } else {
+                        _ = searchStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
+                    }
+                    if let placement = request.windowPlacement {
+                        placementID = placementStore.setIfNewer(placement, for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
+                    } else {
+                        _ = placementStore.recordArrivalIfNewer(for: resolvedURL, canonicalPath: canonicalPath, arrivalSequence: arrivalSeq)
+                    }
+                    return true
+                }
+                guard accepted else {
+                    onSuperseded?()
+                    return
                 }
                 performOpen(resolvedURL) { document, alreadyOpen, error in
                     DispatchQueue.main.async {
@@ -237,6 +252,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                 }
                                 ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
                             }
+                            return
+                        }
+                        let stillCurrent = Self.openRequestSequenceLock.withLock {
+                            positionStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath)
+                                && searchStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath)
+                                && placementStore.isArrivalCurrent(arrivalSeq, forCanonicalPath: canonicalPath)
+                        }
+                        guard stillCurrent else {
+                            if let id { positionStore.discard(for: resolvedURL, id: id, canonicalPath: canonicalPath) }
+                            if let searchID { searchStore.discard(for: resolvedURL, id: searchID, canonicalPath: canonicalPath) }
+                            if let placementID { placementStore.discard(for: resolvedURL, id: placementID, canonicalPath: canonicalPath) }
+                            onSuperseded?()
                             return
                         }
                         if alreadyOpen, let window = document?.windowControllers.first?.window {

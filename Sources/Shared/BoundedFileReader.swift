@@ -46,7 +46,14 @@ enum DestinationExpectation: Equatable, Sendable {
 /// Atomic file writes without a 0o644→chmod TOCTOU window, with optional exclusive /
 /// identity-checked destination publication (Q22-01).
 enum PrivateFileWriter {
+    /// Optional test seam for intercepting `lstatRevision` calls (e.g. verifying zero main-thread
+    /// metadata syscalls during spill watchdogs and quit cancellation, H26-20).
+    static var lstatRevisionProviderForTesting: ((URL) -> BoundedFileReader.FileRevisionSnapshot?)?
+
     static func lstatRevision(at url: URL) -> BoundedFileReader.FileRevisionSnapshot? {
+        if let provider = lstatRevisionProviderForTesting {
+            return provider(url)
+        }
         var st = stat()
         let rc = url.withUnsafeFileSystemRepresentation { path -> Int32 in
             guard let path else { return -1 }

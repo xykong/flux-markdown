@@ -63,6 +63,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let needsMaterialReassembly: Bool
         let expectedMaterialEditRevision: UInt64?
         let expectedPersistentMaterialVersionDigest: String?
+        /// True when the original failed export could not capture a verified material baseline
+        /// digest so Copy This Snapshot / Save Elsewhere require explicit review before combining
+        /// later-read disk text (H26-14).
+        let unverifiableMaterialBaseline: Bool
         let parentNotesAtFailure: String?
         let parentIncludeDiagnosticsAtFailure: Bool?
         var materialsDriftDetected: Bool
@@ -87,6 +91,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             needsMaterialReassembly: Bool,
             expectedMaterialEditRevision: UInt64? = nil,
             expectedPersistentMaterialVersionDigest: String? = nil,
+            unverifiableMaterialBaseline: Bool = false,
             parentNotesAtFailure: String? = nil,
             parentIncludeDiagnosticsAtFailure: Bool? = nil,
             materialsDriftDetected: Bool = false,
@@ -116,6 +121,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             self.needsMaterialReassembly = needsMaterialReassembly
             self.expectedMaterialEditRevision = expectedMaterialEditRevision
             self.expectedPersistentMaterialVersionDigest = expectedPersistentMaterialVersionDigest
+            self.unverifiableMaterialBaseline = unverifiableMaterialBaseline
             self.parentNotesAtFailure = parentNotesAtFailure
             self.parentIncludeDiagnosticsAtFailure = parentIncludeDiagnosticsAtFailure
             self.materialsDriftDetected = materialsDriftDetected
@@ -164,12 +170,33 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Reachable retry/report record for failed disk cleanup of an evicted/archived oldest draft
-    /// so cleanup failures are never silently dropped and retry never repeats an already-completed export (H19-07).
+    /// so cleanup failures are never silently dropped and retry never repeats an already-completed export (H19-07, H26-03).
     struct PendingArchivedCleanupFailure: Identifiable {
         let id: UUID
         let label: String
         let failureDraft: IncidentDraft
         var includeDiagnostics: Bool
+        let expectedExportedInventory: FeedbackMaterialWindow.ExportedMaterialInventory?
+        let evictedDraft: ArchivedDraft?
+        let inventoryChanged: Bool
+
+        init(
+            id: UUID,
+            label: String,
+            failureDraft: IncidentDraft,
+            includeDiagnostics: Bool,
+            expectedExportedInventory: FeedbackMaterialWindow.ExportedMaterialInventory? = nil,
+            evictedDraft: ArchivedDraft? = nil,
+            inventoryChanged: Bool = false
+        ) {
+            self.id = id
+            self.label = label
+            self.failureDraft = failureDraft
+            self.includeDiagnostics = includeDiagnostics
+            self.expectedExportedInventory = expectedExportedInventory
+            self.evictedDraft = evictedDraft
+            self.inventoryChanged = inventoryChanged
+        }
     }
 
     /// Reachable retry/report record when deleting a spilled failed-report snapshot fails on disk (H24-18).
@@ -196,6 +223,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let needsMaterialReassembly: Bool
         let expectedMaterialEditRevision: UInt64?
         let expectedPersistentMaterialVersionDigest: String?
+        let unverifiableMaterialBaseline: Bool
         let parentNotesAtFailure: String?
         let parentIncludeDiagnosticsAtFailure: Bool?
         let materialsDriftDetected: Bool
@@ -205,6 +233,90 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         /// Persisted safe original failure incident so restoring a failed save on launch does not
         /// capture or record a brand-new error event in ErrorFeedback history (H25-15).
         let persistedIncident: ErrorIncident?
+
+        init(
+            id: UUID,
+            originIncidentID: UUID,
+            originNotesRevision: UInt64,
+            originDiagnosticsRevision: UInt64,
+            originDiagnosticsContentRevision: UInt64,
+            originSaveRequestID: UInt64,
+            snapshotDigestSHA256: String,
+            snapshotByteSize: Int,
+            spilledFilename: String,
+            defaultFilename: String,
+            isArchivedOldestDraft: Bool,
+            needsMaterialReassembly: Bool,
+            expectedMaterialEditRevision: UInt64?,
+            expectedPersistentMaterialVersionDigest: String?,
+            unverifiableMaterialBaseline: Bool = false,
+            parentNotesAtFailure: String?,
+            parentIncludeDiagnosticsAtFailure: Bool?,
+            materialsDriftDetected: Bool,
+            lastRetryErrorKey: String?,
+            includeFailureDiagnostics: Bool,
+            isOverflow: Bool,
+            persistedIncident: ErrorIncident?
+        ) {
+            self.id = id
+            self.originIncidentID = originIncidentID
+            self.originNotesRevision = originNotesRevision
+            self.originDiagnosticsRevision = originDiagnosticsRevision
+            self.originDiagnosticsContentRevision = originDiagnosticsContentRevision
+            self.originSaveRequestID = originSaveRequestID
+            self.snapshotDigestSHA256 = snapshotDigestSHA256
+            self.snapshotByteSize = snapshotByteSize
+            self.spilledFilename = spilledFilename
+            self.defaultFilename = defaultFilename
+            self.isArchivedOldestDraft = isArchivedOldestDraft
+            self.needsMaterialReassembly = needsMaterialReassembly
+            self.expectedMaterialEditRevision = expectedMaterialEditRevision
+            self.expectedPersistentMaterialVersionDigest = expectedPersistentMaterialVersionDigest
+            self.unverifiableMaterialBaseline = unverifiableMaterialBaseline
+            self.parentNotesAtFailure = parentNotesAtFailure
+            self.parentIncludeDiagnosticsAtFailure = parentIncludeDiagnosticsAtFailure
+            self.materialsDriftDetected = materialsDriftDetected
+            self.lastRetryErrorKey = lastRetryErrorKey
+            self.includeFailureDiagnostics = includeFailureDiagnostics
+            self.isOverflow = isOverflow
+            self.persistedIncident = persistedIncident
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case id, originIncidentID, originNotesRevision, originDiagnosticsRevision
+            case originDiagnosticsContentRevision, originSaveRequestID, snapshotDigestSHA256
+            case snapshotByteSize, spilledFilename, defaultFilename, isArchivedOldestDraft
+            case needsMaterialReassembly, expectedMaterialEditRevision
+            case expectedPersistentMaterialVersionDigest, unverifiableMaterialBaseline
+            case parentNotesAtFailure, parentIncludeDiagnosticsAtFailure, materialsDriftDetected
+            case lastRetryErrorKey, includeFailureDiagnostics, isOverflow, persistedIncident
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(UUID.self, forKey: .id)
+            originIncidentID = try c.decode(UUID.self, forKey: .originIncidentID)
+            originNotesRevision = try c.decode(UInt64.self, forKey: .originNotesRevision)
+            originDiagnosticsRevision = try c.decode(UInt64.self, forKey: .originDiagnosticsRevision)
+            originDiagnosticsContentRevision = try c.decode(UInt64.self, forKey: .originDiagnosticsContentRevision)
+            originSaveRequestID = try c.decode(UInt64.self, forKey: .originSaveRequestID)
+            snapshotDigestSHA256 = try c.decode(String.self, forKey: .snapshotDigestSHA256)
+            snapshotByteSize = try c.decode(Int.self, forKey: .snapshotByteSize)
+            spilledFilename = try c.decode(String.self, forKey: .spilledFilename)
+            defaultFilename = try c.decode(String.self, forKey: .defaultFilename)
+            isArchivedOldestDraft = try c.decode(Bool.self, forKey: .isArchivedOldestDraft)
+            needsMaterialReassembly = try c.decode(Bool.self, forKey: .needsMaterialReassembly)
+            expectedMaterialEditRevision = try c.decodeIfPresent(UInt64.self, forKey: .expectedMaterialEditRevision)
+            expectedPersistentMaterialVersionDigest = try c.decodeIfPresent(String.self, forKey: .expectedPersistentMaterialVersionDigest)
+            unverifiableMaterialBaseline = try c.decodeIfPresent(Bool.self, forKey: .unverifiableMaterialBaseline) ?? false
+            parentNotesAtFailure = try c.decodeIfPresent(String.self, forKey: .parentNotesAtFailure)
+            parentIncludeDiagnosticsAtFailure = try c.decodeIfPresent(Bool.self, forKey: .parentIncludeDiagnosticsAtFailure)
+            materialsDriftDetected = try c.decode(Bool.self, forKey: .materialsDriftDetected)
+            lastRetryErrorKey = try c.decodeIfPresent(String.self, forKey: .lastRetryErrorKey)
+            includeFailureDiagnostics = try c.decode(Bool.self, forKey: .includeFailureDiagnostics)
+            isOverflow = try c.decode(Bool.self, forKey: .isOverflow)
+            persistedIncident = try c.decodeIfPresent(ErrorIncident.self, forKey: .persistedIncident)
+        }
     }
 
     private struct PersistedFailedSaveIndex: Codable {
@@ -303,6 +415,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     @Published private(set) var dismissedArchivedCleanupFailures: [PendingArchivedCleanupFailure] = []
     /// Surfaceable cleanup failures when deleting a spilled failed-report file fails (H24-18).
     @Published var failedSpillCleanupFailures: [PendingSpillCleanupFailure] = []
+    /// True when launch reconciliation encountered an unreadable recovery index or transiently
+    /// unreadable failed-save payload, preserving unresolved records and surfacing retry (H26-06).
+    @Published private(set) var hasIncompleteFailedSaveInventory: Bool = false
+    /// Unreadable persisted records retained across subsequent saves/dismissals so healthy relaunch
+    /// never deletes payloads that failed transiently on an earlier read (H26-06).
+    private var retainedUnreadablePersistedRecords: [UUID: PersistedFailedSaveRecord] = [:]
+    /// Explicitly resolved/dismissed failed-save IDs merged as removals during locked index commits (H26-07).
+    private var pendingExplicitlyRemovedFailedSaveIDs: Set<UUID> = []
     var failedSpillCleanupURLs: [URL] { failedSpillCleanupFailures.map(\.url) }
     /// Contextual copy/browser failure record preserved across draft switches & settings changes (H22-45).
     @Published var operationActionFailure: OperationActionFailure? = nil
@@ -345,20 +465,107 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     static var failedSaveSpillDirectoryEnumeratorForTesting: ((URL) throws -> [URL])? = nil
     static var failedSaveIndexReaderForTesting: ((URL) throws -> Data)? = nil
     static var failedSaveIndexWriterForTesting: ((Data, URL) throws -> Void)? = nil
+    static var failedSaveLockTimeoutForTesting: TimeInterval? = nil
+    static var beforeFailedSaveIndexPublishHookForTesting: ((URL) -> Void)? = nil
     static var beforeReportWriteHookForTesting: ((URL) -> Void)? = nil
     private static let failedSaveSpillIOQueue = DispatchQueue(label: "com.xykong.Markdown.FailedReportSaveSpillIO", qos: .userInitiated)
+    private nonisolated static let failedSaveInFlightLock = NSLock()
+    private nonisolated(unsafe) static var activeInFlightSpillFilenamesByDir: [String: [String: Int]] = [:]
     private static let failedSaveIndexFilename = "failed-saves-index.json"
     private static var maxFailedSaveInMemoryBytes: Int { maxFailedSaveInMemoryBytesForTesting ?? (8 * 1024 * 1024) }
     private static var maxFailedSaveIndexBytes: Int { maxFailedSaveIndexBytesForTesting ?? (4 * 1024 * 1024) }
     private static let maxInlineParentNotesInIndexBytes = 64 * 1024
 
+    private nonisolated static func registerInFlightSpillFilenames(_ filenames: [String], in dir: URL) {
+        guard !filenames.isEmpty else { return }
+        let key = dir.standardizedFileURL.path
+        failedSaveInFlightLock.lock()
+        var counts = activeInFlightSpillFilenamesByDir[key] ?? [:]
+        for name in filenames {
+            counts[name, default: 0] += 1
+        }
+        activeInFlightSpillFilenamesByDir[key] = counts
+        failedSaveInFlightLock.unlock()
+    }
+
+    private nonisolated static func unregisterInFlightSpillFilenames(_ filenames: [String], in dir: URL) {
+        guard !filenames.isEmpty else { return }
+        let key = dir.standardizedFileURL.path
+        failedSaveInFlightLock.lock()
+        if var counts = activeInFlightSpillFilenamesByDir[key] {
+            for name in filenames {
+                if let existing = counts[name] {
+                    if existing <= 1 {
+                        counts.removeValue(forKey: name)
+                    } else {
+                        counts[name] = existing - 1
+                    }
+                }
+            }
+            if counts.isEmpty {
+                activeInFlightSpillFilenamesByDir.removeValue(forKey: key)
+            } else {
+                activeInFlightSpillFilenamesByDir[key] = counts
+            }
+        }
+        failedSaveInFlightLock.unlock()
+    }
+
+    private nonisolated static func inFlightSpillFilenames(in dir: URL) -> Set<String> {
+        let key = dir.standardizedFileURL.path
+        failedSaveInFlightLock.lock()
+        defer { failedSaveInFlightLock.unlock() }
+        return Set(activeInFlightSpillFilenamesByDir[key]?.keys ?? [:].keys)
+    }
+
+    /// Acquires a bounded cross-process advisory lock (`O_EXLOCK | O_NONBLOCK`) coordinating
+    /// failed-save spill payload publication, index reload-merge-delta, and orphan reclamation (H26-07).
+    private nonisolated static func withFailedSaveSpillLock<T>(
+        in dir: URL,
+        enabled: Bool,
+        timeout: TimeInterval = 5.0,
+        _ body: () throws -> T
+    ) throws -> T {
+        guard enabled else { return try body() }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let lockURL = dir.appendingPathComponent(".failed-saves-index.lock")
+        let deadline = Date().timeIntervalSinceReferenceDate + max(0.05, timeout)
+        var fd: Int32 = -1
+        while true {
+            fd = lockURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { errno = EINVAL; return -1 }
+                return Darwin.open(path, O_CREAT | O_RDWR | O_NOFOLLOW | O_EXLOCK | O_NONBLOCK, 0o600)
+            }
+            if fd >= 0 { break }
+            let openErr = errno
+            if openErr == EINTR { continue }
+            if openErr == EWOULDBLOCK || openErr == EAGAIN {
+                if Date().timeIntervalSinceReferenceDate >= deadline {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                }
+                usleep(10_000)
+                continue
+            }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(openErr))
+        }
+        defer { Darwin.close(fd) }
+        return try body()
+    }
+
     // Thread-safe termination tracking covering BOTH failed-report payload spills AND durable
-    // index commits so Quit never interrupts the only recovery write for a failed report (H25-13).
+    // index commits per entry and index generation so resolving/dismissing the final failed save
+    // clears its quit warning while independent unresolved entries stay blocked (H25-13, H26-16).
     private final class RecoveryPersistenceTracker: @unchecked Sendable {
         let lock = NSLock()
         var activeTokens: Set<UUID> = []
-        var failedPersistence = false
+        var failedEntryIDs: Set<UUID> = []
+        var failedIndexGeneration: UInt64? = nil
+        var nextIndexGeneration: UInt64 = 0
         var waiters: [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)] = []
+
+        var hasFailureLocked: Bool {
+            !failedEntryIDs.isEmpty || failedIndexGeneration != nil
+        }
     }
     private nonisolated let recoveryPersistenceTracker = RecoveryPersistenceTracker()
 
@@ -366,7 +573,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let tracker = recoveryPersistenceTracker
         tracker.lock.lock()
         defer { tracker.lock.unlock() }
-        return !tracker.activeTokens.isEmpty || tracker.failedPersistence
+        return !tracker.activeTokens.isEmpty || tracker.hasFailureLocked
     }
 
     nonisolated func beginRecoveryPersistenceToken() -> UUID {
@@ -378,19 +585,56 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         return token
     }
 
-    nonisolated func endRecoveryPersistenceToken(_ token: UUID, durable: Bool) {
+    private nonisolated func allocateRecoveryIndexGeneration() -> UInt64 {
+        let tracker = recoveryPersistenceTracker
+        tracker.lock.lock()
+        defer { tracker.lock.unlock() }
+        tracker.nextIndexGeneration &+= 1
+        return tracker.nextIndexGeneration
+    }
+
+    private nonisolated func markEntryResolvedInRecoveryTracker(_ entryID: UUID) {
+        let tracker = recoveryPersistenceTracker
+        tracker.lock.lock()
+        tracker.failedEntryIDs.remove(entryID)
+        tracker.lock.unlock()
+    }
+
+    nonisolated func endRecoveryPersistenceToken(
+        _ token: UUID,
+        durable: Bool,
+        indexGeneration: UInt64? = nil,
+        indexSaved: Bool? = nil,
+        succeededEntryIDs: [UUID] = [],
+        failedEntryIDs: [UUID] = []
+    ) {
         let tracker = recoveryPersistenceTracker
         tracker.lock.lock()
         let removed = tracker.activeTokens.remove(token) != nil
         if removed {
-            if !durable {
-                tracker.failedPersistence = true
-            } else if tracker.activeTokens.isEmpty {
-                tracker.failedPersistence = false
+            for id in succeededEntryIDs {
+                tracker.failedEntryIDs.remove(id)
+            }
+            for id in failedEntryIDs {
+                tracker.failedEntryIDs.insert(id)
+            }
+            if let gen = indexGeneration {
+                if indexSaved == true {
+                    if let failedGen = tracker.failedIndexGeneration, gen >= failedGen {
+                        tracker.failedIndexGeneration = nil
+                    }
+                } else {
+                    tracker.failedIndexGeneration = max(tracker.failedIndexGeneration ?? 0, gen)
+                }
+            } else if !durable {
+                tracker.nextIndexGeneration &+= 1
+                tracker.failedIndexGeneration = max(tracker.failedIndexGeneration ?? 0, tracker.nextIndexGeneration)
+            } else if failedEntryIDs.isEmpty && tracker.activeTokens.isEmpty {
+                tracker.failedIndexGeneration = nil
             }
         }
         let isEmpty = tracker.activeTokens.isEmpty
-        let ok = !tracker.failedPersistence
+        let ok = !tracker.hasFailureLocked
         let waitersToRun: [(id: UUID, timer: DispatchSourceTimer, completion: (Bool) -> Void)]
         if isEmpty {
             waitersToRun = tracker.waiters
@@ -409,7 +653,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let tracker = recoveryPersistenceTracker
         tracker.lock.lock()
         tracker.activeTokens.removeAll()
-        tracker.failedPersistence = false
+        tracker.failedEntryIDs.removeAll()
+        tracker.failedIndexGeneration = nil
+        tracker.nextIndexGeneration = 0
         let waitersToCancel = tracker.waiters
         tracker.waiters.removeAll()
         tracker.lock.unlock()
@@ -420,7 +666,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let tracker = recoveryPersistenceTracker
         tracker.lock.lock()
         if tracker.activeTokens.isEmpty {
-            let ok = !tracker.failedPersistence
+            let ok = !tracker.hasFailureLocked
             tracker.lock.unlock()
             DispatchQueue.main.async { completion(ok) }
             return
@@ -561,14 +807,31 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         )
     }
 
-    private func scheduleEvictedMaterialCleanup(for evictedID: UUID, label: String) {
-        FeedbackMaterialWindow.discardArchivedMaterials(for: evictedID, isEvictedCleanup: true) { [weak self] removed, error in
+    private func scheduleEvictedMaterialCleanup(
+        for evictedID: UUID,
+        label: String,
+        expectedExportedInventory: FeedbackMaterialWindow.ExportedMaterialInventory? = nil,
+        evictedDraft: ArchivedDraft? = nil
+    ) {
+        FeedbackMaterialWindow.discardArchivedMaterials(
+            for: evictedID,
+            isEvictedCleanup: true,
+            expectedExportedInventory: expectedExportedInventory
+        ) { [weak self] removed, error in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if removed {
                     self.archivedMaterialCleanupFailures.removeAll { $0.id == evictedID }
                     self.dismissedArchivedCleanupFailures.removeAll { $0.id == evictedID }
                 } else {
+                    let inventoryChanged = ((error as NSError?)?.userInfo["inventoryChanged"] as? Bool) == true
+                    if inventoryChanged, let evictedDraft,
+                       self.trackingIncident.id != evictedDraft.id,
+                       !self.previousDrafts.contains(where: { $0.id == evictedDraft.id }) {
+                        // H26-03: Preserve/restore the evicted oldest draft when disk materials
+                        // changed after assembly so the draft stays recoverable for review!
+                        self.previousDrafts.append(evictedDraft)
+                    }
                     let incident = ErrorFeedback.capture(.fileRead, error: error, reason: .operationFailed, stage: "material-evict-cleanup")
                     let failureDraft = IncidentDraft(incident)
                     failureDraft.includeDocument = false
@@ -579,14 +842,21 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         id: evictedID,
                         label: label,
                         failureDraft: failureDraft,
-                        includeDiagnostics: currentInclude
+                        includeDiagnostics: currentInclude,
+                        expectedExportedInventory: expectedExportedInventory,
+                        evictedDraft: evictedDraft,
+                        inventoryChanged: inventoryChanged
                     )
                     if let idx = self.archivedMaterialCleanupFailures.firstIndex(where: { $0.id == evictedID }) {
                         self.archivedMaterialCleanupFailures[idx] = record
                     } else {
                         self.archivedMaterialCleanupFailures.append(record)
                     }
-                    self.setManagedStatusKey("Could not remove saved reproduction drafts from disk. Keep this report and try again.")
+                    self.setManagedStatusKey(
+                        inventoryChanged
+                            ? "Reproduction materials changed on disk after export. The draft and newer files were kept for review."
+                            : "Could not remove saved reproduction drafts from disk. Keep this report and try again."
+                    )
                     if let error { self.onDiscardMaterialsFailedForTesting?(error) }
                 }
             }
@@ -594,17 +864,23 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
 
     /// Retries ONLY disk cleanup for a previously evicted/archived incident without repeating
-    /// any already-completed export, versioning retries per incident and honoring live diagnostics
-    /// opt-out changes made while cleanup ran (H19-07, H22-47).
+    /// any already-completed export, carrying the exported inventory into retries, versioning
+    /// retries per incident, and honoring live diagnostics opt-out changes made while cleanup ran (H19-07, H22-47, H26-03).
     func retryArchivedMaterialCleanup(_ evictedID: UUID, onFinished: ((Bool) -> Void)? = nil) {
         guard let existing = archivedMaterialCleanupFailures.first(where: { $0.id == evictedID }) else {
             onFinished?(false)
             return
         }
         let label = existing.label
+        let expectedInventory = existing.expectedExportedInventory
+        let evictedDraft = existing.evictedDraft
         archivedCleanupRetrySeqByIncident[evictedID, default: 0] &+= 1
         let capturedSeq = archivedCleanupRetrySeqByIncident[evictedID]!
-        FeedbackMaterialWindow.discardArchivedMaterials(for: evictedID, isEvictedCleanup: true) { [weak self] removed, error in
+        FeedbackMaterialWindow.discardArchivedMaterials(
+            for: evictedID,
+            isEvictedCleanup: true,
+            expectedExportedInventory: expectedInventory
+        ) { [weak self] removed, error in
             MainActor.assumeIsolated {
                 guard let self else { onFinished?(false); return }
                 guard self.archivedCleanupRetrySeqByIncident[evictedID] == capturedSeq else {
@@ -614,7 +890,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 if removed {
                     self.archivedMaterialCleanupFailures.removeAll { $0.id == evictedID }
                     self.dismissedArchivedCleanupFailures.removeAll { $0.id == evictedID }
-                    if self.statusKey == "Could not remove saved reproduction drafts from disk. Keep this report and try again." {
+                    if self.statusKey == "Could not remove saved reproduction drafts from disk. Keep this report and try again."
+                        || self.statusKey == "Reproduction materials changed on disk after export. The draft and newer files were kept for review." {
                         self.setManagedStatusKey(nil)
                     }
                     onFinished?(true)
@@ -623,6 +900,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         // Row was dismissed while cleanup ran: do not resurrect it (H22-47).
                         onFinished?(false)
                         return
+                    }
+                    let inventoryChanged = ((error as NSError?)?.userInfo["inventoryChanged"] as? Bool) == true
+                    if inventoryChanged, let evictedDraft,
+                       self.trackingIncident.id != evictedDraft.id,
+                       !self.previousDrafts.contains(where: { $0.id == evictedDraft.id }) {
+                        self.previousDrafts.append(evictedDraft)
                     }
                     // H22-47: Read the row's CURRENT diagnostics opt-out choice when applying failure!
                     let liveIncludeDiagnostics = self.archivedMaterialCleanupFailures[idx].includeDiagnostics
@@ -635,10 +918,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         id: evictedID,
                         label: label,
                         failureDraft: failureDraft,
-                        includeDiagnostics: liveIncludeDiagnostics
+                        includeDiagnostics: liveIncludeDiagnostics,
+                        expectedExportedInventory: expectedInventory,
+                        evictedDraft: evictedDraft,
+                        inventoryChanged: inventoryChanged
                     )
                     self.archivedMaterialCleanupFailures[idx] = updated
-                    self.setManagedStatusKey("Could not remove saved reproduction drafts from disk. Keep this report and try again.")
+                    self.setManagedStatusKey(
+                        inventoryChanged
+                            ? "Reproduction materials changed on disk after export. The draft and newer files were kept for review."
+                            : "Could not remove saved reproduction drafts from disk. Keep this report and try again."
+                    )
                     if let error { self.onDiscardMaterialsFailedForTesting?(error) }
                     onFinished?(false)
                 }
@@ -842,7 +1132,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 return
             }
             let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
-            if let writer {
+            if expectation == .captureTimedOut {
+                writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+            } else if let writer {
                 writeResult = Result {
                     try writer(snapshot, url)
                     return PrivateFileWriter.lstatRevision(at: url)
@@ -1012,129 +1304,237 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
 
-    private func buildPersistedFailedSaveIndexSnapshot(stripOversizedParentNotes: Bool = false) -> PersistedFailedSaveIndex {
-        func boundedParentNotes(_ raw: String?) -> String? {
-            guard let raw else { return nil }
+    private func makePersistedRecord(
+        for entry: FailedReportSave,
+        spilledFilename: String,
+        isOverflow: Bool,
+        stripOversizedParentNotes: Bool
+    ) -> PersistedFailedSaveRecord {
+        let boundedNotes: String? = {
+            guard let raw = entry.parentNotesAtFailure else { return nil }
             if stripOversizedParentNotes || raw.utf8.count > Self.maxInlineParentNotesInIndexBytes {
                 return nil
             }
             return raw
-        }
+        }()
+        return PersistedFailedSaveRecord(
+            id: entry.id,
+            originIncidentID: entry.originIncidentID,
+            originNotesRevision: entry.originNotesRevision,
+            originDiagnosticsRevision: entry.originDiagnosticsRevision,
+            originDiagnosticsContentRevision: entry.originDiagnosticsContentRevision,
+            originSaveRequestID: entry.originSaveRequestID,
+            snapshotDigestSHA256: entry.snapshotDigestSHA256,
+            snapshotByteSize: entry.snapshotByteSize,
+            spilledFilename: spilledFilename,
+            defaultFilename: entry.defaultFilename,
+            isArchivedOldestDraft: entry.isArchivedOldestDraft,
+            needsMaterialReassembly: entry.needsMaterialReassembly,
+            expectedMaterialEditRevision: entry.expectedMaterialEditRevision,
+            expectedPersistentMaterialVersionDigest: entry.expectedPersistentMaterialVersionDigest,
+            unverifiableMaterialBaseline: entry.unverifiableMaterialBaseline,
+            parentNotesAtFailure: boundedNotes,
+            parentIncludeDiagnosticsAtFailure: entry.parentIncludeDiagnosticsAtFailure,
+            materialsDriftDetected: entry.materialsDriftDetected,
+            lastRetryErrorKey: entry.lastRetryErrorKey,
+            includeFailureDiagnostics: entry.includeFailureDiagnostics,
+            isOverflow: isOverflow,
+            persistedIncident: entry.failureDraft.incident
+        )
+    }
+
+    private func buildPersistedFailedSaveIndexSnapshot(
+        extraSpilledFilenameByID: [UUID: String] = [:],
+        stripOversizedParentNotes: Bool = false
+    ) -> PersistedFailedSaveIndex {
         var records: [PersistedFailedSaveRecord] = []
         for entry in overflowFailedReportSaves {
-            guard let url = entry.spilledSnapshotURL else { continue }
-            records.append(PersistedFailedSaveRecord(
-                id: entry.id,
-                originIncidentID: entry.originIncidentID,
-                originNotesRevision: entry.originNotesRevision,
-                originDiagnosticsRevision: entry.originDiagnosticsRevision,
-                originDiagnosticsContentRevision: entry.originDiagnosticsContentRevision,
-                originSaveRequestID: entry.originSaveRequestID,
-                snapshotDigestSHA256: entry.snapshotDigestSHA256,
-                snapshotByteSize: entry.snapshotByteSize,
-                spilledFilename: url.lastPathComponent,
-                defaultFilename: entry.defaultFilename,
-                isArchivedOldestDraft: entry.isArchivedOldestDraft,
-                needsMaterialReassembly: entry.needsMaterialReassembly,
-                expectedMaterialEditRevision: entry.expectedMaterialEditRevision,
-                expectedPersistentMaterialVersionDigest: entry.expectedPersistentMaterialVersionDigest,
-                parentNotesAtFailure: boundedParentNotes(entry.parentNotesAtFailure),
-                parentIncludeDiagnosticsAtFailure: entry.parentIncludeDiagnosticsAtFailure,
-                materialsDriftDetected: entry.materialsDriftDetected,
-                lastRetryErrorKey: entry.lastRetryErrorKey,
-                includeFailureDiagnostics: entry.includeFailureDiagnostics,
-                isOverflow: true,
-                persistedIncident: entry.failureDraft.incident
-            ))
+            guard let filename = extraSpilledFilenameByID[entry.id] ?? entry.spilledSnapshotURL?.lastPathComponent else { continue }
+            records.append(makePersistedRecord(for: entry, spilledFilename: filename, isOverflow: true, stripOversizedParentNotes: stripOversizedParentNotes))
         }
         for entry in failedReportSaves {
-            guard let url = entry.spilledSnapshotURL else { continue }
-            records.append(PersistedFailedSaveRecord(
-                id: entry.id,
-                originIncidentID: entry.originIncidentID,
-                originNotesRevision: entry.originNotesRevision,
-                originDiagnosticsRevision: entry.originDiagnosticsRevision,
-                originDiagnosticsContentRevision: entry.originDiagnosticsContentRevision,
-                originSaveRequestID: entry.originSaveRequestID,
-                snapshotDigestSHA256: entry.snapshotDigestSHA256,
-                snapshotByteSize: entry.snapshotByteSize,
-                spilledFilename: url.lastPathComponent,
-                defaultFilename: entry.defaultFilename,
-                isArchivedOldestDraft: entry.isArchivedOldestDraft,
-                needsMaterialReassembly: entry.needsMaterialReassembly,
-                expectedMaterialEditRevision: entry.expectedMaterialEditRevision,
-                expectedPersistentMaterialVersionDigest: entry.expectedPersistentMaterialVersionDigest,
-                parentNotesAtFailure: boundedParentNotes(entry.parentNotesAtFailure),
-                parentIncludeDiagnosticsAtFailure: entry.parentIncludeDiagnosticsAtFailure,
-                materialsDriftDetected: entry.materialsDriftDetected,
-                lastRetryErrorKey: entry.lastRetryErrorKey,
-                includeFailureDiagnostics: entry.includeFailureDiagnostics,
-                isOverflow: false,
-                persistedIncident: entry.failureDraft.incident
-            ))
+            guard let filename = extraSpilledFilenameByID[entry.id] ?? entry.spilledSnapshotURL?.lastPathComponent else { continue }
+            records.append(makePersistedRecord(for: entry, spilledFilename: filename, isOverflow: false, stripOversizedParentNotes: stripOversizedParentNotes))
         }
         return PersistedFailedSaveIndex(version: 1, entries: records)
     }
 
+    /// Reads, merges, and atomically publishes `failed-saves-index.json` under the shared cross-process
+    /// lock so concurrent app instances never erase each other's entries and transiently unreadable
+    /// records/indexes are preserved instead of deleted (H26-06, H26-07).
+    private nonisolated static func mergeAndPublishIndexLocked(
+        localRecords: [PersistedFailedSaveRecord],
+        strippedLocalRecords: [PersistedFailedSaveRecord],
+        retainedUnreadableRecords: [UUID: PersistedFailedSaveRecord],
+        explicitlyRemovedIDs: Set<UUID>,
+        spillDir: URL,
+        indexURL: URL,
+        maxIndexBytes: Int,
+        customIndexReader: ((URL) throws -> Data)?,
+        customIndexWriter: ((Data, URL) throws -> Void)?
+    ) throws {
+        var diskEntries: [PersistedFailedSaveRecord] = []
+        do {
+            let rawIndex: Data
+            if let customIndexReader {
+                rawIndex = try customIndexReader(indexURL)
+                if rawIndex.count > maxIndexBytes {
+                    throw CocoaError(.fileReadTooLarge)
+                }
+            } else {
+                rawIndex = try BoundedFileReader.read(indexURL, maxBytes: maxIndexBytes, rejectSymlink: true)
+            }
+            let decoded = try JSONDecoder().decode(PersistedFailedSaveIndex.self, from: rawIndex)
+            diskEntries = decoded.entries
+        } catch {
+            if !isNoSuchFileError(error) {
+                // H26-06: Never overwrite or delete an unreadable existing recovery index!
+                throw error
+            }
+        }
+
+        func buildMerged(_ localList: [PersistedFailedSaveRecord]) -> [PersistedFailedSaveRecord] {
+            var byID: [UUID: PersistedFailedSaveRecord] = [:]
+            var orderedIDs: [UUID] = []
+            func upsert(_ rec: PersistedFailedSaveRecord) {
+                if byID[rec.id] == nil {
+                    orderedIDs.append(rec.id)
+                }
+                byID[rec.id] = rec
+            }
+            for rec in diskEntries where !explicitlyRemovedIDs.contains(rec.id) {
+                upsert(rec)
+            }
+            for rec in retainedUnreadableRecords.values where !explicitlyRemovedIDs.contains(rec.id) {
+                if byID[rec.id] == nil {
+                    upsert(rec)
+                }
+            }
+            for rec in localList where !explicitlyRemovedIDs.contains(rec.id) {
+                upsert(rec)
+            }
+            return orderedIDs.compactMap { byID[$0] }
+        }
+
+        let mergedEntries = buildMerged(localRecords)
+        if mergedEntries.isEmpty {
+            do {
+                try FileManager.default.removeItem(at: indexURL)
+            } catch {
+                if !isNoSuchFileError(error) {
+                    throw error
+                }
+            }
+            return
+        }
+
+        var data = try JSONEncoder().encode(PersistedFailedSaveIndex(version: 1, entries: mergedEntries))
+        if data.count > maxIndexBytes {
+            let strippedMerged = buildMerged(strippedLocalRecords)
+            data = try JSONEncoder().encode(PersistedFailedSaveIndex(version: 1, entries: strippedMerged))
+        }
+        guard data.count <= maxIndexBytes else {
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        if let customIndexWriter {
+            try customIndexWriter(data, indexURL)
+        } else {
+            try PrivateFileWriter.writeAtomic(data, to: indexURL)
+        }
+    }
+
     private func persistFailedSaveIndexAsync(
         priorSpillSucceeded: Bool = true,
+        retiringSpillURLAfterCommit: URL? = nil,
         recoveryToken: UUID? = nil,
+        succeededEntryIDs: [UUID] = [],
+        failedEntryIDs: [UUID] = [],
         completion: (() -> Void)? = nil
     ) {
+        let effectiveToken = recoveryToken ?? beginRecoveryPersistenceToken()
+        let indexGeneration = allocateRecoveryIndexGeneration()
         let index = buildPersistedFailedSaveIndexSnapshot()
         let strippedFallback = buildPersistedFailedSaveIndexSnapshot(stripOversizedParentNotes: true)
+        let retainedUnreadable = retainedUnreadablePersistedRecords
+        let removedIDs = pendingExplicitlyRemovedFailedSaveIDs
         let spillDir = Self.failedSaveSpillDirectory
         let indexURL = spillDir.appendingPathComponent(Self.failedSaveIndexFilename)
         let maxIndexBytes = Self.maxFailedSaveIndexBytes
+        let customIndexReader = Self.failedSaveIndexReaderForTesting
         let customIndexWriter = Self.failedSaveIndexWriterForTesting
+        let customRemover = Self.failedSaveSpillRemoverForTesting
+        let lockTimeout = Self.failedSaveLockTimeoutForTesting ?? 5.0
+        let useRealLock = (customIndexReader == nil && customIndexWriter == nil)
+        let effectiveRemover = customRemover ?? { try FileManager.default.removeItem(at: $0) }
         Self.failedSaveSpillIOQueue.async { [weak self] in
             var indexSaved = false
+            var retirementError: Error? = nil
             do {
-                if index.entries.isEmpty {
-                    do {
-                        try FileManager.default.removeItem(at: indexURL)
-                        indexSaved = true
-                    } catch {
-                        if Self.isNoSuchFileError(error) {
-                            indexSaved = true
-                        } else {
-                            throw error
+                try Self.withFailedSaveSpillLock(in: spillDir, enabled: useRealLock, timeout: lockTimeout) {
+                    try Self.mergeAndPublishIndexLocked(
+                        localRecords: index.entries,
+                        strippedLocalRecords: strippedFallback.entries,
+                        retainedUnreadableRecords: retainedUnreadable,
+                        explicitlyRemovedIDs: removedIDs,
+                        spillDir: spillDir,
+                        indexURL: indexURL,
+                        maxIndexBytes: maxIndexBytes,
+                        customIndexReader: customIndexReader,
+                        customIndexWriter: customIndexWriter
+                    )
+                    indexSaved = true
+                    if let retiredURL = retiringSpillURLAfterCommit {
+                        do {
+                            try effectiveRemover(retiredURL)
+                        } catch {
+                            if !Self.isNoSuchFileError(error) {
+                                retirementError = error
+                            }
                         }
                     }
-                } else {
-                    var data = try JSONEncoder().encode(index)
-                    if data.count > maxIndexBytes {
-                        data = try JSONEncoder().encode(strippedFallback)
-                    }
-                    guard data.count <= maxIndexBytes else {
-                        throw CocoaError(.fileWriteUnknown)
-                    }
-                    try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                    if let customIndexWriter {
-                        try customIndexWriter(data, indexURL)
-                    } else {
-                        try PrivateFileWriter.writeAtomic(data, to: indexURL)
-                    }
-                    indexSaved = true
                 }
             } catch {
                 indexSaved = false
             }
             let fullyDurable = priorSpillSucceeded && indexSaved
-            if let recoveryToken, let self {
-                self.endRecoveryPersistenceToken(recoveryToken, durable: fullyDurable)
+            if let self {
+                self.endRecoveryPersistenceToken(
+                    effectiveToken,
+                    durable: fullyDurable,
+                    indexGeneration: indexGeneration,
+                    indexSaved: indexSaved,
+                    succeededEntryIDs: succeededEntryIDs,
+                    failedEntryIDs: failedEntryIDs
+                )
             }
             Task { @MainActor [weak self] in
-                if !indexSaved, let self {
-                    self.setManagedStatusKey("Could not save recovery metadata for failed reports. Keep this window open and save a copy.")
+                if let self {
+                    if indexSaved {
+                        self.pendingExplicitlyRemovedFailedSaveIDs.subtract(removedIDs)
+                        if let retiredURL = retiringSpillURLAfterCommit {
+                            if let retirementError {
+                                self.recordFailedSpillCleanupFailure(url: retiredURL, error: retirementError)
+                            } else {
+                                self.failedSpillCleanupFailures.removeAll { $0.url.standardizedFileURL == retiredURL.standardizedFileURL }
+                            }
+                        }
+                        if self.statusKey == "Could not save recovery metadata for failed reports. Keep this window open and save a copy." {
+                            self.setManagedStatusKey(nil)
+                        }
+                    } else {
+                        self.setManagedStatusKey("Could not save recovery metadata for failed reports. Keep this window open and save a copy.")
+                    }
                 }
                 completion?()
             }
         }
     }
 
-    /// Reconciles persisted failed-save spill files against their on-disk index on launch:
-    /// restores valid indexed snapshots WITHOUT recording fresh error events in history (`H25-15`),
+    /// Reconciles persisted failed-save spill files against their on-disk index on launch under
+    /// the shared cross-process lock: restores valid indexed snapshots WITHOUT recording fresh
+    /// error events in history (`H25-15`), preserves transiently unreadable records across later
+    /// mutations (`H26-06`), skips active in-flight spills from concurrent writers (`H26-07`),
     /// skips orphan deletion whenever the recovery index is unreadable/oversized/corrupt or any
     /// payload fails transiently (`H25-01`), and surfaces confirmed deletion failures (`H24-18`).
     func reconcilePersistedFailedSavesOnLaunch(completion: (() -> Void)? = nil) {
@@ -1146,6 +1546,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let reader = Self.failedSaveSpillReaderForTesting
         let remover = Self.failedSaveSpillRemoverForTesting ?? { try FileManager.default.removeItem(at: $0) }
         let enumerator = Self.failedSaveSpillDirectoryEnumeratorForTesting
+        let lockTimeout = Self.failedSaveLockTimeoutForTesting ?? 5.0
+        let useRealLock = (indexReader == nil && enumerator == nil)
         Self.failedSaveSpillIOQueue.async { [weak self] in
             enum IndexReadClassification {
                 case absent
@@ -1153,129 +1555,158 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 case unreadableOrCorrupt
             }
 
-            let indexState: IndexReadClassification = {
-                do {
-                    let rawIndex: Data
-                    if let indexReader {
-                        rawIndex = try indexReader(indexURL)
-                        if rawIndex.count > maxIndexBytes {
-                            return .unreadableOrCorrupt
-                        }
-                    } else {
-                        rawIndex = try BoundedFileReader.read(indexURL, maxBytes: maxIndexBytes, rejectSymlink: true)
-                    }
-                    guard let decoded = try? JSONDecoder().decode(PersistedFailedSaveIndex.self, from: rawIndex) else {
-                        return .unreadableOrCorrupt
-                    }
-                    return .loaded(decoded)
-                } catch {
-                    if Self.isNoSuchFileError(error) {
-                        return .absent
-                    }
-                    return .unreadableOrCorrupt
-                }
-            }()
-
             var validRecords: [(record: PersistedFailedSaveRecord, fileURL: URL)] = []
+            var transientUnreadableRecords: [PersistedFailedSaveRecord] = []
             var retainedRecordsForIndex: [PersistedFailedSaveRecord] = []
-            var keptFilenames = activeSpillNames
-            var indexChanged = false
+            var cleanupErrors: [(URL, Error)] = []
             var inventoryIncomplete = false
 
-            switch indexState {
-            case .unreadableOrCorrupt:
-                // H25-01: Never delete any `failed-save-*.md` or overwrite the index when the
-                // recovery index is oversized, temporarily unreadable, or undecodable!
-                inventoryIncomplete = true
-            case .absent:
-                break
-            case .loaded(let decoded):
-                for rec in decoded.entries {
-                    guard !rec.spilledFilename.contains("/"),
-                          rec.spilledFilename.hasPrefix("failed-save-"),
-                          rec.spilledFilename.hasSuffix(".md") else {
-                        indexChanged = true
-                        continue
-                    }
-                    let fileURL = spillDir.appendingPathComponent(rec.spilledFilename)
-                    let maxAllowedBytes = max(32 * 1024 * 1024, rec.snapshotByteSize)
-                    enum PayloadStatus {
-                        case valid
-                        case missing
-                        case corrupted
-                        case transientIOError
-                    }
-                    let payloadStatus: PayloadStatus = {
-                        do {
-                            let data: Data
-                            if let reader {
-                                data = try reader(fileURL)
-                            } else {
-                                data = try BoundedFileReader.read(fileURL, maxBytes: maxAllowedBytes, rejectSymlink: true)
-                            }
-                            if data.count == rec.snapshotByteSize
-                                && FeedbackAttachmentClient.digest(data) == rec.snapshotDigestSHA256
-                                && String(data: data, encoding: .utf8) != nil {
-                                return .valid
-                            }
-                            return .corrupted
-                        } catch {
-                            if Self.isNoSuchFileError(error) {
-                                return .missing
-                            }
-                            return .transientIOError
-                        }
-                    }()
-                    switch payloadStatus {
-                    case .valid:
-                        validRecords.append((rec, fileURL))
-                        retainedRecordsForIndex.append(rec)
-                        keptFilenames.insert(rec.spilledFilename)
-                    case .transientIOError:
-                        // H25-01: Preserve temporarily unreadable payloads AND their index entry!
-                        inventoryIncomplete = true
-                        retainedRecordsForIndex.append(rec)
-                        keptFilenames.insert(rec.spilledFilename)
-                    case .missing, .corrupted:
-                        indexChanged = true
-                    }
-                }
-            }
+            let runLockedWork: () -> Void = {
+                let inFlightNames = Self.inFlightSpillFilenames(in: spillDir)
+                var keptFilenames = activeSpillNames.union(inFlightNames)
+                var indexChanged = false
 
-            var cleanupErrors: [(URL, Error)] = []
-            if !inventoryIncomplete {
-                let listedURLs: [URL]
-                if let enumerator {
-                    listedURLs = (try? enumerator(spillDir)) ?? []
-                } else {
-                    listedURLs = (try? FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)) ?? []
-                }
-                for fileURL in listedURLs {
-                    let name = fileURL.lastPathComponent
-                    guard name.hasPrefix("failed-save-"), name.hasSuffix(".md"), !keptFilenames.contains(name) else {
-                        continue
-                    }
+                let indexState: IndexReadClassification = {
                     do {
-                        try remover(fileURL)
-                    } catch {
-                        if !Self.isNoSuchFileError(error) {
-                            cleanupErrors.append((fileURL, error))
+                        let rawIndex: Data
+                        if let indexReader {
+                            rawIndex = try indexReader(indexURL)
+                            if rawIndex.count > maxIndexBytes {
+                                return .unreadableOrCorrupt
+                            }
+                        } else {
+                            rawIndex = try BoundedFileReader.read(indexURL, maxBytes: maxIndexBytes, rejectSymlink: true)
                         }
+                        guard let decoded = try? JSONDecoder().decode(PersistedFailedSaveIndex.self, from: rawIndex) else {
+                            return .unreadableOrCorrupt
+                        }
+                        return .loaded(decoded)
+                    } catch {
+                        if Self.isNoSuchFileError(error) {
+                            return .absent
+                        }
+                        return .unreadableOrCorrupt
+                    }
+                }()
+
+                switch indexState {
+                case .unreadableOrCorrupt:
+                    // H25-01 / H26-06: Never delete any `failed-save-*.md` or overwrite the index when
+                    // the recovery index is oversized, temporarily unreadable, or undecodable!
+                    inventoryIncomplete = true
+                case .absent:
+                    break
+                case .loaded(let decoded):
+                    for rec in decoded.entries {
+                        guard !rec.spilledFilename.contains("/"),
+                              rec.spilledFilename.hasPrefix("failed-save-"),
+                              rec.spilledFilename.hasSuffix(".md") else {
+                            indexChanged = true
+                            continue
+                        }
+                        let fileURL = spillDir.appendingPathComponent(rec.spilledFilename)
+                        let maxAllowedBytes = max(32 * 1024 * 1024, rec.snapshotByteSize)
+                        enum PayloadStatus {
+                            case valid
+                            case missing
+                            case corrupted
+                            case transientIOError
+                        }
+                        let payloadStatus: PayloadStatus = {
+                            do {
+                                let data: Data
+                                if let reader {
+                                    data = try reader(fileURL)
+                                } else {
+                                    data = try BoundedFileReader.read(fileURL, maxBytes: maxAllowedBytes, rejectSymlink: true)
+                                }
+                                if data.count == rec.snapshotByteSize
+                                    && FeedbackAttachmentClient.digest(data) == rec.snapshotDigestSHA256
+                                    && String(data: data, encoding: .utf8) != nil {
+                                    return .valid
+                                }
+                                return .corrupted
+                            } catch {
+                                if Self.isNoSuchFileError(error) {
+                                    return .missing
+                                }
+                                return .transientIOError
+                            }
+                        }()
+                        switch payloadStatus {
+                        case .valid:
+                            validRecords.append((rec, fileURL))
+                            retainedRecordsForIndex.append(rec)
+                            keptFilenames.insert(rec.spilledFilename)
+                        case .transientIOError:
+                            // H25-01 & H26-06: Preserve temporarily unreadable payloads AND retain
+                            // their index records across subsequent store mutations!
+                            inventoryIncomplete = true
+                            transientUnreadableRecords.append(rec)
+                            retainedRecordsForIndex.append(rec)
+                            keptFilenames.insert(rec.spilledFilename)
+                        case .missing, .corrupted:
+                            indexChanged = true
+                        }
+                    }
+                }
+
+                if !inventoryIncomplete {
+                    let listedURLs: [URL]
+                    if let enumerator {
+                        listedURLs = (try? enumerator(spillDir)) ?? []
+                    } else {
+                        listedURLs = (try? FileManager.default.contentsOfDirectory(at: spillDir, includingPropertiesForKeys: nil)) ?? []
+                    }
+                    for fileURL in listedURLs {
+                        let name = fileURL.lastPathComponent
+                        guard name.hasPrefix("failed-save-"), name.hasSuffix(".md"), !keptFilenames.contains(name) else {
+                            continue
+                        }
+                        do {
+                            try remover(fileURL)
+                        } catch {
+                            if !Self.isNoSuchFileError(error) {
+                                cleanupErrors.append((fileURL, error))
+                            }
+                        }
+                    }
+                }
+
+                if indexChanged && !inventoryIncomplete {
+                    if retainedRecordsForIndex.isEmpty && activeSpillNames.isEmpty && inFlightNames.isEmpty {
+                        try? FileManager.default.removeItem(at: indexURL)
+                    } else if let data = try? JSONEncoder().encode(PersistedFailedSaveIndex(version: 1, entries: retainedRecordsForIndex)) {
+                        try? PrivateFileWriter.writeAtomic(data, to: indexURL)
                     }
                 }
             }
 
-            if indexChanged && !inventoryIncomplete {
-                if retainedRecordsForIndex.isEmpty && activeSpillNames.isEmpty {
-                    try? FileManager.default.removeItem(at: indexURL)
-                } else if let data = try? JSONEncoder().encode(PersistedFailedSaveIndex(version: 1, entries: retainedRecordsForIndex)) {
-                    try? PrivateFileWriter.writeAtomic(data, to: indexURL)
+            if useRealLock {
+                do {
+                    try Self.withFailedSaveSpillLock(in: spillDir, enabled: true, timeout: lockTimeout) {
+                        runLockedWork()
+                    }
+                } catch {
+                    // Lock contention or directory error: treat inventory as incomplete and delete nothing!
+                    inventoryIncomplete = true
                 }
+            } else {
+                runLockedWork()
             }
 
             Task { @MainActor [weak self] in
                 guard let self else { completion?(); return }
+                self.hasIncompleteFailedSaveInventory = inventoryIncomplete
+                if !inventoryIncomplete {
+                    self.retainedUnreadablePersistedRecords.removeAll()
+                } else {
+                    for rec in transientUnreadableRecords {
+                        self.retainedUnreadablePersistedRecords[rec.id] = rec
+                    }
+                }
                 for (rec, fileURL) in validRecords {
+                    self.retainedUnreadablePersistedRecords.removeValue(forKey: rec.id)
                     guard self.findFailedReportSave(rec.id) == nil else { continue }
                     // H25-15: Reconstruct the original failure draft WITHOUT calling
                     // `ErrorFeedback.capture` so restarting never records fabricated errors!
@@ -1309,6 +1740,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         needsMaterialReassembly: rec.needsMaterialReassembly,
                         expectedMaterialEditRevision: rec.expectedMaterialEditRevision,
                         expectedPersistentMaterialVersionDigest: rec.expectedPersistentMaterialVersionDigest,
+                        unverifiableMaterialBaseline: rec.unverifiableMaterialBaseline,
                         parentNotesAtFailure: rec.parentNotesAtFailure,
                         parentIncludeDiagnosticsAtFailure: rec.parentIncludeDiagnosticsAtFailure,
                         materialsDriftDetected: rec.materialsDriftDetected,
@@ -1337,16 +1769,26 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
 
-    private func cleanupSpilledSnapshotFile(for entry: FailedReportSave) {
-        guard let url = entry.spilledSnapshotURL else { return }
-        scheduleRemoveSpillFile(at: url)
+    private struct DuplicateSpillVerifyRequest {
+        let entryID: UUID
+        let storageGeneration: UInt64
+        let existingURL: URL
+        let replacementURL: URL
+        let incomingSnapshot: String
+        let expectedByteSize: Int
+        let expectedDigest: String
+        let isOverflow: Bool
+        let replacementRecord: PersistedFailedSaveRecord
+        let strippedReplacementRecord: PersistedFailedSaveRecord
     }
 
     private func enforceFailedSaveMemoryBudgetAsync(
         obsoleteSpillURLsByEntryID: [UUID: URL] = [:],
+        duplicateSpillVerifyRequest: DuplicateSpillVerifyRequest? = nil,
         recoveryToken: UUID? = nil,
         completion: (() -> Void)? = nil
     ) {
+        let effectiveRecoveryToken = recoveryToken ?? beginRecoveryPersistenceToken()
         let budget = Self.maxFailedSaveInMemoryBytes
         var total = totalFailedReportSaveInMemoryBytes
         let spillDir = Self.failedSaveSpillDirectory
@@ -1356,11 +1798,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let snapshot: String
             let targetURL: URL
             let obsoleteURL: URL?
+            let record: PersistedFailedSaveRecord
+            let strippedRecord: PersistedFailedSaveRecord
         }
         var candidates: [SpillCandidate] = []
         var remainingObsolete = obsoleteSpillURLsByEntryID
 
-        func collectIfNeeded(_ entry: inout FailedReportSave) {
+        func collectIfNeeded(_ entry: inout FailedReportSave, isOverflow: Bool) {
             guard total > budget,
                   entry.spilledSnapshotURL == nil,
                   !entry.isSpillWriteInFlight,
@@ -1370,57 +1814,243 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let target = spillDir.appendingPathComponent("failed-save-\(entry.id.uuidString)-g\(gen).md")
             let obsolete = remainingObsolete.removeValue(forKey: entry.id)
             total -= entry.inMemorySnapshotBytes
+            let rec = makePersistedRecord(for: entry, spilledFilename: target.lastPathComponent, isOverflow: isOverflow, stripOversizedParentNotes: false)
+            let strippedRec = makePersistedRecord(for: entry, spilledFilename: target.lastPathComponent, isOverflow: isOverflow, stripOversizedParentNotes: true)
             candidates.append(SpillCandidate(
                 entryID: entry.id,
                 storageGeneration: gen,
                 snapshot: entry.snapshot,
                 targetURL: target,
-                obsoleteURL: obsolete
+                obsoleteURL: obsolete,
+                record: rec,
+                strippedRecord: strippedRec
             ))
         }
 
         if total > budget {
             for i in overflowFailedReportSaves.indices where total > budget {
-                collectIfNeeded(&overflowFailedReportSaves[i])
+                collectIfNeeded(&overflowFailedReportSaves[i], isOverflow: true)
             }
             if total > budget && failedReportSaves.count > 1 {
                 for i in 0..<(failedReportSaves.count - 1) where total > budget {
-                    collectIfNeeded(&failedReportSaves[i])
+                    collectIfNeeded(&failedReportSaves[i], isOverflow: false)
                 }
             }
             if total > budget, !failedReportSaves.isEmpty {
-                collectIfNeeded(&failedReportSaves[failedReportSaves.count - 1])
+                collectIfNeeded(&failedReportSaves[failedReportSaves.count - 1], isOverflow: false)
             }
         }
 
-        // Remove any obsolete spill files for refreshed entries that now stay in RAM.
-        for obsoleteURL in remainingObsolete.values {
-            scheduleRemoveSpillFile(at: obsoleteURL)
-        }
-
-        guard !candidates.isEmpty else {
-            persistFailedSaveIndexAsync(priorSpillSucceeded: true, recoveryToken: recoveryToken, completion: completion)
+        guard !candidates.isEmpty || duplicateSpillVerifyRequest != nil else {
+            // Remove any obsolete spill files ONLY after index commit if needed.
+            let firstObsolete = remainingObsolete.values.first
+            persistFailedSaveIndexAsync(
+                priorSpillSucceeded: true,
+                retiringSpillURLAfterCommit: firstObsolete,
+                recoveryToken: effectiveRecoveryToken,
+                completion: completion
+            )
             return
         }
 
+        let indexGeneration = allocateRecoveryIndexGeneration()
+        let existingLocalRecords = buildPersistedFailedSaveIndexSnapshot().entries
+        let existingStrippedLocalRecords = buildPersistedFailedSaveIndexSnapshot(stripOversizedParentNotes: true).entries
+        let retainedUnreadable = retainedUnreadablePersistedRecords
+        let removedIDs = pendingExplicitlyRemovedFailedSaveIDs
+        let indexURL = spillDir.appendingPathComponent(Self.failedSaveIndexFilename)
+        let maxIndexBytes = Self.maxFailedSaveIndexBytes
+        let customIndexReader = Self.failedSaveIndexReaderForTesting
+        let customIndexWriter = Self.failedSaveIndexWriterForTesting
+        let customReader = Self.failedSaveSpillReaderForTesting
+        let customRemover = Self.failedSaveSpillRemoverForTesting
+        let beforeIndexPublish = Self.beforeFailedSaveIndexPublishHookForTesting
+        let lockTimeout = Self.failedSaveLockTimeoutForTesting ?? 5.0
+        let useRealLock = (customIndexReader == nil && customIndexWriter == nil)
+        let effectiveRemover = customRemover ?? { try FileManager.default.removeItem(at: $0) }
         let writer = Self.failedSaveSpillWriterForTesting ?? { data, dest in
             try FileManager.default.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             try PrivateFileWriter.writeAtomic(data, to: dest)
         }
+        var inFlightNames = candidates.map { $0.targetURL.lastPathComponent }
+        if let dup = duplicateSpillVerifyRequest {
+            inFlightNames.append(dup.existingURL.lastPathComponent)
+            inFlightNames.append(dup.replacementURL.lastPathComponent)
+        }
+        Self.registerInFlightSpillFilenames(inFlightNames, in: spillDir)
+
         Self.failedSaveSpillIOQueue.async { [weak self] in
+            defer { Self.unregisterInFlightSpillFilenames(inFlightNames, in: spillDir) }
             var outcomes: [(candidate: SpillCandidate, succeeded: Bool)] = []
-            for candidate in candidates {
-                let data = Data(candidate.snapshot.utf8)
-                do {
-                    try writer(data, candidate.targetURL)
-                    outcomes.append((candidate, true))
-                } catch {
-                    outcomes.append((candidate, false))
+            var duplicateOutcome: (request: DuplicateSpillVerifyRequest, finalURL: URL?, repaired: Bool, succeeded: Bool)? = nil
+            var indexSaved = false
+            var cleanupErrors: [(URL, Error)] = []
+
+            let lockedBody: () throws -> Void = {
+                var extraRecordsByID: [UUID: PersistedFailedSaveRecord] = [:]
+                var extraStrippedByID: [UUID: PersistedFailedSaveRecord] = [:]
+                var obsoleteToRemoveAfterCommit: [URL] = Array(remainingObsolete.values)
+
+                // H26-08: Verify existing spilled copy for duplicate failed saves before touching it;
+                // reuse verified bytes in place, or repair to a new generation and retire the broken
+                // copy ONLY after replacement bytes AND index commit are both durable!
+                if let dup = duplicateSpillVerifyRequest {
+                    let maxAllowedBytes = max(32 * 1024 * 1024, dup.expectedByteSize)
+                    let existingValid: Bool = {
+                        do {
+                            let data: Data
+                            if let customReader {
+                                data = try customReader(dup.existingURL)
+                            } else {
+                                data = try BoundedFileReader.read(dup.existingURL, maxBytes: maxAllowedBytes, rejectSymlink: true)
+                            }
+                            return data.count == dup.expectedByteSize
+                                && FeedbackAttachmentClient.digest(data) == dup.expectedDigest
+                                && String(data: data, encoding: .utf8) != nil
+                        } catch {
+                            return false
+                        }
+                    }()
+                    if existingValid {
+                        duplicateOutcome = (dup, dup.existingURL, false, true)
+                    } else {
+                        do {
+                            try writer(Data(dup.incomingSnapshot.utf8), dup.replacementURL)
+                            extraRecordsByID[dup.entryID] = dup.replacementRecord
+                            extraStrippedByID[dup.entryID] = dup.strippedReplacementRecord
+                            if dup.existingURL.standardizedFileURL != dup.replacementURL.standardizedFileURL {
+                                obsoleteToRemoveAfterCommit.append(dup.existingURL)
+                            }
+                            duplicateOutcome = (dup, dup.replacementURL, true, true)
+                        } catch {
+                            duplicateOutcome = (dup, nil, false, false)
+                        }
+                    }
+                }
+
+                for candidate in candidates {
+                    let data = Data(candidate.snapshot.utf8)
+                    do {
+                        try writer(data, candidate.targetURL)
+                        outcomes.append((candidate, true))
+                        extraRecordsByID[candidate.entryID] = candidate.record
+                        extraStrippedByID[candidate.entryID] = candidate.strippedRecord
+                        if let oldURL = candidate.obsoleteURL,
+                           oldURL.standardizedFileURL != candidate.targetURL.standardizedFileURL {
+                            obsoleteToRemoveAfterCommit.append(oldURL)
+                        }
+                    } catch {
+                        outcomes.append((candidate, false))
+                    }
+                }
+
+                beforeIndexPublish?(indexURL)
+
+                func applyExtras(_ base: [PersistedFailedSaveRecord], extras: [UUID: PersistedFailedSaveRecord]) -> [PersistedFailedSaveRecord] {
+                    var result: [PersistedFailedSaveRecord] = []
+                    var seen = Set<UUID>()
+                    for rec in base {
+                        if let replacement = extras[rec.id] {
+                            result.append(replacement)
+                        } else {
+                            result.append(rec)
+                        }
+                        seen.insert(rec.id)
+                    }
+                    for (id, rec) in extras where !seen.contains(id) {
+                        result.append(rec)
+                    }
+                    return result
+                }
+
+                let combinedLocal = applyExtras(existingLocalRecords, extras: extraRecordsByID)
+                let combinedStripped = applyExtras(existingStrippedLocalRecords, extras: extraStrippedByID)
+                try Self.mergeAndPublishIndexLocked(
+                    localRecords: combinedLocal,
+                    strippedLocalRecords: combinedStripped,
+                    retainedUnreadableRecords: retainedUnreadable,
+                    explicitlyRemovedIDs: removedIDs,
+                    spillDir: spillDir,
+                    indexURL: indexURL,
+                    maxIndexBytes: maxIndexBytes,
+                    customIndexReader: customIndexReader,
+                    customIndexWriter: customIndexWriter
+                )
+                indexSaved = true
+
+                // H26-07 & H26-08: Retire obsolete files ONLY AFTER the merged index is durable!
+                for oldURL in obsoleteToRemoveAfterCommit {
+                    do {
+                        try effectiveRemover(oldURL)
+                    } catch {
+                        if !Self.isNoSuchFileError(error) {
+                            cleanupErrors.append((oldURL, error))
+                        }
+                    }
                 }
             }
-            let allSpillsOK = outcomes.allSatisfy(\.succeeded)
+
+            do {
+                try Self.withFailedSaveSpillLock(in: spillDir, enabled: useRealLock, timeout: lockTimeout) {
+                    try lockedBody()
+                }
+            } catch {
+                indexSaved = false
+            }
+
+            var succeededEntryIDs: [UUID] = []
+            var failedEntryIDs: [UUID] = []
+            for (candidate, succeeded) in outcomes {
+                if succeeded {
+                    succeededEntryIDs.append(candidate.entryID)
+                } else {
+                    failedEntryIDs.append(candidate.entryID)
+                }
+            }
+            if let dupOut = duplicateOutcome {
+                if dupOut.succeeded {
+                    succeededEntryIDs.append(dupOut.request.entryID)
+                } else {
+                    failedEntryIDs.append(dupOut.request.entryID)
+                }
+            }
+            let allSpillsOK = failedEntryIDs.isEmpty
+            let fullyDurable = allSpillsOK && indexSaved
+            if let self {
+                self.endRecoveryPersistenceToken(
+                    effectiveRecoveryToken,
+                    durable: fullyDurable,
+                    indexGeneration: indexGeneration,
+                    indexSaved: indexSaved,
+                    succeededEntryIDs: succeededEntryIDs,
+                    failedEntryIDs: failedEntryIDs
+                )
+            }
+
             Task { @MainActor [weak self] in
                 guard let self else { completion?(); return }
+                if indexSaved {
+                    self.pendingExplicitlyRemovedFailedSaveIDs.subtract(removedIDs)
+                    if self.statusKey == "Could not save recovery metadata for failed reports. Keep this window open and save a copy." {
+                        self.setManagedStatusKey(nil)
+                    }
+                } else {
+                    self.setManagedStatusKey("Could not save recovery metadata for failed reports. Keep this window open and save a copy.")
+                }
+                if let dupOut = duplicateOutcome {
+                    if let current = self.findFailedReportSave(dupOut.request.entryID),
+                       current.storageGeneration == dupOut.request.storageGeneration {
+                        self.mutateFailedReportSave(dupOut.request.entryID) { item in
+                            item.isSpillWriteInFlight = false
+                            if let finalURL = dupOut.finalURL, dupOut.succeeded {
+                                item.spilledSnapshotURL = finalURL
+                                item.snapshot = ""
+                            }
+                        }
+                    } else if dupOut.repaired, let finalURL = dupOut.finalURL {
+                        self.scheduleRemoveSpillFile(at: finalURL)
+                    }
+                }
                 for (candidate, succeeded) in outcomes {
                     if let current = self.findFailedReportSave(candidate.entryID),
                        current.storageGeneration == candidate.storageGeneration {
@@ -1431,21 +2061,16 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 item.snapshot = ""
                             }
                         }
-                        if succeeded, let oldURL = candidate.obsoleteURL,
-                           oldURL.standardizedFileURL != candidate.targetURL.standardizedFileURL {
-                            self.scheduleRemoveSpillFile(at: oldURL)
-                        }
                     } else if succeeded {
                         // Entry was dismissed or refreshed with a newer generation while writing:
                         // delete this orphaned spill artifact cleanly off-main (H24-18, H24-20).
                         self.scheduleRemoveSpillFile(at: candidate.targetURL)
                     }
                 }
-                self.persistFailedSaveIndexAsync(
-                    priorSpillSucceeded: allSpillsOK,
-                    recoveryToken: recoveryToken,
-                    completion: completion
-                )
+                for (failedURL, err) in cleanupErrors {
+                    self.recordFailedSpillCleanupFailure(url: failedURL, error: err)
+                }
+                completion?()
             }
         }
     }
@@ -1498,29 +2123,45 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         onSpillSettled: (() -> Void)? = nil
     ) {
         let effectiveRecoveryToken = recoveryToken ?? beginRecoveryPersistenceToken()
-        // H22-46 / H24-19: Deduplicate identical frozen snapshots per incident while preserving
-        // stable ID AND refreshing storage with the incoming fresh bytes so an unreadable spill
-        // is immediately repaired instead of discarding the fresh payload!
+        let spillDir = Self.failedSaveSpillDirectory
+        // H22-46 / H24-19 / H26-08: Deduplicate identical frozen snapshots per incident while
+        // preserving stable ID, reusing a verified existing spill file in place (never deleting
+        // the sole durable disk copy just because resident memory now fits the budget!), and
+        // repairing a damaged/missing spill only AFTER replacement bytes AND index are durable!
         let matchesSamePayload: (FailedReportSave) -> Bool = { existing in
             existing.originIncidentID == entry.originIncidentID
                 && existing.snapshotDigestSHA256 == entry.snapshotDigestSHA256
                 && existing.isArchivedOldestDraft == entry.isArchivedOldestDraft
                 && existing.needsMaterialReassembly == entry.needsMaterialReassembly
         }
-        var obsoleteByID: [UUID: URL] = [:]
+        var duplicateVerifyReq: DuplicateSpillVerifyRequest? = nil
         if let existingIdx = failedReportSaves.firstIndex(where: matchesSamePayload) {
-            if let oldURL = failedReportSaves[existingIdx].spilledSnapshotURL {
-                obsoleteByID[failedReportSaves[existingIdx].id] = oldURL
-            }
-            if !entry.snapshot.isEmpty {
+            failedReportSaves[existingIdx].lastRetryErrorKey = entry.lastRetryErrorKey
+            if let existingSpillURL = failedReportSaves[existingIdx].spilledSnapshotURL, !entry.snapshot.isEmpty {
+                failedReportSaves[existingIdx].storageGeneration &+= 1
+                failedReportSaves[existingIdx].isSpillWriteInFlight = true
+                let nextGen = failedReportSaves[existingIdx].storageGeneration
+                let replacementURL = spillDir.appendingPathComponent("failed-save-\(failedReportSaves[existingIdx].id.uuidString)-g\(nextGen).md")
+                let existingRow = failedReportSaves[existingIdx]
+                duplicateVerifyReq = DuplicateSpillVerifyRequest(
+                    entryID: existingRow.id,
+                    storageGeneration: nextGen,
+                    existingURL: existingSpillURL,
+                    replacementURL: replacementURL,
+                    incomingSnapshot: entry.snapshot,
+                    expectedByteSize: existingRow.snapshotByteSize,
+                    expectedDigest: existingRow.snapshotDigestSHA256,
+                    isOverflow: false,
+                    replacementRecord: makePersistedRecord(for: existingRow, spilledFilename: replacementURL.lastPathComponent, isOverflow: false, stripOversizedParentNotes: false),
+                    strippedReplacementRecord: makePersistedRecord(for: existingRow, spilledFilename: replacementURL.lastPathComponent, isOverflow: false, stripOversizedParentNotes: true)
+                )
+            } else if !entry.snapshot.isEmpty {
                 failedReportSaves[existingIdx].snapshot = entry.snapshot
-                failedReportSaves[existingIdx].spilledSnapshotURL = nil
                 failedReportSaves[existingIdx].storageGeneration &+= 1
                 failedReportSaves[existingIdx].isSpillWriteInFlight = false
             }
-            failedReportSaves[existingIdx].lastRetryErrorKey = entry.lastRetryErrorKey
             enforceFailedSaveMemoryBudgetAsync(
-                obsoleteSpillURLsByEntryID: obsoleteByID,
+                duplicateSpillVerifyRequest: duplicateVerifyReq,
                 recoveryToken: effectiveRecoveryToken,
                 completion: onSpillSettled
             )
@@ -1528,16 +2169,29 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
         if let overflowIdx = overflowFailedReportSaves.firstIndex(where: matchesSamePayload) {
             var existing = overflowFailedReportSaves.remove(at: overflowIdx)
-            if let oldURL = existing.spilledSnapshotURL {
-                obsoleteByID[existing.id] = oldURL
-            }
-            if !entry.snapshot.isEmpty {
+            existing.lastRetryErrorKey = entry.lastRetryErrorKey
+            if let existingSpillURL = existing.spilledSnapshotURL, !entry.snapshot.isEmpty {
+                existing.storageGeneration &+= 1
+                existing.isSpillWriteInFlight = true
+                let nextGen = existing.storageGeneration
+                let replacementURL = spillDir.appendingPathComponent("failed-save-\(existing.id.uuidString)-g\(nextGen).md")
+                duplicateVerifyReq = DuplicateSpillVerifyRequest(
+                    entryID: existing.id,
+                    storageGeneration: nextGen,
+                    existingURL: existingSpillURL,
+                    replacementURL: replacementURL,
+                    incomingSnapshot: entry.snapshot,
+                    expectedByteSize: existing.snapshotByteSize,
+                    expectedDigest: existing.snapshotDigestSHA256,
+                    isOverflow: false,
+                    replacementRecord: makePersistedRecord(for: existing, spilledFilename: replacementURL.lastPathComponent, isOverflow: false, stripOversizedParentNotes: false),
+                    strippedReplacementRecord: makePersistedRecord(for: existing, spilledFilename: replacementURL.lastPathComponent, isOverflow: false, stripOversizedParentNotes: true)
+                )
+            } else if !entry.snapshot.isEmpty {
                 existing.snapshot = entry.snapshot
-                existing.spilledSnapshotURL = nil
                 existing.storageGeneration &+= 1
                 existing.isSpillWriteInFlight = false
             }
-            existing.lastRetryErrorKey = entry.lastRetryErrorKey
             failedReportSaves.append(existing)
         } else {
             failedReportSaves.append(entry)
@@ -1548,7 +2202,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             overflowFailedReportSaves.append(failedReportSaves.removeFirst())
         }
         enforceFailedSaveMemoryBudgetAsync(
-            obsoleteSpillURLsByEntryID: obsoleteByID,
+            duplicateSpillVerifyRequest: duplicateVerifyReq,
             recoveryToken: effectiveRecoveryToken,
             completion: onSpillSettled
         )
@@ -1567,16 +2221,59 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
 
-    private func removeFailedReportSaveAndBackfill(_ id: UUID) {
-        if let existing = findFailedReportSave(id) {
-            cleanupSpilledSnapshotFile(for: existing)
+    /// Updates a failed report row's diagnostics consent toggle, keeps its reporting draft aligned,
+    /// and durably persists the choice in `failed-saves-index.json` under termination tracking
+    /// whenever the row is disk-backed (H26-13).
+    func setFailedReportSaveIncludeDiagnostics(
+        _ id: UUID,
+        _ include: Bool,
+        completion: (() -> Void)? = nil
+    ) {
+        guard findFailedReportSave(id) != nil else {
+            completion?()
+            return
         }
+        var shouldPersist = false
+        mutateFailedReportSave(id) { item in
+            item.includeFailureDiagnostics = include
+            item.failureDraft.includeDiagnostics = include
+            shouldPersist = (item.spilledSnapshotURL != nil || item.isSpillWriteInFlight)
+        }
+        if shouldPersist {
+            let token = beginRecoveryPersistenceToken()
+            persistFailedSaveIndexAsync(recoveryToken: token, completion: completion)
+        } else {
+            completion?()
+        }
+    }
+
+    /// SwiftUI binding for a failed report row's "Include diagnostics" toggle that routes mutations
+    /// through `setFailedReportSaveIncludeDiagnostics(_:_:)` for durable persistence (H26-13).
+    func failedReportSaveDiagnosticsBinding(for id: UUID) -> Binding<Bool> {
+        Binding(
+            get: { self.findFailedReportSave(id)?.includeFailureDiagnostics ?? true },
+            set: { self.setFailedReportSaveIncludeDiagnostics(id, $0) }
+        )
+    }
+
+    private func removeFailedReportSaveAndBackfill(_ id: UUID, completion: (() -> Void)? = nil) {
+        let retiredURL = findFailedReportSave(id)?.spilledSnapshotURL
+        pendingExplicitlyRemovedFailedSaveIDs.insert(id)
+        retainedUnreadablePersistedRecords.removeValue(forKey: id)
+        markEntryResolvedInRecoveryTracker(id)
         failedReportSaves.removeAll { $0.id == id }
         overflowFailedReportSaves.removeAll { $0.id == id }
         while failedReportSaves.count < 8 && !overflowFailedReportSaves.isEmpty {
             failedReportSaves.insert(overflowFailedReportSaves.removeLast(), at: 0)
         }
-        persistFailedSaveIndexAsync()
+        let token = beginRecoveryPersistenceToken()
+        persistFailedSaveIndexAsync(
+            priorSpillSucceeded: true,
+            retiringSpillURLAfterCommit: retiredURL,
+            recoveryToken: token,
+            succeededEntryIDs: [id],
+            completion: completion
+        )
     }
 
     /// Surfaces at most `pageSize` (default 8) overflowed older failed report saves per activation
@@ -1588,11 +2285,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let batch = Array(overflowFailedReportSaves[startIndex...])
         overflowFailedReportSaves.removeSubrange(startIndex...)
         failedReportSaves.insert(contentsOf: batch, at: 0)
-        persistFailedSaveIndexAsync()
+        let token = beginRecoveryPersistenceToken()
+        persistFailedSaveIndexAsync(recoveryToken: token)
     }
 
-    func dismissFailedReportSave(_ id: UUID) {
-        removeFailedReportSaveAndBackfill(id)
+    func dismissFailedReportSave(_ id: UUID, completion: (() -> Void)? = nil) {
+        removeFailedReportSaveAndBackfill(id, completion: completion)
     }
 
     /// Copies the exact frozen snapshot of a failed save attempt rather than the currently active
@@ -1668,18 +2366,28 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         }
                         switch result {
                         case .success(let supplement):
+                            // H26-14: When no verified persistent digest was captured at failure time,
+                            // treat the baseline as unverifiable and require explicit review before
+                            // combining later-read disk text with the frozen report.
+                            let baselineUnverifiable = currentEntry.unverifiableMaterialBaseline
+                                || currentEntry.expectedPersistentMaterialVersionDigest == nil
                             let revisionChanged: Bool
                             if let expectedPersistent = currentEntry.expectedPersistentMaterialVersionDigest {
                                 revisionChanged = supplement.persistentMaterialVersionDigest != expectedPersistent
                             } else {
-                                revisionChanged = currentEntry.expectedMaterialEditRevision != nil
-                                    && supplement.capturedMaterialEditRevision != currentEntry.expectedMaterialEditRevision
+                                revisionChanged = baselineUnverifiable
+                                    || (currentEntry.expectedMaterialEditRevision != nil
+                                        && supplement.capturedMaterialEditRevision != currentEntry.expectedMaterialEditRevision)
                             }
                             let materialsAbsent = (supplement.markdown == nil)
                             if (revisionChanged || materialsAbsent) && !allowChangedMaterials {
                                 self.mutateFailedReportSave(id) { item in
                                     item.materialsDriftDetected = true
                                     item.lastRetryErrorKey = "Reproduction materials changed or are unavailable since this failed save. Review the current draft before copying or saving."
+                                }
+                                if currentEntry.spilledSnapshotURL != nil {
+                                    let token = self.beginRecoveryPersistenceToken()
+                                    self.persistFailedSaveIndexAsync(recoveryToken: token)
                                 }
                                 completion?(false)
                                 return
@@ -1752,7 +2460,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     return
                 }
                 let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
-                if let writer {
+                if expectation == .captureTimedOut {
+                    writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+                } else if let writer {
                     writeResult = Result {
                         try writer(finalSnapshot, url)
                         return PrivateFileWriter.lstatRevision(at: url)
@@ -1850,12 +2560,15 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         }
                         switch result {
                         case .success(let supplement):
+                            let baselineUnverifiable = currentEntry.unverifiableMaterialBaseline
+                                || currentEntry.expectedPersistentMaterialVersionDigest == nil
                             let revisionChanged: Bool
                             if let expectedPersistent = currentEntry.expectedPersistentMaterialVersionDigest {
                                 revisionChanged = supplement.persistentMaterialVersionDigest != expectedPersistent
                             } else {
-                                revisionChanged = currentEntry.expectedMaterialEditRevision != nil
-                                    && supplement.capturedMaterialEditRevision != currentEntry.expectedMaterialEditRevision
+                                revisionChanged = baselineUnverifiable
+                                    || (currentEntry.expectedMaterialEditRevision != nil
+                                        && supplement.capturedMaterialEditRevision != currentEntry.expectedMaterialEditRevision)
                             }
                             let materialsAbsent = (supplement.markdown == nil)
                             if (revisionChanged || materialsAbsent) && !allowChangedMaterials {
@@ -1863,6 +2576,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 self.mutateFailedReportSave(id) { item in
                                     item.materialsDriftDetected = true
                                     item.lastRetryErrorKey = "Reproduction materials changed or are unavailable since this failed save. Review the current draft before copying or saving."
+                                }
+                                if currentEntry.spilledSnapshotURL != nil {
+                                    let token = self.beginRecoveryPersistenceToken()
+                                    self.persistFailedSaveIndexAsync(recoveryToken: token)
                                 }
                                 completion?(false)
                                 return
@@ -2342,11 +3059,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     /// `status` only if the originating draft is still active (H9-38). Binds `draftUnchanged` to
     /// save request ID AND archive generation so an older Save-and-New request can never reset a
     /// draft after the user switched A -> B -> A or started a newer save (H10-44, H22-39).
+    /// Defaults `writer` to `nil` so production Save Report always enforces `writeAtomicWithExpectation` (H26-01).
     func saveReportAsync(
         to url: URL,
-        writer: @escaping (String, URL) throws -> Void = { content, dest in
-            try content.write(to: dest, atomically: true, encoding: .utf8)
-        },
+        writer: ((String, URL) throws -> Void)? = nil,
         completion: ((Bool) -> Void)? = nil
     ) {
         saveReportAsyncDetailed(to: url, writer: writer) { ok, _ in
@@ -2382,7 +3098,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 return
             }
             let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
-            if let writer {
+            if expectation == .captureTimedOut {
+                writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+            } else if let writer {
                 writeResult = Result {
                     try writer(snapshot, url)
                     return PrivateFileWriter.lstatRevision(at: url)
@@ -2659,7 +3377,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let customArchivedWriter = archivedDraftWriterForTesting
             let beforeHook = Self.beforeReportWriteHookForTesting
 
-            let writeExportBody: (String, Bool, UInt64, Bool, Bool) -> Void = { [weak self] reportBody, hadIncludedMaterials, capturedMaterialEditRev, hadSelectedResources, hadDistinctAlternateDiagnostics in
+            let writeExportBody: (String, Bool, UInt64, Bool, Bool, FeedbackMaterialWindow.ExportedMaterialInventory?) -> Void = { [weak self] reportBody, hadIncludedMaterials, capturedMaterialEditRev, hadSelectedResources, hadDistinctAlternateDiagnostics, exportedInventory in
                 let reportBytes = Data(reportBody.utf8)
                 DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: pubTicket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, releaseQueue in
                     if isSuperseded() {
@@ -2697,7 +3415,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         return
                     }
                     let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
-                    if let customArchivedWriter {
+                    if expectation == .captureTimedOut {
+                        writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+                    } else if let customArchivedWriter {
                         writeResult = Result {
                             try customArchivedWriter(reportBody, url)
                             return PrivateFileWriter.lstatRevision(at: url)
@@ -2772,7 +3492,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             if requestStillCurrent && oldestStillUnchangedInArchive {
                                 self.startNewReport(preserveCurrent: true, allowEvictingOldest: true, evictingDraftID: oldestID)
                                 if hadIncludedMaterials {
-                                    self.scheduleEvictedMaterialCleanup(for: oldestID, label: oldestLabel)
+                                    self.scheduleEvictedMaterialCleanup(
+                                        for: oldestID,
+                                        label: oldestLabel,
+                                        expectedExportedInventory: exportedInventory,
+                                        evictedDraft: oldest
+                                    )
                                 }
                                 self.setManagedStatusKey("Oldest draft saved. Started a new report.")
                                 completion(true)
@@ -2780,7 +3505,12 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 if oldestStillUnchangedInArchive {
                                     self.previousDrafts.removeAll { $0.id == oldestID }
                                     if hadIncludedMaterials {
-                                        self.scheduleEvictedMaterialCleanup(for: oldestID, label: oldestLabel)
+                                        self.scheduleEvictedMaterialCleanup(
+                                            for: oldestID,
+                                            label: oldestLabel,
+                                            expectedExportedInventory: exportedInventory,
+                                            evictedDraft: oldest
+                                        )
                                     }
                                 }
                                 // Active draft or archive changed during slow save: keep user's newer
@@ -2817,10 +3547,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
 
             if oldestHasMaterials {
-                // H18-03, H19-02, H19-03, H19-04, H19-10, H20-04, H20-05, H22-35: Read bounded reproduction
-                // materials (including distinct notes across retained versions while preserving
-                // diagnostic exclusions), detect distinct alternate diagnostic edits when diagnostics
-                // are included, and cancel the reserved publication ticket on every early exit/read failure!
+                // H18-03, H19-02, H19-03, H19-04, H19-10, H20-04, H20-05, H22-35, H26-03, H26-14:
+                // Read bounded reproduction materials, carry exact exported inventory into cleanup,
+                // mark read failures as unverifiable material baselines, and cancel the reserved
+                // publication ticket on every early exit/read failure!
                 let oldestNotes = oldest.notes
                 let oldestIncludeDiagnostics = oldest.includeDiagnostics
                 let oldestDiagnostics = oldest.diagnostics
@@ -2844,7 +3574,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 supplement.markdown != nil,
                                 supplement.capturedMaterialEditRevision,
                                 supplement.hasSelectedResources,
-                                supplement.hasDistinctAlternateDiagnostics
+                                supplement.hasDistinctAlternateDiagnostics,
+                                supplement.exportedInventory
                             )
                         case .failure(let readErr):
                             DestinationPublicationQueue.shared.cancelTicket(pubTicket, outcome: .failed)
@@ -2862,6 +3593,8 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                     isArchivedOldestDraft: true,
                                     needsMaterialReassembly: true,
                                     expectedMaterialEditRevision: initialMaterialEditRev,
+                                    expectedPersistentMaterialVersionDigest: nil,
+                                    unverifiableMaterialBaseline: true,
                                     parentNotesAtFailure: oldestNotes,
                                     parentIncludeDiagnosticsAtFailure: oldestIncludeDiagnostics,
                                     lastRetryErrorKey: nil,
@@ -2873,7 +3606,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     }
                 }
             } else {
-                writeExportBody(baseReportBody, false, initialMaterialEditRev, oldestHasSelectedResources, false)
+                writeExportBody(baseReportBody, false, initialMaterialEditRev, oldestHasSelectedResources, false, nil)
             }
         }
     }
@@ -3264,6 +3997,12 @@ struct FeedbackView: View {
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
+                    if draft.hasIncompleteFailedSaveInventory {
+                        Button(feedbackText("Retry Loading Saved Reports")) {
+                            draft.reconcilePersistedFailedSavesOnLaunch()
+                        }
+                        .controlSize(.small)
+                    }
                     if !draft.overflowFailedReportSaves.isEmpty {
                         Button(String(format: feedbackText("Show %d Older Unsaved Reports"), draft.overflowFailedReportSaves.count)) {
                             draft.revealOlderFailedReportSaves()
@@ -3325,7 +4064,10 @@ struct FeedbackView: View {
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Toggle(ErrorFeedback.text("Include diagnostics"), isOn: $failedSave.includeFailureDiagnostics)
+                            Toggle(
+                                ErrorFeedback.text("Include diagnostics"),
+                                isOn: draft.failedReportSaveDiagnosticsBinding(for: failedSave.id)
+                            )
                                 .font(.caption)
                             HStack(spacing: 8) {
                                 Button(failedSave.materialsDriftDetected

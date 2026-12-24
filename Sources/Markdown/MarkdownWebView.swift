@@ -1010,13 +1010,22 @@ struct MarkdownWebView: NSViewRepresentable {
         @objc private func handlePositionRequest(_ notification: Notification) {
             guard let url = notification.object as? URL, let currentFileURL else { return }
             let incomingCanonical = notification.userInfo?["canonicalPath"] as? String
+            let incomingArrivalSequence = notification.userInfo?["arrivalSequence"] as? UInt64
+            func isNotificationCurrent(forCanonicalPath canonicalPath: String?) -> Bool {
+                guard let seq = incomingArrivalSequence, let canonicalPath else { return true }
+                return DocumentPositionStore.shared.isArrivalCurrent(seq, forCanonicalPath: canonicalPath)
+                    && DocumentPositionStore.searchRequests.isArrivalCurrent(seq, forCanonicalPath: canonicalPath)
+                    && DocumentWindowPlacementStore.shared.isArrivalCurrent(seq, forCanonicalPath: canonicalPath)
+            }
             if let incomingCanonical, let currentCanonical = currentCanonicalFilePath {
-                guard incomingCanonical == currentCanonical else { return }
+                guard incomingCanonical == currentCanonical,
+                      isNotificationCurrent(forCanonicalPath: incomingCanonical) else { return }
                 applyMatchedPositionNotification(for: currentFileURL, canonicalPath: incomingCanonical)
                 return
             }
             if url.standardizedFileURL == currentFileURL.standardizedFileURL {
                 let effectiveCanonical = incomingCanonical ?? currentCanonicalFilePath
+                guard isNotificationCurrent(forCanonicalPath: effectiveCanonical) else { return }
                 if currentCanonicalFilePath == nil, let incomingCanonical {
                     currentCanonicalFilePath = incomingCanonical
                 }
@@ -1037,7 +1046,8 @@ struct MarkdownWebView: NSViewRepresentable {
                 DispatchQueue.main.async {
                     guard let self,
                           self.currentFileURL == expectedURL,
-                          self.errorRegistry.scope == expectedScope else { return }
+                          self.errorRegistry.scope == expectedScope,
+                          isNotificationCurrent(forCanonicalPath: currentCanon) else { return }
                     if self.currentCanonicalFilePath == nil {
                         self.currentCanonicalFilePath = currentCanon
                     }
@@ -3069,14 +3079,15 @@ struct MarkdownWebView: NSViewRepresentable {
                     Task.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion)
                 }
 
-                // Keep an unresolved standardized path distinct from a verified physical canonical
-                // path so Source/TSV renders under a symlinked parent never poison
-                // `currentCanonicalFilePath` and miss physical-path Find/line-jump handoffs (H9-14, H24-30, H25-22).
+                // Resolve true physical canonical path off the main thread independently of
+                // image analysis so fresh TSV (and Source) previews always receive a verified
+                // canonical documentId, reading history, and Back navigation without main-thread
+                // symlink resolution or poisoning symlinked paths (H9-14, H24-30, H25-22, H26-11).
                 let resolvedCanonicalPath: String?
-                if !shouldScanImages {
+                if let cachedCanonicalPathOnMain {
                     resolvedCanonicalPath = cachedCanonicalPathOnMain
-                } else if customAnalysisProvider != nil {
-                    resolvedCanonicalPath = cachedCanonicalPathOnMain
+                } else if customAnalysisProvider != nil && shouldScanImages {
+                    resolvedCanonicalPath = nil
                 } else {
                     resolvedCanonicalPath = fileURL.map { ReadingJourneyStore.path($0) }
                 }

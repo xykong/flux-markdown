@@ -529,6 +529,9 @@ final class IncidentNotice: NSView {
                     return
                 }
                 let result = Result<BoundedFileReader.FileRevisionSnapshot?, Error> {
+                    if expectation == .captureTimedOut {
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                    }
                     if let customWriter {
                         try customWriter(reportText, retryDest)
                         return PrivateFileWriter.lstatRevision(at: retryDest)
@@ -751,6 +754,9 @@ final class IncidentNotice: NSView {
                                             return
                                         }
                                         let writeResult = Result<BoundedFileReader.FileRevisionSnapshot?, Error> {
+                                            if expectation == .captureTimedOut {
+                                                throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                                            }
                                             if let customWriter {
                                                 try customWriter(latestReport, destination)
                                                 return PrivateFileWriter.lstatRevision(at: destination)

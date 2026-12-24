@@ -183,6 +183,7 @@ final class CLIExporter: NSObject {
 
     private var resolvedInputURL: URL?
     private var inputIdentity: FileIdentity?
+    private var outputDestinationExpectation: DestinationExpectation?
     private var webView: WKWebView?
     private var offscreenWindow: NSWindow?
     private var rendererReady = false
@@ -204,6 +205,8 @@ final class CLIExporter: NSObject {
     }
     /// Test hook invoked inside async `run()` before input/output path resolution so timeout can be tested deterministically.
     var beforePathResolutionHook: (() -> Void)?
+    /// Optional host bundle override for XCTest where `Bundle.main` is the test runner rather than `FluxMarkdown.app` (H26-09).
+    internal var rendererBundleForTesting: Bundle?
 
     convenience init(input: URL, output: URL) {
         self.init(rawInputURL: input, outputURL: output)
@@ -852,6 +855,11 @@ final class CLIExporter: NSObject {
                 return
             }
 
+            // H26-09: Capture the destination's existence/revision baseline immediately after
+            // initial output validation on the I/O worker so an independent newer PDF created
+            // while this export renders is never silently overwritten.
+            let capturedOutputExpectation = DestinationExpectation.capture(at: resolvedOutput)
+
             let content: String
             let truncated: Bool
             let identity: FileIdentity?
@@ -961,6 +969,7 @@ final class CLIExporter: NSObject {
                 self.resolvedInputURL = resolved
                 self.outputURL = resolvedOutput
                 self.inputIdentity = identity
+                self.outputDestinationExpectation = capturedOutputExpectation
                 self.loadedContent = content
                 self.loadedTruncated = truncated
                 self.imageAnalysis = analysis
@@ -1024,7 +1033,7 @@ final class CLIExporter: NSObject {
         localSchemeHandler = handler
         config.setURLSchemeHandler(handler, forURLScheme: "local-md")
 
-        if let rendererHandler = RendererBundleSchemeHandler(bundle: .main) {
+        if let rendererHandler = RendererBundleSchemeHandler(bundle: rendererBundleForTesting ?? .main) {
             config.setURLSchemeHandler(rendererHandler, forURLScheme: RendererBundleSchemeHandler.scheme)
             rendererBundleSchemeHandler = rendererHandler
         }
@@ -1323,6 +1332,7 @@ final class CLIExporter: NSObject {
             protectedInputURLs: protectedURLs,
             protectedInputIdentity: inputIdentity,
             arbiter: sharedArbiter,
+            destinationExpectation: outputDestinationExpectation,
             onRunnerCreatedWithCleanupCompletion: { [weak self] cancelPrint in
                 guard let self else {
                     cancelPrint {}

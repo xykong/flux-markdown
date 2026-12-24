@@ -22,7 +22,9 @@ enum FeedbackReproduction {
             to url: URL,
             shouldCancel: (() -> Bool)? = nil,
             beforeCommit: (() -> Bool)? = nil,
-            compressorURL: URL = URL(fileURLWithPath: "/usr/bin/ditto")
+            compressorURL: URL = URL(fileURLWithPath: "/usr/bin/ditto"),
+            destinationExpectation: DestinationExpectation = .allowOverwrite,
+            selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil
         ) throws -> String {
             if shouldCancel?() == true { throw CancellationError() }
             // Use the system ZIP implementation rather than maintain a custom archive format.
@@ -104,7 +106,12 @@ enum FeedbackReproduction {
             let stagedDigest = SHA256.hash(data: archive).map { String(format: "%02x", $0) }.joined()
             if shouldCancel?() == true { throw CancellationError() }
             if let beforeCommit, !beforeCommit() { throw CancellationError() }
-            try PrivateFileWriter.writeAtomic(archive, to: url)
+            _ = try PrivateFileWriter.writeAtomicWithExpectation(
+                archive,
+                to: url,
+                expectation: destinationExpectation,
+                selfPublishedRevision: selfPublishedRevision
+            )
             return stagedDigest
         }
     }

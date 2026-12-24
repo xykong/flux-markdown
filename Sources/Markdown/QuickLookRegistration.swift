@@ -1483,6 +1483,18 @@ enum QuickLookRegistration {
             }
         }
 
+        // H26-21: Require strict boolean `writtenUserHasOrdered == true` whenever a schema-2
+        // transaction owns or intends `userHasOrdered`, rejecting false/missing/non-boolean values.
+        if wroteUserHasOrdered || userHasOrderedIntent {
+            guard strictBool(json["writtenUserHasOrdered"]) == true else {
+                return false
+            }
+        } else if let rawWrittenFlag = json["writtenUserHasOrdered"], !(rawWrittenFlag is NSNull) {
+            guard strictBool(rawWrittenFlag) != nil else {
+                return false
+            }
+        }
+
         if wrotePluginElection || rollbackState == "pending" {
             guard let prior = json["priorPluginElection"] as? String,
                   prior == "disabled" || prior == "default" || prior == "absent" else {
@@ -1738,7 +1750,18 @@ enum QuickLookRegistration {
         let flagIntentBad = json["userHasOrderedIntent"] != nil && strictBool(json["userHasOrderedIntent"]) == nil
         let flagWroteBad = json["wroteUserHasOrdered"] != nil && strictBool(json["wroteUserHasOrdered"]) == nil
         let flagOwned = (strictBool(json["userHasOrderedIntent"]) == true) || (strictBool(json["wroteUserHasOrdered"]) == true)
-        if flagIntentBad || flagWroteBad {
+        let rawWrittenUserHasOrdered = json["writtenUserHasOrdered"]
+        let writtenFlagContradictory: Bool = {
+            guard flagOwned else { return false }
+            if schemaVersion == 2 {
+                return strictBool(rawWrittenUserHasOrdered) != true
+            }
+            if let raw = rawWrittenUserHasOrdered, !(raw is NSNull) {
+                return strictBool(raw) != true
+            }
+            return false
+        }()
+        if flagIntentBad || flagWroteBad || writtenFlagContradictory {
             allReconciled = false
         } else if flagOwned {
             guard let hasPreFlag = strictBool(json["hasPreUserHasOrdered"]) else {

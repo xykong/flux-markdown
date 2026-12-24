@@ -432,11 +432,14 @@ final class Round15HostAppTests: XCTestCase {
         win2.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: win2.window!))
 
         // Reopen (loads small B from RAM while disk reads are now healthy!) and close unchanged B again!
+        // H26-05: Divergent RAM fallback B alongside readable disk A now persists B durably to a
+        // sibling spill file on close (returning false from windowShouldClose) while preserving
+        // protected original spill A byte-for-byte!
         let win3 = FeedbackMaterialWindow(draft)
         XCTAssertTrue(waitUntil(timeout: 3.0) { !win3.isSpillRestoreInFlightForTesting })
         XCTAssertTrue(win3.hasSpillConflictForTesting, "Reopening RAM fallback B alongside disk A must surface conflict")
-        XCTAssertTrue(win3.windowShouldClose(win3.window!))
-        win3.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: win3.window!))
+        XCTAssertFalse(win3.windowShouldClose(win3.window!), "H26-05: Conflicting small RAM fallback must persist durably instead of staying RAM-only")
+        XCTAssertTrue(waitUntil(timeout: 3.0) { !win3.isSpillSaveInFlightForTesting && win3.isClosedForTesting })
         RunLoop.main.run(until: Date().addingTimeInterval(0.1))
 
         XCTAssertTrue(FileManager.default.fileExists(atPath: primarySpill.path), "Second close of small RAM fallback must NEVER delete protected original spill A")
@@ -690,6 +693,7 @@ final class Round15HostAppTests: XCTestCase {
             "wroteUserHasOrdered": true,
             "userHasOrderedIntent": true,
             "userHasOrderedObservedComplete": false,
+            "writtenUserHasOrdered": true,
             "wrotePluginElection": false,
             "pluginElectionRollbackState": "not-needed",
         ]

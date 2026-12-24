@@ -597,6 +597,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var locallyRegisteredRevision: [UUID: UInt64] = [:]
     private var pendingUntrackedIncidents = Set<UUID>()
     private var pendingUnlinkedIssues: [UUID: Int] = [:]
+    /// Tracks explicit user manual relinks per `(incident -> (issueNumber, mutationRevision))`
+    /// so relinking an Issue while its unlink write is still in flight overrides the disk exclusion
+    /// and loaded-primary guard across rebases, retries, and atomic writes (H26-15).
+    private struct PendingRelinkIntent: Equatable {
+        let issueNumber: Int
+        let revision: UInt64
+    }
+    private var pendingRelinkedIssues: [UUID: PendingRelinkIntent] = [:]
     private var pendingConflictResolutions: [UUID: FeedbackConflictResolution] = [:]
     private var pendingClearedUnlinkedConflicts: [UUID: Int] = [:]
     private var pendingClearedCommentCursors: [UUID: FeedbackClearedCursorMarker] = [:]
@@ -1246,6 +1254,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             loaded,
                             untrackedIncidents: self.pendingUntrackedIncidents,
                             unlinkedIssues: self.pendingUnlinkedIssues,
+                            relinkedIssues: self.pendingRelinkedIssues.mapValues(\.issueNumber),
                             loadedPrimariesFromDisk: self.persistedLinkedIssueByIncident,
                             loadedConflictsFromDisk: self.loadedConflictsFromDisk,
                             loadedCommentCursorsFromDisk: self.loadedCommentCursorsFromDisk,
@@ -1636,6 +1645,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         clearFailure(for: .manualLink(incident))
         clearStatus(for: .manualLink(incident))
         pendingUntrackedIncidents.insert(incident)
+        pendingRelinkedIssues.removeValue(forKey: incident)
         state.untrack(incident: incident)
         if let priorIssueNumber {
             retireIssueNotificationIfNoUnread(issueNumber: priorIssueNumber)
@@ -1682,6 +1692,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             return
         }
         pendingUnlinkedIssues[incident] = expectedIssueNumber
+        pendingRelinkedIssues.removeValue(forKey: incident)
         pendingConflictResolutions.removeValue(forKey: incident)
         retireIssueOpenRecovery(for: incident, keepingIssueNumber: nil)
         clearFailure(for: .commentSyncLimit(incident))
@@ -1718,6 +1729,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             }
             if afterIssueNumber != nil {
                 pendingUnlinkedIssues.removeValue(forKey: incident)
+                pendingRelinkedIssues.removeValue(forKey: incident)
             }
             clearFailure(for: .conflictResolve(incident))
             clearStatus(for: .conflictResolve(incident))
@@ -1885,6 +1897,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             recovered,
                             untrackedIncidents: self.pendingUntrackedIncidents,
                             unlinkedIssues: self.pendingUnlinkedIssues,
+                            relinkedIssues: self.pendingRelinkedIssues.mapValues(\.issueNumber),
                             loadedPrimariesFromDisk: self.persistedLinkedIssueByIncident,
                             loadedConflictsFromDisk: self.loadedConflictsFromDisk,
                             loadedCommentCursorsFromDisk: self.loadedCommentCursorsFromDisk,
@@ -1926,6 +1939,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     recovered,
                     untrackedIncidents: pendingUntrackedIncidents,
                     unlinkedIssues: pendingUnlinkedIssues,
+                    relinkedIssues: pendingRelinkedIssues.mapValues(\.issueNumber),
                     loadedPrimariesFromDisk: persistedLinkedIssueByIncident,
                     loadedConflictsFromDisk: loadedConflictsFromDisk,
                     loadedCommentCursorsFromDisk: loadedCommentCursorsFromDisk,
@@ -2072,6 +2086,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         capturedLoadedFromDisk: Set<UUID>,
         capturedRevision: UInt64,
         succeededResolutions: [UUID: FeedbackConflictResolution] = [:],
+        succeededRelinks: [UUID: PendingRelinkIntent] = [:],
         resettingIncidentToDisk resetID: UUID? = nil
     ) {
         let onDiskIDs = Set(disk.reports.map(\.incident))
@@ -2093,10 +2108,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 pendingConflictResolutions.removeValue(forKey: id)
             }
         }
+        for (id, relink) in succeededRelinks {
+            if pendingRelinkedIssues[id] == relink,
+               disk.reports.first(where: { $0.incident == id })?.issue?.number == relink.issueNumber,
+               !(disk.reports.first(where: { $0.incident == id })?.effectiveExcludedIssueNumbers.contains(relink.issueNumber) ?? false) {
+                pendingRelinkedIssues.removeValue(forKey: id)
+            }
+        }
         filteredLocal.mergeRecoveredDiskHistory(
             disk,
             untrackedIncidents: pendingUntrackedIncidents,
             unlinkedIssues: pendingUnlinkedIssues,
+            relinkedIssues: pendingRelinkedIssues.mapValues(\.issueNumber),
             loadedPrimariesFromDisk: persistedLinkedIssueByIncident,
             loadedConflictsFromDisk: loadedConflictsFromDisk,
             loadedCommentCursorsFromDisk: loadedCommentCursorsFromDisk,
@@ -2128,6 +2151,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let loadedDiscoveryProgress = loadedDiscoveryProgressFromDisk
         let untrackedIDs = pendingUntrackedIncidents
         let unlinkedMap = pendingUnlinkedIssues
+        let relinkedMap = pendingRelinkedIssues
+        let relinkedIssueNumbers = relinkedMap.mapValues(\.issueNumber)
         let resolutions = pendingConflictResolutions
         let clearedConflicts = pendingClearedUnlinkedConflicts
         let clearedComments = pendingClearedCommentCursors
@@ -2147,6 +2172,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         loadedFromDisk: loadedIDs,
                         untracked: untrackedIDs,
                         unlinkedIssues: unlinkedMap,
+                        relinkedIssues: relinkedIssueNumbers,
                         loadedPrimariesFromDisk: loadedPrimaries,
                         loadedConflictsFromDisk: loadedConflicts,
                         loadedCommentCursorsFromDisk: loadedCommentCursors,
@@ -2217,6 +2243,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.recordDurableSnapshotBaseline(merged)
                         self.pendingUntrackedIncidents.removeAll()
                         self.pendingUnlinkedIssues.removeAll()
+                        for (id, relink) in relinkedMap {
+                            if self.pendingRelinkedIssues[id] == relink,
+                               merged.reports.first(where: { $0.incident == id })?.issue?.number == relink.issueNumber,
+                               !(merged.reports.first(where: { $0.incident == id })?.effectiveExcludedIssueNumbers.contains(relink.issueNumber) ?? false) {
+                                self.pendingRelinkedIssues.removeValue(forKey: id)
+                            }
+                        }
                         self.pendingConflictResolutions.removeAll()
                         self.pendingClearedUnlinkedConflicts.removeAll()
                         self.pendingClearedCommentCursors.removeAll()
@@ -2227,12 +2260,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     } else {
                         // Newer session edits arrived while disk I/O was in flight: apply external removals
                         // against capture-time baseline BEFORE merging newer deltas so untracked reports
-                        // from another instance are never resurrected (H9-27, H10-33).
+                        // from another instance are never resurrected (H9-27, H10-33, H26-15).
                         self.rebaseLocalStateOntoDisk(
                             merged,
                             capturedLoadedFromDisk: loadedIDs,
                             capturedRevision: capturedRevision,
-                            succeededResolutions: resolutions
+                            succeededResolutions: resolutions,
+                            succeededRelinks: relinkedMap
                         )
                         self.hasUnsavedSessionChanges = true
                         self.persistAsync(onSuccessStatusKey: onSuccessStatusKey)
@@ -2260,6 +2294,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let loadedDiscoveryProgress = loadedDiscoveryProgressFromDisk
         let untrackedIDs = pendingUntrackedIncidents
         let unlinkedMap = pendingUnlinkedIssues
+        let relinkedMap = pendingRelinkedIssues
+        let relinkedIssueNumbers = relinkedMap.mapValues(\.issueNumber)
         let resolutions = pendingConflictResolutions
         let clearedConflicts = pendingClearedUnlinkedConflicts
         let clearedComments = pendingClearedCommentCursors
@@ -2273,6 +2309,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         loadedFromDisk: loadedIDs,
                         untracked: untrackedIDs,
                         unlinkedIssues: unlinkedMap,
+                        relinkedIssues: relinkedIssueNumbers,
                         loadedPrimariesFromDisk: loadedPrimaries,
                         loadedConflictsFromDisk: loadedConflicts,
                         loadedCommentCursorsFromDisk: loadedCommentCursors,
@@ -2289,6 +2326,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             recordDurableSnapshotBaseline(merged)
             pendingUntrackedIncidents.removeAll()
             pendingUnlinkedIssues.removeAll()
+            for (id, relink) in relinkedMap {
+                if pendingRelinkedIssues[id] == relink,
+                   merged.reports.first(where: { $0.incident == id })?.issue?.number == relink.issueNumber,
+                   !(merged.reports.first(where: { $0.incident == id })?.effectiveExcludedIssueNumbers.contains(relink.issueNumber) ?? false) {
+                    pendingRelinkedIssues.removeValue(forKey: id)
+                }
+            }
             pendingConflictResolutions.removeAll()
             pendingClearedUnlinkedConflicts.removeAll()
             pendingClearedCommentCursors.removeAll()
@@ -2437,6 +2481,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             clearStatus(for: .commentSyncLimit(incident))
             bumpIncidentMutationRevision(incident)
             persistRevision &+= 1
+            if manual || allowExcluded {
+                let rev = incidentMutationRevision[incident] ?? persistRevision
+                pendingRelinkedIssues[incident] = PendingRelinkIntent(issueNumber: afterIssueNumber, revision: rev)
+            }
             return afterIssueNumber
         }
         return nil

@@ -3079,6 +3079,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 return
             }
             let result = Result<BoundedFileReader.FileRevisionSnapshot?, Error> {
+                if expectation == .captureTimedOut {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                }
                 if let customWriter {
                     try customWriter(reportText, url)
                     return PrivateFileWriter.lstatRevision(at: url)

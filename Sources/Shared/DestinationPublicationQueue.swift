@@ -378,6 +378,9 @@ final class DestinationPublicationQueue {
             }
             let ticketExpectation = expectationBox.immediateValue ?? expectationBox.awaitResult(timeout: captureTimeout)
             if ticketExpectation == .captureTimedOut {
+                // H26-01: Deliver `.captureTimedOut` BEFORE retiring the ticket and notifying drain
+                // waiters so no callback can run after queue drain reports completion.
+                execute({ false }, .captureTimedOut, nil, { _, _ in })
                 self.lock.lock()
                 self.inFlightTickets.remove(mySeq)
                 self.recordOutcomeLocked(.failed)
@@ -385,7 +388,6 @@ final class DestinationPublicationQueue {
                 let waiters = self.takeDrainWaitersIfIdleLocked()
                 self.lock.unlock()
                 self.notifyDrainedWaiters(waiters)
-                execute({ false }, .captureTimedOut, nil, { _, _ in })
                 return
             }
             let destKey = resolver?(url) ?? Self.canonicalDestinationKey(for: url, volumeCaseSensitiveOverride: caseOverride)

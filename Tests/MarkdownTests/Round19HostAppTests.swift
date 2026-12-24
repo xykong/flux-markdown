@@ -434,10 +434,20 @@ final class Round19HostAppTests: XCTestCase {
         let failedEntry = try XCTUnwrap(store.failedReportSaves.first)
         XCTAssertTrue(failedEntry.needsMaterialReassembly)
 
-        // Restore readability and retry via retrySaveFailedReportSnapshot -> MUST reassemble full sample!
+        // Restore readability and retry via retrySaveFailedReportSnapshot:
+        // H26-14: Because initial material read failed (unverifiable baseline), an unapproved retry
+        // pauses for review without writing bytes; approving changed materials then reassembles the full sample!
         FeedbackMaterialWindow.spillFileReaderForTesting = nil
+        var unapprovedOK: Bool?
+        store.retrySaveFailedReportSnapshot(failedEntry.id, to: outURL) { unapprovedOK = $0 }
+        let sUnapproved = await waitUntilAsync { unapprovedOK != nil }
+        XCTAssertTrue(sUnapproved)
+        XCTAssertEqual(unapprovedOK, false)
+        XCTAssertEqual(store.failedReportSaves.first?.materialsDriftDetected, true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outURL.path))
+
         var retryOK: Bool?
-        store.retrySaveFailedReportSnapshot(failedEntry.id, to: outURL) { retryOK = $0 }
+        store.retrySaveFailedReportSnapshot(failedEntry.id, to: outURL, allowChangedMaterials: true) { retryOK = $0 }
         let s2 = await waitUntilAsync { retryOK != nil }
         XCTAssertTrue(s2)
         XCTAssertEqual(retryOK, true)

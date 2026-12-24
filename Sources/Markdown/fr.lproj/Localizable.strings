@@ -843,3 +843,9 @@
 "GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "Le préremplissage GitHub est raccourci en raison de la limite d’URL. Utilisez Copier le rapport pour inclure le texte complet.";
 "Could not copy the report. Select the text below to copy it." = "Impossible de copier le rapport. Sélectionnez le texte ci-dessous pour le copier.";
 "The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "La description du problème est trop longue pour être envoyée directement depuis Coup d’œil (8 000 octets maximum). Raccourcissez la description ou copiez le rapport complet.";
+"Save As…" = "Enregistrer sous…";
+"Open in Editor" = "Ouvrir dans l’éditeur";
+"View Source" = "Afficher la source";
+"Could not save recovery metadata for failed reports. Keep this window open and save a copy." = "Impossible d’enregistrer les métadonnées de récupération des rapports ayant échoué. Gardez cette fenêtre ouverte et enregistrez une copie.";
+"Reproduction materials changed on disk after export. The draft and newer files were kept for review." = "Les éléments de reproduction ont changé sur le disque après l’export. Le brouillon et les fichiers les plus récents ont été conservés pour vérification.";
+"Retry Loading Saved Reports" = "Réessayer de charger les rapports enregistrés";

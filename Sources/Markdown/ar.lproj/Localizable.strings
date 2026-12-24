@@ -838,3 +838,9 @@
 "GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "تم اختصار التعبئة المسبقة في GitHub بسبب حدود طول الرابط. استخدم نسخ التقرير لتضمين النص الكامل.";
 "Could not copy the report. Select the text below to copy it." = "تعذّر نسخ التقرير. حدّد النص أدناه لنسخه.";
 "The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "وصف المشكلة طويل جدًا لإرساله مباشرةً من Quick Look (الحد الأقصى 8,000 بايت). اختصر الوصف أو انسخ التقرير الكامل.";
+"Save As…" = "حفظ باسم…";
+"Open in Editor" = "فتح في المحرر";
+"View Source" = "عرض المصدر";
+"Could not save recovery metadata for failed reports. Keep this window open and save a copy." = "تعذر حفظ البيانات الوصفية للاسترداد للتقارير الفاشلة. أبقِ هذه النافذة مفتوحة واحفظ نسخة.";
+"Reproduction materials changed on disk after export. The draft and newer files were kept for review." = "تغيّرت مواد إعادة الإنتاج على القرص بعد التصدير. تم الاحتفاظ بالمسودة والملفات الأحدث للمراجعة.";
+"Retry Loading Saved Reports" = "إعادة محاولة تحميل التقارير المحفوظة";

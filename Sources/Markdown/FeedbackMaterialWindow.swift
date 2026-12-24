@@ -597,12 +597,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     /// Coordinated spill publication/adoption/retirement arbiter per incident across rotated queues:
     /// makes the decision to commit and retire predecessors irrevocable BEFORE unlinking any
-    /// predecessor (`H24-01`) and coordinates in-place replacements with parent discards (`H24-07`).
+    /// predecessor (`H24-01`), publishes the worker's `writtenFileRevision` alongside the URL so
+    /// main-thread watchdogs/thaw never block on `lstat` (`H26-20`), and coordinates in-place
+    /// replacements with parent discards (`H24-07`).
     private final class SpillCommitArbiter: @unchecked Sendable {
         enum Phase: Equatable {
             case active
             case committingInPlace(URL)
-            case committed(URL)
+            case committed(url: URL, fileRevision: BoundedFileReader.FileRevisionSnapshot?)
             case cancelled
         }
 
@@ -675,9 +677,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     /// Cancels `arbiter` ONLY if it has not yet committed; returns the irrevocably committed URL
-    /// if retirement/publication already crossed the point of no return (`H24-01`).
+    /// and worker-captured file revision if publication already crossed the point of no return (`H24-01`, `H26-20`).
     @discardableResult
-    private static func cancelOrMarkTimedOutSpillCommitArbiter(_ arbiter: SpillCommitArbiter) -> URL? {
+    private static func cancelOrMarkTimedOutSpillCommitArbiter(_ arbiter: SpillCommitArbiter) -> (url: URL, fileRevision: BoundedFileReader.FileRevisionSnapshot?)? {
         spillCommitLock.lock()
         defer { spillCommitLock.unlock() }
         if activeSpillCommitArbiterByIncident[arbiter.incidentID] === arbiter {
@@ -691,9 +693,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         case .committingInPlace:
             arbiter.timedOut = true
             return nil
-        case .committed(let committedURL):
+        case .committed(let committedURL, let fileRev):
             arbiter.timedOut = true
-            return committedURL
+            return (committedURL, fileRev)
         case .cancelled:
             arbiter.timedOut = true
             return nil
@@ -743,7 +745,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         return false
     }
 
-    private static func tryCommitExclusiveWrite(_ arbiter: SpillCommitArbiter, targetURL: URL) -> Bool {
+    private static func tryCommitExclusiveWrite(
+        _ arbiter: SpillCommitArbiter,
+        targetURL: URL,
+        fileRevision: BoundedFileReader.FileRevisionSnapshot?
+    ) -> Bool {
         spillCommitLock.lock()
         defer { spillCommitLock.unlock() }
         guard arbiter.phase == .active,
@@ -754,7 +760,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
             return false
         }
-        arbiter.phase = .committed(targetURL)
+        arbiter.phase = .committed(url: targetURL, fileRevision: fileRevision)
         return true
     }
 
@@ -775,15 +781,19 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
     /// Finalizes an in-place replacement write: returns `true` if committed irrevocably (even if a
     /// watchdog fired while replacing the predecessor in place), or `false` if parent discard
-    /// claimed the incident and the file must be discarded (`H24-07`).
-    private static func finishInPlaceCommitOrDiscard(_ arbiter: SpillCommitArbiter, targetURL: URL) -> Bool {
+    /// claimed the incident and the file must be discarded (`H24-07`, `H26-20`).
+    private static func finishInPlaceCommitOrDiscard(
+        _ arbiter: SpillCommitArbiter,
+        targetURL: URL,
+        fileRevision: BoundedFileReader.FileRevisionSnapshot?
+    ) -> Bool {
         spillCommitLock.lock()
         defer { spillCommitLock.unlock() }
         if arbiter.discardRequested {
             arbiter.phase = .cancelled
             return false
         }
-        arbiter.phase = .committed(targetURL)
+        arbiter.phase = .committed(url: targetURL, fileRevision: fileRevision)
         return true
     }
 
@@ -865,13 +875,45 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// waiting without losing a failure callback queued before waiter registration (H16-16, H17-04).
     private static var currentSpillSaveBatchID: UInt64 = 0
     private static var activeSpillSaveBatchID: UInt64? = nil
-    /// Tracks unresolved failed/dirty spill saves per incident UUID so a later successful spill
-    /// for incident B can NEVER hide an earlier unsaved revision for incident A on quit (H18-07).
-    private static var unresolvedFailedSpillByIncident: [UUID: UInt64] = [:]
+    private struct UnresolvedSpillFailureMarker: Equatable {
+        let batchID: UInt64
+        let token: UUID?
+    }
+
+    /// Tracks unresolved failed/dirty spill saves per incident UUID together with the originating
+    /// attempt token so a late unwound discard can retire ONLY its own marker while preserving
+    /// independent newer failures (H18-07, H26-17).
+    private static var unresolvedFailedSpillByIncident: [UUID: UnresolvedSpillFailureMarker] = [:]
     /// Tracks failed disk cleanup jobs for already-evicted/discarded incidents separately from
     /// unsaved edit spill failures so dismissing a cleanup-only banner does not strand quit warnings
-    /// while unrelated dirty spills still block a clean quit (H22-43).
-    private static var unresolvedCleanupFailuresByIncident: [UUID: UInt64] = [:]
+    /// while unrelated dirty spills still block a clean quit (H22-43, H26-17).
+    private static var unresolvedCleanupFailuresByIncident: [UUID: UnresolvedSpillFailureMarker] = [:]
+
+    /// Journaled discard staging transaction written under `.spill.lock` BEFORE renaming
+    /// `.flux-discard-stage-*.tmp` so interrupted discards recover uncommitted drafts or finish
+    /// committed unlinks on restart and never leave unaccounted private bytes (H26-19).
+    private struct DiscardStagingTransaction: Codable {
+        struct Entry: Codable, Equatable {
+            let originalFilename: String
+            let stagedFilename: String
+        }
+        let version: Int
+        let transactionID: String
+        let incidentID: String
+        let ownerPID: Int32
+        var committed: Bool
+        var entries: [Entry]
+    }
+    private static let discardTransactionPrefix = ".flux-discard-tx-"
+    private static let discardStagePrefix = ".flux-discard-stage-"
+    private static let discardTxLock = NSLock()
+    private static var activeDiscardTransactionIDs: Set<String> = []
+    /// Test seams for inspecting or interrupting real discard staging before/after commit (`H26-19`).
+    static var beforeDiscardCommitPointHookForTesting: ((UUID) -> Void)?
+    static var afterDiscardCommitPointHookForTesting: ((UUID) -> Void)?
+    /// Test seams for deterministic detached ZIP retry destination & completion verification (`H26-02`).
+    static var detachedZIPRetryDestinationProviderForTesting: (() -> URL?)?
+    static var detachedZIPRetryCompletionForTesting: ((Result<URL, Error>) -> Void)?
     /// Tracks failed predecessor-retirement removals per incident so the committed replacement stays
     /// readable, obsolete sibling bytes stay counted in quota until actually removed, and targeted
     /// cleanup retry never repeats publication (`H24-12`).
@@ -1174,9 +1216,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             if window.isSpillSaveInFlight {
                 window.activeSpillSaveWatchdog?.cancel()
                 window.activeSpillSaveWatchdog = nil
-                var committedURL: URL? = nil
+                var committedInfo: (url: URL, fileRevision: BoundedFileReader.FileRevisionSnapshot?)? = nil
                 if let arbiter = window.activeSpillCommitArbiter {
-                    committedURL = cancelOrMarkTimedOutSpillCommitArbiter(arbiter)
+                    committedInfo = cancelOrMarkTimedOutSpillCommitArbiter(arbiter)
                     window.activeSpillCommitArbiter = nil
                 } else {
                     invalidateActiveSpillCommitArbiters(for: id)
@@ -1184,27 +1226,35 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 let stalledWorkerID = window.activeSpillSaveWorkerID
                 window.activeSpillSaveWorkerID = nil
                 window.spillSaveOperationToken &+= 1
+                let capturedOpTokenAfterThaw = window.spillSaveOperationToken
                 window.isSpillSaveInFlight = false
-                if let committedURL, let committedState = window.activeSpillSavePendingState {
+                if let committedInfo, let committedState = window.activeSpillSavePendingState {
                     incidentsWithSpillFiles.insert(id)
                     window.adoptedBackingSpillOnDisk = (
-                        filename: committedURL.lastPathComponent,
+                        filename: committedInfo.url.lastPathComponent,
                         state: committedState,
-                        fileRevision: PrivateFileWriter.lstatRevision(at: committedURL)
+                        fileRevision: committedInfo.fileRevision
                     )
                     window.hasDirtyOriginFromProtectedDiskSpill = false
+                    window.pendingMissingBackingFilename = nil
+                    if committedInfo.fileRevision == nil {
+                        window.scheduleBackgroundBackingRevisionRefresh(
+                            for: committedInfo.url,
+                            expectedOpToken: capturedOpTokenAfterThaw
+                        )
+                    }
                 } else {
                     window.hadSpillSaveFailureBeforeManualRescue = true
                 }
                 window.activeSpillSavePendingState = nil
                 if let token = window.activeTrackedSpillSaveToken {
                     window.activeTrackedSpillSaveToken = nil
-                    finishTrackedSpillSave(token, incidentID: id, durableForLatestRevision: committedURL != nil)
-                } else if committedURL == nil {
-                    unresolvedFailedSpillByIncident[id] = currentSpillSaveBatchID
+                    finishTrackedSpillSave(token, incidentID: id, durableForLatestRevision: committedInfo != nil)
+                } else if committedInfo == nil {
+                    unresolvedFailedSpillByIncident[id] = UnresolvedSpillFailureMarker(batchID: currentSpillSaveBatchID, token: nil)
                 }
                 rotateSpillIOQueueAfterTimeout(forWorkerID: stalledWorkerID)
-                if committedURL == nil {
+                if committedInfo == nil {
                     window.setStatus(.key("Automatic local storage failed. Save a manual copy, keep this window open, or discard these edits.", tone: .warning))
                 }
                 window.updateActionAvailability()
@@ -1231,8 +1281,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             || retained.values.contains(where: { $0.isSpillSaveInFlight || !$0.hasCompletedInitialSpillProbe || $0.isSpillRestoreInFlight }) {
             return currentSpillSaveBatchID
         }
-        let maxDirty = unresolvedFailedSpillByIncident.values.max()
-        let maxCleanup = unresolvedCleanupFailuresByIncident.values.max()
+        let maxDirty = unresolvedFailedSpillByIncident.values.map(\.batchID).max()
+        let maxCleanup = unresolvedCleanupFailuresByIncident.values.map(\.batchID).max()
         switch (maxDirty, maxCleanup) {
         case let (a?, b?): return max(a, b)
         case let (a?, nil): return a
@@ -1275,10 +1325,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             activeSpillSaveHadFailureOrDirtyEdit = true
         } else if !durableForLatestRevision {
             activeSpillSaveHadFailureOrDirtyEdit = true
+            let marker = UnresolvedSpillFailureMarker(batchID: finishedBatchID, token: token)
             if isCleanupOnly {
-                unresolvedCleanupFailuresByIncident[resolvedIncidentID] = finishedBatchID
+                unresolvedCleanupFailuresByIncident[resolvedIncidentID] = marker
             } else {
-                unresolvedFailedSpillByIncident[resolvedIncidentID] = finishedBatchID
+                unresolvedFailedSpillByIncident[resolvedIncidentID] = marker
             }
         } else {
             // Clear ONLY this incident's failure marker; never erase another incident's unresolved
@@ -1370,12 +1421,25 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         materialEditRevisionByIncident[incidentID, default: 0] &+= 1
     }
 
+    /// Exact disk material inventory captured at export assembly time so automatic post-export
+    /// cleanup (and its retries) never delete a newer or modified sibling absent from the export (H26-03).
+    struct ExportedMaterialInventory: Equatable {
+        struct DiskEntry: Equatable {
+            let filename: String
+            let stateVersion: UUID?
+            let fileRevision: BoundedFileReader.FileRevisionSnapshot?
+        }
+        let persistentMaterialVersionDigest: String
+        let diskEntries: [DiskEntry]
+    }
+
     struct MaterialExportSupplement {
         let markdown: String?
         let capturedMaterialEditRevision: UInt64
         let persistentMaterialVersionDigest: String
         let selectedResourceNames: [String]
         let hasDistinctAlternateDiagnostics: Bool
+        let exportedInventory: ExportedMaterialInventory
         var hasSelectedResources: Bool { !selectedResourceNames.isEmpty }
     }
 
@@ -1454,7 +1518,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }.sorted()
             return Self.textCoverageSignature(stateSigs.joined(separator: "\n"))
         }
-        func buildSupplement(from states: [PreservedMaterialState]) -> MaterialExportSupplement {
+        func buildSupplement(
+            from states: [PreservedMaterialState],
+            diskEntries: [ExportedMaterialInventory.DiskEntry] = []
+        ) -> MaterialExportSupplement {
             var sections: [String] = []
             // H22-37 & H25-10: Deduplicate by exact raw UTF-8 byte digest so canonically equivalent
             // NFC/NFD variants and Markdown indentation differences are never collapsed!
@@ -1536,12 +1603,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 sections.append("### Selected Local Resources (not bundled in text export)\n\n\(listing)")
             }
             let markdown = sections.isEmpty ? nil : ("\n\n## Reproduction Materials\n\n" + sections.joined(separator: "\n\n"))
+            let persistentDigest = computePersistentDigest(from: states)
             return MaterialExportSupplement(
                 markdown: markdown,
                 capturedMaterialEditRevision: capturedMaterialRev,
-                persistentMaterialVersionDigest: computePersistentDigest(from: states),
+                persistentMaterialVersionDigest: persistentDigest,
                 selectedResourceNames: selectedNames,
-                hasDistinctAlternateDiagnostics: hasDistinctAlternateDiag
+                hasDistinctAlternateDiagnostics: hasDistinctAlternateDiag,
+                exportedInventory: ExportedMaterialInventory(
+                    persistentMaterialVersionDigest: persistentDigest,
+                    diskEntries: diskEntries
+                )
             )
         }
 
@@ -1572,14 +1644,19 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             do {
                 let urls = try Self.listIncidentSpillURLsOnWorker(for: incidentID, in: dir, enumerator: enumerator)
                 var diskStates: [PreservedMaterialState] = []
+                var capturedDiskEntries: [ExportedMaterialInventory.DiskEntry] = []
                 for url in urls {
-                    // H19-04: Use the bounded spill loader so absent optional slots (e.g. a
-                    // non-existent secondary `.new-draft.json`) are skipped cleanly while real
-                    // read/size/decode errors still abort export cleanly.
+                    // H19-04 & H26-03: Use the bounded spill loader and capture exact exported
+                    // `(filename, stateVersion, fileRevision)` identities for automatic cleanup!
                     switch Self.loadSpillStateOnWorker(at: url, maxTotalBytes: maxTotal, reader: reader) {
                     case .absent:
                         continue
-                    case .restored(let decoded, _, _):
+                    case .restored(let decoded, _, let fileRev):
+                        capturedDiskEntries.append(ExportedMaterialInventory.DiskEntry(
+                            filename: url.lastPathComponent,
+                            stateVersion: decoded.stateVersion,
+                            fileRevision: fileRev
+                        ))
                         if let adoptedVersion = adoptedSlotVersions[url.lastPathComponent],
                            decoded.stateVersion == adoptedVersion {
                             continue
@@ -1594,7 +1671,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     if !diskStates.isEmpty {
                         incidentsWithSpillFiles.insert(incidentID)
                     }
-                    completion(.success(buildSupplement(from: combined)))
+                    completion(.success(buildSupplement(from: combined, diskEntries: capturedDiskEntries)))
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -1648,14 +1725,119 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         return false
     }
 
+    /// Reconciles any interrupted discard staging transactions left in `dir` from an earlier crash
+    /// or forced quit (H26-19): restores staged drafts when the journal did not reach commit,
+    /// finishes unlinking staged drafts when the journal committed, skips active writers' live
+    /// transactions, and removes completed journals cleanly.
+    private static func reconcileInterruptedDiscardTransactionsLocked(in dir: URL) {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        let activeTxIDs: Set<String> = discardTxLock.withLock { activeDiscardTransactionIDs }
+        for txURL in files where txURL.lastPathComponent.hasPrefix(discardTransactionPrefix) && txURL.pathExtension == "json" {
+            guard let data = try? BoundedFileReader.read(txURL, maxBytes: 1024 * 1024, rejectSymlink: true),
+                  let tx = try? JSONDecoder().decode(DiscardStagingTransaction.self, from: data),
+                  tx.version == 1 else {
+                continue
+            }
+            if activeTxIDs.contains(tx.transactionID) {
+                continue
+            }
+            var allSettled = true
+            if tx.committed {
+                for entry in tx.entries {
+                    guard !entry.stagedFilename.contains("/"),
+                          entry.stagedFilename.hasPrefix(discardStagePrefix),
+                          entry.stagedFilename.hasSuffix(".tmp") else { continue }
+                    let stagedURL = dir.appendingPathComponent(entry.stagedFilename)
+                    do {
+                        try FileManager.default.removeItem(at: stagedURL)
+                    } catch {
+                        if !isNoSuchFileError(error) {
+                            allSettled = false
+                        }
+                    }
+                }
+            } else {
+                let txIncidentUUID = UUID(uuidString: tx.incidentID)
+                for entry in tx.entries {
+                    guard !entry.stagedFilename.contains("/"),
+                          entry.stagedFilename.hasPrefix(discardStagePrefix),
+                          entry.stagedFilename.hasSuffix(".tmp"),
+                          !entry.originalFilename.contains("/"),
+                          entry.originalFilename.hasSuffix(".json") else { continue }
+                    let stagedURL = dir.appendingPathComponent(entry.stagedFilename)
+                    let origURL = dir.appendingPathComponent(entry.originalFilename)
+                    var st = stat()
+                    let stagedExists = stagedURL.withUnsafeFileSystemRepresentation { p -> Bool in
+                        guard let p else { return false }
+                        return Darwin.lstat(p, &st) == 0
+                    }
+                    guard stagedExists else { continue }
+                    let rc: Int32 = stagedURL.withUnsafeFileSystemRepresentation { src in
+                        guard let src else { errno = EINVAL; return -1 }
+                        return origURL.withUnsafeFileSystemRepresentation { dst in
+                            guard let dst else { errno = EINVAL; return -1 }
+                            return Darwin.renamex_np(src, dst, UInt32(RENAME_EXCL))
+                        }
+                    }
+                    if rc == 0 { continue }
+                    let renameErr = errno
+                    if renameErr == EEXIST, let txIncidentUUID {
+                        // A newer draft now occupies `originalFilename`; restore uncommitted staged
+                        // draft to a fresh exclusive sibling name so BOTH survive!
+                        let fallbackURL = dir.appendingPathComponent(versionedSpillFilename(for: txIncidentUUID))
+                        let fallbackRC: Int32 = stagedURL.withUnsafeFileSystemRepresentation { src in
+                            guard let src else { errno = EINVAL; return -1 }
+                            return fallbackURL.withUnsafeFileSystemRepresentation { dst in
+                                guard let dst else { errno = EINVAL; return -1 }
+                                return Darwin.renamex_np(src, dst, UInt32(RENAME_EXCL))
+                            }
+                        }
+                        if fallbackRC != 0 {
+                            allSettled = false
+                        }
+                    } else if renameErr != ENOENT {
+                        allSettled = false
+                    }
+                }
+            }
+            if allSettled {
+                try? FileManager.default.removeItem(at: txURL)
+            }
+        }
+    }
+
+    /// Reconciles interrupted discard staging transactions asynchronously at startup (or on demand
+    /// in isolated tests) under `.spill.lock` (H26-19).
+    static func reconcileInterruptedDiscardTransactionsAsync(
+        in directory: URL? = nil,
+        completion: (() -> Void)? = nil
+    ) {
+        let dir = directory ?? spillDirectory
+        enqueueSpillWork { _ in
+            _ = try? Self.withInterprocessSpillLock(in: dir, enabled: true) {
+                Self.reconcileInterruptedDiscardTransactionsLocked(in: dir)
+            }
+            DispatchQueue.main.async {
+                completion?()
+            }
+        }
+    }
+
     /// Coordinated parent `Discard Draft` cleanup: coordinates with any in-flight spill commit
     /// arbiters across rotated queues so a late writer can never recreate discarded files (`H24-07`),
-    /// stages deletions reversibly or aborts BEFORE removing any file when a rollback copy cannot
-    /// be captured so unreadable/opaque files survive partial deletion failures byte-for-byte (`H24-08`),
-    /// captures live/RAM state for stalled-discard recovery (`H24-15`), tracks cleanup separately from
-    /// dirty spill saves, and removes ONLY `incidentID`'s files (H16-18, H17-15, H19-08, H21-16, H22-34, H22-43).
+    /// verifies `expectedExportedInventory` under `.spill.lock` when cleaning up an exported draft (`H26-03`),
+    /// journals staging transactions under `.spill.lock` before renaming `.tmp` files (`H26-19`),
+    /// captures live/RAM state for stalled-discard recovery (`H24-15`), reconciles late unwound
+    /// completion by exact token (`H26-17`), and removes ONLY `incidentID`'s files.
     @discardableResult
-    static func discardArchivedMaterials(for incidentID: UUID, isEvictedCleanup: Bool = false, completion: @escaping (Bool, Error?) -> Void) -> UUID {
+    static func discardArchivedMaterials(
+        for incidentID: UUID,
+        isEvictedCleanup: Bool = false,
+        expectedExportedInventory: ExportedMaterialInventory? = nil,
+        completion: @escaping (Bool, Error?) -> Void
+    ) -> UUID {
         // H24-07: Claim discard and collect any in-flight arbiters across rotated queues so
         // discard waits for any irrevocable / in-place write before scanning and deleting!
         let inFlightArbiters = claimDiscardAndCollectInFlightArbiters(for: incidentID)
@@ -1718,6 +1900,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let remover = spillFileRemoverForTesting
         let enumerator = spillDirectoryEnumeratorForTesting
         let beforeEnumHook = beforeDiscardEnumerationHookForTesting
+        let beforeCommitHook = beforeDiscardCommitPointHookForTesting
+        let afterCommitHook = afterDiscardCommitPointHookForTesting
         let prodLstat = productionDiscardLstatForTesting
         let prodUnlink = productionDiscardUnlinkForTesting
         let useRealReversibleStaging = (reader == nil && writer == nil && remover == nil && enumerator == nil)
@@ -1745,6 +1929,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             var firstError: Error? = nil
             var incompleteRollback = false
             var cancelledBeforeMutation = false
+            var inventoryDivergedFilenames: [String] = []
             var recoveredDiskStates: [PreservedMaterialState] = []
             var hadAnyCandidates = false
 
@@ -1764,6 +1949,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     cancelledBeforeMutation = true
                     return
                 }
+                if useRealReversibleStaging {
+                    // H26-19: Reconcile any prior interrupted discard transactions under lock first!
+                    Self.reconcileInterruptedDiscardTransactionsLocked(in: dir)
+                }
                 let candidates: [URL]
                 do {
                     candidates = try Self.listIncidentSpillURLsOnWorker(for: incidentID, in: dir, enumerator: enumerator)
@@ -1772,6 +1961,51 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     // when versioned spill files may remain on disk!
                     firstError = error
                     return
+                }
+
+                // H26-03: When cleaning up after an exported oldest draft, verify EVERY existing
+                // disk file under `.spill.lock` against the exact exported inventory so a sibling
+                // written or modified after assembly is NEVER deleted!
+                let verifyExportedInventoryIfNeeded: ([URL]) -> Bool = { existingURLs in
+                    guard let expected = expectedExportedInventory else { return true }
+                    let expectedByName = Dictionary(
+                        expected.diskEntries.map { ($0.filename, $0) },
+                        uniquingKeysWith: { first, _ in first }
+                    )
+                    var diverged: [String] = []
+                    for fileURL in existingURLs {
+                        let name = fileURL.lastPathComponent
+                        guard let expEntry = expectedByName[name] else {
+                            diverged.append(name)
+                            continue
+                        }
+                        let identity = RetirableSpillIdentity(
+                            stateVersion: expEntry.stateVersion,
+                            fileRevision: expEntry.fileRevision
+                        )
+                        let status = Self.verifyRetirableSpillFile(
+                            at: fileURL,
+                            expected: identity,
+                            maxTotalBytes: maxTotal,
+                            reader: reader
+                        )
+                        if status != .matches {
+                            diverged.append(name)
+                        }
+                    }
+                    if !diverged.isEmpty {
+                        inventoryDivergedFilenames = existingURLs.map(\.lastPathComponent).sorted()
+                        firstError = NSError(
+                            domain: "com.xykong.Markdown.FeedbackMaterialDiscard",
+                            code: 3,
+                            userInfo: [
+                                NSLocalizedDescriptionKey: "Reproduction materials changed on disk after export.",
+                                "inventoryChanged": true,
+                            ]
+                        )
+                        return false
+                    }
+                    return true
                 }
 
                 if useRealReversibleStaging {
@@ -1803,27 +2037,60 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         }
                     }
                     hadAnyCandidates = !existingURLs.isEmpty
+                    guard verifyExportedInventoryIfNeeded(existingURLs) else { return }
+                    guard !existingURLs.isEmpty else { return }
+
+                    // H26-19: Journal the planned staging transaction under `.spill.lock` BEFORE
+                    // renaming any file so a crash or forced quit either restores uncommitted
+                    // drafts or completes committed unlinks on restart!
+                    let txID = UUID().uuidString
+                    let txURL = dir.appendingPathComponent("\(Self.discardTransactionPrefix)\(txID).json")
+                    let plannedPairs: [(original: URL, staged: URL)] = existingURLs.map { orig in
+                        (orig, dir.appendingPathComponent("\(Self.discardStagePrefix)\(UUID().uuidString).tmp"))
+                    }
+                    var transaction = DiscardStagingTransaction(
+                        version: 1,
+                        transactionID: txID,
+                        incidentID: incidentID.uuidString,
+                        ownerPID: getpid(),
+                        committed: false,
+                        entries: plannedPairs.map {
+                            DiscardStagingTransaction.Entry(
+                                originalFilename: $0.original.lastPathComponent,
+                                stagedFilename: $0.staged.lastPathComponent
+                            )
+                        }
+                    )
+                    Self.discardTxLock.withLock { _ = Self.activeDiscardTransactionIDs.insert(txID) }
+                    defer { Self.discardTxLock.withLock { _ = Self.activeDiscardTransactionIDs.remove(txID) } }
+                    do {
+                        let txData = try JSONEncoder().encode(transaction)
+                        try PrivateFileWriter.writeAtomic(txData, to: txURL)
+                    } catch {
+                        firstError = error
+                        return
+                    }
+
                     // H24-08 & H25-05: Reversible atomic staging on the real filesystem — stage-rename
                     // ALL existing files first, capture byte-for-byte rollback copies before unlinking
                     // when multiple files exist so a mid-sequence unlink error restores EVERY earlier
                     // version byte-for-byte, and place at most one unreadable/opaque file last so it
                     // rolls back via atomic `rename` without needing a read!
                     var stagedPairs: [(original: URL, staged: URL)] = []
-                    for orig in existingURLs {
+                    for pair in plannedPairs {
                         if attemptHandle.isCancelled {
                             cancelledBeforeMutation = true
                             break
                         }
-                        let staged = dir.appendingPathComponent(".flux-discard-stage-\(UUID().uuidString).tmp")
-                        let rc: Int32 = orig.withUnsafeFileSystemRepresentation { src in
+                        let rc: Int32 = pair.original.withUnsafeFileSystemRepresentation { src in
                             guard let src else { errno = EINVAL; return -1 }
-                            return staged.withUnsafeFileSystemRepresentation { dst in
+                            return pair.staged.withUnsafeFileSystemRepresentation { dst in
                                 guard let dst else { errno = EINVAL; return -1 }
                                 return Darwin.rename(src, dst)
                             }
                         }
                         if rc == 0 {
-                            stagedPairs.append((orig, staged))
+                            stagedPairs.append(pair)
                         } else if errno != ENOENT {
                             firstError = NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                             break
@@ -1839,6 +2106,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                                 }
                             }
                             if rc != 0 { incompleteRollback = true }
+                        }
+                        if !incompleteRollback {
+                            try? FileManager.default.removeItem(at: txURL)
                         }
                     }
                     if cancelledBeforeMutation || firstError != nil {
@@ -1894,6 +2164,32 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         }
                     }
 
+                    beforeCommitHook?(incidentID)
+                    if attemptHandle.isCancelled {
+                        cancelledBeforeMutation = true
+                        rollbackStagedPairs(orderedUnlinkEntries.map { ($0.original, $0.staged) })
+                        return
+                    }
+
+                    // H26-19: Persist commit decision to the transaction journal right before
+                    // unlinking begins so crash recovery finishes deleting committed staged files.
+                    transaction.committed = true
+                    transaction.entries = orderedUnlinkEntries.map {
+                        DiscardStagingTransaction.Entry(
+                            originalFilename: $0.original.lastPathComponent,
+                            stagedFilename: $0.staged.lastPathComponent
+                        )
+                    }
+                    do {
+                        let committedData = try JSONEncoder().encode(transaction)
+                        try PrivateFileWriter.writeAtomic(committedData, to: txURL)
+                    } catch {
+                        firstError = error
+                        rollbackStagedPairs(orderedUnlinkEntries.map { ($0.original, $0.staged) })
+                        return
+                    }
+                    afterCommitHook?(incidentID)
+
                     var unlinkedEntries: [StagedUnlinkEntry] = []
                     for (idx, entry) in orderedUnlinkEntries.enumerated() {
                         if unlinkedEntries.isEmpty && attemptHandle.isCancelled {
@@ -1933,9 +2229,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                                         incompleteRollback = true
                                     }
                                 }
+                                if !incompleteRollback {
+                                    try? FileManager.default.removeItem(at: txURL)
+                                }
                                 break
                             }
                         }
+                    }
+                    if firstError == nil && !cancelledBeforeMutation {
+                        try? FileManager.default.removeItem(at: txURL)
                     }
                     return
                 }
@@ -1969,6 +2271,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     }
                 }
                 hadAnyCandidates = !existingURLs.isEmpty
+                guard verifyExportedInventoryIfNeeded(existingURLs) else { return }
 
                 struct PreloadedEntry {
                     let url: URL
@@ -2087,13 +2390,17 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
                 if let finalError {
                     if !wasUnwound {
-                        if previousHadSpillFiles || previousProtection != nil || hadAnyCandidates {
+                        if previousHadSpillFiles || previousProtection != nil || hadAnyCandidates || !inventoryDivergedFilenames.isEmpty {
                             incidentsWithSpillFiles.insert(incidentID)
                         }
                         if let previousSpillSummary {
                             spillSummaryByIncident[incidentID] = previousSpillSummary
                         }
-                        if let previousProtection {
+                        if !inventoryDivergedFilenames.isEmpty {
+                            var rec = previousProtection ?? SpillProtectionRecord()
+                            rec.protectedFilenames.formUnion(inventoryDivergedFilenames)
+                            spillProtectionByIncident[incidentID] = rec
+                        } else if let previousProtection {
                             spillProtectionByIncident[incidentID] = previousProtection
                         }
                         if let previousPendingCleanupDebt {
@@ -2128,15 +2435,28 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     finishTrackedSpillSave(cleanupToken, incidentID: incidentID, durableForLatestRevision: false)
                 } else {
                     if wasUnwound {
-                        // H24-15 & H25-02: Discard already unwound on timeout/quit-cancel. Never wipe
-                        // newer edits or replacement files created after thawing!
+                        // H24-15, H25-02 & H26-17: Discard already unwound on timeout/quit-cancel.
+                        // Never wipe newer edits or replacement files created after thawing, AND
+                        // reconcile late success against the exact attempt token so its stale quit
+                        // marker clears while any newer independent failure survives!
+                        let hasNewerActiveTokenForIncident = activeSpillSaveTokens.values.contains { $0.incidentID == incidentID }
                         if currentMaterialEditRevision(for: incidentID) == baselineMaterialRev,
-                           retained[incidentID] == nil {
+                           retained[incidentID] == nil,
+                           !hasNewerActiveTokenForIncident {
                             preservedStates.removeValue(forKey: incidentID)
                             preservedOrder.removeAll { $0 == incidentID }
                             incidentsWithSpillFiles.remove(incidentID)
                             spillSummaryByIncident.removeValue(forKey: incidentID)
                             spillProtectionByIncident.removeValue(forKey: incidentID)
+                            if isEvictedCleanup {
+                                if unresolvedCleanupFailuresByIncident[incidentID]?.token == cleanupToken {
+                                    unresolvedCleanupFailuresByIncident.removeValue(forKey: incidentID)
+                                }
+                            } else {
+                                if unresolvedFailedSpillByIncident[incidentID]?.token == cleanupToken {
+                                    unresolvedFailedSpillByIncident.removeValue(forKey: incidentID)
+                                }
+                            }
                         }
                     } else {
                         bumpMaterialEditRevision(for: incidentID)
@@ -2361,9 +2681,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         do {
             return try Self.withInterprocessSpillLock(in: dir, enabled: useInterprocessLock) {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                if useInterprocessLock {
+                    // H26-19: Reconcile any interrupted discard transactions before scanning quota!
+                    Self.reconcileInterruptedDiscardTransactionsLocked(in: dir)
+                }
                 let data = try JSONEncoder().encode(state)
                 guard data.count <= maxTotalBytes else { return .entryTooLarge }
 
+                var pendingStagedDiscardBytes = 0
                 let entries: [(url: URL, mtime: Date, size: Int)]
                 if let enumerator {
                     entries = try enumerator(dir)
@@ -2373,13 +2698,25 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
                     )
                     var collected: [(url: URL, mtime: Date, size: Int)] = []
-                    for file in files where file.pathExtension == "json" {
-                        let vals = try file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
-                        guard vals.isRegularFile == true, vals.isSymbolicLink != true else { continue }
-                        guard let sz = vals.fileSize, sz >= 0 else {
-                            throw CocoaError(.fileReadUnknown)
+                    for file in files {
+                        let name = file.lastPathComponent
+                        if file.pathExtension == "json" && !name.hasPrefix(Self.discardTransactionPrefix) {
+                            let vals = try file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                            guard vals.isRegularFile == true, vals.isSymbolicLink != true else { continue }
+                            guard let sz = vals.fileSize, sz >= 0 else {
+                                throw CocoaError(.fileReadUnknown)
+                            }
+                            collected.append((file, vals.contentModificationDate ?? .distantPast, sz))
+                        } else if name.hasPrefix(Self.discardStagePrefix) && file.pathExtension == "tmp" {
+                            // H26-19: Count any active/pending staged discard bytes toward spill quota
+                            // without ever evicting files belonging to an active writer!
+                            let vals = try file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey])
+                            guard vals.isRegularFile == true, vals.isSymbolicLink != true else { continue }
+                            guard let sz = vals.fileSize, sz >= 0 else {
+                                throw CocoaError(.fileReadUnknown)
+                            }
+                            pendingStagedDiscardBytes += sz
                         }
-                        collected.append((file, vals.contentModificationDate ?? .distantPast, sz))
                     }
                     entries = collected
                 }
@@ -2512,7 +2849,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     let name = $0.url.lastPathComponent
                     return name != targetName && !replaceableSameIncidentNames.contains(name)
                 }
-                var soleCopyBytes = 0
+                var soleCopyBytes = pendingStagedDiscardBytes
                 var disposableEntries: [(url: URL, mtime: Date, size: Int)] = []
                 for entry in otherEntries {
                     let name = entry.url.lastPathComponent
@@ -2588,10 +2925,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     } else {
                         writtenFileRevision = try PrivateFileWriter.writeAtomicWithExpectation(data, to: target, expectation: .mustNotExist)
                     }
-                    // H24-01: Make the decision to adopt `target` and retire predecessors IRREVOCABLE
-                    // BEFORE touching ANY predecessor! If already cancelled/timed out/discarded,
-                    // zero predecessors were touched — safely remove ONLY our fresh exclusive `target`.
-                    if let commitArbiter, !Self.tryCommitExclusiveWrite(commitArbiter, targetURL: target) {
+                    // H24-01 & H26-20: Make the decision to adopt `target` and retire predecessors
+                    // IRREVOCABLE BEFORE touching ANY predecessor, publishing `writtenFileRevision`
+                    // alongside `target` so main-thread watchdogs/thaw never block on `lstat`!
+                    if let commitArbiter, !Self.tryCommitExclusiveWrite(commitArbiter, targetURL: target, fileRevision: writtenFileRevision) {
                         try? effectiveRemover(target)
                         return .superseded
                     }
@@ -2613,7 +2950,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                               let liveRev = PrivateFileWriter.lstatRevision(at: target),
                               liveRev == expectedPredecessorRev else {
                             if let commitArbiter {
-                                _ = Self.finishInPlaceCommitOrDiscard(commitArbiter, targetURL: target)
+                                _ = Self.finishInPlaceCommitOrDiscard(commitArbiter, targetURL: target, fileRevision: nil)
                             }
                             return .superseded
                         }
@@ -2623,7 +2960,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             expectation: .replaceExisting(expectedPredecessorRev)
                         )
                     }
-                    if let commitArbiter, !Self.finishInPlaceCommitOrDiscard(commitArbiter, targetURL: target) {
+                    if let commitArbiter, !Self.finishInPlaceCommitOrDiscard(commitArbiter, targetURL: target, fileRevision: writtenFileRevision) {
                         // Parent discard claimed the incident while in-place write was executing!
                         try? effectiveRemover(target)
                         return .superseded
@@ -2744,9 +3081,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         busyOperationTimeoutForTesting = nil
         confirmBackingFileDivergenceForTesting = nil
         beforeDiscardEnumerationHookForTesting = nil
+        beforeDiscardCommitPointHookForTesting = nil
+        afterDiscardCommitPointHookForTesting = nil
+        detachedZIPRetryDestinationProviderForTesting = nil
+        detachedZIPRetryCompletionForTesting = nil
         productionDiscardLstatForTesting = nil
         productionDiscardUnlinkForTesting = nil
         spillLockTimeoutForTesting = nil
+        discardTxLock.withLock { activeDiscardTransactionIDs.removeAll() }
         lastOversizedCloseDiagnosedSizeLimitForTesting = false
         lastOversizedCloseIncidentForTesting = nil
         spillQueueLock.lock()
@@ -2823,8 +3165,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     )?
     /// True when the live editor started from or kept edits alongside protected disk versions
     /// without single-file ownership so small (<=24 MiB) edits still persist to a new file on
-    /// close or quit (`H25-08`).
+    /// close or quit (`H25-08`, `H26-05`).
     private var hasDirtyOriginFromProtectedDiskSpill = false
+    /// Preserves the missing backing filename after the user chooses Keep Open so subsequent close
+    /// re-prompts or quit saves a fresh version until explicit deletion acceptance or durable save (`H26-18`).
+    private var pendingMissingBackingFilename: String? = nil
     /// True once the user explicitly changed diagnostics inclusion in this live session so a
     /// restored spill with a higher numeric revision from a previous launch cannot reverse it (`H25-09`).
     private var sessionDiagnosticsToggleModified = false
@@ -3322,6 +3667,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             return
         }
         let state = currentPreservedStateSnapshot()
+        // H18-04 / H26-05: If an in-flight spill save (such as Keep Both merge) is already
+        // persisting an equivalent snapshot (with its merged alternates) to disk, let that
+        // tracked worker complete instead of writing a duplicate unmerged sibling file!
+        if isSpillSaveInFlight,
+           let pending = activeSpillSavePendingState,
+           state.asConflictSnapshot().matchesContent(of: pending.asConflictSnapshot()) {
+            return
+        }
         let incomingBytes = state.approximateByteSize
         var extraProtected: Set<String> = []
         if hasProtectedUnreadableSpill || hasSpillConflict {
@@ -3330,11 +3683,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let protectedForIncident = Self.protectedFilenames(for: id, extraProtected: extraProtected)
         let requireExclusive = hasUncertainSpillInventory || Self.hasUncertainInventory(for: id)
         let dir = Self.spillDirectory
-        // H24-04 & H25-08: Keep durable disk backing for EVERY previously adopted on-disk version
-        // AND for dirty edits derived from protected disk versions regardless of the 24 MiB RAM cache threshold!
+        // H24-04, H25-08, H26-05, H26-18: Keep durable disk backing for EVERY previously adopted
+        // on-disk version, missing backing divergence, AND dirty edits derived from protected disk
+        // versions regardless of the 24 MiB RAM cache threshold!
         let mustPersistToDisk = incomingBytes > Self.maxPreservedByteBudget
             || adoptedBackingSpillOnDisk != nil
             || hasDirtyOriginFromProtectedDiskSpill
+            || pendingMissingBackingFilename != nil
         if mustPersistToDisk {
             Self.preservedStates.removeValue(forKey: id)
             Self.preservedOrder.removeAll { $0 == id }
@@ -3999,12 +4354,36 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         mode.selectItem(at: activeModeIndex)
         include.state = draft.includeDiagnostics ? .on : .off
         source.string = activeSlot?.text ?? ""
+        pendingMissingBackingFilename = nil
         // Advance revision and invalidate any in-flight or displayed ZIP on adoption so an older
         // initial-sample archive can never stay associated with newly restored text (H16-14).
         resourceSelectionRevision &+= 1
         invalidatePendingZIP(clearStatusMessage: false)
         updateFiles()
         updateActionAvailability()
+    }
+
+    /// Schedules bounded background revision capture when a timed-out/thawed spill arbiter committed
+    /// without a pre-captured `FileRevisionSnapshot` (e.g., custom test writer), keeping main-thread
+    /// transitions 100% free of synchronous `lstat` (H26-20).
+    private func scheduleBackgroundBackingRevisionRefresh(for url: URL, expectedOpToken: UInt64) {
+        let filename = url.lastPathComponent
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let rev = PrivateFileWriter.lstatRevision(at: url)
+            DispatchQueue.main.async {
+                guard let self,
+                      !self.isClosed,
+                      self.spillSaveOperationToken == expectedOpToken,
+                      let backing = self.adoptedBackingSpillOnDisk,
+                      backing.filename == filename,
+                      backing.fileRevision == nil else { return }
+                self.adoptedBackingSpillOnDisk = (
+                    filename: backing.filename,
+                    state: backing.state,
+                    fileRevision: rev
+                )
+            }
+        }
     }
 
     private func startAsyncSpillProbe(initialHadMemoryState: Bool) {
@@ -4037,6 +4416,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             let currentFP = self.currentPersistedEditFingerprint()
             if initialHadMemoryState || currentFP != fingerprintAtProbeStart {
                 self.hasUnresolvedLocalSnapshotFromOpen = true
+                self.hasDirtyOriginFromProtectedDiskSpill = true
             }
             self.materialEditRevisionAtUnreadableLoad = self.resourceSelectionRevision
             if self.hasUnresolvedLocalSnapshotFromOpen {
@@ -4064,6 +4444,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             var unreadableItems: [(error: Error, url: URL)] = []
             var directoryScanError: Error? = nil
             do {
+                if reader == nil && enumerator == nil {
+                    _ = try? Self.withInterprocessSpillLock(in: dir, enabled: true) {
+                        Self.reconcileInterruptedDiscardTransactionsLocked(in: dir)
+                    }
+                }
                 let candidateURLs = try Self.listIncidentSpillURLsOnWorker(for: id, in: dir, enumerator: enumerator)
                 for fileURL in candidateURLs {
                     // H24-12: Ignore superseded predecessor files already tracked as pending cleanup debt.
@@ -4121,6 +4506,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.hasProtectedUnreadableSpill = true
                     if initialHadMemoryState || userEditedDuringProbe {
                         self.hasUnresolvedLocalSnapshotFromOpen = true
+                        self.hasDirtyOriginFromProtectedDiskSpill = true
                     }
                     protect(filenames: [], error: directoryScanError, uncertainInventory: true)
                     self.materialEditRevisionAtUnreadableLoad = self.resourceSelectionRevision
@@ -4196,8 +4582,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         protect(filenames: Set(restoredItems.map { $0.url.lastPathComponent }), error: nil)
                         self.protectedDiskSnapshotsOnOpen = restoredItems.map { ($0.url.lastPathComponent, $0.state) }
                         self.hasSpillConflict = true
+                        self.hasDirtyOriginFromProtectedDiskSpill = true
                         self.pendingPrimarySpillConflictState = restoredItems.first?.state
                         self.pendingSecondarySpillConflictState = restoredItems.dropFirst().first?.state
+                    } else if initialHadMemoryState || userEditedDuringProbe {
+                        self.hasDirtyOriginFromProtectedDiskSpill = true
                     }
                     self.materialEditRevisionAtUnreadableLoad = self.resourceSelectionRevision
                     if initialHadMemoryState || userEditedDuringProbe || !restoredItems.isEmpty {
@@ -4275,6 +4664,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.protectedDiskSnapshotsOnOpen = [(single.url.lastPathComponent, single.state)]
                     self.hasProtectedUnreadableSpill = false
                     self.hasSpillConflict = true
+                    // H26-05: Mark live edits conflicting with a single protected disk file dirty
+                    // so small edits (<=24 MiB) are durably preserved on close and quit!
+                    self.hasDirtyOriginFromProtectedDiskSpill = true
                     self.pendingPrimarySpillConflictState = single.state
                     self.pendingSecondarySpillConflictState = nil
                     self.materialEditRevisionAtUnreadableLoad = self.resourceSelectionRevision
@@ -4432,6 +4824,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             var unreadableItems: [(error: Error, url: URL)] = []
             var directoryScanError: Error? = nil
             do {
+                if reader == nil && enumerator == nil {
+                    _ = try? Self.withInterprocessSpillLock(in: dir, enabled: true) {
+                        Self.reconcileInterruptedDiscardTransactionsLocked(in: dir)
+                    }
+                }
                 let candidateURLs = try Self.listIncidentSpillURLsOnWorker(for: id, in: dir, enumerator: enumerator)
                 for fileURL in candidateURLs {
                     if pendingCleanupNames.contains(fileURL.lastPathComponent) {
@@ -4818,28 +5215,37 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.activeSpillSaveWatchdog?.cancel()
                     let mergeWatchdog = DispatchWorkItem { [weak self] in
                         guard let self, !self.isClosed, self.spillSaveOperationToken == capturedSaveOpToken, self.isSpillSaveInFlight else { return }
-                        // H24-01: Check whether publication/retirement already became irrevocable!
-                        let committedURL = Self.cancelOrMarkTimedOutSpillCommitArbiter(arbiter)
+                        // H24-01 & H26-20: Use the worker-captured file revision from the arbiter
+                        // without any synchronous `lstat` on the main thread!
+                        let committedInfo = Self.cancelOrMarkTimedOutSpillCommitArbiter(arbiter)
                         if self.activeSpillCommitArbiter === arbiter { self.activeSpillCommitArbiter = nil }
                         let stalledWorkerID = self.activeSpillSaveWorkerID
                         self.activeSpillSaveWorkerID = nil
                         self.activeSpillSavePendingState = nil
                         self.spillSaveOperationToken &+= 1
+                        let postWatchdogOpToken = self.spillSaveOperationToken
                         self.isSpillSaveInFlight = false
                         if self.activeTrackedSpillSaveToken == saveToken { self.activeTrackedSpillSaveToken = nil }
                         Self.rotateSpillIOQueueAfterTimeout(forWorkerID: stalledWorkerID)
-                        if let committedURL {
+                        if let committedInfo {
                             Self.incidentsWithSpillFiles.insert(id)
                             Self.recordSpillSummary(Self.spillSummary(for: proposedCombined), for: id, mergeWithExisting: false)
                             let hadMidWriteEdits = applyAdoptedKeepBothState(true)
                             self.adoptedBackingSpillOnDisk = (
-                                filename: committedURL.lastPathComponent,
+                                filename: committedInfo.url.lastPathComponent,
                                 state: proposedCombined,
-                                fileRevision: PrivateFileWriter.lstatRevision(at: committedURL)
+                                fileRevision: committedInfo.fileRevision
                             )
                             self.hasDirtyOriginFromProtectedDiskSpill = false
+                            self.pendingMissingBackingFilename = nil
+                            if committedInfo.fileRevision == nil {
+                                self.scheduleBackgroundBackingRevisionRefresh(
+                                    for: committedInfo.url,
+                                    expectedOpToken: postWatchdogOpToken
+                                )
+                            }
                             if !hadMidWriteEdits, let ver = proposedCombined.stateVersion {
-                                Self.activeEditorAdoptedSlotVersions[id] = [committedURL.lastPathComponent: ver]
+                                Self.activeEditorAdoptedSlotVersions[id] = [committedInfo.url.lastPathComponent: ver]
                             } else {
                                 Self.activeEditorAdoptedSlotVersions.removeValue(forKey: id)
                             }
@@ -4916,12 +5322,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                                         includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]
                                     ) else { return nil }
                                     var collected: [(url: URL, mtime: Date, size: Int)] = []
-                                    for file in files where file.pathExtension == "json" {
-                                        guard let vals = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
-                                              vals.isRegularFile == true,
-                                              vals.isSymbolicLink != true,
-                                              let sz = vals.fileSize, sz >= 0 else { continue }
-                                        collected.append((file, vals.contentModificationDate ?? .distantPast, sz))
+                                    for file in files {
+                                        let name = file.lastPathComponent
+                                        if file.pathExtension == "json" && !name.hasPrefix(Self.discardTransactionPrefix) {
+                                            guard let vals = try? file.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                                                  vals.isRegularFile == true,
+                                                  vals.isSymbolicLink != true,
+                                                  let sz = vals.fileSize, sz >= 0 else { continue }
+                                            collected.append((file, vals.contentModificationDate ?? .distantPast, sz))
+                                        } else if name.hasPrefix(Self.discardStagePrefix) && file.pathExtension == "tmp" {
+                                            guard let vals = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey, .isSymbolicLinkKey]),
+                                                  vals.isRegularFile == true,
+                                                  vals.isSymbolicLink != true,
+                                                  let sz = vals.fileSize, sz >= 0 else { continue }
+                                            collected.append((file, .distantPast, sz))
+                                        }
                                     }
                                     allEntries = collected
                                 }
@@ -5045,7 +5460,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                                     fileRevision: writtenFileRev
                                 )
                                 self.hasDirtyOriginFromProtectedDiskSpill = false
-                                if !hadMidWriteEdits, let ver = proposedCombined.stateVersion {
+                                if !self.isClosed, !hadMidWriteEdits, let ver = proposedCombined.stateVersion {
                                     Self.activeEditorAdoptedSlotVersions[id] = [writtenURL.lastPathComponent: ver]
                                 } else {
                                     Self.activeEditorAdoptedSlotVersions.removeValue(forKey: id)
@@ -5083,22 +5498,35 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     return
                 }
 
-                // `.useRestored` (H18-05, H24-04): Always preserve durable disk backing for the
-                // chosen version regardless of the 24 MiB RAM cache threshold, deleting ONLY
-                // exact redundant duplicate files!
+                // `.useRestored` (H18-05, H24-04, H26-04, H26-12): Always preserve durable disk
+                // backing for the chosen version regardless of the 24 MiB RAM cache threshold,
+                // preserve explicit session diagnostics opt-out on single-copy retry, and verify
+                // BOTH survivor and every redundant duplicate under `.spill.lock` before removing!
+                struct RestoredDuplicateCandidate {
+                    let url: URL
+                    let stateVersion: UUID?
+                    let fileRevision: BoundedFileReader.FileRevisionSnapshot?
+                    let approximateByteSize: Int
+                }
                 var distinctRestored: [(url: URL, state: PreservedMaterialState, fileRevision: BoundedFileReader.FileRevisionSnapshot?)] = []
-                var duplicateURLsByDistinctIndex: [[URL]] = []
+                var duplicateCandidatesByDistinctIndex: [[RestoredDuplicateCandidate]] = []
                 for item in restoredItems {
                     let snap = item.state.asConflictSnapshot()
+                    let candidate = RestoredDuplicateCandidate(
+                        url: item.url,
+                        stateVersion: item.state.stateVersion,
+                        fileRevision: item.fileRevision,
+                        approximateByteSize: item.state.approximateByteSize
+                    )
                     if let existingIdx = distinctRestored.firstIndex(where: { existing in
                         existing.state.asConflictSnapshot().matchesContent(of: snap)
                             && existing.state.allAlternates.count == item.state.allAlternates.count
                             && zip(existing.state.allAlternates, item.state.allAlternates).allSatisfy { $0.matchesContent(of: $1) }
                     }) {
-                        duplicateURLsByDistinctIndex[existingIdx].append(item.url)
+                        duplicateCandidatesByDistinctIndex[existingIdx].append(candidate)
                     } else {
                         distinctRestored.append((url: item.url, state: item.state, fileRevision: item.fileRevision))
-                        duplicateURLsByDistinctIndex.append([item.url])
+                        duplicateCandidatesByDistinctIndex.append([candidate])
                     }
                 }
 
@@ -5152,12 +5580,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
 
                 let chosenItem = distinctRestored[chosenIndex]
-                let chosenURLsToRemove = duplicateURLsByDistinctIndex[chosenIndex]
+                let chosenDuplicates = duplicateCandidatesByDistinctIndex[chosenIndex].filter { $0.url != chosenItem.url }
                 let remainingDistinct = distinctRestored.enumerated()
                     .filter { $0.offset != chosenIndex }
                     .map { $0.element }
 
-                self.adoptLoadedSpillState(chosenItem.state)
+                // H26-12: Preserve explicit session diagnostics opt-out on single-copy retry
+                // (without a conflict prompt) by rebasing live toggle above restored revisions!
+                let preserveSessionDiagToggle = !currentHasNewEdits && self.sessionDiagnosticsToggleModified
+                self.adoptLoadedSpillState(
+                    chosenItem.state,
+                    preserveLiveDiagToggle: preserveSessionDiagToggle
+                )
                 self.hasUnresolvedLocalSnapshotFromOpen = false
                 if let ver = chosenItem.state.stateVersion {
                     Self.activeEditorAdoptedSlotVersions[id, default: [:]][chosenItem.url.lastPathComponent] = ver
@@ -5174,8 +5608,136 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     fileRevision: chosenItem.fileRevision
                 )
                 self.hasDirtyOriginFromProtectedDiskSpill = false
+                self.pendingMissingBackingFilename = nil
                 Self.incidentsWithSpillFiles.insert(id)
-                let urlsToRemove = chosenURLsToRemove.filter { $0 != chosenItem.url }
+
+                let scheduleVerifiedDuplicateCleanup: () -> Void = {
+                    guard !chosenDuplicates.isEmpty else { return }
+                    let survivorURL = chosenItem.url
+                    let survivorExpected = RetirableSpillIdentity(
+                        stateVersion: chosenItem.state.stateVersion,
+                        fileRevision: chosenItem.fileRevision
+                    )
+                    let useInterprocessLock = (reader == nil && remover == nil)
+                    Self.enqueueSpillWork { [weak self] _ in
+                        var divergedProtected: [String] = []
+                        var failedRemovals: [PendingSiblingCleanupItem] = []
+                        var survivorMissingOrChanged = false
+
+                        let verifiedWork: () -> Void = {
+                            // H26-04: Verify the retained survivor still exists and matches its
+                            // captured identity BEFORE deleting any redundant duplicate!
+                            let survivorStatus = Self.verifyRetirableSpillFile(
+                                at: survivorURL,
+                                expected: survivorExpected,
+                                maxTotalBytes: maxTotal,
+                                reader: reader
+                            )
+                            guard survivorStatus == .matches else {
+                                survivorMissingOrChanged = true
+                                for dup in chosenDuplicates {
+                                    if case .restored = Self.loadSpillStateOnWorker(at: dup.url, maxTotalBytes: maxTotal, reader: reader) {
+                                        divergedProtected.append(dup.url.lastPathComponent)
+                                    }
+                                }
+                                return
+                            }
+                            for dup in chosenDuplicates {
+                                let dupExpected = RetirableSpillIdentity(
+                                    stateVersion: dup.stateVersion,
+                                    fileRevision: dup.fileRevision
+                                )
+                                switch Self.verifyRetirableSpillFile(
+                                    at: dup.url,
+                                    expected: dupExpected,
+                                    maxTotalBytes: maxTotal,
+                                    reader: reader
+                                ) {
+                                case .absent:
+                                    continue
+                                case .divergedOrUnreadable:
+                                    if case .restored = Self.loadSpillStateOnWorker(at: dup.url, maxTotalBytes: maxTotal, reader: reader) {
+                                        divergedProtected.append(dup.url.lastPathComponent)
+                                    } else {
+                                        failedRemovals.append(PendingSiblingCleanupItem(
+                                            url: dup.url,
+                                            filename: dup.url.lastPathComponent,
+                                            byteSize: dup.approximateByteSize,
+                                            errorDescription: "Duplicate draft could not be verified before removal.",
+                                            expectedStateVersion: dup.stateVersion,
+                                            expectedFileRevision: dup.fileRevision
+                                        ))
+                                    }
+                                    continue
+                                case .matches:
+                                    break
+                                }
+                                do {
+                                    try effectiveRemover(dup.url)
+                                } catch {
+                                    if !Self.isNoSuchFileError(error) {
+                                        failedRemovals.append(PendingSiblingCleanupItem(
+                                            url: dup.url,
+                                            filename: dup.url.lastPathComponent,
+                                            byteSize: dup.approximateByteSize,
+                                            errorDescription: error.localizedDescription,
+                                            expectedStateVersion: dup.stateVersion,
+                                            expectedFileRevision: dup.fileRevision
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+
+                        do {
+                            try Self.withInterprocessSpillLock(in: dir, enabled: useInterprocessLock) {
+                                verifiedWork()
+                            }
+                        } catch {
+                            failedRemovals = chosenDuplicates.map {
+                                PendingSiblingCleanupItem(
+                                    url: $0.url,
+                                    filename: $0.url.lastPathComponent,
+                                    byteSize: $0.approximateByteSize,
+                                    errorDescription: error.localizedDescription,
+                                    expectedStateVersion: $0.stateVersion,
+                                    expectedFileRevision: $0.fileRevision
+                                )
+                            }
+                        }
+
+                        DispatchQueue.main.async {
+                            if !divergedProtected.isEmpty {
+                                var rec = Self.spillProtectionByIncident[id] ?? SpillProtectionRecord()
+                                rec.protectedFilenames.formUnion(divergedProtected)
+                                Self.spillProtectionByIncident[id] = rec
+                                Self.incidentsWithSpillFiles.insert(id)
+                            }
+                            if !failedRemovals.isEmpty {
+                                Self.recordPendingSiblingCleanupItems(failedRemovals, for: id)
+                            }
+                            guard let self, !self.isClosed else { return }
+                            if survivorMissingOrChanged {
+                                if self.adoptedBackingSpillOnDisk?.filename == survivorURL.lastPathComponent {
+                                    self.adoptedBackingSpillOnDisk = nil
+                                    self.hasDirtyOriginFromProtectedDiskSpill = true
+                                }
+                            }
+                            if !divergedProtected.isEmpty {
+                                self.hasSpillConflict = true
+                                self.presentConflictSpillRecovery(
+                                    diskCount: divergedProtected.count + (survivorMissingOrChanged ? 0 : 1),
+                                    hasUnsavedLocalEdit: survivorMissingOrChanged
+                                )
+                                self.setStatus(.key("Another saved draft version appeared on disk. Both versions were kept; choose Resolve Drafts… to reconcile them.", tone: .warning))
+                            } else if !failedRemovals.isEmpty {
+                                self.presentPendingSiblingCleanupRecoveryIfNeeded()
+                                self.setStatus(.key("Your latest draft was saved, but an older temporary copy could not be removed from disk. Retry cleanup when ready.", tone: .warning))
+                            }
+                        }
+                    }
+                }
+
                 if remainingDistinct.isEmpty {
                     self.hasSpillConflict = false
                     self.pendingPrimarySpillConflictState = nil
@@ -5188,11 +5750,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.presentPendingSiblingCleanupRecoveryIfNeeded()
                     self.syncSpillRecoveryVisibility()
                     self.setStatus(.key("Restored previous draft notes.", tone: .success))
-                    if !urlsToRemove.isEmpty {
-                        Self.enqueueSpillWork { _ in
-                            for url in urlsToRemove { try? effectiveRemover(url) }
-                        }
-                    }
+                    scheduleVerifiedDuplicateCleanup()
                     self.resumePendingCloseIfReady()
                 } else {
                     let remainingNames = Set(remainingDistinct.map { $0.url.lastPathComponent })
@@ -5208,11 +5766,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.presentConflictSpillRecovery(diskCount: remainingDistinct.count, hasUnsavedLocalEdit: true)
                     self.cancelPendingCloseLeavingWindowOpen()
                     self.setStatus(.key("Restored selected draft. Other saved versions remain protected on disk until resolved or discarded.", tone: .warning))
-                    if !urlsToRemove.isEmpty {
-                        Self.enqueueSpillWork { _ in
-                            for url in urlsToRemove { try? effectiveRemover(url) }
-                        }
-                    }
+                    scheduleVerifiedDuplicateCleanup()
                 }
             }
         }
@@ -5982,19 +6536,26 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     /// Runs frozen package preparation and ZIP compression off the main thread, guarded by revision,
-    /// selection revision, closure, destination-ordered publication, and atomic pre-commit arbitration
-    /// so obsolete or cancelled writes can never replace a newer confirmed selection (H6-05, H10-48, H11-02).
+    /// selection revision, closure, destination-specific expectation tickets, and atomic pre-commit
+    /// arbitration so obsolete, cancelled, or concurrently created files are never overwritten (H6-05, H10-48, H11-02, H26-02).
     func writePackageAsync(
         to url: URL,
         package: FeedbackReproduction.Package,
         expectedSelectionRevision: UInt64? = nil,
+        ticket existingTicket: DestinationPublicationQueue.Ticket? = nil,
         completion: ((Result<URL, Error>) -> Void)? = nil
     ) {
         let targetSelectionRev = expectedSelectionRevision ?? resourceSelectionRevision
         guard !isChoosingDocument, !isValidatingResources, resourceSelectionRevision == targetSelectionRev else {
+            if let existingTicket {
+                DestinationPublicationQueue.shared.cancelTicket(existingTicket, outcome: .cancelled)
+            }
             completion?(.failure(CancellationError()))
             return
         }
+        // H26-02: Capture destination-specific expectation at confirmation so an independent ZIP
+        // created or modified while compression runs is never silently replaced!
+        let pubTicket = existingTicket ?? DestinationPublicationQueue.shared.reserveTicket(for: url)
         zipOperationRevision &+= 1
         let capturedOpRev = zipOperationRevision
         zipCommitArbiter?.tryCancelBeforeCommit()
@@ -6005,28 +6566,59 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let customWriter = zipWriterForTesting
         let detachedPresenter = detachedZIPSaveFailurePresenterForTesting
         let afterReleaseHook = afterZIPPublicationReleaseForTesting
+        let detachedRetryDestProvider = Self.detachedZIPRetryDestinationProviderForTesting
+        let detachedRetryCompletion = Self.detachedZIPRetryCompletionForTesting
         updateActionAvailability()
         setStatus(.key("Preparing ZIP…"))
 
         func presentDetachedZIPFailure(_ writeError: Error, destination: URL) {
             let failureIncident = ErrorFeedback.capture(.general, error: writeError, stage: "material-package")
             let retryZIPSave: () -> Void = {
-                let panel = NSSavePanel()
-                panel.nameFieldStringValue = "FluxMarkdown-reproduction.zip"
-                panel.allowedFileTypes = ["zip"]
-                guard panel.runModal() == .OK, let retryURL = panel.url else { return }
-                DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: retryURL) { isSuperseded, done in
-                    guard !isSuperseded() else { done(.superseded); return }
-                    let retryResult = Result {
-                        _ = try package.writeZIP(to: retryURL, shouldCancel: isSuperseded, compressorURL: compressor)
+                let retryURL: URL?
+                if let detachedRetryDestProvider {
+                    retryURL = detachedRetryDestProvider()
+                } else {
+                    let panel = NSSavePanel()
+                    panel.nameFieldStringValue = "FluxMarkdown-reproduction.zip"
+                    panel.allowedFileTypes = ["zip"]
+                    retryURL = (panel.runModal() == .OK) ? panel.url : nil
+                }
+                guard let retryURL else { return }
+                let retryTicket = DestinationPublicationQueue.shared.reserveTicket(for: retryURL)
+                DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: retryTicket, to: retryURL) { isSuperseded, expectation, selfPubRev, done in
+                    guard !isSuperseded() else {
+                        done(.superseded, nil)
+                        DispatchQueue.main.async { detachedRetryCompletion?(.failure(CancellationError())) }
+                        return
+                    }
+                    if expectation == .captureTimedOut {
+                        let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                        done(.failed, nil)
+                        DispatchQueue.main.async {
+                            presentDetachedZIPFailure(timeoutErr, destination: retryURL)
+                            detachedRetryCompletion?(.failure(timeoutErr))
+                        }
+                        return
+                    }
+                    let retryResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error> = Result {
+                        _ = try package.writeZIP(
+                            to: retryURL,
+                            shouldCancel: isSuperseded,
+                            compressorURL: compressor,
+                            destinationExpectation: expectation,
+                            selfPublishedRevision: selfPubRev
+                        )
+                        return PrivateFileWriter.lstatRevision(at: retryURL)
                     }
                     switch retryResult {
-                    case .success:
-                        done(.succeeded)
+                    case .success(let publishedRev):
+                        done(.succeeded, publishedRev)
+                        DispatchQueue.main.async { detachedRetryCompletion?(.success(retryURL)) }
                     case .failure(let retryErr):
-                        done(.failed)
+                        done(.failed, nil)
                         DispatchQueue.main.async {
                             presentDetachedZIPFailure(retryErr, destination: retryURL)
+                            detachedRetryCompletion?(.failure(retryErr))
                         }
                     }
                 }
@@ -6043,7 +6635,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
         }
 
-        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithOutcome(to: url) { [weak self] isSuperseded, releaseQueue in
+        DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: pubTicket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, releaseQueue in
             let result: Result<(url: URL, digest: String, publishedRevision: BoundedFileReader.FileRevisionSnapshot?), Error> = Result {
                 if arbiter.isCancelled {
                     throw CancellationError()
@@ -6051,12 +6643,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 if isSuperseded() {
                     throw DestinationSupersededError()
                 }
+                if expectation == .captureTimedOut {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                }
                 let beforeCommit: () -> Bool = {
                     !isSuperseded() && arbiter.tryBeginCommit()
                 }
                 // Bind Show ZIP verification strictly to the exact staged archive digest returned by
                 // `writeZIP` BEFORE/AT atomic publication — never trust a post-publish destination readback
-                // that another process could have replaced in between (H12-14).
+                // that another process could have replaced in between (H12-14, H26-02).
                 let stagedDigest: String
                 if let customWriterWithDigest {
                     stagedDigest = try customWriterWithDigest(package, url, { arbiter.isCancelled || isSuperseded() }, beforeCommit)
@@ -6069,7 +6664,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         to: url,
                         shouldCancel: { arbiter.isCancelled || isSuperseded() },
                         beforeCommit: beforeCommit,
-                        compressorURL: compressor
+                        compressorURL: compressor,
+                        destinationExpectation: expectation,
+                        selfPublishedRevision: selfPubRev
                     )
                 }
                 arbiter.markCommitted()
@@ -6079,15 +6676,15 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 return (url, stagedDigest, publishedRevision)
             }
             switch result {
-            case .success:
-                releaseQueue(.succeeded)
+            case .success(let saved):
+                releaseQueue(.succeeded, saved.publishedRevision)
                 afterReleaseHook?(url)
             case .failure(is DestinationSupersededError):
-                releaseQueue(.superseded)
+                releaseQueue(.superseded, nil)
             case .failure(is CancellationError):
-                releaseQueue(.cancelled)
+                releaseQueue(.cancelled, nil)
             case .failure:
-                releaseQueue(.failed)
+                releaseQueue(.failed, nil)
             }
             DispatchQueue.main.async {
                 guard let self else {
@@ -6321,7 +6918,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         self.setStatus(.none)
                         return
                     }
-                    self.writePackageAsync(to: url, package: package, expectedSelectionRevision: capturedSelectionRev)
+                    let pubTicket = DestinationPublicationQueue.shared.reserveTicket(for: url)
+                    self.writePackageAsync(to: url, package: package, expectedSelectionRevision: capturedSelectionRev, ticket: pubTicket)
                 }
             }
         }
@@ -6591,7 +7189,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 effectiveExpectation = .replaceExisting(selfPubRev)
             }
             let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
-            if let customWriter {
+            if expectation == .captureTimedOut {
+                writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
+            } else if let customWriter {
                 writeResult = Result {
                     try customWriter(text, url)
                     return PrivateFileWriter.lstatRevision(at: url)
@@ -6976,7 +7576,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         } else {
             durablyRescuedCompleteFingerprint = nil
             if hadSpillSaveFailureBeforeManualRescue {
-                Self.unresolvedFailedSpillByIncident[draft.incident.id] = Self.currentSpillSaveBatchID
+                Self.unresolvedFailedSpillByIncident[draft.incident.id] = Self.UnresolvedSpillFailureMarker(
+                    batchID: Self.currentSpillSaveBatchID,
+                    token: nil
+                )
             }
         }
     }
@@ -7045,6 +7648,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
         let isOversized = state.approximateByteSize > Self.maxPreservedByteBudget
         let isDirtyRestoredSpill = (adoptedBackingSpillOnDisk != nil)
+            || (pendingMissingBackingFilename != nil)
             || (hasDirtyOriginFromProtectedDiskSpill && backingToVerify == nil)
         guard backingToVerify != nil || isOversized || isDirtyRestoredSpill else {
             return false
@@ -7087,23 +7691,32 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeSpillSaveWatchdog?.cancel()
         let terminationWatchdog = DispatchWorkItem { [weak self] in
             guard let self, !self.isClosed, self.spillSaveOperationToken == capturedSaveOpToken, self.isSpillSaveInFlight else { return }
-            let committedURL = Self.cancelOrMarkTimedOutSpillCommitArbiter(arbiter)
+            // H26-20: Use the worker-captured file revision from the arbiter without blocking main on `lstat`.
+            let committedInfo = Self.cancelOrMarkTimedOutSpillCommitArbiter(arbiter)
             if self.activeSpillCommitArbiter === arbiter { self.activeSpillCommitArbiter = nil }
             let stalledWorkerID = self.activeSpillSaveWorkerID
             self.activeSpillSaveWorkerID = nil
             self.activeSpillSavePendingState = nil
             self.spillSaveOperationToken &+= 1
+            let postWatchdogOpToken = self.spillSaveOperationToken
             self.isSpillSaveInFlight = false
             if self.activeTrackedSpillSaveToken == saveToken { self.activeTrackedSpillSaveToken = nil }
             Self.rotateSpillIOQueueAfterTimeout(forWorkerID: stalledWorkerID)
-            if let committedURL {
+            if let committedInfo {
                 Self.incidentsWithSpillFiles.insert(id)
                 self.adoptedBackingSpillOnDisk = (
-                    filename: committedURL.lastPathComponent,
+                    filename: committedInfo.url.lastPathComponent,
                     state: state,
-                    fileRevision: PrivateFileWriter.lstatRevision(at: committedURL)
+                    fileRevision: committedInfo.fileRevision
                 )
                 self.hasDirtyOriginFromProtectedDiskSpill = false
+                self.pendingMissingBackingFilename = nil
+                if committedInfo.fileRevision == nil {
+                    self.scheduleBackgroundBackingRevisionRefresh(
+                        for: committedInfo.url,
+                        expectedOpToken: postWatchdogOpToken
+                    )
+                }
                 Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: self.currentPersistedEditFingerprint() == capturedFingerprint)
             } else {
                 self.hadSpillSaveFailureBeforeManualRescue = true
@@ -7341,6 +7954,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         fileRevision: wroteFileRev
                     )
                     self.hasDirtyOriginFromProtectedDiskSpill = false
+                    self.pendingMissingBackingFilename = nil
                     if let v = state.stateVersion {
                         Self.activeEditorAdoptedSlotVersions[id] = [wroteURL.lastPathComponent: v]
                     }
@@ -7363,6 +7977,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     ) {
         guard !isClosed, currentPersistedEditFingerprint() == capturedFingerprint else { return }
         adoptedBackingSpillOnDisk = nil
+        pendingMissingBackingFilename = filename
         let choice: BackingDivergenceChoice
         if let hook = Self.confirmBackingFileDivergenceForTesting {
             choice = hook(self, .deleted(filename: filename))
@@ -7385,6 +8000,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         switch choice {
         case .acceptExternalDeletion:
             let id = draft.incident.id
+            pendingMissingBackingFilename = nil
+            hasDirtyOriginFromProtectedDiskSpill = false
             Self.unresolvedFailedSpillByIncident.removeValue(forKey: id)
             let keepNames = Self.protectedFilenames(for: id)
             if keepNames.isEmpty && !Self.hasUncertainInventory(for: id) && Self.pendingSiblingCleanupItems(for: id).isEmpty {
@@ -7397,6 +8014,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         case .saveCurrentCopy:
             startSpillSaveForClose(sender: sender, forcePersistEvenIfSmall: true)
         case .keepOpen:
+            // H26-18: Preserve pending missing-backing divergence state so a subsequent close
+            // re-prompts and quit saves a fresh copy instead of caching only in RAM!
+            pendingMissingBackingFilename = filename
+            hasDirtyOriginFromProtectedDiskSpill = true
             setStatus(.key("The previously saved draft file on disk was removed. Your current edits remain open in this window.", tone: .warning))
         }
     }
@@ -7448,19 +8069,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeSpillSaveWatchdog?.cancel()
         let spillSaveWatchdog = DispatchWorkItem { [weak self] in
             guard let self, !self.isClosed, self.spillSaveOperationToken == capturedSaveOpToken, self.isSpillSaveInFlight else { return }
-            // H24-01: Check whether publication/retirement already crossed the irrevocable point!
-            let committedURL = Self.cancelOrMarkTimedOutSpillCommitArbiter(arbiter)
+            // H24-01 & H26-20: Use the worker-captured file revision from the arbiter without
+            // blocking the main thread on `lstat`!
+            let committedInfo = Self.cancelOrMarkTimedOutSpillCommitArbiter(arbiter)
             if self.activeSpillCommitArbiter === arbiter { self.activeSpillCommitArbiter = nil }
             let stalledWorkerID = self.activeSpillSaveWorkerID
             self.activeSpillSaveWorkerID = nil
             self.activeSpillSavePendingState = nil
             self.spillSaveOperationToken &+= 1
+            let postWatchdogOpToken = self.spillSaveOperationToken
             self.isSpillSaveInFlight = false
             if self.activeTrackedSpillSaveToken == saveToken { self.activeTrackedSpillSaveToken = nil }
             self.setStatus(.none)
             self.updateActionAvailability()
             Self.rotateSpillIOQueueAfterTimeout(forWorkerID: stalledWorkerID)
-            if let committedURL {
+            if let committedInfo {
                 // Replacement is ALREADY irrevocably committed on disk! Adopt it and NEVER unlink it!
                 Self.incidentsWithSpillFiles.insert(id)
                 Self.recordSpillSummary(
@@ -7469,13 +8092,20 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     mergeWithExisting: !protectedForIncident.isEmpty || requireExclusive
                 )
                 self.adoptedBackingSpillOnDisk = (
-                    filename: committedURL.lastPathComponent,
+                    filename: committedInfo.url.lastPathComponent,
                     state: state,
-                    fileRevision: PrivateFileWriter.lstatRevision(at: committedURL)
+                    fileRevision: committedInfo.fileRevision
                 )
                 self.hasDirtyOriginFromProtectedDiskSpill = false
+                self.pendingMissingBackingFilename = nil
+                if committedInfo.fileRevision == nil {
+                    self.scheduleBackgroundBackingRevisionRefresh(
+                        for: committedInfo.url,
+                        expectedOpToken: postWatchdogOpToken
+                    )
+                }
                 if let v = state.stateVersion {
-                    Self.activeEditorAdoptedSlotVersions[id] = [committedURL.lastPathComponent: v]
+                    Self.activeEditorAdoptedSlotVersions[id] = [committedInfo.url.lastPathComponent: v]
                 }
                 let matchesLatest = (self.currentPersistedEditFingerprint() == capturedFingerprint)
                 Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: matchesLatest)
@@ -7594,6 +8224,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         fileRevision: wroteFileRev
                     )
                     self.hasDirtyOriginFromProtectedDiskSpill = false
+                    self.pendingMissingBackingFilename = nil
                     if let v = state.stateVersion {
                         Self.activeEditorAdoptedSlotVersions[id] = [wroteURL.lastPathComponent: v]
                     }
@@ -7764,6 +8395,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             Self.spillProtectionByIncident[id] = rec
                             Self.incidentsWithSpillFiles.insert(id)
                             self.adoptedBackingSpillOnDisk = nil
+                            self.hasDirtyOriginFromProtectedDiskSpill = true
                             self.protectedDiskSnapshotsOnOpen = [(backing.filename, diskState)]
                             self.hasSpillConflict = true
                             self.pendingPrimarySpillConflictState = diskState
@@ -7796,7 +8428,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             return false
         }
 
-        // H25-08: Also persist dirty edits derived from protected disk versions regardless of RAM budget!
+        // H26-18: Re-prompt missing-backing-file reconciliation on subsequent close after Keep Open
+        // until the user explicitly accepts external deletion or saves a durable replacement!
+        if let missingFilename = pendingMissingBackingFilename {
+            presentExternalBackingDeletionReconciliation(
+                filename: missingFilename,
+                sender: sender,
+                capturedFingerprint: currentPersistedEditFingerprint()
+            )
+            return false
+        }
+
+        // H25-08 & H26-05: Also persist dirty edits derived from protected disk versions regardless of RAM budget!
         guard state.approximateByteSize > Self.maxPreservedByteBudget
                 || adoptedBackingSpillOnDisk != nil
                 || hasDirtyOriginFromProtectedDiskSpill else {

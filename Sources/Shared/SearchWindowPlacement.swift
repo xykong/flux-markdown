@@ -138,6 +138,44 @@ final class DocumentWindowPlacementStore {
         }
         return id
     }
+
+    /// Records a placement-less arrival against the per-canonical-path high-water mark,
+    /// returning `false` if superseded by a newer arrival and clearing any older pending
+    /// placement when accepted (H26-10).
+    @discardableResult func recordArrivalIfNewer(
+        for url: URL,
+        canonicalPath: String,
+        arrivalSequence: UInt64
+    ) -> Bool {
+        let std = url.standardizedFileURL.path
+        lock.lock(); defer { lock.unlock() }
+        if let existingHigh = highWaterByPath[canonicalPath], arrivalSequence < existingHigh {
+            return false
+        }
+        highWaterByPath[canonicalPath] = arrivalSequence
+        highWaterOrder.removeAll { $0 == canonicalPath }
+        highWaterOrder.append(canonicalPath)
+        while highWaterOrder.count > 256 {
+            let evicted = highWaterOrder.removeFirst()
+            if items[evicted] == nil {
+                highWaterByPath.removeValue(forKey: evicted)
+            }
+        }
+        nextSequence = max(nextSequence, arrivalSequence)
+        items.removeValue(forKey: canonicalPath)
+        order.removeAll { $0 == canonicalPath }
+        if std == canonicalPath {
+            standardizedToCanonical.removeValue(forKey: std)
+        }
+        return true
+    }
+
+    func isArrivalCurrent(_ arrivalSequence: UInt64, forCanonicalPath canonicalPath: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let existingHigh = highWaterByPath[canonicalPath] else { return true }
+        return arrivalSequence >= existingHigh
+    }
+
     func resetHighWaterForTesting() {
         lock.lock(); defer { lock.unlock() }
         highWaterByPath.removeAll()
