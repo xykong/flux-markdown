@@ -2417,6 +2417,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.refreshAttachmentInfoFromPersistedState(fallback: capacityMsg)
                 self.setActionableStatusError(capacityMsg)
                 return
+            } catch FeedbackAttachmentError.tooLarge {
+                guard !self.isClosed else { return }
+                self.manageAttachmentsButton.isHidden = true
+                self.deleteAttachment.isHidden = !self.hasPersistedJob()
+                let tooLargeMsg = ErrorFeedback.text("The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue.")
+                self.refreshAttachmentInfoFromPersistedState(fallback: tooLargeMsg)
+                self.setActionableStatusError(tooLargeMsg)
+                return
             } catch FeedbackAttachmentError.tampered {
                 guard !self.isClosed else { return }
                 self.manageAttachmentsButton.isHidden = true
@@ -2527,6 +2535,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 let expiryMsg = ErrorFeedback.text("The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it.")
                 self.refreshAttachmentInfoFromPersistedState(fallback: expiryMsg)
                 self.setActionableStatusError(expiryMsg)
+            } catch FeedbackAttachmentError.tooLarge {
+                guard !self.isClosed else { return }
+                let postFailureInspection = await self.inspectMetadataOffMain(incidentID)
+                guard !self.isClosed else { return }
+                self.cachedMetadataInspection = postFailureInspection
+                self.applyDeleteJobBinding(from: postFailureInspection, forceRebind: false)
+                let tooLargeMsg = ErrorFeedback.text("The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue.")
+                self.refreshAttachmentInfoFromPersistedState(fallback: tooLargeMsg)
+                self.setActionableStatusError(tooLargeMsg)
             } catch FeedbackAttachmentError.tampered {
                 guard !self.isClosed else { return }
                 let postFailureInspection = await self.inspectMetadataOffMain(incidentID)

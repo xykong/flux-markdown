@@ -381,3 +381,7 @@
 "GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "El texto prellenado de GitHub se acortó por límites de URL. Usa Copiar informe para incluir el texto completo.";
 "Could not copy the report. Select the text below to copy it." = "No se pudo copiar el informe. Seleccione el texto de abajo para copiarlo.";
 "The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "La descripción del problema es demasiado larga para enviarla directamente desde Quick Look (máximo 8,000 bytes). Acorta la descripción o copia el informe completo.";
+"Replace existing file?" = "¿Reemplazar el archivo existente?";
+"“%@” already exists at this location. Replace it with this export?" = "«%@» ya existe en esta ubicación. ¿Deseas reemplazarlo con esta exportación?";
+"Replace" = "Reemplazar";
+"The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "Las notas del informe o los metadatos del archivo adjunto superan el límite local de metadatos. Acorta las notas o desmarca el archivo adjunto para continuar.";

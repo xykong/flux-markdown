@@ -1313,8 +1313,19 @@ final class DirectFeedbackIssueLauncher {
     /// automatic retries, manual retries, and opportunistic drains so concurrent callers never
     /// enqueue redundant writes for the same incident (Q26-13).
     private var inFlightRegistrationIncidents: Set<UUID> = []
-    /// Waiters attached to an already-in-flight registration attempt for the same incident (Q26-13).
-    private var inFlightWaitersByIncident: [UUID: [(Bool) -> Void]] = [:]
+    /// Waiters attached to an already-in-flight registration attempt for the same incident, keyed
+    /// by unique waiter ID so timed-out retries unregister and release their reply closures
+    /// immediately while a stalled write remains blocked (Q26-13, Q27-10).
+    private struct InFlightIncidentWaiter {
+        let id: UUID
+        let callback: (Bool) -> Void
+    }
+    private var inFlightWaitersByIncident: [UUID: [InFlightIncidentWaiter]] = [:]
+    internal var inFlightWaiterCountForTesting: Int {
+        pendingLock.lock()
+        defer { pendingLock.unlock() }
+        return inFlightWaitersByIncident.values.reduce(0) { $0 + $1.count }
+    }
     /// Coalescing state for `retryPendingRegistrations` so repeated direct opens during slow
     /// storage share a single bounded drain pass instead of piling up duplicate snapshots (Q26-13).
     private var retryDrainInFlight = false
@@ -1386,9 +1397,22 @@ final class DirectFeedbackIssueLauncher {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
     }
 
-    private func notifyIncidentWaiters(_ waiters: [(Bool) -> Void], persisted: Bool) {
-        for cb in waiters {
-            cb(persisted)
+    private func removeInFlightWaiter(id waiterID: UUID, for incidentID: UUID) {
+        pendingLock.lock()
+        if var list = inFlightWaitersByIncident[incidentID] {
+            list.removeAll { $0.id == waiterID }
+            if list.isEmpty {
+                inFlightWaitersByIncident.removeValue(forKey: incidentID)
+            } else {
+                inFlightWaitersByIncident[incidentID] = list
+            }
+        }
+        pendingLock.unlock()
+    }
+
+    private func notifyIncidentWaiters(_ waiters: [InFlightIncidentWaiter], persisted: Bool) {
+        for waiter in waiters {
+            waiter.callback(persisted)
         }
     }
 
@@ -1398,7 +1422,7 @@ final class DirectFeedbackIssueLauncher {
         persisted: Bool,
         persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool,
         scheduleAutoRetryOnFailure: Bool
-    ) -> [(Bool) -> Void] {
+    ) -> [InFlightIncidentWaiter] {
         inFlightRegistrationIncidents.remove(incidentID)
         let waiters = inFlightWaitersByIncident.removeValue(forKey: incidentID) ?? []
         if persisted {
@@ -1461,7 +1485,7 @@ final class DirectFeedbackIssueLauncher {
                 }()
                 guard let reg = regToWrite else { continue }
                 let ok = persistMarker(reg)
-                let waiters: [(Bool) -> Void] = {
+                let waiters: [InFlightIncidentWaiter] = {
                     self.pendingLock.lock()
                     defer { self.pendingLock.unlock() }
                     return self.completeIncidentWriteLocked(
@@ -1484,40 +1508,52 @@ final class DirectFeedbackIssueLauncher {
         completion: @escaping (Bool) -> Void
     ) {
         let finishLock = NSLock()
-        var finished = false
+        var pendingCompletion: ((Bool) -> Void)? = completion
         let finishOnce: (Bool) -> Void = { persisted in
             finishLock.lock()
-            guard !finished else { finishLock.unlock(); return }
-            finished = true
+            let cb = pendingCompletion
+            pendingCompletion = nil
             finishLock.unlock()
-            completion(persisted)
+            cb?(persisted)
         }
-        let action: (shouldEnqueue: Bool, immediateResult: Bool?, reg: PendingDirectFeedbackRegistration?) = {
+        let waiterID = UUID()
+        let action: (shouldEnqueue: Bool, attachedWaiter: Bool, immediateResult: Bool?, reg: PendingDirectFeedbackRegistration?) = {
             pendingLock.lock()
             defer { pendingLock.unlock() }
             if trackingStates[incidentID] == .persisted {
-                return (false, true, nil)
+                return (false, false, true, nil)
             }
             if inFlightRegistrationIncidents.contains(incidentID) {
-                inFlightWaitersByIncident[incidentID, default: []].append(finishOnce)
-                return (false, nil, nil)
+                let existingWaiters = inFlightWaitersByIncident[incidentID] ?? []
+                guard existingWaiters.count < maxPendingRegistrations else {
+                    return (false, false, false, nil)
+                }
+                inFlightWaitersByIncident[incidentID, default: []].append(
+                    InFlightIncidentWaiter(id: waiterID, callback: finishOnce)
+                )
+                return (false, true, nil, nil)
             }
             guard let reg = failedRegistrations[incidentID] else {
-                return (false, false, nil)
+                return (false, false, false, nil)
             }
             guard pendingRegistrationCount < maxPendingRegistrations else {
                 scheduleAutoRetryLocked(persistMarker: persistMarker)
-                return (false, false, nil)
+                return (false, false, false, nil)
             }
             pendingRegistrationCount += 1
             inFlightRegistrationIncidents.insert(incidentID)
-            return (true, nil, reg)
+            return (true, false, nil, reg)
         }()
         if let immediate = action.immediateResult {
             finishOnce(immediate)
             return
         }
-        let timeoutItem = DispatchWorkItem { finishOnce(false) }
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            if action.attachedWaiter {
+                self?.removeInFlightWaiter(id: waiterID, for: incidentID)
+            }
+            finishOnce(false)
+        }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + waitTimeout, execute: timeoutItem)
         guard action.shouldEnqueue, let reg = action.reg else {
             return
@@ -1541,7 +1577,7 @@ final class DirectFeedbackIssueLauncher {
                 return true
             }()
             if !stillNeeded {
-                let waiters: [(Bool) -> Void] = {
+                let waiters: [InFlightIncidentWaiter] = {
                     self.pendingLock.lock()
                     defer { self.pendingLock.unlock() }
                     return self.inFlightWaitersByIncident.removeValue(forKey: incidentID) ?? []
@@ -1553,7 +1589,7 @@ final class DirectFeedbackIssueLauncher {
             }
             let ok = persistMarker(reg)
             timeoutItem.cancel()
-            let waiters: [(Bool) -> Void] = {
+            let waiters: [InFlightIncidentWaiter] = {
                 self.pendingLock.lock()
                 defer { self.pendingLock.unlock() }
                 self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
@@ -1642,7 +1678,7 @@ final class DirectFeedbackIssueLauncher {
                 guard let reg = regToWrite else { continue }
                 let ok = persistMarker(reg)
                 if ok { persistedCount += 1 }
-                let waiters: [(Bool) -> Void] = {
+                let waiters: [InFlightIncidentWaiter] = {
                     self.pendingLock.lock()
                     defer { self.pendingLock.unlock() }
                     return self.completeIncidentWriteLocked(
@@ -1707,41 +1743,51 @@ final class DirectFeedbackIssueLauncher {
         let incidentID = registration.incidentID
         let waitTimeout = max(0.01, markerWaitTimeoutForTesting ?? defaultMarkerWaitTimeout)
         let finishLock = NSLock()
-        var finished = false
+        var pendingReply: ((BrokerLaunchStatus) -> Void)? = reply
         let finishOnce: (BrokerLaunchStatus) -> Void = { status in
             finishLock.lock()
-            guard !finished else { finishLock.unlock(); return }
-            finished = true
+            let cb = pendingReply
+            pendingReply = nil
             finishLock.unlock()
-            reply(status)
+            cb?(status)
         }
-        let mode: (shouldEnqueue: Bool, immediateStatus: BrokerLaunchStatus?) = {
+        let waiterID = UUID()
+        let mode: (shouldEnqueue: Bool, attachedWaiter: Bool, immediateStatus: BrokerLaunchStatus?) = {
             pendingLock.lock()
             defer { pendingLock.unlock() }
             if trackingStates[incidentID] == .persisted {
-                return (false, .confirmed)
+                return (false, false, .confirmed)
             }
             if inFlightRegistrationIncidents.contains(incidentID) {
-                inFlightWaitersByIncident[incidentID, default: []].append { persisted in
-                    finishOnce(persisted ? .confirmed : .confirmedTrackingPending)
+                let existingWaiters = inFlightWaitersByIncident[incidentID] ?? []
+                guard existingWaiters.count < maxPendingRegistrations else {
+                    return (false, false, .confirmedTrackingPending)
                 }
-                return (false, nil)
+                inFlightWaitersByIncident[incidentID, default: []].append(
+                    InFlightIncidentWaiter(id: waiterID) { persisted in
+                        finishOnce(persisted ? .confirmed : .confirmedTrackingPending)
+                    }
+                )
+                return (false, true, nil)
             }
             guard pendingRegistrationCount < maxPendingRegistrations else {
                 recordFailedRegistrationLocked(registration)
                 scheduleAutoRetryLocked(persistMarker: persistMarker)
-                return (false, .confirmedTrackingPending)
+                return (false, false, .confirmedTrackingPending)
             }
             pendingRegistrationCount += 1
             inFlightRegistrationIncidents.insert(incidentID)
             recordTrackingStateLocked(.pending, for: incidentID)
-            return (true, nil)
+            return (true, false, nil)
         }()
         if let immediate = mode.immediateStatus {
             finishOnce(immediate)
             return
         }
-        let timeoutItem = DispatchWorkItem {
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            if mode.attachedWaiter {
+                self?.removeInFlightWaiter(id: waiterID, for: incidentID)
+            }
             finishOnce(.confirmedTrackingPending)
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + waitTimeout, execute: timeoutItem)
@@ -1765,7 +1811,7 @@ final class DirectFeedbackIssueLauncher {
                 return false
             }()
             if alreadyPersisted {
-                let waiters: [(Bool) -> Void] = {
+                let waiters: [InFlightIncidentWaiter] = {
                     self.pendingLock.lock()
                     defer { self.pendingLock.unlock() }
                     return self.inFlightWaitersByIncident.removeValue(forKey: incidentID) ?? []
@@ -1776,7 +1822,7 @@ final class DirectFeedbackIssueLauncher {
                 return
             }
             let persisted = persistMarker(registration)
-            let waiters: [(Bool) -> Void] = {
+            let waiters: [InFlightIncidentWaiter] = {
                 self.pendingLock.lock()
                 defer { self.pendingLock.unlock() }
                 self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
@@ -1950,7 +1996,7 @@ final class DirectFeedbackIssueLauncher {
                         return false
                     }()
                     if alreadyDone {
-                        let waiters: [(Bool) -> Void] = {
+                        let waiters: [InFlightIncidentWaiter] = {
                             self.pendingLock.lock()
                             defer { self.pendingLock.unlock() }
                             return self.inFlightWaitersByIncident.removeValue(forKey: incidentID) ?? []
@@ -1962,7 +2008,7 @@ final class DirectFeedbackIssueLauncher {
                         return
                     }
                     let persisted = persistMarker(registration)
-                    let waiters: [(Bool) -> Void] = {
+                    let waiters: [InFlightIncidentWaiter] = {
                         self.pendingLock.lock()
                         defer { self.pendingLock.unlock() }
                         self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)

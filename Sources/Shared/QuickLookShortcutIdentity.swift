@@ -265,7 +265,8 @@ enum QuickLookShortcutProbeScanner {
             truncatedByDeadline = true
         }
 
-        let incomplete = truncatedByNodeCap || truncatedByDepthCap || truncatedByDeadline
+        let stoppedWithUnvisitedNodes = visited < queue.count
+        let incomplete = truncatedByNodeCap || truncatedByDepthCap || truncatedByDeadline || stoppedWithUnvisitedNodes
         let status: String
         let exitCode: Int32
         if incomplete || axErrorCount > 0 || focusChanged {

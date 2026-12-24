@@ -819,6 +819,40 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         try c.encodeIfPresent(provenance, forKey: .provenance)
     }
 
+    /// Verifies that `job.json` will STILL fit within `maxBytes` after adding the largest valid
+    /// post-upload `FeedbackAttachmentReceipt` plus subsequent lifecycle fields (`lastAttemptAt`,
+    /// `uncertainDeletionRequestedAt`, `linkedIssueNumber`, `uploadState = .uncertain`, and
+    /// monotonically increasing `revision`) with safety headroom so a successful upload can never
+    /// fail to durably record its receipt (Q27-08).
+    func validatePostUploadMetadataBudget(maxBytes: Int = FeedbackAttachmentJob.maxMetadataBytes) throws {
+        var probe = self
+        if probe.receipt == nil {
+            let maxHex = String(repeating: "f", count: 64)
+            let maxPublicURL = URL(string: "https://t.xykong.cc/feedback/files/\(maxHex).zip")
+            probe.receipt = FeedbackAttachmentReceipt(
+                id: maxHex,
+                url: maxPublicURL,
+                size: FeedbackAttachmentJob.maxArchiveBytes,
+                sha256: maxHex,
+                delete_token: maxHex,
+                expires_at: Int.max,
+                visibility: "public",
+                schema_version: 2
+            )
+        }
+        probe.uploadState = .uncertain
+        probe.lastAttemptAt = Date(timeIntervalSince1970: 253402300799)
+        probe.uncertainDeletionRequestedAt = Date(timeIntervalSince1970: 253402300799)
+        probe.linkedIssueNumber = Int.max
+        probe.linked = true
+        probe.opened = true
+        probe.revision = Int.max
+        let encoded = try JSONEncoder().encode(probe)
+        guard encoded.count + 1024 <= maxBytes else {
+            throw FeedbackAttachmentError.tooLarge
+        }
+    }
+
     func validateMetadata() throws {
         guard incident.isValid, FeedbackAttachmentReceipt.hex(key) else {
             throw FeedbackAttachmentError.invalid
@@ -1203,14 +1237,16 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                             try migrateLegacyEmbeddedDocumentIfNeeded(folder: previous.folder)
                             previous.revision = try previous.checkedNextRevision()
                             try previous.validateMetadata()
+                            try previous.validatePostUploadMetadataBudget()
                             let encoded = try JSONEncoder().encode(previous)
                             guard encoded.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
                             try PrivateFileWriter.writeAtomic(encoded, to: previous.metadataFile)
+                        } else {
+                            try previous.validatePostUploadMetadataBudget()
                         }
                         return previous
                     } else if previous.effectiveUploadState == .staged && previous.receipt == nil {
                         // Repair an interrupted local staging under the original key before any upload occurred.
-                        try PrivateFileWriter.writeAtomic(candidateBytes, to: previous.zip)
                         previous.zipSHA256 = candidateSHA
                         previous.zipSize = candidateSize
                         previous.notes = draft.notes
@@ -1221,9 +1257,11 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                         previous.provenance = draft.materialContext?.provenance ?? previous.provenance
                         previous.revision = try previous.checkedNextRevision()
                         try previous.validateMetadata()
-                        try PrivateFileWriter.writeAtomic(Data(previous.document.utf8), to: previous.documentFile)
+                        try previous.validatePostUploadMetadataBudget()
                         let encoded = try JSONEncoder().encode(previous)
                         guard encoded.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+                        try PrivateFileWriter.writeAtomic(candidateBytes, to: previous.zip)
+                        try PrivateFileWriter.writeAtomic(Data(previous.document.utf8), to: previous.documentFile)
                         try PrivateFileWriter.writeAtomic(encoded, to: previous.metadataFile)
                         return try load(draft.incident.id)
                     } else {
@@ -1244,21 +1282,13 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                     && diagnosticsInputsMatch
                     && (previous.resourceCount ?? 0) == draft.attachmentResources.count
                 if isLegacyMissingZipStagedRepair {
-                    try PrivateFileWriter.writeAtomic(candidateBytes, to: previous.zip)
-                    previous.fingerprint = fingerprint
-                    previous.zipSHA256 = candidateSHA
-                    previous.zipSize = candidateSize
-                    previous.notes = draft.notes
-                    previous.sourceFormat = draft.materialContext?.sourceFormat ?? previous.sourceFormat
-                    previous.windowScope = draft.materialContext?.windowScope ?? previous.windowScope
-                    previous.startLineOffset = draft.materialContext?.startLineOffset ?? previous.startLineOffset
-                    previous.startLineUnknown = draft.materialContext?.startLineUnknown ?? previous.startLineUnknown
-                    previous.provenance = draft.materialContext?.provenance ?? previous.provenance
                     previous.revision = try previous.checkedNextRevision()
                     try previous.validateMetadata()
-                    try PrivateFileWriter.writeAtomic(Data(previous.document.utf8), to: previous.documentFile)
+                    try previous.validatePostUploadMetadataBudget()
                     let encoded = try JSONEncoder().encode(previous)
                     guard encoded.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+                    try PrivateFileWriter.writeAtomic(candidateBytes, to: previous.zip)
+                    try PrivateFileWriter.writeAtomic(Data(previous.document.utf8), to: previous.documentFile)
                     try PrivateFileWriter.writeAtomic(encoded, to: previous.metadataFile)
                     return try load(draft.incident.id)
                 }
@@ -1322,6 +1352,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 try PrivateFileWriter.writeAtomic(customDiagPayload, to: stagedDiag)
             }
             try PrivateFileWriter.writeAtomic(candidateBytes, to: stagedZip)
+            try job.validatePostUploadMetadataBudget()
             let metaData = try JSONEncoder().encode(job)
             guard metaData.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
             try PrivateFileWriter.writeAtomic(metaData, to: stagedMeta)
@@ -1945,6 +1976,9 @@ actor FeedbackAttachmentCoordinator {
 
         // Journal `.uploading` (clearing any stale receipt/association/opened flags before a fresh POST)
         // so an unconfirmed replacement POST reconciles via X-Upload-Key instead of deleting an old ID (Q22-44).
+        // Verify post-upload receipt metadata headroom BEFORE sending the network upload so even a
+        // previously staged job with oversized notes fails cleanly before POSTing (Q27-08).
+        var budgetExceededBeforeUpload = false
         let marked = try FeedbackAttachmentJob.updateMetadataCAS(
             incident: incident,
             expectedKey: expectedKey,
@@ -1963,7 +1997,16 @@ actor FeedbackAttachmentCoordinator {
             }
             current.uploadState = .uploading
             current.lastAttemptAt = now()
+            do {
+                try current.validatePostUploadMetadataBudget()
+            } catch {
+                budgetExceededBeforeUpload = true
+                return false
+            }
             return true
+        }
+        if budgetExceededBeforeUpload {
+            throw FeedbackAttachmentError.tooLarge
         }
         guard let marked, marked.effectiveUploadState == .uploading, marked.uncertainDeletionRequestedAt == nil else {
             throw FeedbackAttachmentError.busy

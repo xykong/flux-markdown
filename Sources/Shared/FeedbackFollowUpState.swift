@@ -288,6 +288,11 @@ struct FeedbackFollowUpState: Codable {
                     if isUnchangedLoadedPrimary {
                         continue
                     }
+                    // Q27-07: Never adopt an excluded issue unless this session explicitly authorized
+                    // relinking it (which already removed it from `mergedExcluded` above).
+                    if mergedExcluded.contains(sessionIssue.number) {
+                        continue
+                    }
                     if !merged.reports.contains(where: { $0.incident != sessionReport.incident && $0.issue?.number == sessionIssue.number }) {
                         merged.reports[existingIdx].issue = sessionIssue
                         merged.reports[existingIdx].discoveryProgress = nil

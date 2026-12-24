@@ -849,3 +849,7 @@
 "Could not save recovery metadata for failed reports. Keep this window open and save a copy." = "Could not save recovery metadata for failed reports. Keep this window open and save a copy.";
 "Reproduction materials changed on disk after export. The draft and newer files were kept for review." = "Reproduction materials changed on disk after export. The draft and newer files were kept for review.";
 "Retry Loading Saved Reports" = "Retry Loading Saved Reports";
+"Replace existing file?" = "Replace existing file?";
+"“%@” already exists at this location. Replace it with this export?" = "“%@” already exists at this location. Replace it with this export?";
+"Replace" = "Replace";
+"The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue.";

@@ -381,3 +381,7 @@
 "GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "受 URL 长度限制，GitHub 预填内容已截短。请使用“复制报告”包含完整文本。";
 "Could not copy the report. Select the text below to copy it." = "无法复制此报告。请选中下方文本手动复制。";
 "The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "反馈内容过长，无法从 Quick Look 直接发送（上限 8,000 字节）。请缩短描述，或复制完整报告。";
+"Replace existing file?" = "替换现有文件？";
+"“%@” already exists at this location. Replace it with this export?" = "此位置已存在“%@”。要使用此导出文件替换它吗？";
+"Replace" = "替换";
+"The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "报告说明或附件元数据超出了本地元数据上限。请缩短说明文字，或取消勾选附件后继续。";

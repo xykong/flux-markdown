@@ -36,6 +36,10 @@ final class DiagramExportBridge {
     var publicationQueue: DestinationPublicationQueue = .shared
     /// Optional test override bypassing NSSavePanel so off-main file writing can be tested deterministically (H8-06).
     var saveDestinationProviderForTesting: ((String) -> URL?)?
+    /// Optional revision-bound replacement confirmation hook used when an existing leaf is first
+    /// observed off-main after Save confirmation (Q27-01). When `nil` under XCTest, unconfirmed
+    /// existing targets are refused without modal UI; in interactive app runs, the user is prompted.
+    var replacementConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
     /// Optional test hook capturing detached late-write recovery presentation after navigation/close (Q11-17).
     var detachedFailurePresenterForTesting: ((ErrorIncident, String, @escaping () -> Void) -> Void)?
     /// Monotonic counter tracking ONLY incoming JS-allocated request IDs so native retries never consume future JS IDs.
@@ -478,6 +482,7 @@ final class DiagramExportBridge {
                         let customWriter = self.fileWriter
                         let beforeWriteHook = self.beforeDestinationWriteHookForTesting
                         let destProvider = self.saveDestinationProviderForTesting
+                        let replaceConfirmProvider = self.replacementConfirmationProviderForTesting
                         let detachedPresenter = self.detachedFailurePresenterForTesting
                         let exportAction = request.action
                         let originalScope = UUID(uuidString: generation)
@@ -492,12 +497,74 @@ final class DiagramExportBridge {
                             return
                         }
 
+                        func resolveEffectiveExpectationAsync(
+                            targetURL: URL,
+                            expectation: DestinationExpectation,
+                            selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot?,
+                            hostWindow: NSWindow?,
+                            completion: @escaping (Result<DestinationExpectation, Error>) -> Void
+                        ) {
+                            guard case .unconfirmedExisting(let observed) = expectation else {
+                                completion(.success(expectation))
+                                return
+                            }
+                            if let selfPublishedRevision, selfPublishedRevision == observed {
+                                completion(.success(.replaceExisting(observed)))
+                                return
+                            }
+                            if let replaceConfirmProvider {
+                                if replaceConfirmProvider(targetURL, observed) {
+                                    completion(.success(.replaceExisting(observed)))
+                                } else {
+                                    completion(.failure(DestinationPublicationError.destinationChanged))
+                                }
+                                return
+                            }
+                            // Never present modal UI under XCTest; refuse unconfirmed overwrite safely (Q27-01).
+                            if NSClassFromString("XCTestCase") != nil {
+                                completion(.failure(DestinationPublicationError.destinationChanged))
+                                return
+                            }
+                            DispatchQueue.main.async {
+                                let alert = NSAlert()
+                                alert.alertStyle = .warning
+                                alert.messageText = ErrorFeedback.text("Replace existing file?")
+                                alert.informativeText = String(
+                                    format: ErrorFeedback.text("“%@” already exists at this location. Replace it with this export?"),
+                                    targetURL.lastPathComponent
+                                )
+                                alert.addButton(withTitle: ErrorFeedback.text("Replace"))
+                                alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
+                                let finish: (NSApplication.ModalResponse) -> Void = { response in
+                                    let outcome: Result<DestinationExpectation, Error> = (response == .alertFirstButtonReturn)
+                                        ? .success(.replaceExisting(observed))
+                                        : .failure(CocoaError(.userCancelled))
+                                    DispatchQueue.global(qos: .userInitiated).async {
+                                        completion(outcome)
+                                    }
+                                }
+                                if let hostWindow, hostWindow.isVisible {
+                                    alert.beginSheetModal(for: hostWindow, completionHandler: finish)
+                                } else {
+                                    finish(alert.runModal())
+                                }
+                            }
+                        }
+
                         func publishBytes(
                             _ bytes: Data,
                             to targetURL: URL,
                             expectation: DestinationExpectation,
                             selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot?
                         ) throws -> BoundedFileReader.FileRevisionSnapshot? {
+                            if expectation == .captureTimedOut {
+                                throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                            }
+                            if case .unconfirmedExisting(let observed) = expectation {
+                                guard let selfPublishedRevision, selfPublishedRevision == observed else {
+                                    throw DestinationPublicationError.destinationChanged
+                                }
+                            }
                             if useCustomWriter {
                                 try customWriter(bytes, targetURL)
                                 return PrivateFileWriter.lstatRevision(at: targetURL)
@@ -531,14 +598,34 @@ final class DiagramExportBridge {
                                         done(.superseded, nil)
                                         return
                                     }
-                                    let retryResult = Result { try publishBytes(preparedData, to: retryDestination, expectation: expectation, selfPublishedRevision: selfPubRev) }
-                                    switch retryResult {
-                                    case .success(let rev):
-                                        done(.succeeded, rev)
-                                    case .failure(let retryError):
-                                        done(.failed, nil)
-                                        DispatchQueue.main.async {
-                                            presentDetachedWriteFailure(retryError, preparedData: preparedData)
+                                    resolveEffectiveExpectationAsync(
+                                        targetURL: retryDestination,
+                                        expectation: expectation,
+                                        selfPublishedRevision: selfPubRev,
+                                        hostWindow: nil
+                                    ) { resolved in
+                                        let retryResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
+                                        switch resolved {
+                                        case .failure(let err):
+                                            retryResult = .failure(err)
+                                        case .success(let effectiveExpectation):
+                                            guard !isSuperseded() else {
+                                                done(.superseded, nil)
+                                                return
+                                            }
+                                            retryResult = Result { try publishBytes(preparedData, to: retryDestination, expectation: effectiveExpectation, selfPublishedRevision: selfPubRev) }
+                                        }
+                                        switch retryResult {
+                                        case .success(let rev):
+                                            done(.succeeded, rev)
+                                        case .failure(let retryError):
+                                            let isCancelled = (retryError as NSError).domain == NSCocoaErrorDomain && (retryError as NSError).code == CocoaError.userCancelled.rawValue
+                                            done(isCancelled ? .cancelled : .failed, nil)
+                                            if !isCancelled {
+                                                DispatchQueue.main.async {
+                                                    presentDetachedWriteFailure(retryError, preparedData: preparedData)
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -559,28 +646,53 @@ final class DiagramExportBridge {
                                 }
                                 return
                             }
-                            let writeResult = Result { try publishBytes(data, to: destination, expectation: expectation, selfPublishedRevision: selfPubRev) }
-                            switch writeResult {
-                            case .success(let rev):
-                                done(.succeeded, rev)
-                            case .failure:
-                                done(.failed, nil)
-                            }
-                            DispatchQueue.main.async {
-                                self?.pendingFileWrites.removeAll { $0 === activeToken }
-                                let currentAfterWrite = (self != nil) && isCurrent() && self?.scope == generation
-                                switch writeResult {
-                                case .success:
-                                    if currentAfterWrite {
-                                        notice?.removeFromSuperview()
+                            let hostWindow: NSWindow? = Thread.isMainThread ? webView?.window : nil
+                            resolveEffectiveExpectationAsync(
+                                targetURL: destination,
+                                expectation: expectation,
+                                selfPublishedRevision: selfPubRev,
+                                hostWindow: hostWindow
+                            ) { resolved in
+                                let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
+                                switch resolved {
+                                case .failure(let err):
+                                    writeResult = .failure(err)
+                                case .success(let effectiveExpectation):
+                                    guard !isSuperseded() else {
+                                        done(.superseded, nil)
+                                        DispatchQueue.main.async {
+                                            self?.pendingFileWrites.removeAll { $0 === activeToken }
+                                            emitReply("cancelled")
+                                        }
+                                        return
                                     }
-                                    emitReply("saved")
+                                    writeResult = Result { try publishBytes(data, to: destination, expectation: effectiveExpectation, selfPublishedRevision: selfPubRev) }
+                                }
+                                switch writeResult {
+                                case .success(let rev):
+                                    done(.succeeded, rev)
                                 case .failure(let error):
-                                    if let self, currentAfterWrite, let view = webView {
-                                        presentFailure(error, in: view, attemptToken: attemptToken)
-                                    } else {
-                                        emitReply("failed")
-                                        presentDetachedWriteFailure(error, preparedData: data)
+                                    let isCancelled = (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue
+                                    done(isCancelled ? .cancelled : .failed, nil)
+                                }
+                                DispatchQueue.main.async {
+                                    self?.pendingFileWrites.removeAll { $0 === activeToken }
+                                    let currentAfterWrite = (self != nil) && isCurrent() && self?.scope == generation
+                                    switch writeResult {
+                                    case .success:
+                                        if currentAfterWrite {
+                                            notice?.removeFromSuperview()
+                                        }
+                                        emitReply("saved")
+                                    case .failure(let error):
+                                        if (error as NSError).domain == NSCocoaErrorDomain && (error as NSError).code == CocoaError.userCancelled.rawValue {
+                                            emitReply("cancelled")
+                                        } else if let self, currentAfterWrite, let view = webView {
+                                            presentFailure(error, in: view, attemptToken: attemptToken)
+                                        } else {
+                                            emitReply("failed")
+                                            presentDetachedWriteFailure(error, preparedData: data)
+                                        }
                                     }
                                 }
                             }

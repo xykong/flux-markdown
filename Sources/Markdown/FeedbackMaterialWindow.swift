@@ -7174,9 +7174,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let expectedByteCount = expectedData.count
         let customWriter = plainTextFileWriterForTesting
         let beforeWriteHook = beforePlainTextWriteHookForTesting
-        // H25-04: Capture destination expectation immediately at confirmation so a file created or
-        // modified by another writer while the queue is busy is never overwritten without asking!
-        let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
+        // H25-04 & Q27-01: Capture destination expectation immediately at confirmation so a file
+        // created or modified by another writer while the queue is busy is never overwritten without
+        // asking, while recognizing an unchanged file previously written by this same window!
+        let knownOwnRevision = durablySavedByDestination[url.standardizedFileURL.path]?.fileRevision
+        let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url, confirmedExistingRevision: knownOwnRevision)
         DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, done in
             beforeWriteHook?(url)
             guard !isSuperseded() else {

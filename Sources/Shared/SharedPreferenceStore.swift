@@ -101,9 +101,16 @@ public class SharedPreferenceStore {
     private let ioQueue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore.IO", qos: .utility)
     /// Dedicated concurrent queue for bounded off-main preference refreshes (Q22-15).
     private let refreshIOQueue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore.Refresh", qos: .utility, attributes: .concurrent)
+    private struct AsyncRefreshWaiter {
+        let id: UUID
+        let deliver: (Bool, [String: Any], UInt64, Bool) -> Void
+    }
     private var asyncRefreshInFlight = false
     private var asyncRefreshPending = false
-    private var asyncRefreshWaiters: [(Bool, [String: Any], UInt64, Bool) -> Void] = []
+    /// Waiters attached to the currently executing I/O pass vs requests that arrived after the
+    /// active pass started so overlapping refreshes never settle a newer caller with stale data (Q27-05).
+    private var activeRefreshWaiters: [AsyncRefreshWaiter] = []
+    private var nextRefreshWaiters: [AsyncRefreshWaiter] = []
 
     /// Retained for source compatibility; both host and extension now use fast
     /// stat-fingerprint (inode + nanosecond mtime/ctime + size) invalidation.
@@ -114,6 +121,7 @@ public class SharedPreferenceStore {
     var beforeDiskReadInSynchronize: (() -> Void)?
     var afterDiskReadBeforeWriteInSynchronize: (() -> Void)?
     var afterDiskReadBeforeFingerprintCapture: (() -> Void)?
+    var afterFinalFingerprintBeforeCommitForTesting: (() -> Void)?
     var diskDataReaderForTesting: ((URL) throws -> Data)?
     var beforeMigrationLockForTesting: (() -> Void)?
     var migrationRetryDelayForTesting: TimeInterval = 1.0
@@ -675,30 +683,48 @@ public class SharedPreferenceStore {
     }
 
     /// Bounded off-main disk refresh that also reports the monotonic cache revision and whether
-    /// settlement occurred via timeout so late disk updates never trigger render loops (Q26-01, Q26-06).
+    /// settlement occurred via timeout so late disk updates never trigger render loops (Q26-01, Q26-06, Q27-05).
     public func refreshAsyncWithRevision(
         timeout: TimeInterval = 2.0,
         completion: ((_ changed: Bool, _ snapshot: [String: Any], _ revision: UInt64, _ timedOut: Bool) -> Void)? = nil
     ) {
         let shouldStart: Bool = queue.sync {
+            let startingFreshPass = !asyncRefreshInFlight
             if let completion {
-                var settled = false
+                let waiterID = UUID()
                 let lock = NSLock()
+                var pendingCompletion: ((Bool, [String: Any], UInt64, Bool) -> Void)? = completion
                 let deliverOnce: (Bool, [String: Any], UInt64, Bool) -> Void = { changed, snap, rev, timedOut in
                     lock.lock()
-                    guard !settled else { lock.unlock(); return }
-                    settled = true
+                    let cb = pendingCompletion
+                    pendingCompletion = nil
                     lock.unlock()
-                    DispatchQueue.main.async { completion(changed, snap, rev, timedOut) }
+                    guard let cb else { return }
+                    DispatchQueue.main.async { cb(changed, snap, rev, timedOut) }
                 }
-                asyncRefreshWaiters.append(deliverOnce)
+                let entry = AsyncRefreshWaiter(id: waiterID, deliver: deliverOnce)
+                if startingFreshPass {
+                    activeRefreshWaiters.append(entry)
+                } else {
+                    nextRefreshWaiters.append(entry)
+                }
                 let snapFallback = cache
                 let revFallback = cacheRevision
-                DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout)) {
-                    deliverOnce(false, snapFallback, revFallback, true)
+                DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout)) { [weak self] in
+                    let latestFallback: ([String: Any], UInt64)
+                    if let self {
+                        latestFallback = self.queue.sync {
+                            self.activeRefreshWaiters.removeAll { $0.id == waiterID }
+                            self.nextRefreshWaiters.removeAll { $0.id == waiterID }
+                            return (self.cache, self.cacheRevision)
+                        }
+                    } else {
+                        latestFallback = (snapFallback, revFallback)
+                    }
+                    deliverOnce(false, latestFallback.0, latestFallback.1, true)
                 }
             }
-            if asyncRefreshInFlight {
+            if !startingFreshPass {
                 asyncRefreshPending = true
                 return false
             }
@@ -789,6 +815,7 @@ public class SharedPreferenceStore {
         let url = fileURL
         let reader = diskDataReaderForTesting
         let hook = afterDiskReadBeforeFingerprintCapture
+        let afterFinalHook = afterFinalFingerprintBeforeCommitForTesting
         let (currentState, backoffUntil, lastTransientFP): (SnapshotState, TimeInterval, FileFingerprint?) = queue.sync {
             (snapshotState, transientRetryBackoffUntil, lastTransientFailureFingerprint)
         }
@@ -820,7 +847,9 @@ public class SharedPreferenceStore {
                 ? Self.loadValidatedSnapshot(from: url, diskReader: reader, afterReadHook: hook)
                 : nil
 
-            let (changed, updatedSnap, updatedRev, waiters, runAgain): (Bool, [String: Any], UInt64, [(Bool, [String: Any], UInt64, Bool) -> Void], Bool) = self.queue.sync {
+            afterFinalHook?()
+
+            let (changed, updatedSnap, updatedRev, waiters, runAgain): (Bool, [String: Any], UInt64, [AsyncRefreshWaiter], Bool) = self.queue.sync {
                 var didChange = false
                 if let outcome = loadedOutcome {
                     self._diskReloadCountForTesting += 1
@@ -828,17 +857,20 @@ public class SharedPreferenceStore {
                     self.applyLoadedOutcomeLocked(outcome, preCapturedFingerprint: currentFP)
                     didChange = (self.cacheRevision != prevRev)
                 }
-                let callbacks = self.asyncRefreshWaiters
-                self.asyncRefreshWaiters.removeAll()
-                let pending = self.asyncRefreshPending
+                let callbacks = self.activeRefreshWaiters
+                self.activeRefreshWaiters.removeAll()
+                let pending = self.asyncRefreshPending || !self.nextRefreshWaiters.isEmpty
                 self.asyncRefreshPending = false
-                if !pending {
+                if pending {
+                    self.activeRefreshWaiters = self.nextRefreshWaiters
+                    self.nextRefreshWaiters.removeAll()
+                } else {
                     self.asyncRefreshInFlight = false
                 }
                 return (didChange, self.cache, self.cacheRevision, callbacks, pending)
             }
-            for cb in waiters {
-                cb(changed, updatedSnap, updatedRev, false)
+            for waiter in waiters {
+                waiter.deliver(changed, updatedSnap, updatedRev, false)
             }
             if runAgain {
                 self.runNextAsyncRefresh()

@@ -844,3 +844,7 @@
 "Could not save recovery metadata for failed reports. Keep this window open and save a copy." = "تعذر حفظ البيانات الوصفية للاسترداد للتقارير الفاشلة. أبقِ هذه النافذة مفتوحة واحفظ نسخة.";
 "Reproduction materials changed on disk after export. The draft and newer files were kept for review." = "تغيّرت مواد إعادة الإنتاج على القرص بعد التصدير. تم الاحتفاظ بالمسودة والملفات الأحدث للمراجعة.";
 "Retry Loading Saved Reports" = "إعادة محاولة تحميل التقارير المحفوظة";
+"Replace existing file?" = "استبدال الملف الموجود؟";
+"“%@” already exists at this location. Replace it with this export?" = "الملف «%@» موجود بالفعل في هذا الموقع. هل تريد استبداله بهذا التصدير؟";
+"Replace" = "استبدال";
+"The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "تتجاوز ملاحظات التقرير أو بيانات المرفق الوصفية الحد المحلي للبيانات الوصفية. اختصر الملاحظات أو ألغِ تحديد المرفق للمتابعة.";

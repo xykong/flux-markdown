@@ -289,6 +289,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let stagedFeedbackGeneration: String
         let submittedContent: String?
         let submittedWindowStartByte: UInt64
+        let isAutomaticFollowTail: Bool
+        let followSession: UUID?
         private var deadlineWorkItem: DispatchWorkItem?
         private var probeWorkItem: DispatchWorkItem?
         private var onTimeout: (() -> Void)?
@@ -302,6 +304,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             stagedFeedbackGeneration: String,
             submittedContent: String?,
             submittedWindowStartByte: UInt64,
+            isAutomaticFollowTail: Bool = false,
+            followSession: UUID? = nil,
             completion: ((QuickLookReloadOutcome) -> Void)?
         ) {
             self.renderVersion = renderVersion
@@ -310,6 +314,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.stagedFeedbackGeneration = stagedFeedbackGeneration
             self.submittedContent = submittedContent
             self.submittedWindowStartByte = submittedWindowStartByte
+            self.isAutomaticFollowTail = isAutomaticFollowTail
+            self.followSession = followSession
             self.completion = completion
         }
 
@@ -618,6 +624,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let hasIncompleteTrailingSequence: Bool
         let showCopyButtons: Bool
         let imageResourceGeneration: Int?
+        let retiresImageResources: Bool
+        let isAutomaticFollowTail: Bool
+        let followSession: UUID?
         let unreadableImageCause: UnreadableImageCause?
         let revision: PreviewFileRevision?
         let tailSnapshot: PreviewFileReader.Snapshot?
@@ -625,6 +634,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var stagedCommittedSnapshot: StagedCommittedSnapshot?
     private var lastCommittedPreviewRevision: PreviewFileRevision?
     private var lastCommittedTailSnapshot: PreviewFileReader.Snapshot?
+    /// Tracks an uncommitted disk revision suppressed while text remained selected so a subsequent
+    /// mode toggle on the retained revision does not silently dismiss the `selection-deferred`
+    /// warning before the deferred revision (or a newer one) actually commits (Q27-02).
+    private var suppressedDeferredRevision: PreviewFileRevision?
+    private var suppressedDeferredBaselineRevision: PreviewFileRevision?
+    /// Tracks a deferred revision whose `selection-deferred` notice the user explicitly dismissed
+    /// so routine background polls do not immediately re-trigger the exact same dismissed revision
+    /// while manual Reload or any newer revision on disk still loads immediately (Q26-15, Q27-02).
+    private var dismissedDeferredRevision: PreviewFileRevision?
+    /// Tracks an automatic Follow tail render while off-main image analysis is still running so
+    /// stopping Follow immediately cancels it and restores committed display state (Q27-03).
+    private var activeAutomaticFollowAnalysis: (renderVersion: Int, followSession: UUID?)?
     private var lastSubmittedRenderingPreferences: WebRendererHost.RenderingPreferences?
     private var lastSubmittedRenderingDocGen: Int?
     private var lastSubmittedRenderingPreferenceRevision: UInt64 = 0
@@ -654,6 +675,59 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var activeReadingLimitRecheckToken: UInt64?
     private var readingLimitRecheckTokenCounter: UInt64 = 0
     private var activeReadingLimitRecheckKey: (docGen: Int, url: URL)?
+    /// Coalesces physical `Open in FluxMarkdown` preflight size probes by `(docGen, pathKey)` and
+    /// caps concurrent physical workers so retrying a stalled check attaches to the running call
+    /// instead of starting additional blocked `stat`/`lstat` threads (Q27-09).
+    private final class ActivePhysicalReadingLimitProbe {
+        let docGen: Int
+        let pathKey: String
+        var waiterToken: UInt64?
+        var waiterDeadline: DispatchWorkItem?
+        var waiterHandler: ((Result<UInt64, Error>) -> Void)?
+        init(docGen: Int, pathKey: String) {
+            self.docGen = docGen
+            self.pathKey = pathKey
+        }
+        func attachWaiter(token: UInt64, timeout: TimeInterval, handler: @escaping (Result<UInt64, Error>) -> Void) {
+            waiterDeadline?.cancel()
+            waiterToken = token
+            waiterHandler = handler
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.waiterToken == token else { return }
+                let cb = self.waiterHandler
+                self.waiterToken = nil
+                self.waiterDeadline = nil
+                self.waiterHandler = nil
+                cb?(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+            }
+            waiterDeadline = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout), execute: work)
+        }
+        func deliver(_ result: Result<UInt64, Error>) {
+            waiterDeadline?.cancel()
+            waiterDeadline = nil
+            let cb = waiterHandler
+            waiterToken = nil
+            waiterHandler = nil
+            cb?(result)
+        }
+        func detachWaiter() {
+            waiterDeadline?.cancel()
+            waiterDeadline = nil
+            waiterToken = nil
+            waiterHandler = nil
+        }
+    }
+    private let readingLimitProbeCapLock = NSLock()
+    private var activePhysicalReadingLimitProbesTotal = 0
+    private var activePhysicalReadingLimitProbes: [ActivePhysicalReadingLimitProbe] = []
+    internal var maxPhysicalReadingLimitProbesForTesting: Int?
+    private let defaultMaxPhysicalReadingLimitProbes = 4
+    internal var activePhysicalReadingLimitProbeCountForTesting: Int {
+        readingLimitProbeCapLock.lock()
+        defer { readingLimitProbeCapLock.unlock() }
+        return activePhysicalReadingLimitProbesTotal
+    }
     private struct SearchLaunchCoalesceKey: Equatable {
         let docGen: Int
         let url: URL
@@ -783,6 +857,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
 
     private func commitDOMGeneration(_ generation: String) {
+        // Q27-03: Refuse late DOM commit acknowledgements for an automatic Follow tail render
+        // after Follow has been stopped or switched to a newer session.
+        if let staged = stagedCommittedSnapshot,
+           staged.generation == generation,
+           staged.isAutomaticFollowTail,
+           (!followState.enabled || followState.session != staged.followSession) {
+            discardStagedCandidate(generation: generation, renderVersion: staged.renderVersion)
+            return
+        }
         let promoted = errorRegistry.commitStagedDocument(generation: generation)
         if promoted || errorRegistry.scope.uuidString == generation {
             activeCopyGeneration = generation
@@ -799,10 +882,25 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     && (enteredTruncation || changedLimitClass)
                     && dismissedLimitIncidentKind != nextLimitKind
 
+                let previousCommittedRevision = lastCommittedPreviewRevision
                 lastCommittedPreviewContent = staged.content
                 lastCommittedWindowStartByte = staged.windowStartByte
                 lastCommittedPreviewRevision = staged.revision ?? lastCommittedPreviewRevision
                 lastCommittedTailSnapshot = staged.tailSnapshot
+                // Q27-02: Clear a suppressed `selection-deferred` revision ONLY once the deferred
+                // revision (or a newer one) actually commits, never when a mode switch re-renders
+                // the retained baseline revision.
+                if suppressedDeferredRevision != nil,
+                   let committedRev = staged.revision,
+                   committedRev != suppressedDeferredBaselineRevision {
+                    suppressedDeferredRevision = nil
+                    suppressedDeferredBaselineRevision = nil
+                    dismissedDeferredRevision = nil
+                } else if let committedRev = staged.revision,
+                          let dismissedRev = dismissedDeferredRevision,
+                          committedRev == dismissedRev || committedRev != previousCommittedRevision {
+                    dismissedDeferredRevision = nil
+                }
                 committedShowCopyButtons = staged.showCopyButtons
                 displayedPreviewIsTruncated = staged.isTruncated
                 displayedWindowStartByte = staged.windowStartByte
@@ -815,7 +913,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 if staged.isSameScopeAppend {
                     _ = errorRegistry.commitSameScopeContext(forGeneration: generation, renderVersion: staged.renderVersion)
                 }
-                if let stagedImgGen = staged.imageResourceGeneration {
+                if staged.retiresImageResources {
+                    // Q27-11: A clean Source View commit retires the previous preview's image
+                    // generation, invalidating late image read failures and hiding stale warnings.
+                    localSchemeHandler?.invalidateResources()
+                    activeImageResourceGeneration = 0
+                    failedImageResourceGeneration = nil
+                    dismissedImageFailureGeneration = nil
+                    unreadableImageCause = nil
+                    pendingDeferredImageIncident = nil
+                    removeImageNotices()
+                } else if let stagedImgGen = staged.imageResourceGeneration {
                     _ = localSchemeHandler?.commitStagedResources(generation: stagedImgGen)
                     activeImageResourceGeneration = stagedImgGen
                     dismissedImageFailureGeneration = nil
@@ -968,12 +1076,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if clearFollowStatus {
             pendingFollowStatusNoticeResolution = false
         }
-        // Keep active feedback fallback overlays and unresolved `follow-status` notices intact
-        // across ordinary head/background render commits (Q10-04, Q20-04).
+        let preserveSelectionDeferred = (suppressedDeferredRevision != nil)
+        // Keep active feedback fallback overlays, unresolved `follow-status` notices, and
+        // unresolved `selection-deferred` notices intact across ordinary/mode-switch renders
+        // until the deferred revision commits or is explicitly dismissed (Q10-04, Q20-04, Q27-02).
         for notice in view.subviews.compactMap({ $0 as? IncidentNotice })
             where !notice.isFallbackOverlay
                 && resolvedKinds.contains(notice.failureKind)
-                && (clearFollowStatus || notice.incidentForTesting.stage != "follow-status") {
+                && (clearFollowStatus || notice.incidentForTesting.stage != "follow-status")
+                && (!preserveSelectionDeferred || notice.incidentForTesting.stage != "selection-deferred") {
             notice.removeFromSuperview()
         }
     }
@@ -1240,7 +1351,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             needsFreshSizeRecheck = false
         }
         if needsFreshSizeRecheck {
-            // Coalesce repeated clicks while an equivalent bounded metadata recheck is already in flight (Q22-33).
+            let pathKey = url.standardizedFileURL.path
+            // Coalesce repeated clicks while an equivalent bounded metadata recheck waiter is still active (Q22-33).
             if activeReadingLimitRecheckToken != nil,
                let activeKey = activeReadingLimitRecheckKey,
                activeKey.docGen == capturedDocGen,
@@ -1363,17 +1475,49 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     showPreflightSizeRecovery(error)
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds)) {
-                finishRecheck(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+            // Coalesce physical size probes for the same `(docGen, pathKey)` and enforce a bounded
+            // physical cap so retrying a stalled size check re-attaches to the running probe
+            // instead of spawning another blocked `stat`/`lstat` thread (Q27-09).
+            if let existingProbe = activePhysicalReadingLimitProbes.first(where: {
+                $0.docGen == capturedDocGen && $0.pathKey == pathKey
+            }) {
+                existingProbe.attachWaiter(token: recheckToken, timeout: timeoutSeconds, handler: finishRecheck)
+                return
             }
-            DispatchQueue.global(qos: .userInitiated).async {
+            let maxCap = max(1, maxPhysicalReadingLimitProbesForTesting ?? defaultMaxPhysicalReadingLimitProbes)
+            readingLimitProbeCapLock.lock()
+            let admitted: Bool
+            if activePhysicalReadingLimitProbesTotal < maxCap {
+                activePhysicalReadingLimitProbesTotal += 1
+                admitted = true
+            } else {
+                admitted = false
+            }
+            readingLimitProbeCapLock.unlock()
+            guard admitted else {
+                finishRecheck(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))))
+                return
+            }
+            let probe = ActivePhysicalReadingLimitProbe(docGen: capturedDocGen, pathKey: pathKey)
+            activePhysicalReadingLimitProbes.append(probe)
+            probe.attachWaiter(token: recheckToken, timeout: timeoutSeconds, handler: finishRecheck)
+            DispatchQueue.global(qos: .userInitiated).async { [weak self, weak probe] in
                 let result = Result<UInt64, Error> {
                     if let revLookup {
                         return try revLookup(url)
                     }
                     return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
                 }
-                DispatchQueue.main.async { finishRecheck(result) }
+                if let self {
+                    self.readingLimitProbeCapLock.lock()
+                    self.activePhysicalReadingLimitProbesTotal = max(0, self.activePhysicalReadingLimitProbesTotal - 1)
+                    self.readingLimitProbeCapLock.unlock()
+                }
+                DispatchQueue.main.async {
+                    guard let self, let probe else { return }
+                    self.activePhysicalReadingLimitProbes.removeAll { $0 === probe }
+                    probe.deliver(result)
+                }
             }
             return
         }
@@ -1874,6 +2018,27 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     @objc private func stopFollowing() {
         stopFollowingInternal(preserveStatusProbeSuspension: false)
     }
+    private func restoreCommittedDisplayStateAfterCancelledUpdate() {
+        previewRevision = lastCommittedPreviewRevision
+        lastTailSnapshot = lastCommittedTailSnapshot
+        guard hasCommittedUsableRenderForCurrentDocument else { return }
+        if let committedContent = lastCommittedPreviewContent {
+            pendingMarkdown = committedContent
+        }
+        windowStartByte = displayedWindowStartByte
+        windowEndByte = displayedWindowEndByte
+        windowStartLine = displayedWindowStartLine
+        windowStartLineUnknown = displayedWindowStartLineUnknown
+        windowObservedFileSize = displayedPreviewFileSize
+        previewReadLimit = displayedReadLimit
+        previewIsTruncated = displayedPreviewIsTruncated
+        windowHasIncompleteTrailingSequence = displayedHasIncompleteTrailingSequence
+        if !rendererNeedsReload && webView?.isHidden == false {
+            usageReady = true
+            usage.restoreReadyForRetainedPage()
+        }
+    }
+
     private func stopFollowingInternal(preserveStatusProbeSuspension: Bool) {
         cancelPendingUnstableResample()
         pendingResume?.cancel()
@@ -1897,6 +2062,36 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         if pendingPhysicalSlotWaitIntent?.following == true {
             cancelRetiringPhysicalReadWait(outcome: .cancelled)
+        }
+        // Q27-03: Retire any uncommitted automatic Follow tail render (either still analyzing
+        // images or already submitted to WebKit) so stopping Follow cancels its deferred JS work
+        // and restores the last committed page/revision/offsets instead of letting it commit later!
+        if let pendingAutoAnalysis = activeAutomaticFollowAnalysis {
+            activeAutomaticFollowAnalysis = nil
+            cancelImageAnalysisTimeout(settlementOutcome: .cancelled)
+            _ = renderVersion.next()
+            clearRenderBusy(token: pendingAutoAnalysis.renderVersion)
+            restoreCommittedDisplayStateAfterCancelledUpdate()
+        }
+        if let activeRender = activeRenderOwner, activeRender.isAutomaticFollowTail {
+            let uncommitted = (stagedCommittedSnapshot?.renderVersion == activeRender.renderVersion)
+                || (errorRegistry.hasStagedScope && errorRegistry.scope.uuidString != activeRender.stagedFeedbackGeneration)
+                || !hasCommittedUsableRenderForCurrentDocument
+            if uncommitted {
+                let cancelGen = activeRender.stagedFeedbackGeneration
+                let cancelScript = "window.cancelPendingRender && window.cancelPendingRender('\(cancelGen)');"
+                if let runner = evalScriptRunnerForTesting {
+                    runner(cancelScript) { _, _ in }
+                } else {
+                    webView?.evaluateJavaScript(cancelScript, completionHandler: nil)
+                }
+                activeRenderOwner = nil
+                _ = renderVersion.next()
+                clearRenderBusy(token: activeRender.renderVersion)
+                discardStagedCandidate(generation: cancelGen, renderVersion: activeRender.renderVersion)
+                restoreCommittedDisplayStateAfterCancelledUpdate()
+                activeRender.settle(.cancelled)
+            }
         }
         if pollingTimer != nil { startPollingTimer() }
         webView?.evaluateJavaScript("window.setQuickLookFollow && window.setQuickLookFollow(false);", completionHandler: nil)
@@ -2288,8 +2483,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingPreferenceReRenderNeeded = false
         for probe in activePhysicalSearchSizeProbes { probe.detachWaiter() }
         activePhysicalSearchSizeProbes.removeAll()
+        for probe in activePhysicalReadingLimitProbes { probe.detachWaiter() }
+        activePhysicalReadingLimitProbes.removeAll()
+        activeReadingLimitRecheckToken = nil
+        activeReadingLimitRecheckKey = nil
         lastCommittedPreviewRevision = nil
         lastCommittedTailSnapshot = nil
+        suppressedDeferredRevision = nil
+        suppressedDeferredBaselineRevision = nil
+        dismissedDeferredRevision = nil
+        activeAutomaticFollowAnalysis = nil
         _ = errorRegistry.beginDocument()
         if isViewLoaded {
             IncidentNotice.setDocumentToken(nil, for: view)
@@ -3091,6 +3294,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             hasIncompleteTrailingSequence: capturedHasIncompleteTrailing,
             showCopyButtons: capturedPreferences.showCopyButtons,
             imageResourceGeneration: nil,
+            retiresImageResources: true,
+            isAutomaticFollowTail: false,
+            followSession: nil,
             unreadableImageCause: nil,
             revision: previewRevision,
             tailSnapshot: lastTailSnapshot
@@ -3876,8 +4082,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingPreferenceReRenderNeeded = false
         for probe in activePhysicalSearchSizeProbes { probe.detachWaiter() }
         activePhysicalSearchSizeProbes.removeAll()
+        for probe in activePhysicalReadingLimitProbes { probe.detachWaiter() }
+        activePhysicalReadingLimitProbes.removeAll()
+        activeReadingLimitRecheckToken = nil
+        activeReadingLimitRecheckKey = nil
         lastCommittedPreviewRevision = nil
         lastCommittedTailSnapshot = nil
+        suppressedDeferredRevision = nil
+        suppressedDeferredBaselineRevision = nil
+        dismissedDeferredRevision = nil
+        activeAutomaticFollowAnalysis = nil
         let (observedPrefs, observedPrefRev) = appearancePreferences.observePreferenceChangesNonBlockingWithRevision { [weak self] refreshedPrefs, refreshedRev in
             self?.reconcileRefreshedPreferences(refreshedPrefs, revision: refreshedRev, forDocGen: capturedDocGen)
         }
@@ -4418,8 +4632,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let analysisCancelToken = ReadCancellationToken()
         self.cancelImageAnalysisTimeout()
         self.activeImageAnalysisCancelToken = analysisCancelToken
+        self.activeAutomaticFollowAnalysis = isAutomaticFollowTail ? (renderVersion: capturedRenderVersion, followSession: followSession) : nil
         let analysisTimeout = self.imageAnalysisTimeoutIntervalForTesting ?? self.imageAnalysisTimeoutInterval
-        self.imageAnalysisOutcomeSettlement = { outcome in settleCompletionOnce(outcome) }
+        self.imageAnalysisOutcomeSettlement = { [weak self] outcome in
+            if self?.activeAutomaticFollowAnalysis?.renderVersion == capturedRenderVersion {
+                self?.activeAutomaticFollowAnalysis = nil
+            }
+            settleCompletionOnce(outcome)
+        }
 
         let probeInfo = effectiveAppended == nil ? capturedURL.flatMap { QuickLookProbeEvidence.probeInfo(for: $0) } : nil
         let probeToken = probeInfo?.token
@@ -4448,6 +4668,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 return
             }
             didSubmitToWebView = true
+            if self.activeAutomaticFollowAnalysis?.renderVersion == capturedRenderVersion {
+                self.activeAutomaticFollowAnalysis = nil
+            }
             self.cancelImageAnalysisTimeout(settlementOutcome: nil)
             // Recheck Follow pause and session before submitting an automatic tail update so a
             // user who paused during async image analysis keeps their displayed window (Q24-03).
@@ -4609,6 +4832,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 hasIncompleteTrailingSequence: capturedHasIncompleteTrailing,
                 showCopyButtons: capturedPreferences.showCopyButtons,
                 imageResourceGeneration: stagedImageGen,
+                retiresImageResources: false,
+                isAutomaticFollowTail: isAutomaticFollowTail,
+                followSession: followSession,
                 unreadableImageCause: stagedUnreadableCause,
                 revision: capturedPreviewRevision,
                 tailSnapshot: capturedTailSnapshot
@@ -4666,6 +4892,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 stagedFeedbackGeneration: feedbackGeneration,
                 submittedContent: rawContent,
                 submittedWindowStartByte: capturedWindowStart,
+                isAutomaticFollowTail: isAutomaticFollowTail,
+                followSession: followSession,
                 completion: settleCompletionOnce
             )
             self.cancelRenderTimeout()
@@ -4707,6 +4935,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     let innerResult = envelope?["result"] as? [String: Any]
                     let statusObj = envelope?["status"] as? [String: Any]
                     let statusName = (statusObj?["status"] as? String) ?? (envelope?["status"] as? String)
+
+                    if innerResult?["followInactive"] as? Bool == true
+                        || (value as? [String: Any])?["followInactive"] as? Bool == true
+                        || (isAutomaticFollowTail && (!self.followState.enabled || self.followState.session != followSession)) {
+                        // Q27-03: Follow was stopped or switched sessions before this automatic tail
+                        // update committed: discard staging, restore the retained committed page,
+                        // and settle cleanly as cancelled.
+                        self.discardStagedCandidate(generation: feedbackGeneration, renderVersion: capturedRenderVersion)
+                        self.restoreCommittedDisplayStateAfterCancelledUpdate()
+                        renderOwner.settle(.cancelled)
+                        self.flushPendingPreferenceReRenderIfNeeded(forDocGen: capturedDocGen)
+                        return
+                    }
 
                     if innerResult?["pausedWhileWaiting"] as? Bool == true || (value as? [String: Any])?["pausedWhileWaiting"] as? Bool == true {
                         // The user paused Follow before the renderer committed the automatic tail
@@ -5158,35 +5399,24 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.flushPendingPreferenceReRenderIfNeeded(forDocGen: capturedDocGen)
                         return
                     }
+                    let deferredCandidateRevision = self.stagedCommittedSnapshot?.revision ?? self.previewRevision
                     self.activeRenderOwner = nil
                     _ = self.renderVersion.next()
                     self.clearRenderBusy(token: capturedRenderVersion)
                     if discardStagedOnTimeout {
                         self.discardStagedCandidate(generation: feedbackGeneration)
                     }
-                    if self.followState.enabled {
-                        // Keep Follow's last committed revision so releasing selection picks up
-                        // newer edits automatically rather than skipping the already-read revision (Q24-01).
-                        self.previewRevision = self.lastCommittedPreviewRevision
-                        self.lastTailSnapshot = self.lastCommittedTailSnapshot
+                    // Q27-02: ALWAYS restore `previewRevision` and `lastTailSnapshot` to the last
+                    // committed revision (whether Follow is enabled or not!) and track the
+                    // suppressed candidate revision so switching modes on the retained revision A
+                    // neither hides the `selection-deferred` notice nor makes future polls skip B!
+                    let baselineRevision = self.lastCommittedPreviewRevision
+                    if let deferredCandidateRevision, deferredCandidateRevision != baselineRevision {
+                        self.suppressedDeferredRevision = deferredCandidateRevision
+                        self.suppressedDeferredBaselineRevision = baselineRevision
+                        self.dismissedDeferredRevision = nil
                     }
-                    // Restore the complete committed display state (text, window coordinates, line
-                    // offset, truncation, observed window size) while preserving any newer app-limit
-                    // observation in `previewFileSizeState`, so toggling to Source or reporting
-                    // feedback never mixes old text with rejected candidate coordinates (Q26-03).
-                    if self.hasCommittedUsableRenderForCurrentDocument {
-                        if let committedContent = self.lastCommittedPreviewContent {
-                            self.pendingMarkdown = committedContent
-                        }
-                        self.windowStartByte = self.displayedWindowStartByte
-                        self.windowEndByte = self.displayedWindowEndByte
-                        self.windowStartLine = self.displayedWindowStartLine
-                        self.windowStartLineUnknown = self.displayedWindowStartLineUnknown
-                        self.windowObservedFileSize = self.displayedPreviewFileSize
-                        self.previewReadLimit = self.displayedReadLimit
-                        self.previewIsTruncated = self.displayedPreviewIsTruncated
-                        self.windowHasIncompleteTrailingSequence = self.displayedHasIncompleteTrailingSequence
-                    }
+                    self.restoreCommittedDisplayStateAfterCancelledUpdate()
                     let deferredIncident = self.errorRegistry.nativeFailure(
                         failureKind,
                         error: NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)),
@@ -5204,14 +5434,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             mountedNotice?.removeFromSuperview()
                             self?.reloadFileManually()
                         },
-                        dismissesOnRecovery: false
+                        dismissesOnRecovery: false,
+                        onDismiss: { [weak self] in
+                            guard let self else { return }
+                            self.dismissedDeferredRevision = self.suppressedDeferredRevision
+                            self.suppressedDeferredRevision = nil
+                            self.suppressedDeferredBaselineRevision = nil
+                        }
                     )
-                    // Restore reading-time readiness on the retained visible committed page without
-                    // recounting a view; keep lost or hidden previews paused (Q26-15).
-                    if self.hasCommittedUsableRenderForCurrentDocument && !self.rendererNeedsReload && !currentWebView.isHidden {
-                        self.usageReady = true
-                        self.usage.restoreReadyForRetainedPage()
-                    }
                     owner.settle(.cancelled)
                     self.flushPendingPreferenceReRenderIfNeeded(forDocGen: capturedDocGen)
                 }
@@ -6108,6 +6338,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             cancelPendingUnstableResample()
             followSuspendedByStatusProbeFailure = false
             pendingFollowStatusNoticeResolution = true
+            dismissedDeferredRevision = nil
         }
         if initialPreparationInFlight {
             if force, let completion {
@@ -6268,9 +6499,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let previousRevision = !following && showsTailWindow ? nil : previewRevision
         // After exhausting the single automatic retry for an unchanged failed revision in this
         // window, poll only metadata until the revision changes or the user requests Reload (Q16-01).
+        // Similarly, if the user explicitly dismissed the `selection-deferred` notice for a specific
+        // revision, skip routine unchanged polls for that exact dismissed revision until a newer
+        // edit arrives on disk or the user clicks Reload (Q26-15, Q27-02).
         let skipUnchangedFailedRev: PreviewFileRevision? = (!force && onlyIfChanged && hasUnresolvedReloadContentFailure && reloadContentRecoveryRetryRemaining == 0 && failedContentOriginatedFromTail == following)
             ? failedContentRevision
-            : nil
+            : ((!force && onlyIfChanged) ? dismissedDeferredRevision : nil)
         let previousTailSnapshot = following ? lastTailSnapshot : nil
         let reloadReader = reloadFileReaderForTesting
         let onProductionReadAttempt = onProductionContentReadAttemptForTesting
@@ -6678,6 +6912,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         // an abandoned earlier failed revision (Q23-02).
                         self.pendingMarkdown = snapshot.content
                         self.prevMarkdown = nil
+                        if self.suppressedDeferredRevision != nil,
+                           snapshot.revision != self.suppressedDeferredBaselineRevision {
+                            self.suppressedDeferredRevision = nil
+                            self.suppressedDeferredBaselineRevision = nil
+                            for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice })
+                                where !notice.isFallbackOverlay && notice.incidentForTesting.stage == "selection-deferred" {
+                                notice.removeFromSuperview()
+                            }
+                        }
                         if let stale = self.stagedCommittedSnapshot {
                             self.discardStagedCandidate(generation: stale.generation)
                         }

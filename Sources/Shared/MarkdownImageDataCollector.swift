@@ -597,6 +597,7 @@ enum MarkdownImageDataCollector {
         let maskedUnits: [UInt16]
         let blockquoteMarkerIndices: [Int]
         let rawHTMLTagRanges: [Range<Int>]
+        let htmlBlockRanges: [Range<Int>]
         let operations: Int
     }
 
@@ -868,6 +869,155 @@ enum MarkdownImageDataCollector {
         var fenceContainerDepth = 0
         var inBlockComment = false
         var blockCommentContainerDepth = 0
+        enum HTMLBlockKind {
+            case none
+            case blankTerminated // CommonMark §4.6 Types 6 & 7
+            case preTag          // CommonMark §4.6 Type 1 (<pre>...</pre>)
+        }
+        var htmlBlockKind: HTMLBlockKind = .none
+        var htmlBlockContainerDepth = 0
+        var htmlBlockRegions: [Range<Int>] = []
+        var activeHTMLBlockStart: Int? = nil
+        var activeHTMLBlockEnd = 0
+        @inline(__always) func flushHTMLBlockRegion() {
+            if let start = activeHTMLBlockStart {
+                if activeHTMLBlockEnd > start {
+                    htmlBlockRegions.append(start..<activeHTMLBlockEnd)
+                }
+                activeHTMLBlockStart = nil
+            }
+        }
+        let type6BlockTagNames: Set<String> = [
+            "address", "article", "aside", "base", "basefont", "blockquote", "body",
+            "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir",
+            "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+            "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header",
+            "hr", "html", "iframe", "legend", "li", "link", "main", "menu", "menuitem",
+            "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search",
+            "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead",
+            "title", "tr", "track", "ul"
+        ]
+        func lowerASCIIUnit(_ u: UInt16) -> UInt16 {
+            (u >= 0x41 && u <= 0x5A) ? (u + 32) : u
+        }
+        func isHTMLTagStartChar(_ u: UInt16) -> Bool {
+            (u >= 0x41 && u <= 0x5A) || (u >= 0x61 && u <= 0x7A)
+        }
+        func isHTMLTagNameUnit(_ u: UInt16) -> Bool {
+            isHTMLTagStartChar(u) || (u >= 0x30 && u <= 0x39) || u == 0x2D
+        }
+        func lineContainsClosingPreTag(from start: Int, limit: Int) -> Bool {
+            // Match `</pre>` case-insensitively on the current line.
+            guard start + 6 <= limit else { return false }
+            var idx = start
+            while idx + 6 <= limit {
+                if units[idx] == lt
+                    && units[idx + 1] == 0x2F
+                    && lowerASCIIUnit(units[idx + 2]) == 0x70
+                    && lowerASCIIUnit(units[idx + 3]) == 0x72
+                    && lowerASCIIUnit(units[idx + 4]) == 0x65
+                    && units[idx + 5] == gt {
+                    return true
+                }
+                idx += 1
+            }
+            return false
+        }
+        /// Recognizes CommonMark §4.6 HTML block openers (Type 1 `<pre>`, Type 6 standard block
+        /// tags, and Type 7 complete standalone open/close tags when not interrupting a paragraph)
+        /// so literal backticks inside HTML blocks are never paired as Markdown code spans (Q27-06).
+        func matchHTMLBlockOpener(at contentStart: Int, lineEnd: Int, canStartType7: Bool) -> HTMLBlockKind {
+            guard contentStart + 2 < lineEnd, units[contentStart] == lt else { return .none }
+            var pos = contentStart + 1
+            let isClosing = (units[pos] == 0x2F)
+            if isClosing { pos += 1 }
+            guard pos < lineEnd, isHTMLTagStartChar(units[pos]) else { return .none }
+            let nameStart = pos
+            pos += 1
+            while pos < lineEnd && isHTMLTagNameUnit(units[pos]) { pos += 1 }
+            let nameLen = pos - nameStart
+            guard nameLen <= 16 else { return .none }
+            var lowered: [UInt16] = []
+            lowered.reserveCapacity(nameLen)
+            for idx in nameStart..<pos { lowered.append(lowerASCIIUnit(units[idx])) }
+            let tagName = String(utf16CodeUnits: lowered, count: lowered.count)
+
+            let atLineEnd = (pos == lineEnd) || (pos + 1 == lineEnd && units[pos] == cr)
+            let nextIsWS = pos < lineEnd && (units[pos] == space || units[pos] == tab || units[pos] == cr)
+            let nextIsGT = pos < lineEnd && units[pos] == gt
+            let nextIsSelfClose = pos + 1 < lineEnd && units[pos] == 0x2F && units[pos + 1] == gt
+
+            // Type 1 (`<pre>`): opens a `<pre>` HTML block that closes on `</pre>`.
+            if !isClosing && tagName == "pre" && (atLineEnd || nextIsWS || nextIsGT) {
+                return .preTag
+            }
+            // Type 6: standard block tag followed by whitespace, EOL, `>`, or `/>`.
+            if type6BlockTagNames.contains(tagName) && (atLineEnd || nextIsWS || nextIsGT || nextIsSelfClose) {
+                return .blankTerminated
+            }
+            // Type 7: complete open or closing tag followed only by optional spaces/tabs to EOL
+            // (cannot interrupt a paragraph; excludes pre/script/style/textarea).
+            if canStartType7 && tagName != "pre" && tagName != "script" && tagName != "style" && tagName != "textarea" {
+                var p = pos
+                if isClosing {
+                    while p < lineEnd && (units[p] == space || units[p] == tab) { p += 1 }
+                    guard p < lineEnd && units[p] == gt else { return .none }
+                    p += 1
+                } else {
+                    var validOpenTag = false
+                    while p < lineEnd {
+                        let wsStart = p
+                        while p < lineEnd && (units[p] == space || units[p] == tab) { p += 1 }
+                        guard p < lineEnd else { break }
+                        if units[p] == gt {
+                            p += 1
+                            validOpenTag = true
+                            break
+                        }
+                        if units[p] == 0x2F {
+                            if p + 1 < lineEnd && units[p + 1] == gt {
+                                p += 2
+                                validOpenTag = true
+                            }
+                            break
+                        }
+                        guard p > wsStart, (isHTMLTagStartChar(units[p]) || units[p] == 0x5F || units[p] == 0x3A) else { break }
+                        p += 1
+                        while p < lineEnd && (isHTMLTagNameUnit(units[p]) || units[p] == 0x5F || units[p] == 0x3A || units[p] == 0x2E) { p += 1 }
+                        let afterName = p
+                        while p < lineEnd && (units[p] == space || units[p] == tab) { p += 1 }
+                        if p < lineEnd && units[p] == 0x3D {
+                            p += 1
+                            while p < lineEnd && (units[p] == space || units[p] == tab) { p += 1 }
+                            guard p < lineEnd else { break }
+                            let v = units[p]
+                            if v == 0x22 || v == 0x27 {
+                                p += 1
+                                while p < lineEnd && units[p] != v { p += 1 }
+                                guard p < lineEnd else { break }
+                                p += 1
+                            } else {
+                                let valStart = p
+                                while p < lineEnd && units[p] != space && units[p] != tab && units[p] != cr
+                                    && units[p] != 0x22 && units[p] != 0x27 && units[p] != 0x3D
+                                    && units[p] != lt && units[p] != gt && units[p] != backtick {
+                                    p += 1
+                                }
+                                guard p > valStart else { break }
+                            }
+                        } else {
+                            p = afterName
+                        }
+                    }
+                    guard validOpenTag else { return .none }
+                }
+                while p < lineEnd && (units[p] == space || units[p] == tab || units[p] == cr) { p += 1 }
+                if p == lineEnd {
+                    return .blankTerminated
+                }
+            }
+            return .none
+        }
         var canStartIndentedCode = true
         var inIndentedCode = false
         // Record exact inline-capable block regions from block parsing so Pass 2 never pairs
@@ -972,6 +1122,12 @@ enum MarkdownImageDataCollector {
                 inBlockComment = false
                 blockCommentContainerDepth = 0
             }
+            if htmlBlockKind != .none && matchedDepth < htmlBlockContainerDepth {
+                flushHTMLBlockRegion()
+                htmlBlockKind = .none
+                htmlBlockContainerDepth = 0
+                canStartIndentedCode = true
+            }
 
             // Measure indentation remaining inside matched containers (including carried tab virtualSpaces).
             func measureRemainingIndent(from pos: Int, startCol: Int, startVirtual: Int) -> (indentCols: Int, contentStart: Int, endCol: Int) {
@@ -1035,6 +1191,36 @@ enum MarkdownImageDataCollector {
                     blockCommentContainerDepth = 0
                 } else {
                     maskRange(lineStart, lineEnd)
+                }
+                lineStart = nextLineStart
+                continue
+            }
+
+            if htmlBlockKind != .none {
+                flushInlineRegion()
+                let htmlCheck = measureRemainingIndent(from: p, startCol: col, startVirtual: virtualSpaces)
+                let htmlIsBlank = (htmlCheck.contentStart == lineEnd) || (htmlCheck.contentStart + 1 == lineEnd && units[htmlCheck.contentStart] == cr)
+                if htmlBlockKind == .blankTerminated && htmlIsBlank {
+                    flushHTMLBlockRegion()
+                    htmlBlockKind = .none
+                    htmlBlockContainerDepth = 0
+                    if matchedDepth < containers.count {
+                        containers.removeSubrange(matchedDepth..<containers.count)
+                    }
+                    canStartIndentedCode = true
+                    inIndentedCode = false
+                    lineStart = nextLineStart
+                    continue
+                }
+                if activeHTMLBlockStart == nil {
+                    activeHTMLBlockStart = lineStart
+                }
+                activeHTMLBlockEnd = nextLineStart
+                if htmlBlockKind == .preTag && lineContainsClosingPreTag(from: p, limit: lineEnd) {
+                    flushHTMLBlockRegion()
+                    htmlBlockKind = .none
+                    htmlBlockContainerDepth = 0
+                    canStartIndentedCode = true
                 }
                 lineStart = nextLineStart
                 continue
@@ -1214,6 +1400,32 @@ enum MarkdownImageDataCollector {
                 }
             }
 
+            // Check CommonMark §4.6 HTML block opener (Types 6, 7, and Type 1 `<pre>`) before
+            // adding the line to `inlineRegions` so literal backticks inside HTML blocks are never
+            // paired as Markdown inline code spans (Q27-06).
+            if indentCols <= 3 && contentStart < lineEnd && units[contentStart] == lt {
+                let openedKind = matchHTMLBlockOpener(
+                    at: contentStart,
+                    lineEnd: lineEnd,
+                    canStartType7: activeInlineRegionStart == nil
+                )
+                if openedKind != .none {
+                    flushInlineRegion()
+                    activeHTMLBlockStart = lineStart
+                    activeHTMLBlockEnd = nextLineStart
+                    if openedKind == .preTag && lineContainsClosingPreTag(from: contentStart, limit: lineEnd) {
+                        flushHTMLBlockRegion()
+                        canStartIndentedCode = true
+                    } else {
+                        htmlBlockKind = openedKind
+                        htmlBlockContainerDepth = containers.count
+                        canStartIndentedCode = false
+                    }
+                    lineStart = nextLineStart
+                    continue
+                }
+            }
+
             if activeInlineRegionStart == nil {
                 activeInlineRegionStart = lineStart
             }
@@ -1222,6 +1434,7 @@ enum MarkdownImageDataCollector {
             lineStart = nextLineStart
         }
         flushInlineRegion()
+        flushHTMLBlockRegion()
 
         // Snapshot block-masked UTF-16 units BEFORE inline backtick masking so block-level reference
         // definitions and reference labels (`[`foo`]: cat.png`) keep literal backticks (S2-14/label-punct).
@@ -1436,12 +1649,61 @@ enum MarkdownImageDataCollector {
             }
         }
 
+        // Pass 2b: Inside CommonMark HTML blocks, skip Markdown backtick code-span pairing while
+        // still masking HTML comments (`<!-- ... -->`) and recording raw HTML tag spans (Q27-06).
+        for block in htmlBlockRegions {
+            if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
+            let blockStart = block.lowerBound
+            let blockEnd = block.upperBound
+            guard blockEnd > blockStart else { continue }
+            var blockCommentClose = -1
+            var noMoreBlockCommentClose = false
+            var i = blockStart
+            while i < blockEnd {
+                ops += 1
+                if i + 3 < blockEnd
+                    && units[i] == lt && units[i + 1] == bang && units[i + 2] == dash && units[i + 3] == dash {
+                    let closeEnd: Int?
+                    if !noMoreBlockCommentClose {
+                        if blockCommentClose > i + 3 {
+                            closeEnd = blockCommentClose
+                        } else {
+                            let found = findCommentClose(from: i + 4, limit: blockEnd)
+                            if let found {
+                                blockCommentClose = found
+                                closeEnd = found
+                            } else {
+                                noMoreBlockCommentClose = true
+                                closeEnd = nil
+                            }
+                        }
+                    } else {
+                        closeEnd = nil
+                    }
+                    let maskEnd = closeEnd ?? blockEnd
+                    maskRange(i, maskEnd)
+                    i = maskEnd
+                    continue
+                }
+                if units[i] == lt, let tagEnd = matchRawHTMLTagEnd(from: i, limit: blockEnd) {
+                    rawHTMLTagRanges.append(i..<tagEnd)
+                    i = tagEnd
+                    continue
+                }
+                i += 1
+            }
+        }
+        if !htmlBlockRegions.isEmpty && rawHTMLTagRanges.count > 1 {
+            rawHTMLTagRanges.sort { $0.lowerBound < $1.lowerBound }
+        }
+
         return MaskResult(
             masked: String(utf16CodeUnits: units, count: units.count),
             blockMaskedUnits: blockMaskedUnits,
             maskedUnits: units,
             blockquoteMarkerIndices: blockquoteMarkerIndices,
             rawHTMLTagRanges: rawHTMLTagRanges,
+            htmlBlockRanges: htmlBlockRegions,
             operations: ops
         )
     }

@@ -849,3 +849,7 @@
 "Could not save recovery metadata for failed reports. Keep this window open and save a copy." = "无法保存失败报告的恢复元数据。请保持此窗口打开并另存一份副本。";
 "Reproduction materials changed on disk after export. The draft and newer files were kept for review." = "导出后磁盘上的复现材料已发生变化。已保留草稿及较新的文件供检查。";
 "Retry Loading Saved Reports" = "重试加载已保存的报告";
+"Replace existing file?" = "替换现有文件？";
+"“%@” already exists at this location. Replace it with this export?" = "此位置已存在“%@”。要使用此导出文件替换它吗？";
+"Replace" = "替换";
+"The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "报告说明或附件元数据超出了本地元数据上限。请缩短说明文字，或取消勾选附件后继续。";

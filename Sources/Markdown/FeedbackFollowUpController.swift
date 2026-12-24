@@ -2456,16 +2456,24 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     /// Unified association helper for manual linking, fresh discovery, and resumed discovery so
     /// every path records the exact superseded unlinked conflict into `pendingClearedUnlinkedConflicts`
     /// and never resurrects an obsolete conflict when merging into disk (H12-10).
+    /// Separates `bodyAlreadyVerified` (classified automatic matches) from `allowExcluded`
+    /// (explicit user relinking) so stale automatic discovery never undoes an explicit unlink (Q27-07).
     @discardableResult
     private func associateIssueForIncident(
         _ incident: UUID,
         candidates: [FeedbackIssue],
-        manual: Bool = true,
+        bodyAlreadyVerified: Bool = false,
         allowExcluded: Bool = false
     ) throws -> Int? {
         let priorIssueNumber = state.reports.first(where: { $0.incident == incident })?.issue?.number
         let priorUnlinkedConflict = state.reports.first(where: { $0.incident == incident && $0.issue == nil })?.conflictingIssue?.number
-        try state.associate(incident: incident, candidates: candidates, manual: manual, allowExcluded: allowExcluded, compact: false)
+        try state.associate(
+            incident: incident,
+            candidates: candidates,
+            manual: bodyAlreadyVerified || allowExcluded,
+            allowExcluded: allowExcluded,
+            compact: false
+        )
         let afterIssueNumber = state.reports.first(where: { $0.incident == incident })?.issue?.number
         if let afterIssueNumber, afterIssueNumber != priorIssueNumber {
             if let priorUnlinkedConflict {
@@ -2481,7 +2489,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             clearStatus(for: .commentSyncLimit(incident))
             bumpIncidentMutationRevision(incident)
             persistRevision &+= 1
-            if manual || allowExcluded {
+            if allowExcluded {
                 let rev = incidentMutationRevision[incident] ?? persistRevision
                 pendingRelinkedIssues[incident] = PendingRelinkIntent(issueNumber: afterIssueNumber, revision: rev)
             }
@@ -2571,7 +2579,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 guard isLatestAttempt(), reportStillUnlinked() else {
                     return
                 }
-                _ = try self.associateIssueForIncident(incident, candidates: [issue], manual: true, allowExcluded: true)
+                _ = try self.associateIssueForIncident(incident, candidates: [issue], bodyAlreadyVerified: true, allowExcluded: true)
                 self.clearFailure(for: .manualLink(incident))
                 self.persistAsync { [weak self] saved in
                     guard let self, saved else { return }
@@ -3120,7 +3128,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     if allowAssociateOnComplete {
                         for incident in targetIncidents where !classified.ambiguous.contains(incident) {
                             guard let matches = classified.matches[incident], matches.count == 1 else { continue }
-                            if let linkedNum = try? self.associateIssueForIncident(incident, candidates: matches, manual: true) {
+                            if let linkedNum = try? self.associateIssueForIncident(incident, candidates: matches, bodyAlreadyVerified: true, allowExcluded: false) {
                                 newlyLinked.append((incident, linkedNum))
                             }
                         }
@@ -3516,7 +3524,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 self.state.updateDiscoveryProgress(incident: report.incident, progress: nil)
                                 self.persistRevision &+= 1; acceptedLocalMutations = true; self.hasUnsavedSessionChanges = true
                                 if !isAmb && matches.count == 1,
-                                   let linkedNum = try? self.associateIssueForIncident(report.incident, candidates: matches, manual: true) {
+                                   let linkedNum = try? self.associateIssueForIncident(report.incident, candidates: matches, bodyAlreadyVerified: true, allowExcluded: false) {
                                     newlyDiscoveredLinks.append((report.incident, linkedNum))
                                 }
                                 if !applied.hasMalformed { anySuccess = true }
@@ -3705,7 +3713,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                         self.state.updateDiscoveryProgress(incident: report.incident, progress: nil)
                                         self.persistRevision &+= 1; acceptedLocalMutations = true; self.hasUnsavedSessionChanges = true
                                         if !isAmb && matches.count == 1,
-                                           let linkedNum = try? self.associateIssueForIncident(report.incident, candidates: matches, manual: true) {
+                                           let linkedNum = try? self.associateIssueForIncident(report.incident, candidates: matches, bodyAlreadyVerified: true, allowExcluded: false) {
                                             newlyDiscoveredLinks.append((report.incident, linkedNum))
                                         }
                                         if !applied.hasMalformed { anySuccess = true }
@@ -3851,7 +3859,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         acceptedLocalMutations = true
                         self.hasUnsavedSessionChanges = true
                         if !combinedAmbiguous && combinedMatches.count == 1 {
-                            if let linkedNum = try? self.associateIssueForIncident(report.incident, candidates: combinedMatches, manual: true) {
+                            if let linkedNum = try? self.associateIssueForIncident(report.incident, candidates: combinedMatches, bodyAlreadyVerified: true, allowExcluded: false) {
                                 newlyDiscoveredLinks.append((report.incident, linkedNum))
                             }
                         }

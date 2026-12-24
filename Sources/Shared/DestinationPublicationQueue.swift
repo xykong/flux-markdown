@@ -320,8 +320,15 @@ final class DestinationPublicationQueue {
 
     /// Allocates a confirmation-order ticket synchronously with ZERO main-thread filesystem I/O,
     /// immediately registering the ticket in `inFlightTickets` while capturing the destination's
-    /// `.mustNotExist` / `.replaceExisting(revision)` state off-main under a bounded deadline (Q22-01, Q24-10).
-    func reserveTicket(for destinationURL: URL) -> Ticket {
+    /// `.mustNotExist` / `.replaceExisting(revision)` / `.unconfirmedExisting(revision)` state
+    /// off-main under a bounded deadline (Q22-01, Q24-10, Q27-01).
+    /// When an existing file is observed off-main without a matching `confirmedExistingRevision`,
+    /// the ticket resolves to `.unconfirmedExisting(observed)` so competing files created after
+    /// Save confirmation are never overwritten without revision-bound consent.
+    func reserveTicket(
+        for destinationURL: URL,
+        confirmedExistingRevision: BoundedFileReader.FileRevisionSnapshot? = nil
+    ) -> Ticket {
         lock.lock()
         nextSequence &+= 1
         let seq = nextSequence
@@ -332,7 +339,18 @@ final class DestinationPublicationQueue {
         let timeout = max(0.05, expectationCaptureTimeoutForTesting ?? defaultExpectationCaptureTimeout)
         let provider = destinationExpectationProviderForTesting ?? { DestinationExpectation.capture(at: $0) }
         expectationCaptureQueue.async {
-            let captured = provider(destinationURL)
+            let rawCaptured = provider(destinationURL)
+            let captured: DestinationExpectation
+            switch rawCaptured {
+            case .replaceExisting(let observed):
+                if let confirmedExistingRevision, confirmedExistingRevision == observed {
+                    captured = .replaceExisting(observed)
+                } else {
+                    captured = .unconfirmedExisting(observed)
+                }
+            default:
+                captured = rawCaptured
+            }
             box.fulfill(captured)
         }
         return Ticket(sequence: seq, expectationBox: box, captureTimeout: timeout)

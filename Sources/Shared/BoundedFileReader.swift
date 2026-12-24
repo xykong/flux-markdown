@@ -26,6 +26,8 @@ enum DestinationPublicationError: LocalizedError, Equatable {
 enum DestinationExpectation: Equatable, Sendable {
     case mustNotExist
     case replaceExisting(BoundedFileReader.FileRevisionSnapshot)
+    /// Existing target observed off-main after panel return without revision-bound replacement consent (Q27-01).
+    case unconfirmedExisting(BoundedFileReader.FileRevisionSnapshot)
     case allowOverwrite
     case captureTimedOut
 
@@ -152,6 +154,28 @@ enum PrivateFileWriter {
             }
             try publishExclusiveMove(from: stagingURL, to: destinationURL)
             return lstatRevision(at: destinationURL)
+
+        case .unconfirmedExisting(let observed):
+            // An existing file was observed after save confirmation without revision-bound consent:
+            // permit replacement ONLY when it matches an earlier ticket published by our own queue;
+            // never overwrite an independently created file without fresh consent (Q27-01).
+            if let selfRev = selfPublishedRevision,
+               let liveRev = lstatRevision(at: destinationURL),
+               liveRev == selfRev,
+               liveRev == observed {
+                let rc: Int32 = stagingURL.withUnsafeFileSystemRepresentation { src in
+                    guard let src else { errno = EINVAL; return -1 }
+                    return destinationURL.withUnsafeFileSystemRepresentation { dst in
+                        guard let dst else { errno = EINVAL; return -1 }
+                        return Darwin.rename(src, dst)
+                    }
+                }
+                guard rc == 0 else {
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                }
+                return lstatRevision(at: destinationURL)
+            }
+            throw DestinationPublicationError.destinationChanged
 
         case .replaceExisting(let expected):
             var st = stat()
@@ -2195,6 +2219,7 @@ enum PreviewFileReader {
             }
             if !more { break }
         }
+        var finderBeforeEOF = finder
         if finder.safe == nil {
             _ = scanner.finishWithSnapshot { state, wasBlank in
                 if state.offset <= cut {
@@ -2203,25 +2228,32 @@ enum PreviewFileReader {
                 }
                 return finder.lineEnded(next: state.offset, wasBlank: wasBlank, lines: state.line, inFence: state.inFence)
             }
+            finderBeforeEOF = finder
             finder.finalizeEOF(hasTrailingVisibleBytes: scanner.hasNonWhitespaceOnCurrentLine)
         }
-        var chosen: (byte: UInt64, line: Int) = cut == 0 ? (0, 0) : finder.start ?? (cut, -1)
-        let cutMidLine = chosen.line < 0
-        if cutMidLine {
-            if detectedEncoding == nil || detectedEncoding == .utf8 {
-                // One line spans the cut: begin at the next UTF-8 character boundary.
-                try file.seek(toOffset: cut)
-                let probe = try file.read(upToCount: 4) ?? Data()
-                let skip = probe.prefix { $0 >= 0x80 && $0 <= 0xBF }.count
-                chosen = (cut + UInt64(skip), finder.linesBeforeCut)
-            } else {
-                // Legacy encoding: do not strip valid 0x80...0xBF legacy bytes as UTF-8 continuations.
-                chosen = (cut, finder.linesBeforeCut)
+        func resolveChosenWindow(_ candidate: (byte: UInt64, line: Int)?) throws -> (chosen: (byte: UInt64, line: Int), cutMidLine: Bool) {
+            var resolved: (byte: UInt64, line: Int) = cut == 0 ? (0, 0) : candidate ?? (cut, -1)
+            let isMidLine = resolved.line < 0
+            if isMidLine {
+                if detectedEncoding == nil || detectedEncoding == .utf8 {
+                    // One line spans the cut: begin at the next UTF-8 character boundary.
+                    try file.seek(toOffset: cut)
+                    let probe = try file.read(upToCount: 4) ?? Data()
+                    let skip = probe.prefix { $0 >= 0x80 && $0 <= 0xBF }.count
+                    resolved = (cut + UInt64(skip), finder.linesBeforeCut)
+                } else {
+                    // Legacy encoding: do not strip valid 0x80...0xBF legacy bytes as UTF-8 continuations.
+                    resolved = (cut, finder.linesBeforeCut)
+                }
             }
+            if resolved.byte > 0 && resolved.byte < 3 && headerSample.starts(with: [0xEF, 0xBB, 0xBF]) {
+                resolved.byte = 3
+            }
+            return (resolved, isMidLine)
         }
-        if chosen.byte > 0 && chosen.byte < 3 && headerSample.starts(with: [0xEF, 0xBB, 0xBF]) {
-            chosen.byte = 3
-        }
+        let initialWindow = try resolveChosenWindow(finder.start)
+        var chosen = initialWindow.chosen
+        var cutMidLine = initialWindow.cutMidLine
         var checkpoint: TailScanCheckpoint? = nil
         if cut > 0 && !prefixScanBounded && lastBeforeCutScanner.offset > 0 {
             checkpoint = TailScanCheckpoint(
@@ -2233,26 +2265,6 @@ enum PreviewFileReader {
                 encoding: detectedEncoding
             )
         }
-        var prefixVerifyBytes = Data()
-        var tailOverlapVerifyBytes = Data()
-        if cut > 0, let baseOffset = scannedVerifyBaseOffset, !scannedVerifyBuffer.isEmpty {
-            let verifyEnd = baseOffset + UInt64(scannedVerifyBuffer.count)
-            let desiredPrefixStart = chosen.byte >= verifyPrefixContext ? (chosen.byte - verifyPrefixContext) : 0
-            let prefixStart = max(baseOffset, desiredPrefixStart)
-            let prefixEnd = min(chosen.byte, verifyEnd)
-            if prefixEnd > prefixStart {
-                let lo = Int(prefixStart - baseOffset)
-                let hi = Int(prefixEnd - baseOffset)
-                prefixVerifyBytes = Data(scannedVerifyBuffer[lo..<hi])
-            }
-            if chosen.byte >= baseOffset && chosen.byte < verifyEnd {
-                let lo = Int(chosen.byte - baseOffset)
-                let hi = min(scannedVerifyBuffer.count, lo + Int(size >= chosen.byte ? (size - chosen.byte) : 0))
-                if hi > lo {
-                    tailOverlapVerifyBytes = Data(scannedVerifyBuffer[lo..<hi])
-                }
-            }
-        }
         var scanPrefixDigest: Data? = nil
         if scanPrefixComplete && scanPrefixHashedEnd == cut && cut > scanDigestStart {
             var digest = Data(count: Int(CC_SHA256_DIGEST_LENGTH))
@@ -2262,223 +2274,266 @@ enum PreviewFileReader {
             }
             scanPrefixDigest = digest
         }
-        beforeFinalTailSeekForTesting?()
-        if shouldCancel?() == true { throw CocoaError(.userCancelled) }
-        let expectedTailBytes = size >= chosen.byte ? (size - chosen.byte) : 0
-        let prefixLen = prefixVerifyBytes.count
-        let readStart = chosen.byte - UInt64(prefixLen)
-        try file.seek(toOffset: readStart)
-        let combinedData = try readUpToExact(file, count: prefixLen + Int(expectedTailBytes), shouldCancel: shouldCancel)
-        var scanRewriteDetected = false
-        let data: Data
-        if prefixLen > 0 {
-            if combinedData.count < prefixLen {
-                scanRewriteDetected = true
-                data = Data()
+
+        let isAllASCIIWhitespace: (String) -> Bool = { text in
+            text.utf8.allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D || $0 == 0x0A }
+        }
+
+        for decodeAttempt in 0..<2 {
+            var prefixVerifyBytes = Data()
+            var tailOverlapVerifyBytes = Data()
+            if cut > 0, let baseOffset = scannedVerifyBaseOffset, !scannedVerifyBuffer.isEmpty {
+                let verifyEnd = baseOffset + UInt64(scannedVerifyBuffer.count)
+                let desiredPrefixStart = chosen.byte >= verifyPrefixContext ? (chosen.byte - verifyPrefixContext) : 0
+                let prefixStart = max(baseOffset, desiredPrefixStart)
+                let prefixEnd = min(chosen.byte, verifyEnd)
+                if prefixEnd > prefixStart {
+                    let lo = Int(prefixStart - baseOffset)
+                    let hi = Int(prefixEnd - baseOffset)
+                    prefixVerifyBytes = Data(scannedVerifyBuffer[lo..<hi])
+                }
+                if chosen.byte >= baseOffset && chosen.byte < verifyEnd {
+                    let lo = Int(chosen.byte - baseOffset)
+                    let hi = min(scannedVerifyBuffer.count, lo + Int(size >= chosen.byte ? (size - chosen.byte) : 0))
+                    if hi > lo {
+                        tailOverlapVerifyBytes = Data(scannedVerifyBuffer[lo..<hi])
+                    }
+                }
+            }
+            if decodeAttempt == 0 {
+                beforeFinalTailSeekForTesting?()
+            }
+            if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+            let expectedTailBytes = size >= chosen.byte ? (size - chosen.byte) : 0
+            let prefixLen = prefixVerifyBytes.count
+            let readStart = chosen.byte - UInt64(prefixLen)
+            try file.seek(toOffset: readStart)
+            let combinedData = try readUpToExact(file, count: prefixLen + Int(expectedTailBytes), shouldCancel: shouldCancel)
+            var scanRewriteDetected = false
+            let data: Data
+            if prefixLen > 0 {
+                if combinedData.count < prefixLen {
+                    scanRewriteDetected = true
+                    data = Data()
+                } else {
+                    if combinedData.prefix(prefixLen) != prefixVerifyBytes {
+                        scanRewriteDetected = true
+                    }
+                    data = Data(combinedData.dropFirst(prefixLen))
+                }
             } else {
-                if combinedData.prefix(prefixLen) != prefixVerifyBytes {
+                data = combinedData
+            }
+            if !tailOverlapVerifyBytes.isEmpty {
+                if data.count < tailOverlapVerifyBytes.count || data.prefix(tailOverlapVerifyBytes.count) != tailOverlapVerifyBytes {
                     scanRewriteDetected = true
                 }
-                data = Data(combinedData.dropFirst(prefixLen))
             }
-        } else {
-            data = combinedData
-        }
-        if !tailOverlapVerifyBytes.isEmpty {
-            if data.count < tailOverlapVerifyBytes.count || data.prefix(tailOverlapVerifyBytes.count) != tailOverlapVerifyBytes {
-                scanRewriteDetected = true
-            }
-        }
-        // If the file grew during the scan-to-tail window on a non-append-only inode, verify
-        // the ENTIRE scanned prefix `[scanDigestStart..<cut]` (plus header if cut > 0) so an in-place
-        // newline or fence rewrite anywhere between byte 0 and `chosen.byte` cannot publish stale
-        // line offsets or fence state (Q21-02, Q22-07).
-        if !scanRewriteDetected && cut > 0 && !revision.isAppendOnly {
-            var postGrowStat = stat()
-            let postGrowOK = Darwin.fstat(file.fileDescriptor, &postGrowStat) == 0
-            let pathGrowRev = BoundedFileReader.revision(at: url, rejectSymlink: rejectSymlink)
-            let grewDuringRead = (postGrowOK && UInt64(max(0, postGrowStat.st_size)) > openFileRevision.size)
-                || ((pathGrowRev?.size ?? 0) > openFileRevision.size)
-            if grewDuringRead {
-                if let expectedDigest = scanPrefixDigest {
-                    let currentDigest = sha256Digest(
-                        of: file,
-                        rangeStart: scanDigestStart,
-                        length: cut - scanDigestStart,
-                        shouldCancel: shouldCancel
-                    )
-                    if currentDigest != expectedDigest {
-                        scanRewriteDetected = true
-                    }
-                } else if cut > scanDigestStart {
-                    // Could not verify scanned prefix continuity during concurrent growth.
-                    scanRewriteDetected = true
-                }
-                if !scanRewriteDetected && scanDigestStart == 0 && !headerSample.isEmpty {
-                    let headerCheckLen = min(headerSample.count, 4096)
-                    let currentHeader = readSample(file, at: 0, length: headerCheckLen)
-                    if currentHeader != headerSample.prefix(headerCheckLen) {
-                        scanRewriteDetected = true
-                    }
-                }
-                // Also verify `[cut ..< chosen.byte]` when `chosen.byte > cut` and outside `prefixVerifyBytes`.
-                if !scanRewriteDetected && chosen.byte > cut,
-                   let baseOffset = scannedVerifyBaseOffset,
-                   cut >= baseOffset {
-                    let extraEnd = min(chosen.byte, baseOffset + UInt64(scannedVerifyBuffer.count))
-                    if extraEnd > cut {
-                        let lo = Int(cut - baseOffset)
-                        let hi = Int(extraEnd - baseOffset)
-                        let expectedSpan = Data(scannedVerifyBuffer[lo..<hi])
-                        let currentSpan = readSample(file, at: cut, length: expectedSpan.count)
-                        if currentSpan != expectedSpan {
+            // If the file grew during the scan-to-tail window on a non-append-only inode, verify
+            // the ENTIRE scanned prefix `[scanDigestStart..<cut]` (plus header if cut > 0) so an in-place
+            // newline or fence rewrite anywhere between byte 0 and `chosen.byte` cannot publish stale
+            // line offsets or fence state (Q21-02, Q22-07).
+            if !scanRewriteDetected && cut > 0 && !revision.isAppendOnly {
+                var postGrowStat = stat()
+                let postGrowOK = Darwin.fstat(file.fileDescriptor, &postGrowStat) == 0
+                let pathGrowRev = BoundedFileReader.revision(at: url, rejectSymlink: rejectSymlink)
+                let grewDuringRead = (postGrowOK && UInt64(max(0, postGrowStat.st_size)) > openFileRevision.size)
+                    || ((pathGrowRev?.size ?? 0) > openFileRevision.size)
+                if grewDuringRead {
+                    if let expectedDigest = scanPrefixDigest {
+                        let currentDigest = sha256Digest(
+                            of: file,
+                            rangeStart: scanDigestStart,
+                            length: cut - scanDigestStart,
+                            shouldCancel: shouldCancel
+                        )
+                        if currentDigest != expectedDigest {
                             scanRewriteDetected = true
+                        }
+                    } else if cut > scanDigestStart {
+                        // Could not verify scanned prefix continuity during concurrent growth.
+                        scanRewriteDetected = true
+                    }
+                    if !scanRewriteDetected && scanDigestStart == 0 && !headerSample.isEmpty {
+                        let headerCheckLen = min(headerSample.count, 4096)
+                        let currentHeader = readSample(file, at: 0, length: headerCheckLen)
+                        if currentHeader != headerSample.prefix(headerCheckLen) {
+                            scanRewriteDetected = true
+                        }
+                    }
+                    // Also verify `[cut ..< chosen.byte]` when `chosen.byte > cut` and outside `prefixVerifyBytes`.
+                    if !scanRewriteDetected && chosen.byte > cut,
+                       let baseOffset = scannedVerifyBaseOffset,
+                       cut >= baseOffset {
+                        let extraEnd = min(chosen.byte, baseOffset + UInt64(scannedVerifyBuffer.count))
+                        if extraEnd > cut {
+                            let lo = Int(cut - baseOffset)
+                            let hi = Int(extraEnd - baseOffset)
+                            let expectedSpan = Data(scannedVerifyBuffer[lo..<hi])
+                            let currentSpan = readSample(file, at: cut, length: expectedSpan.count)
+                            if currentSpan != expectedSpan {
+                                scanRewriteDetected = true
+                            }
                         }
                     }
                 }
             }
-        }
-        let tailStability = evaluateTailReadStability(
-            file: file,
-            url: url,
-            openFileRevision: openFileRevision,
-            expectedBytes: expectedTailBytes,
-            actualBytes: data.count,
-            rejectSymlink: rejectSymlink,
-            scanRewriteDetected: scanRewriteDetected
-        )
-        if scanRewriteDetected {
-            prefixScanBounded = true
-        }
-
-        // Sample the visible tail window before considering any inherited legacy encoding, and
-        // ONLY carry a prior legacy encoding across demonstrably verified continuity (unchanged
-        // revision or OS-enforced append-only growth) so an in-place rewrite with an ASCII prefix
-        // and UTF-8 suffix never inherits an obsolete legacy codec (Q10-01, Q22-08).
-        let verifiedContinuityForEncoding: Bool = {
-            guard cut > 0, let prev = previous else { return false }
-            if prev.revision == revision { return true }
-            return prev.revision.device == revision.device
-                && prev.revision.inode == revision.inode
-                && prev.revision.isAppendOnly
-                && revision.isAppendOnly
-                && size > prev.revision.size
-        }()
-        let tailDetectedEncoding: String.Encoding? = {
-            guard cut > 0, detectedEncoding == nil, !data.isEmpty else { return nil }
-            guard data.contains(where: { $0 >= 0x80 }) else { return nil }
-            if (try? DocumentTextDecoder.decodeUTF8SliceWithTrailingCount(data, truncatedStart: cutMidLine, truncatedEnd: true)) != nil {
-                return .utf8
-            }
-            return DocumentTextDecoder.detectEncoding(fromSample: data, truncated: true)
-        }()
-        let inheritedEncoding: String.Encoding? = {
-            guard verifiedContinuityForEncoding,
-                  let prev = previous,
-                  !prev.hasIncompleteTrailingSequence,
-                  prev.encoding != .utf8 else { return nil }
-            return prev.encoding
-        }()
-        let resolvedKnownEncoding = preferredEncoding ?? detectedEncoding ?? tailDetectedEncoding ?? inheritedEncoding
-
-        let decodedText: String
-        let finalEncoding: String.Encoding
-        var hasIncompleteTrailingSequence = false
-        var trimmedTrailingBytes = 0
-        if let known = resolvedKnownEncoding, known != .utf8 {
-            let legacyRes = try DocumentTextDecoder.decodeWithTrailingCount(
-                data,
-                using: known,
-                truncatedStart: cutMidLine,
-                truncatedEnd: cut > 0 && !DocumentTextDecoder.isSingleByteLegacyEncoding(known)
+            let tailStability = evaluateTailReadStability(
+                file: file,
+                url: url,
+                openFileRevision: openFileRevision,
+                expectedBytes: expectedTailBytes,
+                actualBytes: data.count,
+                rejectSymlink: rejectSymlink,
+                scanRewriteDetected: scanRewriteDetected
             )
-            decodedText = legacyRes.text
-            finalEncoding = known
-            trimmedTrailingBytes = legacyRes.trimmedTrailingBytes
-            hasIncompleteTrailingSequence = trimmedTrailingBytes > 0
-        } else if cut == 0 {
-            if preferredEncoding == .utf8 {
-                if let strictUTF8 = try? DocumentTextDecoder.decode(data, using: .utf8, truncatedStart: false, truncatedEnd: false) {
-                    decodedText = strictUTF8
-                    finalEncoding = .utf8
+            if scanRewriteDetected {
+                prefixScanBounded = true
+            }
+
+            // Sample the visible tail window before considering any inherited legacy encoding, and
+            // ONLY carry a prior legacy encoding across demonstrably verified continuity (unchanged
+            // revision or OS-enforced append-only growth) so an in-place rewrite with an ASCII prefix
+            // and UTF-8 suffix never inherits an obsolete legacy codec (Q10-01, Q22-08).
+            let verifiedContinuityForEncoding: Bool = {
+                guard cut > 0, let prev = previous else { return false }
+                if prev.revision == revision { return true }
+                return prev.revision.device == revision.device
+                    && prev.revision.inode == revision.inode
+                    && prev.revision.isAppendOnly
+                    && revision.isAppendOnly
+                    && size > prev.revision.size
+            }()
+            let tailDetectedEncoding: String.Encoding? = {
+                guard cut > 0, detectedEncoding == nil, !data.isEmpty else { return nil }
+                guard data.contains(where: { $0 >= 0x80 }) else { return nil }
+                if (try? DocumentTextDecoder.decodeUTF8SliceWithTrailingCount(data, truncatedStart: cutMidLine, truncatedEnd: true)) != nil {
+                    return .utf8
+                }
+                return DocumentTextDecoder.detectEncoding(fromSample: data, truncated: true)
+            }()
+            let inheritedEncoding: String.Encoding? = {
+                guard verifiedContinuityForEncoding,
+                      let prev = previous,
+                      !prev.hasIncompleteTrailingSequence,
+                      prev.encoding != .utf8 else { return nil }
+                return prev.encoding
+            }()
+            let resolvedKnownEncoding = preferredEncoding ?? detectedEncoding ?? tailDetectedEncoding ?? inheritedEncoding
+
+            let decodedText: String
+            let finalEncoding: String.Encoding
+            var hasIncompleteTrailingSequence = false
+            var trimmedTrailingBytes = 0
+            if let known = resolvedKnownEncoding, known != .utf8 {
+                let legacyRes = try DocumentTextDecoder.decodeWithTrailingCount(
+                    data,
+                    using: known,
+                    truncatedStart: cutMidLine,
+                    truncatedEnd: cut > 0 && !DocumentTextDecoder.isSingleByteLegacyEncoding(known)
+                )
+                decodedText = legacyRes.text
+                finalEncoding = known
+                trimmedTrailingBytes = legacyRes.trimmedTrailingBytes
+                hasIncompleteTrailingSequence = trimmedTrailingBytes > 0
+            } else if cut == 0 {
+                if preferredEncoding == .utf8 {
+                    if let strictUTF8 = try? DocumentTextDecoder.decode(data, using: .utf8, truncatedStart: false, truncatedEnd: false) {
+                        decodedText = strictUTF8
+                        finalEncoding = .utf8
+                    } else {
+                        let partial = try DocumentTextDecoder.decodeUTF8SliceWithTrailingCount(data, truncatedStart: false, truncatedEnd: true)
+                        decodedText = partial.text
+                        finalEncoding = .utf8
+                        trimmedTrailingBytes = partial.trimmedTrailingBytes
+                        hasIncompleteTrailingSequence = true
+                    }
+                } else if let complete = try? DocumentTextDecoder.decode(data, truncated: false) {
+                    // Whole file fits inside the window and decodes cleanly without dropping trailing bytes.
+                    decodedText = complete.text
+                    finalEncoding = complete.encoding
                 } else {
-                    let partial = try DocumentTextDecoder.decodeUTF8SliceWithTrailingCount(data, truncatedStart: false, truncatedEnd: true)
+                    // Without encoding metadata, a trailing high byte such as `43 61 66 E9` is inherently
+                    // ambiguous between a complete Windows-1252 character ("Café") and the leading byte of
+                    // a partial UTF-8 scalar being appended. Keep that ambiguity explicit via
+                    // `hasIncompleteTrailingSequence` rather than presenting a silently shortened complete
+                    // snapshot; callers with a known encoding pass `preferredEncoding` or `previous` (Q9-20, Q22-09).
+                    let partial = try DocumentTextDecoder.decode(data, truncated: true)
                     decodedText = partial.text
-                    finalEncoding = .utf8
+                    finalEncoding = partial.encoding
                     trimmedTrailingBytes = partial.trimmedTrailingBytes
                     hasIncompleteTrailingSequence = true
                 }
-            } else if let complete = try? DocumentTextDecoder.decode(data, truncated: false) {
-                // Whole file fits inside the window and decodes cleanly without dropping trailing bytes.
-                decodedText = complete.text
-                finalEncoding = complete.encoding
-            } else {
-                // Without encoding metadata, a trailing high byte such as `43 61 66 E9` is inherently
-                // ambiguous between a complete Windows-1252 character ("Café") and the leading byte of
-                // a partial UTF-8 scalar being appended. Keep that ambiguity explicit via
-                // `hasIncompleteTrailingSequence` rather than presenting a silently shortened complete
-                // snapshot; callers with a known encoding pass `preferredEncoding` or `previous` (Q9-20, Q22-09).
-                let partial = try DocumentTextDecoder.decode(data, truncated: true)
-                decodedText = partial.text
-                finalEncoding = partial.encoding
-                trimmedTrailingBytes = partial.trimmedTrailingBytes
-                hasIncompleteTrailingSequence = true
-            }
-        } else if resolvedKnownEncoding == .utf8 && chosen.byte > 0 {
-            // Confirmed nonzero UTF-8 tail slice: never strip an interior U+FEFF as a file BOM (Q7-11),
-            // and derive `hasIncompleteTrailingSequence` strictly from trailing bytes trimmed after start alignment (Q20-12, Q22-09).
-            let utf8Result = try DocumentTextDecoder.decodeUTF8SliceWithTrailingCount(
-                data,
-                truncatedStart: cutMidLine,
-                truncatedEnd: true
-            )
-            decodedText = utf8Result.text
-            finalEncoding = .utf8
-            trimmedTrailingBytes = utf8Result.trimmedTrailingBytes
-            hasIncompleteTrailingSequence = trimmedTrailingBytes > 0
-        } else if chosen.byte > 0 {
-            // Pure-ASCII prefix with nonzero tail: try strict UTF-8 without BOM stripping first so
-            // an interior U+FEFF is preserved (Q7-11), falling back to legacy detection if non-UTF-8.
-            if let utf8Result = try? DocumentTextDecoder.decodeUTF8SliceWithTrailingCount(
-                data,
-                truncatedStart: cutMidLine,
-                truncatedEnd: true
-            ) {
+            } else if resolvedKnownEncoding == .utf8 && chosen.byte > 0 {
+                // Confirmed nonzero UTF-8 tail slice: never strip an interior U+FEFF as a file BOM (Q7-11),
+                // and derive `hasIncompleteTrailingSequence` strictly from trailing bytes trimmed after start alignment (Q20-12, Q22-09).
+                let utf8Result = try DocumentTextDecoder.decodeUTF8SliceWithTrailingCount(
+                    data,
+                    truncatedStart: cutMidLine,
+                    truncatedEnd: true
+                )
                 decodedText = utf8Result.text
                 finalEncoding = .utf8
                 trimmedTrailingBytes = utf8Result.trimmedTrailingBytes
                 hasIncompleteTrailingSequence = trimmedTrailingBytes > 0
+            } else if chosen.byte > 0 {
+                // Pure-ASCII prefix with nonzero tail: try strict UTF-8 without BOM stripping first so
+                // an interior U+FEFF is preserved (Q7-11), falling back to legacy detection if non-UTF-8.
+                if let utf8Result = try? DocumentTextDecoder.decodeUTF8SliceWithTrailingCount(
+                    data,
+                    truncatedStart: cutMidLine,
+                    truncatedEnd: true
+                ) {
+                    decodedText = utf8Result.text
+                    finalEncoding = .utf8
+                    trimmedTrailingBytes = utf8Result.trimmedTrailingBytes
+                    hasIncompleteTrailingSequence = trimmedTrailingBytes > 0
+                } else {
+                    let decoded = try DocumentTextDecoder.decode(data, truncated: true)
+                    decodedText = decoded.text
+                    finalEncoding = decoded.encoding
+                    trimmedTrailingBytes = decoded.trimmedTrailingBytes
+                    hasIncompleteTrailingSequence = trimmedTrailingBytes > 0
+                }
             } else {
                 let decoded = try DocumentTextDecoder.decode(data, truncated: true)
                 decodedText = decoded.text
                 finalEncoding = decoded.encoding
                 trimmedTrailingBytes = decoded.trimmedTrailingBytes
-                hasIncompleteTrailingSequence = trimmedTrailingBytes > 0
+                hasIncompleteTrailingSequence = true
             }
-        } else {
-            let decoded = try DocumentTextDecoder.decode(data, truncated: true)
-            decodedText = decoded.text
-            finalEncoding = decoded.encoding
-            trimmedTrailingBytes = decoded.trimmedTrailingBytes
-            hasIncompleteTrailingSequence = true
-        }
 
-        return Snapshot(
-            content: decodedText,
-            isTruncated: false,
-            revision: revision,
-            startByte: chosen.byte,
-            startLine: prefixScanBounded ? 0 : chosen.line,
-            tailCheckpoint: tailStability.changedDuringRead ? nil : checkpoint,
-            bytesScanned: bytesReadForScan,
-            prefixScanBounded: prefixScanBounded,
-            encoding: finalEncoding,
-            hasIncompleteTrailingSequence: hasIncompleteTrailingSequence,
-            trimmedTrailingBytes: trimmedTrailingBytes,
-            changedDuringRead: tailStability.changedDuringRead,
-            tailTruncatedOrReplaced: tailStability.shrunkOrReplaced,
-            observedPostReadSize: tailStability.observedMaxSize > revision.size ? tailStability.observedMaxSize : nil
-        )
+            // Q27-04: If EOF promotion selected a blank-line boundary whose only trailing
+            // non-whitespace bytes were an incomplete multi-byte character that got trimmed
+            // away during decoding, fall back to the preceding valid complete-line boundary
+            // so visible Follow content is never replaced by an empty preview!
+            if decodeAttempt == 0 && cut > 0 && trimmedTrailingBytes > 0 && isAllASCIIWhitespace(decodedText) {
+                let fallbackWindow = try resolveChosenWindow(finderBeforeEOF.start)
+                if fallbackWindow.chosen.byte < chosen.byte {
+                    chosen = fallbackWindow.chosen
+                    cutMidLine = fallbackWindow.cutMidLine
+                    continue
+                }
+            }
+
+            return Snapshot(
+                content: decodedText,
+                isTruncated: false,
+                revision: revision,
+                startByte: chosen.byte,
+                startLine: prefixScanBounded ? 0 : chosen.line,
+                tailCheckpoint: tailStability.changedDuringRead ? nil : checkpoint,
+                bytesScanned: bytesReadForScan,
+                prefixScanBounded: prefixScanBounded,
+                encoding: finalEncoding,
+                hasIncompleteTrailingSequence: hasIncompleteTrailingSequence,
+                trimmedTrailingBytes: trimmedTrailingBytes,
+                changedDuringRead: tailStability.changedDuringRead,
+                tailTruncatedOrReplaced: tailStability.shrunkOrReplaced,
+                observedPostReadSize: tailStability.observedMaxSize > revision.size ? tailStability.observedMaxSize : nil
+            )
+        }
+        preconditionFailure("Tail decode loop must return within 2 attempts")
     }
 
     private static func readFixedWidthUTFTail(

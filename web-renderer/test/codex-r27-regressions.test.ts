@@ -462,4 +462,29 @@ describe('Round 27 Codex audit regressions (W27-01..W27-10)', () => {
         expect(css).toMatch(/\.diagram-action-error\s*>\s*\.error-feedback-controls\s*\{[^}]*position\s*:\s*static/i);
         expect(css).toMatch(/\.diagram-action-error\s*\{[^}]*display\s*:\s*flex/i);
     });
+
+    test('Q27-03: automatic Follow tail render refuses to replace DOM after setQuickLookFollow(false)', async () => {
+        const preview = document.getElementById('markdown-preview')!;
+        window.setQuickLookFollow(true);
+        await window.renderMarkdown('# Tail One\n\nVisible tail content.\n', {
+            context: 'quicklook',
+            followFile: true,
+            documentId: 'doc-q27-03',
+            documentGeneration: 'gen-q27-03-1',
+        });
+        expect(preview.textContent).toContain('Visible tail content.');
+
+        // Stop Following before submitting an automatic tail update -> returns followInactive without changing DOM!
+        window.setQuickLookFollow(false);
+        const result = await window.renderMarkdown('# Tail Two Unwanted\n\nShould not appear.\n', {
+            context: 'quicklook',
+            followFile: true,
+            followAutomaticUpdate: true,
+            documentId: 'doc-q27-03',
+            documentGeneration: 'gen-q27-03-2',
+        });
+        expect(result).toEqual({ followInactive: true });
+        expect(preview.textContent).toContain('Visible tail content.');
+        expect(preview.textContent).not.toContain('Tail Two Unwanted');
+    });
 });

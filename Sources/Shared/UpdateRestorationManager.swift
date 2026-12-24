@@ -74,6 +74,7 @@ public class UpdateRestorationManager {
         store.removeObject(forKey: lastOpenedFileKey)
         store.synchronize()
         lock.unlock()
+        detachAvailabilityProbeWaiters(matchingPath: nil)
     }
 
     /// Clears the persisted last-opened file ONLY if it still matches `expectedPath`,
@@ -89,6 +90,7 @@ public class UpdateRestorationManager {
         store.removeObject(forKey: lastOpenedFileKey)
         store.synchronize()
         lock.unlock()
+        detachAvailabilityProbeWaiters(matchingPath: expectedPath)
     }
 
     private func clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath expectedPath: String) {
@@ -157,6 +159,41 @@ public class UpdateRestorationManager {
     var availabilityProbeForTesting: ((URL) -> AvailabilityProbeResult)?
     var availabilityProbeTimeoutForTesting: TimeInterval?
     var restorationFailurePresenterForTesting: ((ErrorIncident, URL) -> Void)?
+    /// Bounded physical probe concurrency cap for post-update availability checks (Q27-09).
+    var maxPhysicalAvailabilityProbesForTesting: Int?
+    private let defaultMaxPhysicalAvailabilityProbes = 4
+
+    private final class ActivePhysicalAvailabilityProbe {
+        let path: String
+        var waiterToken: UInt64?
+        var waiterDeadline: DispatchWorkItem?
+        var waiterHandler: ((AvailabilityProbeResult) -> Void)?
+
+        init(path: String) {
+            self.path = path
+        }
+    }
+
+    private let probeStateLock = NSLock()
+    private var activePhysicalAvailabilityProbes: [ActivePhysicalAvailabilityProbe] = []
+    private var availabilityWaiterCounter: UInt64 = 0
+
+    var activePhysicalAvailabilityProbeCountForTesting: Int {
+        probeStateLock.lock()
+        defer { probeStateLock.unlock() }
+        return activePhysicalAvailabilityProbes.count
+    }
+
+    private func detachAvailabilityProbeWaiters(matchingPath path: String?) {
+        probeStateLock.lock()
+        for probe in activePhysicalAvailabilityProbes where path == nil || probe.path == path {
+            probe.waiterDeadline?.cancel()
+            probe.waiterDeadline = nil
+            probe.waiterToken = nil
+            probe.waiterHandler = nil
+        }
+        probeStateLock.unlock()
+    }
 
     private static let probeIOQueue = DispatchQueue(
         label: "com.xykong.Markdown.UpdateRestoration.Probe",
@@ -325,15 +362,85 @@ public class UpdateRestorationManager {
             }
         }
 
-        // Bound the pre-open metadata probe on a concurrent queue so a disconnected/stalled drive
-        // never hangs restoration indefinitely or blocks unrelated restoration attempts (Q22-49).
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+        // Coalesce physical availability probes per path and enforce a bounded global cap so
+        // repeated retries against a stalled volume attach to the still-running physical call
+        // instead of spawning extra blocked threads; release capacity ONLY when the call returns (Q27-09).
+        let maxCap = max(1, maxPhysicalAvailabilityProbesForTesting ?? defaultMaxPhysicalAvailabilityProbes)
+        var shouldStartPhysicalProbe = false
+        var activeProbe: ActivePhysicalAvailabilityProbe?
+        var waiterToken: UInt64 = 0
+        var rejectedByCap = false
+
+        probeStateLock.lock()
+        if let existing = activePhysicalAvailabilityProbes.first(where: { $0.path == path }) {
+            // Re-attach the new retry waiter to the existing physical probe (cancelling any stale waiter).
+            existing.waiterDeadline?.cancel()
+            availabilityWaiterCounter &+= 1
+            waiterToken = availabilityWaiterCounter
+            existing.waiterToken = waiterToken
+            existing.waiterHandler = settleOnce
+            activeProbe = existing
+        } else if activePhysicalAvailabilityProbes.count >= maxCap {
+            rejectedByCap = true
+        } else {
+            let created = ActivePhysicalAvailabilityProbe(path: path)
+            availabilityWaiterCounter &+= 1
+            waiterToken = availabilityWaiterCounter
+            created.waiterToken = waiterToken
+            created.waiterHandler = settleOnce
+            activePhysicalAvailabilityProbes.append(created)
+            activeProbe = created
+            shouldStartPhysicalProbe = true
+        }
+        probeStateLock.unlock()
+
+        if rejectedByCap {
             let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT), userInfo: [NSURLErrorKey: fileURL])
             settleOnce(.failed(timeoutErr))
+            return
         }
-        Self.probeIOQueue.async {
-            let result = probe(fileURL)
-            settleOnce(result)
+
+        guard let boundProbe = activeProbe else { return }
+        let capturedWaiterToken = waiterToken
+        let timeoutWork = DispatchWorkItem { [weak self, weak boundProbe] in
+            guard let self, let boundProbe else { return }
+            self.probeStateLock.lock()
+            let handler: ((AvailabilityProbeResult) -> Void)?
+            if boundProbe.waiterToken == capturedWaiterToken {
+                handler = boundProbe.waiterHandler
+                boundProbe.waiterToken = nil
+                boundProbe.waiterDeadline = nil
+                boundProbe.waiterHandler = nil
+            } else {
+                handler = nil
+            }
+            self.probeStateLock.unlock()
+            if let handler {
+                let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT), userInfo: [NSURLErrorKey: fileURL])
+                handler(.failed(timeoutErr))
+            }
+        }
+        probeStateLock.lock()
+        if boundProbe.waiterToken == capturedWaiterToken {
+            boundProbe.waiterDeadline = timeoutWork
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout, execute: timeoutWork)
+        }
+        probeStateLock.unlock()
+
+        if shouldStartPhysicalProbe {
+            Self.probeIOQueue.async { [weak self, weak boundProbe] in
+                let result = probe(fileURL)
+                guard let self, let boundProbe else { return }
+                self.probeStateLock.lock()
+                boundProbe.waiterDeadline?.cancel()
+                boundProbe.waiterDeadline = nil
+                let handler = boundProbe.waiterHandler
+                boundProbe.waiterToken = nil
+                boundProbe.waiterHandler = nil
+                self.activePhysicalAvailabilityProbes.removeAll { $0 === boundProbe }
+                self.probeStateLock.unlock()
+                handler?(result)
+            }
         }
     }
 

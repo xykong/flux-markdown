@@ -3427,8 +3427,17 @@ async function renderMarkdownImpl(
             const safe = await waitForSafeCommit(outputDiv, isCurrent, deferredEntry?.abortWait.signal);
             if (!safe || !isCurrent()) return;
         }
-        // Recheck Follow pause right before DOM replacement so an in-flight automatic tail
-        // update never replaces a preview the user paused by scrolling upward (Q24-03, W25-03, W25-13).
+        // Recheck Follow active session and pause state right before DOM replacement so stopping
+        // Follow or pausing by scrolling upward during async preparation never replaces the
+        // visible preview with an unwanted automatic tail update (Q24-03, W25-03, W25-13, Q27-03).
+        if (options.followAutomaticUpdate && (desiredQuickLookFollow === false || (followFile != null && !followFile.status().active))) {
+            if (deferredEntry) {
+                deferredEntry.cancelled = true;
+                if (activePendingDeferredRender === deferredEntry) activePendingDeferredRender = null;
+            }
+            restorePublishedSurface(previousSurface, targetFeedbackGen, { restoreReading: true });
+            return { followInactive: true };
+        }
         if (options.followAutomaticUpdate && followFile?.status().paused) {
             if (deferredEntry) {
                 deferredEntry.cancelled = true;
@@ -3948,8 +3957,11 @@ async function renderMarkdownImpl(
 }
 
 window.renderMarkdown = (text, options = {}) => {
-    // Reject automatic Follow tail renders immediately when the user already paused Follow,
-    // preserving the displayed window and lighting up the waiting-lines cue (Q24-03).
+    // Reject automatic Follow tail renders immediately when Follow was already stopped or
+    // paused, preserving the displayed window without replacing DOM (Q24-03, Q27-03).
+    if (options.followAutomaticUpdate && (desiredQuickLookFollow === false || (followFile != null && !followFile.status().active))) {
+        return Promise.resolve({ followInactive: true });
+    }
     if (options.followAutomaticUpdate && followFile?.status().paused) {
         readingStatus?.waiting(true);
         return Promise.resolve({ pausedWhileWaiting: true });

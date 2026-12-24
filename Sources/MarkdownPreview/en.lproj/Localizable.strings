@@ -381,3 +381,7 @@
 "GitHub prefill is shortened for URL limits. Use Copy Report to include the full text." = "GitHub prefill is shortened for URL limits. Use Copy Report to include the full text.";
 "Could not copy the report. Select the text below to copy it." = "Could not copy the report. Select the text below to copy it.";
 "The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report." = "The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.";
+"Replace existing file?" = "Replace existing file?";
+"“%@” already exists at this location. Replace it with this export?" = "“%@” already exists at this location. Replace it with this export?";
+"Replace" = "Replace";
+"The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue.";

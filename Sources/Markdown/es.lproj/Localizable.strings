@@ -849,3 +849,7 @@
 "Could not save recovery metadata for failed reports. Keep this window open and save a copy." = "No se pudieron guardar los metadatos de recuperación de los informes fallidos. Mantén esta ventana abierta y guarda una copia.";
 "Reproduction materials changed on disk after export. The draft and newer files were kept for review." = "Los materiales de reproducción cambiaron en el disco después de la exportación. Se conservaron el borrador y los archivos más recientes para su revisión.";
 "Retry Loading Saved Reports" = "Reintentar cargar informes guardados";
+"Replace existing file?" = "¿Reemplazar el archivo existente?";
+"“%@” already exists at this location. Replace it with this export?" = "«%@» ya existe en esta ubicación. ¿Deseas reemplazarlo con esta exportación?";
+"Replace" = "Reemplazar";
+"The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "Las notas del informe o los metadatos del archivo adjunto superan el límite local de metadatos. Acorta las notas o desmarca el archivo adjunto para continuar.";
