@@ -336,6 +336,123 @@ done
 
 PENDING_MANUAL_FILE="$TAP_DIR/.flux-cask-pending-v${VERSION}.json"
 
+# B29-05 & B29-06: Shared tap Git index-sync reconciliation helper backed by scripts/git_index_sync.py
+# (checked full-buffer write loop + atomic index.lock + live index verification before marker removal).
+reconcile_tap_index_sync_journal() {
+    python3 - "$TAP_DIR" "$SCRIPT_DIR" <<'PY_RECONCILE_HB_SYNC'
+import json, os, subprocess, sys
+from pathlib import Path
+
+tap_dir = Path(sys.argv[1])
+script_dir = Path(sys.argv[2]).resolve()
+sys.path.insert(0, str(script_dir))
+from git_index_sync import (
+    resolve_git_dir,
+    sync_git_index_entries_atomically,
+    verify_live_index_reconciled,
+)
+
+def git_out(*args: str) -> str:
+    return subprocess.check_output(["git", "-C", str(tap_dir), *args], text=True)
+
+git_dir = resolve_git_dir(tap_dir)
+sync_marker = git_dir / "flux-hb-index-sync.json"
+if not sync_marker.is_file() or sync_marker.is_symlink():
+    raise SystemExit(0)
+try:
+    rec = json.loads(sync_marker.read_text(encoding="utf-8"))
+except (json.JSONDecodeError, ValueError, TypeError, OSError) as exc:
+    sys.exit(f"❌ Unreadable Homebrew Git index sync journal {sync_marker}: {exc}")
+if not isinstance(rec, dict):
+    sys.exit(f"❌ Malformed Homebrew Git index sync journal {sync_marker}.")
+
+cur_head_oid = git_out("rev-parse", "--verify", "HEAD").strip()
+if rec.get("old_head") == cur_head_oid:
+    sync_marker.unlink(missing_ok=True)
+    raise SystemExit(0)
+if rec.get("new_commit") == cur_head_oid and isinstance(rec.get("entries"), dict):
+    entries = rec["entries"]
+    head_ok = True
+    for rel_k, spec_v in entries.items():
+        t_lines = [l for l in git_out("ls-tree", "HEAD", "--", rel_k).splitlines() if l.strip()]
+        if len(t_lines) != 1:
+            head_ok = False
+            break
+        hm = t_lines[0].split("\t", 1)[0].split()
+        if len(hm) < 3 or hm[0] != spec_v.get("new_mode") or hm[2] != spec_v.get("new_oid"):
+            head_ok = False
+            break
+    if not head_ok:
+        sys.exit(
+            f"❌ Homebrew Git index sync journal {sync_marker} disagrees with HEAD {cur_head_oid[:12]}; "
+            "resolve manually before continuing."
+        )
+    lock_to = float(os.environ.get("FLUX_GIT_INDEX_LOCK_TIMEOUT", "5.0"))
+    sync_ok, _ = sync_git_index_entries_atomically(
+        tap_dir, entries, lock_timeout=lock_to, marker_hint=sync_marker
+    )
+    if not sync_ok:
+        sys.exit(
+            f"❌ Timed out waiting for Git index lock while reconciling {sync_marker}; "
+            "preserving pending handoff and sync journal for retry."
+        )
+    reconciled, stale = verify_live_index_reconciled(tap_dir, entries)
+    if not reconciled:
+        sys.exit(
+            f"❌ Live Homebrew tap Git index still holds stale pre-commit entry for {stale!r}; "
+            f"retaining {sync_marker}."
+        )
+    sync_marker.unlink(missing_ok=True)
+    sys.stderr.write("ℹ️  Reconciled interrupted Homebrew tap Git index update.\n")
+PY_RECONCILE_HB_SYNC
+}
+
+# B29-09: Conditionally retire $PENDING_MANUAL_FILE ONLY when its live (dev:ino, sha256) still
+# matches the exact handoff snapshot processed under the tap lock!
+remove_pending_manual_if_unchanged() {
+    local expected_dev_ino="${PENDING_MANUAL_DEV_INO:-}"
+    local expected_sha="${PENDING_MANUAL_SHA256:-}"
+    [ -n "$expected_dev_ino" ] && [ -n "$expected_sha" ] || return 0
+    python3 - "$PENDING_MANUAL_FILE" "$expected_dev_ino" "$expected_sha" <<'PY_RM_PENDING_COND'
+import ctypes, hashlib, os, sys, tempfile
+from pathlib import Path
+
+p = Path(sys.argv[1])
+exp_id, exp_sha = sys.argv[2], sys.argv[3]
+if not os.path.lexists(p) or p.is_symlink() or not p.is_file():
+    raise SystemExit(0)
+
+_libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+_libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+_libc.renameatx_np.restype = ctypes.c_int
+def _excl(src: str, dst: str) -> bool:
+    return _libc.renameatx_np(-2, os.fsencode(src), -2, os.fsencode(dst), 0x00000004) == 0
+
+qdir = Path(tempfile.mkdtemp(prefix=".flux-pending-rm.", dir=str(p.parent)))
+qfile = qdir / p.name
+try:
+    if not _excl(str(p), str(qfile)):
+        raise SystemExit(0)
+    st = os.lstat(qfile)
+    got_id = f"{st.st_dev}:{st.st_ino}"
+    got_sha = hashlib.sha256(qfile.read_bytes()).hexdigest()
+    if got_id == exp_id and got_sha == exp_sha:
+        qfile.unlink(missing_ok=True)
+    else:
+        if not _excl(str(qfile), str(p)):
+            sys.stderr.write(
+                f"⚠️  Pending handoff {p} changed concurrently; preserved replacement at {qfile}.\n"
+            )
+            qdir = None
+finally:
+    if qdir is not None:
+        try:
+            qdir.rmdir()
+        except OSError:
+            pass
+PY_RM_PENDING_COND
+}
+
 # B22-37: Guarded manual continuation path (`--resume-manual`) that rechecks the exact working tree,
 # expected base commit, committed blobs, outgoing commits, and remote origin/master readback!
 if [ "$RESUME_MANUAL" -eq 1 ]; then
@@ -344,12 +461,16 @@ if [ "$RESUME_MANUAL" -eq 1 ]; then
         exit 1
     fi
     PENDING_EXPORTS=$(python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$CASK_REL" "$OFFICIAL_REL" "$EXPECTED_TAP_REPO_LOWER" "$MANIFEST_RECORD_SHA256" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" <<'PY_READ_PENDING'
-import json, re, shlex, sys
+import hashlib, json, os, re, shlex, sys
 from pathlib import Path
 p, expected_ver, cask_rel, off_rel, expected_tap_repo_lower, current_mf_sha, allow_local_raw = sys.argv[1:8]
 p = Path(p)
 try:
-    data = json.loads(p.read_text(encoding="utf-8"))
+    p_st = os.lstat(p)
+    p_raw_bytes = p.read_bytes()
+    p_dev_ino = f"{p_st.st_dev}:{p_st.st_ino}"
+    p_sha256 = hashlib.sha256(p_raw_bytes).hexdigest()
+    data = json.loads(p_raw_bytes.decode("utf-8"))
 except Exception as exc:
     sys.exit(f"❌ Corrupt pending manual handoff record {p}: {exc}")
 if not isinstance(data, dict) or data.get("schema_version") not in (1, 2):
@@ -426,6 +547,8 @@ print(f"HANDOFF_TAP_MODE={shlex.quote(handoff_tap_mode or '')}")
 print(f"HANDOFF_OFF_MODE={shlex.quote(handoff_off_mode or '')}")
 print(f"COMMIT_MSG={shlex.quote(commit_msg)}")
 print(f"RECORDED_TAP_HAS_ORIGIN={'1' if has_origin else '0'}")
+print(f"PENDING_MANUAL_DEV_INO={shlex.quote(p_dev_ino)}")
+print(f"PENDING_MANUAL_SHA256={shlex.quote(p_sha256)}")
 print("CHANGED_FILES=(" + " ".join(shlex.quote(x) for x in changed) + ")")
 PY_READ_PENDING
     )
@@ -523,6 +646,24 @@ PY_WRITE_HB_REC
             echo "ℹ️  Non-canonical or local-origin tap ($EXPECTED_TAP_REPO_LOWER, local=${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}) verified; wrote test receipt $receipt_file and left formal publication checkpoint unchanged." >&2
             return 0
         fi
+        # B29-09: Release the tap lock BEFORE invoking publish-release.sh --finalize-homebrew
+        # (which acquires the producing checkout lock) so publisher + manual recovery NEVER form
+        # an AB-BA lock cycle! The verified receipt is already durably written under the tap lock,
+        # and $PENDING_MANUAL_FILE removal remains conditional on its exact captured identity.
+        release_tap_lock
+        if [ -n "${FLUX_TEST_HB_BEFORE_FINALIZE_READY_FILE:-}" ]; then
+            printf 'released\n' > "$FLUX_TEST_HB_BEFORE_FINALIZE_READY_FILE"
+        fi
+        if [ -n "${FLUX_TEST_HB_BEFORE_FINALIZE_RELEASE_FILE:-}" ]; then
+            python3 - "$FLUX_TEST_HB_BEFORE_FINALIZE_RELEASE_FILE" <<'PY_WAIT_FIN_REL'
+import sys, time
+from pathlib import Path
+p = Path(sys.argv[1])
+dl = time.monotonic() + 10.0
+while time.monotonic() < dl and not p.exists():
+    time.sleep(0.02)
+PY_WAIT_FIN_REL
+        fi
         if [ -f "$ARTIFACTS_DIR/publication-checkpoint-v${VERSION}.json" ] && [ -x "$SCRIPT_DIR/publish-release.sh" ]; then
             if ! HOMEBREW_TAP_DIR="$TAP_DIR" "$SCRIPT_DIR/publish-release.sh" --finalize-homebrew "$VERSION"; then
                 echo "⚠️  Homebrew remote verification succeeded, but finalizing publication checkpoint failed. Run:" >&2
@@ -554,6 +695,11 @@ PY_BASE_MODES
     )
     eval "$PINNED_BASE_MODES"
 
+    # B29-05: Reconcile any pending local Git index-sync journal BEFORE checking the
+    # remote-already-matches shortcut so a timed-out prior index update is ALWAYS repaired and
+    # verified before reporting a finished handoff or deleting $PENDING_MANUAL_FILE!
+    reconcile_tap_index_sync_journal
+
     CUR_HEAD_OID=$(git rev-parse --verify HEAD)
     if [ "$TAP_HAS_ORIGIN" -eq 1 ]; then
         git fetch origin master
@@ -577,7 +723,7 @@ PY_BASE_MODES
                 exit 4
             fi
             record_verified_homebrew_and_finalize_publisher "$REMOTE_MASTER_PRE"
-            rm -f "$PENDING_MANUAL_FILE" || true
+            remove_pending_manual_if_unchanged
             echo "✅ Remote origin/master (${REMOTE_MASTER_PRE}) already matches both rendered v$VERSION cask digests; reconciled without redundant commit or push."
             exit 0
         fi
@@ -607,19 +753,23 @@ PY_EXTRA_DIRTY
     # commits + exact pre-commit stage-0 entries BEFORE moving HEAD, commit via isolated index,
     # advance HEAD via update-ref CAS, and synchronize the real index atomically under ONE exclusive
     # `index.lock` (never overwriting concurrent index edits!).
-    COMMITTED_TAP_OID=$(python3 - "$TAP_DIR" "$EXPECTED_BASE_OID" "$CUR_HEAD_OID" "$COMMIT_MSG" "$CASK_REL" "$RENDERED_TAP_SHA256" "$EXPECTED_TAP_TREE_MODE" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" "$EXPECTED_OFF_TREE_MODE" <<'PY_CHECK_AND_COMMIT_TAP'
-import errno, hashlib, json, os, shutil, stat, subprocess, sys, tempfile, time
+    COMMITTED_TAP_OID=$(python3 - "$TAP_DIR" "$EXPECTED_BASE_OID" "$CUR_HEAD_OID" "$COMMIT_MSG" "$CASK_REL" "$RENDERED_TAP_SHA256" "$EXPECTED_TAP_TREE_MODE" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" "$EXPECTED_OFF_TREE_MODE" "$SCRIPT_DIR" <<'PY_CHECK_AND_COMMIT_TAP'
+import hashlib, json, os, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
-tap_dir, exp_base_oid, cur_head_oid, commit_msg, c_rel, c_sha, c_mode, o_rel, o_sha, o_mode = sys.argv[1:11]
+tap_dir, exp_base_oid, cur_head_oid, commit_msg, c_rel, c_sha, c_mode, o_rel, o_sha, o_mode, script_dir_s = sys.argv[1:12]
 targets = [(c_rel, c_sha, c_mode), (o_rel, o_sha, o_mode)]
+sys.path.insert(0, str(Path(script_dir_s).resolve()))
+from git_index_sync import (
+    resolve_git_dir,
+    sync_git_index_entries_atomically,
+    verify_live_index_reconciled,
+)
 
 def git_out(*args: str, env=None) -> str:
     return subprocess.check_output(["git", "-C", tap_dir, *args], text=True, env=env)
 
-git_dir = Path(git_out("rev-parse", "--git-dir").strip())
-if not git_dir.is_absolute():
-    git_dir = (Path(tap_dir) / git_dir).resolve()
+git_dir = resolve_git_dir(tap_dir)
 sync_marker = git_dir / "flux-hb-index-sync.json"
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
@@ -636,148 +786,6 @@ def _atomic_write_json(path: Path, payload: dict) -> None:
         except OSError:
             pass
         raise
-
-def _sync_real_index_atomically(entries_map: dict, *, allow_test_partial: bool = False) -> tuple[bool, list[str]]:
-    """B28-22 & B28-23: Acquire Git's real `index.lock` exclusively (O_CREAT|O_EXCL), copy the live
-    index into a private scratch index, inspect EVERY recorded target entry under that single lock,
-    update ONLY entries whose live stage-0 `(mode, oid)` still equals the exact recorded pre-commit
-    entry (leaving any concurrent user staged blob untouched!), write back via `index.lock` + atomic
-    `os.replace`, and report any skipped competing entries without losing unrelated staged files."""
-    if not entries_map:
-        return True, []
-    index_path = git_dir / "index"
-    lock_path = git_dir / "index.lock"
-    lock_fd = None
-    deadline = time.monotonic() + 5.0
-    while True:
-        try:
-            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                sys.stderr.write(f"⚠️  Timed out waiting for Git index lock {lock_path}; retaining sync journal {sync_marker}.\n")
-                return False, []
-            time.sleep(0.05)
-
-    scratch_idx = None
-    updated_any = False
-    incomplete_rels: list[str] = []
-    synced_rels: list[str] = []
-    lock_replaced = False
-    try:
-        sfd, scratch_idx = tempfile.mkstemp(prefix="flux-hb-sync-", dir=str(git_dir))
-        os.close(sfd)
-        if index_path.is_file():
-            shutil.copy2(index_path, scratch_idx)
-        else:
-            os.unlink(scratch_idx)
-        sync_env = os.environ.copy()
-        sync_env["GIT_INDEX_FILE"] = scratch_idx
-        ordered_rels = sorted(entries_map.keys())
-        for idx_pos, rel in enumerate(ordered_rels):
-            spec = entries_map[rel]
-            orig_m, orig_o = spec["orig_idx_mode"], spec["orig_idx_oid"]
-            new_m, new_o = spec["new_mode"], spec["new_oid"]
-            stage_lines = [l for l in git_out("ls-files", "--stage", "--", rel, env=sync_env).splitlines() if l.strip()]
-            if len(stage_lines) != 1:
-                incomplete_rels.append(rel)
-                continue
-            pm = stage_lines[0].split("\t", 1)[0].split()
-            if len(pm) < 3 or pm[2] != "0":
-                incomplete_rels.append(rel)
-                continue
-            cur_m, cur_o = pm[0], pm[1]
-            if cur_m == new_m and cur_o == new_o:
-                synced_rels.append(rel)
-                continue
-            if cur_m == orig_m and cur_o == orig_o:
-                subprocess.run(
-                    ["git", "-C", tap_dir, "update-index", "--cacheinfo", f"{new_m},{new_o},{rel}"],
-                    env=sync_env, check=True,
-                )
-                updated_any = True
-                synced_rels.append(rel)
-                if allow_test_partial and idx_pos == 0 and len(ordered_rels) > 1 and os.environ.get("FLUX_TEST_HB_STOP_BETWEEN_INDEX_ENTRIES") == "1":
-                    # Write partial index cleanly under lock, keep sync_marker intact, and exit!
-                    new_bytes = Path(scratch_idx).read_bytes()
-                    os.lseek(lock_fd, 0, os.SEEK_SET)
-                    os.ftruncate(lock_fd, 0)
-                    os.write(lock_fd, new_bytes)
-                    os.fsync(lock_fd)
-                    os.close(lock_fd)
-                    lock_fd = None
-                    os.replace(lock_path, index_path)
-                    lock_replaced = True
-                    os._exit(97)
-            else:
-                # Concurrent index-only edit occurred BEFORE we acquired index.lock; keep it intact!
-                incomplete_rels.append(rel)
-        if updated_any:
-            subprocess.run(
-                ["git", "-C", tap_dir, "update-index", "-q", "--refresh"],
-                env=sync_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            )
-            new_bytes = Path(scratch_idx).read_bytes()
-            os.lseek(lock_fd, 0, os.SEEK_SET)
-            os.ftruncate(lock_fd, 0)
-            os.write(lock_fd, new_bytes)
-            os.fsync(lock_fd)
-            os.close(lock_fd)
-            lock_fd = None
-            os.replace(lock_path, index_path)
-            lock_replaced = True
-        else:
-            os.close(lock_fd)
-            lock_fd = None
-            os.unlink(lock_path)
-            lock_replaced = True
-    finally:
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
-        if not lock_replaced:
-            try:
-                os.unlink(lock_path)
-            except OSError:
-                pass
-        if scratch_idx is not None:
-            try:
-                os.unlink(scratch_idx)
-            except OSError:
-                pass
-    if incomplete_rels:
-        sys.stderr.write(
-            f"⚠️  Preserved concurrent index edit(s) on {incomplete_rels!r} during Homebrew index synchronization.\n"
-        )
-    return True, incomplete_rels
-
-# B28-22: Reconcile any prior interrupted commit-index sync marker BEFORE verifying targets!
-if sync_marker.is_file() and not sync_marker.is_symlink():
-    try:
-        rec = json.loads(sync_marker.read_text(encoding="utf-8"))
-    except Exception:
-        rec = None
-    if isinstance(rec, dict):
-        if rec.get("new_commit") == cur_head_oid and isinstance(rec.get("entries"), dict):
-            # Verify HEAD tree actually matches recorded new blobs before repairing stale index!
-            head_ok = True
-            for rel_k, spec_v in rec["entries"].items():
-                t_lines = [l for l in git_out("ls-tree", "HEAD", "--", rel_k).splitlines() if l.strip()]
-                if len(t_lines) != 1:
-                    head_ok = False
-                    break
-                hm = t_lines[0].split("\t", 1)[0].split()
-                if len(hm) < 3 or hm[0] != spec_v.get("new_mode") or hm[2] != spec_v.get("new_oid"):
-                    head_ok = False
-                    break
-            if head_ok:
-                sync_ok, _ = _sync_real_index_atomically(rec["entries"])
-                if sync_ok:
-                    sync_marker.unlink(missing_ok=True)
-        elif rec.get("old_head") == cur_head_oid:
-            sync_marker.unlink(missing_ok=True)
 
 def verify_all_targets():
     captured = {}
@@ -895,9 +903,26 @@ if os.environ.get("FLUX_TEST_HB_BEFORE_INDEX_SYNC_RELEASE_FILE"):
     while time.monotonic() < _dl_is and not Path(os.environ["FLUX_TEST_HB_BEFORE_INDEX_SYNC_RELEASE_FILE"]).exists():
         time.sleep(0.02)
 
-sync_ok, _ = _sync_real_index_atomically(sync_entries, allow_test_partial=True)
-if sync_ok:
-    sync_marker.unlink(missing_ok=True)
+lock_to = float(os.environ.get("FLUX_GIT_INDEX_LOCK_TIMEOUT", "5.0"))
+sync_ok, _ = sync_git_index_entries_atomically(
+    tap_dir,
+    sync_entries,
+    lock_timeout=lock_to,
+    allow_test_partial=True,
+    marker_hint=sync_marker,
+)
+if not sync_ok:
+    sys.exit(
+        f"❌ Committed Homebrew tap update at {new_commit[:12]}, but timed out waiting for Git index lock; "
+        f"retaining {sync_marker} and pending handoff before push."
+    )
+reconciled, stale = verify_live_index_reconciled(tap_dir, sync_entries)
+if not reconciled:
+    sys.exit(
+        f"❌ Live Homebrew tap Git index still holds stale pre-commit entry for {stale!r} after sync; "
+        f"retaining {sync_marker} and pending handoff before push."
+    )
+sync_marker.unlink(missing_ok=True)
 print(new_commit)
 PY_CHECK_AND_COMMIT_TAP
     )
@@ -949,7 +974,7 @@ PY_RESUME_OUTGOING
             exit 4
         fi
         record_verified_homebrew_and_finalize_publisher "$REMOTE_MASTER_NOW"
-        rm -f "$PENDING_MANUAL_FILE" || true
+        remove_pending_manual_if_unchanged
         echo "✅ Guarded manual Homebrew tap commit/push completed and verified on origin/master."
         exit 0
     else
@@ -959,6 +984,9 @@ PY_RESUME_OUTGOING
         exit 3
     fi
 fi
+
+# B29-05: Also reconcile any pending tap index-sync journal before a fresh update run.
+reconcile_tap_index_sync_journal
 
 echo "🍺 Updating Homebrew Cask for v$VERSION..."
 echo ""
@@ -1741,57 +1769,164 @@ PY_SAVE_PENDING
 
         if [[ $REPLY =~ ^[Yy]$ ]]; then
             verify_worktree_matches_rendered
-            # B23-23, B25-18, B26-18: Verify full stage-0 git index entry (mode, stage uniqueness, AND blob)
-            # AND live working-tree file mode for BOTH casks BEFORE `git add`!
-            PRE_COMMIT_HEAD_MODES=$(python3 - "$TAP_DIR" "$CASK_REL" "$RENDERED_TAP_SHA256" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" <<'PY_CHECK_INDEX_INT'
-import hashlib, os, shlex, stat, subprocess, sys
-tap_dir, c_rel, c_sha, o_rel, o_sha = sys.argv[1:6]
-modes = {}
-for key, rel, rendered_sha in (("TAP", c_rel, c_sha), ("OFF", o_rel, o_sha)):
-    tree_lines = [l for l in subprocess.check_output(["git", "-C", tap_dir, "ls-tree", "HEAD", "--", rel], text=True).splitlines() if l.strip()]
-    if len(tree_lines) != 1:
-        sys.exit(f"❌ Refusing commit: unexpected HEAD tree entry for {rel}: {tree_lines!r}")
-    head_mode = tree_lines[0].split("\t", 1)[0].split()[0]
-    full_p = os.path.join(tap_dir, rel)
-    wt_st = os.lstat(full_p)
-    if stat.S_ISLNK(wt_st.st_mode) or not stat.S_ISREG(wt_st.st_mode):
-        sys.exit(f"❌ Refusing commit: working-tree path {rel} is not a regular file.")
-    wt_mode = "100755" if (wt_st.st_mode & 0o111) else "100644"
-    if wt_mode != head_mode:
+            # B23-23, B25-18, B26-18 & B29-04: Commit verified rendered cask bytes via an isolated
+            # Git index and synchronize the real index atomically under Git's `index.lock` (matching
+            # --resume-manual) so a concurrent staged edit between preflight and commit is NEVER overwritten!
+            INT_COMMIT_EXPORTS=$(python3 - "$TAP_DIR" "$COMMIT_MSG" "$CASK_REL" "$RENDERED_TAP_SHA256" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" "$SCRIPT_DIR" <<'PY_COMMIT_INT'
+import hashlib, json, os, shlex, stat, subprocess, sys, tempfile, time
+from pathlib import Path
+
+tap_dir, commit_msg, c_rel, c_sha, o_rel, o_sha, script_dir_s = sys.argv[1:8]
+sys.path.insert(0, str(Path(script_dir_s).resolve()))
+from git_index_sync import (
+    resolve_git_dir,
+    sync_git_index_entries_atomically,
+    verify_live_index_reconciled,
+)
+
+def git_out(*args: str, env=None) -> str:
+    return subprocess.check_output(["git", "-C", tap_dir, *args], text=True, env=env)
+
+git_dir = resolve_git_dir(tap_dir)
+sync_marker = git_dir / "flux-hb-index-sync.json"
+
+def _atomic_write_json(path: Path, payload: dict) -> None:
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+targets = (("TAP", c_rel, c_sha), ("OFF", o_rel, o_sha))
+def verify_targets():
+    captured = {}
+    modes = {}
+    for key, rel, rendered_sha in targets:
+        tree_lines = [l for l in git_out("ls-tree", "HEAD", "--", rel).splitlines() if l.strip()]
+        if len(tree_lines) != 1:
+            sys.exit(f"❌ Refusing commit: unexpected HEAD tree entry for {rel}: {tree_lines!r}")
+        head_mode = tree_lines[0].split("\t", 1)[0].split()[0]
+        full_p = Path(tap_dir) / rel
+        wt_st = os.lstat(full_p)
+        if stat.S_ISLNK(wt_st.st_mode) or not stat.S_ISREG(wt_st.st_mode):
+            sys.exit(f"❌ Refusing commit: working-tree path {rel} is not a regular file.")
+        wt_mode = "100755" if (wt_st.st_mode & 0o111) else "100644"
+        if wt_mode != head_mode:
+            sys.exit(
+                f"❌ Refusing commit: working-tree file mode for {rel} ({wt_mode}) differs from "
+                f"HEAD mode ({head_mode}); refusing commit/push."
+            )
+        wt_bytes = full_p.read_bytes()
+        wt_sha = hashlib.sha256(wt_bytes).hexdigest()
+        if wt_sha != rendered_sha:
+            sys.exit(
+                f"❌ Refusing commit: working-tree bytes for {rel} changed ({wt_sha[:12]} != {rendered_sha[:12]})."
+            )
+        stage_lines = [l for l in git_out("ls-files", "--stage", "--", rel).splitlines() if l.strip()]
+        if len(stage_lines) != 1:
+            sys.exit(f"❌ Refusing commit: unmerged or unexpected git index state for {rel}: {stage_lines!r}")
+        idx_meta = stage_lines[0].split("\t", 1)[0].split()
+        if len(idx_meta) < 3 or idx_meta[2] != "0":
+            sys.exit(f"❌ Refusing commit: non-stage-0 git index entry for {rel}: {stage_lines[0]!r}")
+        idx_mode, idx_oid = idx_meta[0], idx_meta[1]
+        if idx_mode != head_mode:
+            sys.exit(
+                f"❌ Refusing commit: staged index mode for {rel} ({idx_mode}) differs from "
+                f"HEAD mode ({head_mode}); preserving index-only mode edit untouched."
+            )
+        head_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f"HEAD:{rel}"])
+        idx_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f":0:{rel}"])
+        head_sha = hashlib.sha256(head_bytes).hexdigest()
+        idx_sha = hashlib.sha256(idx_bytes).hexdigest()
+        if idx_sha != head_sha and idx_sha != rendered_sha:
+            sys.exit(
+                f"❌ Refusing commit: staged index blob for {rel} ({idx_sha[:12]}) differs from "
+                f"both HEAD ({head_sha[:12]}) and rendered bytes ({rendered_sha[:12]}); preserving staged edit untouched."
+            )
+        needs_commit = (wt_sha != head_sha) or (idx_sha != head_sha)
+        captured[rel] = (wt_bytes, head_mode, idx_mode, idx_oid, needs_commit)
+        modes[key] = head_mode
+    return captured, modes
+
+cur_head = git_out("rev-parse", "--verify", "HEAD").strip()
+cap, modes = verify_targets()
+to_commit = [rel for rel, info in cap.items() if info[4]]
+new_commit = cur_head
+if to_commit:
+    tfd, tmp_idx = tempfile.mkstemp(prefix="flux-hb-int-idx-", dir=str(git_dir))
+    os.close(tfd)
+    sync_entries = {}
+    try:
+        os.unlink(tmp_idx)
+        iso_env = os.environ.copy()
+        iso_env["GIT_INDEX_FILE"] = tmp_idx
+        subprocess.run(["git", "-C", tap_dir, "read-tree", cur_head], env=iso_env, check=True)
+        for rel in to_commit:
+            wt_bytes, head_mode, orig_m, orig_o, _ = cap[rel]
+            b_oid = subprocess.check_output(["git", "-C", tap_dir, "hash-object", "-w", "--stdin"], input=wt_bytes).decode("utf-8").strip()
+            sync_entries[rel] = {
+                "orig_idx_mode": orig_m,
+                "orig_idx_oid": orig_o,
+                "new_mode": head_mode,
+                "new_oid": b_oid,
+            }
+            subprocess.run(["git", "-C", tap_dir, "update-index", "--cacheinfo", f"{head_mode},{b_oid},{rel}"], env=iso_env, check=True)
+        tree_oid = subprocess.check_output(["git", "-C", tap_dir, "write-tree"], env=iso_env, text=True).strip()
+        new_commit = subprocess.check_output(
+            ["git", "-C", tap_dir, "commit-tree", tree_oid, "-p", cur_head, "-m", commit_msg],
+            env=iso_env, text=True,
+        ).strip()
+        recheck, _ = verify_targets()
+        for rel in to_commit:
+            if recheck[rel][2:4] != cap[rel][2:4]:
+                sys.exit(f"❌ Concurrent staged index edit detected on {rel} right before commit; leaving HEAD and index untouched.")
+        _atomic_write_json(sync_marker, {
+            "old_head": cur_head,
+            "new_commit": new_commit,
+            "entries": sync_entries,
+        })
+        subprocess.run(["git", "-C", tap_dir, "update-ref", "-m", f"commit: {commit_msg}", "HEAD", new_commit, cur_head], check=True)
+    finally:
+        try:
+            os.unlink(tmp_idx)
+        except OSError:
+            pass
+    if os.environ.get("FLUX_TEST_HB_BEFORE_INDEX_SYNC_READY_FILE"):
+        Path(os.environ["FLUX_TEST_HB_BEFORE_INDEX_SYNC_READY_FILE"]).write_text("ready\n", encoding="utf-8")
+    if os.environ.get("FLUX_TEST_HB_BEFORE_INDEX_SYNC_RELEASE_FILE"):
+        _dl_is = time.monotonic() + 10.0
+        while time.monotonic() < _dl_is and not Path(os.environ["FLUX_TEST_HB_BEFORE_INDEX_SYNC_RELEASE_FILE"]).exists():
+            time.sleep(0.02)
+    lock_to = float(os.environ.get("FLUX_GIT_INDEX_LOCK_TIMEOUT", "5.0"))
+    sync_ok, _ = sync_git_index_entries_atomically(
+        tap_dir, sync_entries, lock_timeout=lock_to, marker_hint=sync_marker
+    )
+    if not sync_ok:
         sys.exit(
-            f"❌ Refusing commit: working-tree file mode for {rel} ({wt_mode}) differs from "
-            f"HEAD mode ({head_mode}); refusing commit/push."
+            f"❌ Committed Homebrew tap update at {new_commit[:12]}, but timed out waiting for Git index lock; "
+            f"retaining {sync_marker}."
         )
-    stage_lines = [l for l in subprocess.check_output(["git", "-C", tap_dir, "ls-files", "--stage", "--", rel], text=True).splitlines() if l.strip()]
-    if len(stage_lines) != 1:
-        sys.exit(f"❌ Refusing commit: unmerged or unexpected git index state for {rel}: {stage_lines!r}")
-    idx_meta = stage_lines[0].split("\t", 1)[0].split()
-    if len(idx_meta) < 3 or idx_meta[2] != "0":
-        sys.exit(f"❌ Refusing commit: non-stage-0 git index entry for {rel}: {stage_lines[0]!r}")
-    idx_mode = idx_meta[0]
-    if idx_mode != head_mode:
+    reconciled, stale = verify_live_index_reconciled(tap_dir, sync_entries)
+    if not reconciled:
         sys.exit(
-            f"❌ Refusing commit: staged index mode for {rel} ({idx_mode}) differs from "
-            f"HEAD mode ({head_mode}); preserving index-only mode edit untouched."
+            f"❌ Live Homebrew tap Git index still holds stale pre-commit entry for {stale!r}; "
+            f"retaining {sync_marker}."
         )
-    head_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f"HEAD:{rel}"])
-    idx_bytes = subprocess.check_output(["git", "-C", tap_dir, "show", f":0:{rel}"])
-    head_sha = hashlib.sha256(head_bytes).hexdigest()
-    idx_sha = hashlib.sha256(idx_bytes).hexdigest()
-    if idx_sha != head_sha and idx_sha != rendered_sha:
-        sys.exit(
-            f"❌ Refusing commit: staged index blob for {rel} ({idx_sha[:12]}) differs from "
-            f"both HEAD ({head_sha[:12]}) and rendered bytes ({rendered_sha[:12]}); preserving staged edit untouched."
-        )
-    modes[key] = head_mode
+    sync_marker.unlink(missing_ok=True)
 print(f"EXPECTED_TAP_TREE_MODE={shlex.quote(modes['TAP'])}")
 print(f"EXPECTED_OFF_TREE_MODE={shlex.quote(modes['OFF'])}")
-PY_CHECK_INDEX_INT
+print(f"COMMITTED_TAP_OID={shlex.quote(new_commit)}")
+PY_COMMIT_INT
             )
-            eval "$PRE_COMMIT_HEAD_MODES"
-            git add -- "${CHANGED_FILES[@]}"
-            "${COMMIT_CMD[@]}"
-            COMMITTED_TAP_OID=$(git rev-parse --verify HEAD)
+            eval "$INT_COMMIT_EXPORTS"
             # B11-17 & B25-18: Verify exact committed Git blobs AND modes against rendered digests BEFORE pushing!
             COMMITTED_TAP_SHA=$(git show "${COMMITTED_TAP_OID}:$CASK_REL" | shasum -a 256 | awk '{print $1}')
             COMMITTED_OFF_SHA=$(git show "${COMMITTED_TAP_OID}:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')

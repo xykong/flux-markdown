@@ -76,8 +76,17 @@ _SYNTHETIC_ORIGIN = 'https://flux-bundle.local'
 _SYNTHETIC_BASE = _SYNTHETIC_ORIGIN + '/index.html'
 
 
+_URL_C0_AND_SPACE = ''.join(chr(c) for c in range(0x21))
+
+
+def _strip_url_c0_and_space(value: str) -> str:
+    """B29-16: Strip ONLY WHATWG URL-standard ASCII C0 controls and U+0020 SPACE (0x00..0x20),
+    never stripping significant Unicode characters such as U+00A0 (`&nbsp;`)."""
+    return (value or '').strip(_URL_C0_AND_SPACE)
+
+
 def _normalize_rel(ref: str, *, base_url: str = _SYNTHETIC_BASE) -> str:
-    raw = (ref or '').strip()
+    raw = _strip_url_c0_and_space(ref)
     if not raw:
         return ''
     # B22-51: Reject protocol-relative references (`//host/...`) and external/non-local schemes BEFORE resolution!
@@ -642,6 +651,13 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
 
 class EntryAssetParser(HTMLParser):
     _RESOURCE_ATTRS = frozenset({'type', 'src', 'href', 'rel', 'media', 'disabled', 'nomodule'})
+    # B29-17: Treat ALL HTML5 raw-text & escapable raw-text elements uniformly across Python 3.9–3.14+
+    # so tags inside `<textarea>...</textarea>`, `<title>...</title>`, `<iframe>...</iframe>`, etc.
+    # NEVER satisfy entry script or stylesheet closure on Apple Python 3.9.6!
+    _RAWTEXT_AND_RCDATA_ELEMENTS = frozenset(
+        {'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes'}
+    )
+    CDATA_CONTENT_ELEMENTS = tuple(sorted(_RAWTEXT_AND_RCDATA_ELEMENTS))
 
     def __init__(self):
         super().__init__()
@@ -649,24 +665,32 @@ class EntryAssetParser(HTMLParser):
         self.module_scripts = []
         self.stylesheets = []
         self.base_href = None
-        # B21-27, B22-51, B25-35: Track `<template>` and `<noscript>` as inert in a scripting-enabled
-        # WebKit context, keeping them open even on `<template/>` / `<noscript/>` parse errors!
+        # B21-27, B22-51, B25-35, B29-17: Track `<template>`/`<noscript>` as inert AND track
+        # raw-text/RCDATA elements explicitly even when written with a trailing `/` (`<textarea/>`)!
         self._inert_stack = []
+        self._rawtext_tag = None
 
     def handle_startendtag(self, tag, attrs):
         tag_l = tag.lower()
         self.handle_starttag(tag, attrs)
         # B25-35: In HTML5 outside foreign content, trailing `/` on non-void elements does NOT
         # close `<template/>`, `<noscript/>`, `<script/>`, `<textarea/>`, `<title/>`, etc.
-        if tag_l not in ('template', 'noscript', 'script', 'textarea', 'title', 'style', 'iframe', 'xmp', 'noembed', 'noframes'):
+        if tag_l not in ('template', 'noscript') and tag_l not in self._RAWTEXT_AND_RCDATA_ELEMENTS:
             self.handle_endtag(tag)
 
     def handle_starttag(self, tag, attrs):
         tag_l = tag.lower()
+        if self._rawtext_tag is not None:
+            return
         if tag_l in ('template', 'noscript'):
             self._inert_stack.append(tag_l)
             return
+        if tag_l in self._RAWTEXT_AND_RCDATA_ELEMENTS and tag_l != 'script':
+            self._rawtext_tag = tag_l
+            return
         if self._inert_stack:
+            if tag_l == 'script':
+                self._rawtext_tag = 'script'
             return
         # B25-35: Apply HTML5 first-attribute precedence (never last-wins!) AND reject duplicate
         # resource-relevant attributes on `<script>`, `<link>`, `<base>` so checker and browser
@@ -681,6 +705,8 @@ class EntryAssetParser(HTMLParser):
                     )
                 continue
             attr_map[kl] = v
+        if tag_l == 'script':
+            self._rawtext_tag = 'script'
         if tag_l == 'base' and 'href' in attr_map and attr_map['href'] is not None:
             if self.base_href is None:
                 self.base_href = attr_map['href']
@@ -718,6 +744,10 @@ class EntryAssetParser(HTMLParser):
 
     def handle_endtag(self, tag):
         tag_l = tag.lower()
+        if self._rawtext_tag is not None:
+            if tag_l == self._rawtext_tag:
+                self._rawtext_tag = None
+            return
         if tag_l in ('template', 'noscript') and self._inert_stack:
             # Pop matching inert tag (tolerate minor nesting mismatch safely)
             for idx in range(len(self._inert_stack) - 1, -1, -1):
@@ -775,7 +805,7 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
     parser.feed(index_html)
     effective_base = _SYNTHETIC_BASE
     if parser.base_href is not None:
-        raw_base = _strip_html_ascii_ws(parser.base_href)
+        raw_base = _strip_url_c0_and_space(parser.base_href)
         if raw_base.startswith('//') or urlsplit(raw_base).scheme:
             raise ValueError(f'Unexpected external or scheme-qualified <base href> in index.html: {raw_base!r}')
         resolved_base = urlsplit(urljoin(_SYNTHETIC_BASE, raw_base))

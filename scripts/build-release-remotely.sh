@@ -605,15 +605,17 @@ def _bundle_plist_sha_or_none(dir_path: Path) -> str | None:
 
 
 def _bundle_tree_inventory_sha_or_none(dir_path: Path) -> str | None:
-    """B28-09 & B28-10: Hash the complete relative-path, entry-type, mode, symlink-target, and
-    file-content inventory under `dir_path` (followlinks=False) so replacing or deleting an
-    executable/renderer/resource while keeping Info.plist and the root inode is always rejected."""
+    """B28-09, B28-10 & B29-11: Hash the complete relative-path, entry-type, mode, symlink-target,
+    and file-content inventory under `dir_path` (followlinks=False) with a raising `onerror` handler
+    so directory enumeration failures NEVER silently produce a truncated or empty-tree digest."""
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
     try:
         st = os.lstat(dir_path)
         if not os.path.isdir(dir_path) or os.path.islink(dir_path):
             return None
         h = hashlib.sha256()
-        for cur_dir, dirnames, filenames in os.walk(dir_path, topdown=True, followlinks=False):
+        for cur_dir, dirnames, filenames in os.walk(dir_path, topdown=True, followlinks=False, onerror=_raise_walk_error):
             dirnames.sort()
             filenames.sort()
             cur_p = Path(cur_dir)
@@ -738,11 +740,16 @@ def _recover_interrupted_promotions(
                 prev_loc = Path(prev_raw)
                 stale_parent = prev_loc.parent
 
-                # B26-08: Bind output_dir and displaced_prev strictly to build_root and rec_run_id!
+                # B26-08 & B29-03: Bind output_dir and displaced_prev strictly to build_root and rec_run_id!
                 if output_dir.parent.resolve() != build_root_real:
                     raise ValueError(f'output_dir {output_dir} escapes build root {build_root_real}')
                 if rec_run_id and output_dir.name != f'remote-release-{rec_run_id}':
                     raise ValueError(f'output_dir {output_dir.name!r} does not match run_id {rec_run_id!r}')
+                if pstate.get('phase') == 'post_swap_unverified':
+                    raise RuntimeError(
+                        f'unresolved post-swap verification failure for {output_dir}; '
+                        f'previous extraction preserved untouched at {prev_loc} (sidecar: {promo_state_path})'
+                    )
                 if prev_loc.name != 'prev' or stale_parent.parent.resolve() != build_root_real:
                     raise ValueError(f'displaced_prev {prev_loc} has unexpected path layout')
                 if rec_run_id and not stale_parent.name.startswith(f'.remote-release-{rec_run_id}-stale-'):
@@ -1291,6 +1298,8 @@ def _run_remote_build() -> None:
         stale_dir_id = ''
         prev_dev_ino = ''
         restored_prev = False
+        swapped_with_prev = False
+        preserve_extract_dir = False
         _deferred_sig = None
         _defer_signals = True
 
@@ -1341,11 +1350,19 @@ def _run_remote_build() -> None:
                     if output_dir.exists() or output_dir.is_symlink():
                         if _dir_identity_or_none(extract_dir) != verified_cand_dev_ino or _bundle_tree_inventory_sha_or_none(extract_dir) != verified_cand_tree_sha:
                             raise RuntimeError(f'verified candidate extraction {extract_dir} changed before promotion; preserving previous output')
+                        prev_dev_ino = _dir_identity_or_none(output_dir) or ''
                         if _atomic_swap_dirs(extract_dir, output_dir):
+                            # B29-03: Mark exchange immediately BEFORE reading either tree so any
+                            # post-swap I/O error or mismatch reverses safely or preserves the
+                            # displaced previous extraction untouched (excluded from finally cleanup)!
+                            swapped_with_prev = True
+                            if os.environ.get('FLUX_TEST_FAIL_POST_SWAP_CHECK') == '1':
+                                raise OSError('injected post-swap verification I/O error')
                             if _dir_identity_or_none(output_dir) != verified_cand_dev_ino or _bundle_tree_inventory_sha_or_none(output_dir) != verified_cand_tree_sha:
                                 raise RuntimeError(f'promoted output {output_dir} failed post-swap verification')
                             published_extract = True
-                            # Old output_dir now lives at extract_dir and is cleaned up in finally!
+                            swapped_with_prev = False
+                            # Old output_dir now lives at extract_dir and is retired only after verification!
                             shutil.rmtree(extract_dir, ignore_errors=True)
                         else:
                             stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
@@ -1452,6 +1469,47 @@ def _run_remote_build() -> None:
                         )
                         raise SystemExit(124)
                 except BaseException as prom_exc:
+                    if not published_extract and swapped_with_prev:
+                        # B29-03: Reverse the atomic exchange ONLY after verifying both identities;
+                        # if reversing fails or either identity diverged, preserve the displaced
+                        # previous tree at `extract_dir` (excluded from finally rmtree) and record
+                        # a recovery sidecar!
+                        cur_out_id = _dir_identity_or_none(output_dir)
+                        cur_ext_id = _dir_identity_or_none(extract_dir)
+                        if (
+                            prev_dev_ino
+                            and cur_ext_id == prev_dev_ino
+                            and cur_out_id == verified_cand_dev_ino
+                            and os.environ.get('FLUX_TEST_FAIL_REVERSE_SWAP') != '1'
+                            and _atomic_swap_dirs(extract_dir, output_dir)
+                            and _dir_identity_or_none(output_dir) == prev_dev_ino
+                            and _dir_identity_or_none(extract_dir) == verified_cand_dev_ino
+                        ):
+                            swapped_with_prev = False
+                            sys.stderr.write(
+                                f'⚠️  Post-swap verification failed for {output_dir}; reversed atomic exchange and restored previous extraction.\n'
+                            )
+                        else:
+                            preserve_extract_dir = True
+                            try:
+                                atomic_write_json(promo_state_path, {
+                                    'version': expected_version,
+                                    'run_id': run_id,
+                                    'phase': 'post_swap_unverified',
+                                    'output_dir': str(output_dir),
+                                    'displaced_prev': str(extract_dir),
+                                    'prev_dev_ino': prev_dev_ino,
+                                    'candidate_dir': str(output_dir),
+                                    'candidate_dev_ino': verified_cand_dev_ino,
+                                    'candidate_plist_sha256': verified_cand_plist_sha,
+                                    'candidate_tree_sha256': verified_cand_tree_sha,
+                                })
+                            except Exception as rec_exc:
+                                sys.stderr.write(f'⚠️  Could not persist post-swap recovery sidecar {promo_state_path}: {rec_exc}\n')
+                            sys.stderr.write(
+                                f'⚠️  Post-swap verification failed for {output_dir} and reverse exchange could not be verified; '
+                                f'preserving displaced previous extraction untouched at {extract_dir} (sidecar: {promo_state_path}).\n'
+                            )
                     if not published_extract and stale_dir is not None and (stale_dir / 'prev').exists():
                         if not output_dir.exists() and not output_dir.is_symlink():
                             try:
@@ -1486,7 +1544,7 @@ def _run_remote_build() -> None:
     finally:
         shutil.rmtree(dl_dir, ignore_errors=True)
         shutil.rmtree(sealed_dir, ignore_errors=True)
-        if not published_extract:
+        if not published_extract and not preserve_extract_dir and not swapped_with_prev:
             shutil.rmtree(extract_dir, ignore_errors=True)
 
 

@@ -54,10 +54,31 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
         let timeout = CommandLine.arguments.count > 5 ? Double(CommandLine.arguments[5]) ?? 45 : 45
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { fputs("Probe timeout\n", stderr); exit(2) }
     }
-    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) { fputs("JS: \(message.body)\n",stderr) }
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        // B25-48 & B29-23: Encode line terminators so arbitrary multiline JS diagnostics stay on ONE
+        // physical `JS: ...` line and can NEVER spoof a bare column-0 `PROBE_WEB_CONTENT_PID` line!
+        let escapedBody = String(describing: message.body)
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028")
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        fputs("JS: \(escapedBody)\n",stderr)
+    }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard !didStart else { return }
         didStart = true
+        // B29-23: Emit native WebContent process identity matching main.swift BEFORE the first
+        // workload invocation so monitor-memory.py can sample RSS for separate-call runs!
+        if ProcessInfo.processInfo.environment["FLUX_MATH_PROBE_REPORT_PROCESS"] == "1" {
+            guard webView.responds(to: NSSelectorFromString("_webProcessIdentifier")),
+                  let pid = webView.value(forKey: "_webProcessIdentifier") as? NSNumber,
+                  pid.int32Value > 0 else {
+                fputs("Owned WebContent identity is unavailable\n", stderr); exit(2)
+            }
+            fputs("PROBE_WEB_CONTENT_PID \(pid.int32Value)\n", stderr)
+            fflush(stderr)
+        }
         nextInvocation()
     }
     func nextInvocation() {

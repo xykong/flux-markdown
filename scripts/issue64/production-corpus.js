@@ -16,8 +16,11 @@ assert(root.textContent.includes('条件概率'),'Chinese mathematical text miss
 function verifyValidCorpus(stageLabel){
     const containers=[...root.querySelectorAll('mjx-container')];
     const assistive=root.querySelectorAll('mjx-assistive-mml math').length;
+    // B29-22: Require EVERY formula container to own exactly one assistive MathML tree in addition
+    // to checking the document-wide total (catches missing-on-one + duplicated-on-another!).
+    const perContainerAssistiveOk=containers.every(node=>node.querySelectorAll('mjx-assistive-mml math').length===1);
     const errors=root.querySelectorAll('.math-error').length;
-    assert(containers.length===12 && assistive===12 && errors===0,`Valid mathematical corpus failed at ${stageLabel} (containers=${containers.length}, assistive=${assistive}, errors=${errors})`);
+    assert(containers.length===12 && assistive===12 && perContainerAssistiveOk && errors===0,`Valid mathematical corpus failed at ${stageLabel} (containers=${containers.length}, assistive=${assistive}, perContainerAssistiveOk=${perContainerAssistiveOk}, errors=${errors})`);
     const positiveGeometry=containers.every(node=>{
         const r=node.querySelector('svg')?.getBoundingClientRect();
         return Boolean(r&&Number.isFinite(r.width)&&Number.isFinite(r.height)&&r.width>0&&r.height>0);

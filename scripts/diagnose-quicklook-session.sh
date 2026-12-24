@@ -63,7 +63,8 @@ function run(args){
             out.capture.streamExit=Number(cfg.streamExit);
             streamExitOk=(out.capture.streamExit===0);
         }else{
-            out.capture.streamExit=String(cfg.streamExit);
+            // B29-18: Never echo arbitrary malformed strings (which could contain paths) into report.json.
+            out.capture.streamExit='invalid';
             streamExitOk=false;
         }
     }
@@ -194,7 +195,10 @@ function run(args){
         out.visibleOutcomeMismatch=false;
     }
     out.baseline={};
-    var baselineState=(typeof cfg.baselineState==='string'&&cfg.baselineState)?cfg.baselineState:'ok';
+    // B29-18: Restrict baselineState strictly to the collector's finite allowlisted set so malformed
+    // replay inputs can never leak arbitrary strings into out.baseline.status or out.capture.baselineRead.
+    var rawBaselineState=(typeof cfg.baselineState==='string'&&cfg.baselineState)?cfg.baselineState:'ok';
+    var baselineState=choice(rawBaselineState,['ok','failed','timed-out','unresolved','skipped'],'unknown');
     out.baseline.status=baselineState;
     if(typeof cfg.baselineExit==='string'&&/^\d{1,5}$/.test(cfg.baselineExit)){out.baseline.exitCode=Number(cfg.baselineExit);}
     // B21-22: Only extract baseline facts from a successful, complete baseline capture;

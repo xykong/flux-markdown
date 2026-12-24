@@ -139,15 +139,12 @@ if [ "$PRINT_METADATA_ONLY" -eq 1 ]; then
     exit 0
 fi
 
-WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-old-version-test.XXXXXX")
-MOUNT_DIR="$WORK_DIR/mount"
-MOUNT_ATTEMPTED=0
-ATTACHED_DMG_DEV_SAVED=""
-SUCCESS=0
 CONNECT_TIMEOUT="${FLUX_OLD_VERSION_CONNECT_TIMEOUT:-30}"
 MAX_TIME="${FLUX_OLD_VERSION_MAX_TIME:-300}"
 ATTACH_TIMEOUT="${FLUX_OLD_VERSION_ATTACH_TIMEOUT:-${FLUX_HDIUTIL_CMD_TIMEOUT:-60}}"
 
+# B29-28: Validate all timeout parameters BEFORE allocating WORK_DIR with mktemp so invalid
+# invocations fail cleanly without leaking temporary directories!
 python3 - "$CONNECT_TIMEOUT" "$MAX_TIME" "$ATTACH_TIMEOUT" <<'PY_VAL_TO'
 import math, sys
 for name, raw in (
@@ -162,6 +159,12 @@ for name, raw in (
     if not (math.isfinite(v) and 0 < v <= 3600):
         sys.exit(f"❌ Invalid {name}={raw!r}: expected finite positive number <= 3600")
 PY_VAL_TO
+
+WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-old-version-test.XXXXXX")
+MOUNT_DIR="$WORK_DIR/mount"
+MOUNT_ATTEMPTED=0
+ATTACHED_DMG_DEV_SAVED=""
+SUCCESS=0
 
 cleanup() {
     local code=$?

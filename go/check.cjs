@@ -43,6 +43,17 @@ const NAMED_HTML_ENTITIES = Object.freeze({
   nbsp: '\u00a0',
 });
 
+// B29-16: Trim ONLY URL-standard ASCII C0 controls + space (0x00..0x20) for URL attributes and
+// HTML ASCII whitespace (\t\n\f\r ) for type/language keywords — NEVER strip significant characters
+// like U+00A0 (`&nbsp;`) which `new URL(...)` percent-encodes into `%C2%A0`!
+function trimUrlAscii(value) {
+  return String(value || '').replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+}
+
+function trimHtmlAscii(value) {
+  return String(value || '').replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, '');
+}
+
 /**
  * B27-52: Decode HTML character references ONCE in attribute value context BEFORE interpreting
  * URL schemes, splitting `?`/`#`, or resolving local script paths.
@@ -260,7 +271,7 @@ function extractActiveLocalScripts(htmlPath) {
     } else if (tag.attrs.has('language')) {
       // B26-34: HTML5 `language` attribute fallback when `type` is absent (e.g. `language="vbscript"`
       // is non-JS and left inert by browsers, whereas `language="javascript"` maps to `text/javascript`).
-      const rawLang = String(tag.attrs.get('language') || '').trim();
+      const rawLang = trimHtmlAscii(tag.attrs.get('language') || '');
       if (rawLang !== '' && !EXECUTABLE_JS_SCRIPT_MIME_TYPES.has('text/' + rawLang.toLowerCase())) {
         throw new Error(`Unsupported or inert <script language="${rawLang}"> is not allowed in ${htmlPath}`);
       }
@@ -268,7 +279,7 @@ function extractActiveLocalScripts(htmlPath) {
     if (!tag.attrs.has('src')) {
       throw new Error(`Inline or src-less <script> tag is not allowed in ${htmlPath}`);
     }
-    const rawSrc = String(tag.attrs.get('src') || '').trim();
+    const rawSrc = trimUrlAscii(tag.attrs.get('src') || '');
     if (!rawSrc) {
       throw new Error(`Empty script src in ${htmlPath}`);
     }

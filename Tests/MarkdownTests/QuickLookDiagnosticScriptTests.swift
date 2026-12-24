@@ -394,6 +394,8 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         let timedOut: Bool
         let terminationStatus: Int32
         let output: String
+        let killedSurvivingDescendants: Bool
+        let unresolvedOwnership: Bool
     }
 
     func runBoundedDiagnosticProcess(
@@ -402,94 +404,45 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         environment: [String: String],
         timeout: TimeInterval
     ) throws -> BoundedDiagnosticResult {
-        // Launch inside its own POSIX process group via perl wrapper so timeout cleanup can kill
-        // BOTH the leader and any pipe-holding descendants cleanly without leaving survivors!
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-        process.arguments = [
-            "-MPOSIX",
-            "-e",
-            "POSIX::setpgid(0, 0); exec { $ARGV[0] } @ARGV; exit 127;",
-            "--",
-            executablePath,
-        ] + arguments
-        process.environment = environment
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        try process.run()
-        let childPGID = process.processIdentifier
-
-        var captured = Data()
-        let dataLock = NSLock()
-        let readDone = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let chunk = pipe.fileHandleForReading.readDataToEndOfFile()
-            dataLock.lock()
-            captured.append(chunk)
-            dataLock.unlock()
-            readDone.signal()
+        // B29-19: Delegate to the shared bounded subprocess supervisor (`runBoundedSubprocess` in
+        // TestEnvironmentIsolation.swift) which isolates output via temp files, checks the ENTIRE
+        // POSIX process group independently after leader exit (catching even `>/dev/null 2>&1 &`
+        // survivors!), escalates SIGTERM -> SIGKILL -> reap, and reports surviving descendants or
+        // unresolved cleanup as non-zero failures!
+        let result = try runBoundedSubprocess(
+            executable: executablePath,
+            arguments: arguments,
+            environment: environment,
+            timeout: timeout
+        )
+        let failedBySurvivors = result.killedSurvivingDescendants || result.unresolvedOwnership
+        let effectiveStatus: Int32
+        if result.unresolvedOwnership || result.killedSurvivingDescendants {
+            effectiveStatus = 125
+        } else if result.timedOut {
+            effectiveStatus = 124
+        } else {
+            effectiveStatus = result.terminationStatus
         }
-
-        let exited = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            process.waitUntilExit()
-            exited.signal()
-        }
-
-        let killGroupAndReap: () -> Void = {
-            if childPGID > 0 {
-                _ = kill(-childPGID, SIGTERM)
-                if exited.wait(timeout: .now() + 0.5) == .timedOut {
-                    _ = kill(-childPGID, SIGKILL)
-                    _ = exited.wait(timeout: .now() + 2.0)
-                }
-            }
-            if process.isRunning {
-                process.terminate()
-                if exited.wait(timeout: .now() + 0.5) == .timedOut {
-                    _ = kill(childPGID, SIGKILL)
-                    _ = exited.wait(timeout: .now() + 2.0)
-                }
-            }
-            try? pipe.fileHandleForReading.close()
-        }
-
-        if exited.wait(timeout: .now() + timeout) == .timedOut {
-            killGroupAndReap()
-            _ = readDone.wait(timeout: .now() + 1.0)
-            dataLock.lock()
-            let partial = String(decoding: captured, as: UTF8.self)
-            dataLock.unlock()
-            return BoundedDiagnosticResult(timedOut: true, terminationStatus: 124, output: partial)
-        }
-
-        // Leader exited; wait boundedly for stdout/stderr EOF (if an orphaned descendant holds the
-        // pipe open, kill the group boundedly instead of hanging forever!).
-        if readDone.wait(timeout: .now() + 2.0) == .timedOut {
-            killGroupAndReap()
-            _ = readDone.wait(timeout: .now() + 1.0)
-            dataLock.lock()
-            let partial = String(decoding: captured, as: UTF8.self)
-            dataLock.unlock()
-            return BoundedDiagnosticResult(timedOut: true, terminationStatus: 125, output: partial)
-        }
-        try? pipe.fileHandleForReading.close()
-        dataLock.lock()
-        let output = String(decoding: captured, as: UTF8.self)
-        dataLock.unlock()
-        return BoundedDiagnosticResult(timedOut: false, terminationStatus: process.terminationStatus, output: output)
+        let combined = String(decoding: result.stdout + result.stderr, as: UTF8.self)
+        return BoundedDiagnosticResult(
+            timedOut: result.timedOut || failedBySurvivors,
+            terminationStatus: effectiveStatus,
+            output: combined,
+            killedSurvivingDescendants: result.killedSurvivingDescendants,
+            unresolvedOwnership: result.unresolvedOwnership
+        )
     }
 
-    /// B28-63: Verify bounded diagnostic helper returns promptly without hanging when a helper
-    /// leaves a stdout-holding descendant behind OR writes output exceeding the OS pipe buffer.
+    /// B28-63 & B29-19: Verify bounded diagnostic helper catches BOTH pipe-holding AND redirected-output
+    /// surviving descendants after leader exit, escalates SIGTERM->SIGKILL for SIGTERM-ignoring
+    /// descendants on timeout, and drains output exceeding the OS pipe buffer without deadlocking.
     func testBoundedDiagnosticHelperHandlesPipeHoldingDescendantAndLargeOutput() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("ql-b28-63-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: dir) }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
 
-        // 1. Leader exits immediately while a descendant keeps stdout open -> bounded timeout, zero surviving children!
+        // 1. Leader exits immediately while a descendant keeps stdout open -> fails boundedly, zero surviving children!
         let holderPidFile = dir.appendingPathComponent("holder.pid")
         let leakScript = dir.appendingPathComponent("leak.sh")
         try """
@@ -509,6 +462,8 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
         )
         let elapsed1 = ProcessInfo.processInfo.systemUptime - start1
         XCTAssertTrue(r1.timedOut, "Pipe-holding descendant after leader exit must fail boundedly instead of hanging")
+        XCTAssertTrue(r1.killedSurvivingDescendants, "Surviving pipe-holding descendant must be reported")
+        XCTAssertNotEqual(r1.terminationStatus, 0, "Surviving descendant must fail non-zero")
         XCTAssertLessThan(elapsed1, 8.0, "Bounded cleanup must complete promptly")
         if let pidStr = try? String(contentsOf: holderPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
            let hpid = Int32(pidStr), hpid > 0 {
@@ -519,7 +474,66 @@ final class QuickLookDiagnosticScriptTests: XCTestCase {
             XCTAssertNotEqual(kill(hpid, 0), 0, "Pipe-holding descendant pid=\(hpid) must not survive bounded cleanup")
         }
 
-        // 2. Output larger than the macOS 64 KiB pipe buffer (256 KiB) must drain concurrently without deadlocking!
+        // 2. B29-19: Leader exits 0 while a descendant redirects stdout/stderr to /dev/null ->
+        // MUST STILL fail non-zero and terminate the surviving child process group!
+        let redirectedPidFile = dir.appendingPathComponent("redirected.pid")
+        let redirectedLeakScript = dir.appendingPathComponent("redirected-leak.sh")
+        try """
+        #!/bin/bash
+        sleep 30 >/dev/null 2>&1 &
+        echo $! > "\(redirectedPidFile.path)"
+        exit 0
+        """.write(to: redirectedLeakScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: redirectedLeakScript.path)
+
+        let rRedirect = try runBoundedDiagnosticProcess(
+            executablePath: redirectedLeakScript.path,
+            arguments: [],
+            environment: ProcessInfo.processInfo.environment,
+            timeout: 4.0
+        )
+        XCTAssertTrue(rRedirect.killedSurvivingDescendants, "B29-19: redirected-output descendant surviving leader exit must be detected")
+        XCTAssertNotEqual(rRedirect.terminationStatus, 0, "B29-19: redirected-output surviving descendant must never report status 0")
+        XCTAssertFalse(rRedirect.unresolvedOwnership)
+        if let pidStr = try? String(contentsOf: redirectedPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let rpid = Int32(pidStr), rpid > 0 {
+            let dl = ProcessInfo.processInfo.systemUptime + 2.0
+            while ProcessInfo.processInfo.systemUptime < dl && kill(rpid, 0) == 0 {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            XCTAssertNotEqual(kill(rpid, 0), 0, "B29-19: redirected-output descendant pid=\(rpid) must not survive")
+        }
+
+        // 3. B29-19: Timeout with a SIGTERM-ignoring descendant after leader exits on SIGTERM ->
+        // group supervisor must escalate to SIGKILL instead of stopping when leader exits!
+        let stubPidFile = dir.appendingPathComponent("stubborn.pid")
+        let stubbornScript = dir.appendingPathComponent("stubborn.sh")
+        try """
+        #!/bin/bash
+        /bin/bash -c 'trap "" TERM; sleep 30' >/dev/null 2>&1 &
+        echo $! > "\(stubPidFile.path)"
+        sleep 30
+        """.write(to: stubbornScript, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stubbornScript.path)
+
+        let rStubborn = try runBoundedDiagnosticProcess(
+            executablePath: stubbornScript.path,
+            arguments: [],
+            environment: ProcessInfo.processInfo.environment,
+            timeout: 0.8
+        )
+        XCTAssertTrue(rStubborn.timedOut, "B29-19: stubborn descendant script must time out boundedly")
+        XCTAssertFalse(rStubborn.unresolvedOwnership)
+        if let pidStr = try? String(contentsOf: stubPidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let spid = Int32(pidStr), spid > 0 {
+            let dl = ProcessInfo.processInfo.systemUptime + 2.0
+            while ProcessInfo.processInfo.systemUptime < dl && kill(spid, 0) == 0 {
+                Thread.sleep(forTimeInterval: 0.05)
+            }
+            XCTAssertNotEqual(kill(spid, 0), 0, "B29-19: SIGTERM-ignoring descendant pid=\(spid) must be SIGKILLed")
+        }
+
+        // 4. Output larger than the macOS 64 KiB pipe buffer (256 KiB) must drain concurrently without deadlocking!
         let bigScript = dir.appendingPathComponent("big.sh")
         try """
         #!/bin/bash

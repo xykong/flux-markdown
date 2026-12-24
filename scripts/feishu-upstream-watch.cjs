@@ -3,6 +3,13 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
+// B29-25: Truncate strictly on a Unicode code point boundary so surrogate pairs (e.g. emoji)
+// are never split into malformed UTF-16 lone high surrogates.
+const truncateCodePoints = (value, limit) => {
+  const s = String(value || '');
+  if (!Number.isFinite(limit) || limit < 0 || s.length <= limit) return s;
+  return Array.from(s).slice(0, limit).join('');
+};
 const clean = value => String(value || '').replace(/</g, '＜').replace(/>/g, '＞');
 const metadata = issue => JSON.stringify([issue.title, issue.state, issue.state_reason, issue.labels.map(l => l.name).sort()]);
 const ISO8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/;
@@ -891,10 +898,10 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
   }
 
-  // B14-06 & B20-14: Reject combining initialize_baseline=true with resolve_pending!=none on
-  // stale/missing state (or with resolve_pending=retry at all). When initialize_baseline=true
-  // with resolve_pending=none is explicitly requested, ALWAYS absorb current upstream metadata
-  // and comments without notification (even when restoredGen === effectiveFloor)!
+  // B14-06, B20-14 & B29-13: Reject combining initialize_baseline=true with ANY resolve_pending!=none
+  // (including delivered, reprepare, retry, or skipped) on BOTH stale and current baselines BEFORE
+  // any save or pending transition! When initialize_baseline=true with resolve_pending=none is
+  // explicitly requested, ALWAYS absorb current upstream metadata and comments without notification.
   const requestedResolvePending = String(options.resolvePending || 'none').trim().toLowerCase();
   const explicitResetBaseline = explicitBaselineInit && requestedResolvePending === 'none';
   const needsReconcileBaseline = allowBaselineInit && (
@@ -902,6 +909,13 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     || (effectiveFloor > 0 && restoredGen < effectiveFloor)
     || (authGen && authGen.known && authMax === 0 && isEstablishedWatcher)
   );
+  if (explicitBaselineInit && requestedResolvePending !== 'none') {
+    throw new Error(
+      `Refusing to combine initialize_baseline=true with resolve_pending=${requestedResolvePending} ` +
+      `(restoredGeneration=${restoredGen}, authoritativeFloor=${effectiveFloor}); ` +
+      `initialize_baseline=true requires resolve_pending=none.`
+    );
+  }
   if (allowBaselineInit && requestedResolvePending !== 'none') {
     if (needsReconcileBaseline || requestedResolvePending === 'retry') {
       throw new Error(
@@ -1067,7 +1081,7 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     }
     clearUnverifiedCommentTimestamp(state, cid);
     const isEdit = hasStoredTs;
-    const bodyOnly = clean(`Parameter Foundry 上游申请 · ${isEdit ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${String(c.body || '').slice(0, 700)}`);
+    const bodyOnly = clean(`Parameter Foundry 上游申请 · ${isEdit ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${truncateCodePoints(c.body, 700)}`);
     advanceGeneration(state, effectiveFloor);
     state.pending = {
       eventKind: isEdit ? 'comment_edited' : 'comment_created',

@@ -334,3 +334,24 @@ test('B5-22: review_dismissed timeline lookup paginates past the first 100 event
   assert.match(text, /审核作者：reviewer-alice/);
   assert.match(text, /操作者：page2-dismisser/);
 });
+
+test('B29-25: buildMessage truncates title and body at Unicode code point boundaries without splitting emoji', () => {
+  const titleWithEmoji = 'a'.repeat(299) + '🎉' + 'tail';
+  const bodyWithEmoji = 'b'.repeat(1199) + '🔥' + 'tail';
+  const msg = buildMessage('issues', {
+    action: 'opened',
+    repository: { full_name: 'xykong/flux-markdown' },
+    sender: { login: 'tester' },
+    issue: {
+      number: 99,
+      title: titleWithEmoji,
+      body: bodyWithEmoji,
+      html_url: 'https://github.com/xykong/flux-markdown/issues/99',
+    },
+  });
+  const text = msg.content.text;
+  assert.equal(text.isWellFormed(), true, 'Notification text must never contain lone UTF-16 surrogates');
+  assert.ok(text.includes('a'.repeat(299) + '🎉'), 'Title emoji at code point 300 must remain intact');
+  assert.ok(text.includes('b'.repeat(1199) + '🔥'), 'Body emoji at code point 1200 must remain intact');
+  assert.ok(!text.includes('tail'), 'Trailing content past the code point limit must be truncated');
+});

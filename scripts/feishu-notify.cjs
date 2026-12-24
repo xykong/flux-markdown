@@ -1,6 +1,12 @@
 const { createHmac } = require('node:crypto');
 
-const clean = (value, limit = 1200) => String(value || '').replace(/</g, '＜').replace(/>/g, '＞').slice(0, limit);
+// B29-25: Truncate strictly on a Unicode code point boundary so astral characters (e.g. emoji)
+// at limit-1 are never split into malformed UTF-16 lone high surrogates.
+const clean = (value, limit = 1200) => {
+  const sanitized = String(value || '').replace(/</g, '＜').replace(/>/g, '＞');
+  if (!Number.isFinite(limit) || limit < 0 || sanitized.length <= limit) return sanitized;
+  return Array.from(sanitized).slice(0, limit).join('');
+};
 
 function isExpectedRepoUrl(url, expectedRepo) {
   if (typeof url !== 'string' || !url) return false;

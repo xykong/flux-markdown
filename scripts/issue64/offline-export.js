@@ -2,7 +2,9 @@ const assert=(condition,message)=>{if(!condition)throw new Error(message);};
 const root=document.querySelector('.markdown-body');
 assert(root,'Standalone document root missing');root.getBoundingClientRect();await document.fonts.ready;
 const formulas=[...root.querySelectorAll('mjx-container')];
-assert(formulas.length===12 && root.querySelectorAll('mjx-assistive-mml math').length===12,'Offline mathematics/semantics missing');
+// B29-22: Require EVERY formula container to own exactly one assistive MathML tree in addition to
+// checking the document-wide count (catches missing-on-one + duplicated-on-another!).
+assert(formulas.length===12 && root.querySelectorAll('mjx-assistive-mml math').length===12 && formulas.every(node=>node.querySelectorAll('mjx-assistive-mml math').length===1),'Offline mathematics/semantics missing');
 assert(formulas.every(node=>{const r=node.querySelector('svg')?.getBoundingClientRect();return r&&r.width>0&&r.height>0;}),'Offline formula has empty geometry');
 assert(!document.querySelector('script,.block-copy-tools,.error-feedback-controls'),'Runtime/UI controls leaked into export');
 const links=[...root.querySelectorAll('a[href^="#"]')];

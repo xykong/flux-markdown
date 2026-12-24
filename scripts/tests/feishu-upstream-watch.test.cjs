@@ -1206,3 +1206,89 @@ test('B28-24: legacy URL-only and digestless structured delivered resolution nev
     /without a content digest/i
   );
 });
+
+test('B29-13: initialize_baseline=true rejects every non-none resolve_pending (including delivered and reprepare) on current generation', () => {
+  const issue = {
+    title: 'Parameter Foundry #5412',
+    state: 'open',
+    state_reason: null,
+    labels: [{ name: 'hosting-request' }],
+    html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412',
+  };
+  const comment1 = {
+    id: 1,
+    body: 'First comment',
+    updated_at: '2026-12-20T00:00:00Z',
+    user: { login: 'alice' },
+    html_url: `${issue.html_url}#issuecomment-1`,
+  };
+  const comment2 = {
+    id: 2,
+    body: 'Second unseen comment',
+    updated_at: '2026-12-21T00:00:00Z',
+    user: { login: 'bob' },
+    html_url: `${issue.html_url}#issuecomment-2`,
+  };
+  const meta = JSON.stringify([issue.title, issue.state, null, ['hosting-request']]);
+
+  for (const mode of ['delivered', 'reprepare', 'retry', 'skipped']) {
+    let saved = 0;
+    const state = {
+      version: 1,
+      generation: 5,
+      metadata: meta,
+      comments: {},
+      commentDigests: {},
+      pending: {
+        eventKind: 'comment_created',
+        action: 'created',
+        url: comment1.html_url,
+        body: 'Pending 1',
+        text: `Pending 1\n${comment1.html_url}`,
+        issueTitle: issue.title,
+        nextState: { commentId: '1', updatedAt: comment1.updated_at, contentSha256: commentContentDigest(comment1) },
+      },
+    };
+    state.pending.pendingId = computePendingTransitionId(state.pending);
+    const snapshotBefore = JSON.stringify(state);
+
+    assert.throws(
+      () => prepareNextDelivery(state, issue, [comment1, comment2], () => { saved++; }, {
+        allowBaselineInit: true,
+        resolvePending: mode,
+        expectedPendingGeneration: '5',
+        expectedPendingId: state.pending.pendingId,
+        authoritativeGeneration: { known: true, maxGeneration: 5, expiredMaxGeneration: 0, expiredCount: 0 },
+      }),
+      /requires resolve_pending=none/i,
+      `initialize_baseline=true must reject resolve_pending=${mode} on current generation`
+    );
+    assert.equal(saved, 0, `No state save may occur when rejecting resolve_pending=${mode}`);
+    assert.equal(JSON.stringify(state), snapshotBefore, `State must remain unmodified when rejecting resolve_pending=${mode}`);
+  }
+});
+
+test('B29-25: upstream watch comment truncation preserves emoji at code point 700 without lone surrogates', () => {
+  const issue = {
+    title: 'Parameter Foundry #5412',
+    state: 'open',
+    state_reason: null,
+    labels: [{ name: 'hosting-request' }],
+    html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412',
+  };
+  const meta = JSON.stringify([issue.title, issue.state, null, ['hosting-request']]);
+  const comment = {
+    id: 42,
+    body: 'x'.repeat(699) + '🔥' + 'overflow',
+    updated_at: '2026-12-22T00:00:00Z',
+    user: { login: 'carol' },
+    html_url: `${issue.html_url}#issuecomment-42`,
+  };
+  const state = { version: 1, generation: 1, metadata: meta, comments: {}, commentDigests: {} };
+  const res = prepareNextDelivery(state, issue, [comment], () => {}, { allowBaselineInit: false });
+  assert.equal(res.status, 'pending-prepared');
+  assert.equal(state.pending.body.isWellFormed(), true, 'pending.body must be well-formed UTF-16');
+  assert.equal(state.pending.text.isWellFormed(), true, 'pending.text must be well-formed UTF-16');
+  assert.ok(state.pending.body.includes('x'.repeat(699) + '🔥'), 'Emoji at code point 700 must remain intact');
+  assert.ok(!state.pending.body.includes('overflow'), 'Characters beyond code point 700 must be truncated');
+});

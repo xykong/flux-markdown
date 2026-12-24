@@ -50,13 +50,17 @@ for(const context of ['app','quicklook','finder']) {
  const rect=formula.getBoundingClientRect();
  const controls=document.getElementById('reading-controls');
  const clearance=controls&&getComputedStyle(controls).display!=='none'?controls.getBoundingClientRect().bottom:0;
- // B28-45: Validate finite horizontal AND vertical coordinates, useful visible intersection with
- // the viewport, AND positive intersection with every clipping scroll ancestor!
+ // B28-45 & B29-20: Validate finite horizontal AND vertical coordinates, useful visible intersection
+ // with the viewport, AND maintain a running visible rectangle intersected across EVERY clipping
+ // ancestor on each clipped axis so disjoint nested clips never falsely pass!
  if(!Number.isFinite(rect.top)||!Number.isFinite(rect.bottom)||!Number.isFinite(rect.left)||!Number.isFinite(rect.right)||!Number.isFinite(rect.width)||!Number.isFinite(rect.height)||rect.width<=0||rect.height<=0)
   throw new Error(JSON.stringify({context,reason:'non-positive-or-non-finite-geometry',top:rect.top,bottom:rect.bottom,left:rect.left,right:rect.right,width:rect.width,height:rect.height}));
  if(rect.top<clearance || rect.bottom>innerHeight)throw new Error(JSON.stringify({context,reason:'out-of-viewport',top:rect.top,bottom:rect.bottom,clearance,height:innerHeight}));
- const visibleHorizontalOverlap=Math.min(rect.right,innerWidth)-Math.max(rect.left,0);
- if(!Number.isFinite(visibleHorizontalOverlap)||visibleHorizontalOverlap<=0||rect.left>=innerWidth||rect.right<=0)
+ let visLeft=Math.max(rect.left,0);
+ let visRight=Math.min(rect.right,innerWidth);
+ let visTop=Math.max(rect.top,clearance);
+ let visBottom=Math.min(rect.bottom,innerHeight);
+ if(!Number.isFinite(visLeft)||!Number.isFinite(visRight)||visRight<=visLeft||rect.left>=innerWidth||rect.right<=0)
   throw new Error(JSON.stringify({context,reason:'horizontally-out-of-viewport',left:rect.left,right:rect.right,viewportWidth:innerWidth}));
  let ancestor=formula.parentElement;
  while(ancestor && ancestor!==document.documentElement){
@@ -65,13 +69,23 @@ for(const context of ['app','quicklook','finder']) {
   const clipsY=acs && /^(?:hidden|clip|scroll|auto)$/.test(String(acs.overflowY||acs.overflow||''));
   if((clipsX||clipsY)&&typeof ancestor.getBoundingClientRect==='function'){
    const ar=ancestor.getBoundingClientRect();
-   if(clipsX && (Math.min(rect.right,ar.right)-Math.max(rect.left,ar.left))<=0)
-    throw new Error(JSON.stringify({context,reason:'clipped-horizontally-by-ancestor',left:rect.left,right:rect.right,ancestorLeft:ar.left,ancestorRight:ar.right}));
-   if(clipsY && (Math.min(rect.bottom,ar.bottom)-Math.max(rect.top,ar.top))<=0)
-    throw new Error(JSON.stringify({context,reason:'clipped-vertically-by-ancestor',top:rect.top,bottom:rect.bottom,ancestorTop:ar.top,ancestorBottom:ar.bottom}));
+   if(clipsX){
+    visLeft=Math.max(visLeft,ar.left);
+    visRight=Math.min(visRight,ar.right);
+    if(!Number.isFinite(visLeft)||!Number.isFinite(visRight)||visRight<=visLeft)
+     throw new Error(JSON.stringify({context,reason:'clipped-horizontally-by-ancestor',left:rect.left,right:rect.right,visibleLeft:visLeft,visibleRight:visRight,ancestorLeft:ar.left,ancestorRight:ar.right}));
+   }
+   if(clipsY){
+    visTop=Math.max(visTop,ar.top);
+    visBottom=Math.min(visBottom,ar.bottom);
+    if(!Number.isFinite(visTop)||!Number.isFinite(visBottom)||visBottom<=visTop)
+     throw new Error(JSON.stringify({context,reason:'clipped-vertically-by-ancestor',top:rect.top,bottom:rect.bottom,visibleTop:visTop,visibleBottom:visBottom,ancestorTop:ar.top,ancestorBottom:ar.bottom}));
+   }
   }
   ancestor=ancestor.parentElement;
  }
+ if(visRight<=visLeft||visBottom<=visTop)
+  throw new Error(JSON.stringify({context,reason:'fully-clipped-by-ancestors',visibleLeft:visLeft,visibleRight:visRight,visibleTop:visTop,visibleBottom:visBottom}));
  results.push({context,initialTop,top:rect.top,bottom:rect.bottom,left:rect.left,right:rect.right,width:rect.width,height:rect.height,stable,toolbarBottom:clearance,viewportHeight:innerHeight,viewportWidth:innerWidth});
 }
 return {cases:results};

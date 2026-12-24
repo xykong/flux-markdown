@@ -192,11 +192,11 @@ for aux_name, aux_p, aux_c in aux_targets:
                     existing_obj = json.loads(raw_existing)
                     if (
                         isinstance(existing_obj, dict)
-                        and existing_obj.get("version") == version
+                        and existing_obj.get("version") == ver
                         and existing_obj.get("rollback_phase") == "tarball_rollback_pending"
                     ):
                         allow_pending_rb = True
-                except Exception:
+                except (json.JSONDecodeError, ValueError, TypeError):
                     allow_pending_rb = False
                 if not allow_pending_rb:
                     sys.exit(
@@ -653,57 +653,9 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         if ver_matches != [version] or rmd_matches != [rmd160] or sha_matches != [sha256] or [int(s) for s in size_matches] != [size]:
             sys.exit("❌ Rendered macports/Portfile failed comment-stripped post-substitution verification")
 
-        pfd, ptmp = tempfile.mkstemp(prefix=".Portfile.", suffix=".tmp", dir=str(portfile.parent))
-        try:
-            os.fchmod(pfd, orig_pf_mode)
-            with os.fdopen(pfd, "w", encoding="utf-8") as handle:
-                handle.write(text)
-                handle.flush()
-                os.fsync(handle.fileno())
-        except BaseException:
-            try:
-                os.unlink(ptmp)
-            except OSError:
-                pass
-            raise
-
-        # B15-06, B25-14, B25-15: Snapshot initial destination tarball existence, (dev:ino), and
-        # SHA-256 BEFORE staging so a concurrent tarball created or replaced during staging/barrier
-        # is NEVER overwritten or lost!
-        if os.path.islink(final_tarball) or os.path.isdir(final_tarball):
-            sys.exit(f"❌ Refusing MacPorts export: final tarball destination {final_tarball} is a symlink or directory.")
-        had_existing_tar = final_tarball.is_file()
-        orig_tar_dev_ino = None
-        orig_tar_sha256 = None
-        orig_tar_bytes = None
-        if had_existing_tar:
-            orig_tar_stat = os.lstat(final_tarball)
-            orig_tar_dev_ino = f"{orig_tar_stat.st_dev}:{orig_tar_stat.st_ino}"
-            orig_tar_bytes = final_tarball.read_bytes()
-            orig_tar_sha256 = hashlib.sha256(orig_tar_bytes).hexdigest()
-            tar_mode = stat.S_IMODE(orig_tar_stat.st_mode)
-        else:
-            tar_mode = 0o644
-        fd, tmp_tar = tempfile.mkstemp(prefix=f".{final_tarball.name}.", suffix=".tmp", dir=str(final_tarball.parent))
-        os.fchmod(fd, tar_mode)
-        os.close(fd)
-        tar_backup = None
-        preserve_tar_backup = False
-        preserve_tmp_tar = False
-        tar_replaced = False
-        placed_tar_dev_ino = None
-        portfile_swapped = False
-        retain_export_intent = False
-        export_intent_path = None
-        intent_installed_by_this_run = False
-        installed_intent_dev_ino = None
-        deferred_sig = []
-        prev_handlers = {}
-
-        def _defer_sig(signum, _frame):
-            if not deferred_sig:
-                deferred_sig.append(signum)
-
+        # B28-21 & B29-02: Define rename primitives and reconcile any durable
+        # `tarball_rollback_pending` intent BEFORE staging ptmp or snapshotting destination
+        # tarball identity/bytes so a restored archive becomes the true baseline of the next swap!
         import ctypes
         _libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
         _libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
@@ -715,38 +667,6 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         def _rename_excl(src: str, dst: str) -> bool:
             return _libc.renameatx_np(-2, os.fsencode(src), -2, os.fsencode(dst), 0x00000004) == 0
 
-        def _verify_tarball_matches_digests(path_obj: Path, stage_desc: str) -> None:
-            """B21-12: Re-verify staged/final tarball size and sha256 against the exact digests
-            written into macports/Portfile so a modified or truncated copy can never be published."""
-            actual_bytes = path_obj.read_bytes()
-            actual_size = len(actual_bytes)
-            actual_sha = hashlib.sha256(actual_bytes).hexdigest()
-            if actual_size != size or actual_sha != sha256:
-                raise ValueError(
-                    f"MacPorts tarball integrity mismatch at {stage_desc}: expected "
-                    f"size={size} sha256={sha256}, observed size={actual_size} sha256={actual_sha}"
-                )
-
-        def _persist_export_intent_update(path_obj: Path, updated_payload: dict) -> tuple[tuple[int, int], bytes]:
-            encoded = (json.dumps(updated_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-            ufd, utmp = tempfile.mkstemp(prefix=".pf-intent-upd.", suffix=".tmp", dir=str(path_obj.parent))
-            try:
-                with os.fdopen(ufd, "wb") as ufh:
-                    ufh.write(encoded)
-                    ufh.flush()
-                    os.fsync(ufh.fileno())
-                os.replace(utmp, path_obj)
-            except BaseException:
-                try:
-                    os.unlink(utmp)
-                except OSError:
-                    pass
-                raise
-            ust = os.lstat(path_obj)
-            return (ust.st_dev, ust.st_ino), encoded
-
-        # B28-21: Before preflight staging, reconcile any durable `tarball_rollback_pending` intent
-        # left when Portfile rollback succeeded but archive rollback failed on an earlier attempt!
         _pre_intent_raw = os.environ.get("FLUX_PORTFILE_INTENT_OUT", "").strip()
         _pre_intent_path = (
             Path(_pre_intent_raw)
@@ -756,7 +676,7 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
         if _pre_intent_path.is_file() and not _pre_intent_path.is_symlink():
             try:
                 _pre_intent_obj = json.loads(_pre_intent_path.read_text(encoding="utf-8"))
-            except Exception:
+            except (json.JSONDecodeError, ValueError, TypeError):
                 _pre_intent_obj = None
             if (
                 isinstance(_pre_intent_obj, dict)
@@ -826,6 +746,91 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 sys.stderr.write(f"ℹ️  Completed pending MacPorts archive rollback from {_pre_intent_path}.\n")
                 if os.environ.get("FLUX_TEST_MACPORTS_RECONCILE_ONLY") == "1":
                     raise SystemExit(0)
+
+        pfd, ptmp = tempfile.mkstemp(prefix=".Portfile.", suffix=".tmp", dir=str(portfile.parent))
+        try:
+            os.fchmod(pfd, orig_pf_mode)
+            with os.fdopen(pfd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+        except BaseException:
+            try:
+                os.unlink(ptmp)
+            except OSError:
+                pass
+            raise
+
+        # B15-06, B25-14, B25-15 & B29-02: Snapshot destination tarball existence, (dev:ino), and
+        # SHA-256 AFTER reconciling any pending tarball rollback so the next transaction records
+        # the restored tarball's true identity!
+        if os.path.islink(final_tarball) or os.path.isdir(final_tarball):
+            try:
+                os.unlink(ptmp)
+            except OSError:
+                pass
+            sys.exit(f"❌ Refusing MacPorts export: final tarball destination {final_tarball} is a symlink or directory.")
+        had_existing_tar = final_tarball.is_file()
+        orig_tar_dev_ino = None
+        orig_tar_sha256 = None
+        orig_tar_bytes = None
+        if had_existing_tar:
+            orig_tar_stat = os.lstat(final_tarball)
+            orig_tar_dev_ino = f"{orig_tar_stat.st_dev}:{orig_tar_stat.st_ino}"
+            orig_tar_bytes = final_tarball.read_bytes()
+            orig_tar_sha256 = hashlib.sha256(orig_tar_bytes).hexdigest()
+            tar_mode = stat.S_IMODE(orig_tar_stat.st_mode)
+        else:
+            tar_mode = 0o644
+        fd, tmp_tar = tempfile.mkstemp(prefix=f".{final_tarball.name}.", suffix=".tmp", dir=str(final_tarball.parent))
+        os.fchmod(fd, tar_mode)
+        os.close(fd)
+        tar_backup = None
+        preserve_tar_backup = False
+        preserve_tmp_tar = False
+        tar_replaced = False
+        placed_tar_dev_ino = None
+        portfile_swapped = False
+        retain_export_intent = False
+        export_intent_path = None
+        intent_installed_by_this_run = False
+        installed_intent_dev_ino = None
+        deferred_sig = []
+        prev_handlers = {}
+
+        def _defer_sig(signum, _frame):
+            if not deferred_sig:
+                deferred_sig.append(signum)
+
+        def _verify_tarball_matches_digests(path_obj: Path, stage_desc: str) -> None:
+            """B21-12: Re-verify staged/final tarball size and sha256 against the exact digests
+            written into macports/Portfile so a modified or truncated copy can never be published."""
+            actual_bytes = path_obj.read_bytes()
+            actual_size = len(actual_bytes)
+            actual_sha = hashlib.sha256(actual_bytes).hexdigest()
+            if actual_size != size or actual_sha != sha256:
+                raise ValueError(
+                    f"MacPorts tarball integrity mismatch at {stage_desc}: expected "
+                    f"size={size} sha256={sha256}, observed size={actual_size} sha256={actual_sha}"
+                )
+
+        def _persist_export_intent_update(path_obj: Path, updated_payload: dict) -> tuple[tuple[int, int], bytes]:
+            encoded = (json.dumps(updated_payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            ufd, utmp = tempfile.mkstemp(prefix=".pf-intent-upd.", suffix=".tmp", dir=str(path_obj.parent))
+            try:
+                with os.fdopen(ufd, "wb") as ufh:
+                    ufh.write(encoded)
+                    ufh.flush()
+                    os.fsync(ufh.fileno())
+                os.replace(utmp, path_obj)
+            except BaseException:
+                try:
+                    os.unlink(utmp)
+                except OSError:
+                    pass
+                raise
+            ust = os.lstat(path_obj)
+            return (ust.st_dev, ust.st_ino), encoded
 
         def _validate_aux_output_path(aux_p: Path, aux_label: str) -> None:
             def _canon(p: Path) -> str:

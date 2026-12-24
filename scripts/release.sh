@@ -281,10 +281,42 @@ def _reconcile_interrupted_portfile_commit_index(path_s: str, expected_bytes: by
         marker.unlink(missing_ok=True)
         return True
     if idx_mode == rec.get('orig_idx_mode') and idx_oid == rec.get('orig_idx_oid'):
-        subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{head_oid},{path_s}'], check=True)
-        subprocess.run(['git', 'update-index', '--refresh', '--', path_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # B29-04: Compare and update the live index under Git's exclusive `index.lock` so a
+        # concurrent staged edit arriving between inspection and write is preserved untouched!
+        sys.path.insert(0, str(Path('scripts').resolve()))
+        from git_index_sync import sync_git_index_entries_atomically, verify_live_index_reconciled
+        if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE'):
+            Path(os.environ['FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
+        if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_RELEASE_FILE'):
+            import time as _t_pf
+            _dl_pf = _t_pf.monotonic() + 10.0
+            while _t_pf.monotonic() < _dl_pf and not Path(os.environ['FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_RELEASE_FILE']).exists():
+                _t_pf.sleep(0.02)
+        sync_entries = {
+            path_s: {
+                'orig_idx_mode': rec['orig_idx_mode'],
+                'orig_idx_oid': rec['orig_idx_oid'],
+                'new_mode': head_mode,
+                'new_oid': head_oid,
+            }
+        }
+        lock_to = float(os.environ.get('FLUX_GIT_INDEX_LOCK_TIMEOUT', '5.0'))
+        sync_ok, preserved = sync_git_index_entries_atomically(
+            '.', sync_entries, lock_timeout=lock_to, marker_hint=marker
+        )
+        if not sync_ok:
+            sys.exit(
+                f'❌ Could not acquire Git index lock to reconcile committed {path_s}; '
+                f'retaining {marker} for retry.'
+            )
+        reconciled, _ = verify_live_index_reconciled('.', sync_entries)
+        if not reconciled:
+            sys.exit(
+                f'❌ Live Git index for {path_s} still contains stale pre-commit entry after sync; '
+                f'retaining {marker}.'
+            )
         marker.unlink(missing_ok=True)
-        return True
+        return not preserved
     return False
 
 
@@ -402,19 +434,42 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
             os.unlink(tmp_idx)
         except OSError:
             pass
-    # Reconcile real index ONLY if its stage-0 entry still matches our captured pre-commit entry!
-    cur_stage = [l for l in git_out('ls-files', '--stage', '--', path_s).splitlines() if l.strip()]
-    if len(cur_stage) == 1:
-        cm = cur_stage[0].split('\t', 1)[0].split()
-        if len(cm) >= 3 and cm[2] == '0' and cm[0] == orig_idx_mode and cm[1] == orig_idx_oid:
-            subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{blob_oid},{path_s}'], check=True)
-            subprocess.run(['git', 'update-index', '--refresh', '--', path_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            try:
-                Path('build/artifacts/.portfile-commit-intent.json').unlink(missing_ok=True)
-            except OSError:
-                pass
-        else:
-            sys.stderr.write(f'⚠️  Real index for {path_s} changed concurrently after commit {new_commit[:12]}; preserved real index untouched.\n')
+    # B29-04: Reconcile real index under Git's exclusive `index.lock`, updating ONLY if its
+    # live stage-0 entry still equals our captured pre-commit entry so concurrent staged edits
+    # are NEVER overwritten!
+    sys.path.insert(0, str(Path('scripts').resolve()))
+    from git_index_sync import sync_git_index_entries_atomically, verify_live_index_reconciled
+    if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE'):
+        Path(os.environ['FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
+    if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_RELEASE_FILE'):
+        import time as _t_pf
+        _dl_pf = _t_pf.monotonic() + 10.0
+        while _t_pf.monotonic() < _dl_pf and not Path(os.environ['FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_RELEASE_FILE']).exists():
+            _t_pf.sleep(0.02)
+    pf_marker_p = Path('build/artifacts/.portfile-commit-intent.json')
+    sync_entries = {
+        path_s: {
+            'orig_idx_mode': orig_idx_mode,
+            'orig_idx_oid': orig_idx_oid,
+            'new_mode': head_mode,
+            'new_oid': blob_oid,
+        }
+    }
+    lock_to = float(os.environ.get('FLUX_GIT_INDEX_LOCK_TIMEOUT', '5.0'))
+    sync_ok, _ = sync_git_index_entries_atomically(
+        '.', sync_entries, lock_timeout=lock_to, marker_hint=pf_marker_p
+    )
+    if not sync_ok:
+        sys.exit(
+            f'❌ Committed {path_s} at {new_commit[:12]}, but timed out waiting for Git index lock; '
+            f'retaining {pf_marker_p} for resume.'
+        )
+    reconciled, _ = verify_live_index_reconciled('.', sync_entries)
+    if reconciled:
+        try:
+            pf_marker_p.unlink(missing_ok=True)
+        except OSError:
+            pass
     return new_commit
 
 # Case 1: Verified pre-commit version bump (.version + CHANGELOG.md matching prep-intent,
@@ -1991,7 +2046,9 @@ VERSIONED_ARTIFACT_DIR="build/artifacts/v${NEW_FULL_VERSION}"
 mkdir -p "$VERSIONED_ARTIFACT_DIR"
 VERSIONED_DMG_PATH="${VERSIONED_ARTIFACT_DIR}/FluxMarkdown.dmg"
 DMG_DIGEST_FILE="build/artifacts/.dmg-verified-v${NEW_FULL_VERSION}.json"
-rm -f "$DMG_DIGEST_FILE" || true
+# B29-01: Preserve any committed $DMG_DIGEST_FILE through create_dmg.sh intent reconciliation
+# (retired only after release-manifest.py write below) so resuming after a post-commit intent
+# unlink failure reuses the verified DMG+receipt pair cleanly instead of demanding a retired backup.
 RELEASE_HOLDING_LOCK=1 RELEASE_PACKAGE_COMMIT="$TAG_COMMIT" RELEASE_APP_COMMIT="$TAG_COMMIT" RELEASE_DMG_OUTPUT="$VERSIONED_DMG_PATH" FLUX_DMG_DIGEST_OUT="$DMG_DIGEST_FILE" ./scripts/create_dmg.sh
 
 if [ ! -f "$VERSIONED_DMG_PATH" ]; then
@@ -2141,16 +2198,39 @@ finally:
         os.unlink(tmp_idx)
     except OSError:
         pass
-cur_stage = [l for l in git_out('ls-files', '--stage', '--', path_s).splitlines() if l.strip()]
-if len(cur_stage) == 1:
-    cm = cur_stage[0].split('\t', 1)[0].split()
-    if len(cm) >= 3 and cm[2] == '0' and cm[0] == orig_idx_mode and cm[1] == orig_idx_oid:
-        subprocess.run(['git', 'update-index', '--cacheinfo', f'{head_mode},{blob_oid},{path_s}'], check=True)
-        subprocess.run(['git', 'update-index', '--refresh', '--', path_s], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            Path('build/artifacts/.portfile-commit-intent.json').unlink(missing_ok=True)
-        except OSError:
-            pass
+sys.path.insert(0, str(Path('scripts').resolve()))
+from git_index_sync import sync_git_index_entries_atomically, verify_live_index_reconciled
+if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE'):
+    Path(os.environ['FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
+if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_RELEASE_FILE'):
+    import time as _t_pf
+    _dl_pf = _t_pf.monotonic() + 10.0
+    while _t_pf.monotonic() < _dl_pf and not Path(os.environ['FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_RELEASE_FILE']).exists():
+        _t_pf.sleep(0.02)
+pf_marker_p = Path('build/artifacts/.portfile-commit-intent.json')
+sync_entries = {
+    path_s: {
+        'orig_idx_mode': orig_idx_mode,
+        'orig_idx_oid': orig_idx_oid,
+        'new_mode': head_mode,
+        'new_oid': blob_oid,
+    }
+}
+lock_to = float(os.environ.get('FLUX_GIT_INDEX_LOCK_TIMEOUT', '5.0'))
+sync_ok, _ = sync_git_index_entries_atomically(
+    '.', sync_entries, lock_timeout=lock_to, marker_hint=pf_marker_p
+)
+if not sync_ok:
+    sys.exit(
+        f'❌ Committed {path_s} at {new_commit[:12]}, but timed out waiting for Git index lock; '
+        f'retaining {pf_marker_p} for resume.'
+    )
+reconciled, _ = verify_live_index_reconciled('.', sync_entries)
+if reconciled:
+    try:
+        pf_marker_p.unlink(missing_ok=True)
+    except OSError:
+        pass
 print(new_commit)
 PY_COMMIT_PF
             )

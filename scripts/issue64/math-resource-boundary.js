@@ -85,5 +85,28 @@ for(const entry of [
     cases.push({caseId:entry.id,sourcePreserved,observedSource,followingFormulaRendered:true,exportRejected:true,feedbackTriggerPresent:true});
 }
 await window.renderMarkdown('$y=2$',{context:'app',uiLanguage:'en'});await window.waitForExportReady();
+const recoveryRoot=document.getElementById('markdown-preview')||document.body;
 assert(!document.querySelector('.math-error'),'Next document did not recover');
-return {cases,recovered:true};
+// B29-21: Require one newly rendered recovery formula whose assistive MathML / data-latex / text
+// matches `y=2` so clearing the preview without rendering `$y=2$` can never pass recovery!
+const recoveryFormulas=recoveryRoot.querySelectorAll('mjx-container');
+assert(recoveryFormulas.length===1,`Recovery document did not render expected single formula (count=${recoveryFormulas.length})`);
+const recoveryNode=recoveryFormulas[0];
+const recoveryAssistive=typeof recoveryNode?.querySelector==='function'
+    ? recoveryNode.querySelector('mjx-assistive-mml math')
+    : null;
+const recoveryLatex=String(
+    recoveryAssistive?.getAttribute?.('data-latex')
+    || recoveryNode?.getAttribute?.('data-latex')
+    || ''
+).replace(/\s+/g,'');
+const recoveryText=String(
+    recoveryAssistive?.textContent
+    ?? recoveryNode?.textContent
+    ?? ''
+).replace(/\s+/g,'');
+assert(
+    recoveryLatex==='y=2' || recoveryText==='y=2',
+    `Recovery document did not render expected y=2 (latex=${recoveryLatex}, text=${recoveryText})`
+);
+return {cases,recovered:true,recoveryFormulaRendered:true,recoveryFormulaText:recoveryLatex||recoveryText};

@@ -157,8 +157,9 @@ for (const filePath of files) {
     }
     // Resolve single-leading-slash repository-root Markdown links (e.g. `/Makefile`) under the
     // checkout root instead of the OS filesystem root; protocol-relative `//...` is excluded above (B8-23).
-    // Preserve trailing-slash directory intent so `/Makefile/` fails when targeting a regular file (B9-59).
-    const requiresDir = decoded.endsWith('/');
+    // Preserve trailing-slash AND dot-segment (`/.`, `/..`, `%2e`) directory intent so `/Makefile/`
+    // and `/Makefile/.` fail when targeting a regular file (B9-59, B29-15).
+    const requiresDir = decoded.endsWith('/') || /(?:^|\/)\.\.?$/.test(decoded);
     const candidate = decoded.startsWith('/')
       ? path.resolve(root, decoded.slice(1))
       : path.resolve(baseDir, decoded);

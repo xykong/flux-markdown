@@ -277,6 +277,7 @@ FROZEN_PROVENANCE_DIR="$SNAPSHOT_DIR/provenance"
 FROZEN_PROVENANCE_META="$SNAPSHOT_DIR/frozen-provenance.json"
 mkdir -p "$FROZEN_PROVENANCE_DIR"
 python3 - "$ISSUE64_APP" "${FLUX_CANDIDATE_PROVENANCE_JSON:-}" "$FROZEN_PROVENANCE_DIR" "$FROZEN_PROVENANCE_META" <<'PY_FREEZE_PROV'
+from __future__ import annotations
 import hashlib, json, os, sys
 from pathlib import Path
 
@@ -352,8 +353,10 @@ from pathlib import Path
 
 app_root, fix_root, out_path = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
 def tree_inventory(base: Path) -> dict[str, str]:
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
     inv: dict[str, str] = {}
-    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False, onerror=_raise_walk_error):
         dirnames.sort()
         filenames.sort()
         dp = Path(dirpath)
@@ -385,8 +388,10 @@ app_root, fix_root, inv_path, stage = Path(sys.argv[1]), Path(sys.argv[2]), Path
 expected = json.loads(inv_path.read_text(encoding='utf-8'))
 
 def tree_inventory(base: Path) -> dict[str, str]:
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
     inv: dict[str, str] = {}
-    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False, onerror=_raise_walk_error):
         dirnames.sort()
         filenames.sort()
         dp = Path(dirpath)

@@ -127,13 +127,27 @@ function appendReferencedDefinitions(bodyMarkdown, fullReferences) {
         .sort()
         .map((label) => {
             const def = fullReferences[label];
-            const safeLabel = label.replace(/([\\\]])/g, '\\$1');
             const safeHref = '<' + String(def.href || '').replace(/[\r\n<>]/g, (c) => encodeURIComponent(c)) + '>';
-            if (def.title) {
-                const safeTitle = String(def.title).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-                return `[${safeLabel}]: ${safeHref} "${safeTitle}"`;
+            const titleSuffix = def.title
+                ? ` "${String(def.title).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
+                : '';
+            // B29-12: markdown-it stores normalized reference labels WITHOUT unescaping backslash
+            // escapes (e.g. `[user\]id]` -> key `USER\]ID`). Preserve the exact key spelling first
+            // instead of double-escaping `\` / `]`, and verify round-trip re-parsing to the exact key!
+            const rawCandidate = `[${label}]: ${safeHref}${titleSuffix}`;
+            const rawEnv = {};
+            mdSafe.parse(rawCandidate, rawEnv);
+            if (rawEnv.references && Object.prototype.hasOwnProperty.call(rawEnv.references, label)) {
+                return rawCandidate;
             }
-            return `[${safeLabel}]: ${safeHref}`;
+            const escapedLabel = label.replace(/([\\\]])/g, '\\$1');
+            const escapedCandidate = `[${escapedLabel}]: ${safeHref}${titleSuffix}`;
+            const escEnv = {};
+            mdSafe.parse(escapedCandidate, escEnv);
+            if (escEnv.references && Object.prototype.hasOwnProperty.call(escEnv.references, label)) {
+                return escapedCandidate;
+            }
+            throw new Error(`Unable to serialize reference definition label ${JSON.stringify(label)} losslessly`);
         });
 
     if (missingDefs.length === 0) return bodyMarkdown;
@@ -147,13 +161,18 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
     const mergedReferences = Object.assign(Object.create(null), fullReferences, secEnv.references || {});
 
     const keptBlocks = [];
-    let pendingSubheading = null;
+    // B29-27: Keep a stack of pending headings by level (`h1`..`h6`) so nested subheadings
+    // (`### Fixed` -> `#### UI` -> `- A`) preserve their ancestor categories while empty sibling
+    // or descendant headings are discarded when a new heading at the same or higher level arrives!
+    let pendingHeadings = [];
     let userItemCount = 0;
 
-    function flushSubheading() {
-        if (pendingSubheading !== null) {
-            keptBlocks.push(pendingSubheading);
-            pendingSubheading = null;
+    function flushSubheadings() {
+        if (pendingHeadings.length > 0) {
+            for (const entry of pendingHeadings) {
+                keptBlocks.push(entry.text);
+            }
+            pendingHeadings = [];
         }
     }
 
@@ -163,7 +182,7 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
         if (t.type === 'html_block') {
             const rawBlock = t.content.trim();
             if (/^<!--[\s\S]*-->$/.test(rawBlock)) continue;
-            flushSubheading();
+            flushSubheadings();
             keptBlocks.push(rawBlock);
             continue;
         }
@@ -198,14 +217,21 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
                 j++;
             }
             if (listItems.length > 0) {
-                flushSubheading();
+                flushSubheadings();
                 keptBlocks.push(listItems.join('\n'));
             }
             i = j;
             continue;
         }
         if (t.type === 'heading_open' && t.map) {
-            pendingSubheading = secLines.slice(t.map[0], t.map[1]).join('\n').trimEnd();
+            const hLevel = parseInt(String(t.tag || '').replace(/^h/i, ''), 10) || 6;
+            while (pendingHeadings.length > 0 && pendingHeadings[pendingHeadings.length - 1].level >= hLevel) {
+                pendingHeadings.pop();
+            }
+            pendingHeadings.push({
+                level: hLevel,
+                text: secLines.slice(t.map[0], t.map[1]).join('\n').trimEnd(),
+            });
         } else if (t.type === 'blockquote_open' && t.map) {
             // B14-07: Preserve top-level blockquotes (e.g. upgrade notices / compatibility callouts).
             let depth = 0;
@@ -223,7 +249,7 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
             }
             const quoteBlock = secLines.slice(t.map[0], endLine).join('\n').trimEnd();
             if (quoteBlock) {
-                flushSubheading();
+                flushSubheadings();
                 keptBlocks.push(quoteBlock);
             }
             i = j;
@@ -244,26 +270,26 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
             }
             const tableBlock = secLines.slice(t.map[0], endLine).join('\n').trimEnd();
             if (tableBlock) {
-                flushSubheading();
+                flushSubheadings();
                 keptBlocks.push(tableBlock);
             }
             i = j;
         } else if (t.type === 'hr' && t.map) {
             const hrBlock = secLines.slice(t.map[0], t.map[1]).join('\n').trimEnd();
             if (hrBlock) {
-                flushSubheading();
+                flushSubheadings();
                 keptBlocks.push(hrBlock);
             }
         } else if ((t.type === 'fence' || t.type === 'code_block') && t.map) {
             const codeBlock = secLines.slice(t.map[0], t.map[1]).join('\n').trimEnd();
             if (codeBlock) {
-                flushSubheading();
+                flushSubheadings();
                 keptBlocks.push(codeBlock);
             }
         } else if (t.type === 'paragraph_open' && t.map) {
             const para = secLines.slice(t.map[0], t.map[1]).join('\n').trim();
             if (para && !PLACEHOLDERS.has(para)) {
-                flushSubheading();
+                flushSubheadings();
                 keptBlocks.push(para);
             }
         } else if (!t.type.endsWith('_close')) {
@@ -279,8 +305,11 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
         .join('\n\n')
         .replace(/^\n+/, '')
         .replace(/\n+$/, '');
+    const originalKeptTokens = rawJoined
+        ? mdSafe.parse(rawJoined, { references: Object.assign(Object.create(null), mergedReferences) })
+        : [];
     const markdown = rawJoined ? appendReferencedDefinitions(rawJoined, mergedReferences) : '';
-    return { markdown, userItemCount };
+    return { markdown, userItemCount, originalKeptTokens };
 }
 
 function extractReleaseNotes(changelog, version) {
@@ -569,15 +598,24 @@ function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
     const fromGitHub = collectNormalizedSemantics(notesMarkdown);
     const extracted = extractReleaseNotes(stagedChangelog, version);
     const fromSparkle = collectNormalizedSemantics(extracted.markdown);
+    // B29-12: Also verify extracted standalone links against the original full-changelog resolved
+    // tokens so a lossy reference-definition extraction can never silently pass parity with empty links!
+    const fromOriginalSection = collectNormalizedSemantics(extracted.markdown, extracted.originalKeptTokens);
     if (fromGitHub.html !== fromSparkle.html) {
         throw new Error(
             `GitHub and Sparkle release notes diverged for v${version}:\n` +
             `GitHub links=${JSON.stringify(fromGitHub.links)} Sparkle links=${JSON.stringify(fromSparkle.links)}`
         );
     }
+    if (JSON.stringify(fromGitHub.links) !== JSON.stringify(fromOriginalSection.links)) {
+        throw new Error(
+            `Extracted release notes lost or altered resolved changelog links for v${version}:\n` +
+            `extracted=${JSON.stringify(fromGitHub.links)} original=${JSON.stringify(fromOriginalSection.links)}`
+        );
+    }
     const sparkleHtml = renderReleaseNotes(stagedChangelog, version);
     const renderedHrefs = extractHtmlLinkHrefs(sparkleHtml);
-    for (const entry of fromGitHub.links) {
+    for (const entry of fromOriginalSection.links) {
         if (entry.href && !renderedHrefs.has(entry.href)) {
             throw new Error(`Link destination ${entry.href} missing from rendered Sparkle HTML for v${version}`);
         }

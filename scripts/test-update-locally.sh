@@ -208,7 +208,10 @@ if ! [[ "$ORIG_BUILD" =~ ^[0-9]+$ ]]; then
     exit 1
 fi
 
-OLD_BUILD=$((ORIG_BUILD > 1 ? ORIG_BUILD - 1 : 0))
+# B29-29: Force base-10 conversion with `10#` so zero-padded decimal builds like `08` or `010`
+# never fail or miscompute as octal in Bash arithmetic!
+ORIG_BUILD_DEC=$((10#$ORIG_BUILD))
+OLD_BUILD=$((ORIG_BUILD_DEC > 1 ? ORIG_BUILD_DEC - 1 : 0))
 OLD_VERSION="0.0.${OLD_BUILD}"
 
 WORK_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-sparkle-local-test.XXXXXX")

@@ -180,11 +180,18 @@ jobs:
             };
 
             // Parse a CommonMark §4.7 link reference definition starting at lines[startIdx].
-            // Records normalized labels in `definedRefLabels` so shortcut/collapsed reference images
-            // (`![Fixes #12]` with `[fixes #12]: img.png`) are stripped during inline parsing (B9-34).
+            // Records normalized label -> destination URL in `definedRefLabels` (first definition wins)
+            // so both images (`![Fixes #12]`) and links (`[#67][ext]`) validate destinations accurately (B9-34, B29-14).
             // Returns next line index if matched, else -1.
-            const definedRefLabels = new Set();
+            const definedRefLabels = new Map();
             const normalizeRefLabel = (raw) => raw.trim().replace(/[ \t\r\n]+/g, ' ').toLowerCase();
+            const unescapeLinkDest = (raw) => {
+              let s = String(raw || '').trim();
+              if (s.startsWith('<') && s.endsWith('>') && s.length >= 2) {
+                s = s.slice(1, -1);
+              }
+              return s.replace(/\\([!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~])/g, '$1');
+            };
             const consumeLinkRefDef = (lines, startIdx) => {
               const { col, idx } = expandLeadingColumns(lines[startIdx]);
               if (col > 3 || lines[startIdx][idx] !== '[') return -1;
@@ -216,20 +223,30 @@ jobs:
                 rest = lines[endLine].trim();
               }
               // Parse destination: <...> or non-whitespace token.
+              let rawDest = '';
               let afterDest = '';
               if (rest.startsWith('<')) {
                 const gt = rest.indexOf('>');
                 if (gt === -1) return -1;
+                rawDest = rest.slice(0, gt + 1);
                 afterDest = rest.slice(gt + 1).trim();
               } else {
                 const sp = rest.search(/[ \t]/);
                 if (sp === -1) {
+                  rawDest = rest;
                   afterDest = '';
                 } else {
+                  rawDest = rest.slice(0, sp);
                   afterDest = rest.slice(sp).trim();
                 }
               }
               const normalizedLabel = normalizeRefLabel(combined.slice(1, closeBracket));
+              const parsedDest = unescapeLinkDest(rawDest);
+              const recordDef = () => {
+                if (!definedRefLabels.has(normalizedLabel)) {
+                  definedRefLabels.set(normalizedLabel, parsedDest);
+                }
+              };
               // B12-22: Consume escape-aware single- or multi-line CommonMark §4.7 titles delimited by
               // "...", '...', or (...) across non-blank lines (never crossing blank lines) before emitting prose.
               const consumeTitleStartingAt = (firstLineText, lineIdx) => {
@@ -259,7 +276,7 @@ jobs:
               if (afterDest) {
                 const titleEnd = consumeTitleStartingAt(afterDest, endLine);
                 if (titleEnd === -1) return -1;
-                definedRefLabels.add(normalizedLabel);
+                recordDef();
                 return titleEnd;
               }
               // Optional single- or multi-line title starting on the following non-blank line.
@@ -267,11 +284,11 @@ jobs:
                 const nxt = lines[endLine + 1].trim();
                 const titleEnd = consumeTitleStartingAt(nxt, endLine + 1);
                 if (titleEnd !== -1) {
-                  definedRefLabels.add(normalizedLabel);
+                  recordDef();
                   return titleEnd;
                 }
               }
-              definedRefLabels.add(normalizedLabel);
+              recordDef();
               return endLine + 1;
             };
 
@@ -279,16 +296,17 @@ jobs:
               let j = openParenIdx + 1;
               const n = text.length;
               while (j < n && /[ \t\n]/.test(text[j])) j++;
-              if (j >= n) return -1;
-              if (text[j] === ')') return j + 1;
+              if (j >= n) return null;
+              if (text[j] === ')') return { end: j + 1, dest: '' };
               // Destination
+              const destStart = j;
               if (text[j] === '<') {
                 j++;
                 while (j < n && text[j] !== '>' && text[j] !== '\n') {
                   if (text[j] === '\\' && j + 1 < n) j += 2;
                   else j++;
                 }
-                if (j >= n || text[j] !== '>') return -1;
+                if (j >= n || text[j] !== '>') return null;
                 j++;
               } else {
                 let parens = 0;
@@ -304,9 +322,11 @@ jobs:
                   j++;
                 }
               }
+              const rawDest = text.slice(destStart, j);
+              const parsedDest = unescapeLinkDest(rawDest);
               const beforeWs = j;
               while (j < n && /[ \t\n]/.test(text[j])) j++;
-              if (j < n && text[j] === ')') return j + 1;
+              if (j < n && text[j] === ')') return { end: j + 1, dest: parsedDest };
               // Optional title (must be preceded by whitespace)
               if (j > beforeWs && j < n && (text[j] === '"' || text[j] === "'" || text[j] === '(')) {
                 const closeCh = text[j] === '(' ? ')' : text[j];
@@ -315,12 +335,12 @@ jobs:
                   if (text[j] === '\\' && j + 1 < n) j += 2;
                   else j++;
                 }
-                if (j >= n || text[j] !== closeCh) return -1;
+                if (j >= n || text[j] !== closeCh) return null;
                 j++;
                 while (j < n && /[ \t\n]/.test(text[j])) j++;
-                if (j < n && text[j] === ')') return j + 1;
+                if (j < n && text[j] === ')') return { end: j + 1, dest: parsedDest };
               }
-              return -1;
+              return null;
             };
 
             const findMatchingBracket = (text, openIdx) => {
@@ -425,6 +445,47 @@ jobs:
               return null;
             };
 
+            // B29-14: Validate link destinations before keeping linked issue references in prose so
+            // external links such as `Fixes [#67](https://github.com/other/project/issues/67)` or
+            // mismatched issue destinations never label unrelated local issues in this repository!
+            const decodeDestEntities = (rawDest) => {
+              let out = '';
+              let i = 0;
+              const s = String(rawDest || '');
+              while (i < s.length) {
+                if (s[i] === '&') {
+                  const ent = tryDecodeHtmlEntityAt(s, i);
+                  if (ent) {
+                    out += ent.decoded;
+                    i += ent.length;
+                    continue;
+                  }
+                }
+                out += s[i++];
+              }
+              return out.replace(/^[\x00-\x20]+|[\x00-\x20]+$/g, '');
+            };
+            const extractLocalIssueNumberFromDest = (rawDest) => {
+              const cleaned = decodeDestEntities(rawDest);
+              const m = cleaned.match(/^https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)(?:\/?(?:[?#].*)?)?$/i);
+              if (!m) return null;
+              const num = parseInt(m[1], 10);
+              return Number.isInteger(num) && num > 0 ? num : null;
+            };
+            const filterLinkedLabelProse = (labelText, rawDest) => {
+              const destIssueNum = extractLocalIssueNumberFromDest(rawDest);
+              return labelText.replace(
+                /(?:https:\/\/github\.com\/xykong\/flux-markdown\/issues\/|xykong\/flux-markdown#|#)(\d+)\b/gi,
+                (match, numStr) => {
+                  const labelNum = parseInt(numStr, 10);
+                  if (destIssueNum !== null && labelNum === destIssueNum) {
+                    return match;
+                  }
+                  return ' ';
+                }
+              );
+            };
+
             const extractInlineProse = (paragraph) => {
               let out = '';
               let i = 0;
@@ -474,8 +535,8 @@ jobs:
                   const closeBracket = findMatchingBracket(paragraph, i + 1);
                   if (closeBracket !== -1) {
                     if (paragraph[closeBracket + 1] === '(') {
-                      const tailEnd = parseInlineLinkTail(paragraph, closeBracket + 1);
-                      if (tailEnd !== -1) { out += ' '; i = tailEnd; continue; }
+                      const tail = parseInlineLinkTail(paragraph, closeBracket + 1);
+                      if (tail !== null) { out += ' '; i = tail.end; continue; }
                     } else if (paragraph[closeBracket + 1] === '[') {
                       const refEnd = findMatchingBracket(paragraph, closeBracket + 1);
                       if (refEnd !== -1) {
@@ -498,15 +559,15 @@ jobs:
                   }
                 }
                 // Links `[label](dest "title")`, `[label][ref]`, `[label][]`, and defined shortcut `[label]`
-                // (with `[ref]: dest`): keep ONLY parsed visible label text; require defined label for references (B10-21, B12-38).
+                // (with `[ref]: dest`): validate destination before keeping linked issue numbers (B10-21, B12-38, B29-14).
                 if (ch === '[') {
                   const closeBracket = findMatchingBracket(paragraph, i);
                   if (closeBracket !== -1) {
                     if (paragraph[closeBracket + 1] === '(') {
-                      const tailEnd = parseInlineLinkTail(paragraph, closeBracket + 1);
-                      if (tailEnd !== -1) {
-                        out += extractInlineProse(paragraph.slice(i + 1, closeBracket));
-                        i = tailEnd;
+                      const tail = parseInlineLinkTail(paragraph, closeBracket + 1);
+                      if (tail !== null) {
+                        out += filterLinkedLabelProse(extractInlineProse(paragraph.slice(i + 1, closeBracket)), tail.dest);
+                        i = tail.end;
                         continue;
                       }
                     } else if (paragraph[closeBracket + 1] === '[') {
@@ -515,7 +576,10 @@ jobs:
                         const rawRef = paragraph.slice(closeBracket + 2, refEnd);
                         const refLabel = normalizeRefLabel(rawRef.trim() ? rawRef : paragraph.slice(i + 1, closeBracket));
                         if (refLabel && definedRefLabels.has(refLabel)) {
-                          out += extractInlineProse(paragraph.slice(i + 1, closeBracket));
+                          out += filterLinkedLabelProse(
+                            extractInlineProse(paragraph.slice(i + 1, closeBracket)),
+                            definedRefLabels.get(refLabel)
+                          );
                           i = refEnd + 1;
                           continue;
                         }
@@ -523,7 +587,10 @@ jobs:
                     } else {
                       const shortcutLabel = normalizeRefLabel(paragraph.slice(i + 1, closeBracket));
                       if (shortcutLabel && definedRefLabels.has(shortcutLabel)) {
-                        out += extractInlineProse(paragraph.slice(i + 1, closeBracket));
+                        out += filterLinkedLabelProse(
+                          extractInlineProse(paragraph.slice(i + 1, closeBracket)),
+                          definedRefLabels.get(shortcutLabel)
+                        );
                         i = closeBracket + 1;
                         continue;
                       }
@@ -1010,7 +1077,13 @@ jobs:
                   continue;
                 }
 
-                if (issue.labels.some(l => l.name === targetLabel || l.name === 'done')) {
+                // B29-24: Compare lifecycle label names case-insensitively (matching GitHub's
+                // case-insensitive label namespace and classify-issues.yml).
+                const targetLabelLower = targetLabel.toLowerCase();
+                if (issue.labels.some(l => {
+                  const lname = String(l?.name || '').toLowerCase();
+                  return lname === targetLabelLower || lname === 'done';
+                })) {
                   console.log(`Issue #${issueNumber} already labeled.`);
                   continue;
                 }

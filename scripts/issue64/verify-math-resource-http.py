@@ -725,6 +725,11 @@ def validate_probe_outputs(
         raise ValueError(f'Math resource probe output is not a JSON object: {math_obj!r}')
     if math_obj.get('recovered') is not True:
         raise ValueError(f'Math resource probe did not confirm recovered=true: {math_obj!r}')
+    if math_obj.get('recoveryFormulaRendered') is not True:
+        raise ValueError(f'Math resource probe did not confirm recoveryFormulaRendered=true: {math_obj!r}')
+    rec_text = math_obj.get('recoveryFormulaText')
+    if not isinstance(rec_text, str) or ''.join(rec_text.split()) != 'y=2':
+        raise ValueError(f'Math resource probe recoveryFormulaText must match y=2 (got {rec_text!r})')
     cases = math_obj.get('cases')
     if not isinstance(cases, list) or len(cases) != 3:
         raise ValueError(f'Math resource probe must return exactly 3 case records (got {cases!r})')

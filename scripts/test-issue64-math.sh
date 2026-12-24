@@ -191,8 +191,10 @@ def build_strict_inventory(root: Path, label: str) -> dict[str, dict[str, str]]:
         raise SystemExit(f'{label} not accessible ({root}): {exc}')
     if not stat.S_ISDIR(root_st.st_mode):
         raise SystemExit(f'{label} must be a real directory, not a symlink or file: {root}')
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
     inv: dict[str, dict[str, str]] = {}
-    for cur_dir, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    for cur_dir, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_raise_walk_error):
         dirnames.sort()
         filenames.sort()
         cur_p = Path(cur_dir)
@@ -468,8 +470,10 @@ end_commit=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
 end_status_sha=hashlib.sha256(subprocess.check_output(['git','status','--porcelain','-z'])).hexdigest()
 end_src_hashes={n:hashlib.sha256(Path(n).read_bytes()).hexdigest() for n in start_pin['validationSourceHashes']}
 end_frozen_hashes={n:hashlib.sha256((frozen_val/n).read_bytes()).hexdigest() for n in start_pin['validationSourceHashes']}
+def _raise_end_walk_error(exc: OSError) -> None:
+    raise exc
 end_dist_inv={}
-for cur_dir, dirnames, filenames in os.walk(frozen_dist, topdown=True, followlinks=False):
+for cur_dir, dirnames, filenames in os.walk(frozen_dist, topdown=True, followlinks=False, onerror=_raise_end_walk_error):
     dirnames.sort(); filenames.sort()
     cur_p = Path(cur_dir)
     for dname in dirnames:

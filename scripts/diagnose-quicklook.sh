@@ -654,9 +654,16 @@ else
     run_bounded_into registrations "$PLUGINKIT_BIN" -m -A -D -i com.xykong.Markdown.QuickLook || registration_status=$?
 fi
 if [ "$registration_status" -eq 0 ]; then
+    # B29-26: Match exact extension identifier boundaries and parse optional leading +/- marker
+    # with or without intervening spaces (consistent with install.sh and install-flux-markdown.sh).
     printf '%s\n' "$registrations" | /usr/bin/awk '
-        /com\.xykong\.Markdown\.QuickLook\(/ {
-            total++; if ($1 == "+") enabled++; if ($1 == "-") disabled++;
+        /^[[:space:]]*([+\-!?][[:space:]]*)?com\.xykong\.Markdown\.QuickLook($|\(|[[:space:]])/ {
+            total++
+            line = $0
+            sub(/^[[:space:]]+/, "", line)
+            marker = substr(line, 1, 1)
+            if (marker == "+") enabled++
+            else if (marker == "-") disabled++
         }
         END { printf "extension_registrations=%d\nextension_enabled_registrations=%d\nextension_disabled_registrations=%d\n", total, enabled, disabled }'
 else

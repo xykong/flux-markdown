@@ -634,6 +634,85 @@ if [ -n "$UNSTAGED_NON_APPCAST" ]; then
     exit 1
 fi
 
+# B29-08: Reconcile any interrupted appcast.xml commit-to-index transition recorded in
+# `build/artifacts/.appcast-commit-intent.json` BEFORE preflight validation, repairing ONLY the
+# exact intermediate state (HEAD == new_commit, tree & worktree match recorded blob/mode, live
+# stage-0 still equals orig_idx) atomically under Git's `index.lock`!
+python3 - "$SCRIPT_DIR" <<'PY_RECONCILE_APPCAST_INTENT'
+import hashlib, json, os, stat, subprocess, sys
+from pathlib import Path
+
+script_dir = Path(sys.argv[1]).resolve()
+marker = Path('build/artifacts/.appcast-commit-intent.json')
+if not marker.is_file() or marker.is_symlink():
+    raise SystemExit(0)
+try:
+    rec = json.loads(marker.read_text(encoding='utf-8'))
+except (json.JSONDecodeError, ValueError, TypeError, OSError) as exc:
+    sys.exit(f'❌ Unreadable Sparkle appcast commit intent {marker} ({exc}); resolve manually before publishing.')
+if not isinstance(rec, dict) or rec.get('path') != 'appcast.xml':
+    sys.exit(f'❌ Malformed Sparkle appcast commit intent {marker}; resolve manually before publishing.')
+
+def git_out(*args: str) -> str:
+    return subprocess.check_output(['git', *args], text=True)
+
+cur_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+if cur_head == rec.get('old_head'):
+    marker.unlink(missing_ok=True)
+    raise SystemExit(0)
+if cur_head != rec.get('new_commit'):
+    raise SystemExit(0)
+
+head_lines = [l for l in git_out('ls-tree', 'HEAD', '--', 'appcast.xml').splitlines() if l.strip()]
+if len(head_lines) != 1:
+    raise SystemExit(0)
+hm = head_lines[0].split('\t', 1)[0].split()
+if len(hm) < 3 or hm[0] != rec.get('head_mode') or hm[2] != rec.get('blob_oid'):
+    raise SystemExit(0)
+p = Path('appcast.xml')
+if not p.is_file() or p.is_symlink():
+    raise SystemExit(0)
+st = os.lstat(p)
+wt_mode = '100755' if (st.st_mode & 0o111) else '100644'
+if wt_mode != rec.get('head_mode') or hashlib.sha256(p.read_bytes()).hexdigest() != rec.get('expected_sha256'):
+    raise SystemExit(0)
+
+sys.path.insert(0, str(script_dir))
+from git_index_sync import sync_git_index_entries_atomically, verify_live_index_reconciled
+if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE'):
+    Path(os.environ['FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
+if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_RELEASE_FILE'):
+    import time as _t_ac
+    _dl_ac = _t_ac.monotonic() + 10.0
+    while _t_ac.monotonic() < _dl_ac and not Path(os.environ['FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_RELEASE_FILE']).exists():
+        _t_ac.sleep(0.02)
+sync_entries = {
+    'appcast.xml': {
+        'orig_idx_mode': rec['orig_idx_mode'],
+        'orig_idx_oid': rec['orig_idx_oid'],
+        'new_mode': rec['head_mode'],
+        'new_oid': rec['blob_oid'],
+    }
+}
+lock_to = float(os.environ.get('FLUX_GIT_INDEX_LOCK_TIMEOUT', '5.0'))
+sync_ok, _ = sync_git_index_entries_atomically(
+    '.', sync_entries, lock_timeout=lock_to, marker_hint=marker
+)
+if not sync_ok:
+    sys.exit(
+        f'❌ Could not acquire Git index lock to reconcile interrupted appcast.xml commit; '
+        f'retaining {marker} for retry.'
+    )
+reconciled, _ = verify_live_index_reconciled('.', sync_entries)
+if not reconciled:
+    sys.exit(
+        f'❌ Live Git index for appcast.xml still holds stale pre-commit entry after reconciliation; '
+        f'retaining {marker}.'
+    )
+marker.unlink(missing_ok=True)
+sys.stderr.write('ℹ️  Reconciled interrupted Git index update for committed appcast.xml.\n')
+PY_RECONCILE_APPCAST_INTENT
+
 # B19-11 & B27-16: Pin and validate HEAD, stage-0 index, and working-tree type/mode/blob of
 # appcast.xml BEFORE generate-appcast.sh so a staged mode-only edit (`--chmod=+x`) or worktree
 # mode edit can NEVER be silently consumed or published!
@@ -1479,11 +1558,11 @@ python3 "$SCRIPT_DIR/write-appcast-item.py" \
 # isolated GIT_INDEX_FILE, checking HEAD/stage-0/worktree modes + blobs BEFORE moving HEAD and
 # reconciling the real index ONLY if its stage-0 (mode, oid) still matches preflight!
 if ! git diff --quiet -- appcast.xml || ! git diff --cached --quiet -- appcast.xml; then
-    python3 - "$FROZEN_APPCAST_SHA256" "$PREFLIGHT_HEAD_APPCAST_MODE" "$PREFLIGHT_INDEX_APPCAST_SHA" "$PREFLIGHT_INDEX_APPCAST_MODE" "$PREFLIGHT_INDEX_APPCAST_OID" "chore(sparkle): update appcast.xml for $TAG" <<'PY_COMMIT_APPCAST'
-import hashlib, os, stat, subprocess, sys, tempfile
+    python3 - "$FROZEN_APPCAST_SHA256" "$PREFLIGHT_HEAD_APPCAST_MODE" "$PREFLIGHT_INDEX_APPCAST_SHA" "$PREFLIGHT_INDEX_APPCAST_MODE" "$PREFLIGHT_INDEX_APPCAST_OID" "chore(sparkle): update appcast.xml for $TAG" "$SCRIPT_DIR" <<'PY_COMMIT_APPCAST'
+import hashlib, json, os, stat, subprocess, sys, tempfile
 from pathlib import Path
 
-frozen_sha, expected_mode, preflight_idx_sha, preflight_idx_mode, preflight_idx_oid, commit_msg = sys.argv[1:7]
+frozen_sha, expected_mode, preflight_idx_sha, preflight_idx_mode, preflight_idx_oid, commit_msg, script_dir_s = sys.argv[1:8]
 
 def git_out(*args: str) -> str:
     return subprocess.check_output(['git', *args], text=True)
@@ -1520,6 +1599,7 @@ blob_oid = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], inpu
 git_dir = Path(git_out('rev-parse', '--git-dir').strip())
 tfd, tmp_idx = tempfile.mkstemp(prefix='flux-appcast-idx-', dir=str(git_dir))
 os.close(tfd)
+ac_marker = Path('build/artifacts/.appcast-commit-intent.json')
 try:
     os.unlink(tmp_idx)
     iso_env = os.environ.copy()
@@ -1538,20 +1618,74 @@ try:
     rc_parts = recheck_lines[0].split('\t', 1)[0].split()
     if len(rc_parts) < 3 or rc_parts[2] != '0' or rc_parts[0] != cur_idx_mode or rc_parts[1] != cur_idx_oid:
         sys.exit('❌ Concurrent staged index edit on appcast.xml right before commit; leaving HEAD and index untouched.')
+    # B29-08: Persist exact pre-HEAD-advance transition journal BEFORE `git update-ref` so a crash
+    # between `update-ref` and index sync can safely reconcile on restart!
+    ac_marker.parent.mkdir(parents=True, exist_ok=True)
+    mfd, mtmp = tempfile.mkstemp(prefix='.ac-commit-', suffix='.tmp', dir=str(ac_marker.parent))
+    try:
+        with os.fdopen(mfd, 'w', encoding='utf-8') as mfh:
+            mfh.write(json.dumps({
+                'path': 'appcast.xml',
+                'old_head': old_head,
+                'new_commit': new_commit,
+                'head_mode': expected_mode,
+                'blob_oid': blob_oid,
+                'orig_idx_mode': cur_idx_mode,
+                'orig_idx_oid': cur_idx_oid,
+                'expected_sha256': frozen_sha,
+            }, sort_keys=True) + '\n')
+            mfh.flush()
+            os.fsync(mfh.fileno())
+        os.replace(mtmp, ac_marker)
+    except BaseException:
+        try:
+            os.unlink(mtmp)
+        except OSError:
+            pass
+        raise
     subprocess.run(['git', 'update-ref', '-m', f'commit: {commit_msg}', 'HEAD', new_commit, old_head], check=True)
+    if os.environ.get('FLUX_TEST_STOP_AFTER_APPCAST_UPDATE_REF') == '1':
+        os._exit(96)
 finally:
     try:
         os.unlink(tmp_idx)
     except OSError:
         pass
 
-# Reconcile the real index ONLY if its stage-0 entry still matches our pre-commit tuple!
-post_lines = [l for l in git_out('ls-files', '--stage', '--', 'appcast.xml').splitlines() if l.strip()]
-if len(post_lines) == 1:
-    pm = post_lines[0].split('\t', 1)[0].split()
-    if len(pm) >= 3 and pm[2] == '0' and pm[0] == cur_idx_mode and pm[1] == cur_idx_oid:
-        subprocess.run(['git', 'update-index', '--cacheinfo', f'{expected_mode},{blob_oid},appcast.xml'], check=True)
-        subprocess.run(['git', 'update-index', '--refresh', '--', 'appcast.xml'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+# B29-04: Synchronize the real index atomically under Git's `index.lock`, preserving any
+# concurrent staged edit on appcast.xml!
+sys.path.insert(0, str(Path(script_dir_s).resolve()))
+from git_index_sync import sync_git_index_entries_atomically, verify_live_index_reconciled
+if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE'):
+    Path(os.environ['FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
+if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_RELEASE_FILE'):
+    import time as _t_ac
+    _dl_ac = _t_ac.monotonic() + 10.0
+    while _t_ac.monotonic() < _dl_ac and not Path(os.environ['FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_RELEASE_FILE']).exists():
+        _t_ac.sleep(0.02)
+sync_entries = {
+    'appcast.xml': {
+        'orig_idx_mode': cur_idx_mode,
+        'orig_idx_oid': cur_idx_oid,
+        'new_mode': expected_mode,
+        'new_oid': blob_oid,
+    }
+}
+lock_to = float(os.environ.get('FLUX_GIT_INDEX_LOCK_TIMEOUT', '5.0'))
+sync_ok, _ = sync_git_index_entries_atomically(
+    '.', sync_entries, lock_timeout=lock_to, marker_hint=ac_marker
+)
+if not sync_ok:
+    sys.exit(
+        f'❌ Committed appcast.xml at {new_commit[:12]}, but timed out waiting for Git index lock; '
+        f'retaining {ac_marker} for retry.'
+    )
+reconciled, _ = verify_live_index_reconciled('.', sync_entries)
+if reconciled:
+    try:
+        ac_marker.unlink(missing_ok=True)
+    except OSError:
+        pass
 PY_COMMIT_APPCAST
 fi
 # Pin the exact publication commit OID ONCE, validate appcast.xml mode+bytes, macports/Portfile, and post-tag

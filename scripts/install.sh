@@ -30,24 +30,36 @@ case "$INSTALL_MODE" in
 esac
 
 APP_DIR="${FLUX_INSTALL_APPDIR:-/Applications}"
-# B27-05, B28-02 & B28-05: Resolve BOTH relative FLUX_INSTALL_APPDIR (and normalize trailing slashes)
-# AND any explicitly supplied relative EXPLICIT_APP_PATH / APP_PATH against the caller's original
-# working directory BEFORE constructing journal paths or locating the built bundle!
-if [ -n "$APP_DIR" ]; then
-    APP_DIR=$(python3 - "$ORIG_PWD" "$APP_DIR" <<'PY_ABS_APPDIR'
+# B27-05, B28-02, B28-05 & B29-10: Resolve BOTH FLUX_INSTALL_APPDIR AND EXPLICIT_APP_PATH / APP_PATH
+# against ORIG_PWD by walking path components left-to-right and resolving existing symlinks BEFORE
+# processing `..` (matching kernel filesystem traversal instead of lexical normpath collapse!).
+_resolve_install_path() {
+    python3 - "$ORIG_PWD" "$1" <<'PY_RESOLVE_PATH'
 import os, sys
+
 base, raw = sys.argv[1], sys.argv[2]
-print(os.path.normpath(raw if os.path.isabs(raw) else os.path.join(base, raw)))
-PY_ABS_APPDIR
-    )
+path = raw if os.path.isabs(raw) else os.path.join(base, raw)
+cur = "/"
+parts = [p for p in path.split("/") if p and p != "."]
+for part in parts:
+    if part == "..":
+        if not os.path.isdir(cur):
+            sys.exit(f"❌ Invalid path {raw!r}: cannot traverse '..' from non-directory {cur!r}")
+        cur = os.path.dirname(cur)
+        continue
+    nxt = os.path.join(cur, part)
+    if os.path.islink(nxt):
+        cur = os.path.realpath(nxt)
+    else:
+        cur = nxt
+print(os.path.realpath(cur))
+PY_RESOLVE_PATH
+}
+if [ -n "$APP_DIR" ]; then
+    APP_DIR=$(_resolve_install_path "$APP_DIR")
 fi
-if [ -n "$EXPLICIT_APP_PATH" ] && [[ "$EXPLICIT_APP_PATH" != /* ]]; then
-    EXPLICIT_APP_PATH=$(python3 - "$ORIG_PWD" "$EXPLICIT_APP_PATH" <<'PY_ABS_SRCAPP'
-import os, sys
-base, rel = sys.argv[1], sys.argv[2]
-print(os.path.normpath(os.path.join(base, rel)))
-PY_ABS_SRCAPP
-    )
+if [ -n "$EXPLICIT_APP_PATH" ]; then
+    EXPLICIT_APP_PATH=$(_resolve_install_path "$EXPLICIT_APP_PATH")
 fi
 DEFAULTS_BIN="${FLUX_DEFAULTS_BIN:-/usr/bin/defaults}"
 LSREGISTER_BIN="${FLUX_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"

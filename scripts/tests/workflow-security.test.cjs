@@ -894,11 +894,13 @@ test('B7-22: label-merged-pr excludes lazy blockquotes, >=5-space list code, HTM
   assert.deepEqual(await runBody('- Does not\n- fix #42'), [42]);
   assert.deepEqual(await runBody('- Regular item\nfixes #73'), [73]);
 
-  // B9-34: Shortcut reference image alt text is stripped when its reference definition exists,
-  // while an ordinary visible shortcut reference link keeps its visible label text.
+  // B9-34 & B29-14: Shortcut reference image alt text is stripped when its reference definition
+  // exists, while a visible shortcut reference link labels local issue #14 ONLY when its destination
+  // points to this repository's issue #14 (external URLs like example.org are excluded!).
   assert.deepEqual(await runBody('![Fixes #12]\n\n[Fixes #12]: image.png'), []);
   assert.deepEqual(await runBody('![Fixes #13][]\n\n[fixes #13]: image.png'), []);
-  assert.deepEqual(await runBody('[Fixes #14]\n\n[fixes #14]: https://example.org'), [14]);
+  assert.deepEqual(await runBody('[Fixes #14]\n\n[fixes #14]: https://github.com/xykong/flux-markdown/issues/14'), [14]);
+  assert.deepEqual(await runBody('[Fixes #14]\n\n[fixes #14]: https://example.org'), []);
 
   // B12-22: Multiline double-quoted, single-quoted, and parenthesized reference titles are metadata
   // and must NOT emit prose, while a real positive reference in the same PR body IS labeled.
@@ -1260,7 +1262,97 @@ test('B28-27 & B28-28: go/check.cjs rejects directory script URLs and case-folde
     assert.throws(() => runHtml('redirect&PERIOD;js'), /does not exist/i);
     assert.equal(runHtml('redirect&#46;js').length, 1);
     assert.throws(() => runHtml('redirect&amp;period;js'), /does not exist/i);
+
+    // B29-16: Nonbreaking spaces (`&nbsp;` and literal U+00A0) are NOT stripped as URL whitespace!
+    assert.throws(() => runHtml('&nbsp;redirect.js'), /does not exist/i);
+    assert.throws(() => runHtml('\u00a0redirect.js'), /does not exist/i);
+    assert.throws(() => runHtml('redirect.js&nbsp;'), /does not exist/i);
+    assert.equal(runHtml('  redirect.js  ').length, 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('B29-14 & B29-24: label-merged-pr ignores external/mismatched linked issue numbers and compares Done/pending labels case-insensitively', async () => {
+  const wf = parseWorkflowYaml('label-merged-pr.yml');
+  const scriptStep = wf.jobs['mark-pending-release-on-merge'].steps.find(s => s.with && s.with.script);
+  assert.ok(scriptStep, 'label-merged-pr script step must exist');
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', scriptStep.with.script);
+
+  async function runCase(body, issueLabelsByNum = {}) {
+    const added = [];
+    const failed = [];
+    const github = {
+      rest: {
+        pulls: {
+          get: async () => ({
+            data: { number: 300, merged: true, state: 'closed', body },
+          }),
+        },
+        issues: {
+          get: async ({ issue_number }) => ({
+            data: {
+              number: issue_number,
+              labels: (issueLabelsByNum[issue_number] || []).map(name => ({ name })),
+            },
+          }),
+          addLabels: async ({ issue_number, labels }) => {
+            added.push({ issue_number, labels });
+          },
+        },
+      },
+    };
+    const context = {
+      eventName: 'pull_request_target',
+      repo: { owner: 'xykong', repo: 'flux-markdown' },
+      payload: {
+        repository: { default_branch: 'master' },
+        pull_request: { number: 300, merged: true, base: { ref: 'master' }, body },
+      },
+    };
+    const core = { setFailed: msg => failed.push(msg) };
+    await runScript(github, context, core);
+    assert.deepEqual(failed, [], `Unexpected failure: ${failed.join('; ')}`);
+    return added;
+  }
+
+  // B29-14: External inline link, external reference link, external shortcut link, and mismatched local link must NOT label local issues!
+  assert.deepEqual(
+    await runCase('Fixes [#67](https://github.com/other/project/issues/67)'),
+    [],
+    'External inline link [#67] must not label local issue #67'
+  );
+  assert.deepEqual(
+    await runCase('Fixes [#67][ext]\n\n[ext]: https://github.com/other/project/issues/67'),
+    [],
+    'External reference link [#67][ext] must not label local issue #67'
+  );
+  assert.deepEqual(
+    await runCase('Fixes [#67]\n\n[#67]: https://github.com/other/project/issues/67'),
+    [],
+    'External shortcut link [#67] must not label local issue #67'
+  );
+  assert.deepEqual(
+    await runCase('Fixes [#67](https://github.com/xykong/flux-markdown/issues/99)'),
+    [],
+    'Mismatched local link label #67 pointing to #99 must not label #67'
+  );
+  // Valid local inline, reference, and shortcut links MUST still label local issues!
+  assert.deepEqual(
+    (await runCase('Fixes [#67](https://github.com/xykong/flux-markdown/issues/67) and Closes [#68][loc]\n\n[loc]: https://github.com/xykong/flux-markdown/issues/68')).map(x => x.issue_number).sort((a, b) => a - b),
+    [67, 68],
+    'Verified local inline and reference links must still label their local issues'
+  );
+
+  // B29-24: Case-insensitive comparison for Done / pending-release labels!
+  assert.deepEqual(
+    await runCase('Fixes #12 and Fixes #13 and Fixes #14', {
+      12: ['Done'],
+      13: ['PENDING-RELEASE'],
+      14: ['bug'],
+    }),
+    [{ issue_number: 14, labels: ['pending-release'] }],
+    'Issues already carrying Done or PENDING-RELEASE (any case) must be skipped while #14 is labeled'
+  );
 });

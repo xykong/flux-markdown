@@ -16,7 +16,7 @@ maintainers         {@xykong gmail.com:xy.kong} openmaintainer
 
 description         Markdown previews in Finder QuickLook with diagrams and math
 long_description    FluxMarkdown is a macOS QuickLook extension for Markdown files. \
-                    It renders Mermaid diagrams, KaTeX math, GitHub Flavored Markdown \
+                    It renders Mermaid diagrams, MathJax math, GitHub Flavored Markdown \
                     (including Alerts), syntax-highlighted code blocks, Vega/Vega-Lite \
                     charts, and Graphviz DOT diagrams. Features include an interactive \
                     table of contents, YAML frontmatter display, PDF and HTML export, \

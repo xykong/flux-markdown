@@ -26,7 +26,10 @@ if ! [[ "$ORIG_BUILD" =~ ^[0-9]+$ ]]; then
     echo "❌ Invalid original CFBundleVersion in source app: '$ORIG_BUILD'" >&2
     exit 1
 fi
-if [ "$ORIG_BUILD" -le 0 ]; then
+# B29-29: Force base-10 conversion with `10#` so zero-padded decimal builds like `08` or `010`
+# never fail or miscompute as octal in Bash arithmetic!
+ORIG_BUILD_DEC=$((10#$ORIG_BUILD))
+if [ "$ORIG_BUILD_DEC" -le 0 ]; then
     echo "❌ Cannot construct a strictly lower build below CFBundleVersion=$ORIG_BUILD." >&2
     exit 1
 fi
@@ -34,13 +37,14 @@ fi
 if [ -n "$TEST_BUILD_ARG" ]; then
     TEST_BUILD="$TEST_BUILD_ARG"
 else
-    TEST_BUILD=$((ORIG_BUILD - 1))
+    TEST_BUILD=$((ORIG_BUILD_DEC - 1))
 fi
 if ! [[ "$TEST_BUILD" =~ ^[0-9]+$ ]]; then
     echo "❌ Invalid test build number '$TEST_BUILD' (expected non-negative integer)." >&2
     exit 2
 fi
-if [ "$TEST_BUILD" -ge "$ORIG_BUILD" ]; then
+TEST_BUILD_DEC=$((10#$TEST_BUILD))
+if [ "$TEST_BUILD_DEC" -ge "$ORIG_BUILD_DEC" ]; then
     echo "❌ Test build ($TEST_BUILD) must be strictly lower than source app build ($ORIG_BUILD)." >&2
     exit 2
 fi
