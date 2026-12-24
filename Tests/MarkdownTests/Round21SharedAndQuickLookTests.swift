@@ -563,14 +563,14 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
             ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown.")
         )
 
-        // 3. Local validation rejection (notes > 8,000 UTF-8 bytes) also surfaces failure without launching.
+        // 3. Local validation rejection (notes > 8,000 UTF-8 bytes) also surfaces specific guidance without launching (Q25-13).
         let callsBeforeOversized = capturedDirectOpIDs.count
         win.notesTextForTesting = String(repeating: "a", count: 8200)
         win.clickSubmitForTesting()
         XCTAssertEqual(capturedDirectOpIDs.count, callsBeforeOversized, "Oversized notes must reject locally without XPC launch")
         XCTAssertEqual(
             win.statusTextForTesting,
-            ErrorFeedback.text("The feedback page could not be opened. Copy the report, then use Help → Report an Issue in FluxMarkdown.")
+            ErrorFeedback.text("The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.")
         )
         XCTAssertFalse(win.isFailureActionsHiddenForTesting)
     }

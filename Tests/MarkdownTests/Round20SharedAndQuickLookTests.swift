@@ -823,7 +823,7 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(matWindow.hostHandoffRetryButtonForTesting.title, ErrorFeedback.text("Continue in FluxMarkdown"))
         XCTAssertEqual(
             matWindow.statusTextForTesting,
-            ErrorFeedback.text("FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy or save this report.")
+            ErrorFeedback.text("FluxMarkdown did not confirm opening to attach materials. It may still open—wait a moment, retry the same request, or copy this report.")
         )
         XCTAssertNotEqual(
             matWindow.statusTextForTesting,
@@ -845,7 +845,7 @@ final class Round20SharedAndQuickLookTests: XCTestCase {
         XCTAssertFalse(matWindow.hostHandoffRetryButtonForTesting.isHidden)
         XCTAssertEqual(
             matWindow.statusTextForTesting,
-            ErrorFeedback.text("FluxMarkdown could not be opened to attach materials. Copy or save this report, or try opening FluxMarkdown again.")
+            ErrorFeedback.text("FluxMarkdown could not be opened to attach materials. Copy this report, or try opening FluxMarkdown again.")
         )
         matNextOutcome = .confirmed
         matWindow.clickHostHandoffRetryForTesting()
