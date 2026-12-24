@@ -83,6 +83,10 @@ public class SharedPreferenceStore {
     /// Monotonic revision incremented on every cache update so consumers can distinguish a late
     /// disk read that settled after a refresh timeout from an older snapshot (Q26-01).
     private var cacheRevision: UInt64 = 1
+    /// Monotonic epoch incremented on EVERY local write, removal, synchronize commit, or migration
+    /// commit so a slow async refresh that read older bytes before a save can NEVER roll back the
+    /// completed save in memory (Q29-17).
+    private var mutationEpoch: UInt64 = 0
     private var dirtyValues: [String: Any] = [:]
     private var dirtyRemovals: Set<String> = []
     private var dirtyKeyRevisions: [String: UInt64] = [:]
@@ -526,6 +530,7 @@ public class SharedPreferenceStore {
                     for (key, value) in dirtyValues { refreshed[key] = value }
                     cache = refreshed
                     cacheRevision &+= 1
+                    mutationEpoch &+= 1
                     if let fp { snapshotState = .valid(fp) }
                 }
                 return []
@@ -565,6 +570,7 @@ public class SharedPreferenceStore {
                     for (key, value) in dirtyValues { updatedCache[key] = value }
                     cache = updatedCache
                     cacheRevision &+= 1
+                    mutationEpoch &+= 1
                     snapshotState = newFingerprint.map { .valid($0) } ?? .uninitialized
                 }
                 return applied
@@ -600,7 +606,8 @@ public class SharedPreferenceStore {
             if let b = dirtyVal as? Bool {
                 return .explicit(b)
             }
-            return .verifiedMissing
+            // Q29-18: Present non-Boolean value is malformed, NOT absent.
+            return .unavailable
         }
         switch snapshotState {
         case .valid:
@@ -611,6 +618,9 @@ public class SharedPreferenceStore {
                 if let b = raw as? Bool {
                     return .explicit(b)
                 }
+                // Q29-18: Present non-Boolean value (e.g. String "false") must return `.unavailable`
+                // rather than `.verifiedMissing` so opt-out preferences never silently default to true.
+                return .unavailable
             }
             return .verifiedMissing
         case .absent:
@@ -816,8 +826,8 @@ public class SharedPreferenceStore {
         let reader = diskDataReaderForTesting
         let hook = afterDiskReadBeforeFingerprintCapture
         let afterFinalHook = afterFinalFingerprintBeforeCommitForTesting
-        let (currentState, backoffUntil, lastTransientFP): (SnapshotState, TimeInterval, FileFingerprint?) = queue.sync {
-            (snapshotState, transientRetryBackoffUntil, lastTransientFailureFingerprint)
+        let (currentState, backoffUntil, lastTransientFP, startMutationEpoch): (SnapshotState, TimeInterval, FileFingerprint?, UInt64) = queue.sync {
+            (snapshotState, transientRetryBackoffUntil, lastTransientFailureFingerprint, mutationEpoch)
         }
 
         refreshIOQueue.async { [weak self] in
@@ -850,6 +860,16 @@ public class SharedPreferenceStore {
             afterFinalHook?()
 
             let (changed, updatedSnap, updatedRev, waiters, runAgain): (Bool, [String: Any], UInt64, [AsyncRefreshWaiter], Bool) = self.queue.sync {
+                // Q29-17: If a local write, synchronize, or migration committed while this refresh
+                // was in flight, DISCARD the stale disk snapshot instead of rolling back memory,
+                // and schedule a fresh refresh pass for waiters so no callback observes stale data.
+                if self.mutationEpoch != startMutationEpoch {
+                    let deferredWaiters = self.activeRefreshWaiters
+                    self.activeRefreshWaiters = deferredWaiters + self.nextRefreshWaiters
+                    self.nextRefreshWaiters.removeAll()
+                    self.asyncRefreshPending = false
+                    return (false, self.cache, self.cacheRevision, [], true)
+                }
                 var didChange = false
                 if let outcome = loadedOutcome {
                     self._diskReloadCountForTesting += 1
@@ -935,6 +955,7 @@ public class SharedPreferenceStore {
     private func setDirtyLocked(_ value: Any, forKey key: String) {
         cache[key] = value
         cacheRevision &+= 1
+        mutationEpoch &+= 1
         dirtyValues[key] = value
         dirtyRemovals.remove(key)
         nextDirtyRevision &+= 1
@@ -944,6 +965,7 @@ public class SharedPreferenceStore {
     private func removeDirtyLocked(forKey key: String) {
         _ = cache.removeValue(forKey: key)
         cacheRevision &+= 1
+        mutationEpoch &+= 1
         dirtyValues.removeValue(forKey: key)
         dirtyRemovals.insert(key)
         nextDirtyRevision &+= 1
@@ -1126,6 +1148,7 @@ public class SharedPreferenceStore {
                     for (key, value) in dirtyValues { updatedCache[key] = value }
                     cache = updatedCache
                     cacheRevision &+= 1
+                    mutationEpoch &+= 1
                     snapshotState = newFingerprint.map { .valid($0) } ?? .uninitialized
                 }
             } else {

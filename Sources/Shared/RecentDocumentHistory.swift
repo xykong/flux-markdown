@@ -13,7 +13,10 @@ final class RecentDocumentHistory: ObservableObject {
     private var lastRecordedSequenceByPath: [String: UInt64] = [:]
     /// Ordered entries displaced past `limit` while one or more mounted move probes are still in flight (Q18-12).
     private var pendingMoveProbeCount: Int = 0
+    private var activeMoveProbePaths: [String: Int] = [:]
     private var overflowPaths: [String] = []
+    /// Exposed for regression testing bounded sequence-map retention (Q29-30).
+    internal var recordedSequenceKeyCountForTesting: Int { lastRecordedSequenceByPath.count }
 
     init(defaults: UserDefaults = .standard, limit: Int = 20) {
         self.defaults = defaults
@@ -87,8 +90,9 @@ final class RecentDocumentHistory: ObservableObject {
         let previousPath = previousURL?.isFileURL == true ? previousURL!.standardizedFileURL.path : nil
         let expectedPreviousSeq = previousPath.flatMap { lastRecordedSequenceByPath[$0] }
         let willProbeMove = previousURL != nil && previousPath != nil && previousPath != newPath
-        if willProbeMove {
+        if willProbeMove, let previousPath {
             pendingMoveProbeCount += 1
+            activeMoveProbePaths[previousPath, default: 0] += 1
         }
         record(newURL)
         let expectedClearGen = clearGeneration
@@ -107,10 +111,18 @@ final class RecentDocumentHistory: ObservableObject {
                        self.lastRecordedSequenceByPath[previousPath] == expectedPreviousSeq {
                         self.removePathInPlace(previousPath)
                     }
+                    if let remaining = self.activeMoveProbePaths[previousPath] {
+                        if remaining <= 1 {
+                            self.activeMoveProbePaths.removeValue(forKey: previousPath)
+                        } else {
+                            self.activeMoveProbePaths[previousPath] = remaining - 1
+                        }
+                    }
                     self.pendingMoveProbeCount = max(0, self.pendingMoveProbeCount - 1)
                     if self.pendingMoveProbeCount == 0 {
                         self.overflowPaths.removeAll()
                     }
+                    self.pruneRecordedSequences(retaining: self.defaults.stringArray(forKey: self.key) ?? [])
                 }
                 completion?()
             }
@@ -155,6 +167,13 @@ final class RecentDocumentHistory: ObservableObject {
         savePaths(combined)
     }
 
+    private func pruneRecordedSequences(retaining visiblePaths: [String]) {
+        var retain = Set(visiblePaths)
+        retain.formUnion(overflowPaths)
+        retain.formUnion(activeMoveProbePaths.keys)
+        lastRecordedSequenceByPath = lastRecordedSequenceByPath.filter { retain.contains($0.key) }
+    }
+
     private func savePaths(_ rawPaths: [String]) {
         var seen = Set<String>()
         let unique = rawPaths.filter { seen.insert($0).inserted }
@@ -163,7 +182,9 @@ final class RecentDocumentHistory: ObservableObject {
         } else {
             overflowPaths.removeAll()
         }
+        let persisted = Array(unique.prefix(limit))
+        pruneRecordedSequences(retaining: persisted)
         objectWillChange.send()
-        defaults.set(Array(unique.prefix(limit)), forKey: key)
+        defaults.set(persisted, forKey: key)
     }
 }

@@ -2051,9 +2051,12 @@ enum PreviewFileReader {
             || shortRead
             || postFileRevision != preFileRevision
             || pathRevision != preFileRevision
+        let observedMaxSize = max(
+            preFileRevision.size,
+            max(postOK ? postFileRevision.size : 0, pathRevision?.size ?? 0)
+        )
         let truncated = data.count > limit
-            || preFileRevision.size > UInt64(limit)
-            || (postOK && postFileRevision.size > UInt64(limit))
+            || observedMaxSize > UInt64(limit)
         let prefix = Data(data.prefix(limit))
         let decoded = try DocumentTextDecoder.decode(prefix, truncated: truncated)
         let snapshot = Snapshot(
@@ -2065,7 +2068,8 @@ enum PreviewFileReader {
             sampledByteCount: UInt64(prefix.count),
             trimmedTrailingBytes: decoded.trimmedTrailingBytes,
             rawData: truncated ? nil : prefix,
-            changedDuringRead: changedDuringRead
+            changedDuringRead: changedDuringRead,
+            observedPostReadSize: observedMaxSize > preFileRevision.size ? observedMaxSize : nil
         )
         return (snapshot, preFileRevision, changedDuringRead)
     }

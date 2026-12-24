@@ -164,9 +164,10 @@ final class DocumentWindowPlacementStore {
         nextSequence = max(nextSequence, arrivalSequence)
         items.removeValue(forKey: canonicalPath)
         order.removeAll { $0 == canonicalPath }
-        if std == canonicalPath {
-            standardizedToCanonical.removeValue(forKey: std)
-        }
+        // Q29-14: Retire ALL alias mappings targeting the invalidated canonical path (and any stale
+        // alias for the arriving spelling) so a retargeted symlink can never consume a later placement for A.
+        standardizedToCanonical = standardizedToCanonical.filter { $0.value != canonicalPath }
+        standardizedToCanonical.removeValue(forKey: std)
         return true
     }
 

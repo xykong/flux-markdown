@@ -497,16 +497,27 @@ final class DestinationPublicationQueue {
             }
             let ticketExpectation = expectationBox.immediateValue ?? expectationBox.awaitResult(timeout: captureTimeout)
             if ticketExpectation == .captureTimedOut {
-                // H26-01: Deliver `.captureTimedOut` BEFORE retiring the ticket and notifying drain
-                // waiters so no callback can run after queue drain reports completion.
-                execute({ false }, .captureTimedOut, nil, { _, _ in })
-                self.lock.lock()
-                self.inFlightTickets.remove(mySeq)
-                self.recordOutcomeLocked(.failed)
-                self.pruneHighWaterLocked()
-                let waiters = self.takeDrainWaitersIfIdleLocked()
-                self.lock.unlock()
-                self.notifyDrainedWaiters(waiters)
+                // H26-01 & Q29-24: Wait for the caller's once-only `done` cleanup completion
+                // (even when `execute` dispatches asynchronously onto `ioQueue`) BEFORE retiring
+                // the ticket and waking drain waiters so flush never reports drained while a
+                // timed-out PDF runner or its staging file is still active.
+                let finishLock = NSLock()
+                var finished = false
+                let finishOnce: (PublicationOutcome, BoundedFileReader.FileRevisionSnapshot?) -> Void = { [weak self] _, _ in
+                    finishLock.lock()
+                    guard !finished else { finishLock.unlock(); return }
+                    finished = true
+                    finishLock.unlock()
+                    guard let self else { return }
+                    self.lock.lock()
+                    self.inFlightTickets.remove(mySeq)
+                    self.recordOutcomeLocked(.failed)
+                    self.pruneHighWaterLocked()
+                    let waiters = self.takeDrainWaitersIfIdleLocked()
+                    self.lock.unlock()
+                    self.notifyDrainedWaiters(waiters)
+                }
+                execute({ false }, .captureTimedOut, nil, finishOnce)
                 return
             }
             let destKey = resolver?(url) ?? Self.canonicalDestinationKey(for: url, volumeCaseSensitiveOverride: caseOverride)

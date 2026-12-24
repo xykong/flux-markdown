@@ -219,6 +219,7 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
             children: childIDs,
             childrenTruncatedByNodeCap: truncatedByNodeCap,
             childrenTruncatedByDepthCap: truncatedByDepthCap,
+            childrenEnumerationFailed: resolvedChildren.axErrorOccurred,
             axErrorOccurred: nodeErr
         )
     },

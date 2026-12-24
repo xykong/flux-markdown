@@ -697,7 +697,11 @@ final class Round28SharedAndQuickLookTests: XCTestCase {
         }
         var fontScripts: [String] = []
         vc.evalScriptRunnerForTesting = { script, cb in
-            if script.contains("setFontSize") { fontScripts.append(script) }
+            if script.contains("setFontSize") {
+                fontScripts.append(script)
+                cb(true, nil)
+                return
+            }
             cb(nil, nil)
         }
         vc.reloadFileReaderForTesting = { _, _, _, _, _, _, _, _ in nil }

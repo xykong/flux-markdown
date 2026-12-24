@@ -385,3 +385,8 @@
 "“%@” already exists at this location. Replace it with this export?" = "“%@” already exists at this location. Replace it with this export?";
 "Replace" = "Replace";
 "The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue.";
+"A different uploaded attachment already exists on the server for this report. Delete the uploaded attachment before retrying, or uncheck the attachment to continue." = "A different uploaded attachment already exists on the server for this report. Delete the uploaded attachment before retrying, or uncheck the attachment to continue.";
+"The combined report and captured fragment exceed Quick Look's handoff size limit (16 KB). Copy the full report, shorten the notes, or continue without the captured fragment." = "The combined report and captured fragment exceed Quick Look's handoff size limit (16 KB). Copy the full report, shorten the notes, or continue without the captured fragment.";
+"Continue Without Fragment" = "Continue Without Fragment";
+"Retry Reply Tracking" = "Retry Reply Tracking";
+"Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue." = "Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue.";

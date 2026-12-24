@@ -277,7 +277,7 @@ final class DiagramExportBridge {
                         } catch {
                             emitReply("failed")
                             if let view = weakNoticeContainer ?? currentWebView {
-                                let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
+                                let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram", useCachedPreferences: quickLook)
                                 let attached = IncidentNotice.attach(to: view, incident: errInc, recoveryTitle: "Try Again", recovery: copyLocalPNG, attemptSequence: initialSequence, noticeGroupKey: "diagram-export")
                                 notice = attached
                                 self.trackNotice(attached)
@@ -292,7 +292,7 @@ final class DiagramExportBridge {
                         if let view = weakNoticeContainer ?? currentWebView {
                             let nsError = error as NSError
                             let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
-                            let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram")
+                            let errInc = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), stage: "export-diagram", useCachedPreferences: quickLook)
                             let attached = IncidentNotice.attach(
                                 to: view,
                                 incident: errInc,
@@ -309,8 +309,9 @@ final class DiagramExportBridge {
             }
             if !canOpenInHostApp {
                 // Do not launch the host app for files above its 32 MiB limit; offer local Copy PNG instead (Q10-03).
+                // Use cached preferences in Quick Look so a stalled home volume never blocks mounting Copy PNG (Q29-03).
                 emitReply("failed")
-                let incident = ErrorFeedback.capture(.previewLimitBeyondApp, scope: UUID(uuidString: generation), stage: "export-diagram")
+                let incident = ErrorFeedback.capture(.previewLimitBeyondApp, scope: UUID(uuidString: generation), stage: "export-diagram", useCachedPreferences: quickLook)
                 let attached = IncidentNotice.attach(
                     to: noticeContainer,
                     incident: incident,
@@ -348,7 +349,8 @@ final class DiagramExportBridge {
                                 .diagramExport,
                                 error: timeoutErr,
                                 scope: UUID(uuidString: generation),
-                                stage: "export-diagram"
+                                stage: "export-diagram",
+                                useCachedPreferences: quickLook
                             )
                             let attached = IncidentNotice.attach(
                                 to: view,
@@ -693,7 +695,7 @@ final class DiagramExportBridge {
             }
             emitReply("failed")
             guard let targetView = weakNoticeContainer ?? view, isCurrent(), self.scope == generation else { return }
-            let incident = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation))
+            let incident = ErrorFeedback.capture(.diagramExport, error: error, scope: UUID(uuidString: generation), useCachedPreferences: quickLook)
             let nsError = error as NSError
             let invalid = nsError.domain == "DiagramExport" && nsError.code == 1
             let title = Self.failureRecoveryTitle(for: error, action: request.action)
@@ -712,7 +714,7 @@ final class DiagramExportBridge {
                 } else {
                     chooseDestination(attemptToken: attemptToken, isRetry: true)
                 }
-            }, noticeGroupKey: "diagram-export")
+            }, attemptSequence: initialSequence, noticeGroupKey: "diagram-export")
             notice = attached
             self.trackNotice(attached)
         }

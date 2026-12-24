@@ -501,7 +501,7 @@ final class HostFileMonitor {
         onPollUnavailable: (() -> Void)? = nil
     ) {
         let targetGen = expectedGeneration ?? monitorGeneration
-        guard !isPollProbeInFlight, monitorGeneration == targetGen else { return }
+        guard !isPollProbeInFlight, monitorGeneration == targetGen, isStillActive() else { return }
         if activePhysicalPollCount >= maxPhysicalPollProbes {
             if !unavailableNotifiedInGeneration {
                 unavailableNotifiedInGeneration = true
@@ -529,6 +529,9 @@ final class HostFileMonitor {
             self.activePollToken = nil
             self.activePollTimeoutWorkItem = nil
             self.isPollProbeInFlight = false
+            // Q29-15: Check activity before latching or firing unavailable callback while keeping
+            // token cleanup independent so reactivation resumes cleanly.
+            guard isStillActive() else { return }
             if !self.unavailableNotifiedInGeneration {
                 self.unavailableNotifiedInGeneration = true
                 onPollUnavailable?()

@@ -324,15 +324,50 @@ public class UpdateRestorationManager {
                               LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
                         switch result {
                         case .failure(let error):
-                            os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
-                            self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
-                            DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
-                                self?.presentRestorationFailureIfCurrent(
-                                    incident: incident,
-                                    targetURL: fileURL,
-                                    generation: generation,
-                                    controller: controller
-                                )
+                            let nsError = error as NSError
+                            let isTimeout = (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ETIMEDOUT))
+                            if isTimeout {
+                                // Q29-16: Route second-step resolution timeouts through the same
+                                // generation-checked unavailable-target recovery as probe timeouts,
+                                // retaining the saved path until explicit abandonment.
+                                os_log("Timed out resolving the previous document after the update", log: Self.logger, type: .error)
+                                DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
+                                    guard let self,
+                                          self.isGenerationCurrent(generation),
+                                          LaunchDocumentRestoration.isEnabled(in: self.store) else { return }
+                                    let retry: () -> Void = { [weak self] in
+                                        guard let self, self.isGenerationCurrent(generation) else { return }
+                                        self.attemptRestoreUnavailableTarget(path: path, generation: generation, controller: controller)
+                                    }
+                                    let chooseAnother: () -> Void = { [weak self] in
+                                        self?.clearLastOpenedFile(ifMatchingPath: path)
+                                        controller.openDocument(nil)
+                                    }
+                                    let dismiss: () -> Void = { [weak self] in
+                                        self?.clearLastOpenedFile(ifMatchingPath: path)
+                                    }
+                                    if let hook = self.unavailablePresenterForTesting {
+                                        hook(incident, fileURL, retry, chooseAnother, dismiss)
+                                    } else {
+                                        self.presentUnavailableRecoveryAlert(
+                                            incident: incident,
+                                            retry: retry,
+                                            chooseAnother: chooseAnother,
+                                            dismiss: dismiss
+                                        )
+                                    }
+                                }
+                            } else {
+                                os_log("Could not resolve the previous document after the update", log: Self.logger, type: .error)
+                                self.clearStoredPathWithoutInvalidatingGeneration(ifMatchingPath: path)
+                                DocumentOpenSupport.captureOpenFailureAsync(error, for: fileURL) { [weak self] incident in
+                                    self?.presentRestorationFailureIfCurrent(
+                                        incident: incident,
+                                        targetURL: fileURL,
+                                        generation: generation,
+                                        controller: controller
+                                    )
+                                }
                             }
                         case .success(let resolvedURL):
                             controller.openDocument(withContentsOf: resolvedURL, display: true) { _, _, error in

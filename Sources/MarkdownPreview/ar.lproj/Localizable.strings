@@ -380,3 +380,8 @@
 "“%@” already exists at this location. Replace it with this export?" = "الملف «%@» موجود بالفعل في هذا الموقع. هل تريد استبداله بهذا التصدير؟";
 "Replace" = "استبدال";
 "The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "تتجاوز ملاحظات التقرير أو بيانات المرفق الوصفية الحد المحلي للبيانات الوصفية. اختصر الملاحظات أو ألغِ تحديد المرفق للمتابعة.";
+"A different uploaded attachment already exists on the server for this report. Delete the uploaded attachment before retrying, or uncheck the attachment to continue." = "يوجد مرفق آخر تم رفعه بالفعل على الخادم لهذا التقرير. احذف المرفق المرفوع قبل إعادة المحاولة، أو ألغِ تحديد المرفق للمتابعة.";
+"The combined report and captured fragment exceed Quick Look's handoff size limit (16 KB). Copy the full report, shorten the notes, or continue without the captured fragment." = "يتجاوز التقرير المجمّع والجزء الملتقط حد حجم النقل في المعاينة السريعة (16 كيلوبايت). انسخ التقرير الكامل أو اختصر الملاحظات أو تابع بدون الجزء الملتقط.";
+"Continue Without Fragment" = "المتابعة بدون الجزء";
+"Retry Reply Tracking" = "إعادة محاولة تتبع الردود";
+"Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue." = "تعذّرت قراءة المستند المحدد. تم الاحتفاظ بالمحتوى الملتقط سابقًا؛ اختر ملفًا آخر أو ألغِ تحديد المرفق للمتابعة.";

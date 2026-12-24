@@ -47,7 +47,13 @@ struct FeedbackAttachmentReceipt: Codable {
 }
 
 enum FeedbackAttachmentError: Error, Equatable {
-    case invalid, http(Int), tooLarge, busy, capacityReached, tampered, unreadableJournal, transientReadError, persistenceFailed, timedOut, existingReceiptMissing
+    case invalid, http(Int), tooLarge, busy, capacityReached, tampered, unreadableJournal, transientReadError, persistenceFailed, timedOut, existingReceiptMissing, existingReceiptMismatch
+}
+
+enum ExistingReceiptVerificationResult {
+    case matched(FeedbackAttachmentReceipt)
+    case notFound
+    case mismatched(FeedbackAttachmentReceipt)
 }
 
 enum FeedbackAttachmentMetadataInspection {
@@ -263,32 +269,45 @@ final class FeedbackAttachmentClient {
     }
     /// Read-only verification of an already-saved upload receipt: performs `GET /uploads` with
     /// `X-Upload-Key` (plus public download verification when `sharePublic`) and NEVER falls
-    /// through to `POST /uploads` on 404 (Q22-44).
+    /// through to `POST /uploads` on 404 (Q22-44), while strictly distinguishing HTTP 404
+    /// (`.notFound`) from a positive 200 receipt carrying a different object ID (`.mismatched`) (Q29-02).
+    func verifyExistingDetailed(
+        _ bytes: Data,
+        key: String,
+        expectedReceiptID: String,
+        sharePublic: Bool
+    ) async throws -> ExistingReceiptVerificationResult {
+        guard !bytes.isEmpty, bytes.count <= FeedbackAttachmentJob.maxArchiveBytes, FeedbackAttachmentReceipt.hex(key) else {
+            throw FeedbackAttachmentError.tooLarge
+        }
+        let sha = Self.digest(bytes)
+        let (statusData, status) = try await send(request("uploads", headers: ["X-Upload-Key": key]))
+        if status == 404 { return .notFound }
+        guard status == 200 else { throw FeedbackAttachmentError.http(status) }
+        let receipt = try JSONDecoder().decode(FeedbackAttachmentReceipt.self, from: statusData)
+        guard receipt.schema_version == 2,
+              receipt.visibility == (sharePublic ? "public" : "private"),
+              receipt.valid(size: bytes.count, sha: sha) else { throw FeedbackAttachmentError.invalid }
+        guard receipt.id == expectedReceiptID else { return .mismatched(receipt) }
+        guard sharePublic, let url = receipt.url else { return .matched(receipt) }
+        try Task.checkCancellation()
+        let (download, code) = try await send(request("files/\(url.lastPathComponent)"), maxResponseBytes: bytes.count)
+        guard code == 200, download.count == bytes.count, Self.digest(download) == sha else {
+            throw FeedbackAttachmentError.invalid
+        }
+        return .matched(receipt)
+    }
+
     func verifyExisting(
         _ bytes: Data,
         key: String,
         expectedReceiptID: String,
         sharePublic: Bool
     ) async throws -> FeedbackAttachmentReceipt? {
-        guard !bytes.isEmpty, bytes.count <= FeedbackAttachmentJob.maxArchiveBytes, FeedbackAttachmentReceipt.hex(key) else {
-            throw FeedbackAttachmentError.tooLarge
+        switch try await verifyExistingDetailed(bytes, key: key, expectedReceiptID: expectedReceiptID, sharePublic: sharePublic) {
+        case .matched(let receipt): return receipt
+        case .notFound, .mismatched: return nil
         }
-        let sha = Self.digest(bytes)
-        let (statusData, status) = try await send(request("uploads", headers: ["X-Upload-Key": key]))
-        if status == 404 { return nil }
-        guard status == 200 else { throw FeedbackAttachmentError.http(status) }
-        let receipt = try JSONDecoder().decode(FeedbackAttachmentReceipt.self, from: statusData)
-        guard receipt.schema_version == 2,
-              receipt.visibility == (sharePublic ? "public" : "private"),
-              receipt.valid(size: bytes.count, sha: sha) else { throw FeedbackAttachmentError.invalid }
-        guard receipt.id == expectedReceiptID else { return nil }
-        guard sharePublic, let url = receipt.url else { return receipt }
-        try Task.checkCancellation()
-        let (download, code) = try await send(request("files/\(url.lastPathComponent)"), maxResponseBytes: bytes.count)
-        guard code == 200, download.count == bytes.count, Self.digest(download) == sha else {
-            throw FeedbackAttachmentError.invalid
-        }
-        return receipt
     }
 
     func upload(_ bytes: Data, incident: UUID, key: String, sharePublic: Bool = false) async throws -> FeedbackAttachmentReceipt {
@@ -1510,8 +1529,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     }
 
     func draft() -> IncidentDraft {
-        var resolvedDocument = document
-        if resolvedDocument.isEmpty {
+        var resolvedDocument: String? = document.isEmpty ? nil : document
+        if resolvedDocument == nil {
             if FileManager.default.fileExists(atPath: documentFile.path),
                let docData = try? BoundedFileReader.read(documentFile, maxBytes: FeedbackReproduction.inputLimit, rejectSymlink: true),
                let text = String(data: docData, encoding: .utf8) {
@@ -1550,19 +1569,44 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         let resolvedWindowScope = windowScope ?? .unknown
         let resolvedStartLineUnknown = resolvedWindowScope == .unknown ? true : (startLineUnknown ?? false)
         let resolvedStartLineOffset = resolvedStartLineUnknown ? 0 : max(0, startLineOffset ?? 0)
-        draft.materialContext = FeedbackMaterialContext(
-            document: resolvedDocument,
-            sample: nil,
-            originalURL: nil,
-            provenance: provenance ?? "restored-feedback-draft",
-            displayName: displayName,
-            startLineOffset: resolvedStartLineOffset,
-            mode: effectiveMode,
-            sourceFormat: resolvedFormat,
-            windowScope: resolvedWindowScope,
-            startLineUnknown: resolvedStartLineUnknown
-        )
-        draft.attachmentURL = zip
+        // Q29-22: Distinguish a genuinely missing `document.txt` + legacy field from a real
+        // zero-byte source file so restoration NEVER fabricates an empty document and reports
+        // a newly built zero-byte ZIP as ready when both `document.txt` and `reproduction.zip` are gone.
+        let hasVerifiedZipOnDisk = FileManager.default.fileExists(atPath: zip.path)
+            && (try? readVerifiedZIP()) != nil
+        if let resolvedDocument {
+            draft.materialContext = FeedbackMaterialContext(
+                document: resolvedDocument,
+                sample: nil,
+                originalURL: nil,
+                provenance: provenance ?? "restored-feedback-draft",
+                displayName: displayName,
+                startLineOffset: resolvedStartLineOffset,
+                mode: effectiveMode,
+                sourceFormat: resolvedFormat,
+                windowScope: resolvedWindowScope,
+                startLineUnknown: resolvedStartLineUnknown
+            )
+            draft.restoredSourceDocumentMissing = false
+        } else {
+            draft.materialContext = FeedbackMaterialContext(
+                document: nil,
+                sample: nil,
+                originalURL: nil,
+                provenance: provenance ?? "restored-feedback-draft",
+                displayName: displayName,
+                startLineOffset: resolvedStartLineOffset,
+                mode: effectiveMode,
+                sourceFormat: resolvedFormat,
+                windowScope: resolvedWindowScope,
+                startLineUnknown: resolvedStartLineUnknown
+            )
+            draft.restoredSourceDocumentMissing = true
+            if !hasVerifiedZipOnDisk {
+                draft.includeDocument = false
+            }
+        }
+        draft.attachmentURL = hasVerifiedZipOnDisk ? zip : nil
         draft.restoredUpload = true
         draft.preparedAttachmentJobKey = key
         draft.attachmentFingerprint = fingerprint
@@ -1939,37 +1983,63 @@ actor FeedbackAttachmentCoordinator {
             throw FeedbackAttachmentError.tampered
         }
 
-        // Separate read-only receipt verification from explicit replacement re-upload (Q22-44):
-        // When an existing receipt is saved, first verify it via GET without silently POSTing a new object.
+        // Separate read-only receipt verification from explicit replacement re-upload (Q22-44),
+        // and distinguish confirmed HTTP 404 absence from a live HTTP 200 receipt carrying a
+        // different object ID so a live server object is NEVER downgraded to local-only `.staged` (Q29-02).
         if let existingReceipt = job.receipt {
             if !allowReplacementUpload {
-                if let verified = try await client.verifyExisting(
+                let verification = try await client.verifyExistingDetailed(
                     bytes,
                     key: job.key,
                     expectedReceiptID: existingReceipt.id,
                     sharePublic: sharePublic
-                ) {
+                )
+                switch verification {
+                case .matched(let verified):
                     return verified
-                }
-                // Server reported 404 or a different object ID: clear stale receipt/association state
-                // and mark `.staged` so explicit retry creates a clean replacement without stale linkage (Q22-44).
-                _ = try? FeedbackAttachmentJob.updateMetadataCAS(
-                    incident: incident,
-                    expectedKey: expectedKey,
-                    expectedRevision: job.effectiveRevision
-                ) { current in
-                    guard current.uncertainDeletionRequestedAt == nil,
-                          current.effectiveUploadState != .revoked else {
-                        return false
+                case .notFound:
+                    // Server confirmed 404 absence: clear stale receipt/association state and mark `.staged`
+                    // so explicit retry creates a fresh upload or Delete can safely discard locally (Q22-44).
+                    _ = try? FeedbackAttachmentJob.updateMetadataCAS(
+                        incident: incident,
+                        expectedKey: expectedKey,
+                        expectedRevision: job.effectiveRevision
+                    ) { current in
+                        guard current.uncertainDeletionRequestedAt == nil,
+                              current.effectiveUploadState != .revoked else {
+                            return false
+                        }
+                        current.receipt = nil
+                        current.linked = false
+                        current.linkedIssueNumber = nil
+                        current.opened = false
+                        current.uploadState = .staged
+                        return true
                     }
-                    current.receipt = nil
-                    current.linked = false
-                    current.linkedIssueNumber = nil
-                    current.opened = false
-                    current.uploadState = .staged
-                    return true
+                    throw FeedbackAttachmentError.existingReceiptMissing
+                case .mismatched(let serverReceipt):
+                    // Q29-02: Server returned HTTP 200 with a valid schema-2 receipt for this key
+                    // carrying a different object ID. Retain the job in `.uncertain` with the observed
+                    // server receipt so Delete MUST reconcile/revoke the live server copy instead of
+                    // dropping the record locally!
+                    _ = try? FeedbackAttachmentJob.updateMetadataCAS(
+                        incident: incident,
+                        expectedKey: expectedKey,
+                        expectedRevision: job.effectiveRevision
+                    ) { current in
+                        guard current.uncertainDeletionRequestedAt == nil,
+                              current.effectiveUploadState != .revoked else {
+                            return false
+                        }
+                        current.receipt = serverReceipt
+                        current.linked = false
+                        current.linkedIssueNumber = nil
+                        current.opened = false
+                        current.uploadState = .uncertain
+                        return true
+                    }
+                    throw FeedbackAttachmentError.existingReceiptMismatch
                 }
-                throw FeedbackAttachmentError.existingReceiptMissing
             }
         }
 

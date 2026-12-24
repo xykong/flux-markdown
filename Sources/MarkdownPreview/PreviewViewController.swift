@@ -848,15 +848,26 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// Exposes active copy bridge generation for S2-05 synchronization tests.
     internal var currentCopyGenerationForTesting: String { activeCopyGeneration.isEmpty ? errorRegistry.scope.uuidString : activeCopyGeneration }
     /// Directly processes a synthetic `domCommitted` bridge payload in unit tests (S2-05, Q7-05, Q7-15).
-    internal func handleDOMCommittedForTesting(generation: String) {
-        commitDOMGeneration(generation)
+    internal func handleDOMCommittedForTesting(generation: String, renderVersion: Int? = nil) {
+        commitDOMGeneration(generation, renderVersion: renderVersion)
     }
     /// Directly processes a synthetic `errorFeedback` bridge payload in unit tests (S2-05).
     internal func receiveErrorFeedbackForTesting(_ body: [String: Any]) -> Bool {
         errorRegistry.receive(body) != nil
     }
 
-    private func commitDOMGeneration(_ generation: String) {
+    private func commitDOMGeneration(_ generation: String, renderVersion incomingRenderVersion: Int? = nil) {
+        // Q29-04: Reject a delayed `domCommitted` message whose renderVersion belongs to an older
+        // submission reusing the same feedback generation, so an earlier reload can never promote
+        // the newer reload's staged snapshot or image resources before the newer render commits.
+        if let incomingRenderVersion {
+            if let staged = stagedCommittedSnapshot, staged.renderVersion != incomingRenderVersion {
+                return
+            }
+            if let activeOwner = activeRenderOwner, activeOwner.renderVersion != incomingRenderVersion {
+                return
+            }
+        }
         // Q27-03: Refuse late DOM commit acknowledgements for an automatic Follow tail render
         // after Follow has been stopped or switched to a newer session.
         if let staged = stagedCommittedSnapshot,
@@ -869,7 +880,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let promoted = errorRegistry.commitStagedDocument(generation: generation)
         if promoted || errorRegistry.scope.uuidString == generation {
             activeCopyGeneration = generation
-            if let staged = stagedCommittedSnapshot, staged.generation == generation {
+            if let staged = stagedCommittedSnapshot, staged.generation == generation,
+               (incomingRenderVersion == nil || staged.renderVersion == incomingRenderVersion) {
                 let previousDisplayedTruncated = displayedPreviewIsTruncated
                 let previousDisplayedLimitKind = PreviewLimitNotice.failureKind(fileSize: displayedPreviewFileSize)
                 let nextLimitKind = PreviewLimitNotice.failureKind(fileSize: staged.fileSize)
@@ -919,6 +931,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     localSchemeHandler?.invalidateResources()
                     activeImageResourceGeneration = 0
                     failedImageResourceGeneration = nil
+                    pendingStagedFailedImageResourceGeneration = nil
                     dismissedImageFailureGeneration = nil
                     unreadableImageCause = nil
                     pendingDeferredImageIncident = nil
@@ -928,7 +941,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     activeImageResourceGeneration = stagedImgGen
                     dismissedImageFailureGeneration = nil
                     unreadableImageCause = staged.unreadableImageCause
+                    // Q29-05: Replay any image scheme failure latched on this staged generation
+                    // before DOM commit so broken images never lose their native recovery notice.
+                    if pendingStagedFailedImageResourceGeneration == stagedImgGen {
+                        pendingStagedFailedImageResourceGeneration = nil
+                        failedImageResourceGeneration = stagedImgGen
+                    } else {
+                        pendingStagedFailedImageResourceGeneration = nil
+                    }
                 }
+                let promotedPreCommitImageFailure = (staged.imageResourceGeneration != nil
+                    && failedImageResourceGeneration == staged.imageResourceGeneration
+                    && staged.imageResourceGeneration != 0)
                 stagedCommittedSnapshot = nil
                 if changedLimitClass {
                     for notice in view.subviews.compactMap({ $0 as? IncidentNotice })
@@ -937,6 +961,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                 }
                 updateTruncationNotice(displayedPreviewIsTruncated, presentIncident: shouldPresentLimitIncident)
+                if promotedPreCommitImageFailure && showsImageWarning {
+                    showFailure(.images, forGeneration: generation)
+                }
                 if !displayedPreviewIsTruncated {
                     for notice in view.subviews.compactMap({ $0 as? IncidentNotice })
                         where !notice.isFallbackOverlay && [.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) {
@@ -958,6 +985,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
            renderVersion == nil || staged.renderVersion == renderVersion {
             if let stagedImgGen = staged.imageResourceGeneration {
                 localSchemeHandler?.discardStagedResources(generation: stagedImgGen)
+                if pendingStagedFailedImageResourceGeneration == stagedImgGen {
+                    pendingStagedFailedImageResourceGeneration = nil
+                }
             }
             stagedCommittedSnapshot = nil
         }
@@ -1077,12 +1107,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             pendingFollowStatusNoticeResolution = false
         }
         let preserveSelectionDeferred = (suppressedDeferredRevision != nil)
-        // Keep active feedback fallback overlays, unresolved `follow-status` notices, and
-        // unresolved `selection-deferred` notices intact across ordinary/mode-switch renders
-        // until the deferred revision commits or is explicitly dismissed (Q10-04, Q20-04, Q27-02).
+        // Keep active feedback fallback overlays, unresolved `follow-status` notices,
+        // unresolved `selection-deferred` notices, and Finder reveal / copy-path notices
+        // intact across ordinary/mode-switch renders until explicitly resolved or dismissed (Q10-04, Q20-04, Q27-02, Q29-11).
         for notice in view.subviews.compactMap({ $0 as? IncidentNotice })
             where !notice.isFallbackOverlay
                 && resolvedKinds.contains(notice.failureKind)
+                && notice.incidentForTesting.stage != "reveal-finder"
+                && notice.incidentForTesting.stage != "finder-copy-path"
                 && (clearFollowStatus || notice.incidentForTesting.stage != "follow-status")
                 && (!preserveSelectionDeferred || notice.incidentForTesting.stage != "selection-deferred") {
             notice.removeFromSuperview()
@@ -1096,7 +1128,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
 
-    private func cancelRetiringPhysicalReadWait(outcome: QuickLookReloadOutcome) {
+    /// Detaches the active retiring physical-read slot waiter and returns its queued completions
+    /// without invoking them yet, so timeout handling can run `handleRefreshFailure` (which stops
+    /// Follow) before settling those completions with `.failed` instead of `.cancelled` (Q29-09).
+    private func detachRetiringPhysicalReadWaiter() -> [(QuickLookReloadOutcome) -> Void] {
         retiringPhysicalReadWaitTimeoutWorkItem?.cancel()
         retiringPhysicalReadWaitTimeoutWorkItem = nil
         if let waiterID = pendingPhysicalSlotWaiterID {
@@ -1107,6 +1142,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingPhysicalSlotWaitIntent = nil
         let callbacks = pendingRetiringPhysicalReadCompletions
         pendingRetiringPhysicalReadCompletions.removeAll()
+        return callbacks
+    }
+
+    private func cancelRetiringPhysicalReadWait(outcome: QuickLookReloadOutcome) {
+        let callbacks = detachRetiringPhysicalReadWaiter()
         for cb in callbacks { cb(outcome) }
     }
 
@@ -1245,7 +1285,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }, dismissesOnRecovery: false, onDismiss: onDismiss)
         case .revealInFinder:
             weak var mountedNotice: IncidentNotice?
-            let revealGuidance = (kind == .previewLimit || kind == .previewLimitBeyondApp || kind == .search || kind == .link)
+            let revealGuidance = (kind == .previewLimit || kind == .previewLimitBeyondApp || kind == .search || kind == .link || kind == .images)
                 ? PreviewLimitNotice.revealGuidance
                 : nil
             mountedNotice = IncidentNotice.attach(to: view, incident: incident, guidance: revealGuidance, recoveryTitle: PreviewLimitNotice.revealTitle, recovery: { [weak self] in
@@ -1532,6 +1572,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// Resource generation whose image read failed so switching Source <-> Preview with fresh
     /// resources clears stale warnings cleanly while preserving new failures in the active generation (Q18-10).
     private var failedImageResourceGeneration: Int?
+    /// Image read failure latched on a staged next-render generation before DOM commit (Q29-05).
+    private var pendingStagedFailedImageResourceGeneration: Int?
+    /// Monotonic token, in-flight coalescing key, and bounded fallback tracker for live `window.setFontSize` updates (Q29-12).
+    private var fontSizeUpdateToken: UInt64 = 0
+    private var inFlightFontSizeUpdate: (docGen: Int, fontSize: Double, revision: UInt64)?
+    private var fontSizeFallbackRetriedRevision: UInt64?
     private var previewHasUnreadableImages: Bool {
         get {
             guard let failedGen = failedImageResourceGeneration else { return false }
@@ -2293,14 +2339,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         webConfiguration.setURLSchemeHandler(schemeHandler, forURLScheme: "local-md")
         localSchemeHandler = schemeHandler
         schemeHandler.onReadFailureWithGeneration = { [weak self] failedGeneration in
-            guard let self, failedGeneration > 0, failedGeneration == self.activeImageResourceGeneration else { return }
-            self.failedImageResourceGeneration = failedGeneration
-            // Update the bottom notice label without reopening a dismissed size-limit incident,
-            // and route the live image failure through `showFailure(.images)` so priority/queuing
-            // behind any active size warning and dismissal checks work consistently (Q28-06).
-            self.updateTruncationNotice(self.previewIsTruncated, presentIncident: false)
-            if self.showsImageWarning {
-                self.showFailure(.images)
+            guard let self, failedGeneration > 0 else { return }
+            if failedGeneration == self.activeImageResourceGeneration {
+                self.failedImageResourceGeneration = failedGeneration
+                // Update the bottom notice label without reopening a dismissed size-limit incident,
+                // and route the live image failure through `showFailure(.images)` so priority/queuing
+                // behind any active size warning and dismissal checks work consistently (Q28-06).
+                self.updateTruncationNotice(self.previewIsTruncated, presentIncident: false)
+                if self.showsImageWarning {
+                    self.showFailure(.images)
+                }
+            } else if let staged = self.stagedCommittedSnapshot, staged.imageResourceGeneration == failedGeneration {
+                // Q29-05: Latch scheme failures arriving for a staged next-render image generation
+                // before DOM commit so commit promotes the failure and surfaces native recovery.
+                self.pendingStagedFailedImageResourceGeneration = failedGeneration
             }
         }
 
@@ -2494,6 +2546,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         lastSubmittedRenderingPreferences = nil
         lastSubmittedRenderingDocGen = nil
         lastSubmittedRenderingPreferenceRevision = 0
+        fontSizeUpdateToken &+= 1
+        inFlightFontSizeUpdate = nil
+        fontSizeFallbackRetriedRevision = nil
         inFlightCapturedRenderingPreferences = nil
         inFlightCapturedRenderingDocGen = nil
         inFlightCapturedRenderingPreferenceRevision = 0
@@ -3158,13 +3213,50 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
            self.hasCommittedUsableRenderForCurrentDocument,
            !self.isRenderBusy,
            self.lastSubmittedRenderingDocGen == capturedDocGen {
-            self.lastSubmittedRenderingPreferences = refreshedRendering
-            self.lastSubmittedRenderingPreferenceRevision = refreshedRev
-            let fontScript = "window.setFontSize && window.setFontSize(\(refreshedRendering.fontSize));"
+            // Q29-12: Wait for explicit JS success before advancing `lastSubmittedRenderingPreferences`
+            // and revision; coalesce duplicate in-flight polls for the same target font/revision,
+            // ignore stale replies after a newer font change, and schedule one bounded full render
+            // fallback on failure.
+            if let inFlight = self.inFlightFontSizeUpdate,
+               inFlight.docGen == capturedDocGen,
+               inFlight.fontSize == refreshedRendering.fontSize,
+               inFlight.revision >= refreshedRev {
+                return
+            }
+            self.fontSizeUpdateToken &+= 1
+            let updateToken = self.fontSizeUpdateToken
+            self.inFlightFontSizeUpdate = (docGen: capturedDocGen, fontSize: refreshedRendering.fontSize, revision: refreshedRev)
+            let fontScript = "(typeof window.setFontSize === 'function' ? (window.setFontSize(\(refreshedRendering.fontSize)) !== false) : false);"
+            let finishFontUpdate: (Any?, Error?) -> Void = { [weak self] value, error in
+                DispatchQueue.main.async {
+                    guard let self,
+                          self.documentGeneration == capturedDocGen,
+                          self.lastSubmittedRenderingDocGen == capturedDocGen,
+                          self.fontSizeUpdateToken == updateToken else { return }
+                    self.inFlightFontSizeUpdate = nil
+                    let applied: Bool = (error == nil) && (
+                        (value as? Bool) == true
+                        || ((value as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() && $0.boolValue } ?? false)
+                    )
+                    if applied {
+                        self.lastSubmittedRenderingPreferences = refreshedRendering
+                        self.lastSubmittedRenderingPreferenceRevision = max(self.lastSubmittedRenderingPreferenceRevision, refreshedRev)
+                        self.fontSizeFallbackRetriedRevision = nil
+                    } else if self.fontSizeFallbackRetriedRevision != refreshedRev {
+                        self.fontSizeFallbackRetriedRevision = refreshedRev
+                        if self.isRenderBusy {
+                            self.pendingPreferenceReRenderNeeded = true
+                        } else {
+                            self.pendingPreferenceReRenderNeeded = false
+                            self.renderCurrentMode(force: false)
+                        }
+                    }
+                }
+            }
             if let runner = evalScriptRunnerForTesting {
-                runner(fontScript) { _, _ in }
+                runner(fontScript, finishFontUpdate)
             } else {
-                self.webView?.evaluateJavaScript(fontScript, completionHandler: nil)
+                self.webView?.evaluateJavaScript(fontScript, completionHandler: finishFontUpdate)
             }
             return
         }
@@ -3308,6 +3400,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         self.lastSubmittedRenderingPreferences = capturedPreferences
         self.lastSubmittedRenderingDocGen = capturedDocGen
         self.lastSubmittedRenderingPreferenceRevision = capturedPrefRevision
+        self.fontSizeUpdateToken &+= 1
+        self.inFlightFontSizeUpdate = nil
+        self.fontSizeFallbackRetriedRevision = nil
         let frozenMode = effectiveAppearanceMode.rawValue
         let frozenOverrides: [String: Any] = [
             "preferredAppearanceMode": frozenMode,
@@ -3808,6 +3903,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.previewFileSizeState = .stable(freshSize)
                         self.launchSearchInHost(
                             url: url,
+                            placement: placement,
                             capturedDocGen: capturedDocGen,
                             capturedURL: capturedURL,
                             token: recheckToken
@@ -3917,6 +4013,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     } else {
                         self.launchSearchInHost(
                             url: url,
+                            placement: placement,
                             capturedDocGen: capturedDocGen,
                             capturedURL: capturedURL,
                             token: recheckToken
@@ -3949,15 +4046,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedURL = currentURL
         searchLaunchToken &+= 1
         let token = searchLaunchToken
-        launchSearchInHost(url: url, capturedDocGen: capturedDocGen, capturedURL: capturedURL, token: token)
+        launchSearchInHost(url: url, placement: placement, capturedDocGen: capturedDocGen, capturedURL: capturedURL, token: token)
     }
 
-    private func launchSearchInHost(url: URL, capturedDocGen: Int, capturedURL: URL, token: UInt64) {
+    private func launchSearchInHost(url: URL, placement: SearchWindowPlacement?, capturedDocGen: Int, capturedURL: URL, token: UInt64) {
         activeSearchLaunchToken = token
+        // Q29-10: Bind the active coalescing key to the EXACT placement encoded in `url` so moving
+        // the Quick Look panel while a size probe or host launch is in flight never suppresses a
+        // fresh Command-F at the new window position.
         activeSearchLaunchKey = SearchLaunchCoalesceKey(
             docGen: capturedDocGen,
             url: capturedURL,
-            placement: currentSearchWindowPlacement(),
+            placement: placement,
             revision: previewRevision,
             fileSize: previewFileSize,
             pausedFollow: followState.enabled && (followState.paused || followState.linesWaiting)
@@ -4114,6 +4214,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         lastSubmittedRenderingPreferences = nil
         lastSubmittedRenderingDocGen = nil
         lastSubmittedRenderingPreferenceRevision = 0
+        fontSizeUpdateToken &+= 1
+        inFlightFontSizeUpdate = nil
+        fontSizeFallbackRetriedRevision = nil
         inFlightCapturedRenderingPreferences = nil
         inFlightCapturedRenderingDocGen = nil
         inFlightCapturedRenderingPreferenceRevision = 0
@@ -4756,6 +4859,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.lastSubmittedRenderingPreferences = capturedPreferences
             self.lastSubmittedRenderingDocGen = capturedDocGen
             self.lastSubmittedRenderingPreferenceRevision = capturedPrefRevision
+            self.fontSizeUpdateToken &+= 1
+            self.inFlightFontSizeUpdate = nil
+            self.fontSizeFallbackRetriedRevision = nil
             // If a NEWER off-main preference refresh landed while this render was still analyzing
             // images (including text-only timeout fallbacks), schedule ONE corrective render once
             // ready — comparing monotonic snapshot revisions so an older callback never loops (Q25-03, Q26-01).
@@ -5087,7 +5193,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                     currentWebView.isHidden = false
                     self.hasCommittedUsableRenderForCurrentDocument = true
-                    self.commitDOMGeneration(feedbackGeneration)
+                    self.commitDOMGeneration(feedbackGeneration, renderVersion: capturedRenderVersion)
                     if self.errorRegistry.scope.uuidString == feedbackGeneration {
                         self.lastCommittedPreviewContent = rawContent
                         self.lastCommittedWindowStartByte = capturedWindowStart
@@ -5713,7 +5819,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if message.name == "domCommitted" {
             if let body = message.body as? [String: Any],
                let generation = body["generation"] as? String, !generation.isEmpty {
-                commitDOMGeneration(generation)
+                let incomingVersion = (body["renderVersion"] as? NSNumber)?.intValue
+                commitDOMGeneration(generation, renderVersion: incomingVersion)
             }
             return
         }
@@ -6490,13 +6597,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                               self.currentURL == capturedURLForWait else {
                             return
                         }
-                        self.retiringPhysicalReadWaitTimeoutWorkItem = nil
+                        // Q29-09: Detach expired waiter and capture completions BEFORE calling
+                        // `handleRefreshFailure` (which stops Follow and drains waiters as `.cancelled`),
+                        // then settle the detached completions once with `.failed`.
+                        let expiredCompletions = self.detachRetiringPhysicalReadWaiter()
                         if self.coalescedReloadPendingForPath?.pathKey == physicalKey {
                             self.coalescedReloadPendingForPath = nil
                         }
                         let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                         self.handleRefreshFailure(timeoutErr, manual: true, fromTail: capturedFollowingForWait)
-                        self.cancelRetiringPhysicalReadWait(outcome: .failed)
+                        for cb in expiredCompletions { cb(.failed) }
                     }
                     retiringPhysicalReadWaitTimeoutWorkItem = timeoutWork
                     DispatchQueue.main.asyncAfter(deadline: .now() + waitTimeout, execute: timeoutWork)
@@ -6888,8 +6998,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     let deferDisplayedWindowUntilCommit = needsRender && self.hasCommittedUsableRenderForCurrentDocument
                     for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice })
                         // Following shows the end, so the incomplete-preview panel goes until Follow is off.
-                        // Preserve any active feedback fallback overlay until explicitly dismissed or document changes (Q10-04).
-                        where !notice.isFallbackOverlay && (((!preserveTailFailureNotice && notice.failureKind == .reload) || notice.failureKind == .fileRead) || (!deferDisplayedWindowUntilCommit && [.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) && !snapshot.isTruncated)) {
+                        // Preserve any active feedback fallback overlay and Finder reveal / copy-path
+                        // recovery notices until explicitly dismissed or document changes (Q10-04, Q29-11).
+                        where !notice.isFallbackOverlay
+                            && notice.incidentForTesting.stage != "reveal-finder"
+                            && notice.incidentForTesting.stage != "finder-copy-path"
+                            && (((!preserveTailFailureNotice && notice.failureKind == .reload) || notice.failureKind == .fileRead) || (!deferDisplayedWindowUntilCommit && [.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) && !snapshot.isTruncated)) {
                         notice.removeFromSuperview()
                     }
                     let preApplyRevision = self.previewRevision
@@ -7380,5 +7494,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     internal func simulateImageReadFailureForTesting(generation: Int) {
         localSchemeHandler?.onReadFailureWithGeneration?(generation)
+    }
+
+    internal var stagedCommittedSnapshotInfoForTesting: (generation: String, renderVersion: Int, imageResourceGeneration: Int?)? {
+        guard let staged = stagedCommittedSnapshot else { return nil }
+        return (staged.generation, staged.renderVersion, staged.imageResourceGeneration)
     }
 }

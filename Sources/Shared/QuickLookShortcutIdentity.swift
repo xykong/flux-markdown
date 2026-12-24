@@ -45,6 +45,8 @@ enum QuickLookShortcutProbeScanner {
         var childrenTruncatedByNodeCap: Bool = false
         /// Set by budget-aware adapters when `atDepthCap == true` and at least one child exists without materializing handles (Q25-13).
         var childrenTruncatedByDepthCap: Bool = false
+        /// Set when AX child enumeration failed or returned a short slice so partial traversal is marked incomplete (Q29-28).
+        var childrenEnumerationFailed: Bool = false
         var axErrorOccurred: Bool = false
     }
 
@@ -177,6 +179,7 @@ enum QuickLookShortcutProbeScanner {
         var truncatedByNodeCap = false
         var truncatedByDepthCap = false
         var truncatedByDeadline = false
+        var childrenEnumerationFailed = false
         var axErrorCount = 0
         var focusChanged = false
 
@@ -245,6 +248,9 @@ enum QuickLookShortcutProbeScanner {
             if info.childrenTruncatedByNodeCap {
                 truncatedByNodeCap = true
             }
+            if info.childrenEnumerationFailed {
+                childrenEnumerationFailed = true
+            }
             if !info.children.isEmpty {
                 if depth >= maxDepth {
                     truncatedByDepthCap = true
@@ -268,7 +274,7 @@ enum QuickLookShortcutProbeScanner {
         }
 
         let stoppedWithUnvisitedNodes = visited < queue.count
-        let incomplete = truncatedByNodeCap || truncatedByDepthCap || truncatedByDeadline || stoppedWithUnvisitedNodes
+        let incomplete = truncatedByNodeCap || truncatedByDepthCap || truncatedByDeadline || stoppedWithUnvisitedNodes || childrenEnumerationFailed
         let status: String
         let exitCode: Int32
         if incomplete || axErrorCount > 0 || focusChanged {

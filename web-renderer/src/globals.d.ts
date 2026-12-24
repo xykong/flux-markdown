@@ -91,7 +91,7 @@ interface WebkitMessageHandlers {
     blockCopy?: { postMessage: (request: { id: string; generation: string; text: string }) => void };
     errorFeedback?: { postMessage: (event: { action: string; kind: string; generation: string; id: string; reason?: string; lineStart?: number; lineEnd?: number }) => void };
     readingToolsLayout?: { postMessage: (layout: { rightInset: number }) => void };
-    domCommitted?: { postMessage: (payload: { generation: string }) => void };
+    domCommitted?: { postMessage: (payload: { generation: string; renderVersion?: number }) => void };
     logger?: { postMessage: (msg: string) => void };
     linkClicked?: { postMessage: (href: string) => void };
 }
@@ -136,7 +136,7 @@ interface Window {
     updateReadingNavigation: (back?: boolean, forward?: boolean) => void;
     blockCopyResult: (id: string, generation: string, success: boolean) => void;
     setFeedbackGeneration: (generation: string, options?: { sameDocument?: boolean }) => void;
-    setFontSize: (px: number) => void;
+    setFontSize: (px: number) => boolean;
     setDefaultCopyFormat: (format: string) => void;
     adjustFontSize: (delta: number) => void;
     showSearch: () => boolean;

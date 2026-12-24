@@ -853,3 +853,8 @@
 "“%@” already exists at this location. Replace it with this export?" = "« %@ » existe déjà à cet emplacement. Voulez-vous le remplacer par cette exportation ?";
 "Replace" = "Remplacer";
 "The report notes or attachment metadata exceed the local metadata limit. Shorten the notes or uncheck the attachment to continue." = "Les notes du rapport ou les métadonnées de la pièce jointe dépassent la limite locale de métadonnées. Raccourcissez les notes ou décochez la pièce jointe pour continuer.";
+"A different uploaded attachment already exists on the server for this report. Delete the uploaded attachment before retrying, or uncheck the attachment to continue." = "Une autre pièce jointe téléversée existe déjà sur le serveur pour ce rapport. Supprimez la pièce jointe téléversée avant de réessayer, ou décochez la pièce jointe pour continuer.";
+"The combined report and captured fragment exceed Quick Look's handoff size limit (16 KB). Copy the full report, shorten the notes, or continue without the captured fragment." = "Le rapport combiné et le fragment capturé dépassent la limite de transfert Coup d’œil (16 Ko). Copiez le rapport complet, raccourcissez les notes ou continuez sans le fragment capturé.";
+"Continue Without Fragment" = "Continuer sans fragment";
+"Retry Reply Tracking" = "Réessayer le suivi des réponses";
+"Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue." = "Impossible de lire le document sélectionné. Le contenu capturé précédemment a été conservé ; choisissez un autre fichier ou décochez la pièce jointe pour continuer.";

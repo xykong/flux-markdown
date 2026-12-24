@@ -308,6 +308,18 @@ enum WebRendererHost {
         let stagingURL = parentDir
             .appendingPathComponent(".flux-pdf-\(UUID().uuidString).pdf")
 
+        // Q29-01: When neither an explicit ticket nor an explicit expectation was supplied,
+        // reserve a real destination ticket AT EXPORT START so a file created while printing
+        // cannot be overwritten silently and an existing file requires revision-bound confirmation.
+        let effectiveTicket: DestinationPublicationQueue.Ticket?
+        if let destinationTicket {
+            effectiveTicket = destinationTicket
+        } else if destinationExpectation == nil {
+            effectiveTicket = publicationQueue.reserveTicket(for: destinationURL)
+        } else {
+            effectiveTicket = nil
+        }
+
         let runner = PDFPrintOperationRunner(
             stagingURL: stagingURL,
             destinationURL: destinationURL,
@@ -315,7 +327,7 @@ enum WebRendererHost {
             protectedInputIdentity: protectedInputIdentity,
             ioQueue: pdfExportIOQueue,
             arbiter: arbiter,
-            destinationTicket: destinationTicket,
+            destinationTicket: effectiveTicket,
             destinationExpectation: destinationExpectation,
             publicationQueue: publicationQueue,
             hostWindow: window,
@@ -476,6 +488,17 @@ final class PDFPublicationArbiter {
         defer { lock.unlock() }
         guard state == .running else { return false }
         state = .cancelledByRunner
+        return true
+    }
+
+    /// Atomically claims terminal main-queue delivery from `.cancelledByRunner` so a late runner
+    /// failure or user-cancel callback can NEVER fire after `resolveExternalInterrupt()` already
+    /// transitioned the arbiter to `.cancelled` (Q29-25).
+    func tryClaimRunnerPreCommitDelivery() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard state == .cancelledByRunner else { return false }
+        state = .completed(false)
         return true
     }
 
@@ -739,7 +762,24 @@ final class PDFPrintOperationRunner: NSObject {
                     if self.arbiter.tryMarkRunnerPreCommitFailure() {
                         removeStagingFileBounded(wait: true)
                         guard !self.arbiter.isExternallyCancelled else { return }
-                        DispatchQueue.main.async { callback(false) }
+                        DispatchQueue.main.async {
+                            guard self.arbiter.tryClaimRunnerPreCommitDelivery() else { return }
+                            callback(false)
+                        }
+                    }
+                    return
+                }
+                // Q29-24: A capture-timed-out destination ticket is strictly terminal; never let
+                // an explicit expectation such as `.mustNotExist` override it or publish afterward.
+                if ticketExpectation == .captureTimedOut {
+                    settledOutcome = .failed
+                    if self.arbiter.tryMarkRunnerPreCommitFailure() {
+                        removeStagingFileBounded(wait: true)
+                        guard !self.arbiter.isExternallyCancelled else { return }
+                        DispatchQueue.main.async {
+                            guard self.arbiter.tryClaimRunnerPreCommitDelivery() else { return }
+                            callback(false)
+                        }
                     }
                     return
                 }
@@ -753,7 +793,10 @@ final class PDFPrintOperationRunner: NSObject {
                     if self.arbiter.tryMarkRunnerPreCommitFailure() {
                         removeStagingFileBounded(wait: true)
                         guard !self.arbiter.isExternallyCancelled else { return }
-                        DispatchQueue.main.async { callback(false) }
+                        DispatchQueue.main.async {
+                            guard self.arbiter.tryClaimRunnerPreCommitDelivery() else { return }
+                            callback(false)
+                        }
                     }
                     return
                 }
@@ -767,8 +810,14 @@ final class PDFPrintOperationRunner: NSObject {
                     return
                 }
                 // Bind destination absence or confirmed identity before committing so an unrelated
-                // file appearing or changing after probe/confirmation is never silently overwritten (Q22-01, Q28-02, H28-04).
-                let probedExpectation = DestinationExpectation.capture(at: destination)
+                // file appearing or changing after probe/confirmation is never silently overwritten (Q22-01, Q28-02, H28-04, Q29-01).
+                let rawProbedExpectation = DestinationExpectation.capture(at: destination)
+                let probedExpectation: DestinationExpectation
+                if case .replaceExisting(let observed) = rawProbedExpectation {
+                    probedExpectation = .unconfirmedExisting(observed)
+                } else {
+                    probedExpectation = rawProbedExpectation
+                }
                 let candidateExpectation: DestinationExpectation
                 if let explicit = self.destinationExpectation, explicit != .allowOverwrite {
                     candidateExpectation = explicit
@@ -805,9 +854,15 @@ final class PDFPrintOperationRunner: NSObject {
                         if self.arbiter.tryMarkRunnerPreCommitFailure() {
                             guard !self.arbiter.isExternallyCancelled else { return }
                             if isUserCancelled, let cancelHandler = self.onCancelled {
-                                DispatchQueue.main.async { cancelHandler() }
+                                DispatchQueue.main.async {
+                                    guard self.arbiter.tryClaimRunnerPreCommitDelivery() else { return }
+                                    cancelHandler()
+                                }
                             } else {
-                                DispatchQueue.main.async { callback(false) }
+                                DispatchQueue.main.async {
+                                    guard self.arbiter.tryClaimRunnerPreCommitDelivery() else { return }
+                                    callback(false)
+                                }
                             }
                         }
                         return
@@ -828,7 +883,10 @@ final class PDFPrintOperationRunner: NSObject {
                     if self.arbiter.tryMarkRunnerPreCommitFailure() {
                         removeStagingFileBounded(wait: false)
                         guard !self.arbiter.isExternallyCancelled else { return }
-                        DispatchQueue.main.async { callback(false) }
+                        DispatchQueue.main.async {
+                            guard self.arbiter.tryClaimRunnerPreCommitDelivery() else { return }
+                            callback(false)
+                        }
                     }
                     return
                 }

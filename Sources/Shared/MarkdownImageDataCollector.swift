@@ -211,13 +211,18 @@ enum MarkdownImageDataCollector {
         let matches = scan.matches
 
         var statOutcomesByCanonicalURL: [URL: StatProbeOutcome] = [:]
+        // Q29-06: Share a bounded filesystem probe cap across BOTH `resolveAndBudget` and
+        // `computeUnreadableImageCause` (counting misses, errors, and oversized files while still
+        // reusing cached outcomes) so 1,000 missing relative PNGs cannot exhaust Quick Look's deadline.
+        var remainingFilesystemProbes = max(limits.maxImageCount * 2, 64)
         let budgeted = resolveAndBudget(
             matches: matches,
             canonicalBaseDirectory: canonicalBaseDir,
             folderPairs: folderPairs,
             limits: limits,
             shouldCancel: shouldCancel,
-            statOutcomesByCanonicalURL: &statOutcomesByCanonicalURL
+            statOutcomesByCanonicalURL: &statOutcomesByCanonicalURL,
+            remainingFilesystemProbes: &remainingFilesystemProbes
         )
 
         let payload: InlineImagePayload
@@ -239,7 +244,7 @@ enum MarkdownImageDataCollector {
                 canonicalBaseDirectory: canonicalBaseDir,
                 readableRoots: readableRoots,
                 priorStatOutcomes: statOutcomesByCanonicalURL,
-                maxFilesystemProbes: max(limits.maxImageCount * 2, 64),
+                maxFilesystemProbes: remainingFilesystemProbes,
                 shouldCancel: shouldCancel
             )
         } else {
@@ -2344,7 +2349,29 @@ enum MarkdownImageDataCollector {
         let blockUnits = maskResult.blockMaskedUnits
         var units = maskResult.maskedUnits
         let len = units.count
-        let defResult = collectReferenceDefinitionsWithRanges(units: blockUnits, ops: &ops, shouldCancel: shouldCancel)
+        // Q29-07: Exclude CommonMark HTML block bodies (e.g. `<pre>![example](a.png)</pre>`)
+        // from Markdown reference-definition and bracket scanning while leaving the HTML/SVG pass
+        // (`htmlUnits`) intact so genuine `<img src="...">` / `<svg><image>` tags still work.
+        let markdownDefUnits: [UInt16]
+        if maskResult.htmlBlockRanges.isEmpty {
+            markdownDefUnits = blockUnits
+        } else {
+            var maskedForDefs = blockUnits
+            for block in maskResult.htmlBlockRanges {
+                let lo = max(0, block.lowerBound)
+                let hi = min(maskedForDefs.count, block.upperBound)
+                var idx = lo
+                while idx < hi {
+                    let ch = maskedForDefs[idx]
+                    if ch != 0x0A && ch != 0x0D {
+                        maskedForDefs[idx] = 0x20
+                    }
+                    idx += 1
+                }
+            }
+            markdownDefUnits = maskedForDefs
+        }
+        let defResult = collectReferenceDefinitionsWithRanges(units: markdownDefUnits, ops: &ops, shouldCancel: shouldCancel)
         let definitions = defResult.definitions
         if !defResult.consumedRanges.isEmpty {
             for range in defResult.consumedRanges {
@@ -2426,7 +2453,9 @@ enum MarkdownImageDataCollector {
         }
 
         let rawHTMLTagRanges = maskResult.rawHTMLTagRanges
+        let htmlBlockRanges = maskResult.htmlBlockRanges
         var rawTagIdx = 0
+        var htmlBlockIdx = 0
         var bracketStack: [(index: Int, isImage: Bool)] = []
         var consumedMarkdownInlineParenRanges: [Range<Int>] = []
         var lineHasContent = false
@@ -2434,6 +2463,19 @@ enum MarkdownImageDataCollector {
         while i < len {
             if (ops & 0x3FFF) == 0, shouldCancel?() == true { break }
             ops += 1
+            while htmlBlockIdx < htmlBlockRanges.count && htmlBlockRanges[htmlBlockIdx].upperBound <= i {
+                htmlBlockIdx += 1
+            }
+            if htmlBlockIdx < htmlBlockRanges.count && i >= htmlBlockRanges[htmlBlockIdx].lowerBound && i < htmlBlockRanges[htmlBlockIdx].upperBound {
+                // Q29-07: Skip entire CommonMark HTML block regions in the Markdown bracket pass
+                // so literal Markdown inside `<pre>...</pre>` or `<div>...</div>` never consumes
+                // image slots or reproduction references, while keeping `htmlUnits` intact for HTML tags.
+                bracketStack.removeAll(keepingCapacity: true)
+                lineHasContent = false
+                i = htmlBlockRanges[htmlBlockIdx].upperBound
+                htmlBlockIdx += 1
+                continue
+            }
             while rawTagIdx < rawHTMLTagRanges.count && rawHTMLTagRanges[rawTagIdx].upperBound <= i {
                 rawTagIdx += 1
             }
@@ -3345,13 +3387,15 @@ enum MarkdownImageDataCollector {
         shouldCancel: (() -> Bool)?
     ) -> [LocalImageReference] {
         var outcomes: [URL: StatProbeOutcome] = [:]
+        var remainingProbes = max(limits.maxImageCount * 2, 64)
         return resolveAndBudget(
             matches: matches,
             canonicalBaseDirectory: canonicalBaseDirectory,
             folderPairs: folderPairs,
             limits: limits,
             shouldCancel: shouldCancel,
-            statOutcomesByCanonicalURL: &outcomes
+            statOutcomesByCanonicalURL: &outcomes,
+            remainingFilesystemProbes: &remainingProbes
         )
     }
 
@@ -3361,7 +3405,8 @@ enum MarkdownImageDataCollector {
         folderPairs: [(rawComponents: [String], canonicalRoot: URL, canonicalComponents: [String])],
         limits: Limits,
         shouldCancel: (() -> Bool)?,
-        statOutcomesByCanonicalURL: inout [URL: StatProbeOutcome]
+        statOutcomesByCanonicalURL: inout [URL: StatProbeOutcome],
+        remainingFilesystemProbes: inout Int
     ) -> [LocalImageReference] {
         var seenPaths = Set<String>()
         var authorizedByCanonicalURL: [URL: AuthorizedLocalResource] = [:]
@@ -3440,9 +3485,11 @@ enum MarkdownImageDataCollector {
                 continue
             }
             guard authorizedByCanonicalURL.count < limits.maxImageCount,
-                  totalBytes < limits.maxTotalBytes else {
+                  totalBytes < limits.maxTotalBytes,
+                  remainingFilesystemProbes > 0 else {
                 continue
             }
+            remainingFilesystemProbes -= 1
 
             // Descriptor-safe stat with O_NOFOLLOW from `/` through trusted root and every relative component.
             let statInfo: (identity: FileIdentity, size: UInt64, stat: stat, rootIdentity: FileIdentity)

@@ -1896,10 +1896,10 @@ final class DirectFeedbackIssueLauncher {
                 return
             }
             let tracking = self.trackingState(for: incidentID)
+            freshOpenLock.lock()
+            let wasFresh = didPerformFreshOpen
+            freshOpenLock.unlock()
             if tracking == .failed || tracking == .pending {
-                freshOpenLock.lock()
-                let wasFresh = didPerformFreshOpen
-                freshOpenLock.unlock()
                 if !wasFresh && tracking == .failed {
                     // Repeated request coalesced with a prior browser open whose tracking failed:
                     // retry marker persistence without opening a second GitHub tab (Q23-17).
@@ -1909,6 +1909,25 @@ final class DirectFeedbackIssueLauncher {
                     return
                 }
                 reply(.confirmedTrackingPending)
+            } else if !wasFresh && (tracking == .notRequested || tracking == nil) {
+                // Q29-19: Replay of an already-opened GitHub form that now requests reply tracking
+                // (e.g. after an earlier preference lookup timeout fell back to trackReplies=false)
+                // keeps the single browser open and runs tracking-only registration instead of
+                // silently returning `.confirmed` with no marker.
+                let registration = PendingDirectFeedbackRegistration(
+                    incidentID: incidentID,
+                    date: incidentDate,
+                    createdAt: Date()
+                )
+                guard let regData = try? JSONEncoder().encode(registration) else {
+                    reply(.confirmedTrackingPending)
+                    return
+                }
+                self.registerTrackingOnlyWithStatus(
+                    registrationData: regData,
+                    persistMarker: persistMarker,
+                    reply: reply
+                )
             } else {
                 reply(.confirmed)
             }

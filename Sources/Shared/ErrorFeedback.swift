@@ -15,6 +15,9 @@ final class IncidentDraft {
     var requiresDiagnosticsReview = false
     var materialRevision: UInt64 = 0
     var explicitMaterialSelection = false
+    /// Set by `FeedbackAttachmentJob.draft()` when a persisted job's `document.txt` (and any legacy
+    /// inline document) is missing on disk, distinct from a genuinely empty 0-byte file (Q29-22).
+    var restoredSourceDocumentMissing = false
     private var didPrepareDefaultContent = false
     private var explicitIncludeDocumentChoice = false
     var materialContext: FeedbackMaterialContext? {
@@ -731,21 +734,29 @@ enum ErrorFeedback {
     /// Test-injectable deadline for off-main reply-tracking preference lookup in Quick Look (Q26-06).
     static var quickLookPreferenceTimeoutForTesting: TimeInterval?
     private static var pendingTrackingRetries: Set<UUID> = []
+    /// Distinguishes why a Quick Look feedback request cannot fit inside the XPC handoff envelope (Q29-21, Q29-27).
+    enum QuickLookPayloadLimitViolation: Equatable {
+        case notesExceeded
+        case combinedPayloadExceeded
+    }
+
     /// Checks whether a Quick Look direct/review/materials feedback request exceeds the XPC transport
-    /// limits (8,000 UTF-8 note bytes or 16,384 encoded request bytes) BEFORE dispatching without
-    /// performing synchronous disk I/O on the main thread (Q25-11, Q26-06, Q26-10).
-    static func quickLookFeedbackRequestExceedsLimit(
+    /// limits (8,000 UTF-8 note bytes or 16,384 encoded request bytes—INCLUDING a placeholder
+    /// `transferToken` UUID for document transfers matching `IncidentFeedbackHandoff.persist`) BEFORE
+    /// dispatching without performing synchronous disk I/O on the main thread (Q25-11, Q26-06, Q26-10, Q29-21, Q29-27).
+    static func quickLookFeedbackRequestLimitViolation(
         _ draft: IncidentDraft,
         review: Bool = false,
         materialReview: Bool = false
-    ) -> Bool {
-        if draft.notes.utf8.count > 8000 { return true }
+    ) -> QuickLookPayloadLimitViolation? {
+        if draft.notes.utf8.count > 8000 { return .notesExceeded }
         var request = IncidentFeedbackRequest(
             incident: draft.incident,
             includeDiagnostics: draft.includeDiagnostics,
             notes: draft.notes
         )
         request.review = review
+        let hasDocumentTransfer = review && !materialReview && draft.includeDocument && draft.materialContext?.document != nil
         request.includeDocument = (review && !materialReview) ? draft.includeDocument : nil
         if materialReview {
             request.materialReview = true
@@ -758,6 +769,11 @@ enum ErrorFeedback {
             }
         }
         request.operationID = UUID()
+        if hasDocumentTransfer {
+            // Q29-21: Account for the exact `transferToken` UUID added by SearchLauncher before
+            // `IncidentFeedbackHandoff.persist` validates the 16,384-byte request envelope.
+            request.transferToken = UUID()
+        }
         if !review && !materialReview {
             let cachedTrack: Bool
             if let hostHook = followRepliesEnabled {
@@ -771,8 +787,20 @@ enum ErrorFeedback {
             }
             request.trackReplies = cachedTrack
         }
-        guard let data = try? JSONEncoder().encode(request) else { return true }
-        return data.count > 16384 || IncidentFeedbackRequest.decode(data) == nil
+        guard let data = try? JSONEncoder().encode(request),
+              data.count <= 16384,
+              IncidentFeedbackRequest.decode(data) != nil else {
+            return .combinedPayloadExceeded
+        }
+        return nil
+    }
+
+    static func quickLookFeedbackRequestExceedsLimit(
+        _ draft: IncidentDraft,
+        review: Bool = false,
+        materialReview: Bool = false
+    ) -> Bool {
+        quickLookFeedbackRequestLimitViolation(draft, review: review, materialReview: materialReview) != nil
     }
 
     static var isQuickLookProcess: Bool {
@@ -1191,6 +1219,15 @@ enum ErrorFeedback {
                 }
 
                 if hasDocumentForReview, let document = capturedMaterialContext?.document {
+                    // Q29-21: Validate the FINAL broker metadata shape WITH a placeholder `transferToken`
+                    // BEFORE dispatching over XPC so SearchLauncher never persists a transfer and then
+                    // rejects it past 16,384 bytes when attaching `transferToken`.
+                    var brokerEnvelopePreview = request
+                    brokerEnvelopePreview.transferToken = UUID()
+                    let brokerRequestFits: Bool = {
+                        guard let previewBytes = try? JSONEncoder().encode(brokerEnvelopePreview) else { return false }
+                        return previewBytes.count <= 16384 && IncidentFeedbackRequest.decode(previewBytes) != nil
+                    }()
                     let transfer = IncidentDocumentTransfer(
                         request: request,
                         document: document,
@@ -1201,10 +1238,19 @@ enum ErrorFeedback {
                         startLineOffset: capturedMaterialContext?.startLineOffset,
                         startLineUnknown: capturedMaterialContext?.startLineUnknown
                     )
-                    guard let data = try? JSONEncoder().encode(transfer), IncidentDocumentTransfer.decode(data) != nil else {
+                    guard brokerRequestFits,
+                          let data = try? JSONEncoder().encode(transfer),
+                          IncidentDocumentTransfer.decode(data) != nil else {
                         pending.remove(draft.incident.id)
                         draft.clearQuickLookOperationID(for: opKey)
-                        notifyFailure(draft, false)
+                        let violation: QuickLookPayloadLimitViolation = capturedNotes.utf8.count > 8000
+                            ? .notesExceeded
+                            : .combinedPayloadExceeded
+                        showDraft(
+                            draft,
+                            failed: false,
+                            payloadLimitError: (transport: .hostDocumentReview, violation: violation)
+                        )
                         return
                     }
                     if let outcomeSender = quickLookReportOutcomeSenderForTesting {
@@ -1528,8 +1574,27 @@ enum ErrorFeedback {
             request.startLineUnknown = ctx.startLineUnknown
         }
         request.operationID = draft.quickLookOperationID(for: opKey)
+        // Q29-27: Check exact payload-size violation BEFORE dispatching so a combined sample + notes
+        // overflow reports the combined limit on the VERY FIRST attempt instead of a generic host
+        // open failure or blaming the description alone on retry.
+        if let violation = quickLookFeedbackRequestLimitViolation(draft, review: false, materialReview: true) {
+            draft.clearQuickLookOperationID(for: opKey)
+            showDraft(
+                draft,
+                failed: false,
+                hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed),
+                payloadLimitError: (transport: .hostMaterials, violation: violation)
+            )
+            return
+        }
         guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
-            showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed))
+            draft.clearQuickLookOperationID(for: opKey)
+            showDraft(
+                draft,
+                failed: false,
+                hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed),
+                payloadLimitError: (transport: .hostMaterials, violation: .combinedPayloadExceeded)
+            )
             return
         }
         let finish: (SearchLaunchOutcome) -> Void = { outcome in
@@ -1634,14 +1699,20 @@ enum ErrorFeedback {
         failed: Bool = false,
         bringForward: Bool = true,
         forceInvalidateConsent: Bool = false,
-        hostHandoffFailure: QuickLookHostHandoffFailure? = nil
+        hostHandoffFailure: QuickLookHostHandoffFailure? = nil,
+        payloadLimitError: (transport: QuickLookFeedbackTransport, violation: QuickLookPayloadLimitViolation)? = nil
     ) {
         let (draft, rememberedChange) = remember(incoming)
         let materialChanged = forceInvalidateConsent || rememberedChange
         draft.prepareDefaultContent()
         let shouldPresent = bringForward && !FeedbackPanelStyle.isRunningUnderXCTest
         if let existing = windows[draft.incident.id] {
-            existing.refreshFromDraft(invalidateConsent: materialChanged, failed: failed, hostHandoffFailure: hostHandoffFailure)
+            existing.refreshFromDraft(
+                invalidateConsent: materialChanged,
+                failed: failed,
+                hostHandoffFailure: hostHandoffFailure,
+                payloadLimitError: payloadLimitError
+            )
             if shouldPresent { existing.showWindow(nil); NSApp.activate(ignoringOtherApps: true); existing.window?.makeKeyAndOrderFront(nil) }
             return
         }
@@ -1655,6 +1726,12 @@ enum ErrorFeedback {
             }
         }
         controller.updateStatus(failed: failed, hostHandoffFailure: hostHandoffFailure)
+        if let payloadLimitError {
+            controller.presentQuickLookPayloadSizeError(
+                for: payloadLimitError.transport,
+                violation: payloadLimitError.violation
+            )
+        }
         if shouldPresent { controller.showWindow(nil); NSApp.activate(ignoringOtherApps: true); controller.window?.makeKeyAndOrderFront(nil) }
     }
     static func showLatest() {

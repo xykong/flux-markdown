@@ -2224,7 +2224,7 @@ function clearMathStyles(): void {
     clearMathStylesheet();
 }
 
-function publishCommittedFeedbackGeneration(targetGen?: string, capturedPendingRev?: number): void {
+function publishCommittedFeedbackGeneration(targetGen?: string, capturedPendingRev?: number, renderVersion?: number): void {
     // Commit reading surface ownership at the exact DOM publication boundary so pre-swap old
     // document jumps are blocked while post-swap jumps on the live DOM remain valid (W22-08, W22-09).
     commitReadingSurface();
@@ -2232,7 +2232,11 @@ function publishCommittedFeedbackGeneration(targetGen?: string, capturedPendingR
     if (effective) {
         lastCommittedFeedbackGeneration = effective;
         try {
-            window.webkit?.messageHandlers.domCommitted?.postMessage({ generation: effective });
+            const payload: { generation: string; renderVersion?: number } = { generation: effective };
+            if (typeof renderVersion === 'number' && Number.isFinite(renderVersion)) {
+                payload.renderVersion = renderVersion;
+            }
+            window.webkit?.messageHandlers.domCommitted?.postMessage(payload);
         } catch {
             // Ignore bridge errors in headless/test environments.
         }
@@ -3190,7 +3194,7 @@ async function renderMarkdownImpl(
             pendingProgressiveDirection = 'none';
             pruneDisconnectedDiffMarks(outputDiv);
             hideLinkStatusBar();
-            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined);
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, undefined, options.renderVersion);
             pruneDiagramActions(feedbackGeneration());
             blockquoteCollapse?.setInitialState(false);
             pendingPreservedSearch = null;
@@ -4020,7 +4024,7 @@ async function renderMarkdownImpl(
         }
         prepareRenderedImages(roots, options);
         // Commit feedback generation ONLY now that the new DOM is published.
-        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedPendingFeedbackRev);
+        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedPendingFeedbackRev, options.renderVersion);
         // Dispose any standalone diagram action error notices whose hosts were just replaced (W15-15).
         pruneDiagramActions(feedbackGeneration());
         if (previous && disposeSVGZoom) {
@@ -4243,7 +4247,7 @@ async function renderMarkdownImpl(
         pruneDisconnectedDiffMarks(outputDiv);
         const errNode = outputDiv.querySelector('.render-error');
         if (errNode) markRendererOwned(errNode, 'error-node');
-        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedPendingFeedbackRev);
+        publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedPendingFeedbackRev, options.renderVersion);
     } finally {
         releaseFollowCommit?.();
     }
@@ -4388,7 +4392,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             committedDomGeneration = callId;
             pendingProgressiveDirection = 'none';
             pruneDisconnectedDiffMarks(outputDiv);
-            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev);
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev, options.renderVersion);
             pruneDiagramActions(feedbackGeneration());
             blockquoteCollapse?.reset();
             toc?.render([]);
@@ -4419,7 +4423,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             committedDomGeneration = callId;
             pendingProgressiveDirection = 'none';
             diffAnimator.attachSourceMarkListeners(outputDiv);
-            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev);
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev, options.renderVersion);
             pruneDiagramActions(feedbackGeneration());
             blockquoteCollapse?.reset();
             updateReadingControlsLayout();
@@ -4480,7 +4484,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
             pruneDisconnectedDiffMarks(outputDiv);
             const errNode = outputDiv.querySelector('.source-render-error');
             if (errNode) markRendererOwned(errNode, 'error-node');
-            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev);
+            publishCommittedFeedbackGeneration(targetFeedbackGen || undefined, capturedSourcePendingFeedbackRev, options.renderVersion);
         }
     };
 
@@ -4868,7 +4872,9 @@ window.setFontSize = function (px: number) {
     const outputDiv = shellElementById('markdown-preview');
     if (outputDiv && Number.isFinite(px)) {
         applyRootFontSize(outputDiv, px);
+        return true;
     }
+    return false;
 };
 
 window.adjustFontSize = function (delta: number) {

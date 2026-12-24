@@ -91,11 +91,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var browserLaunchFailed = false
     /// Distinguishes an unconfirmed direct-launch timeout from a confirmed failure (Q21-07).
     private var browserLaunchUnconfirmed = false
+    /// Retains unresolved reply-tracking warning across ordinary note/diagnostic edits until
+    /// tracking registration succeeds or is explicitly dismissed/superseded (Q29-20).
+    private var replyTrackingPending = false
     /// Retains honest host-handoff outcome (failed vs unconfirmed timeout) for Quick Look host actions (Q20-08).
     private var hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure?
     /// Tracks local Quick Look payload-size validation failure independently from `hostHandoffFailure`
-    /// so shortening notes restores "Continue in FluxMarkdown" without losing the pending action (Q26-10).
+    /// so shortening notes restores "Continue in FluxMarkdown" without losing the pending action (Q26-10, Q29-27).
     private var quickLookPayloadSizeValidationAction: ErrorFeedback.QuickLookFeedbackTransport?
+    private var quickLookPayloadSizeViolation: ErrorFeedback.QuickLookPayloadLimitViolation?
     private let hostHandoffRetryButton = NSButton(title: ErrorFeedback.text("Continue in FluxMarkdown"), target: nil, action: nil)
     private var saveReportButton: NSButton?
     private let manualCopyText = NSTextView()
@@ -752,7 +756,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // Place scrollable form body inside an outer NSScrollView between pinned header and pinned footer so
         // compact 640pt screens keep Cancel and Continue reachable even when Diagnostics expands (H10-53).
         if let rootView = window.contentView {
-            rootView.userInterfaceLayoutDirection = FeedbackPanelStyle.layoutDirection(for: ErrorFeedback.preferenceProvider().uiLanguage)
+            // Q29-03: Use cached in-memory UI language so fallback report window creation never
+            // performs synchronous disk `stat`/reads on a stalled home volume.
+            rootView.userInterfaceLayoutDirection = FeedbackPanelStyle.layoutDirection(for: ErrorFeedback.preferenceProvider().cachedUILanguage)
             let outerScroll = NSScrollView()
             outerScroll.hasVerticalScroller = true
             outerScroll.hasHorizontalScroller = false
@@ -883,7 +889,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     func refreshFromDraft(
         invalidateConsent: Bool,
         failed: Bool,
-        hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil
+        hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil,
+        payloadLimitError: (transport: ErrorFeedback.QuickLookFeedbackTransport, violation: ErrorFeedback.QuickLookPayloadLimitViolation)? = nil
     ) {
         if uploadTask != nil {
             // Queue the handoff while upload/delete is busy and apply atomically when the task completes (H08).
@@ -911,6 +918,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         shareFile.state = draft.shareAttachment ? .on : .off
         shareFile.isEnabled = draft.includeDocument
         updateStatus(failed: failed, hostHandoffFailure: hostHandoffFailure)
+        if let payloadLimitError {
+            presentQuickLookPayloadSizeError(
+                for: payloadLimitError.transport,
+                violation: payloadLimitError.violation
+            )
+        }
         scheduleMetadataRefresh(forceRebindDeleteTarget: true)
         submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         if invalidateConsent {
@@ -1498,37 +1511,66 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         manualCopyText.string = draft.finalReportText
     }
 
+    private static func payloadSizeErrorMessage(
+        for violation: ErrorFeedback.QuickLookPayloadLimitViolation
+    ) -> String {
+        switch violation {
+        case .notesExceeded:
+            return ErrorFeedback.text("The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.")
+        case .combinedPayloadExceeded:
+            return ErrorFeedback.text("The combined report and captured fragment exceed Quick Look's handoff size limit (16 KB). Copy the full report, shorten the notes, or continue without the captured fragment.")
+        }
+    }
+
     private func revalidateQuickLookPayloadSizeErrorIfNeeded() {
         guard let pendingValidation = quickLookPayloadSizeValidationAction else { return }
         draft.notes = notes.string
-        let stillOverLimit: Bool
+        let violation: ErrorFeedback.QuickLookPayloadLimitViolation?
         switch pendingValidation {
         case .hostMaterials:
-            stillOverLimit = ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: false, materialReview: true)
+            violation = ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: false, materialReview: true)
         case .directGitHub:
-            stillOverLimit = ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: false, materialReview: false)
+            violation = ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: false, materialReview: false)
         default:
-            stillOverLimit = ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: true, materialReview: false)
+            violation = ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: true, materialReview: false)
         }
-        if !stillOverLimit {
+        quickLookPayloadSizeViolation = violation
+        if violation == nil {
             quickLookPayloadSizeValidationAction = nil
         }
     }
 
-    private func showQuickLookPayloadSizeError(for transport: ErrorFeedback.QuickLookFeedbackTransport) {
+    func presentQuickLookPayloadSizeError(
+        for transport: ErrorFeedback.QuickLookFeedbackTransport,
+        violation: ErrorFeedback.QuickLookPayloadLimitViolation
+    ) {
+        showQuickLookPayloadSizeError(for: transport, violation: violation)
+    }
+
+    private func showQuickLookPayloadSizeError(
+        for transport: ErrorFeedback.QuickLookFeedbackTransport,
+        violation: ErrorFeedback.QuickLookPayloadLimitViolation = .notesExceeded
+    ) {
         // Keep `hostHandoffFailure` intact across local input validation so shortening notes
         // restores "Continue in FluxMarkdown" without restarting the materials flow (Q26-10).
+        // When the combined payload (escaped sample + notes + metadata) overflows 16 KB, keep the
+        // retry button available as "Continue Without Fragment" so the user can still proceed
+        // cleanly while keeping their description intact (Q29-27).
         if transport == .directGitHub {
             browserLaunchFailed = false
             browserLaunchUnconfirmed = false
         }
         quickLookPayloadSizeValidationAction = transport
-        hostHandoffRetryButton.isHidden = true
+        quickLookPayloadSizeViolation = violation
+        if violation == .combinedPayloadExceeded && (transport == .hostMaterials || transport == .hostDocumentReview) && draft.materialContext?.sample != nil {
+            hostHandoffRetryButton.title = ErrorFeedback.text("Continue Without Fragment")
+            hostHandoffRetryButton.isHidden = false
+        } else {
+            hostHandoffRetryButton.isHidden = true
+        }
         let wasHidden = failureActions.isHidden
         failureActions.isHidden = false
-        setActionableStatusError(
-            ErrorFeedback.text("The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.")
-        )
+        setActionableStatusError(Self.payloadSizeErrorMessage(for: violation))
         if wasHidden != failureActions.isHidden {
             fitWindowHeightToContent(animated: false)
         }
@@ -1538,17 +1580,53 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         guard hostHandoffFailure != nil || quickLookPayloadSizeValidationAction != nil else { return }
         hostHandoffFailure = nil
         quickLookPayloadSizeValidationAction = nil
+        quickLookPayloadSizeViolation = nil
         updateStatus(failed: nil)
     }
 
     @objc private func retryHostHandoffAction() {
-        guard let failure = hostHandoffFailure else { return }
         draft.notes = notes.string
-        if isQuickLookFallback && failure.action == .hostMaterials && ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: false, materialReview: true) {
-            showQuickLookPayloadSizeError(for: .hostMaterials)
+        // Q29-27: Allow continuing without the captured sample fragment when combined JSON
+        // escaping pushed the materials handoff past 16 KB while keeping the description intact.
+        if quickLookPayloadSizeViolation == .combinedPayloadExceeded,
+           let pendingTransport = quickLookPayloadSizeValidationAction,
+           (pendingTransport == .hostMaterials || pendingTransport == .hostDocumentReview),
+           let ctx = draft.materialContext, ctx.sample != nil {
+            draft.materialContext = FeedbackMaterialContext(
+                document: ctx.document,
+                sample: nil,
+                originalURL: ctx.originalURL,
+                provenance: ctx.provenance,
+                displayName: ctx.displayName,
+                startLineOffset: ctx.startLineOffset,
+                mode: ctx.mode,
+                sourceFormat: ctx.sourceFormat,
+                windowScope: ctx.windowScope,
+                startLineUnknown: ctx.startLineUnknown
+            )
+            quickLookPayloadSizeValidationAction = nil
+            quickLookPayloadSizeViolation = nil
+            if pendingTransport == .hostMaterials {
+                ErrorFeedback.retryHostHandoff(draft, action: .hostMaterials)
+            } else {
+                ErrorFeedback.report(draft, review: true)
+            }
+            return
+        }
+        // Q29-20: When reply tracking failed after GitHub opened, allow retrying tracking alone
+        // without opening another GitHub tab even after editing notes or diagnostics.
+        if hostHandoffFailure == nil && replyTrackingPending {
+            ErrorFeedback.retryReplyTracking(draft)
+            return
+        }
+        guard let failure = hostHandoffFailure else { return }
+        if isQuickLookFallback && failure.action == .hostMaterials,
+           let violation = ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: false, materialReview: true) {
+            showQuickLookPayloadSizeError(for: .hostMaterials, violation: violation)
             return
         }
         quickLookPayloadSizeValidationAction = nil
+        quickLookPayloadSizeViolation = nil
         ErrorFeedback.retryHostHandoff(draft, action: failure.action)
     }
 
@@ -1564,50 +1642,74 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         failed: Bool?,
         unconfirmed: Bool = false,
         hostHandoffFailure newHostFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil,
-        trackingPending: Bool = false,
+        trackingPending: Bool? = nil,
         rebuildAttachmentIfNeeded: Bool = true
     ) {
         if let failed {
             browserLaunchFailed = failed
             browserLaunchUnconfirmed = failed && unconfirmed
             quickLookPayloadSizeValidationAction = nil
+            quickLookPayloadSizeViolation = nil
             if failed {
                 hostHandoffFailure = nil
+                replyTrackingPending = false
                 statusErrorRevision &+= 1
             } else {
                 hostHandoffFailure = nil
+                if let trackingPending {
+                    replyTrackingPending = trackingPending
+                    if trackingPending { statusErrorRevision &+= 1 }
+                } else {
+                    replyTrackingPending = false
+                }
             }
+        } else if let trackingPending {
+            replyTrackingPending = trackingPending
+            if trackingPending { statusErrorRevision &+= 1 }
         }
         if let newHostFailure {
             hostHandoffFailure = newHostFailure
             browserLaunchFailed = false
             browserLaunchUnconfirmed = false
             quickLookPayloadSizeValidationAction = nil
+            quickLookPayloadSizeViolation = nil
             statusErrorRevision &+= 1
         }
         let isFailed = browserLaunchFailed
         let isUnconfirmed = browserLaunchFailed && browserLaunchUnconfirmed
         let activeHostFailure = hostHandoffFailure
+        let isTrackingPending = replyTrackingPending
         let hasSizeValidationError = quickLookPayloadSizeValidationAction != nil
         let truncated = isPrefilledFeedbackURLTruncated()
         // Keep Copy Report (and Save Report in host mode) reachable whenever browser launch failed,
-        // host handoff failed/unconfirmed, local payload validation failed, OR prefill truncates (H6-21, H7-16, Q20-08, Q25-07, Q26-10).
+        // host handoff failed/unconfirmed, local payload validation failed, OR prefill truncates (H6-21, H7-16, Q20-08, Q25-07, Q26-10, Q29-20).
         let wasHidden = failureActions.isHidden
-        failureActions.isHidden = !(isFailed || activeHostFailure != nil || hasSizeValidationError || truncated || trackingPending)
+        failureActions.isHidden = !(isFailed || activeHostFailure != nil || hasSizeValidationError || truncated || isTrackingPending)
         if hasSizeValidationError {
-            hostHandoffRetryButton.isHidden = true
-            status.stringValue = ErrorFeedback.text("The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.")
+            let violation = quickLookPayloadSizeViolation ?? .notesExceeded
+            if violation == .combinedPayloadExceeded,
+               let pendingTransport = quickLookPayloadSizeValidationAction,
+               (pendingTransport == .hostMaterials || pendingTransport == .hostDocumentReview),
+               draft.materialContext?.sample != nil {
+                hostHandoffRetryButton.title = ErrorFeedback.text("Continue Without Fragment")
+                hostHandoffRetryButton.isHidden = false
+            } else {
+                hostHandoffRetryButton.isHidden = true
+            }
+            status.stringValue = Self.payloadSizeErrorMessage(for: violation)
         } else if let activeHostFailure {
             hostHandoffRetryButton.title = ErrorFeedback.text(
                 activeHostFailure.action == .hostMaterials ? "Continue in FluxMarkdown" : "Open My Feedback"
             )
             hostHandoffRetryButton.isHidden = false
             status.stringValue = Self.hostHandoffMessage(for: activeHostFailure, isQuickLookFallback: isQuickLookFallback)
+        } else if isTrackingPending {
+            hostHandoffRetryButton.title = ErrorFeedback.text("Retry Reply Tracking")
+            hostHandoffRetryButton.isHidden = false
+            status.stringValue = ErrorFeedback.text("GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report.")
         } else {
             hostHandoffRetryButton.isHidden = true
-            if trackingPending {
-                status.stringValue = ErrorFeedback.text("GitHub opened, but automatic reply tracking could not be registered right now. Open My Feedback in FluxMarkdown to track this report.")
-            } else if isFailed {
+            if isFailed {
                 status.stringValue = ErrorFeedback.text(
                     isUnconfirmed
                         ? "FluxMarkdown did not confirm opening this report in time. If the report window did not open, copy the report or try again."
@@ -1923,62 +2025,68 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 }
             }
             if outcome == nil {
-                let result = Result { try snapshot.prepareDocumentAttachment(shouldCancel: { prepareCancel.isCancelled }) }
-                if prepareCancel.isCancelled {
-                    if case .success(let builtURL) = result {
-                        try? FileManager.default.removeItem(at: builtURL.deletingLastPathComponent())
-                    }
-                    return
-                }
-                switch result {
-                case .failure(let error):
-                    outcome = .failed(error)
-                case .success(let builtURL):
-                    guard let fp = snapshot.attachmentFingerprint, let sha = snapshot.attachmentZipSHA256 else {
-                        IncidentDraft.retireTemporaryAttachment(at: builtURL)
-                        outcome = .failed(FeedbackAttachmentError.invalid)
-                        break
-                    }
-                    var adopted: PreparedAttachmentOutput? = nil
-                    if !prepareCancel.isCancelled,
-                       case .loaded(let meta) = latestInspection,
-                       meta.fingerprint == fp,
-                       (meta.sharePublic ?? false) == snapshotSharePublic,
-                       meta.includeDiagnostics == snapshotIncludeDiagnostics,
-                       (!snapshotIncludeDiagnostics || meta.notes == snapshotNotes),
-                       meta.uncertainDeletionRequestedAt == nil,
-                       let persistedSHA = meta.zipSHA256,
-                       FileManager.default.fileExists(atPath: meta.zip.path) {
-                        persistedProbeHook?(Thread.isMainThread)
-                        if let persisted = try? FeedbackAttachmentJob.load(incidentID),
-                           persisted.key == meta.key,
-                           persisted.fingerprint == fp,
-                           (persisted.sharePublic ?? false) == snapshotSharePublic,
-                           persisted.includeDiagnostics == snapshotIncludeDiagnostics,
-                           (!snapshotIncludeDiagnostics || persisted.notes == snapshotNotes),
-                           persisted.document == snapshotDocument,
-                           persisted.zipSHA256 == persistedSHA,
-                           (try? persisted.readVerifiedZIP()) != nil {
-                            IncidentDraft.retireTemporaryAttachment(at: builtURL)
-                            adopted = PreparedAttachmentOutput(
-                                url: persisted.zip,
-                                fingerprint: fp,
-                                zipSHA256: persistedSHA,
-                                adoptedPersistedJob: persisted,
-                                isTemporaryFile: false
-                            )
+                // Q29-22: Never fabricate an empty ZIP when a restored job's source document is
+                // genuinely missing on disk and no verified archive exists.
+                if snapshot.materialContext?.document == nil {
+                    outcome = .failed(CocoaError(.fileReadNoSuchFile))
+                } else {
+                    let result = Result { try snapshot.prepareDocumentAttachment(shouldCancel: { prepareCancel.isCancelled }) }
+                    if prepareCancel.isCancelled {
+                        if case .success(let builtURL) = result {
+                            try? FileManager.default.removeItem(at: builtURL.deletingLastPathComponent())
                         }
+                        return
                     }
-                    if let adopted {
-                        outcome = .ready(adopted)
-                    } else {
-                        outcome = .ready(PreparedAttachmentOutput(
-                            url: builtURL,
-                            fingerprint: fp,
-                            zipSHA256: sha,
-                            adoptedPersistedJob: nil,
-                            isTemporaryFile: true
-                        ))
+                    switch result {
+                    case .failure(let error):
+                        outcome = .failed(error)
+                    case .success(let builtURL):
+                        guard let fp = snapshot.attachmentFingerprint, let sha = snapshot.attachmentZipSHA256 else {
+                            IncidentDraft.retireTemporaryAttachment(at: builtURL)
+                            outcome = .failed(FeedbackAttachmentError.invalid)
+                            break
+                        }
+                        var adopted: PreparedAttachmentOutput? = nil
+                        if !prepareCancel.isCancelled,
+                           case .loaded(let meta) = latestInspection,
+                           meta.fingerprint == fp,
+                           (meta.sharePublic ?? false) == snapshotSharePublic,
+                           meta.includeDiagnostics == snapshotIncludeDiagnostics,
+                           (!snapshotIncludeDiagnostics || meta.notes == snapshotNotes),
+                           meta.uncertainDeletionRequestedAt == nil,
+                           let persistedSHA = meta.zipSHA256,
+                           FileManager.default.fileExists(atPath: meta.zip.path) {
+                            persistedProbeHook?(Thread.isMainThread)
+                            if let persisted = try? FeedbackAttachmentJob.load(incidentID),
+                               persisted.key == meta.key,
+                               persisted.fingerprint == fp,
+                               (persisted.sharePublic ?? false) == snapshotSharePublic,
+                               persisted.includeDiagnostics == snapshotIncludeDiagnostics,
+                               (!snapshotIncludeDiagnostics || persisted.notes == snapshotNotes),
+                               persisted.document == snapshotDocument,
+                               persisted.zipSHA256 == persistedSHA,
+                               (try? persisted.readVerifiedZIP()) != nil {
+                                IncidentDraft.retireTemporaryAttachment(at: builtURL)
+                                adopted = PreparedAttachmentOutput(
+                                    url: persisted.zip,
+                                    fingerprint: fp,
+                                    zipSHA256: persistedSHA,
+                                    adoptedPersistedJob: persisted,
+                                    isTemporaryFile: false
+                                )
+                            }
+                        }
+                        if let adopted {
+                            outcome = .ready(adopted)
+                        } else {
+                            outcome = .ready(PreparedAttachmentOutput(
+                                url: builtURL,
+                                fingerprint: fp,
+                                zipSHA256: sha,
+                                adoptedPersistedJob: nil,
+                                isTemporaryFile: true
+                            ))
+                        }
                     }
                 }
             }
@@ -2535,6 +2643,20 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 let expiryMsg = ErrorFeedback.text("The previously saved attachment upload is no longer available on the server. Click Continue to upload a fresh copy, or uncheck the attachment to continue without it.")
                 self.refreshAttachmentInfoFromPersistedState(fallback: expiryMsg)
                 self.setActionableStatusError(expiryMsg)
+            } catch FeedbackAttachmentError.existingReceiptMismatch {
+                guard !self.isClosed else { return }
+                // Q29-02: Server returned HTTP 200 with a different object ID for this upload key.
+                // Do NOT allow local-only discard or blind replacement: retain the updated `.uncertain`
+                // record so Delete reconciles with the server copy and inform the user clearly.
+                self.allowReplacementUploadAfterExpiry = false
+                self.draft.clearUploadedReceipt()
+                let postConflictInspection = await self.inspectMetadataOffMain(incidentID)
+                guard !self.isClosed else { return }
+                self.cachedMetadataInspection = postConflictInspection
+                self.applyDeleteJobBinding(from: postConflictInspection, forceRebind: true)
+                let conflictMsg = ErrorFeedback.text("A different uploaded attachment already exists on the server for this report. Delete the uploaded attachment before retrying, or uncheck the attachment to continue.")
+                self.refreshAttachmentInfoFromPersistedState(fallback: conflictMsg)
+                self.setActionableStatusError(conflictMsg)
             } catch FeedbackAttachmentError.tooLarge {
                 guard !self.isClosed else { return }
                 let postFailureInspection = await self.inspectMetadataOffMain(incidentID)
@@ -2808,8 +2930,49 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// Reads user-chosen replacement document off the main thread on a dedicated bounded pool
     /// separate from metadata inspection, with a logical deadline so a stalled volume restores
     /// controls cleanly and never blocks unrelated report windows (H5-12, S2-01, H6-04, H6-15, Q13-11).
+    /// Captured pre-replacement selection so an unreadable or timed-out file choice preserves the
+    /// user's previously captured Quick Look excerpt / document instead of discarding it (Q29-23).
+    private struct PriorDocumentSelectionSnapshot {
+        let materialContext: FeedbackMaterialContext?
+        let attachmentResources: [URL]
+        let includeDocument: Bool
+        let shareAttachment: Bool
+        let restoredUpload: Bool
+        let restoredSourceDocumentMissing: Bool
+        let attachmentURL: URL?
+        let attachmentFingerprint: String?
+        let attachmentZipSHA256: String?
+        let attachmentZipVerified: Bool
+        let preparedAttachmentJobKey: String?
+        let uploadedAttachment: URL?
+        let uploadedAttachmentReference: String?
+        let uploadedAttachmentFingerprint: String?
+        let uploadedAttachmentVisibility: String?
+    }
+
+    private func capturePriorSelectionSnapshot() -> PriorDocumentSelectionSnapshot {
+        PriorDocumentSelectionSnapshot(
+            materialContext: draft.materialContext,
+            attachmentResources: draft.attachmentResources,
+            includeDocument: draft.includeDocument,
+            shareAttachment: draft.shareAttachment,
+            restoredUpload: draft.restoredUpload,
+            restoredSourceDocumentMissing: draft.restoredSourceDocumentMissing,
+            attachmentURL: draft.attachmentURL,
+            attachmentFingerprint: draft.attachmentFingerprint,
+            attachmentZipSHA256: draft.attachmentZipSHA256,
+            attachmentZipVerified: draft.attachmentZipVerified,
+            preparedAttachmentJobKey: draft.preparedAttachmentJobKey,
+            uploadedAttachment: draft.uploadedAttachment,
+            uploadedAttachmentReference: draft.uploadedAttachmentReference,
+            uploadedAttachmentFingerprint: draft.uploadedAttachmentFingerprint,
+            uploadedAttachmentVisibility: draft.uploadedAttachmentVisibility
+        )
+    }
+
     private func applyChosenDocumentAsync(_ url: URL) {
         guard uploadTask == nil else { return }
+        let priorSelection = capturePriorSelectionSnapshot()
         let token = UUID()
         activeDocumentReplaceTimeoutWorkItem?.cancel()
         activeDocumentReplaceTimeoutWorkItem = nil
@@ -2819,20 +2982,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         reviewedPackage = nil
         reviewedResourceDigests = nil
         cancelActiveVerify()
-        // Immediately invalidate old restored upload, public-sharing state, and uploaded references
-        // and advance materialRevision BEFORE the async read begins so clicking Continue while B loads
-        // can never submit stale document A (S2-01, H6-04, H6-15).
-        draft.restoredUpload = false
-        draft.shareAttachment = false
-        draft.clearUploadedReceipt()
-        draft.attachmentURL = nil
-        draft.attachmentFingerprint = nil
-        draft.attachmentZipSHA256 = nil
-        draft.preparedAttachmentJobKey = nil
+        // Advance materialRevision and disable submit while B loads so clicking Continue mid-read
+        // can never submit stale document A, while keeping `priorSelection` ready to restore cleanly
+        // if reading B fails, times out, or hits read-slot capacity (S2-01, H6-04, H6-15, Q29-23).
         draft.materialRevision &+= 1
         let expectedMaterialRevision = draft.materialRevision
         displayedMaterialRevision = draft.materialRevision
-        shareFile.state = .off
         shareFile.isEnabled = false
         includeFile.isEnabled = false
         revealFile.isEnabled = false
@@ -2851,7 +3006,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             self.includeFile.isEnabled = true
             self.commitChosenDocumentResult(
                 .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))),
-                url: url
+                url: url,
+                priorSelection: priorSelection
             )
         }
         activeDocumentReplaceTimeoutWorkItem = timeoutWorkItem
@@ -2882,7 +3038,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                       ownedToken,
                       self.draft.materialRevision == expectedMaterialRevision else { return }
                 self.includeFile.isEnabled = true
-                self.commitChosenDocumentResult(result, url: url)
+                self.commitChosenDocumentResult(result, url: url, priorSelection: priorSelection)
             }
         }
         guard acquiredPhysicalSlot else {
@@ -2898,7 +3054,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
     }
 
-    private func commitChosenDocumentResult(_ result: Result<FeedbackReproduction.Snapshot, Error>, url: URL) {
+    private func commitChosenDocumentResult(
+        _ result: Result<FeedbackReproduction.Snapshot, Error>,
+        url: URL,
+        priorSelection: PriorDocumentSelectionSnapshot
+    ) {
         switch result {
         case .success(let snapshot):
             // Mark user-chosen replacement files with selected-at-report-time provenance (H5-24) and
@@ -2907,11 +3067,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.includeDocument = true
             draft.shareAttachment = false
             draft.restoredUpload = false
+            draft.restoredSourceDocumentMissing = false
             draft.requiresDiagnosticsReview = false
             draft.attachmentResources = []
             draft.attachmentURL = nil
             draft.attachmentFingerprint = nil
             draft.attachmentZipSHA256 = nil
+            draft.attachmentZipVerified = false
             draft.preparedAttachmentJobKey = nil
             draft.clearUploadedReceipt()
             draft.materialRevision &+= 1
@@ -2925,40 +3087,80 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             updateSubmitAvailability()
             prepareAttachment()
         case .failure:
-            // Clear the previous selection so a failed replacement can never silently upload stale material.
-            draft.materialContext = nil
-            draft.includeDocument = false
-            draft.shareAttachment = false
-            draft.restoredUpload = false
-            draft.attachmentResources = []
-            draft.attachmentURL = nil
-            draft.attachmentFingerprint = nil
-            draft.attachmentZipSHA256 = nil
-            draft.preparedAttachmentJobKey = nil
-            draft.clearUploadedReceipt()
-            draft.materialRevision &+= 1
-            displayedMaterialRevision = draft.materialRevision
-            syncIncludeDocumentTitle()
-            includeFile.state = .off
-            shareFile.state = .off
-            shareFile.isEnabled = false
-            revealFile.isEnabled = false
-            submit.title = ErrorFeedback.text("Continue Without Attachment…")
-            attachmentInfo.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
-            updateSubmitAvailability()
+            // Q29-23: Preserve the user's previously captured reproduction material and package
+            // metadata (with consent invalidated so renewed review is required) when the chosen
+            // replacement fails, times out, or hits capacity limits.
+            if priorSelection.materialContext != nil {
+                draft.materialContext = priorSelection.materialContext
+                draft.attachmentResources = priorSelection.attachmentResources
+                draft.includeDocument = priorSelection.includeDocument
+                draft.shareAttachment = priorSelection.shareAttachment
+                draft.restoredUpload = priorSelection.restoredUpload
+                draft.restoredSourceDocumentMissing = priorSelection.restoredSourceDocumentMissing
+                draft.attachmentURL = priorSelection.attachmentURL
+                draft.attachmentFingerprint = priorSelection.attachmentFingerprint
+                draft.attachmentZipSHA256 = priorSelection.attachmentZipSHA256
+                draft.attachmentZipVerified = priorSelection.attachmentZipVerified
+                draft.preparedAttachmentJobKey = priorSelection.preparedAttachmentJobKey
+                draft.uploadedAttachment = priorSelection.uploadedAttachment
+                draft.uploadedAttachmentReference = priorSelection.uploadedAttachmentReference
+                draft.uploadedAttachmentFingerprint = priorSelection.uploadedAttachmentFingerprint
+                draft.uploadedAttachmentVisibility = priorSelection.uploadedAttachmentVisibility
+                pendingConsent = nil
+                reviewedPackage = nil
+                draft.materialRevision &+= 1
+                displayedMaterialRevision = draft.materialRevision
+                syncIncludeDocumentTitle()
+                includeFile.state = draft.includeDocument ? .on : .off
+                shareFile.state = draft.shareAttachment ? .on : .off
+                shareFile.isEnabled = draft.includeDocument
+                revealFile.isEnabled = draft.attachmentURL != nil
+                submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
+                let keptMsg = ErrorFeedback.text("Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue.")
+                attachmentInfo.stringValue = keptMsg
+                setActionableStatusError(keptMsg)
+                updateSubmitAvailability()
+                if draft.includeDocument && draft.attachmentURL == nil {
+                    prepareAttachment()
+                }
+            } else {
+                draft.materialContext = nil
+                draft.includeDocument = false
+                draft.shareAttachment = false
+                draft.restoredUpload = false
+                draft.attachmentResources = []
+                draft.attachmentURL = nil
+                draft.attachmentFingerprint = nil
+                draft.attachmentZipSHA256 = nil
+                draft.attachmentZipVerified = false
+                draft.preparedAttachmentJobKey = nil
+                draft.clearUploadedReceipt()
+                draft.materialRevision &+= 1
+                displayedMaterialRevision = draft.materialRevision
+                syncIncludeDocumentTitle()
+                includeFile.state = .off
+                shareFile.state = .off
+                shareFile.isEnabled = false
+                revealFile.isEnabled = false
+                submit.title = ErrorFeedback.text("Continue Without Attachment…")
+                attachmentInfo.stringValue = ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+                updateSubmitAvailability()
+            }
         }
     }
 
     /// Exposed internally for unit testing document replacement without a modal open panel.
     func applyChosenDocument(_ url: URL) {
         guard uploadTask == nil else { return }
+        let priorSelection = capturePriorSelectionSnapshot()
         activeDocumentReplaceToken = nil
         pendingConsent = nil
         reviewedPackage = nil
         reviewedResourceDigests = nil
         cancelActivePrepare()
         cancelActiveVerify()
-        commitChosenDocumentResult(Result { try FeedbackReproduction.document(url) }, url: url)
+        let reader = documentReaderForTesting ?? { try FeedbackReproduction.document($0) }
+        commitChosenDocumentResult(Result { try reader(url) }, url: url, priorSelection: priorSelection)
     }
 
     /// Exposed internally for unit testing async chooser races (Q9-03).
@@ -2991,11 +3193,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if isQuickLookFallback || !draft.includeDocument {
             draft.includeDocument = false
             draft.clearUploadedReceipt()
-            if isQuickLookFallback && ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: false, materialReview: false) {
-                showQuickLookPayloadSizeError(for: .directGitHub)
+            if isQuickLookFallback,
+               let violation = ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: false, materialReview: false) {
+                showQuickLookPayloadSizeError(for: .directGitHub, violation: violation)
                 return
             }
             quickLookPayloadSizeValidationAction = nil
+            quickLookPayloadSizeViolation = nil
             openFeedback(draft)
             return
         }

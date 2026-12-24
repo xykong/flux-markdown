@@ -96,6 +96,11 @@ enum QuickLookProbeEvidence {
               let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
             return .invalidJSON
         }
+        // Q29-29: Reject a non-nil malformed expected nonce instead of silently falling back to legacy
+        // nonce-less matching; legacy matching is strictly reserved for `nonce == nil`.
+        if let nonce, UUID(uuidString: nonce) == nil {
+            return .notMatched
+        }
         let expected = marker(token: token, version: version, build: build, stage: "rendered", nonce: nonce)
         let expectedPath = executableURL.resolvingSymlinksInPath().standardizedFileURL.path
         let found = entries.contains { entry in
