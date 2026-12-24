@@ -41,17 +41,51 @@ export function filePathToBaseHref(basePath: string): string {
     return `file://${encoded.startsWith('/') ? encoded : '/' + encoded}/`;
 }
 
+function decodePercentEscapesForExtensionCheck(value: string): string {
+    if (!value.includes('%')) return value;
+    const normalized = value.replace(/%(?![0-9A-Fa-f]{2})/g, '%25');
+    try {
+        return decodeURIComponent(normalized);
+    } catch {
+        // If slicing the last 15 chars cut across a multi-byte UTF-8 escape, still decode
+        // single-byte ASCII escapes (e.g. %2E, %73, %2F) so extension matching stays aligned.
+        return normalized.replace(/%([0-7][0-9A-Fa-f])/g, (_, hex: string) =>
+            String.fromCharCode(parseInt(hex, 16))
+        );
+    }
+}
+
+/**
+ * Mirrors `MarkdownImageDataCollector.hasSupportedImageExtension`: checks the extension candidate
+ * at the end of `prefix` using at most one bounded percent decode of the trailing segment (up to
+ * 15 raw characters after the last literal `/`), without ever decoding `%23`/`%3F` as delimiters (Q26-16).
+ */
+function hasDecodedImageExtensionMatch(prefix: string, re: RegExp): boolean {
+    if (!prefix) return false;
+    const lastSlash = prefix.lastIndexOf('/');
+    const segmentStart = Math.max(lastSlash + 1, prefix.length - 15);
+    if (segmentStart >= prefix.length) return false;
+    const rawTail = prefix.slice(segmentStart);
+    const decodedTail = decodePercentEscapesForExtensionCheck(rawTail);
+    const dotIdx = decodedTail.lastIndexOf('.');
+    if (dotIdx < 0) return false;
+    const afterDot = decodedTail.slice(dotIdx + 1);
+    if (!afterDot || afterDot.includes('/')) return false;
+    if (dotIdx === 0 && segmentStart === 0) return false;
+    return re.test(`.${afterDot}`);
+}
+
 /**
  * Distinguishes trailing URL query/fragment suffixes (`plain.png?raw=true`,
- * `icon.svg#gh-dark-mode-only`, `graphic.svg#detail`) from literal `#` or `?` characters
- * inside filenames (`screenshot #1.png`, `C# notes/icon.svg#gh-dark-mode-only`).
+ * `icon.svg#gh-dark-mode-only`, `graphic.svg#detail`, `map%2Esvg#detail`) from literal `#` or `?`
+ * characters inside filenames (`screenshot #1.png`, `C# notes/icon.svg#gh-dark-mode-only`).
  */
 export function splitLocalImageSuffix(source: string): { path: string; suffix: string } {
     for (let i = 0; i < source.length; i++) {
         const ch = source[i];
         if (ch === '?' || ch === '#') {
             const prefix = source.slice(0, i);
-            if (KNOWN_IMAGE_EXTENSION_RE.test(prefix)) {
+            if (hasDecodedImageExtensionMatch(prefix, KNOWN_IMAGE_EXTENSION_RE)) {
                 return { path: prefix, suffix: source.slice(i) };
             }
         }
@@ -77,7 +111,7 @@ export function canonicalizeSVGFragment(fragment: string): string {
  * and non-SVG fragments.
  */
 export function preservedSVGFragment(path: string, suffix: string): string {
-    if (!suffix || !SVG_EXTENSION_RE.test(path)) return '';
+    if (!suffix || !hasDecodedImageExtensionMatch(path, SVG_EXTENSION_RE)) return '';
     const hashIdx = suffix.indexOf('#');
     if (hashIdx < 0) return '';
     const fragment = suffix.slice(hashIdx);

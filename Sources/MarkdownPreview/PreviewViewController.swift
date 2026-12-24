@@ -587,6 +587,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var evalScriptRunnerForTesting: ((String, @escaping (Any?, Error?) -> Void) -> Void)?
     /// Test-injectable opener for GitHub repository link clicks (Q7-16).
     internal var githubRepositoryOpenerForTesting: ((@escaping (Bool) -> Void) -> Void)?
+    /// Outcome-aware test-injectable opener for GitHub repository link clicks distinguishing
+    /// `.unconfirmedTimeout` from `.failed` (Q26-12).
+    internal var githubRepositoryOutcomeOpenerForTesting: ((@escaping (SearchLaunchOutcome) -> Void) -> Void)?
     /// Test-injectable opener for external HTTP/HTTPS URL clicks (Q11-21).
     internal var externalURLOpenerForTesting: ((URL) -> Bool)?
     /// Injectable physical concurrency slot tracker for stalled reload isolation tests (Q14-04).
@@ -624,9 +627,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var lastCommittedTailSnapshot: PreviewFileReader.Snapshot?
     private var lastSubmittedRenderingPreferences: WebRendererHost.RenderingPreferences?
     private var lastSubmittedRenderingDocGen: Int?
+    private var lastSubmittedRenderingPreferenceRevision: UInt64 = 0
     private var inFlightCapturedRenderingPreferences: WebRendererHost.RenderingPreferences?
     private var inFlightCapturedRenderingDocGen: Int?
-    private var latestRefreshedPreferencesForDoc: (docGen: Int, prefs: [String: Any])?
+    private var inFlightCapturedRenderingPreferenceRevision: UInt64 = 0
+    private var lastReconciledNativePreferenceRevision: UInt64 = 0
+    private var latestRefreshedPreferencesForDoc: (docGen: Int, revision: UInt64, prefs: [String: Any])?
     private var pendingPreferenceReRenderNeeded = false
     private var syntheticWebViewLoadedForTesting = false
     /// Tracks explicit user dismissal of a limit notice class (`.previewLimit` or `.previewLimitBeyondApp`)
@@ -636,6 +642,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// Monotonic read epoch incremented whenever a new document preparation starts or `applyWindow`
     /// accepts a new snapshot, preventing stale async size probes from overwriting newer sizes (Q23-08).
     private var previewReadEpoch: UInt64 = 0
+    /// Monotonic version incremented on EVERY file-size observation (including rejected/unstable
+    /// replacements) so in-flight `Open in FluxMarkdown` size probes never act on obsolete sizes (Q26-05).
+    private var previewSizeObservationEpoch: UInt64 = 0
     private var committedShowCopyButtons = true
     private var activePrepareReadCancellation: ReadCancellationToken?
     private var prepareReadTimeoutWorkItem: DispatchWorkItem?
@@ -651,8 +660,64 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let placement: SearchWindowPlacement?
         let revision: PreviewFileRevision?
         let fileSize: UInt64
+        let pausedFollow: Bool
     }
     private var activeSearchLaunchKey: SearchLaunchCoalesceKey?
+    /// Tracks bounded physical search-size probes so bursts and retries after UI deadlines share
+    /// an already-blocked physical `stat`/`lstat` for the same `(docGen, path, revision)` and cap
+    /// concurrent physical workers even across revision changes (Q26-04).
+    private final class ActivePhysicalSearchSizeProbe {
+        let docGen: Int
+        let pathKey: String
+        let revision: PreviewFileRevision?
+        var waiterToken: UInt64?
+        var waiterDeadline: DispatchWorkItem?
+        var waiterHandler: ((Result<UInt64, Error>) -> Void)?
+        init(docGen: Int, pathKey: String, revision: PreviewFileRevision?) {
+            self.docGen = docGen
+            self.pathKey = pathKey
+            self.revision = revision
+        }
+        func attachWaiter(token: UInt64, timeout: TimeInterval, handler: @escaping (Result<UInt64, Error>) -> Void) {
+            waiterDeadline?.cancel()
+            waiterToken = token
+            waiterHandler = handler
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.waiterToken == token else { return }
+                let cb = self.waiterHandler
+                self.waiterToken = nil
+                self.waiterDeadline = nil
+                self.waiterHandler = nil
+                cb?(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+            }
+            waiterDeadline = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout), execute: work)
+        }
+        func deliver(_ result: Result<UInt64, Error>) {
+            waiterDeadline?.cancel()
+            waiterDeadline = nil
+            let cb = waiterHandler
+            waiterToken = nil
+            waiterHandler = nil
+            cb?(result)
+        }
+        func detachWaiter() {
+            waiterDeadline?.cancel()
+            waiterDeadline = nil
+            waiterToken = nil
+            waiterHandler = nil
+        }
+    }
+    private let searchSizeProbeCapLock = NSLock()
+    private var activePhysicalSearchSizeProbesTotal = 0
+    private var activePhysicalSearchSizeProbes: [ActivePhysicalSearchSizeProbe] = []
+    internal var maxPhysicalSearchSizeProbesForTesting: Int?
+    private let defaultMaxPhysicalSearchSizeProbes = 2
+    internal var activePhysicalSearchSizeProbeCountForTesting: Int {
+        searchSizeProbeCapLock.lock()
+        defer { searchSizeProbeCapLock.unlock() }
+        return activePhysicalSearchSizeProbesTotal
+    }
     private var currentDocumentCanonicalPath: String?
     private var currentNoticeDocumentToken: UUID?
     private var hasCommittedUsableRenderForCurrentDocument = false
@@ -1187,10 +1252,62 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             activeReadingLimitRecheckToken = recheckToken
             activeReadingLimitRecheckKey = (docGen: capturedDocGen, url: url)
             let capturedReadEpoch = previewReadEpoch
+            let capturedSizeEpoch = previewSizeObservationEpoch
             let rejectSymlink = !currentURLOriginallySymlink
             let revLookup = readingLimitRecheckForTesting
             let timeoutSeconds = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
             var settled = false
+            let showPreflightSizeRecovery: (Error) -> Void = { [weak self] error in
+                guard let self else { return }
+                let isTimeout = (error as NSError).domain == NSPOSIXErrorDomain && (error as NSError).code == Int(ETIMEDOUT)
+                let preflightIncident = self.errorRegistry.nativeFailure(
+                    .fileRead,
+                    error: error,
+                    reason: .operationFailed,
+                    stage: "preflight-size"
+                )
+                let guidanceKey = isTimeout
+                    ? "Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder."
+                    : "Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder."
+                weak var preflightNotice: IncidentNotice?
+                let notice = IncidentNotice.attach(
+                    to: self.view,
+                    incident: preflightIncident,
+                    guidance: guidanceKey,
+                    recoveryTitle: "Try Again",
+                    recovery: { [weak self] in
+                        guard let self,
+                              self.documentGeneration == capturedDocGen,
+                              self.currentURL == url else { return }
+                        preflightNotice?.removeFromSuperview()
+                        self.launchReadingDocumentAfterLimitCheck(
+                            url: url,
+                            capturedDocGen: capturedDocGen,
+                            incident: incident,
+                            kind: kind,
+                            isLimitNotice: isLimitNotice,
+                            preferFinderOnLimit: preferFinderOnLimit,
+                            onSuccess: onSuccess
+                        )
+                    },
+                    dismissesOnRecovery: false,
+                    preserveOtherKinds: true
+                )
+                preflightNotice = notice
+                notice.addSecondaryActionButton(titleKey: PreviewLimitNotice.revealTitle) { [weak self] in
+                    guard let self,
+                          self.documentGeneration == capturedDocGen,
+                          self.currentURL == url else { return }
+                    if self.customFileRevealerForTesting != nil {
+                        preflightNotice?.removeFromSuperview()
+                        self.fileRevealer(url)
+                    } else {
+                        self.revealDocumentInFinderWithRecovery(url) {
+                            preflightNotice?.removeFromSuperview()
+                        }
+                    }
+                }
+            }
             let finishRecheck: (Result<UInt64, Error>) -> Void = { [weak self] result in
                 guard !settled else { return }
                 settled = true
@@ -1200,30 +1317,42 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.activeReadingLimitRecheckToken == recheckToken else { return }
                 self.activeReadingLimitRecheckToken = nil
                 self.activeReadingLimitRecheckKey = nil
-                // If a newer snapshot arrived while this size preflight was in flight, never write
-                // back or decide from stale size — re-evaluate against the latest snapshot (Q23-08).
-                if self.previewReadEpoch != capturedReadEpoch && recheckDepth < 2 {
-                    self.launchReadingDocumentAfterLimitCheck(
-                        url: url,
-                        capturedDocGen: capturedDocGen,
-                        incident: incident,
-                        kind: kind,
-                        isLimitNotice: isLimitNotice,
-                        preferFinderOnLimit: preferFinderOnLimit,
-                        recheckDepth: recheckDepth + 1,
-                        onSuccess: onSuccess
-                    )
+                // Recheck the latest known size state BEFORE using any in-flight lookup so an
+                // oversized replacement observed while this probe ran immediately routes to Finder
+                // recovery instead of opening the host app (Q26-05).
+                if self.isObservedBeyondAppLimit {
+                    handleOversized()
+                    return
+                }
+                // If any newer size observation or snapshot arrived while this preflight ran,
+                // never decide from the obsolete lookup — re-evaluate up to budget, and if the
+                // budget runs out while the file keeps changing, surface size-check recovery
+                // instead of falling through to `launchHost()` (Q23-08, Q26-05).
+                if self.previewSizeObservationEpoch != capturedSizeEpoch || self.previewReadEpoch != capturedReadEpoch {
+                    if recheckDepth < 2 {
+                        self.launchReadingDocumentAfterLimitCheck(
+                            url: url,
+                            capturedDocGen: capturedDocGen,
+                            incident: incident,
+                            kind: kind,
+                            isLimitNotice: isLimitNotice,
+                            preferFinderOnLimit: preferFinderOnLimit,
+                            recheckDepth: recheckDepth + 1,
+                            onSuccess: onSuccess
+                        )
+                    } else {
+                        showPreflightSizeRecovery(NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN)))
+                    }
                     return
                 }
                 switch result {
                 case .success(let freshSize):
-                    if self.previewReadEpoch == capturedReadEpoch {
-                        self.previewFileSize = max(self.previewFileSize, freshSize)
-                    }
+                    self.previewFileSize = max(self.previewFileSize, freshSize)
+                    self.previewSizeObservationEpoch &+= 1
                     if freshSize > UInt64(BoundedFileReader.documentLimit) {
-                        if self.previewReadEpoch == capturedReadEpoch {
-                            self.previewFileSizeState = .unstable(lastObserved: freshSize)
-                        }
+                        self.previewFileSizeState = .unstable(lastObserved: freshSize)
+                        handleOversized()
+                    } else if self.isObservedBeyondAppLimit {
                         handleOversized()
                     } else {
                         launchHost()
@@ -1231,54 +1360,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 case .failure(let error):
                     // Report size-preflight failure/timeout with its own `preflight-size` incident
                     // and guidance instead of falsely describing it as an unconfirmed app launch (Q23-21).
-                    let isTimeout = (error as NSError).domain == NSPOSIXErrorDomain && (error as NSError).code == Int(ETIMEDOUT)
-                    let preflightIncident = self.errorRegistry.nativeFailure(
-                        .fileRead,
-                        error: error,
-                        reason: .operationFailed,
-                        stage: "preflight-size"
-                    )
-                    let guidanceKey = isTimeout
-                        ? "Could not check the file size in time before opening FluxMarkdown. Try again, or reveal the file in Finder."
-                        : "Could not check the file size before opening FluxMarkdown. Try again, or reveal the file in Finder."
-                    weak var preflightNotice: IncidentNotice?
-                    let notice = IncidentNotice.attach(
-                        to: self.view,
-                        incident: preflightIncident,
-                        guidance: guidanceKey,
-                        recoveryTitle: "Try Again",
-                        recovery: { [weak self] in
-                            guard let self,
-                                  self.documentGeneration == capturedDocGen,
-                                  self.currentURL == url else { return }
-                            preflightNotice?.removeFromSuperview()
-                            self.launchReadingDocumentAfterLimitCheck(
-                                url: url,
-                                capturedDocGen: capturedDocGen,
-                                incident: incident,
-                                kind: kind,
-                                isLimitNotice: isLimitNotice,
-                                preferFinderOnLimit: preferFinderOnLimit,
-                                onSuccess: onSuccess
-                            )
-                        },
-                        dismissesOnRecovery: false,
-                        preserveOtherKinds: true
-                    )
-                    preflightNotice = notice
-                    notice.addSecondaryActionButton(titleKey: PreviewLimitNotice.revealTitle) { [weak self] in
-                        guard let self,
-                              self.documentGeneration == capturedDocGen,
-                              self.currentURL == url else { return }
-                        if self.customFileRevealerForTesting != nil {
-                            preflightNotice?.removeFromSuperview()
-                            self.fileRevealer(url)
-                        } else {
-                            self.revealDocumentInFinderWithRecovery(url) {
-                                preflightNotice?.removeFromSuperview()
-                            }
-                        }
-                    }
+                    showPreflightSizeRecovery(error)
                 }
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds)) {
@@ -1329,6 +1411,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var didReceiveHandshakeForCurrentLoad = false
     /// Size of the file at the last complete read, and where a tail window starts/ends in it.
     private var previewFileSize: UInt64 = 0
+    /// Observed file size belonging specifically to the currently staged/displayed text window
+    /// (kept distinct from `previewFileSizeState` so cancelling a newer larger snapshot restores
+    /// the visible text's exact scope while retaining newer app-limit observations; Q26-03, Q26-11).
+    private var windowObservedFileSize: UInt64 = 0
     private var previewFileSizeState: PreviewFileSizeState = .unknown
     private var hasLoadedPreviewFileSize: Bool {
         if case .stable = previewFileSizeState { return true }
@@ -1398,12 +1484,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// recording the decoded `displayedEndByte` and incomplete-suffix flag (Q17-06, Q18-11, Q22-09, Q22-23).
     private func applyWindow(_ snapshot: PreviewFileReader.Snapshot, limit: Int, publishDisplayedImmediately: Bool = true) {
         previewReadEpoch &+= 1
+        previewSizeObservationEpoch &+= 1
         previewRevision = snapshot.revision
         lastTailSnapshot = snapshot.tailCheckpoint != nil ? snapshot : nil
         previewReadLimit = limit
         let observedPostReadSize = snapshot.observedPostReadSize ?? snapshot.size
         let effectiveObservedSize = max(snapshot.size, observedPostReadSize)
         previewFileSize = effectiveObservedSize
+        windowObservedFileSize = effectiveObservedSize
         if snapshot.changedDuringRead || observedPostReadSize > snapshot.size {
             previewFileSizeState = .unstable(lastObserved: effectiveObservedSize)
         } else {
@@ -1568,7 +1656,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var sawLiveResizeStartForWindow: ObjectIdentifier?
     
     private let renderVersion = RenderVersionCounter()
-    private let usage = UsageTelemetrySession(source: "quicklook")
+    private var usage = UsageTelemetrySession(source: "quicklook")
     private var usageReady = false
     private let fileReadVersion = RenderVersionCounter()
 
@@ -1902,6 +1990,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         os_log("🔵 viewDidLoad called", log: logger, type: .default)
         
         self.view.wantsLayer = true
+        // Bind any document token created by a cold `preparePreviewOfFile` before the view loaded
+        // so renderer feedback delivery-failure and tracking-pending overlays match immediately (Q26-07).
+        if let token = currentNoticeDocumentToken {
+            IncidentNotice.setDocumentToken(token, for: self.view)
+        }
         applySelectedAppearanceToView()
         
         setupWindowResizeObservers()
@@ -2186,10 +2279,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         currentNoticeDocumentToken = nil
         lastSubmittedRenderingPreferences = nil
         lastSubmittedRenderingDocGen = nil
+        lastSubmittedRenderingPreferenceRevision = 0
         inFlightCapturedRenderingPreferences = nil
         inFlightCapturedRenderingDocGen = nil
+        inFlightCapturedRenderingPreferenceRevision = 0
+        lastReconciledNativePreferenceRevision = 0
         latestRefreshedPreferencesForDoc = nil
         pendingPreferenceReRenderNeeded = false
+        for probe in activePhysicalSearchSizeProbes { probe.detachWaiter() }
+        activePhysicalSearchSizeProbes.removeAll()
         lastCommittedPreviewRevision = nil
         lastCommittedTailSnapshot = nil
         _ = errorRegistry.beginDocument()
@@ -2705,13 +2803,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func currentFeedbackWindowMetadata(
         url: URL?,
         windowStartByte: UInt64,
+        windowEndByte: UInt64,
+        observedFileSize: UInt64,
         isTruncated: Bool,
+        hasIncompleteTrailingSequence: Bool,
         startLineUnknown: Bool
     ) -> (format: FeedbackDocumentFormat, scope: FeedbackPreviewWindowScope, startLineUnknown: Bool) {
         let format = FeedbackDocumentFormat.infer(from: url)
+        // Classify a zero-origin capture as a leading excerpt (`.head`) whenever its decoded end
+        // falls short of the observed file size or an incomplete trailing scalar was trimmed, so
+        // partial Follow captures are never mislabeled as the full document (Q26-11).
+        let isPartialLeadingCapture = isTruncated
+            || hasIncompleteTrailingSequence
+            || windowEndByte < observedFileSize
         let scope: FeedbackPreviewWindowScope = windowStartByte > 0
             ? .tail
-            : (isTruncated ? .head : .full)
+            : (isPartialLeadingCapture ? .head : .full)
         return (format: format, scope: scope, startLineUnknown: startLineUnknown)
     }
     
@@ -2774,33 +2881,46 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
 
-    /// Reconciles late off-main preference refreshes against BOTH already-submitted AND
-    /// still-analyzing in-flight renders so native labels and page content stay aligned (Q24-05, Q25-03).
-    private func reconcileRefreshedPreferences(_ refreshedPrefs: [String: Any], forDocGen capturedDocGen: Int) {
-        guard self.documentGeneration == capturedDocGen else { return }
-        self.latestRefreshedPreferencesForDoc = (docGen: capturedDocGen, prefs: refreshedPrefs)
-        LocalizationManager.apply(languageCode: AppearancePreference.validatedUILanguage(refreshedPrefs["uiLanguage"] as? String))
-        if self.isViewLoaded {
-            self.applySelectedAppearanceToView()
-            self.refreshLocalizedToolbarLabels()
-            if self.isWebViewLoaded {
-                self.applyThemeToWebView()
+    private func reconcileNativePreferenceLabelsIfNeeded(from snapshot: [String: Any], revision: UInt64) {
+        guard revision > lastReconciledNativePreferenceRevision else { return }
+        lastReconciledNativePreferenceRevision = revision
+        LocalizationManager.apply(languageCode: AppearancePreference.validatedUILanguage(snapshot["uiLanguage"] as? String))
+        if isViewLoaded {
+            applySelectedAppearanceToView()
+            refreshLocalizedToolbarLabels()
+            if isWebViewLoaded {
+                applyThemeToWebView()
             }
         }
+    }
+
+    /// Reconciles late off-main preference refreshes against BOTH already-submitted AND
+    /// still-analyzing in-flight renders using monotonic snapshot revisions so a late disk read
+    /// that settled after a timeout can never trigger an endless render loop (Q24-05, Q25-03, Q26-01).
+    private func reconcileRefreshedPreferences(_ refreshedPrefs: [String: Any], revision refreshedRev: UInt64, forDocGen capturedDocGen: Int) {
+        guard self.documentGeneration == capturedDocGen else { return }
+        if let existing = self.latestRefreshedPreferencesForDoc,
+           existing.docGen == capturedDocGen,
+           refreshedRev < existing.revision {
+            return
+        }
+        self.latestRefreshedPreferencesForDoc = (docGen: capturedDocGen, revision: refreshedRev, prefs: refreshedPrefs)
+        self.reconcileNativePreferenceLabelsIfNeeded(from: refreshedPrefs, revision: refreshedRev)
         guard self.isWebViewLoaded, self.pendingMarkdown != nil else {
             return
         }
-        let baseline: WebRendererHost.RenderingPreferences?
+        let baseline: (prefs: WebRendererHost.RenderingPreferences, revision: UInt64)?
         if self.lastSubmittedRenderingDocGen == capturedDocGen, let submitted = self.lastSubmittedRenderingPreferences {
-            baseline = submitted
+            baseline = (submitted, self.lastSubmittedRenderingPreferenceRevision)
         } else if self.inFlightCapturedRenderingDocGen == capturedDocGen,
                   self.isRenderBusy,
                   let inFlight = self.inFlightCapturedRenderingPreferences {
-            baseline = inFlight
+            baseline = (inFlight, self.inFlightCapturedRenderingPreferenceRevision)
         } else {
             baseline = nil
         }
-        guard let submitted = baseline else { return }
+        guard let baseline, refreshedRev > baseline.revision else { return }
+        let submitted = baseline.prefs
         let refreshedBaseFont = AppearancePreference.validatedBaseFontSize(refreshedPrefs["baseFontSize"])
         let refreshedFinderFont = AppearancePreference.validatedFinderPaneFontSize(refreshedPrefs["finderPaneFontSize"])
         let refreshedFontSize: Double = (self.currentPreviewMode == .compact) ? refreshedFinderFont : refreshedBaseFont
@@ -2812,6 +2932,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
            !self.isRenderBusy,
            self.lastSubmittedRenderingDocGen == capturedDocGen {
             self.lastSubmittedRenderingPreferences = refreshedRendering
+            self.lastSubmittedRenderingPreferenceRevision = refreshedRev
             self.webView?.evaluateJavaScript(
                 "window.setFontSize && window.setFontSize(\(refreshedRendering.fontSize));",
                 completionHandler: nil
@@ -2836,6 +2957,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         self.pendingPreferenceReRenderNeeded = false
+        if let latest = self.latestRefreshedPreferencesForDoc,
+           latest.docGen == capturedDocGen,
+           self.lastSubmittedRenderingDocGen == capturedDocGen,
+           latest.revision <= self.lastSubmittedRenderingPreferenceRevision {
+            return
+        }
         self.renderCurrentMode(force: false)
     }
 
@@ -2916,21 +3043,29 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedDocGen = documentGeneration
         let capturedLineOffset = windowStartLine
         let capturedWindowLineUnknown = windowStartLineUnknown
+        let capturedWindowEnd = windowEndByte
+        let capturedWindowObservedSize = windowObservedFileSize
+        let capturedHasIncompleteTrailing = windowHasIncompleteTrailingSequence
         let capturedWindowMetadata = currentFeedbackWindowMetadata(
             url: sourceURL,
             windowStartByte: windowStartByte,
+            windowEndByte: capturedWindowEnd,
+            observedFileSize: capturedWindowObservedSize,
             isTruncated: previewIsTruncated,
+            hasIncompleteTrailingSequence: capturedHasIncompleteTrailing,
             startLineUnknown: capturedWindowLineUnknown
         )
         let capturedCanOpenInHostApp = !isObservedBeyondAppLimit
         let capturedPreviewMode = self.currentPreviewMode
-        let prefSnapshot = appearancePreferences.cachedSharedSnapshot()
+        let (prefSnapshot, capturedPrefRevision) = appearancePreferences.cachedSharedSnapshotWithRevision()
+        reconcileNativePreferenceLabelsIfNeeded(from: prefSnapshot, revision: capturedPrefRevision)
         let capturedBaseFont = AppearancePreference.validatedBaseFontSize(prefSnapshot["baseFontSize"])
         let capturedFinderFont = AppearancePreference.validatedFinderPaneFontSize(prefSnapshot["finderPaneFontSize"])
         let capturedFontSize: Double = (capturedPreviewMode == .compact) ? capturedFinderFont : capturedBaseFont
         let capturedPreferences = WebRendererHost.RenderingPreferences(fromSnapshot: prefSnapshot, fontSizeOverride: capturedFontSize)
         self.lastSubmittedRenderingPreferences = capturedPreferences
         self.lastSubmittedRenderingDocGen = capturedDocGen
+        self.lastSubmittedRenderingPreferenceRevision = capturedPrefRevision
         let frozenMode = effectiveAppearanceMode.rawValue
         let frozenOverrides: [String: Any] = [
             "preferredAppearanceMode": frozenMode,
@@ -2947,13 +3082,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             isSameScopeAppend: false,
             content: content,
             windowStartByte: windowStartByte,
-            windowEndByte: windowEndByte,
+            windowEndByte: capturedWindowEnd,
             windowStartLine: capturedLineOffset,
             windowStartLineUnknown: capturedWindowLineUnknown,
-            fileSize: previewFileSize,
+            fileSize: capturedWindowObservedSize,
             readLimit: previewReadLimit,
             isTruncated: previewIsTruncated,
-            hasIncompleteTrailingSequence: windowHasIncompleteTrailingSequence,
+            hasIncompleteTrailingSequence: capturedHasIncompleteTrailing,
             showCopyButtons: capturedPreferences.showCopyButtons,
             imageResourceGeneration: nil,
             unreadableImageCause: nil,
@@ -3268,20 +3403,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func requestSearch() {
         os_log("QuickLook find requested (renderer=%d, search=%d)", log: logger, type: .default,
                isWebViewLoaded, isSearchReady)
-        // Coalesce repeated equivalent Find requests while a launch or size recheck is already in
-        // flight for the same document, placement, and observed revision (never suppressing a newer
-        // local >32 MiB size refusal) so pressing Cmd-F twice never dispatches overlapping opens
-        // or hides an in-flight success behind a later failure (Q16-14, Q22-34).
+        // Coalesce repeated equivalent Find requests while a metadata recheck is already in flight
+        // (EVEN when the last observation was over the 32 MiB limit, because the paused-Follow probe
+        // exists specifically to recheck whether the file shrank) OR while an in-range host launch
+        // is already in flight (never letting a launch suppress a newer local >32 MiB refusal) (Q16-14, Q22-34, Q26-04).
+        let isPausedFollow = followState.enabled && (followState.paused || followState.linesWaiting)
         if let url = currentURL,
-           !isObservedBeyondAppLimit,
-           (activeSearchLaunchToken != nil || activeSearchSizeRecheckToken != nil),
+           (activeSearchSizeRecheckToken != nil || (activeSearchLaunchToken != nil && !isObservedBeyondAppLimit)),
            let key = activeSearchLaunchKey,
            key == SearchLaunchCoalesceKey(
                docGen: documentGeneration,
                url: url,
                placement: currentSearchWindowPlacement(),
                revision: previewRevision,
-               fileSize: previewFileSize
+               fileSize: previewFileSize,
+               pausedFollow: isPausedFollow
            ) {
             return
         }
@@ -3289,10 +3425,66 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // search launch completion can never dismiss this attempt's notice or toast (Q16-14).
         searchLaunchToken &+= 1
         activeSearchLaunchToken = nil
+        activeSearchSizeRecheckToken = nil
         activeSearchLaunchKey = nil
         pendingSearchRequest = true
         pendingSearchRequestBoundToDocument = (currentURL != nil)
         completePendingSearchRequest()
+    }
+
+    /// Dispatches or attaches to a bounded physical metadata lookup for Search so bursts and
+    /// post-timeout retries for the same `(docGen, path, revision)` reuse an already-blocked call
+    /// while capping total physical workers even across revision changes (Q26-04).
+    private func dispatchBoundedSearchSizeProbe(
+        url: URL,
+        capturedDocGen: Int,
+        revision: PreviewFileRevision?,
+        recheckToken: UInt64,
+        rejectSymlink: Bool,
+        timeoutSeconds: TimeInterval,
+        sizeProbe: ((URL) throws -> UInt64)?,
+        finish: @escaping (Result<UInt64, Error>) -> Void
+    ) {
+        let pathKey = currentDocumentCanonicalPath ?? url.standardizedFileURL.path
+        if let existing = activePhysicalSearchSizeProbes.first(where: {
+            $0.docGen == capturedDocGen && $0.pathKey == pathKey && $0.revision == revision
+        }) {
+            existing.attachWaiter(token: recheckToken, timeout: timeoutSeconds, handler: finish)
+            return
+        }
+        let maxProbes = max(1, maxPhysicalSearchSizeProbesForTesting ?? defaultMaxPhysicalSearchSizeProbes)
+        searchSizeProbeCapLock.lock()
+        guard activePhysicalSearchSizeProbesTotal < maxProbes else {
+            searchSizeProbeCapLock.unlock()
+            finish(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))))
+            return
+        }
+        activePhysicalSearchSizeProbesTotal += 1
+        searchSizeProbeCapLock.unlock()
+
+        let probe = ActivePhysicalSearchSizeProbe(docGen: capturedDocGen, pathKey: pathKey, revision: revision)
+        probe.attachWaiter(token: recheckToken, timeout: timeoutSeconds, handler: finish)
+        activePhysicalSearchSizeProbes.append(probe)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result<UInt64, Error> {
+                if let sizeProbe {
+                    return try sizeProbe(url)
+                }
+                return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
+            }
+            if let self {
+                self.searchSizeProbeCapLock.lock()
+                self.activePhysicalSearchSizeProbesTotal = max(0, self.activePhysicalSearchSizeProbesTotal - 1)
+                self.searchSizeProbeCapLock.unlock()
+            }
+            DispatchQueue.main.async {
+                if let self {
+                    self.activePhysicalSearchSizeProbes.removeAll { $0 === probe }
+                }
+                probe.deliver(result)
+            }
+        }
     }
 
     func completePendingSearchRequest(allowWhilePreparing: Bool = false) {
@@ -3303,24 +3495,28 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         guard pendingSearchRequest, let currentURL,
               let url = DocumentOpenRequest.searchURL(for: currentURL, placement: placement) else { return }
 
+        let isPausedFollow = followState.enabled && (followState.paused || followState.linesWaiting)
         let coalesceKey = SearchLaunchCoalesceKey(
             docGen: documentGeneration,
             url: currentURL,
             placement: placement,
             revision: previewRevision,
-            fileSize: previewFileSize
+            fileSize: previewFileSize,
+            pausedFollow: isPausedFollow
         )
 
         // When Follow is paused (or waiting lines arrived while paused), ALWAYS run a bounded
         // metadata-only size recheck before launching or rejecting Search — even if `previewFileSizeState`
         // was `.stable` — so growth past 32 MiB or shrinkage back under 32 MiB is reflected without
-        // disturbing the displayed tail revision, scroll position, or selection (Q14-02, Q18-02, Q22-31).
-        if followState.enabled && (followState.paused || followState.linesWaiting) {
+        // disturbing the displayed tail revision, scroll position, or selection (Q14-02, Q18-02, Q22-31, Q26-04).
+        if isPausedFollow {
             pendingSearchRequest = false
             pendingSearchRequestBoundToDocument = false
             let capturedDocGen = documentGeneration
             let capturedURL = currentURL
             let capturedReadEpoch = previewReadEpoch
+            let capturedSizeEpoch = previewSizeObservationEpoch
+            let capturedRevision = previewRevision
             let rejectSymlink = !currentURLOriginallySymlink
             searchLaunchToken &+= 1
             let recheckToken = searchLaunchToken
@@ -3339,10 +3535,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 if self.activeSearchSizeRecheckToken == recheckToken {
                     self.activeSearchSizeRecheckToken = nil
                 }
-                // If a newer snapshot arrived while this paused-Follow size probe was in flight,
-                // never overwrite the newer file size or launch from stale data — re-evaluate
-                // Search against the latest snapshot (Q23-08).
-                if self.previewReadEpoch != capturedReadEpoch {
+                // If a newer snapshot or size observation arrived while this paused-Follow size probe
+                // was in flight, re-evaluate Search against the latest state (Q23-08, Q26-05).
+                if self.previewReadEpoch != capturedReadEpoch || self.previewSizeObservationEpoch != capturedSizeEpoch {
                     self.activeSearchLaunchKey = nil
                     self.pendingSearchRequest = true
                     self.pendingSearchRequestBoundToDocument = true
@@ -3352,6 +3547,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 switch res {
                 case .success(let freshSize):
                     self.previewFileSize = freshSize
+                    self.previewSizeObservationEpoch &+= 1
                     if freshSize > UInt64(BoundedFileReader.documentLimit) {
                         self.activeSearchLaunchKey = nil
                         self.previewFileSizeState = .unstable(lastObserved: freshSize)
@@ -3377,18 +3573,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     self.showSearchLaunchOutcome(.failed)
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds)) {
-                finishPausedRecheck(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
-            }
-            DispatchQueue.global(qos: .userInitiated).async {
-                let result = Result<UInt64, Error> {
-                    if let sizeProbe {
-                        return try sizeProbe(capturedURL)
-                    }
-                    return try PreviewFileReader.revision(at: capturedURL, rejectSymlink: rejectSymlink).size
-                }
-                DispatchQueue.main.async { finishPausedRecheck(result) }
-            }
+            dispatchBoundedSearchSizeProbe(
+                url: capturedURL,
+                capturedDocGen: capturedDocGen,
+                revision: capturedRevision,
+                recheckToken: recheckToken,
+                rejectSymlink: rejectSymlink,
+                timeoutSeconds: timeoutSeconds,
+                sizeProbe: sizeProbe,
+                finish: finishPausedRecheck
+            )
             return
         }
 
@@ -3441,6 +3635,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             pendingSearchRequestBoundToDocument = false
             let capturedDocGen = documentGeneration
             let capturedURL = currentURL
+            let capturedRevision = previewRevision
             let rejectSymlink = !currentURLOriginallySymlink
             searchLaunchToken &+= 1
             let recheckToken = searchLaunchToken
@@ -3463,6 +3658,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 case .success(let freshSize):
                     self.previewFileSize = freshSize
                     self.previewFileSizeState = .stable(freshSize)
+                    self.previewSizeObservationEpoch &+= 1
                     if freshSize > UInt64(BoundedFileReader.documentLimit) {
                         self.activeSearchLaunchKey = nil
                         self.showFailure(.search)
@@ -3484,21 +3680,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 case .failure:
                     self.activeSearchLaunchKey = nil
                     self.previewFileSizeState = .failed
+                    self.previewSizeObservationEpoch &+= 1
                     self.showSearchLaunchOutcome(.failed)
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds)) {
-                finishUnknownRecheck(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
-            }
-            DispatchQueue.global(qos: .userInitiated).async {
-                let result = Result<UInt64, Error> {
-                    if let sizeProbe {
-                        return try sizeProbe(capturedURL)
-                    }
-                    return try PreviewFileReader.revision(at: capturedURL, rejectSymlink: rejectSymlink).size
-                }
-                DispatchQueue.main.async { finishUnknownRecheck(result) }
-            }
+            dispatchBoundedSearchSizeProbe(
+                url: capturedURL,
+                capturedDocGen: capturedDocGen,
+                revision: capturedRevision,
+                recheckToken: recheckToken,
+                rejectSymlink: rejectSymlink,
+                timeoutSeconds: timeoutSeconds,
+                sizeProbe: sizeProbe,
+                finish: finishUnknownRecheck
+            )
             return
         case .stable:
             break
@@ -3519,7 +3714,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             url: capturedURL,
             placement: currentSearchWindowPlacement(),
             revision: previewRevision,
-            fileSize: previewFileSize
+            fileSize: previewFileSize,
+            pausedFollow: followState.enabled && (followState.paused || followState.linesWaiting)
         )
         performSearchDocumentOpen(url) { [weak self] outcome in
             guard let self,
@@ -3672,15 +3868,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedPrepareVersion = prepareVersion.next()
         lastSubmittedRenderingPreferences = nil
         lastSubmittedRenderingDocGen = nil
+        lastSubmittedRenderingPreferenceRevision = 0
         inFlightCapturedRenderingPreferences = nil
         inFlightCapturedRenderingDocGen = nil
+        inFlightCapturedRenderingPreferenceRevision = 0
         latestRefreshedPreferencesForDoc = nil
         pendingPreferenceReRenderNeeded = false
+        for probe in activePhysicalSearchSizeProbes { probe.detachWaiter() }
+        activePhysicalSearchSizeProbes.removeAll()
         lastCommittedPreviewRevision = nil
         lastCommittedTailSnapshot = nil
-        let observedPrefs = appearancePreferences.observePreferenceChangesNonBlocking { [weak self] refreshedPrefs in
-            self?.reconcileRefreshedPreferences(refreshedPrefs, forDocGen: capturedDocGen)
+        let (observedPrefs, observedPrefRev) = appearancePreferences.observePreferenceChangesNonBlockingWithRevision { [weak self] refreshedPrefs, refreshedRev in
+            self?.reconcileRefreshedPreferences(refreshedPrefs, revision: refreshedRev, forDocGen: capturedDocGen)
         }
+        lastReconciledNativePreferenceRevision = observedPrefRev
         LocalizationManager.apply(languageCode: AppearancePreference.validatedUILanguage(observedPrefs["uiLanguage"] as? String))
         refreshLocalizedToolbarLabels()
         // Atomically install this preparation and detach any previous completion BEFORE invoking external
@@ -3705,7 +3906,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         windowStartByte = 0; windowEndByte = 0; windowStartLine = 0; windowStartLineUnknown = false; windowHasIncompleteTrailingSequence = false; scrollToTopAfterRender = false
         displayedPreviewIsTruncated = false; displayedWindowStartByte = 0; displayedWindowEndByte = 0; displayedWindowStartLine = 0; displayedWindowStartLineUnknown = false; displayedPreviewFileSize = 0; displayedReadLimit = MarkdownPreviewPolicy.previewLimit; displayedHasIncompleteTrailingSequence = false
         previewFileSize = 0
+        windowObservedFileSize = 0
         previewFileSizeState = .unknown
+        previewSizeObservationEpoch &+= 1
         activeReadingLimitRecheckToken = nil
         activeReadingLimitRecheckKey = nil
         activeSearchLaunchKey = nil
@@ -4163,7 +4366,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
         let capturedPrevMarkdown = self.prevMarkdown.map { WebRendererHost.prepareRenderContent($0, for: capturedURL, isSourceView: false) }
         let capturedPreviewMode = self.currentPreviewMode
-        let prefSnapshot = appearancePreferences.cachedSharedSnapshot()
+        let (prefSnapshot, capturedPrefRevision) = appearancePreferences.cachedSharedSnapshotWithRevision()
+        reconcileNativePreferenceLabelsIfNeeded(from: prefSnapshot, revision: capturedPrefRevision)
         let capturedBaseFontSize = AppearancePreference.validatedBaseFontSize(prefSnapshot["baseFontSize"])
         let capturedFinderFontSize = AppearancePreference.validatedFinderPaneFontSize(prefSnapshot["finderPaneFontSize"])
         let capturedFontSize: Double = (capturedPreviewMode == .compact)
@@ -4172,12 +4376,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let capturedPreferences = WebRendererHost.RenderingPreferences(fromSnapshot: prefSnapshot, fontSizeOverride: capturedFontSize)
         self.inFlightCapturedRenderingPreferences = capturedPreferences
         self.inFlightCapturedRenderingDocGen = capturedDocGen
+        self.inFlightCapturedRenderingPreferenceRevision = capturedPrefRevision
         self.prevMarkdown = nil
         usage.rendering()
         usageReady = false
         let capturedTruncated = previewIsTruncated
         let capturedWindowEnd = windowEndByte
-        let capturedFileSize = previewFileSize
+        let capturedFileSize = windowObservedFileSize
         let capturedReadLimit = previewReadLimit
         let capturedHasIncompleteTrailing = windowHasIncompleteTrailingSequence
         let capturedPreviewRevision = previewRevision
@@ -4284,9 +4489,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
             self.lastSubmittedRenderingPreferences = capturedPreferences
             self.lastSubmittedRenderingDocGen = capturedDocGen
-            // If an off-main preference refresh landed while this render was still analyzing images
-            // (including text-only timeout fallbacks), ensure one corrective render runs once ready (Q25-03).
-            if let latest = self.latestRefreshedPreferencesForDoc, latest.docGen == capturedDocGen {
+            self.lastSubmittedRenderingPreferenceRevision = capturedPrefRevision
+            // If a NEWER off-main preference refresh landed while this render was still analyzing
+            // images (including text-only timeout fallbacks), schedule ONE corrective render once
+            // ready — comparing monotonic snapshot revisions so an older callback never loops (Q25-03, Q26-01).
+            if let latest = self.latestRefreshedPreferencesForDoc,
+               latest.docGen == capturedDocGen,
+               latest.revision > capturedPrefRevision {
                 let latestBaseFont = AppearancePreference.validatedBaseFontSize(latest.prefs["baseFontSize"])
                 let latestFinderFont = AppearancePreference.validatedFinderPaneFontSize(latest.prefs["finderPaneFontSize"])
                 let latestFontSize: Double = (capturedPreviewMode == .compact) ? latestFinderFont : latestBaseFont
@@ -4407,7 +4616,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             let capturedWindowMetadata = self.currentFeedbackWindowMetadata(
                 url: capturedURL,
                 windowStartByte: capturedWindowStart,
+                windowEndByte: capturedWindowEnd,
+                observedFileSize: capturedFileSize,
                 isTruncated: capturedTruncated,
+                hasIncompleteTrailingSequence: capturedHasIncompleteTrailing,
                 startLineUnknown: capturedWindowLineUnknown
             )
             if isSameScopeAppend {
@@ -4957,9 +5169,23 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         // newer edits automatically rather than skipping the already-read revision (Q24-01).
                         self.previewRevision = self.lastCommittedPreviewRevision
                         self.lastTailSnapshot = self.lastCommittedTailSnapshot
+                    }
+                    // Restore the complete committed display state (text, window coordinates, line
+                    // offset, truncation, observed window size) while preserving any newer app-limit
+                    // observation in `previewFileSizeState`, so toggling to Source or reporting
+                    // feedback never mixes old text with rejected candidate coordinates (Q26-03).
+                    if self.hasCommittedUsableRenderForCurrentDocument {
                         if let committedContent = self.lastCommittedPreviewContent {
                             self.pendingMarkdown = committedContent
                         }
+                        self.windowStartByte = self.displayedWindowStartByte
+                        self.windowEndByte = self.displayedWindowEndByte
+                        self.windowStartLine = self.displayedWindowStartLine
+                        self.windowStartLineUnknown = self.displayedWindowStartLineUnknown
+                        self.windowObservedFileSize = self.displayedPreviewFileSize
+                        self.previewReadLimit = self.displayedReadLimit
+                        self.previewIsTruncated = self.displayedPreviewIsTruncated
+                        self.windowHasIncompleteTrailingSequence = self.displayedHasIncompleteTrailingSequence
                     }
                     let deferredIncident = self.errorRegistry.nativeFailure(
                         failureKind,
@@ -4980,6 +5206,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         },
                         dismissesOnRecovery: false
                     )
+                    // Restore reading-time readiness on the retained visible committed page without
+                    // recounting a view; keep lost or hidden previews paused (Q26-15).
+                    if self.hasCommittedUsableRenderForCurrentDocument && !self.rendererNeedsReload && !currentWebView.isHidden {
+                        self.usageReady = true
+                        self.usage.restoreReadyForRetainedPage()
+                    }
                     owner.settle(.cancelled)
                     self.flushPendingPreferenceReRenderIfNeeded(forDocGen: capturedDocGen)
                 }
@@ -5297,14 +5529,41 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if href == GitHubStar.repository.absoluteString {
             let capturedDocGen = documentGeneration
             let capturedURL = currentURL
-            let opener = githubRepositoryOpenerForTesting ?? SearchLaunchClient.openGitHubRepository
-            opener { [weak self] success in
+            let opener: (@escaping (SearchLaunchOutcome) -> Void) -> Void
+            if let outcomeOpener = githubRepositoryOutcomeOpenerForTesting {
+                opener = outcomeOpener
+            } else if let boolOpener = githubRepositoryOpenerForTesting {
+                opener = { done in boolOpener { ok in done(ok ? .confirmed : .failed) } }
+            } else {
+                opener = SearchLaunchClient.openGitHubRepositoryWithOutcome
+            }
+            var settled = false
+            opener { [weak self] outcome in
+                guard !settled else { return }
+                settled = true
                 guard let self,
                       self.documentGeneration == capturedDocGen,
                       self.currentURL == capturedURL else { return }
-                os_log("GitHub repository browser handoff: %{public}@", log: self.logger,
-                       type: .default, success ? "SUCCESS" : "FAILED")
-                if !success {
+                switch outcome {
+                case .confirmed, .confirmedTrackingPending:
+                    os_log("GitHub repository browser handoff: SUCCESS", log: self.logger, type: .default)
+                case .unconfirmedTimeout:
+                    os_log("GitHub repository browser handoff: UNCONFIRMED_TIMEOUT", log: self.logger, type: .default)
+                    let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                    let incident = self.errorRegistry.nativeFailure(.browser, error: timeoutErr, stage: "github-open")
+                    IncidentNotice.attachCopyLinkFailure(
+                        to: self.view,
+                        incident: incident,
+                        text: GitHubStar.repository.absoluteString,
+                        guidance: "GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually."
+                    )
+                    self.showToast(
+                        message: NSLocalizedString("Opening GitHub was not confirmed", comment: "GitHub support browser unconfirmed timeout"),
+                        hint: GitHubStar.repository.absoluteString,
+                        iconName: "info.circle.fill"
+                    )
+                case .failed:
+                    os_log("GitHub repository browser handoff: FAILED", log: self.logger, type: .default)
                     // Offer Copy Link targeting the GitHub repository URL instead of opening/revealing currentURL (Q10-10).
                     let incident = self.errorRegistry.nativeFailure(.browser)
                     IncidentNotice.attachCopyLinkFailure(
@@ -5312,8 +5571,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         incident: incident,
                         text: GitHubStar.repository.absoluteString
                     )
-                    self.showToast(message: NSLocalizedString("Could not open GitHub", comment: "GitHub support browser error"),
-                                   hint: GitHubStar.repository.absoluteString, iconName: "info.circle.fill")
+                    self.showToast(
+                        message: NSLocalizedString("Could not open GitHub", comment: "GitHub support browser error"),
+                        hint: GitHubStar.repository.absoluteString,
+                        iconName: "info.circle.fill"
+                    )
                 }
             }
             return
@@ -5858,11 +6120,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if force {
             reloadStallBackoffUntil = nil
             // Refresh shared preference snapshot off-main without blocking UI/read scheduling
-            // while preserving any session-local theme override (S5-32, Q13-18, Q23-05).
+            // while preserving any session-local theme override (S5-32, Q13-18, Q23-05, Q26-01).
             let capturedDocGenForPrefs = documentGeneration
-            let observedPrefs = appearancePreferences.observePreferenceChangesNonBlocking { [weak self] refreshedPrefs in
-                self?.reconcileRefreshedPreferences(refreshedPrefs, forDocGen: capturedDocGenForPrefs)
+            let (observedPrefs, observedPrefRev) = appearancePreferences.observePreferenceChangesNonBlockingWithRevision { [weak self] refreshedPrefs, refreshedRev in
+                self?.reconcileRefreshedPreferences(refreshedPrefs, revision: refreshedRev, forDocGen: capturedDocGenForPrefs)
             }
+            lastReconciledNativePreferenceRevision = max(lastReconciledNativePreferenceRevision, observedPrefRev)
             LocalizationManager.apply(languageCode: AppearancePreference.validatedUILanguage(observedPrefs["uiLanguage"] as? String))
             if isViewLoaded {
                 applySelectedAppearanceToView()
@@ -6230,7 +6493,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             && (!following || (snapshot.observedPostReadSize ?? snapshot.size) <= snapshot.size))
                     if isUnstableOverwriteRisk {
                         let observedSize = max(snapshot.size, snapshot.observedPostReadSize ?? snapshot.size)
+                        self.previewFileSize = max(self.previewFileSize, observedSize)
                         self.previewFileSizeState = .unstable(lastObserved: observedSize)
+                        self.previewSizeObservationEpoch &+= 1
                         if unstableResampleAttempt < Self.maxUnstableTailResampleAttempts {
                             let nextAttempt = unstableResampleAttempt + 1
                             let handedOffCompletion = readOwner.takeCompletionForHandoff()
@@ -6598,6 +6863,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
     internal var isWebViewHiddenForTesting: Bool { webView?.isHidden ?? true }
     internal var hasCommittedPreviewForTesting: Bool { lastCommittedPreviewContent != nil }
+    internal var lastToastMessageForTesting: String? {
+        toastPresenter.currentMessageForTesting
+    }
     internal var lastToastHintForTesting: String? {
         toastPresenter.currentHintForTesting
     }
@@ -6652,10 +6920,47 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         displayedPreviewIsTruncated = truncated
         if let fileSize {
             previewFileSize = fileSize
+            windowObservedFileSize = fileSize
             displayedPreviewFileSize = fileSize
+            windowEndByte = fileSize
+            displayedWindowEndByte = fileSize
             previewFileSizeState = .stable(fileSize)
+            previewSizeObservationEpoch &+= 1
         }
         updateTruncationNotice(truncated, presentIncident: truncated)
+    }
+
+    internal func injectUsageTelemetryForTesting(_ telemetry: UsageTelemetry) {
+        usage.stop()
+        usage = UsageTelemetrySession(source: "quicklook", telemetry: telemetry)
+        if isViewLoaded {
+            usage.attach(view, document: currentURL)
+        }
+    }
+
+    internal func setUsageHostVisibleForTesting(_ visible: Bool) {
+        usage.setHostVisible(visible)
+    }
+
+    internal func simulateUsageTickForTesting(seconds: Int = 1, now: Date = Date()) {
+        usage.simulateTickForTesting(seconds: seconds, now: now)
+    }
+
+    internal var isUsageReadyForTesting: Bool { usageReady }
+
+    internal func triggerUpdatePreviewModeForTesting() {
+        updatePreviewMode()
+    }
+
+    internal func triggerPollForChangesForTesting() {
+        pollFileForChanges()
+    }
+
+    internal func triggerOpenInAppFromLinkFailureForTesting() {
+        showFailure(.link)
+        if let notice = view.subviews.compactMap({ $0 as? IncidentNotice }).first(where: { $0.failureKind == .link }) {
+            notice.performPrimaryRecoveryForTesting()
+        }
     }
 
     internal var hasActiveRenderOwnerForTesting: Bool { activeRenderOwner != nil }
@@ -6758,7 +7063,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.windowEndByte = self.displayedWindowEndByte
             self.windowStartLine = self.displayedWindowStartLine
             self.windowStartLineUnknown = self.displayedWindowStartLineUnknown
-            self.previewFileSize = self.displayedPreviewFileSize
+            self.windowObservedFileSize = self.displayedPreviewFileSize
             self.previewReadLimit = self.displayedReadLimit
             self.previewIsTruncated = self.displayedPreviewIsTruncated
             self.windowHasIncompleteTrailingSequence = self.displayedHasIncompleteTrailingSequence

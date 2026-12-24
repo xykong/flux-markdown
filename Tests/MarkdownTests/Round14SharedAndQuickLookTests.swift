@@ -566,6 +566,10 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
         let originalIncident = ErrorIncident(kind: .previewLimit, source: .quicklook)
         let firstNotice = IncidentNotice.attach(to: host, incident: originalIncident, recoveryTitle: "Open in FluxMarkdown", recovery: {})
         firstNotice.triggerReportForTesting()
+        let deadline1 = Date().addingTimeInterval(2.0)
+        while pendingReply == nil && Date() < deadline1 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         XCTAssertNotNil(pendingReply)
 
         // Replace the notice for the SAME document before the broker failure arrives.
@@ -583,6 +587,10 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
         ErrorFeedback.quickLookReportOutcomeSenderForTesting = { _, _, finish in staleReply = finish }
         let notice2 = IncidentNotice.attach(to: host, incident: ErrorIncident(kind: .renderer, source: .quicklook), recoveryTitle: "Reload", recovery: {})
         notice2.triggerReportForTesting()
+        let deadline2 = Date().addingTimeInterval(2.0)
+        while staleReply == nil && Date() < deadline2 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         IncidentNotice.setDocumentToken(UUID(), for: host)
         for existing in host.subviews.compactMap({ $0 as? IncidentNotice }) where existing.isFallbackOverlay {
             existing.removeFromSuperview()
@@ -1073,7 +1081,15 @@ final class Round14SharedAndQuickLookTests: XCTestCase {
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 480))
         let notice = IncidentNotice.attach(to: host, incident: ErrorIncident(kind: .renderer, source: .quicklook), recoveryTitle: "Reload", recovery: {})
         notice.triggerReportForTesting()
+        let deadlineReport = Date().addingTimeInterval(2.0)
+        while observed.count < 1 && Date() < deadlineReport {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         notice.triggerReviewForTesting()
+        let deadlineReview = Date().addingTimeInterval(2.0)
+        while observed.count < 2 && Date() < deadlineReview {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
 
         XCTAssertEqual(observed.count, 2)
         XCTAssertEqual(observed[0].transport, .directGitHub, "Primary Report This Problem in Quick Look must use direct diagnostics-only GitHub path")

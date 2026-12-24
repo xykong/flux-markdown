@@ -14,6 +14,8 @@
 "Zoom reset" = "تمت إعادة ضبط التكبير";
 
 "Could not open GitHub" = "تعذّر فتح GitHub";
+"Opening GitHub was not confirmed" = "لم يتم تأكيد فتح GitHub";
+"GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually." = "لم يؤكد GitHub الفتح في الوقت المناسب. إذا لم تظهر الصفحة، فانسخ الرابط لفتحه يدويًا.";
 "QuickLook preview does not support link navigation" = "لا تدعم معاينة نظرة سريعة التنقل عبر الروابط";
 "Use Open in FluxMarkdown above to open this document and follow links." = "استخدم «فتح في FluxMarkdown» أعلاه لفتح هذا المستند ومتابعة الروابط.";
 "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end." = "عرض أول %1$@ من %2$@؛ الباقي غير معروض. انقر «متابعة التغييرات» لرؤية النهاية.";

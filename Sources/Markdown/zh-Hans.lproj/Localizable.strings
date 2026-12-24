@@ -133,6 +133,8 @@
 "Star on GitHub" = "在 GitHub 点个 Star";
 "Open GitHub and click Star to support FluxMarkdown." = "打开 GitHub，点击 Star 支持 FluxMarkdown。";
 "Could not open GitHub" = "无法打开 GitHub";
+"Opening GitHub was not confirmed" = "未能确认是否已打开 GitHub";
+"GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually." = "未能及时确认是否已打开 GitHub。如果页面未出现，请复制链接以手动打开。";
 
 /* Optional GitHub support invitations */
 "Enjoying FluxMarkdown?" = "觉得 FluxMarkdown 好用吗？";

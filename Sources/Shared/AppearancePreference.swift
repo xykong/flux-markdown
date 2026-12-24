@@ -100,14 +100,41 @@ public class AppearancePreference: ObservableObject {
 
     /// Mirrored reply-tracking preference readable by Quick Look so direct Quick Look reports
     /// respect host opt-out without granting Quick Look access to host UserDefaults (Q16-11).
+    /// Treats an unreadable/unverified cold plist as `false` rather than default `true` so a
+    /// transient read failure never overrides a saved opt-out (Q26-09).
     public var feedbackFollowRepliesEnabled: Bool {
         get {
-            guard sharedStore.object(forKey: feedbackFollowRepliesKey) != nil else { return true }
-            return sharedStore.bool(forKey: feedbackFollowRepliesKey)
+            switch sharedStore.verifiedBool(forKey: feedbackFollowRepliesKey) {
+            case .explicit(let value): return value
+            case .verifiedMissing: return true
+            case .unavailable: return false
+            }
         }
         set {
             sharedStore.set(newValue, forKey: feedbackFollowRepliesKey)
             scheduleSyncToSharedStore()
+        }
+    }
+
+    /// Purely in-memory verified reply-tracking preference with ZERO disk I/O for non-blocking
+    /// request sizing on the main thread (Q26-06, Q26-09).
+    var cachedFeedbackFollowRepliesPreference: SharedPreferenceStore.VerifiedBoolPreference {
+        sharedStore.cachedVerifiedBool(forKey: feedbackFollowRepliesKey)
+    }
+
+    /// Resolves `feedbackFollowRepliesEnabled` off the main thread under a bounded deadline so
+    /// Quick Look direct reporting never stalls on an unresponsive home volume and defaults to
+    /// `false` if the plist cannot be verified within the deadline (Q26-06, Q26-09).
+    func resolveFeedbackFollowRepliesEnabledAsync(
+        timeout: TimeInterval = 1.0,
+        completion: @escaping (Bool) -> Void
+    ) {
+        sharedStore.resolveVerifiedBoolAsync(forKey: feedbackFollowRepliesKey, timeout: timeout) { state in
+            switch state {
+            case .explicit(let value): completion(value)
+            case .verifiedMissing: completion(true)
+            case .unavailable: completion(false)
+            }
         }
     }
     
@@ -637,6 +664,12 @@ public class AppearancePreference: ObservableObject {
         sharedStore.cachedSnapshot()
     }
 
+    /// Returns the validated in-memory preference snapshot along with its monotonic revision
+    /// with ZERO disk I/O so callers can detect late disk refreshes without looping (Q26-01).
+    func cachedSharedSnapshotWithRevision() -> (snapshot: [String: Any], revision: UInt64) {
+        sharedStore.cachedSnapshotWithRevision()
+    }
+
     static func diagnosticSettings(from snapshot: [String: Any]) -> [String: Any] {
         var values = DiagnosticSettings.defaults
         for key in values.keys {
@@ -727,13 +760,26 @@ public class AppearancePreference: ObservableObject {
         timeout: TimeInterval = 2.0,
         onRefreshed: (([String: Any]) -> Void)? = nil
     ) -> [String: Any] {
-        let cached = sharedStore.cachedSnapshot()
-        _ = applyObservedSnapshot(cached)
-        sharedStore.refreshAsync(timeout: timeout) { [weak self] changed, refreshedSnap in
-            guard let self else { return }
+        observePreferenceChangesNonBlockingWithRevision(timeout: timeout) { refreshedSnap, _ in
+            onRefreshed?(refreshedSnap)
+        }.snapshot
+    }
+
+    /// Non-blocking preference observation returning the monotonic snapshot revision for both the
+    /// initial cached snapshot and any asynchronous disk refresh so late disk reads that settle
+    /// after `timeout` never cause endless re-render loops (Q26-01).
+    @discardableResult
+    func observePreferenceChangesNonBlockingWithRevision(
+        timeout: TimeInterval = 2.0,
+        onRefreshed: (([String: Any], UInt64) -> Void)? = nil
+    ) -> (snapshot: [String: Any], revision: UInt64) {
+        let cached = sharedStore.cachedSnapshotWithRevision()
+        _ = applyObservedSnapshot(cached.snapshot)
+        sharedStore.refreshAsyncWithRevision(timeout: timeout) { [weak self] changed, refreshedSnap, refreshedRev, timedOut in
+            guard let self, !timedOut else { return }
             let appliedChange = self.applyObservedSnapshot(refreshedSnap)
             if changed || appliedChange {
-                onRefreshed?(refreshedSnap)
+                onRefreshed?(refreshedSnap, refreshedRev)
             }
         }
         return cached

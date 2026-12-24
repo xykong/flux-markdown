@@ -1133,6 +1133,7 @@ final class IncidentNotice: NSView {
         to view: NSView,
         incident: ErrorIncident,
         text: String,
+        guidance: String? = nil,
         recoveryTitleKey: String = "Copy Link",
         failureMessageKey: String = "Could not copy the link. Select it below to copy manually.",
         revealSelectableImmediately: Bool = false,
@@ -1163,7 +1164,7 @@ final class IncidentNotice: NSView {
             selectableField = field
         }
 
-        let notice = IncidentNotice(draft: IncidentDraft(incident), recoveryTitle: recoveryTitleKey, recovery: {
+        let notice = IncidentNotice(draft: IncidentDraft(incident), guidance: guidance, recoveryTitle: recoveryTitleKey, recovery: {
             if writer(text) {
                 mountedNotice?.removeFromSuperview()
                 return

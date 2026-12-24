@@ -183,37 +183,32 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
 
         // Query AXChildren count first and materialize ONLY up to `budget.remainingChildCapacity`
         // handles (and zero handles at depth cap) so huge Finder lists never retain thousands of
-        // discarded elements or overrun the probe deadline (Q25-13).
+        // discarded elements or overrun the probe deadline (Q25-13), while requiring a complete
+        // `.success` typed slice whenever `childCount > 0` (Q26-14).
         var childIDs: [Int] = []
-        var truncatedByNodeCap = false
-        var truncatedByDepthCap = false
         var childCount: CFIndex = 0
         let countErr = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &childCount)
-        if isFatalAXReadError(countErr) {
-            nodeErr = true
-        } else if countErr == .success && childCount > 0 {
-            if budget.atDepthCap {
-                truncatedByDepthCap = true
-            } else if budget.remainingChildCapacity <= 0 {
-                truncatedByNodeCap = true
-            } else {
-                let toFetch = min(Int(childCount), budget.remainingChildCapacity)
-                if Int(childCount) > toFetch {
-                    truncatedByNodeCap = true
-                }
+        let resolvedChildren = QuickLookShortcutProbeScanner.resolveChildrenSlice(
+            countErrorCode: countErr.rawValue,
+            childCount: Int(childCount),
+            budget: budget,
+            fetchSlice: { toFetch -> (errorCode: Int32, elements: [AXUIElement]?) in
                 var values: CFArray?
                 let sliceErr = AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, toFetch, &values)
-                if isFatalAXReadError(sliceErr) {
-                    nodeErr = true
-                } else if let children = values as? [AXUIElement] {
-                    childIDs.reserveCapacity(children.count)
-                    for child in children {
-                        let cid = nextElementID
-                        nextElementID += 1
-                        elementsByID[cid] = child
-                        childIDs.append(cid)
-                    }
-                }
+                return (sliceErr.rawValue, values as? [AXUIElement])
+            }
+        )
+        let truncatedByNodeCap = resolvedChildren.truncatedByNodeCap
+        let truncatedByDepthCap = resolvedChildren.truncatedByDepthCap
+        if resolvedChildren.axErrorOccurred {
+            nodeErr = true
+        } else {
+            childIDs.reserveCapacity(resolvedChildren.children.count)
+            for child in resolvedChildren.children {
+                let cid = nextElementID
+                nextElementID += 1
+                elementsByID[cid] = child
+                childIDs.append(cid)
             }
         }
         return QuickLookShortcutProbeScanner.NodeResult(

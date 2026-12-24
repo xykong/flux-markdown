@@ -918,6 +918,7 @@ final class Round24SharedAndQuickLookTests: XCTestCase {
             "generation": gen1,
             "id": "1",
         ])
+        XCTAssertTrue(waitUntil(timeout: 2.0) { capturedCallback != nil })
         XCTAssertNotNil(capturedCallback)
         capturedCallback?(.confirmedTrackingPending)
         XCTAssertTrue(waitUntil(timeout: 2.0) {
@@ -938,6 +939,7 @@ final class Round24SharedAndQuickLookTests: XCTestCase {
             "generation": gen1,
             "id": "2",
         ])
+        XCTAssertTrue(waitUntil(timeout: 2.0) { capturedCallback != nil })
         let staleCallback = try XCTUnwrap(capturedCallback)
         let ePrep2 = expectation(description: "prep doc 2")
         vc.preparePreviewOfFile(at: doc2) { _ in ePrep2.fulfill() }

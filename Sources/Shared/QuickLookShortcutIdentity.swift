@@ -92,6 +92,48 @@ enum QuickLookShortcutProbeScanner {
         return .noFocusedWindow
     }
 
+    /// Evaluates the bounded `AXChildren` count + slice fetch for a single Accessibility node.
+    /// Zero children (`count == 0`) or absent `AXChildren` on the initial count check are normal
+    /// leaf cases; once a positive child count is observed, requires a `.success` (0) slice returning
+    /// a typed array of exact length `toFetch`, otherwise marks `axErrorOccurred = true` so the scan
+    /// yields `inconclusive-scan` (exit 5) instead of a false definitive verdict (Q26-14).
+    static func resolveChildrenSlice<Element>(
+        countErrorCode: Int32,
+        childCount: Int,
+        budget: NodeBudget,
+        fetchSlice: (_ count: Int) -> (errorCode: Int32, elements: [Element]?)
+    ) -> (children: [Element], truncatedByNodeCap: Bool, truncatedByDepthCap: Bool, axErrorOccurred: Bool) {
+        let axSuccess: Int32 = 0
+        let axAttributeUnsupported: Int32 = -25205
+        let axNoValue: Int32 = -25212
+
+        if countErrorCode != axSuccess {
+            let benignAbsence = (countErrorCode == axAttributeUnsupported || countErrorCode == axNoValue)
+            return ([], false, false, !benignAbsence)
+        }
+        if childCount < 0 {
+            return ([], false, false, true)
+        }
+        if childCount == 0 {
+            return ([], false, false, false)
+        }
+        if budget.atDepthCap {
+            return ([], false, true, false)
+        }
+        if budget.remainingChildCapacity <= 0 {
+            return ([], true, false, false)
+        }
+        let toFetch = min(childCount, budget.remainingChildCapacity)
+        let truncatedByNodeCap = childCount > toFetch
+        let slice = fetchSlice(toFetch)
+        guard slice.errorCode == axSuccess,
+              let elements = slice.elements,
+              elements.count == toFetch else {
+            return ([], truncatedByNodeCap, false, true)
+        }
+        return (elements, truncatedByNodeCap, false, false)
+    }
+
     static func scan(
         rootID: Int,
         maxNodes: Int = 256,

@@ -133,6 +133,8 @@
 "Star on GitHub" = "Star on GitHub";
 "Open GitHub and click Star to support FluxMarkdown." = "Open GitHub and click Star to support FluxMarkdown.";
 "Could not open GitHub" = "Could not open GitHub";
+"Opening GitHub was not confirmed" = "Opening GitHub was not confirmed";
+"GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually." = "GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually.";
 
 /* Optional GitHub support invitations */
 "Enjoying FluxMarkdown?" = "Enjoying FluxMarkdown?";

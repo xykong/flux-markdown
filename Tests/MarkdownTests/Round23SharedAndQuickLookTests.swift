@@ -1152,6 +1152,10 @@ final class Round23SharedAndQuickLookTests: XCTestCase {
         }
         let origNotice = IncidentNotice.attach(to: host, incident: inlineInc)
         origNotice.triggerReportForTesting()
+        let dTrack = Date().addingTimeInterval(2.0)
+        while sentOpIDs.isEmpty && Date() < dTrack {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
 
         let warningNotice = try XCTUnwrap(host.subviews.compactMap { $0 as? IncidentNotice }.last)
         XCTAssertTrue(warningNotice.isFallbackOverlay)

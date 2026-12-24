@@ -80,21 +80,34 @@ final class IncidentDraft {
     var restoredUpload = false
     /// Non-empty when a Quick Look handoff requested document material that could not be consumed (Q7-19).
     var handoffMaterialUnavailableNotice: String?
-    /// Retry-stable operation IDs per logical Quick Look handoff signature so a timed-out XPC
-    /// delivery followed by Retry coalesces cleanly in broker and host (Q14-06).
-    private var quickLookOperationIDsBySignature: [String: UUID] = [:]
+    /// Typed retry identity for Quick Look handoffs so unchanged retries coalesce onto one broker/host
+    /// operation while real edits (including toggling `includeDiagnostics`) mint a fresh ID (Q14-06, Q26-08).
+    struct QuickLookOperationKey: Hashable {
+        let transport: ErrorFeedback.QuickLookFeedbackTransport
+        let includeDiagnostics: Bool
+        let includeDocument: Bool
+        let materialRevision: UInt64
+        let notes: String
+        let sample: String?
+        let sourceFormat: FeedbackDocumentFormat?
+        let windowScope: FeedbackPreviewWindowScope?
+        let startLineOffset: Int?
+        let startLineUnknown: Bool?
+    }
 
-    func quickLookOperationID(forSignature signature: String) -> UUID {
-        if let existing = quickLookOperationIDsBySignature[signature] {
+    private var quickLookOperationIDsByKey: [QuickLookOperationKey: UUID] = [:]
+
+    func quickLookOperationID(for key: QuickLookOperationKey) -> UUID {
+        if let existing = quickLookOperationIDsByKey[key] {
             return existing
         }
         let created = UUID()
-        quickLookOperationIDsBySignature[signature] = created
+        quickLookOperationIDsByKey[key] = created
         return created
     }
 
-    func clearQuickLookOperationID(forSignature signature: String) {
-        quickLookOperationIDsBySignature.removeValue(forKey: signature)
+    func clearQuickLookOperationID(for key: QuickLookOperationKey) {
+        quickLookOperationIDsByKey.removeValue(forKey: key)
     }
     var documentName: String { materialContext?.displayName ?? materialContext?.originalURL?.lastPathComponent ?? "document.md" }
     var diagnosticsText: String { customDiagnostics ?? incident.report }
@@ -702,7 +715,7 @@ enum ErrorFeedback {
     /// used by an already-open materials window before packaging or handoff (H10-02).
     static var liveGeneralDraftSnapshotProvider: ((UUID) -> IncidentDraft?)?
     static func text(_ key: String) -> String { NSLocalizedString(key, comment: "Error guidance and contextual feedback") }
-    enum QuickLookFeedbackTransport: Equatable {
+    enum QuickLookFeedbackTransport: Hashable {
         case directGitHub
         case hostReview
         case hostDocumentReview
@@ -715,11 +728,17 @@ enum ErrorFeedback {
     static var quickLookReportOutcomeSenderForTesting: ((Data, QuickLookFeedbackTransport, @escaping (SearchLaunchOutcome) -> Void) -> Void)?
     /// Test seam overriding marker-only reply-tracking retry from Quick Look (Q24-12).
     static var quickLookTrackingRetrySenderForTesting: ((Data, @escaping (SearchLaunchOutcome) -> Void) -> Void)?
+    /// Test-injectable deadline for off-main reply-tracking preference lookup in Quick Look (Q26-06).
+    static var quickLookPreferenceTimeoutForTesting: TimeInterval?
     private static var pendingTrackingRetries: Set<UUID> = []
-    /// Checks whether a Quick Look direct/review feedback request exceeds the XPC transport limits
-    /// (8,000 UTF-8 note bytes or 16,384 encoded request bytes) BEFORE dispatching so callers can
-    /// show an accurate size-specific remedy instead of a misleading browser-launch failure (Q25-11).
-    static func quickLookFeedbackRequestExceedsLimit(_ draft: IncidentDraft, review: Bool = false) -> Bool {
+    /// Checks whether a Quick Look direct/review/materials feedback request exceeds the XPC transport
+    /// limits (8,000 UTF-8 note bytes or 16,384 encoded request bytes) BEFORE dispatching without
+    /// performing synchronous disk I/O on the main thread (Q25-11, Q26-06, Q26-10).
+    static func quickLookFeedbackRequestExceedsLimit(
+        _ draft: IncidentDraft,
+        review: Bool = false,
+        materialReview: Bool = false
+    ) -> Bool {
         if draft.notes.utf8.count > 8000 { return true }
         var request = IncidentFeedbackRequest(
             incident: draft.incident,
@@ -727,11 +746,30 @@ enum ErrorFeedback {
             notes: draft.notes
         )
         request.review = review
-        request.includeDocument = review ? draft.includeDocument : nil
+        request.includeDocument = (review && !materialReview) ? draft.includeDocument : nil
+        if materialReview {
+            request.materialReview = true
+            request.sample = draft.materialContext?.sample
+            if let ctx = draft.materialContext {
+                request.sourceFormat = ctx.sourceFormat
+                request.windowScope = ctx.windowScope
+                request.startLineOffset = ctx.startLineOffset
+                request.startLineUnknown = ctx.startLineUnknown
+            }
+        }
         request.operationID = UUID()
-        if !review {
-            let track = followRepliesEnabled?() ?? preferenceProvider().feedbackFollowRepliesEnabled
-            request.trackReplies = track
+        if !review && !materialReview {
+            let cachedTrack: Bool
+            if let hostHook = followRepliesEnabled {
+                cachedTrack = hostHook()
+            } else {
+                switch preferenceProvider().cachedFeedbackFollowRepliesPreference {
+                case .explicit(let value): cachedTrack = value
+                case .verifiedMissing: cachedTrack = true
+                case .unavailable: cachedTrack = false
+                }
+            }
+            request.trackReplies = cachedTrack
         }
         guard let data = try? JSONEncoder().encode(request) else { return true }
         return data.count > 16384 || IncidentFeedbackRequest.decode(data) == nil
@@ -1084,24 +1122,32 @@ enum ErrorFeedback {
             let transport: QuickLookFeedbackTransport = !review
                 ? .directGitHub
                 : (hasDocumentForReview ? .hostDocumentReview : .hostReview)
-            let opSignature = "\(transport)|diag:\(draft.includeDiagnostics)|doc:\(hasDocumentForReview)|rev:\(draft.materialRevision)|notes:\(draft.notes)"
-            let operationID = draft.quickLookOperationID(forSignature: opSignature)
-
-            var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: draft.notes)
-            request.review = review
-            request.includeDocument = review ? draft.includeDocument : nil
-            request.operationID = operationID
-            if transport == .directGitHub {
-                // Respect the user's host reply-tracking preference on direct Quick Look forms (Q16-11).
-                let track = followRepliesEnabled?() ?? preferenceProvider().feedbackFollowRepliesEnabled
-                request.trackReplies = track
-            }
+            let capturedIncident = draft.incident
+            let capturedIncludeDiagnostics = draft.includeDiagnostics
+            let capturedIncludeDocument = draft.includeDocument
+            let capturedNotes = draft.notes
+            let capturedMaterialRevision = draft.materialRevision
+            let capturedMaterialContext = draft.materialContext
+            let capturedDocumentName = draft.documentName
+            let opKey = IncidentDraft.QuickLookOperationKey(
+                transport: transport,
+                includeDiagnostics: capturedIncludeDiagnostics,
+                includeDocument: hasDocumentForReview,
+                materialRevision: capturedMaterialRevision,
+                notes: capturedNotes,
+                sample: nil,
+                sourceFormat: nil,
+                windowScope: nil,
+                startLineOffset: nil,
+                startLineUnknown: nil
+            )
+            let operationID = draft.quickLookOperationID(for: opKey)
 
             // Keep the Quick Look transport honest: `directGitHub` cannot carry uploaded attachment
             // receipts or host-only attachment workflows (Q22-40).
             if transport == .directGitHub && (draft.uploadedAttachment != nil || draft.uploadedAttachmentReference != nil) {
                 pending.remove(draft.incident.id)
-                draft.clearQuickLookOperationID(forSignature: opSignature)
+                draft.clearQuickLookOperationID(for: opKey)
                 notifyFailure(draft, false)
                 return
             }
@@ -1110,7 +1156,7 @@ enum ErrorFeedback {
                 pending.remove(draft.incident.id)
                 switch outcome {
                 case .confirmed:
-                    draft.clearQuickLookOperationID(forSignature: opSignature)
+                    draft.clearQuickLookOperationID(for: opKey)
                     windows[draft.incident.id]?.updateStatus(failed: false)
                     onConfirmed?(draft)
                 case .confirmedTrackingPending:
@@ -1122,7 +1168,7 @@ enum ErrorFeedback {
                         onTrackingPending?(draft)
                     }
                 case .failed:
-                    draft.clearQuickLookOperationID(forSignature: opSignature)
+                    draft.clearQuickLookOperationID(for: opKey)
                     notifyFailure(draft, false)
                 case .unconfirmedTimeout:
                     // Keep the retry-stable operationID intact so retrying coalesces with the
@@ -1131,48 +1177,82 @@ enum ErrorFeedback {
                 }
             }
 
-            if hasDocumentForReview, let document = draft.materialContext?.document {
-                let transfer = IncidentDocumentTransfer(
-                    request: request,
-                    document: document,
-                    sample: draft.materialContext?.sample,
-                    displayName: draft.documentName.replacingOccurrences(of: "\\", with: "_"),
-                    sourceFormat: draft.materialContext?.sourceFormat,
-                    windowScope: draft.materialContext?.windowScope,
-                    startLineOffset: draft.materialContext?.startLineOffset,
-                    startLineUnknown: draft.materialContext?.startLineUnknown
+            let dispatchPreparedQuickLookRequest: (Bool?) -> Void = { resolvedTrackReplies in
+                var request = IncidentFeedbackRequest(
+                    incident: capturedIncident,
+                    includeDiagnostics: capturedIncludeDiagnostics,
+                    notes: capturedNotes
                 )
-                guard let data = try? JSONEncoder().encode(transfer), IncidentDocumentTransfer.decode(data) != nil else {
+                request.review = review
+                request.includeDocument = review ? capturedIncludeDocument : nil
+                request.operationID = operationID
+                if transport == .directGitHub {
+                    request.trackReplies = resolvedTrackReplies ?? false
+                }
+
+                if hasDocumentForReview, let document = capturedMaterialContext?.document {
+                    let transfer = IncidentDocumentTransfer(
+                        request: request,
+                        document: document,
+                        sample: capturedMaterialContext?.sample,
+                        displayName: capturedDocumentName.replacingOccurrences(of: "\\", with: "_"),
+                        sourceFormat: capturedMaterialContext?.sourceFormat,
+                        windowScope: capturedMaterialContext?.windowScope,
+                        startLineOffset: capturedMaterialContext?.startLineOffset,
+                        startLineUnknown: capturedMaterialContext?.startLineUnknown
+                    )
+                    guard let data = try? JSONEncoder().encode(transfer), IncidentDocumentTransfer.decode(data) != nil else {
+                        pending.remove(draft.incident.id)
+                        draft.clearQuickLookOperationID(for: opKey)
+                        notifyFailure(draft, false)
+                        return
+                    }
+                    if let outcomeSender = quickLookReportOutcomeSenderForTesting {
+                        outcomeSender(data, .hostDocumentReview, finishOutcome)
+                    } else if let sender = quickLookReportSenderForTesting {
+                        sender(data, true) { finishOutcome($0 ? .confirmed : .failed) }
+                    } else {
+                        SearchLaunchClient.reportDocumentErrorWithOutcome(data, completion: finishOutcome)
+                    }
+                    return
+                }
+
+                guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
                     pending.remove(draft.incident.id)
-                    draft.clearQuickLookOperationID(forSignature: opSignature)
+                    draft.clearQuickLookOperationID(for: opKey)
                     notifyFailure(draft, false)
                     return
                 }
                 if let outcomeSender = quickLookReportOutcomeSenderForTesting {
-                    outcomeSender(data, .hostDocumentReview, finishOutcome)
+                    outcomeSender(data, transport, finishOutcome)
                 } else if let sender = quickLookReportSenderForTesting {
-                    sender(data, true) { finishOutcome($0 ? .confirmed : .failed) }
+                    sender(data, false) { finishOutcome($0 ? .confirmed : .failed) }
+                } else if transport == .directGitHub {
+                    SearchLaunchClient.openPrefilledFeedbackIssue(data, completion: finishOutcome)
                 } else {
-                    SearchLaunchClient.reportDocumentErrorWithOutcome(data, completion: finishOutcome)
+                    SearchLaunchClient.reportErrorWithOutcome(data, completion: finishOutcome)
+                }
+            }
+
+            if transport == .directGitHub {
+                // Resolve reply-tracking preference off the main thread under a bounded deadline so
+                // an unresponsive home volume never stalls Quick Look before XPC dispatch, and an
+                // unreadable or timed-out preference defaults to false (preserving opt-out) (Q26-06, Q26-09).
+                if let hostHook = followRepliesEnabled {
+                    dispatchPreparedQuickLookRequest(hostHook())
+                } else {
+                    var dispatchedOnce = false
+                    let timeout = quickLookPreferenceTimeoutForTesting ?? 1.0
+                    preferenceProvider().resolveFeedbackFollowRepliesEnabledAsync(timeout: timeout) { trackReplies in
+                        guard !dispatchedOnce else { return }
+                        dispatchedOnce = true
+                        dispatchPreparedQuickLookRequest(trackReplies)
+                    }
                 }
                 return
             }
 
-            guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
-                pending.remove(draft.incident.id)
-                draft.clearQuickLookOperationID(forSignature: opSignature)
-                notifyFailure(draft, false)
-                return
-            }
-            if let outcomeSender = quickLookReportOutcomeSenderForTesting {
-                outcomeSender(data, transport, finishOutcome)
-            } else if let sender = quickLookReportSenderForTesting {
-                sender(data, false) { finishOutcome($0 ? .confirmed : .failed) }
-            } else if transport == .directGitHub {
-                SearchLaunchClient.openPrefilledFeedbackIssue(data, completion: finishOutcome)
-            } else {
-                SearchLaunchClient.reportErrorWithOutcome(data, completion: finishOutcome)
-            }
+            dispatchPreparedQuickLookRequest(nil)
         } else {
             let launchPayload = effectivePayload ?? FrozenBrowserLaunchPayload(from: draft)
             let opened = openURL(launchPayload.incident.feedbackURL(
@@ -1422,7 +1502,23 @@ enum ErrorFeedback {
             }
             guard confirmed else { return }
         }
-        let opSig = "hostMaterials|rev:\(draft.materialRevision)|notes:\(draft.notes)|sample:\(draft.materialContext?.sample ?? "")"
+        // Freeze default non-general summary notes BEFORE the first attempt so an unconfirmed
+        // fallback editor (`showDraft`) does not alter `notes` and split an unchanged retry onto
+        // a second operationID, while including `includeDiagnostics` in the typed key so toggling
+        // diagnostics mints a fresh operationID that reaches the host (Q26-08).
+        draft.prepareDefaultContent()
+        let opKey = IncidentDraft.QuickLookOperationKey(
+            transport: .hostMaterials,
+            includeDiagnostics: draft.includeDiagnostics,
+            includeDocument: false,
+            materialRevision: draft.materialRevision,
+            notes: draft.notes,
+            sample: draft.materialContext?.sample,
+            sourceFormat: draft.materialContext?.sourceFormat,
+            windowScope: draft.materialContext?.windowScope,
+            startLineOffset: draft.materialContext?.startLineOffset,
+            startLineUnknown: draft.materialContext?.startLineUnknown
+        )
         var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: draft.notes)
         request.materialReview = true; request.sample = draft.materialContext?.sample
         if let ctx = draft.materialContext {
@@ -1431,14 +1527,14 @@ enum ErrorFeedback {
             request.startLineOffset = ctx.startLineOffset
             request.startLineUnknown = ctx.startLineUnknown
         }
-        request.operationID = draft.quickLookOperationID(forSignature: opSig)
+        request.operationID = draft.quickLookOperationID(for: opKey)
         guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
             showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed))
             return
         }
         let finish: (SearchLaunchOutcome) -> Void = { outcome in
             if outcome != .unconfirmedTimeout {
-                draft.clearQuickLookOperationID(forSignature: opSig)
+                draft.clearQuickLookOperationID(for: opKey)
             }
             if outcome == .confirmed {
                 windows[draft.incident.id]?.clearHostHandoffFailure()
@@ -1457,17 +1553,28 @@ enum ErrorFeedback {
     static func openFollowUp(_ incident: ErrorIncident) {
         if !isQuickLookProcess { showFollowUp?(); return }
         let (draft, _) = remember(cachedDraft(for: incident.id) ?? IncidentDraft(incident))
-        let opSig = "hostFollowUp"
+        let opKey = IncidentDraft.QuickLookOperationKey(
+            transport: .hostFollowUp,
+            includeDiagnostics: false,
+            includeDocument: false,
+            materialRevision: 0,
+            notes: "",
+            sample: nil,
+            sourceFormat: nil,
+            windowScope: nil,
+            startLineOffset: nil,
+            startLineUnknown: nil
+        )
         var request = IncidentFeedbackRequest(incident: incident, includeDiagnostics: false, notes: "")
         request.followUp = true
-        request.operationID = draft.quickLookOperationID(forSignature: opSig)
+        request.operationID = draft.quickLookOperationID(for: opKey)
         guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
             showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: .failed))
             return
         }
         let finish: (SearchLaunchOutcome) -> Void = { outcome in
             if outcome != .unconfirmedTimeout {
-                draft.clearQuickLookOperationID(forSignature: opSig)
+                draft.clearQuickLookOperationID(for: opKey)
             }
             if outcome == .confirmed {
                 windows[draft.incident.id]?.clearHostHandoffFailure()

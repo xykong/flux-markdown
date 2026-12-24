@@ -24,6 +24,7 @@ import { rememberMathSource } from '../src/math-source-store';
 import { rememberDiagramSource } from '../src/diagram-source-store';
 import { installSelectionCopy } from '../src/selection-copy';
 import { HelpOverlay } from '../src/help-overlay';
+import { resolveImageSource, splitLocalImageSuffix, preservedSVGFragment } from '../src/image-source';
 
 Object.assign(globalThis, { TextDecoder, TextEncoder });
 
@@ -637,5 +638,53 @@ describe('Round 26 Codex audit regressions (W26-01..W26-13)', () => {
                 help.dispose();
             }
         }
+    });
+
+    test('Q26-16: percent-encoded SVG extensions preserve named view fragments while keeping %23 in filenames', () => {
+        const svgMarkup = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><view id="detail" viewBox="10 10 20 20"/></svg>';
+        const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svgMarkup, 'utf8').toString('base64')}`;
+
+        const cases = ['map.svg#detail', 'map%2Esvg#detail', 'map.%73vg#detail'];
+        for (const raw of cases) {
+            const split = splitLocalImageSuffix(raw);
+            expect(split.suffix).toBe('#detail');
+            expect(preservedSVGFragment(split.path, split.suffix)).toBe('#detail');
+
+            // Simulate MarkdownImageDataCollector's asset + raw/stripped alias payload!
+            const resolved = resolveImageSource(raw, {
+                context: 'quicklook',
+                imageAssets: { a0: dataUrl },
+                imageAliases: {
+                    [raw]: 'a0',
+                    [split.path]: 'a0',
+                },
+            });
+            expect(resolved).toBe(`${dataUrl}#detail`);
+
+            // Also verify local-md:// fallback preserves `#detail`.
+            const resolvedLocal = resolveImageSource(raw, {
+                context: 'app',
+                baseUrl: '/tmp/docs',
+            });
+            expect(resolvedLocal.endsWith('#detail')).toBe(true);
+        }
+
+        // Percent-encoded `%23` inside a filename must remain part of the path, never split as a fragment.
+        const encodedHash = splitLocalImageSuffix('chart%231%2Esvg#detail');
+        expect(encodedHash).toEqual({ path: 'chart%231%2Esvg', suffix: '#detail' });
+        expect(preservedSVGFragment(encodedHash.path, encodedHash.suffix)).toBe('#detail');
+
+        const encodedHashNoFrag = splitLocalImageSuffix('chart%231.png');
+        expect(encodedHashNoFrag).toEqual({ path: 'chart%231.png', suffix: '' });
+
+        // Non-SVG percent-encoded extension splits suffix but does NOT emit an SVG fragment.
+        const pngEncoded = splitLocalImageSuffix('photo%2Epng#top');
+        expect(pngEncoded).toEqual({ path: 'photo%2Epng', suffix: '#top' });
+        expect(preservedSVGFragment(pngEncoded.path, pngEncoded.suffix)).toBe('');
+
+        // GitHub theme fragments on percent-encoded SVG still strip cleanly without appending fragment.
+        const ghDark = splitLocalImageSuffix('logo%2Esvg#gh-dark-mode-only');
+        expect(ghDark).toEqual({ path: 'logo%2Esvg', suffix: '#gh-dark-mode-only' });
+        expect(preservedSVGFragment(ghDark.path, ghDark.suffix)).toBe('');
     });
 });

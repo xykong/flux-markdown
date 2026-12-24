@@ -365,7 +365,13 @@ enum MarkdownImageDataCollector {
         }
         guard segmentStart < end else { return false }
         let rawTail = String(decoding: bytes[segmentStart..<end], as: UTF8.self)
-        let decodedTail = decodePercentEscapesLenient(rawTail)
+        var decodedTail = decodePercentEscapesLenient(rawTail)
+        if decodedTail == rawTail && rawTail.contains("%") {
+            // If slicing the last 15 bytes landed mid-UTF-8 percent escape (e.g. multi-byte prefix
+            // followed by `%2Esvg`), decode single-byte ASCII escapes so extension checks stay aligned
+            // with `web-renderer/src/image-source.ts` (Q26-16).
+            decodedTail = decodeASCIIPercentEscapesOnly(rawTail)
+        }
         guard let dotIdx = decodedTail.lastIndex(of: ".") else { return false }
         // Reject if a decoded slash appears after the dot (e.g. `%2F.png`) or if the dot is the very first character of the path.
         let afterDot = decodedTail[decodedTail.index(after: dotIdx)...]
@@ -410,6 +416,34 @@ enum MarkdownImageDataCollector {
         }
         let escaped = String(decoding: normalized, as: UTF8.self)
         return escaped.removingPercentEncoding ?? value
+    }
+
+    private static func decodeASCIIPercentEscapesOnly(_ value: String) -> String {
+        let bytes = Array(value.utf8)
+        let len = bytes.count
+        var out = [UInt8]()
+        out.reserveCapacity(len)
+        func hexVal(_ b: UInt8) -> UInt8? {
+            if b >= 0x30 && b <= 0x39 { return b - 0x30 }
+            if b >= 0x41 && b <= 0x46 { return b - 0x41 + 10 }
+            if b >= 0x61 && b <= 0x66 { return b - 0x61 + 10 }
+            return nil
+        }
+        var i = 0
+        while i < len {
+            if bytes[i] == 0x25, i + 2 < len,
+               let hi = hexVal(bytes[i + 1]), let lo = hexVal(bytes[i + 2]) {
+                let decoded = (hi << 4) | lo
+                if decoded < 0x80 {
+                    out.append(decoded)
+                    i += 3
+                    continue
+                }
+            }
+            out.append(bytes[i])
+            i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     private struct LocalImageReference {

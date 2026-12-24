@@ -14,6 +14,8 @@
 "Zoom reset" = "Zoom reset";
 
 "Could not open GitHub" = "Could not open GitHub";
+"Opening GitHub was not confirmed" = "Opening GitHub was not confirmed";
+"GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually." = "GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually.";
 "QuickLook preview does not support link navigation" = "QuickLook preview does not support link navigation";
 "Use Open in FluxMarkdown above to open this document and follow links." = "Use Open in FluxMarkdown above to open this document and follow links.";
 "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end." = "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end.";

@@ -254,6 +254,8 @@ struct FeedbackFollowUpState: Codable {
         relinkedIssues: [UUID: Int] = [:],
         loadedPrimariesFromDisk: [UUID: Int] = [:],
         loadedConflictsFromDisk: [UUID: Int] = [:],
+        loadedCommentCursorsFromDisk: [UUID: FeedbackCommentCursor] = [:],
+        loadedDiscoveryProgressFromDisk: [UUID: FeedbackDiscoveryProgress] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:],
         clearedCommentCursors: [UUID: FeedbackClearedCursorMarker] = [:],
         clearedDiscoveryProgress: [UUID: FeedbackClearedCursorMarker] = [:],
@@ -342,7 +344,10 @@ struct FeedbackFollowUpState: Codable {
                                         merged.reports[existingIdx].commentCursor = sc
                                     }
                                 }
-                            } else {
+                            } else if loadedCommentCursorsFromDisk[sessionReport.incident] != sc {
+                                // Only write a non-nil session cursor onto a cleared disk slot when
+                                // THIS session actually advanced or restarted that scan; never
+                                // resurrect an untouched baseline cursor cleared by another session (Q26-18).
                                 merged.reports[existingIdx].commentCursor = sc
                             }
                         } else if let clearedMarker = clearedCommentCursors[sessionReport.incident],
@@ -409,7 +414,8 @@ struct FeedbackFollowUpState: Codable {
                                       dp.firstIssueUpdatedAt == sp.firstIssueUpdatedAt {
                                 merged.reports[existingIdx].discoveryProgress = sp.nextPage >= dp.nextPage ? sp : dp
                             }
-                        } else {
+                        } else if loadedDiscoveryProgressFromDisk[sessionReport.incident] != sp {
+                            // Never resurrect an untouched loaded discovery cursor already cleared on disk (Q26-18).
                             merged.reports[existingIdx].discoveryProgress = sp
                         }
                     } else if let clearedMarker = clearedDiscoveryProgress[sessionReport.incident],
@@ -546,6 +552,8 @@ struct FeedbackFollowUpState: Codable {
         relinkedIssues: [UUID: Int] = [:],
         loadedPrimariesFromDisk: [UUID: Int] = [:],
         loadedConflictsFromDisk: [UUID: Int] = [:],
+        loadedCommentCursorsFromDisk: [UUID: FeedbackCommentCursor] = [:],
+        loadedDiscoveryProgressFromDisk: [UUID: FeedbackDiscoveryProgress] = [:],
         conflictResolutions: [UUID: FeedbackConflictResolution] = [:],
         clearedUnlinkedConflicts: [UUID: Int] = [:],
         clearedCommentCursors: [UUID: FeedbackClearedCursorMarker] = [:],
@@ -589,6 +597,8 @@ struct FeedbackFollowUpState: Codable {
             relinkedIssues: relinkedIssues,
             loadedPrimariesFromDisk: loadedPrimariesFromDisk,
             loadedConflictsFromDisk: loadedConflictsFromDisk,
+            loadedCommentCursorsFromDisk: loadedCommentCursorsFromDisk,
+            loadedDiscoveryProgressFromDisk: loadedDiscoveryProgressFromDisk,
             clearedUnlinkedConflicts: clearedUnlinkedConflicts,
             clearedCommentCursors: clearedCommentCursors,
             clearedDiscoveryProgress: clearedDiscoveryProgress,

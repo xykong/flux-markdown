@@ -615,6 +615,10 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
             completion(.unconfirmedTimeout)
         }
         registry.handle(["action": "report", "kind": "mermaid", "generation": gen, "id": "1", "reason": "operationFailed"])
+        let d1 = Date().addingTimeInterval(2.0)
+        while seenOpIDs.count < 1 && Date() < d1 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         let unconfirmedNotice = hostView.subviews.compactMap { $0 as? IncidentNotice }.last
         XCTAssertNotNil(unconfirmedNotice)
         let unconfirmedText = unconfirmedNotice?.allTextFieldStringsForTesting.joined(separator: "\n") ?? ""
@@ -625,6 +629,10 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
 
         // Retrying the same draft reuses the preserved operationID
         registry.handle(["action": "report", "kind": "mermaid", "generation": gen, "id": "1", "reason": "operationFailed"])
+        let d2 = Date().addingTimeInterval(2.0)
+        while seenOpIDs.count < 2 && Date() < d2 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         XCTAssertEqual(seenOpIDs.count, 2)
         XCTAssertEqual(seenOpIDs[0], seenOpIDs[1], "Timeout retry must reuse preserved operationID")
 
@@ -661,6 +669,10 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
             pendingCompletion = completion
         }
         registry.handle(["action": "report", "kind": "typst", "generation": gen1, "id": "1", "reason": "operationFailed"])
+        let d3 = Date().addingTimeInterval(2.0)
+        while pendingCompletion == nil && Date() < d3 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         XCTAssertNotNil(pendingCompletion)
 
         let staged = registry.stageDocument()
@@ -676,6 +688,10 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
         _ = registry.receive(["action": "record", "kind": "typst", "generation": gen2, "id": "2", "reason": "operationFailed"])
         pendingCompletion = nil
         registry.handle(["action": "report", "kind": "typst", "generation": gen2, "id": "2", "reason": "operationFailed"])
+        let d4 = Date().addingTimeInterval(2.0)
+        while pendingCompletion == nil && Date() < d4 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         XCTAssertNotNil(pendingCompletion)
 
         _ = registry.beginDocument()
@@ -848,6 +864,10 @@ final class Round15SharedAndQuickLookTests: XCTestCase {
                     completion(.confirmed)
                 }
                 ErrorFeedback.report(draft, review: false)
+                let dReport = Date().addingTimeInterval(2.0)
+                while observedReportTransport == nil && Date() < dReport {
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+                }
                 XCTAssertEqual(observedReportTransport, .directGitHub, "Locale \(locale) Report must use directGitHub transport")
 
                 var observedReviewTransport: ErrorFeedback.QuickLookFeedbackTransport?

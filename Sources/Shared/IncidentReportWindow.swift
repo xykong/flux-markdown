@@ -93,6 +93,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var browserLaunchUnconfirmed = false
     /// Retains honest host-handoff outcome (failed vs unconfirmed timeout) for Quick Look host actions (Q20-08).
     private var hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure?
+    /// Tracks local Quick Look payload-size validation failure independently from `hostHandoffFailure`
+    /// so shortening notes restores "Continue in FluxMarkdown" without losing the pending action (Q26-10).
+    private var quickLookPayloadSizeValidationAction: ErrorFeedback.QuickLookFeedbackTransport?
     private let hostHandoffRetryButton = NSButton(title: ErrorFeedback.text("Continue in FluxMarkdown"), target: nil, action: nil)
     private var saveReportButton: NSButton?
     private let manualCopyText = NSTextView()
@@ -1336,6 +1339,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             revealFile.isEnabled = false
         }
         // Preserve browser-launch failure fallback actions across note edits until browser retry succeeds (H7-16).
+        // Revalidate any active Quick Look payload-size error as the user shortens notes so pending
+        // "Continue in FluxMarkdown" recovery restores automatically once the payload fits (Q26-10).
+        revalidateQuickLookPayloadSizeErrorIfNeeded()
         syncManualCopyFallbackIfVisible()
         updateStatus(failed: nil)
         // Recompute submission availability and rebuild local ZIP after invalidating review during
@@ -1492,10 +1498,31 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         manualCopyText.string = draft.finalReportText
     }
 
-    private func showQuickLookPayloadSizeError() {
-        browserLaunchFailed = false
-        browserLaunchUnconfirmed = false
-        hostHandoffFailure = nil
+    private func revalidateQuickLookPayloadSizeErrorIfNeeded() {
+        guard let pendingValidation = quickLookPayloadSizeValidationAction else { return }
+        draft.notes = notes.string
+        let stillOverLimit: Bool
+        switch pendingValidation {
+        case .hostMaterials:
+            stillOverLimit = ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: false, materialReview: true)
+        case .directGitHub:
+            stillOverLimit = ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: false, materialReview: false)
+        default:
+            stillOverLimit = ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: true, materialReview: false)
+        }
+        if !stillOverLimit {
+            quickLookPayloadSizeValidationAction = nil
+        }
+    }
+
+    private func showQuickLookPayloadSizeError(for transport: ErrorFeedback.QuickLookFeedbackTransport) {
+        // Keep `hostHandoffFailure` intact across local input validation so shortening notes
+        // restores "Continue in FluxMarkdown" without restarting the materials flow (Q26-10).
+        if transport == .directGitHub {
+            browserLaunchFailed = false
+            browserLaunchUnconfirmed = false
+        }
+        quickLookPayloadSizeValidationAction = transport
         hostHandoffRetryButton.isHidden = true
         let wasHidden = failureActions.isHidden
         failureActions.isHidden = false
@@ -1508,18 +1535,20 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     func clearHostHandoffFailure() {
-        guard hostHandoffFailure != nil else { return }
+        guard hostHandoffFailure != nil || quickLookPayloadSizeValidationAction != nil else { return }
         hostHandoffFailure = nil
+        quickLookPayloadSizeValidationAction = nil
         updateStatus(failed: nil)
     }
 
     @objc private func retryHostHandoffAction() {
         guard let failure = hostHandoffFailure else { return }
         draft.notes = notes.string
-        if isQuickLookFallback && failure.action == .hostMaterials && ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: true) {
-            showQuickLookPayloadSizeError()
+        if isQuickLookFallback && failure.action == .hostMaterials && ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: false, materialReview: true) {
+            showQuickLookPayloadSizeError(for: .hostMaterials)
             return
         }
+        quickLookPayloadSizeValidationAction = nil
         ErrorFeedback.retryHostHandoff(draft, action: failure.action)
     }
 
@@ -1541,6 +1570,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if let failed {
             browserLaunchFailed = failed
             browserLaunchUnconfirmed = failed && unconfirmed
+            quickLookPayloadSizeValidationAction = nil
             if failed {
                 hostHandoffFailure = nil
                 statusErrorRevision &+= 1
@@ -1552,17 +1582,22 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             hostHandoffFailure = newHostFailure
             browserLaunchFailed = false
             browserLaunchUnconfirmed = false
+            quickLookPayloadSizeValidationAction = nil
             statusErrorRevision &+= 1
         }
         let isFailed = browserLaunchFailed
         let isUnconfirmed = browserLaunchFailed && browserLaunchUnconfirmed
         let activeHostFailure = hostHandoffFailure
+        let hasSizeValidationError = quickLookPayloadSizeValidationAction != nil
         let truncated = isPrefilledFeedbackURLTruncated()
         // Keep Copy Report (and Save Report in host mode) reachable whenever browser launch failed,
-        // host handoff failed/unconfirmed, OR prefill truncates (H6-21, H7-16, Q20-08, Q25-07).
+        // host handoff failed/unconfirmed, local payload validation failed, OR prefill truncates (H6-21, H7-16, Q20-08, Q25-07, Q26-10).
         let wasHidden = failureActions.isHidden
-        failureActions.isHidden = !(isFailed || activeHostFailure != nil || truncated || trackingPending)
-        if let activeHostFailure {
+        failureActions.isHidden = !(isFailed || activeHostFailure != nil || hasSizeValidationError || truncated || trackingPending)
+        if hasSizeValidationError {
+            hostHandoffRetryButton.isHidden = true
+            status.stringValue = ErrorFeedback.text("The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.")
+        } else if let activeHostFailure {
             hostHandoffRetryButton.title = ErrorFeedback.text(
                 activeHostFailure.action == .hostMaterials ? "Continue in FluxMarkdown" : "Open My Feedback"
             )
@@ -1636,6 +1671,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // while keeping `preparedAttachmentJobKey` intact so the prior upload stays deletable (Q20-01).
         draft.clearUploadedReceipt()
         syncDiagnosticsIndicator()
+        revalidateQuickLookPayloadSizeErrorIfNeeded()
         syncManualCopyFallbackIfVisible()
         updateStatus(failed: nil)
         prepareAttachment()
@@ -2938,10 +2974,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if isQuickLookFallback || !draft.includeDocument {
             draft.includeDocument = false
             draft.clearUploadedReceipt()
-            if isQuickLookFallback && ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: false) {
-                showQuickLookPayloadSizeError()
+            if isQuickLookFallback && ErrorFeedback.quickLookFeedbackRequestExceedsLimit(draft, review: false, materialReview: false) {
+                showQuickLookPayloadSizeError(for: .directGitHub)
                 return
             }
+            quickLookPayloadSizeValidationAction = nil
             openFeedback(draft)
             return
         }

@@ -61,7 +61,11 @@ enum SearchLaunchClient {
     }
 
     static func openGitHubRepository(completion: @escaping (Bool) -> Void) {
-        perform { $0.openGitHubRepository(reply: $1) } completion: { completion($0) }
+        openGitHubRepositoryWithOutcome { completion($0 == .confirmed) }
+    }
+
+    static func openGitHubRepositoryWithOutcome(completion: @escaping (SearchLaunchOutcome) -> Void) {
+        performWithOutcome { $0.openGitHubRepository(reply: $1) } completion: { completion($0) }
     }
 
     private static func perform(_ action: (SearchLaunchServing, @escaping (Bool) -> Void) -> Void,

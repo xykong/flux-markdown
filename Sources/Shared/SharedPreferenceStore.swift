@@ -55,6 +55,15 @@ public class SharedPreferenceStore {
     /// Cap preference plist input so a huge or malformed plist cannot exhaust memory or CPU (Q22-15).
     static let maxPreferenceFileBytes = 2 * 1024 * 1024
 
+    /// Distinguishes an explicitly stored Boolean, a confirmed missing key (loaded plist or
+    /// confirmed-absent file), and an unreadable/uninitialized store state so cold Quick Look
+    /// startup never mistakes a transient read error for an explicit opt-in (Q26-09).
+    public enum VerifiedBoolPreference: Equatable {
+        case explicit(Bool)
+        case verifiedMissing
+        case unavailable
+    }
+
     private enum DiskReadOutcome {
         case loaded([String: Any])
         case absent
@@ -71,6 +80,9 @@ public class SharedPreferenceStore {
 
     private let logger = OSLog(subsystem: "com.markdownquicklook.app", category: "SharedPreferenceStore")
     private var cache: [String: Any]
+    /// Monotonic revision incremented on every cache update so consumers can distinguish a late
+    /// disk read that settled after a refresh timeout from an older snapshot (Q26-01).
+    private var cacheRevision: UInt64 = 1
     private var dirtyValues: [String: Any] = [:]
     private var dirtyRemovals: Set<String> = []
     private var dirtyKeyRevisions: [String: UInt64] = [:]
@@ -91,7 +103,7 @@ public class SharedPreferenceStore {
     private let refreshIOQueue = DispatchQueue(label: "com.xykong.Markdown.SharedPreferenceStore.Refresh", qos: .utility, attributes: .concurrent)
     private var asyncRefreshInFlight = false
     private var asyncRefreshPending = false
-    private var asyncRefreshWaiters: [(Bool, [String: Any]) -> Void] = []
+    private var asyncRefreshWaiters: [(Bool, [String: Any], UInt64, Bool) -> Void] = []
 
     /// Retained for source compatibility; both host and extension now use fast
     /// stat-fingerprint (inode + nanosecond mtime/ctime + size) invalidation.
@@ -505,6 +517,7 @@ public class SharedPreferenceStore {
                     for key in dirtyRemovals { refreshed.removeValue(forKey: key) }
                     for (key, value) in dirtyValues { refreshed[key] = value }
                     cache = refreshed
+                    cacheRevision &+= 1
                     if let fp { snapshotState = .valid(fp) }
                 }
                 return []
@@ -543,6 +556,7 @@ public class SharedPreferenceStore {
                     for key in dirtyRemovals { updatedCache.removeValue(forKey: key) }
                     for (key, value) in dirtyValues { updatedCache[key] = value }
                     cache = updatedCache
+                    cacheRevision &+= 1
                     snapshotState = newFingerprint.map { .valid($0) } ?? .uninitialized
                 }
                 return applied
@@ -562,27 +576,126 @@ public class SharedPreferenceStore {
         queue.sync { cache }
     }
 
+    /// Returns the validated in-memory snapshot alongside its monotonic revision with ZERO filesystem I/O (Q26-01).
+    public func cachedSnapshotWithRevision() -> (snapshot: [String: Any], revision: UInt64) {
+        queue.sync { (cache, cacheRevision) }
+    }
+
+    private func verifiedBoolLocked(forKey key: String) -> VerifiedBoolPreference {
+        if dirtyRemovals.contains(key) {
+            return .verifiedMissing
+        }
+        if let dirtyVal = dirtyValues[key] {
+            if let num = dirtyVal as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                return .explicit(num.boolValue)
+            }
+            if let b = dirtyVal as? Bool {
+                return .explicit(b)
+            }
+            return .verifiedMissing
+        }
+        switch snapshotState {
+        case .valid:
+            if let raw = cache[key] {
+                if let num = raw as? NSNumber, CFGetTypeID(num) == CFBooleanGetTypeID() {
+                    return .explicit(num.boolValue)
+                }
+                if let b = raw as? Bool {
+                    return .explicit(b)
+                }
+            }
+            return .verifiedMissing
+        case .absent:
+            return .verifiedMissing
+        case .uninitialized, .invalidOnDisk:
+            return .unavailable
+        }
+    }
+
+    /// Purely in-memory verified Boolean lookup with ZERO disk I/O (Q26-06, Q26-09).
+    public func cachedVerifiedBool(forKey key: String) -> VerifiedBoolPreference {
+        queue.sync { verifiedBoolLocked(forKey: key) }
+    }
+
+    /// Synchronously reloads if needed and distinguishes an explicit Boolean, a confirmed missing
+    /// key, and an unreadable/uninitialized store state (Q26-09).
+    public func verifiedBool(forKey key: String) -> VerifiedBoolPreference {
+        queue.sync {
+            reloadIfNeeded()
+            return verifiedBoolLocked(forKey: key)
+        }
+    }
+
+    /// Resolves a Boolean preference off the main thread under a bounded deadline without blocking
+    /// the main queue, returning `.unavailable` when the refresh times out or the plist cannot be
+    /// verified so an explicit opt-out is preserved across slow or failed reads (Q26-06, Q26-09).
+    public func resolveVerifiedBoolAsync(
+        forKey key: String,
+        timeout: TimeInterval = 1.0,
+        completion: @escaping (VerifiedBoolPreference) -> Void
+    ) {
+        // If this process has an explicit dirty override for `key`, honor it immediately without
+        // blocking on disk I/O.
+        let immediateDirty: VerifiedBoolPreference? = queue.sync {
+            if dirtyRemovals.contains(key) || dirtyValues[key] != nil {
+                return verifiedBoolLocked(forKey: key)
+            }
+            return nil
+        }
+        if let immediateDirty {
+            if Thread.isMainThread {
+                completion(immediateDirty)
+            } else {
+                DispatchQueue.main.async { completion(immediateDirty) }
+            }
+            return
+        }
+        refreshAsyncWithRevision(timeout: timeout) { [weak self] _, _, _, timedOut in
+            guard let self else {
+                completion(.unavailable)
+                return
+            }
+            if timedOut {
+                completion(.unavailable)
+            } else {
+                completion(self.cachedVerifiedBool(forKey: key))
+            }
+        }
+    }
+
     /// Performs a bounded off-main disk refresh without blocking `cachedSnapshot()`, coalescing
     /// concurrent refresh requests and settling callers within `timeout` seconds (Q22-15).
     public func refreshAsync(
         timeout: TimeInterval = 2.0,
         completion: ((_ changed: Bool, _ snapshot: [String: Any]) -> Void)? = nil
     ) {
+        refreshAsyncWithRevision(timeout: timeout) { changed, snapshot, _, _ in
+            completion?(changed, snapshot)
+        }
+    }
+
+    /// Bounded off-main disk refresh that also reports the monotonic cache revision and whether
+    /// settlement occurred via timeout so late disk updates never trigger render loops (Q26-01, Q26-06).
+    public func refreshAsyncWithRevision(
+        timeout: TimeInterval = 2.0,
+        completion: ((_ changed: Bool, _ snapshot: [String: Any], _ revision: UInt64, _ timedOut: Bool) -> Void)? = nil
+    ) {
         let shouldStart: Bool = queue.sync {
             if let completion {
                 var settled = false
                 let lock = NSLock()
-                let deliverOnce: (Bool, [String: Any]) -> Void = { changed, snap in
+                let deliverOnce: (Bool, [String: Any], UInt64, Bool) -> Void = { changed, snap, rev, timedOut in
                     lock.lock()
                     guard !settled else { lock.unlock(); return }
                     settled = true
                     lock.unlock()
-                    DispatchQueue.main.async { completion(changed, snap) }
+                    DispatchQueue.main.async { completion(changed, snap, rev, timedOut) }
                 }
                 asyncRefreshWaiters.append(deliverOnce)
                 let snapFallback = cache
+                let revFallback = cacheRevision
                 DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeout)) {
-                    deliverOnce(false, snapFallback)
+                    deliverOnce(false, snapFallback, revFallback, true)
                 }
             }
             if asyncRefreshInFlight {
@@ -655,7 +768,12 @@ public class SharedPreferenceStore {
         for (key, value) in dirtyValues {
             loaded[key] = value
         }
+        let prevComparable = cache.mapValues { String(describing: $0) }
+        let nextComparable = loaded.mapValues { String(describing: $0) }
         cache = loaded
+        if prevComparable != nextComparable {
+            cacheRevision &+= 1
+        }
     }
 
     private func shouldSkipForTransientBackoffLocked(currentFingerprint: FileFingerprint?) -> Bool {
@@ -702,14 +820,13 @@ public class SharedPreferenceStore {
                 ? Self.loadValidatedSnapshot(from: url, diskReader: reader, afterReadHook: hook)
                 : nil
 
-            let (changed, updatedSnap, waiters, runAgain): (Bool, [String: Any], [(Bool, [String: Any]) -> Void], Bool) = self.queue.sync {
+            let (changed, updatedSnap, updatedRev, waiters, runAgain): (Bool, [String: Any], UInt64, [(Bool, [String: Any], UInt64, Bool) -> Void], Bool) = self.queue.sync {
                 var didChange = false
                 if let outcome = loadedOutcome {
                     self._diskReloadCountForTesting += 1
-                    let prevComparable = self.cache.mapValues { String(describing: $0) }
+                    let prevRev = self.cacheRevision
                     self.applyLoadedOutcomeLocked(outcome, preCapturedFingerprint: currentFP)
-                    let nextComparable = self.cache.mapValues { String(describing: $0) }
-                    didChange = (prevComparable != nextComparable)
+                    didChange = (self.cacheRevision != prevRev)
                 }
                 let callbacks = self.asyncRefreshWaiters
                 self.asyncRefreshWaiters.removeAll()
@@ -718,10 +835,10 @@ public class SharedPreferenceStore {
                 if !pending {
                     self.asyncRefreshInFlight = false
                 }
-                return (didChange, self.cache, callbacks, pending)
+                return (didChange, self.cache, self.cacheRevision, callbacks, pending)
             }
             for cb in waiters {
-                cb(changed, updatedSnap)
+                cb(changed, updatedSnap, updatedRev, false)
             }
             if runAgain {
                 self.runNextAsyncRefresh()
@@ -785,6 +902,7 @@ public class SharedPreferenceStore {
 
     private func setDirtyLocked(_ value: Any, forKey key: String) {
         cache[key] = value
+        cacheRevision &+= 1
         dirtyValues[key] = value
         dirtyRemovals.remove(key)
         nextDirtyRevision &+= 1
@@ -793,6 +911,7 @@ public class SharedPreferenceStore {
 
     private func removeDirtyLocked(forKey key: String) {
         _ = cache.removeValue(forKey: key)
+        cacheRevision &+= 1
         dirtyValues.removeValue(forKey: key)
         dirtyRemovals.insert(key)
         nextDirtyRevision &+= 1
@@ -974,6 +1093,7 @@ public class SharedPreferenceStore {
                     for key in dirtyRemovals { updatedCache.removeValue(forKey: key) }
                     for (key, value) in dirtyValues { updatedCache[key] = value }
                     cache = updatedCache
+                    cacheRevision &+= 1
                     snapshotState = newFingerprint.map { .valid($0) } ?? .uninitialized
                 }
             } else {

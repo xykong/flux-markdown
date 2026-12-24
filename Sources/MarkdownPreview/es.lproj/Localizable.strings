@@ -14,6 +14,8 @@
 "Zoom reset" = "Zoom restablecido";
 
 "Could not open GitHub" = "No se pudo abrir GitHub";
+"Opening GitHub was not confirmed" = "No se confirmó la apertura de GitHub";
+"GitHub did not confirm opening in time. If the page does not appear, copy the link to open it manually." = "GitHub no confirmó su apertura a tiempo. Si la página no aparece, copia el enlace para abrirlo manualmente.";
 "QuickLook preview does not support link navigation" = "La vista previa de QuickLook no admite navegación de enlaces";
 "Use Open in FluxMarkdown above to open this document and follow links." = "Usa «Abrir en FluxMarkdown» arriba para abrir este documento y seguir los enlaces.";
 "Showing the first %1$@ of %2$@; the rest is not shown. Click Follow Changes to see the end." = "Mostrando los primeros %1$@ de %2$@; el resto no se muestra. Haz clic en «Seguir cambios» para ver el final.";

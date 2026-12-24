@@ -1335,37 +1335,59 @@ enum PreviewLimitNotice {
 
 /// Chooses where a window that must start at or after `cut` begins: a line outside a
 /// top-level fence that follows a blank line AND has visible content after it; otherwise the
-/// first line outside a fence after the cut; otherwise the first line after the cut (Q25-01).
+/// first line outside a fence after the cut that has visible content after it; otherwise the
+/// first line after the cut that has visible content after it (Q25-01, Q26-02).
 struct WindowStartFinder {
     let cut: UInt64
     let size: UInt64
     private(set) var safe: (byte: UInt64, line: Int)?
     private var pendingSafe: (byte: UInt64, line: Int)?
     private(set) var outsideFence: (byte: UInt64, line: Int)?
+    private var pendingOutsideFence: (byte: UInt64, line: Int)?
     private(set) var afterCut: (byte: UInt64, line: Int)?
+    private var pendingAfterCut: (byte: UInt64, line: Int)?
     private(set) var linesBeforeCut = 0
 
     var start: (byte: UInt64, line: Int)? { safe ?? outsideFence ?? afterCut }
 
     /// Use as `MarkdownLineScanner.feed`'s callback; returns true once a safe line with visible content is found.
     mutating func lineEnded(next: UInt64, wasBlank: Bool, lines: Int, inFence: Bool) -> Bool {
-        if let pending = pendingSafe, !wasBlank {
-            safe = pending
-            pendingSafe = nil
-            return true
+        if !wasBlank {
+            if afterCut == nil, let pending = pendingAfterCut {
+                afterCut = pending
+                pendingAfterCut = nil
+            }
+            if outsideFence == nil, let pending = pendingOutsideFence {
+                outsideFence = pending
+                pendingOutsideFence = nil
+            }
+            if let pending = pendingSafe {
+                safe = pending
+                pendingSafe = nil
+                return true
+            }
         }
         if next <= cut { linesBeforeCut = lines }
         guard next >= cut, next < size else { return false }
-        if afterCut == nil { afterCut = (next, lines) }
+        if afterCut == nil && pendingAfterCut == nil { pendingAfterCut = (next, lines) }
         guard !inFence else { return false }
-        if outsideFence == nil { outsideFence = (next, lines) }
+        if outsideFence == nil && pendingOutsideFence == nil { pendingOutsideFence = (next, lines) }
         if wasBlank { pendingSafe = (next, lines) }
         return false
     }
 
-    /// Promotes a trailing blank-line boundary at EOF only when visible non-whitespace bytes follow it (Q25-01).
+    /// Promotes trailing line-boundary candidates at EOF only when visible non-whitespace bytes follow them (Q25-01, Q26-02).
     mutating func finalizeEOF(hasTrailingVisibleBytes: Bool) {
-        if safe == nil, let pending = pendingSafe, hasTrailingVisibleBytes {
+        guard hasTrailingVisibleBytes else { return }
+        if afterCut == nil, let pending = pendingAfterCut {
+            afterCut = pending
+            pendingAfterCut = nil
+        }
+        if outsideFence == nil, let pending = pendingOutsideFence {
+            outsideFence = pending
+            pendingOutsideFence = nil
+        }
+        if safe == nil, let pending = pendingSafe {
             safe = pending
             pendingSafe = nil
         }
@@ -2105,7 +2127,7 @@ enum PreviewFileReader {
         var scanPrefixHasher = CC_SHA256_CTX()
         CC_SHA256_Init(&scanPrefixHasher)
         var scanPrefixHashedEnd: UInt64 = scanDigestStart
-        var scanPrefixComplete = (cut > scanDigestStart)
+        let scanPrefixComplete = (cut > scanDigestStart)
 
         while cut > 0, finder.safe == nil, scanned < size {
             if shouldCancel?() == true { throw CocoaError(.userCancelled) }

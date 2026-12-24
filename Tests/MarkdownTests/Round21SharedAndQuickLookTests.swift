@@ -544,6 +544,10 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
         win.notesTextForTesting = "User edited notes"
         nextOutcome = .unconfirmedTimeout
         win.clickSubmitForTesting()
+        let d1 = Date().addingTimeInterval(2.0)
+        while capturedDirectOpIDs.count < 1 && Date() < d1 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         XCTAssertTrue(win.hostHandoffRetryButtonForTesting.isHidden, "Direct submission failure must replace stale My Feedback retry button")
         XCTAssertEqual(
             win.statusTextForTesting,
@@ -555,6 +559,10 @@ final class Round21SharedAndQuickLookTests: XCTestCase {
         // Retry while unconfirmed -> reuses exact operationID; on definite failure shows failed message.
         nextOutcome = .failed
         win.clickSubmitForTesting()
+        let d2 = Date().addingTimeInterval(2.0)
+        while capturedDirectOpIDs.count < 2 && Date() < d2 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
         XCTAssertEqual(capturedDirectOpIDs.count, 2)
         XCTAssertNotNil(capturedDirectOpIDs[0])
         XCTAssertEqual(capturedDirectOpIDs[0], capturedDirectOpIDs[1], "Retry after unconfirmed timeout must reuse operationID")

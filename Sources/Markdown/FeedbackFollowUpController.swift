@@ -586,6 +586,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     /// Conflicting Issue numbers loaded from disk so stale sessions never resurrect conflicts
     /// resolved externally by another window or process (Q11-13).
     private var loadedConflictsFromDisk: [UUID: Int] = [:]
+    /// Per-report comment & discovery pagination cursors loaded from disk so unrelated edits in
+    /// another session never resurrect cursors cleared when a scan finished on disk (Q26-18).
+    private var loadedCommentCursorsFromDisk: [UUID: FeedbackCommentCursor] = [:]
+    private var loadedDiscoveryProgressFromDisk: [UUID: FeedbackDiscoveryProgress] = [:]
     /// Authoritative durable `(incident -> issueNumber)` mapping confirmed from disk loads/commits (H10-30).
     private var persistedLinkedIssueByIncident: [UUID: Int] = [:]
     /// Authoritative durable `(issueNumber -> Set<replyID>)` mapping confirmed from disk loads/commits (H10-37).
@@ -771,6 +775,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         var conflicts: [UUID: Int] = [:]
         var linked: [UUID: Int] = [:]
         var replies: [Int: Set<Int64>] = [:]
+        var commentCursors: [UUID: FeedbackCommentCursor] = [:]
+        var discoveryProgress: [UUID: FeedbackDiscoveryProgress] = [:]
         for report in persisted.reports {
             if let conflict = report.conflictingIssue {
                 conflicts[report.incident] = conflict.number
@@ -779,10 +785,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 linked[report.incident] = issue.number
                 replies[issue.number, default: []].formUnion(report.replies.map(\.id))
             }
+            if let cursor = report.commentCursor {
+                commentCursors[report.incident] = cursor
+            }
+            if let discovery = report.discoveryProgress {
+                discoveryProgress[report.incident] = discovery
+            }
         }
         loadedConflictsFromDisk = conflicts
         persistedLinkedIssueByIncident = linked
         persistedReplyIDsByIssue = replies
+        loadedCommentCursorsFromDisk = commentCursors
+        loadedDiscoveryProgressFromDisk = discoveryProgress
     }
 
     private func setStatusKey(_ key: String, for operation: FollowUpOperationKey? = nil) {
@@ -1234,6 +1248,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             unlinkedIssues: self.pendingUnlinkedIssues,
                             loadedPrimariesFromDisk: self.persistedLinkedIssueByIncident,
                             loadedConflictsFromDisk: self.loadedConflictsFromDisk,
+                            loadedCommentCursorsFromDisk: self.loadedCommentCursorsFromDisk,
+                            loadedDiscoveryProgressFromDisk: self.loadedDiscoveryProgressFromDisk,
                             clearedUnlinkedConflicts: self.pendingClearedUnlinkedConflicts,
                             clearedCommentCursors: self.pendingClearedCommentCursors,
                             clearedDiscoveryProgress: self.pendingClearedDiscoveryProgress,
@@ -1871,6 +1887,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             unlinkedIssues: self.pendingUnlinkedIssues,
                             loadedPrimariesFromDisk: self.persistedLinkedIssueByIncident,
                             loadedConflictsFromDisk: self.loadedConflictsFromDisk,
+                            loadedCommentCursorsFromDisk: self.loadedCommentCursorsFromDisk,
+                            loadedDiscoveryProgressFromDisk: self.loadedDiscoveryProgressFromDisk,
                             clearedUnlinkedConflicts: self.pendingClearedUnlinkedConflicts,
                             clearedCommentCursors: self.pendingClearedCommentCursors,
                             clearedDiscoveryProgress: self.pendingClearedDiscoveryProgress,
@@ -1882,6 +1900,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.loadedConflictsFromDisk = [:]
                         self.persistedLinkedIssueByIncident = [:]
                         self.persistedReplyIDsByIssue = [:]
+                        self.loadedCommentCursorsFromDisk = [:]
+                        self.loadedDiscoveryProgressFromDisk = [:]
                     }
                     self.historyUnavailable = false
                     self.clearFailure(for: .historyLoad)
@@ -1908,6 +1928,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     unlinkedIssues: pendingUnlinkedIssues,
                     loadedPrimariesFromDisk: persistedLinkedIssueByIncident,
                     loadedConflictsFromDisk: loadedConflictsFromDisk,
+                    loadedCommentCursorsFromDisk: loadedCommentCursorsFromDisk,
+                    loadedDiscoveryProgressFromDisk: loadedDiscoveryProgressFromDisk,
                     clearedUnlinkedConflicts: pendingClearedUnlinkedConflicts,
                     clearedCommentCursors: pendingClearedCommentCursors,
                     clearedDiscoveryProgress: pendingClearedDiscoveryProgress,
@@ -1919,6 +1941,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 loadedConflictsFromDisk = [:]
                 persistedLinkedIssueByIncident = [:]
                 persistedReplyIDsByIssue = [:]
+                loadedCommentCursorsFromDisk = [:]
+                loadedDiscoveryProgressFromDisk = [:]
             }
             historyUnavailable = false
             NSApp?.dockTile.badgeLabel = unreadCount > 0 ? String(unreadCount) : nil
@@ -2075,6 +2099,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             unlinkedIssues: pendingUnlinkedIssues,
             loadedPrimariesFromDisk: persistedLinkedIssueByIncident,
             loadedConflictsFromDisk: loadedConflictsFromDisk,
+            loadedCommentCursorsFromDisk: loadedCommentCursorsFromDisk,
+            loadedDiscoveryProgressFromDisk: loadedDiscoveryProgressFromDisk,
             clearedUnlinkedConflicts: pendingClearedUnlinkedConflicts,
             clearedCommentCursors: pendingClearedCommentCursors,
             clearedDiscoveryProgress: pendingClearedDiscoveryProgress,
@@ -2098,6 +2124,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let loadedIDs = loadedFromDiskIncidents
         let loadedPrimaries = persistedLinkedIssueByIncident
         let loadedConflicts = loadedConflictsFromDisk
+        let loadedCommentCursors = loadedCommentCursorsFromDisk
+        let loadedDiscoveryProgress = loadedDiscoveryProgressFromDisk
         let untrackedIDs = pendingUntrackedIncidents
         let unlinkedMap = pendingUnlinkedIssues
         let resolutions = pendingConflictResolutions
@@ -2121,6 +2149,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         unlinkedIssues: unlinkedMap,
                         loadedPrimariesFromDisk: loadedPrimaries,
                         loadedConflictsFromDisk: loadedConflicts,
+                        loadedCommentCursorsFromDisk: loadedCommentCursors,
+                        loadedDiscoveryProgressFromDisk: loadedDiscoveryProgress,
                         conflictResolutions: resolutions,
                         clearedUnlinkedConflicts: clearedConflicts,
                         clearedCommentCursors: clearedComments,
@@ -2226,10 +2256,14 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         let loadedIDs = loadedFromDiskIncidents
         let loadedPrimaries = persistedLinkedIssueByIncident
         let loadedConflicts = loadedConflictsFromDisk
+        let loadedCommentCursors = loadedCommentCursorsFromDisk
+        let loadedDiscoveryProgress = loadedDiscoveryProgressFromDisk
         let untrackedIDs = pendingUntrackedIncidents
         let unlinkedMap = pendingUnlinkedIssues
         let resolutions = pendingConflictResolutions
         let clearedConflicts = pendingClearedUnlinkedConflicts
+        let clearedComments = pendingClearedCommentCursors
+        let clearedDiscovery = pendingClearedDiscoveryProgress
         let capturedRevision = persistRevision
         do {
             let merged = try persistenceQueue.sync {
@@ -2241,8 +2275,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         unlinkedIssues: unlinkedMap,
                         loadedPrimariesFromDisk: loadedPrimaries,
                         loadedConflictsFromDisk: loadedConflicts,
+                        loadedCommentCursorsFromDisk: loadedCommentCursors,
+                        loadedDiscoveryProgressFromDisk: loadedDiscoveryProgress,
                         conflictResolutions: resolutions,
                         clearedUnlinkedConflicts: clearedConflicts,
+                        clearedCommentCursors: clearedComments,
+                        clearedDiscoveryProgress: clearedDiscovery,
                         compact: false
                     )
                 }
@@ -2253,6 +2291,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             pendingUnlinkedIssues.removeAll()
             pendingConflictResolutions.removeAll()
             pendingClearedUnlinkedConflicts.removeAll()
+            pendingClearedCommentCursors.removeAll()
+            pendingClearedDiscoveryProgress.removeAll()
         } catch FeedbackStateError.conflictChanged(let conflictID, let latestDisk) {
             hasUnsavedSessionChanges = true
             pendingConflictResolutions.removeValue(forKey: conflictID)

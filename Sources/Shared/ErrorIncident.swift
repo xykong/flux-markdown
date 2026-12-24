@@ -167,7 +167,7 @@ struct ErrorIncident: Codable {
         "export-diagram", "export-image", "export-image-remote", "export-image-embedded", "export-timeout",
         "open-document", "open-download-page", "copy-download-link", "finder-copy-path",
         "reveal-finder", "selection-deferred", "preflight-size",
-        "external-editor", "report-copy", "report-browser"
+        "external-editor", "report-copy", "report-browser", "github-open"
     ]
 
     init(kind: FailureKind, source: IncidentSource, phase: IncidentPhase = .failed, scope: UUID? = nil,
@@ -1309,6 +1309,17 @@ final class DirectFeedbackIssueLauncher {
     private var autoRetryAttemptsByIncident: [UUID: Int] = [:]
     private var autoRetryTimer: DispatchWorkItem?
     private var autoRetryScheduled = false
+    /// Incidents currently reserved or executing on `registrationIOQueue` across fresh launches,
+    /// automatic retries, manual retries, and opportunistic drains so concurrent callers never
+    /// enqueue redundant writes for the same incident (Q26-13).
+    private var inFlightRegistrationIncidents: Set<UUID> = []
+    /// Waiters attached to an already-in-flight registration attempt for the same incident (Q26-13).
+    private var inFlightWaitersByIncident: [UUID: [(Bool) -> Void]] = [:]
+    /// Coalescing state for `retryPendingRegistrations` so repeated direct opens during slow
+    /// storage share a single bounded drain pass instead of piling up duplicate snapshots (Q26-13).
+    private var retryDrainInFlight = false
+    private var retryDrainNeeded = false
+    private var retryDrainNextWaiters: [(persistMarker: (PendingDirectFeedbackRegistration) -> Bool, completion: ((_ persistedCount: Int, _ remainingFailedCount: Int) -> Void)?)] = []
 
     init(
         coordinator: FeedbackHandoffBrokerCoordinator = .shared,
@@ -1375,38 +1386,94 @@ final class DirectFeedbackIssueLauncher {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    private func notifyIncidentWaiters(_ waiters: [(Bool) -> Void], persisted: Bool) {
+        for cb in waiters {
+            cb(persisted)
+        }
+    }
+
+    private func completeIncidentWriteLocked(
+        incidentID: UUID,
+        registration: PendingDirectFeedbackRegistration,
+        persisted: Bool,
+        persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool,
+        scheduleAutoRetryOnFailure: Bool
+    ) -> [(Bool) -> Void] {
+        inFlightRegistrationIncidents.remove(incidentID)
+        let waiters = inFlightWaitersByIncident.removeValue(forKey: incidentID) ?? []
+        if persisted {
+            failedRegistrations.removeValue(forKey: incidentID)
+            failedRegistrationOrder.removeAll { $0 == incidentID }
+            autoRetryAttemptsByIncident.removeValue(forKey: incidentID)
+            recordTrackingStateLocked(.persisted, for: incidentID)
+        } else {
+            recordFailedRegistrationLocked(registration)
+            if scheduleAutoRetryOnFailure {
+                scheduleAutoRetryLocked(persistMarker: persistMarker)
+            }
+        }
+        return waiters
+    }
+
     private func runAutoRetryPass(persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool) {
-        let eligible: [PendingDirectFeedbackRegistration] = {
+        let candidateIDs: [UUID] = {
             pendingLock.lock()
             defer { pendingLock.unlock() }
             autoRetryScheduled = false
             autoRetryTimer = nil
-            return failedRegistrationOrder.compactMap { id in
-                guard let reg = failedRegistrations[id],
-                      (autoRetryAttemptsByIncident[id] ?? 0) < maxAutoRetryAttempts else { return nil }
-                autoRetryAttemptsByIncident[id, default: 0] += 1
-                return reg
+            guard pendingRegistrationCount < maxPendingRegistrations else {
+                scheduleAutoRetryLocked(persistMarker: persistMarker)
+                return []
             }
+            let eligible = failedRegistrationOrder.filter { id in
+                guard failedRegistrations[id] != nil,
+                      trackingStates[id] != .persisted,
+                      !inFlightRegistrationIncidents.contains(id),
+                      (autoRetryAttemptsByIncident[id] ?? 0) < maxAutoRetryAttempts else { return false }
+                return true
+            }
+            guard !eligible.isEmpty else { return [] }
+            pendingRegistrationCount += 1
+            return eligible
         }()
-        guard !eligible.isEmpty else { return }
+        guard !candidateIDs.isEmpty else { return }
         registrationIOQueue.async { [weak self] in
             guard let self else { return }
-            for reg in eligible {
-                let ok = persistMarker(reg)
+            defer {
                 self.pendingLock.lock()
-                if ok {
-                    self.failedRegistrations.removeValue(forKey: reg.incidentID)
-                    self.failedRegistrationOrder.removeAll { $0 == reg.incidentID }
-                    self.autoRetryAttemptsByIncident.removeValue(forKey: reg.incidentID)
-                    self.recordTrackingStateLocked(.persisted, for: reg.incidentID)
-                } else if self.failedRegistrations[reg.incidentID] != nil {
-                    self.recordTrackingStateLocked(.failed, for: reg.incidentID)
-                }
+                self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                self.scheduleAutoRetryLocked(persistMarker: persistMarker)
                 self.pendingLock.unlock()
             }
-            self.pendingLock.lock()
-            self.scheduleAutoRetryLocked(persistMarker: persistMarker)
-            self.pendingLock.unlock()
+            for id in candidateIDs {
+                let regToWrite: PendingDirectFeedbackRegistration? = {
+                    self.pendingLock.lock()
+                    defer { self.pendingLock.unlock() }
+                    guard let reg = self.failedRegistrations[id],
+                          self.trackingStates[id] != .persisted,
+                          !self.inFlightRegistrationIncidents.contains(id),
+                          (self.autoRetryAttemptsByIncident[id] ?? 0) < self.maxAutoRetryAttempts else {
+                        return nil
+                    }
+                    self.autoRetryAttemptsByIncident[id, default: 0] += 1
+                    self.inFlightRegistrationIncidents.insert(id)
+                    return reg
+                }()
+                guard let reg = regToWrite else { continue }
+                let ok = persistMarker(reg)
+                let waiters: [(Bool) -> Void] = {
+                    self.pendingLock.lock()
+                    defer { self.pendingLock.unlock() }
+                    return self.completeIncidentWriteLocked(
+                        incidentID: id,
+                        registration: reg,
+                        persisted: ok,
+                        persistMarker: persistMarker,
+                        scheduleAutoRetryOnFailure: false
+                    )
+                }()
+                self.notifyIncidentWaiters(waiters, persisted: ok)
+            }
         }
     }
 
@@ -1416,15 +1483,6 @@ final class DirectFeedbackIssueLauncher {
         waitTimeout: TimeInterval,
         completion: @escaping (Bool) -> Void
     ) {
-        let reg: PendingDirectFeedbackRegistration? = {
-            pendingLock.lock()
-            defer { pendingLock.unlock() }
-            return failedRegistrations[incidentID]
-        }()
-        guard let reg else {
-            completion(trackingState(for: incidentID) == .persisted)
-            return
-        }
         let finishLock = NSLock()
         var finished = false
         let finishOnce: (Bool) -> Void = { persisted in
@@ -1434,63 +1492,201 @@ final class DirectFeedbackIssueLauncher {
             finishLock.unlock()
             completion(persisted)
         }
+        let action: (shouldEnqueue: Bool, immediateResult: Bool?, reg: PendingDirectFeedbackRegistration?) = {
+            pendingLock.lock()
+            defer { pendingLock.unlock() }
+            if trackingStates[incidentID] == .persisted {
+                return (false, true, nil)
+            }
+            if inFlightRegistrationIncidents.contains(incidentID) {
+                inFlightWaitersByIncident[incidentID, default: []].append(finishOnce)
+                return (false, nil, nil)
+            }
+            guard let reg = failedRegistrations[incidentID] else {
+                return (false, false, nil)
+            }
+            guard pendingRegistrationCount < maxPendingRegistrations else {
+                scheduleAutoRetryLocked(persistMarker: persistMarker)
+                return (false, false, nil)
+            }
+            pendingRegistrationCount += 1
+            inFlightRegistrationIncidents.insert(incidentID)
+            return (true, nil, reg)
+        }()
+        if let immediate = action.immediateResult {
+            finishOnce(immediate)
+            return
+        }
         let timeoutItem = DispatchWorkItem { finishOnce(false) }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + waitTimeout, execute: timeoutItem)
+        guard action.shouldEnqueue, let reg = action.reg else {
+            return
+        }
         registrationIOQueue.async { [weak self] in
+            guard let self else {
+                timeoutItem.cancel()
+                finishOnce(false)
+                return
+            }
+            // Revalidate on the serial queue right before writing so an already-persisted entry
+            // is never rewritten (Q26-13).
+            let stillNeeded: Bool = {
+                self.pendingLock.lock()
+                defer { self.pendingLock.unlock() }
+                if self.trackingStates[incidentID] == .persisted {
+                    self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                    self.inFlightRegistrationIncidents.remove(incidentID)
+                    return false
+                }
+                return true
+            }()
+            if !stillNeeded {
+                let waiters: [(Bool) -> Void] = {
+                    self.pendingLock.lock()
+                    defer { self.pendingLock.unlock() }
+                    return self.inFlightWaitersByIncident.removeValue(forKey: incidentID) ?? []
+                }()
+                timeoutItem.cancel()
+                finishOnce(true)
+                self.notifyIncidentWaiters(waiters, persisted: true)
+                return
+            }
             let ok = persistMarker(reg)
             timeoutItem.cancel()
-            if let self {
+            let waiters: [(Bool) -> Void] = {
                 self.pendingLock.lock()
-                if ok {
-                    self.failedRegistrations.removeValue(forKey: incidentID)
-                    self.failedRegistrationOrder.removeAll { $0 == incidentID }
-                    self.autoRetryAttemptsByIncident.removeValue(forKey: incidentID)
-                    self.recordTrackingStateLocked(.persisted, for: incidentID)
-                } else {
-                    self.recordFailedRegistrationLocked(reg)
-                    self.scheduleAutoRetryLocked(persistMarker: persistMarker)
-                }
-                self.pendingLock.unlock()
-            }
+                defer { self.pendingLock.unlock() }
+                self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                return self.completeIncidentWriteLocked(
+                    incidentID: incidentID,
+                    registration: reg,
+                    persisted: ok,
+                    persistMarker: persistMarker,
+                    scheduleAutoRetryOnFailure: true
+                )
+            }()
             finishOnce(ok)
+            self.notifyIncidentWaiters(waiters, persisted: ok)
         }
     }
 
     /// Idempotently retries any previously failed or queue-saturated tracking registrations on
-    /// `registrationIOQueue` WITHOUT opening GitHub again (Q22-38).
+    /// `registrationIOQueue` WITHOUT opening GitHub again, coalescing concurrent drain requests,
+    /// reserving each incident across retry paths, and counting queued work against the common
+    /// registration bound (Q22-38, Q26-13).
     func retryPendingRegistrations(
         persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool = { reg in
             (try? reg.persist()) != nil
         },
         completion: ((_ persistedCount: Int, _ remainingFailedCount: Int) -> Void)? = nil
     ) {
-        let snapshot: [PendingDirectFeedbackRegistration] = {
+        let decision: (startPass: Bool, immediateRemaining: Int?) = {
             pendingLock.lock()
             defer { pendingLock.unlock() }
-            return failedRegistrationOrder.compactMap { failedRegistrations[$0] }
+            guard !failedRegistrations.isEmpty else {
+                return (false, 0)
+            }
+            if retryDrainInFlight {
+                retryDrainNeeded = true
+                if retryDrainNextWaiters.count < maxPendingRegistrations {
+                    retryDrainNextWaiters.append((persistMarker: persistMarker, completion: completion))
+                } else if let completion {
+                    let remaining = failedRegistrations.count
+                    DispatchQueue.global(qos: .utility).async { completion(0, remaining) }
+                }
+                return (false, nil)
+            }
+            guard pendingRegistrationCount < maxPendingRegistrations else {
+                return (false, failedRegistrations.count)
+            }
+            retryDrainInFlight = true
+            retryDrainNeeded = false
+            pendingRegistrationCount += 1
+            return (true, nil)
         }()
-        guard !snapshot.isEmpty else {
-            completion?(0, 0)
+        if let immediateRemaining = decision.immediateRemaining {
+            completion?(0, immediateRemaining)
             return
         }
+        guard decision.startPass else { return }
+        executeCoalescedRetryDrainPass(persistMarker: persistMarker, completions: completion.map { [$0] } ?? [])
+    }
+
+    private func executeCoalescedRetryDrainPass(
+        persistMarker: @escaping (PendingDirectFeedbackRegistration) -> Bool,
+        completions: [(_ persistedCount: Int, _ remainingFailedCount: Int) -> Void]
+    ) {
         registrationIOQueue.async { [weak self] in
-            guard let self else { completion?(0, snapshot.count); return }
-            var persistedCount = 0
-            for reg in snapshot {
-                if persistMarker(reg) {
-                    persistedCount += 1
-                    self.pendingLock.lock()
-                    self.failedRegistrations.removeValue(forKey: reg.incidentID)
-                    self.failedRegistrationOrder.removeAll { $0 == reg.incidentID }
-                    self.autoRetryAttemptsByIncident.removeValue(forKey: reg.incidentID)
-                    self.recordTrackingStateLocked(.persisted, for: reg.incidentID)
-                    self.pendingLock.unlock()
-                }
+            guard let self else {
+                for cb in completions { cb(0, 0) }
+                return
             }
-            self.pendingLock.lock()
-            let remaining = self.failedRegistrations.count
-            self.pendingLock.unlock()
-            completion?(persistedCount, remaining)
+            let candidateIDs: [UUID] = {
+                self.pendingLock.lock()
+                defer { self.pendingLock.unlock() }
+                return self.failedRegistrationOrder
+            }()
+            var persistedCount = 0
+            for id in candidateIDs {
+                let regToWrite: PendingDirectFeedbackRegistration? = {
+                    self.pendingLock.lock()
+                    defer { self.pendingLock.unlock() }
+                    guard let reg = self.failedRegistrations[id],
+                          self.trackingStates[id] != .persisted,
+                          !self.inFlightRegistrationIncidents.contains(id) else {
+                        return nil
+                    }
+                    self.inFlightRegistrationIncidents.insert(id)
+                    return reg
+                }()
+                guard let reg = regToWrite else { continue }
+                let ok = persistMarker(reg)
+                if ok { persistedCount += 1 }
+                let waiters: [(Bool) -> Void] = {
+                    self.pendingLock.lock()
+                    defer { self.pendingLock.unlock() }
+                    return self.completeIncidentWriteLocked(
+                        incidentID: id,
+                        registration: reg,
+                        persisted: ok,
+                        persistMarker: persistMarker,
+                        scheduleAutoRetryOnFailure: false
+                    )
+                }()
+                self.notifyIncidentWaiters(waiters, persisted: ok)
+            }
+            let followUp: (
+                remaining: Int,
+                runNext: Bool,
+                nextPersist: ((PendingDirectFeedbackRegistration) -> Bool)?,
+                nextCompletions: [(_ persistedCount: Int, _ remainingFailedCount: Int) -> Void],
+                droppedCompletions: [(_ persistedCount: Int, _ remainingFailedCount: Int) -> Void]
+            ) = {
+                self.pendingLock.lock()
+                defer { self.pendingLock.unlock() }
+                self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                let remaining = self.failedRegistrations.count
+                let queued = self.retryDrainNextWaiters
+                self.retryDrainNextWaiters.removeAll()
+                let wantsAgain = self.retryDrainNeeded
+                self.retryDrainNeeded = false
+                if wantsAgain && remaining > 0 && self.pendingRegistrationCount < self.maxPendingRegistrations {
+                    self.pendingRegistrationCount += 1
+                    let nextPersist = queued.last?.persistMarker ?? persistMarker
+                    return (remaining, true, nextPersist, queued.compactMap(\.completion), [])
+                }
+                self.retryDrainInFlight = false
+                return (remaining, false, nil, [], queued.compactMap(\.completion))
+            }()
+            for cb in completions {
+                cb(persistedCount, followUp.remaining)
+            }
+            for cb in followUp.droppedCompletions {
+                cb(0, followUp.remaining)
+            }
+            if followUp.runNext, let nextPersist = followUp.nextPersist {
+                self.executeCoalescedRetryDrainPass(persistMarker: nextPersist, completions: followUp.nextCompletions)
+            }
         }
     }
 
@@ -1509,27 +1705,7 @@ final class DirectFeedbackIssueLauncher {
             return
         }
         let incidentID = registration.incidentID
-        if trackingState(for: incidentID) == .persisted {
-            reply(.confirmed)
-            return
-        }
         let waitTimeout = max(0.01, markerWaitTimeoutForTesting ?? defaultMarkerWaitTimeout)
-        let accepted: Bool = {
-            pendingLock.lock()
-            defer { pendingLock.unlock() }
-            guard pendingRegistrationCount < maxPendingRegistrations else {
-                recordFailedRegistrationLocked(registration)
-                scheduleAutoRetryLocked(persistMarker: persistMarker)
-                return false
-            }
-            pendingRegistrationCount += 1
-            recordTrackingStateLocked(.pending, for: incidentID)
-            return true
-        }()
-        guard accepted else {
-            reply(.confirmedTrackingPending)
-            return
-        }
         let finishLock = NSLock()
         var finished = false
         let finishOnce: (BrokerLaunchStatus) -> Void = { status in
@@ -1539,28 +1715,82 @@ final class DirectFeedbackIssueLauncher {
             finishLock.unlock()
             reply(status)
         }
+        let mode: (shouldEnqueue: Bool, immediateStatus: BrokerLaunchStatus?) = {
+            pendingLock.lock()
+            defer { pendingLock.unlock() }
+            if trackingStates[incidentID] == .persisted {
+                return (false, .confirmed)
+            }
+            if inFlightRegistrationIncidents.contains(incidentID) {
+                inFlightWaitersByIncident[incidentID, default: []].append { persisted in
+                    finishOnce(persisted ? .confirmed : .confirmedTrackingPending)
+                }
+                return (false, nil)
+            }
+            guard pendingRegistrationCount < maxPendingRegistrations else {
+                recordFailedRegistrationLocked(registration)
+                scheduleAutoRetryLocked(persistMarker: persistMarker)
+                return (false, .confirmedTrackingPending)
+            }
+            pendingRegistrationCount += 1
+            inFlightRegistrationIncidents.insert(incidentID)
+            recordTrackingStateLocked(.pending, for: incidentID)
+            return (true, nil)
+        }()
+        if let immediate = mode.immediateStatus {
+            finishOnce(immediate)
+            return
+        }
         let timeoutItem = DispatchWorkItem {
             finishOnce(.confirmedTrackingPending)
         }
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + waitTimeout, execute: timeoutItem)
+        guard mode.shouldEnqueue else {
+            return
+        }
         registrationIOQueue.async { [weak self] in
-            let persisted = persistMarker(registration)
-            if let self {
-                self.pendingLock.lock()
-                self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
-                if persisted {
-                    self.failedRegistrations.removeValue(forKey: incidentID)
-                    self.failedRegistrationOrder.removeAll { $0 == incidentID }
-                    self.autoRetryAttemptsByIncident.removeValue(forKey: incidentID)
-                    self.recordTrackingStateLocked(.persisted, for: incidentID)
-                } else {
-                    self.recordFailedRegistrationLocked(registration)
-                    self.scheduleAutoRetryLocked(persistMarker: persistMarker)
-                }
-                self.pendingLock.unlock()
+            guard let self else {
+                timeoutItem.cancel()
+                finishOnce(.confirmedTrackingPending)
+                return
             }
+            let alreadyPersisted: Bool = {
+                self.pendingLock.lock()
+                defer { self.pendingLock.unlock() }
+                if self.trackingStates[incidentID] == .persisted {
+                    self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                    self.inFlightRegistrationIncidents.remove(incidentID)
+                    return true
+                }
+                return false
+            }()
+            if alreadyPersisted {
+                let waiters: [(Bool) -> Void] = {
+                    self.pendingLock.lock()
+                    defer { self.pendingLock.unlock() }
+                    return self.inFlightWaitersByIncident.removeValue(forKey: incidentID) ?? []
+                }()
+                timeoutItem.cancel()
+                finishOnce(.confirmed)
+                self.notifyIncidentWaiters(waiters, persisted: true)
+                return
+            }
+            let persisted = persistMarker(registration)
+            let waiters: [(Bool) -> Void] = {
+                self.pendingLock.lock()
+                defer { self.pendingLock.unlock() }
+                self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                return self.completeIncidentWriteLocked(
+                    incidentID: incidentID,
+                    registration: registration,
+                    persisted: persisted,
+                    persistMarker: persistMarker,
+                    scheduleAutoRetryOnFailure: true
+                )
+            }()
             timeoutItem.cancel()
             finishOnce(persisted ? .confirmed : .confirmedTrackingPending)
+            self.notifyIncidentWaiters(waiters, persisted: persisted)
         }
     }
 
@@ -1662,19 +1892,35 @@ final class DirectFeedbackIssueLauncher {
                 // Persist tracking registration asynchronously on a bounded I/O queue with a
                 // short bounded wait before settling so prompt persistence failures surface as
                 // `.confirmedTrackingPending` while stalled disk locks still settle promptly (Q17-12, Q23-17).
-                let accepted: Bool = {
+                let accepted: (enqueue: Bool, alreadyPersisted: Bool, alreadyInFlight: Bool) = {
                     self.pendingLock.lock()
                     defer { self.pendingLock.unlock() }
+                    if self.trackingStates[incidentID] == .persisted {
+                        return (false, true, false)
+                    }
+                    if self.inFlightRegistrationIncidents.contains(incidentID) {
+                        return (false, false, true)
+                    }
                     guard self.pendingRegistrationCount < self.maxPendingRegistrations else {
                         self.recordFailedRegistrationLocked(registration)
                         self.scheduleAutoRetryLocked(persistMarker: persistMarker)
-                        return false
+                        return (false, false, false)
                     }
                     self.pendingRegistrationCount += 1
+                    self.inFlightRegistrationIncidents.insert(incidentID)
                     self.recordTrackingStateLocked(.pending, for: incidentID)
-                    return true
+                    return (true, false, false)
                 }()
-                guard accepted else {
+                if accepted.alreadyPersisted {
+                    onMarkerPersistenceFinished?(true)
+                    settle(true)
+                    return
+                }
+                if accepted.alreadyInFlight {
+                    settle(true)
+                    return
+                }
+                guard accepted.enqueue else {
                     onMarkerPersistenceFinished?(false)
                     settle(true)
                     return
@@ -1693,22 +1939,45 @@ final class DirectFeedbackIssueLauncher {
                 }
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + markerWaitTimeout, execute: waitTimeoutItem)
                 registrationIOQueue.async {
-                    let persisted = persistMarker(registration)
-                    self.pendingLock.lock()
-                    self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
-                    if persisted {
-                        self.failedRegistrations.removeValue(forKey: incidentID)
-                        self.failedRegistrationOrder.removeAll { $0 == incidentID }
-                        self.autoRetryAttemptsByIncident.removeValue(forKey: incidentID)
-                        self.recordTrackingStateLocked(.persisted, for: incidentID)
-                    } else {
-                        self.recordFailedRegistrationLocked(registration)
-                        self.scheduleAutoRetryLocked(persistMarker: persistMarker)
+                    let alreadyDone: Bool = {
+                        self.pendingLock.lock()
+                        defer { self.pendingLock.unlock() }
+                        if self.trackingStates[incidentID] == .persisted {
+                            self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                            self.inFlightRegistrationIncidents.remove(incidentID)
+                            return true
+                        }
+                        return false
+                    }()
+                    if alreadyDone {
+                        let waiters: [(Bool) -> Void] = {
+                            self.pendingLock.lock()
+                            defer { self.pendingLock.unlock() }
+                            return self.inFlightWaitersByIncident.removeValue(forKey: incidentID) ?? []
+                        }()
+                        waitTimeoutItem.cancel()
+                        settleOnce()
+                        onMarkerPersistenceFinished?(true)
+                        self.notifyIncidentWaiters(waiters, persisted: true)
+                        return
                     }
-                    self.pendingLock.unlock()
+                    let persisted = persistMarker(registration)
+                    let waiters: [(Bool) -> Void] = {
+                        self.pendingLock.lock()
+                        defer { self.pendingLock.unlock() }
+                        self.pendingRegistrationCount = max(0, self.pendingRegistrationCount - 1)
+                        return self.completeIncidentWriteLocked(
+                            incidentID: incidentID,
+                            registration: registration,
+                            persisted: persisted,
+                            persistMarker: persistMarker,
+                            scheduleAutoRetryOnFailure: true
+                        )
+                    }()
                     waitTimeoutItem.cancel()
                     settleOnce()
                     onMarkerPersistenceFinished?(persisted)
+                    self.notifyIncidentWaiters(waiters, persisted: persisted)
                 }
             }
         }
