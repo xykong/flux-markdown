@@ -3046,9 +3046,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     /// Test hooks for asynchronous DestinationPublicationQueue-ordered Save Report verification (Q12-02, Q14-11).
     var saveReportDestinationProviderForTesting: (() -> URL?)?
+    var replacementConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
     var saveReportFileWriterForTesting: ((String, URL) throws -> Void)?
     var detachedSaveFailurePresenterForTesting: ((IncidentDraft, String, URL, Error, @escaping () -> Void) -> Void)?
     var reportPublicationQueue: DestinationPublicationQueue = .shared
+
+    func setNotesForTesting(_ text: String) {
+        notes.string = text
+        draft.notes = text
+    }
 
     func saveReportForTesting() {
         saveReport()
@@ -3087,16 +3093,63 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let beforeHook = beforeSaveReportWriteHookForTesting
         let copyWriter = copyToPasteboard
         let destProvider = saveReportDestinationProviderForTesting
+        let replaceConfirmProvider = replacementConfirmationProviderForTesting
         let detachedPresenter = detachedSaveFailurePresenterForTesting
         let pubQueue = reportPublicationQueue
+        weak let hostWindow = self.window
         let ticket = pubQueue.reserveTicket(for: url)
-        pubQueue.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, done in
+        pubQueue.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self, weak hostWindow] isSuperseded, expectation, selfPubRev, done in
+            guard !isSuperseded() else {
+                done(.superseded, nil)
+                return
+            }
+            let resolvedExp: DestinationExpectation
+            switch pubQueue.resolveEffectiveExpectationOffMain(
+                targetURL: url,
+                expectation: expectation,
+                selfPublishedRevision: selfPubRev,
+                hostWindow: hostWindow,
+                confirmationProvider: replaceConfirmProvider
+            ) {
+            case .success(let exp):
+                resolvedExp = exp
+            case .failure(let resolveError):
+                if (resolveError as? CocoaError)?.code == .userCancelled {
+                    done(.cancelled, nil)
+                    return
+                }
+                done(.failed, nil)
+                DispatchQueue.main.async {
+                    let windowActiveForAttempt = self != nil
+                        && self?.isClosed == false
+                        && self?.draft.incident.id == expectedDraftID
+                        && self?.saveReportAttemptID == attemptID
+                    if windowActiveForAttempt, let self {
+                        self.statusErrorRevision &+= 1
+                        self.status.stringValue = ErrorFeedback.text("Could not save the report. You can copy it instead.")
+                        self.syncStatusBannerAppearance(for: self.status.stringValue)
+                    } else {
+                        IncidentNotice.presentDetachedSaveReportFailure(
+                            draft: snapshotDraft,
+                            reportText: reportText,
+                            destination: url,
+                            error: resolveError,
+                            copyWriter: copyWriter,
+                            destinationProvider: destProvider,
+                            fileWriter: customWriter,
+                            publicationQueue: pubQueue,
+                            detachedPresenterOverride: detachedPresenter
+                        )
+                    }
+                }
+                return
+            }
             guard !isSuperseded() else {
                 done(.superseded, nil)
                 return
             }
             let result = Result<BoundedFileReader.FileRevisionSnapshot?, Error> {
-                if expectation == .captureTimedOut {
+                if resolvedExp == .captureTimedOut {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                 }
                 if let customWriter {
@@ -3107,7 +3160,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 return try PrivateFileWriter.writeAtomicWithExpectation(
                     writtenBytes,
                     to: url,
-                    expectation: expectation,
+                    expectation: resolvedExp,
                     selfPublishedRevision: selfPubRev
                 )
             }

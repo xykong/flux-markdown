@@ -3559,9 +3559,9 @@ async function renderMarkdownImpl(
             if (!safe || !isCurrent()) return;
         }
         // Recheck Follow active session and pause state right before DOM replacement so stopping
-        // Follow or pausing by scrolling upward during async preparation never replaces the
-        // visible preview with an unwanted automatic tail update (Q24-03, W25-03, W25-13, Q27-03).
-        if (options.followAutomaticUpdate && (desiredQuickLookFollow === false || (followFile != null && !followFile.status().active))) {
+        // Follow (including during a forced Start/Resume tail) or pausing by scrolling upward
+        // during async preparation never replaces the visible preview with an unwanted tail (Q24-03, W25-03, W25-13, Q27-03, Q28-03).
+        if ((options.followAutomaticUpdate || options.followSessionRender) && (desiredQuickLookFollow === false || (followFile != null && !followFile.status().active))) {
             if (deferredEntry) {
                 deferredEntry.cancelled = true;
                 if (activePendingDeferredRender === deferredEntry) activePendingDeferredRender = null;
@@ -4096,9 +4096,9 @@ async function renderMarkdownImpl(
 }
 
 window.renderMarkdown = (text, options = {}) => {
-    // Reject automatic Follow tail renders immediately when Follow was already stopped or
-    // paused, preserving the displayed window without replacing DOM (Q24-03, Q27-03).
-    if (options.followAutomaticUpdate && (desiredQuickLookFollow === false || (followFile != null && !followFile.status().active))) {
+    // Reject Follow-owned tail renders (automatic or forced Start/Resume) immediately when Follow
+    // was already stopped, and pause-defer automatic updates, preserving the displayed window (Q24-03, Q27-03, Q28-03).
+    if ((options.followAutomaticUpdate || options.followSessionRender) && (desiredQuickLookFollow === false || (followFile != null && !followFile.status().active))) {
         return Promise.resolve({ followInactive: true });
     }
     if (options.followAutomaticUpdate && followFile?.status().paused) {

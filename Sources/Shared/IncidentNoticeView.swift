@@ -485,6 +485,7 @@ final class IncidentNotice: NSView {
         Self.fallback(in: parent, draft: draft, unconfirmed: unconfirmed)
     }
     static var saveReportDestinationProvider: (() -> URL?)?
+    static var replacementConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
     static var saveReportFileWriterForTesting: ((String, URL) throws -> Void)?
     static var beforeSaveReportWriteHookForTesting: ((URL) -> Void)?
     static var saveReportPublicationQueue: DestinationPublicationQueue = .shared
@@ -522,14 +523,49 @@ final class IncidentNotice: NSView {
             guard let retryDest = chosenURL else { return }
             let customWriter = fileWriter ?? saveReportFileWriterForTesting
             let beforeHook = beforeSaveReportWriteHookForTesting
+            let replaceConfirmProvider = replacementConfirmationProviderForTesting
             let ticket = publicationQueue.reserveTicket(for: retryDest)
             publicationQueue.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: retryDest) { isSuperseded, expectation, selfPubRev, done in
                 guard !isSuperseded() else {
                     done(.superseded, nil)
                     return
                 }
+                let resolvedExp: DestinationExpectation
+                switch publicationQueue.resolveEffectiveExpectationOffMain(
+                    targetURL: retryDest,
+                    expectation: expectation,
+                    selfPublishedRevision: selfPubRev,
+                    confirmationProvider: replaceConfirmProvider
+                ) {
+                case .success(let exp):
+                    resolvedExp = exp
+                case .failure(let resolveError):
+                    if (resolveError as? CocoaError)?.code == .userCancelled {
+                        done(.cancelled, nil)
+                        return
+                    }
+                    done(.failed, nil)
+                    DispatchQueue.main.async {
+                        presentDetachedSaveReportFailure(
+                            draft: draft,
+                            reportText: reportText,
+                            destination: retryDest,
+                            error: resolveError,
+                            copyWriter: copyWriter,
+                            destinationProvider: destinationProvider,
+                            fileWriter: fileWriter,
+                            publicationQueue: publicationQueue,
+                            detachedPresenterOverride: detachedPresenterOverride
+                        )
+                    }
+                    return
+                }
+                guard !isSuperseded() else {
+                    done(.superseded, nil)
+                    return
+                }
                 let result = Result<BoundedFileReader.FileRevisionSnapshot?, Error> {
-                    if expectation == .captureTimedOut {
+                    if resolvedExp == .captureTimedOut {
                         throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                     }
                     if let customWriter {
@@ -540,7 +576,7 @@ final class IncidentNotice: NSView {
                     return try PrivateFileWriter.writeAtomicWithExpectation(
                         Data(reportText.utf8),
                         to: retryDest,
-                        expectation: expectation,
+                        expectation: resolvedExp,
                         selfPublishedRevision: selfPubRev
                     )
                 }
@@ -745,16 +781,60 @@ final class IncidentNotice: NSView {
                                     let attemptID = activeNotice.saveReportAttemptID
                                     let customWriter = saveReportFileWriterForTesting
                                     let beforeHook = beforeSaveReportWriteHookForTesting
+                                    let replaceConfirmProvider = replacementConfirmationProviderForTesting
                                     let pubQueue = saveReportPublicationQueue
                                     let destProvider = saveReportDestinationProvider
+                                    weak let noticeWindow = activeNotice.window
                                     let ticket = pubQueue.reserveTicket(for: destination)
-                                    pubQueue.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: destination) { [weak mountedNotice, weak status] isSuperseded, expectation, selfPubRev, done in
+                                    pubQueue.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: destination) { [weak mountedNotice, weak status, weak noticeWindow] isSuperseded, expectation, selfPubRev, done in
+                                        guard !isSuperseded() else {
+                                            done(.superseded, nil)
+                                            return
+                                        }
+                                        let resolvedExp: DestinationExpectation
+                                        switch pubQueue.resolveEffectiveExpectationOffMain(
+                                            targetURL: destination,
+                                            expectation: expectation,
+                                            selfPublishedRevision: selfPubRev,
+                                            hostWindow: noticeWindow,
+                                            confirmationProvider: replaceConfirmProvider
+                                        ) {
+                                        case .success(let exp):
+                                            resolvedExp = exp
+                                        case .failure(let resolveError):
+                                            if (resolveError as? CocoaError)?.code == .userCancelled {
+                                                done(.cancelled, nil)
+                                                return
+                                            }
+                                            done(.failed, nil)
+                                            DispatchQueue.main.async {
+                                                let noticeActiveForAttempt = mountedNotice != nil
+                                                    && mountedNotice?.superview != nil
+                                                    && mountedNotice?.draft === draft
+                                                    && mountedNotice?.saveReportAttemptID == attemptID
+                                                if noticeActiveForAttempt {
+                                                    currentStatusKey = "Could not save the report."
+                                                    status?.stringValue = ErrorFeedback.text(currentStatusKey)
+                                                } else {
+                                                    Self.presentDetachedSaveReportFailure(
+                                                        draft: draft,
+                                                        reportText: latestReport,
+                                                        destination: destination,
+                                                        error: resolveError,
+                                                        destinationProvider: destProvider,
+                                                        fileWriter: customWriter,
+                                                        publicationQueue: pubQueue
+                                                    )
+                                                }
+                                            }
+                                            return
+                                        }
                                         guard !isSuperseded() else {
                                             done(.superseded, nil)
                                             return
                                         }
                                         let writeResult = Result<BoundedFileReader.FileRevisionSnapshot?, Error> {
-                                            if expectation == .captureTimedOut {
+                                            if resolvedExp == .captureTimedOut {
                                                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
                                             }
                                             if let customWriter {
@@ -765,7 +845,7 @@ final class IncidentNotice: NSView {
                                             return try PrivateFileWriter.writeAtomicWithExpectation(
                                                 writtenBytes,
                                                 to: destination,
-                                                expectation: expectation,
+                                                expectation: resolvedExp,
                                                 selfPublishedRevision: selfPubRev
                                             )
                                         }

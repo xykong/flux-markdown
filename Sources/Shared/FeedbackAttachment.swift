@@ -1211,6 +1211,29 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             deadline: deadline,
             shouldCancel: shouldCancel
         ) {
+            func repairMissingStagedZIP(_ job: inout FeedbackAttachmentJob) throws -> FeedbackAttachmentJob {
+                job.fingerprint = fingerprint
+                job.zipSHA256 = candidateSHA
+                job.zipSize = candidateSize
+                job.notes = draft.notes
+                job.sourceFormat = draft.materialContext?.sourceFormat ?? job.sourceFormat
+                job.windowScope = draft.materialContext?.windowScope ?? job.windowScope
+                job.startLineOffset = draft.materialContext?.startLineOffset ?? job.startLineOffset
+                job.startLineUnknown = draft.materialContext?.startLineUnknown ?? job.startLineUnknown
+                job.provenance = draft.materialContext?.provenance ?? job.provenance
+                job.revision = try job.checkedNextRevision()
+                try job.validateMetadata()
+                try job.validatePostUploadMetadataBudget()
+                let encoded = try JSONEncoder().encode(job)
+                guard encoded.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
+                try PrivateFileWriter.writeAtomic(candidateBytes, to: job.zip)
+                try PrivateFileWriter.writeAtomic(Data(job.document.utf8), to: job.documentFile)
+                try PrivateFileWriter.writeAtomic(encoded, to: job.metadataFile)
+                let reloaded = try load(draft.incident.id)
+                _ = try reloaded.readVerifiedZIP()
+                return reloaded
+            }
+
             if var previous = try loadIfPresent(draft.incident.id) {
                 // Only reuse an existing persisted ZIP when diagnostics/notes inputs ALSO match what
                 // was archived inside `diagnostics.txt` and no deletion is pending (Q9-02, Q9-04).
@@ -1247,30 +1270,14 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                         return previous
                     } else if previous.effectiveUploadState == .staged && previous.receipt == nil {
                         // Repair an interrupted local staging under the original key before any upload occurred.
-                        previous.zipSHA256 = candidateSHA
-                        previous.zipSize = candidateSize
-                        previous.notes = draft.notes
-                        previous.sourceFormat = draft.materialContext?.sourceFormat ?? previous.sourceFormat
-                        previous.windowScope = draft.materialContext?.windowScope ?? previous.windowScope
-                        previous.startLineOffset = draft.materialContext?.startLineOffset ?? previous.startLineOffset
-                        previous.startLineUnknown = draft.materialContext?.startLineUnknown ?? previous.startLineUnknown
-                        previous.provenance = draft.materialContext?.provenance ?? previous.provenance
-                        previous.revision = try previous.checkedNextRevision()
-                        try previous.validateMetadata()
-                        try previous.validatePostUploadMetadataBudget()
-                        let encoded = try JSONEncoder().encode(previous)
-                        guard encoded.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
-                        try PrivateFileWriter.writeAtomic(candidateBytes, to: previous.zip)
-                        try PrivateFileWriter.writeAtomic(Data(previous.document.utf8), to: previous.documentFile)
-                        try PrivateFileWriter.writeAtomic(encoded, to: previous.metadataFile)
-                        return try load(draft.incident.id)
+                        return try repairMissingStagedZIP(&previous)
                     } else {
                         throw FeedbackAttachmentError.tampered
                     }
                 }
                 // Explicit local replacement path for legacy `.staged` jobs missing their ZIP whose
                 // original `provenance` was not persisted yet, strictly requiring `.staged`, no
-                // receipt, no pending deletion, no existing ZIP, matching key, and identical inputs (Q24-08).
+                // receipt, no pending deletion, no existing ZIP, matching key, and identical inputs (Q24-08, Q28-08).
                 let isLegacyMissingZipStagedRepair = previous.provenance == nil
                     && previous.effectiveUploadState == .staged
                     && previous.receipt == nil
@@ -1282,15 +1289,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                     && diagnosticsInputsMatch
                     && (previous.resourceCount ?? 0) == draft.attachmentResources.count
                 if isLegacyMissingZipStagedRepair {
-                    previous.revision = try previous.checkedNextRevision()
-                    try previous.validateMetadata()
-                    try previous.validatePostUploadMetadataBudget()
-                    let encoded = try JSONEncoder().encode(previous)
-                    guard encoded.count <= maxMetadataBytes else { throw FeedbackAttachmentError.tooLarge }
-                    try PrivateFileWriter.writeAtomic(candidateBytes, to: previous.zip)
-                    try PrivateFileWriter.writeAtomic(Data(previous.document.utf8), to: previous.documentFile)
-                    try PrivateFileWriter.writeAtomic(encoded, to: previous.metadataFile)
-                    return try load(draft.incident.id)
+                    return try repairMissingStagedZIP(&previous)
                 }
                 // Retain any already prepared/uploaded revision and its delete capability rather than overwriting it.
                 throw FeedbackAttachmentError.busy

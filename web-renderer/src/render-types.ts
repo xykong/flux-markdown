@@ -33,6 +33,8 @@ export interface RenderOptions {
     followFile?: boolean;
     followAppendBase?: number;
     followAutomaticUpdate?: boolean;
+    /** Marks any tail render owned by an active Follow session (including forced Start/Resume) so stopping Follow cancels it before DOM commit (Q28-03). */
+    followSessionRender?: boolean;
     sourceLineStart?: number;
     sourceLineStartUnknown?: boolean;
     windowStartsAfterByteZero?: boolean;

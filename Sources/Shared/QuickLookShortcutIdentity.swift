@@ -232,7 +232,9 @@ enum QuickLookShortcutProbeScanner {
                     if QuickLookShortcutIdentity.isEligible(evidence) {
                         authenticated += 1
                     }
-                } else {
+                } else if !info.axErrorOccurred {
+                    // Count a missing PID once: avoid double-counting when the adapter already
+                    // flagged `axErrorOccurred` for the failed `AXUIElementGetPid` lookup (Q28-10).
                     axErrorCount += 1
                 }
             }

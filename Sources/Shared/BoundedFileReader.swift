@@ -105,6 +105,28 @@ enum PrivateFileWriter {
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(renameErr))
     }
 
+    /// Verifies that `destinationURL` currently resolves to the exact open staging file descriptor
+    /// and expected byte count before returning a reusable `selfPublishedRevision` to the queue.
+    /// If another process replaced or modified the path between the move and the path sample,
+    /// returns `nil` so overlapping tickets never silently overwrite an independent save (Q28-01).
+    private static func verifiedPublishedRevision(
+        at destinationURL: URL,
+        stagingFD: Int32,
+        expectedSize: UInt64?
+    ) -> BoundedFileReader.FileRevisionSnapshot? {
+        guard stagingFD >= 0 else { return nil }
+        var fdStat = stat()
+        guard Darwin.fstat(stagingFD, &fdStat) == 0 else { return nil }
+        guard (fdStat.st_mode & S_IFMT) == S_IFREG else { return nil }
+        if let expectedSize, UInt64(max(0, fdStat.st_size)) != expectedSize {
+            return nil
+        }
+        guard let liveRev = lstatRevision(at: destinationURL) else { return nil }
+        let fdRev = BoundedFileReader.FileRevisionSnapshot(fdStat)
+        guard liveRev == fdRev else { return nil }
+        return liveRev
+    }
+
     /// Publishes an already-written sibling staging file to `destinationURL` honoring `expectation`:
     /// - `.mustNotExist`: fails without overwriting if a file now exists (unless it matches an
     ///   earlier ticket published by our own `DestinationPublicationQueue` via `selfPublishedRevision`).
@@ -117,8 +139,35 @@ enum PrivateFileWriter {
         to destinationURL: URL,
         expectation: DestinationExpectation,
         selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot? = nil,
-        useReplaceItemAtForExisting: Bool = false
+        useReplaceItemAtForExisting: Bool = false,
+        stagingFD: Int32 = -1,
+        expectedSize: UInt64? = nil
     ) throws -> BoundedFileReader.FileRevisionSnapshot? {
+        let localFD: Int32
+        let resolvedExpectedSize: UInt64?
+        if stagingFD >= 0 {
+            localFD = -1
+            resolvedExpectedSize = expectedSize
+        } else {
+            let opened = stagingURL.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { return -1 }
+                return Darwin.open(path, O_RDONLY | O_NOFOLLOW)
+            }
+            localFD = opened
+            if let expectedSize {
+                resolvedExpectedSize = expectedSize
+            } else if opened >= 0 {
+                var st = stat()
+                resolvedExpectedSize = Darwin.fstat(opened, &st) == 0 ? UInt64(max(0, st.st_size)) : nil
+            } else {
+                resolvedExpectedSize = nil
+            }
+        }
+        defer {
+            if localFD >= 0 { Darwin.close(localFD) }
+        }
+        let verifyFD = stagingFD >= 0 ? stagingFD : localFD
+
         switch expectation {
         case .captureTimedOut:
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
@@ -134,7 +183,7 @@ enum PrivateFileWriter {
             guard rc == 0 else {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
-            return lstatRevision(at: destinationURL)
+            return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
 
         case .mustNotExist:
             if let selfRev = selfPublishedRevision,
@@ -150,10 +199,10 @@ enum PrivateFileWriter {
                 guard rc == 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
-                return lstatRevision(at: destinationURL)
+                return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
             }
             try publishExclusiveMove(from: stagingURL, to: destinationURL)
-            return lstatRevision(at: destinationURL)
+            return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
 
         case .unconfirmedExisting(let observed):
             // An existing file was observed after save confirmation without revision-bound consent:
@@ -173,7 +222,7 @@ enum PrivateFileWriter {
                 guard rc == 0 else {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
-                return lstatRevision(at: destinationURL)
+                return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
             }
             throw DestinationPublicationError.destinationChanged
 
@@ -186,7 +235,7 @@ enum PrivateFileWriter {
             if lstatRC != 0 {
                 if errno == ENOENT {
                     try publishExclusiveMove(from: stagingURL, to: destinationURL)
-                    return lstatRevision(at: destinationURL)
+                    return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
                 }
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
@@ -218,7 +267,7 @@ enum PrivateFileWriter {
                     throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                 }
             }
-            return lstatRevision(at: destinationURL)
+            return verifiedPublishedRevision(at: destinationURL, stagingFD: verifyFD, expectedSize: resolvedExpectedSize)
         }
     }
 
@@ -283,7 +332,9 @@ enum PrivateFileWriter {
             at: tempURL,
             to: url,
             expectation: expectation,
-            selfPublishedRevision: selfPublishedRevision
+            selfPublishedRevision: selfPublishedRevision,
+            stagingFD: fd,
+            expectedSize: UInt64(data.count)
         )
         succeeded = true
         return published
@@ -1446,6 +1497,10 @@ struct MarkdownLineScanner {
     var hasNonWhitespaceOnCurrentLine: Bool { !blank }
     private var pendingCR = false
     private var pendingCROffset: UInt64 = 0
+    /// Tracks an unmatched UTF-16 high surrogate (0xD800...0xDBFF) so a trailing incomplete
+    /// surrogate pair at EOF is not treated as visible content that promotes a blank-line
+    /// boundary to an empty tail (Q28-05).
+    private var pendingHighSurrogate = false
     /// Tracks UTF-8 BOM (EF BB BF) at physical file offset 0 (0=expecting EF, 1=saw EF, 2=saw EF BB, 3=done). (S2-06)
     private var bomPhase: UInt8 = 0
 
@@ -1458,6 +1513,7 @@ struct MarkdownLineScanner {
         fenceLength = 0
         phase = 0
         leading = 0
+        pendingHighSurrogate = false
         markerByte = 0
         run = 0
         trailing = false
@@ -1638,10 +1694,11 @@ struct MarkdownLineScanner {
     }
 
     /// Feeds one decoded fixed-width UTF-16/UTF-32 unit with its exact post-unit file byte offset
-    /// through the same top-level fence and blank-line state machine as the UTF-8 scanner (S2-16, S5-09, S5-10).
+    /// through the same top-level fence and blank-line state machine as the UTF-8 scanner (S2-16, S5-09, S5-10, Q28-05).
     mutating func feedFixedWidthScalar(
         _ scalar: UInt32,
         nextByteOffset: UInt64,
+        isUTF16: Bool = false,
         lineEnded: (_ next: UInt64, _ wasBlank: Bool, _ lines: Int, _ inFence: Bool) -> Bool
     ) -> Bool {
         if pendingCR {
@@ -1654,14 +1711,40 @@ struct MarkdownLineScanner {
             if lineEnded(offset, wasBlank, line, inFence) { return true }
         }
         if scalar == 0x0D {
+            if pendingHighSurrogate {
+                pendingHighSurrogate = false
+                consumeNonNewlineByte(0x78)
+            }
             pendingCR = true
             pendingCROffset = nextByteOffset
             offset = nextByteOffset
             return false
         }
         if scalar == 0x0A {
+            if pendingHighSurrogate {
+                pendingHighSurrogate = false
+                consumeNonNewlineByte(0x78)
+            }
             let wasBlank = closeCurrentLine(nextOffset: nextByteOffset)
             return lineEnded(offset, wasBlank, line, inFence)
+        }
+        if isUTF16 && (0xD800...0xDBFF).contains(scalar) {
+            if pendingHighSurrogate {
+                consumeNonNewlineByte(0x78)
+            }
+            pendingHighSurrogate = true
+            offset = nextByteOffset
+            return false
+        }
+        if isUTF16 && (0xDC00...0xDFFF).contains(scalar) {
+            pendingHighSurrogate = false
+            consumeNonNewlineByte(0x78)
+            offset = nextByteOffset
+            return false
+        }
+        if pendingHighSurrogate {
+            pendingHighSurrogate = false
+            consumeNonNewlineByte(0x78)
         }
         let byte: UInt8 = scalar <= 0x7F ? UInt8(scalar) : 0x78
         consumeNonNewlineByte(byte)
@@ -2666,7 +2749,7 @@ enum PreviewFileReader {
                             : (UInt32(bytes[i + 3]) << 24) | (UInt32(bytes[i + 2]) << 16) | (UInt32(bytes[i + 1]) << 8) | UInt32(bytes[i])
                     }
                     let nextOffset = pos + UInt64(i + unit)
-                    if scanner.feedFixedWidthScalar(scalar, nextByteOffset: nextOffset, lineEnded: { next, wasBlank, lines, inFence in
+                    if scanner.feedFixedWidthScalar(scalar, nextByteOffset: nextOffset, isUTF16: unit == 2, lineEnded: { next, wasBlank, lines, inFence in
                         finder.lineEnded(next: next, wasBlank: wasBlank, lines: lines, inFence: inFence)
                     }) {
                         stopped = true

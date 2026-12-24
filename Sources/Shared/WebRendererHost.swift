@@ -293,12 +293,15 @@ enum WebRendererHost {
                           arbiter: PDFPublicationArbiter = PDFPublicationArbiter(),
                           destinationTicket: DestinationPublicationQueue.Ticket? = nil,
                           destinationExpectation: DestinationExpectation? = nil,
+                          publicationQueue: DestinationPublicationQueue = .shared,
+                          replaceConfirmationProvider: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)? = nil,
                           beginCommit: (() -> Bool)? = nil,
                           onRunnerCreated: ((@escaping () -> Void) -> Void)? = nil,
                           onRunnerCreatedWithOutcome: ((@escaping (DestinationPublicationQueue.PublicationOutcome) -> Void) -> Void)? = nil,
                           onRunnerCreatedWithCleanupCompletion: ((@escaping (@escaping () -> Void) -> Void) -> Void)? = nil,
                           onPrintCaptureCompleted: (() -> Void)? = nil,
                           onCommitSettledOffMain: ((Bool) -> Void)? = nil,
+                          onCancelled: (() -> Void)? = nil,
                           completion: @escaping (Bool) -> Void) -> () -> Void {
         dispatchPrecondition(condition: .onQueue(.main))
         let parentDir = destinationURL.deletingLastPathComponent()
@@ -314,9 +317,13 @@ enum WebRendererHost {
             arbiter: arbiter,
             destinationTicket: destinationTicket,
             destinationExpectation: destinationExpectation,
+            publicationQueue: publicationQueue,
+            hostWindow: window,
+            replaceConfirmationProvider: replaceConfirmationProvider,
             beginCommit: beginCommit,
             onPrintCaptureCompleted: onPrintCaptureCompleted,
             onCommitSettledOffMain: onCommitSettledOffMain,
+            onCancelled: onCancelled,
             completion: completion
         )
         let cancelWithOutcome: (DestinationPublicationQueue.PublicationOutcome) -> Void = { outcome in
@@ -544,10 +551,14 @@ final class PDFPrintOperationRunner: NSObject {
     private let ioQueue: DispatchQueue
     private let destinationTicket: DestinationPublicationQueue.Ticket?
     private let destinationExpectation: DestinationExpectation?
+    private let publicationQueue: DestinationPublicationQueue
+    private weak var hostWindow: NSWindow?
+    private let replaceConfirmationProvider: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
     private var ticketConsumedOrCancelled = false
     private let beginCommit: (() -> Bool)?
     private let onPrintCaptureCompleted: (() -> Void)?
     private let onCommitSettledOffMain: ((Bool) -> Void)?
+    private let onCancelled: (() -> Void)?
     private let completion: (Bool) -> Void
     /// Bounded wait for failed-commit staging removal before firing terminal CLI callbacks (H14-08).
     static var stagingCleanupWaitTimeoutForTesting: TimeInterval?
@@ -561,9 +572,13 @@ final class PDFPrintOperationRunner: NSObject {
         arbiter: PDFPublicationArbiter,
         destinationTicket: DestinationPublicationQueue.Ticket? = nil,
         destinationExpectation: DestinationExpectation? = nil,
+        publicationQueue: DestinationPublicationQueue = .shared,
+        hostWindow: NSWindow? = nil,
+        replaceConfirmationProvider: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)? = nil,
         beginCommit: (() -> Bool)?,
         onPrintCaptureCompleted: (() -> Void)? = nil,
         onCommitSettledOffMain: ((Bool) -> Void)? = nil,
+        onCancelled: (() -> Void)? = nil,
         completion: @escaping (Bool) -> Void
     ) {
         self.stagingURL = stagingURL
@@ -574,9 +589,13 @@ final class PDFPrintOperationRunner: NSObject {
         self.arbiter = arbiter
         self.destinationTicket = destinationTicket
         self.destinationExpectation = destinationExpectation
+        self.publicationQueue = publicationQueue
+        self.hostWindow = hostWindow
+        self.replaceConfirmationProvider = replaceConfirmationProvider
         self.beginCommit = beginCommit
         self.onPrintCaptureCompleted = onPrintCaptureCompleted
         self.onCommitSettledOffMain = onCommitSettledOffMain
+        self.onCancelled = onCancelled
         self.completion = completion
     }
 
@@ -590,7 +609,7 @@ final class PDFPrintOperationRunner: NSObject {
 
     func releaseDestinationTicketIfUnused(outcome: DestinationPublicationQueue.PublicationOutcome = .cancelled) {
         if let ticket = claimDestinationTicket() {
-            DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: outcome)
+            publicationQueue.cancelTicket(ticket, outcome: outcome)
         }
     }
 
@@ -748,17 +767,53 @@ final class PDFPrintOperationRunner: NSObject {
                     return
                 }
                 // Bind destination absence or confirmed identity before committing so an unrelated
-                // file appearing or changing after probe/confirmation is never silently overwritten (Q22-01).
+                // file appearing or changing after probe/confirmation is never silently overwritten (Q22-01, Q28-02, H28-04).
                 let probedExpectation = DestinationExpectation.capture(at: destination)
-                let effectiveExpectation: DestinationExpectation
+                let candidateExpectation: DestinationExpectation
                 if let explicit = self.destinationExpectation, explicit != .allowOverwrite {
-                    effectiveExpectation = explicit
+                    candidateExpectation = explicit
                 } else if let ticketExp = ticketExpectation, ticketExp != .allowOverwrite {
-                    effectiveExpectation = ticketExp
+                    candidateExpectation = ticketExp
                 } else if self.destinationExpectation == .allowOverwrite {
-                    effectiveExpectation = .allowOverwrite
+                    candidateExpectation = .allowOverwrite
                 } else {
-                    effectiveExpectation = probedExpectation
+                    candidateExpectation = probedExpectation
+                }
+                guard !self.arbiter.isCancelled else {
+                    settledOutcome = .cancelled
+                    removeStagingFileBounded(wait: false)
+                    return
+                }
+                // Resolve `.unconfirmedExisting(observed)` through shared revision-bound replacement
+                // confirmation BEFORE claiming `.committing`, keeping user cancel distinct from failure (Q28-02, H28-04).
+                let effectiveExpectation: DestinationExpectation
+                if case .unconfirmedExisting = candidateExpectation {
+                    let resolved = self.publicationQueue.resolveEffectiveExpectationOffMain(
+                        targetURL: destination,
+                        expectation: candidateExpectation,
+                        selfPublishedRevision: selfPublishedRevision,
+                        hostWindow: self.hostWindow,
+                        confirmationProvider: self.replaceConfirmationProvider
+                    )
+                    switch resolved {
+                    case .success(let confirmed):
+                        effectiveExpectation = confirmed
+                    case .failure(let resolveError):
+                        let isUserCancelled = (resolveError as? CocoaError)?.code == .userCancelled
+                        settledOutcome = isUserCancelled ? .cancelled : .failed
+                        removeStagingFileBounded(wait: true)
+                        if self.arbiter.tryMarkRunnerPreCommitFailure() {
+                            guard !self.arbiter.isExternallyCancelled else { return }
+                            if isUserCancelled, let cancelHandler = self.onCancelled {
+                                DispatchQueue.main.async { cancelHandler() }
+                            } else {
+                                DispatchQueue.main.async { callback(false) }
+                            }
+                        }
+                        return
+                    }
+                } else {
+                    effectiveExpectation = candidateExpectation
                 }
                 guard !self.arbiter.isCancelled else {
                     settledOutcome = .cancelled
@@ -830,7 +885,7 @@ final class PDFPrintOperationRunner: NSObject {
             }
 
             if let ticket = self.claimDestinationTicket() {
-                DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: destination) { isSuperseded, expectation, selfPubRev, done in
+                self.publicationQueue.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: destination) { isSuperseded, expectation, selfPubRev, done in
                     self.ioQueue.async {
                         runCommitBody(isSuperseded, expectation, selfPubRev, done)
                     }

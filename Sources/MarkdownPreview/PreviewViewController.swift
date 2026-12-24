@@ -645,7 +645,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var dismissedDeferredRevision: PreviewFileRevision?
     /// Tracks an automatic Follow tail render while off-main image analysis is still running so
     /// stopping Follow immediately cancels it and restores committed display state (Q27-03).
-    private var activeAutomaticFollowAnalysis: (renderVersion: Int, followSession: UUID?)?
+    private var activeFollowTailAnalysis: (renderVersion: Int, followSession: UUID)?
     private var lastSubmittedRenderingPreferences: WebRendererHost.RenderingPreferences?
     private var lastSubmittedRenderingDocGen: Int?
     private var lastSubmittedRenderingPreferenceRevision: UInt64 = 0
@@ -1343,12 +1343,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             handleOversized()
             return
         }
+        let isPausedFollow = followState.enabled && (followState.paused || followState.linesWaiting)
         let needsFreshSizeRecheck: Bool
         switch previewFileSizeState {
         case .unstable, .unknown, .failed:
             needsFreshSizeRecheck = true
         case .stable:
-            needsFreshSizeRecheck = false
+            // Paused/waiting Follow previews keep the displayed revision's `.stable` size; recheck
+            // current size before launching the host app so files that grew past 32 MiB route to Finder (Q28-04).
+            needsFreshSizeRecheck = isPausedFollow
         }
         if needsFreshSizeRecheck {
             let pathKey = url.standardizedFileURL.path
@@ -2018,6 +2021,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     @objc private func stopFollowing() {
         stopFollowingInternal(preserveStatusProbeSuspension: false)
     }
+    /// Restores reading-time collection for a retained, visible preview after an automatic or
+    /// Follow-owned tail update is cancelled/paused before replacing the live page (Q28-09).
+    private func restoreRetainedPageUsageReadinessIfEligible() {
+        guard hasCommittedUsableRenderForCurrentDocument,
+              !rendererNeedsReload,
+              webView?.isHidden == false else { return }
+        usageReady = true
+        usage.restoreReadyForRetainedPage()
+    }
+
     private func restoreCommittedDisplayStateAfterCancelledUpdate() {
         previewRevision = lastCommittedPreviewRevision
         lastTailSnapshot = lastCommittedTailSnapshot
@@ -2033,10 +2046,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         previewReadLimit = displayedReadLimit
         previewIsTruncated = displayedPreviewIsTruncated
         windowHasIncompleteTrailingSequence = displayedHasIncompleteTrailingSequence
-        if !rendererNeedsReload && webView?.isHidden == false {
-            usageReady = true
-            usage.restoreReadyForRetainedPage()
-        }
+        restoreRetainedPageUsageReadinessIfEligible()
     }
 
     private func stopFollowingInternal(preserveStatusProbeSuspension: Bool) {
@@ -2063,17 +2073,17 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         if pendingPhysicalSlotWaitIntent?.following == true {
             cancelRetiringPhysicalReadWait(outcome: .cancelled)
         }
-        // Q27-03: Retire any uncommitted automatic Follow tail render (either still analyzing
-        // images or already submitted to WebKit) so stopping Follow cancels its deferred JS work
-        // and restores the last committed page/revision/offsets instead of letting it commit later!
-        if let pendingAutoAnalysis = activeAutomaticFollowAnalysis {
-            activeAutomaticFollowAnalysis = nil
+        // Q27-03, Q28-03: Retire ANY uncommitted Follow-owned tail render — both forced Start/Resume
+        // tails and automatic polls, whether still analyzing images or already submitted to WebKit —
+        // so stopping Follow cancels its deferred work and restores the committed window cleanly.
+        if let pendingFollowAnalysis = activeFollowTailAnalysis {
+            activeFollowTailAnalysis = nil
             cancelImageAnalysisTimeout(settlementOutcome: .cancelled)
             _ = renderVersion.next()
-            clearRenderBusy(token: pendingAutoAnalysis.renderVersion)
+            clearRenderBusy(token: pendingFollowAnalysis.renderVersion)
             restoreCommittedDisplayStateAfterCancelledUpdate()
         }
-        if let activeRender = activeRenderOwner, activeRender.isAutomaticFollowTail {
+        if let activeRender = activeRenderOwner, (activeRender.isAutomaticFollowTail || activeRender.followSession != nil) {
             let uncommitted = (stagedCommittedSnapshot?.renderVersion == activeRender.renderVersion)
                 || (errorRegistry.hasStagedScope && errorRegistry.scope.uuidString != activeRender.stagedFeedbackGeneration)
                 || !hasCommittedUsableRenderForCurrentDocument
@@ -2105,7 +2115,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         removeFollowStatusNotices()
         stopFollowing()
         if showsTailWindow || (wasFollowing && isWebViewLoaded) { reloadFromDisk(force: true) }
-        else if previewHasUnreadableImages { updateTruncationNotice(previewIsTruncated) }
+        else if previewHasUnreadableImages {
+            updateTruncationNotice(previewIsTruncated, presentIncident: false)
+            if showsImageWarning { showFailure(.images) }
+        }
     }
     private func setupFollowButton() {
         let title = NSLocalizedString("Follow Changes", comment: "Follow toolbar")
@@ -2282,7 +2295,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         schemeHandler.onReadFailureWithGeneration = { [weak self] failedGeneration in
             guard let self, failedGeneration > 0, failedGeneration == self.activeImageResourceGeneration else { return }
             self.failedImageResourceGeneration = failedGeneration
-            self.updateTruncationNotice(self.previewIsTruncated)
+            // Update the bottom notice label without reopening a dismissed size-limit incident,
+            // and route the live image failure through `showFailure(.images)` so priority/queuing
+            // behind any active size warning and dismissal checks work consistently (Q28-06).
+            self.updateTruncationNotice(self.previewIsTruncated, presentIncident: false)
+            if self.showsImageWarning {
+                self.showFailure(.images)
+            }
         }
 
         if let rendererHandler = RendererBundleSchemeHandler(bundle: Bundle(for: type(of: self))) {
@@ -2492,7 +2511,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         suppressedDeferredRevision = nil
         suppressedDeferredBaselineRevision = nil
         dismissedDeferredRevision = nil
-        activeAutomaticFollowAnalysis = nil
+        activeFollowTailAnalysis = nil
         _ = errorRegistry.beginDocument()
         if isViewLoaded {
             IncidentNotice.setDocumentToken(nil, for: view)
@@ -3128,7 +3147,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let refreshedFinderFont = AppearancePreference.validatedFinderPaneFontSize(refreshedPrefs["finderPaneFontSize"])
         let refreshedFontSize: Double = (self.currentPreviewMode == .compact) ? refreshedFinderFont : refreshedBaseFont
         let refreshedRendering = WebRendererHost.RenderingPreferences(fromSnapshot: refreshedPrefs, fontSizeOverride: refreshedFontSize)
-        guard refreshedRendering != submitted else { return }
+        guard refreshedRendering != submitted else {
+            if self.lastSubmittedRenderingDocGen == capturedDocGen {
+                self.lastSubmittedRenderingPreferenceRevision = max(self.lastSubmittedRenderingPreferenceRevision, refreshedRev)
+            }
+            return
+        }
 
         if refreshedRendering.differsOnlyInFontSize(from: submitted),
            self.hasCommittedUsableRenderForCurrentDocument,
@@ -3136,10 +3160,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
            self.lastSubmittedRenderingDocGen == capturedDocGen {
             self.lastSubmittedRenderingPreferences = refreshedRendering
             self.lastSubmittedRenderingPreferenceRevision = refreshedRev
-            self.webView?.evaluateJavaScript(
-                "window.setFontSize && window.setFontSize(\(refreshedRendering.fontSize));",
-                completionHandler: nil
-            )
+            let fontScript = "window.setFontSize && window.setFontSize(\(refreshedRendering.fontSize));"
+            if let runner = evalScriptRunnerForTesting {
+                runner(fontScript) { _, _ in }
+            } else {
+                self.webView?.evaluateJavaScript(fontScript, completionHandler: nil)
+            }
             return
         }
 
@@ -3149,6 +3175,19 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.pendingPreferenceReRenderNeeded = false
             self.renderCurrentMode(force: false)
         }
+    }
+
+    /// Compares the in-memory shared preference cache revision against the last submitted revision
+    /// for the current document so a disk refresh that settled after its initial timeout still
+    /// reaches an unchanged page once without triggering repeated renders (Q28-07).
+    @discardableResult
+    private func reconcileCachedPreferencesIfNeeded() -> Bool {
+        guard isWebViewLoaded, pendingMarkdown != nil, !isRenderBusy else { return false }
+        let (cachedSnap, cachedRev) = appearancePreferences.cachedSharedSnapshotWithRevision()
+        guard lastSubmittedRenderingDocGen == documentGeneration,
+              cachedRev > lastSubmittedRenderingPreferenceRevision else { return false }
+        reconcileRefreshedPreferences(cachedSnap, revision: cachedRev, forDocGen: documentGeneration)
+        return isRenderBusy
     }
 
     private func flushPendingPreferenceReRenderIfNeeded(forDocGen capturedDocGen: Int) {
@@ -4091,7 +4130,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         suppressedDeferredRevision = nil
         suppressedDeferredBaselineRevision = nil
         dismissedDeferredRevision = nil
-        activeAutomaticFollowAnalysis = nil
+        activeFollowTailAnalysis = nil
         let (observedPrefs, observedPrefRev) = appearancePreferences.observePreferenceChangesNonBlockingWithRevision { [weak self] refreshedPrefs, refreshedRev in
             self?.reconcileRefreshedPreferences(refreshedPrefs, revision: refreshedRev, forDocGen: capturedDocGen)
         }
@@ -4632,11 +4671,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let analysisCancelToken = ReadCancellationToken()
         self.cancelImageAnalysisTimeout()
         self.activeImageAnalysisCancelToken = analysisCancelToken
-        self.activeAutomaticFollowAnalysis = isAutomaticFollowTail ? (renderVersion: capturedRenderVersion, followSession: followSession) : nil
+        self.activeFollowTailAnalysis = followSession.map { (renderVersion: capturedRenderVersion, followSession: $0) }
         let analysisTimeout = self.imageAnalysisTimeoutIntervalForTesting ?? self.imageAnalysisTimeoutInterval
         self.imageAnalysisOutcomeSettlement = { [weak self] outcome in
-            if self?.activeAutomaticFollowAnalysis?.renderVersion == capturedRenderVersion {
-                self?.activeAutomaticFollowAnalysis = nil
+            if self?.activeFollowTailAnalysis?.renderVersion == capturedRenderVersion {
+                self?.activeFollowTailAnalysis = nil
             }
             settleCompletionOnce(outcome)
         }
@@ -4668,18 +4707,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 return
             }
             didSubmitToWebView = true
-            if self.activeAutomaticFollowAnalysis?.renderVersion == capturedRenderVersion {
-                self.activeAutomaticFollowAnalysis = nil
+            if self.activeFollowTailAnalysis?.renderVersion == capturedRenderVersion {
+                self.activeFollowTailAnalysis = nil
             }
             self.cancelImageAnalysisTimeout(settlementOutcome: nil)
-            // Recheck Follow pause and session before submitting an automatic tail update so a
-            // user who paused during async image analysis keeps their displayed window (Q24-03).
-            if isAutomaticFollowTail {
+            // Recheck Follow session ownership for ALL Follow-owned tail renders (both forced
+            // Start/Resume and automatic polls) before submitting JS, and keep pause preservation
+            // scoped to automatic updates (Q24-03, Q28-03, Q28-09).
+            if let followSession {
                 guard self.followState.enabled, self.followState.session == followSession else {
+                    self.restoreCommittedDisplayStateAfterCancelledUpdate()
                     self.clearRenderBusy(token: capturedRenderVersion)
                     settleCompletionOnce(.cancelled)
                     return
                 }
+            }
+            if isAutomaticFollowTail {
                 if self.followState.paused {
                     self.restorePausedFollowPreviewState(
                         revision: previousRevisionForPauseRestore,
@@ -4732,6 +4775,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             var finalOptions = preparedOptions
             finalOptions["theme"] = self.currentThemeString()
             finalOptions["documentGeneration"] = feedbackGeneration
+            if followSession != nil {
+                finalOptions["followSessionRender"] = true
+            }
             if isAutomaticFollowTail {
                 finalOptions["followAutomaticUpdate"] = true
             }
@@ -4938,10 +4984,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
 
                     if innerResult?["followInactive"] as? Bool == true
                         || (value as? [String: Any])?["followInactive"] as? Bool == true
-                        || (isAutomaticFollowTail && (!self.followState.enabled || self.followState.session != followSession)) {
-                        // Q27-03: Follow was stopped or switched sessions before this automatic tail
-                        // update committed: discard staging, restore the retained committed page,
-                        // and settle cleanly as cancelled.
+                        || ((isAutomaticFollowTail || followSession != nil) && (!self.followState.enabled || self.followState.session != followSession)) {
+                        // Q27-03, Q28-03: Follow was stopped or switched sessions before this Follow
+                        // tail update (forced or automatic) committed: discard staging, restore the
+                        // retained committed page, and settle cleanly as cancelled.
                         self.discardStagedCandidate(generation: feedbackGeneration, renderVersion: capturedRenderVersion)
                         self.restoreCommittedDisplayStateAfterCancelledUpdate()
                         renderOwner.settle(.cancelled)
@@ -4952,7 +4998,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if innerResult?["pausedWhileWaiting"] as? Bool == true || (value as? [String: Any])?["pausedWhileWaiting"] as? Bool == true {
                         // The user paused Follow before the renderer committed the automatic tail
                         // update: discard staging, restore displayed revision/offsets and usage readiness,
-                        // and keep the waiting cue (Q24-03, Q25-02, Q25-08, Q25-09).
+                        // and keep the waiting cue (Q24-03, Q25-02, Q25-08, Q25-09, Q28-09).
                         self.discardStagedCandidate(generation: feedbackGeneration, renderVersion: capturedRenderVersion)
                         if isAutomaticFollowTail, self.followState.enabled, self.followState.session == followSession {
                             self.followState.paused = true
@@ -4962,10 +5008,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                 pendingContent: previousPendingContentForPauseRestore,
                                 markWaitingInSession: followSession
                             )
-                        }
-                        if self.hasCommittedUsableRenderForCurrentDocument && !self.rendererNeedsReload {
-                            self.usageReady = true
-                            self.usage.restoreReadyForRetainedPage()
+                        } else {
+                            self.restoreRetainedPageUsageReadinessIfEligible()
                         }
                         renderOwner.settle(.cancelled)
                         self.flushPendingPreferenceReRenderIfNeeded(forDocGen: capturedDocGen)
@@ -6241,6 +6285,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func pollFileForChanges() {
         // Defer routine poll ticks while an unstable resample owns the active reload (Q19-07).
         guard !isRenderBusy, activeFollowStatusPollToken == nil, pendingUnstableResampleWorkItem == nil else { return }
+        if reconcileCachedPreferencesIfNeeded() { return }
         if followState.enabled {
             // Defer Follow status polling until this WebView has completed its `rendererReady`
             // handshake (`isWebViewLoaded == true`) so an initializing WebView never triggers
@@ -6712,6 +6757,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             self.renderCurrentMode(force: force, completion: handedOffCompletion)
                             return
                         }
+                        _ = self.reconcileCachedPreferencesIfNeeded()
                         readOwner.settle(.succeeded)
                         return
                     }
@@ -6889,9 +6935,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                                     previousPendingContentForPauseRestore: preApplyPendingMarkdown,
                                     completion: combinedCompletion
                                 )
-                            } else if isAutoFollowTail && self.currentViewMode == .preview {
+                            } else if following && self.currentViewMode == .preview {
+                                // Propagate Follow session ownership on BOTH forced Start/Resume and
+                                // automatic tail renders while keeping pause/selection override policy
+                                // separated via `isAutomaticFollowTail` (Q28-03).
                                 self.renderPendingMarkdown(
-                                    isAutomaticFollowTail: true,
+                                    isAutomaticFollowTail: isAutoFollowTail,
                                     followSession: capturedFollowSession,
                                     previousRevisionForPauseRestore: preApplyRevision,
                                     previousTailSnapshotForPauseRestore: preApplyTailSnapshot,
@@ -7318,6 +7367,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 completionHandler: nil
             )
         }
+        self.restoreRetainedPageUsageReadinessIfEligible()
     }
 
     internal var displayedWindowStartByteForTesting: UInt64 { displayedWindowStartByte }

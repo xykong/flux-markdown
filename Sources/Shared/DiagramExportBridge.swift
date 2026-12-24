@@ -504,51 +504,15 @@ final class DiagramExportBridge {
                             hostWindow: NSWindow?,
                             completion: @escaping (Result<DestinationExpectation, Error>) -> Void
                         ) {
-                            guard case .unconfirmedExisting(let observed) = expectation else {
-                                completion(.success(expectation))
-                                return
-                            }
-                            if let selfPublishedRevision, selfPublishedRevision == observed {
-                                completion(.success(.replaceExisting(observed)))
-                                return
-                            }
-                            if let replaceConfirmProvider {
-                                if replaceConfirmProvider(targetURL, observed) {
-                                    completion(.success(.replaceExisting(observed)))
-                                } else {
-                                    completion(.failure(DestinationPublicationError.destinationChanged))
-                                }
-                                return
-                            }
-                            // Never present modal UI under XCTest; refuse unconfirmed overwrite safely (Q27-01).
-                            if NSClassFromString("XCTestCase") != nil {
-                                completion(.failure(DestinationPublicationError.destinationChanged))
-                                return
-                            }
-                            DispatchQueue.main.async {
-                                let alert = NSAlert()
-                                alert.alertStyle = .warning
-                                alert.messageText = ErrorFeedback.text("Replace existing file?")
-                                alert.informativeText = String(
-                                    format: ErrorFeedback.text("“%@” already exists at this location. Replace it with this export?"),
-                                    targetURL.lastPathComponent
-                                )
-                                alert.addButton(withTitle: ErrorFeedback.text("Replace"))
-                                alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
-                                let finish: (NSApplication.ModalResponse) -> Void = { response in
-                                    let outcome: Result<DestinationExpectation, Error> = (response == .alertFirstButtonReturn)
-                                        ? .success(.replaceExisting(observed))
-                                        : .failure(CocoaError(.userCancelled))
-                                    DispatchQueue.global(qos: .userInitiated).async {
-                                        completion(outcome)
-                                    }
-                                }
-                                if let hostWindow, hostWindow.isVisible {
-                                    alert.beginSheetModal(for: hostWindow, completionHandler: finish)
-                                } else {
-                                    finish(alert.runModal())
-                                }
-                            }
+                            pubQueue.resolveEffectiveExpectationAsync(
+                                targetURL: targetURL,
+                                expectation: expectation,
+                                selfPublishedRevision: selfPublishedRevision,
+                                hostWindow: hostWindow,
+                                confirmationProvider: replaceConfirmProvider,
+                                rejectAsDestinationChangedOnDecline: true,
+                                completion: completion
+                            )
                         }
 
                         func publishBytes(

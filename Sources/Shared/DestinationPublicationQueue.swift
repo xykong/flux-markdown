@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Serializes confirmed file publications (HTML exports, PDF exports, reproduction ZIPs,
@@ -354,6 +355,106 @@ final class DestinationPublicationQueue {
             box.fulfill(captured)
         }
         return Ticket(sequence: seq, expectationBox: box, captureTimeout: timeout)
+    }
+
+    /// Test hook for deterministic revision-bound replacement confirmation without modal UI (Q28-02, H28-04).
+    /// Returning `true` approves replacing that exact observed revision; `false` cancels or declines.
+    var replaceExistingConfirmationProviderForTesting: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)?
+
+    /// Resolves an `.unconfirmedExisting(observed)` ticket expectation using shared revision-bound
+    /// confirmation before publication (Q27-01, Q28-02, H28-04):
+    /// - Non-`.unconfirmedExisting` expectations pass through untouched.
+    /// - A file matching `selfPublishedRevision` upgrades cleanly to `.replaceExisting(observed)`.
+    /// - Otherwise, obtains revision-bound consent via `confirmationProvider` (or the queue test seam,
+    ///   or a GUI `NSAlert` sheet outside XCTest). Approval yields `.replaceExisting(observed)` so
+    ///   atomic publication still verifies the destination did not change after consent; cancellation
+    ///   yields `CocoaError(.userCancelled)` (distinct from failure) unless `rejectAsDestinationChangedOnDecline`
+    ///   is requested for callers that map declined test seams to conflict errors.
+    func resolveEffectiveExpectationAsync(
+        targetURL: URL,
+        expectation: DestinationExpectation,
+        selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot?,
+        hostWindow: NSWindow? = nil,
+        confirmationProvider: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)? = nil,
+        rejectAsDestinationChangedOnDecline: Bool = false,
+        completion: @escaping (Result<DestinationExpectation, Error>) -> Void
+    ) {
+        guard case .unconfirmedExisting(let observed) = expectation else {
+            completion(.success(expectation))
+            return
+        }
+        if let selfPublishedRevision, selfPublishedRevision == observed {
+            completion(.success(.replaceExisting(observed)))
+            return
+        }
+        let provider = confirmationProvider ?? replaceExistingConfirmationProviderForTesting
+        if let provider {
+            if provider(targetURL, observed) {
+                completion(.success(.replaceExisting(observed)))
+            } else {
+                let err: Error = rejectAsDestinationChangedOnDecline
+                    ? DestinationPublicationError.destinationChanged
+                    : CocoaError(.userCancelled)
+                completion(.failure(err))
+            }
+            return
+        }
+        // Never present modal UI under XCTest; refuse unconfirmed overwrite safely (Q27-01).
+        if NSClassFromString("XCTestCase") != nil {
+            completion(.failure(DestinationPublicationError.destinationChanged))
+            return
+        }
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = ErrorFeedback.text("Replace existing file?")
+            alert.informativeText = String(
+                format: ErrorFeedback.text("“%@” already exists at this location. Replace it with this export?"),
+                targetURL.lastPathComponent
+            )
+            alert.addButton(withTitle: ErrorFeedback.text("Replace"))
+            alert.addButton(withTitle: ErrorFeedback.text("Cancel"))
+            let finish: (NSApplication.ModalResponse) -> Void = { response in
+                let outcome: Result<DestinationExpectation, Error> = (response == .alertFirstButtonReturn)
+                    ? .success(.replaceExisting(observed))
+                    : .failure(CocoaError(.userCancelled))
+                DispatchQueue.global(qos: .userInitiated).async {
+                    completion(outcome)
+                }
+            }
+            if let hostWindow, hostWindow.isVisible {
+                alert.beginSheetModal(for: hostWindow, completionHandler: finish)
+            } else {
+                finish(alert.runModal())
+            }
+        }
+    }
+
+    /// Synchronous off-main wrapper around `resolveEffectiveExpectationAsync` for background
+    /// destination publication workers already serialized off the main thread (Q28-02, H28-04).
+    func resolveEffectiveExpectationOffMain(
+        targetURL: URL,
+        expectation: DestinationExpectation,
+        selfPublishedRevision: BoundedFileReader.FileRevisionSnapshot?,
+        hostWindow: NSWindow? = nil,
+        confirmationProvider: ((URL, BoundedFileReader.FileRevisionSnapshot) -> Bool)? = nil,
+        rejectAsDestinationChangedOnDecline: Bool = false
+    ) -> Result<DestinationExpectation, Error> {
+        let sem = DispatchSemaphore(value: 0)
+        var resolved: Result<DestinationExpectation, Error> = .failure(DestinationPublicationError.destinationChanged)
+        resolveEffectiveExpectationAsync(
+            targetURL: targetURL,
+            expectation: expectation,
+            selfPublishedRevision: selfPublishedRevision,
+            hostWindow: hostWindow,
+            confirmationProvider: confirmationProvider,
+            rejectAsDestinationChangedOnDecline: rejectAsDestinationChangedOnDecline
+        ) { outcome in
+            resolved = outcome
+            sem.signal()
+        }
+        sem.wait()
+        return resolved
     }
 
     /// Retires an unused ticket that aborted before reaching destination publication.
