@@ -24,6 +24,7 @@ struct MarkdownWebView: NSViewRepresentable {
     var nativeToolbarWidth: Int = 296
     var starReminder: StarReminderSession? = nil
     var onDiskReload: ((String, Bool, Data?) -> Void)? = nil
+    var onReadingToolsTrailingInsetChanged: ((CGFloat) -> Void)? = nil
     
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -85,6 +86,7 @@ struct MarkdownWebView: NSViewRepresentable {
         webView.navigationDelegate = coordinator
         Self.bindRevealInFinder(on: webView, coordinator: coordinator)
         coordinator.currentWebView = webView
+        coordinator.onReadingToolsTrailingInsetChanged = onReadingToolsTrailingInsetChanged
         coordinator.errorRegistry.onRecover = { [weak coordinator] incident in
             guard let coordinator else { return }
             if incident.reason == .moduleUnavailable || [.renderer, .source].contains(incident.kind) { coordinator.retryPreview() }
@@ -133,6 +135,7 @@ struct MarkdownWebView: NSViewRepresentable {
 
         context.coordinator.modelIsTruncated = isTruncated
         context.coordinator.onDiskReload = onDiskReload
+        context.coordinator.onReadingToolsTrailingInsetChanged = onReadingToolsTrailingInsetChanged
         context.coordinator.usage.attach(webView, document: fileURL)
         context.coordinator.starReminder = starReminder
         starReminder?.attach(webView, url: fileURL, preview: viewMode == .preview)
@@ -147,6 +150,7 @@ struct MarkdownWebView: NSViewRepresentable {
         var appearancePreferences: AppearancePreference
         var modelIsTruncated = false
         var onDiskReload: ((String, Bool, Data?) -> Void)?
+        var onReadingToolsTrailingInsetChanged: ((CGFloat) -> Void)?
         private var lastRenderedTruncated = false
         private var diskIsTruncated: Bool?
         private var lastCommittedTSVCompleteness: CLIErrorGuidance.TSVCompletenessStatus = .complete
@@ -4088,7 +4092,15 @@ struct MarkdownWebView: NSViewRepresentable {
                 }
             } else if message.name == "readingToolsLayout" {
                 let inset = ReadingToolbarLayout.trailingInset(body: message.body, zoom: 1)
-                NotificationCenter.default.post(name: ReadingToolbarLayout.notification, object: currentFileURL, userInfo: ["inset": inset])
+                // H29-20: Deliver trailing inset directly to this scene's callback and scope the
+                // notification `object` to the originating WKWebView so untitled windows or
+                // duplicate views of the same URL never overwrite each other's toolbar spacing!
+                onReadingToolsTrailingInsetChanged?(inset)
+                NotificationCenter.default.post(
+                    name: ReadingToolbarLayout.notification,
+                    object: message.webView ?? currentWebView,
+                    userInfo: ["inset": inset]
+                )
             } else if message.name == "linkClicked", let href = message.body as? String {
                 os_log("🔵 Link clicked from JS: %{private}@", log: logger, type: .default, href)
                 handleLinkClick(href: href)

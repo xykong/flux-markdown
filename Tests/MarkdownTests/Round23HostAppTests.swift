@@ -1405,7 +1405,7 @@ final class Round23HostAppTests: XCTestCase {
         // Check clipboard failure visibility on Copy Link for active report B!
         XCTAssertFalse(store.openGitHubReport(followUp: followUp, using: { _ in false }))
         XCTAssertFalse(store.copyOperationActionFailureLink(using: { _ in false }))
-        XCTAssertEqual(store.statusKey, "Could not copy the report. Select the text or save it instead.")
+        XCTAssertEqual(store.statusKey, "Could not copy the GitHub link. Copy or save the full report instead.")
 
         // 2. Force copy failure on snapshot X, edit live draft to Y, then invoke recovery Save -> MUST write frozen X!
         store.notes = "SNAPSHOT_X_EXACT_BYTES"

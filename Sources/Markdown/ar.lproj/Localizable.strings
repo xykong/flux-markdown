@@ -853,3 +853,15 @@
 "Continue Without Fragment" = "المتابعة بدون الجزء";
 "Retry Reply Tracking" = "إعادة محاولة تتبع الردود";
 "Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue." = "تعذّرت قراءة المستند المحدد. تم الاحتفاظ بالمحتوى الملتقط سابقًا؛ اختر ملفًا آخر أو ألغِ تحديد المرفق للمتابعة.";
+
+/* Round 29 Host App & CLI feedback/recovery strings */
+"Shortened GitHub link copied. Copy or save the full report if needed." = "تم نسخ رابط GitHub المختصر. انسخ التقرير الكامل أو احفظه عند الحاجة.";
+"GitHub link copied." = "تم نسخ رابط GitHub.";
+"Could not copy the GitHub link. Copy or save the full report instead." = "تعذر نسخ رابط GitHub. انسخ التقرير الكامل أو احفظه بدلًا من ذلك.";
+"The original draft is no longer available. Only the frozen report snapshot remains; select the action again to copy that frozen snapshot." = "لم تعد المسودة الأصلية متوفرة. تبقى فقط اللقطة المجمدة للتقرير؛ اختر الإجراء مرة أخرى لنسخ هذه اللقطة.";
+"The original draft is no longer available. Only the frozen report snapshot remains; select the action again to save that frozen snapshot." = "لم تعد المسودة الأصلية متوفرة. تبقى فقط اللقطة المجمدة للتقرير؛ اختر الإجراء مرة أخرى لحفظ هذه اللقطة.";
+"The draft changed while preparing the current version. Try again to copy the latest text." = "تغيرت المسودة أثناء تجهيز النسخة الحالية. حاول مرة أخرى لنسخ أحدث نص.";
+"The draft changed while preparing the current version. Try again to save the latest text." = "تغيرت المسودة أثناء تجهيز النسخة الحالية. حاول مرة أخرى لحفظ أحدث نص.";
+"GitHub rate limit reached. Wait until %@ and select Link Issue again." = "تم بلوغ حد الطلبات في GitHub. انتظر حتى %@ ثم اختر «ربط المشكلة» مرة أخرى.";
+"An earlier Quick Look repair did not finish cleanly or its pending recovery record could not be read. Inspect System Settings > Login Items & Extensions > Quick Look, check `FluxMarkdown --quicklook-diagnostics` (pendingRepairLedger), and verify permissions in Application Support before retrying." = "لم يكتمل إصلاح المعاينة السريعة السابق بشكل سليم أو تعذر قراءة سجل الاسترداد المعلق. افحص إعدادات النظام > عناصر تسجيل الدخول والملحقات > المعاينة السريعة، وتحقق من `FluxMarkdown --quicklook-diagnostics` (pendingRepairLedger)، وتأكد من أذونات Application Support قبل إعادة المحاولة.";
+"FluxMarkdown could not save a pre-repair recovery record before modifying Quick Look settings. Check disk space and permissions in Application Support, then retry `FluxMarkdown --repair-quicklook`." = "تعذر على FluxMarkdown حفظ سجل استرداد قبل تعديل إعدادات المعاينة السريعة. تحقق من مساحة القرص والأذونات في Application Support ثم أعد تشغيل `FluxMarkdown --repair-quicklook`.";

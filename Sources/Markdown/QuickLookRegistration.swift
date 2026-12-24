@@ -1267,9 +1267,13 @@ enum QuickLookRegistration {
     /// Unified plugin election rollback check used by BOTH startup recovery and immediate repair
     /// failure rollback. For a prior `"disabled"` state, an empty (`"absent"`) pluginkit listing
     /// never retires the pending rollback without verified restoration (H15-11, H16-07).
+    /// When the original installation is confirmed gone (`ENOENT`) and `pluginkit` reports a sole
+    /// relocated copy matching `relocatedExtension` that already satisfies `priorElection`, retires
+    /// the already-satisfied rollback without mutating any election (H29-13).
     private static func reconcilePluginElectionRollback(
         priorElection: String,
         expectedExtension: URL?,
+        relocatedExtension: URL? = nil,
         runner: Runner
     ) -> Bool {
         func matchesPrior(_ state: String) -> Bool {
@@ -1283,6 +1287,28 @@ enum QuickLookRegistration {
         let liveState = classifyPluginElection(query.output, expectedExtension: expectedExtension)
         if matchesPrior(liveState) {
             return true
+        }
+        if liveState == "unmatched",
+           let expectedExtension,
+           let relocatedExtension {
+            // H29-13: Strict path check stays mandatory for mutations. ONLY retire an already-satisfied
+            // rollback when the original installation is confirmed absent (`ENOENT`), pluginkit
+            // reports exactly ONE registered copy (zero ambiguity), and that sole copy matches
+            // `relocatedExtension` and already satisfies `priorElection`.
+            var st = stat()
+            let originalGone = expectedExtension.withUnsafeFileSystemRepresentation { p -> Bool in
+                guard let p else { return false }
+                return Darwin.lstat(p, &st) != 0 && errno == ENOENT
+            }
+            if originalGone {
+                let allEntries = query.output.split(separator: "\n").filter { matchesExpectedPluginIdentifier($0) }
+                if allEntries.count == 1 {
+                    let relocatedState = classifyPluginElection(query.output, expectedExtension: relocatedExtension)
+                    if matchesPrior(relocatedState) {
+                        return true
+                    }
+                }
+            }
         }
         if liveState == "enabled" {
             let targetMode = (priorElection == "disabled") ? "ignore" : "default"
@@ -1404,6 +1430,7 @@ enum QuickLookRegistration {
         setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)? = nil,
         orderSnapshotProvider: () -> OrderPreferencesSnapshot = { currentOrderPreferencesSnapshot() },
         expectedExtensionURL: URL? = nil,
+        relocatedExtensionURL: URL? = nil,
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
         transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
     ) -> Bool {
@@ -1424,6 +1451,7 @@ enum QuickLookRegistration {
                 setRoleHandlerProvider: setRoleHandlerProvider,
                 orderSnapshotProvider: orderSnapshotProvider,
                 expectedExtensionURL: expectedExtensionURL,
+                relocatedExtensionURL: relocatedExtensionURL,
                 removeLedgerProvider: removeLedgerProvider,
                 transactionIDReaderForTesting: transactionIDReaderForTesting
             )
@@ -1435,13 +1463,18 @@ enum QuickLookRegistration {
         }
     }
 
-    /// Startup convenience helper supplying real role-aware handlers for app launch recovery (H15-02, H15-11).
+    /// Startup convenience helper supplying real role-aware handlers and the current app's relocated
+    /// extension path for app launch recovery (H15-02, H15-11, H29-13).
     @discardableResult
-    static func reconcileStartupGUILedger(at ledgerURL: URL? = nil) -> Bool {
+    static func reconcileStartupGUILedger(
+        at ledgerURL: URL? = nil,
+        appURL: URL = Bundle.main.bundleURL
+    ) -> Bool {
         reconcileInterruptedGUILedger(
             at: ledgerURL,
             roleHandlersProvider: { currentRoleHandlers($0) },
-            setRoleHandlerProvider: { setRoleHandler($0, role: $1, $2) }
+            setRoleHandlerProvider: { setRoleHandler($0, role: $1, $2) },
+            relocatedExtensionURL: appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
         )
     }
 
@@ -1542,6 +1575,7 @@ enum QuickLookRegistration {
         setRoleHandlerProvider: ((String, LSRolesMask, String) -> OSStatus)?,
         orderSnapshotProvider: () -> OrderPreferencesSnapshot,
         expectedExtensionURL: URL?,
+        relocatedExtensionURL: URL? = nil,
         removeLedgerProvider: ((URL) throws -> Void)? = nil,
         transactionIDReaderForTesting: ((URL) throws -> String?)? = nil
     ) -> Bool {
@@ -1689,12 +1723,16 @@ enum QuickLookRegistration {
                                         setRoleHandlerProvider: setRoleHandlerProvider
                                     )
                                     // Verify the final live role triple using positive observable handler lookups:
-                                    // a `nil` lookup means the current handler is unknown/unobservable, so keep
-                                    // the ledger pending rather than retiring a saved backup blindly (H24-27, H25-19).
+                                    // - For roles actually present before (`preViewer != nil` / `preEditor != nil`),
+                                    //   a `nil` lookup means unobservable/unresolved so keep the ledger pending (H24-27, H25-19).
+                                    // - For roles that were genuinely absent before (`nil`), an unchanged `nil` passes
+                                    //   verification while an unreversed FluxMarkdown takeover still fails (H29-07)!
                                     let postLive = roleHandlersProvider(uti)
                                     let hasDistinctSaved = (preViewer != nil && preEditor != nil && !sameApp(preViewer, preEditor))
-                                    let viewerUnsettled = preViewer.map { !isSelfApp($0) } == true && (postLive.viewer == nil || isSelfApp(postLive.viewer))
-                                    let editorUnsettled = preEditor.map { !isSelfApp($0) } == true && (postLive.editor == nil || isSelfApp(postLive.editor))
+                                    let viewerUnsettled = (preViewer.map { !isSelfApp($0) } == true && (postLive.viewer == nil || isSelfApp(postLive.viewer)))
+                                        || (preViewer == nil && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.viewer))
+                                    let editorUnsettled = (preEditor.map { !isSelfApp($0) } == true && (postLive.editor == nil || isSelfApp(postLive.editor)))
+                                        || (preEditor == nil && preAll.map { !isSelfApp($0) } == true && isSelfApp(postLive.editor))
                                     let observedAll = postLive.all ?? currentEditorProvider(uti)
                                     let allUnsettled = !hasDistinctSaved
                                         && preAll.map { !isSelfApp($0) } == true
@@ -1900,7 +1938,12 @@ enum QuickLookRegistration {
                    priorElection == "disabled" || priorElection == "default" || priorElection == "absent" {
                     let resolvedExtURL: URL? = expectedExtensionURL
                         ?? (json["expectedExtensionPath"] as? String).flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
-                    if reconcilePluginElectionRollback(priorElection: priorElection, expectedExtension: resolvedExtURL, runner: runner) {
+                    if reconcilePluginElectionRollback(
+                        priorElection: priorElection,
+                        expectedExtension: resolvedExtURL,
+                        relocatedExtension: relocatedExtensionURL,
+                        runner: runner
+                    ) {
                         json["wrotePluginElection"] = false
                         json["pluginElectionRollbackState"] = "retired"
                         ledgerMutated = true
@@ -2144,7 +2187,8 @@ enum QuickLookRegistration {
                 roleHandlersProvider: roleHandlersProvider,
                 setRoleHandlerProvider: setRoleHandlerProvider,
                 orderSnapshotProvider: orderSnapshotProvider,
-                expectedExtensionURL: nil
+                expectedExtensionURL: nil,
+                relocatedExtensionURL: extensionURL
             )
             if !reconciledPrior {
                 result.errors.append("repair-startup-recovery-unresolved")
@@ -2238,6 +2282,10 @@ enum QuickLookRegistration {
             // Only substitute `targetAll` over a self role during an explicit upgrade snapshot without
             // a distinct split role choice (H10-27).
             let hasPreSplitChoice = (pre.viewer != nil && pre.editor != nil && !sameApp(pre.viewer, pre.editor))
+            // H29-07: Preserve genuinely absent `.viewer`/`.editor` roles as `nil` instead of
+            // fabricating `targetAll` into `preEditorRoles` and verification baselines.
+            // `restoreSingleUTIRoles` already falls back to `targetAll` ONLY when reversing an
+            // actual FluxMarkdown takeover, while an unchanged absent role passes verification!
             let targetViewer: String?
             if let v = pre.viewer {
                 if isSelfApp(v) && hasExplicitUpgradeSnapshot && !hasPreSplitChoice {
@@ -2246,7 +2294,7 @@ enum QuickLookRegistration {
                     targetViewer = v
                 }
             } else {
-                targetViewer = targetAll
+                targetViewer = nil
             }
             let targetEditor: String?
             if let e = pre.editor {
@@ -2256,7 +2304,7 @@ enum QuickLookRegistration {
                     targetEditor = e
                 }
             } else {
-                targetEditor = targetAll
+                targetEditor = nil
             }
             return EditorRoleHandlers(all: targetAll, viewer: targetViewer, editor: targetEditor)
         }
@@ -2963,7 +3011,13 @@ enum QuickLookRegistration {
                         verifyHandler(expected: priorAll, actual: postAll, forType: type)
                     }
                     for (beforeHandler, afterHandler) in roleChecks {
-                        verifyHandler(expected: beforeHandler, actual: afterHandler, forType: type)
+                        if let beforeHandler {
+                            verifyHandler(expected: beforeHandler, actual: afterHandler, forType: type)
+                        } else if let priorAll, !isSelfApp(priorAll), isSelfApp(afterHandler) {
+                            // H29-07: Previously absent role was hijacked by FluxMarkdown and not reversed!
+                            hadRemainingSelfTakeover = true
+                            unconfirmed = true
+                        }
                     }
                 } else {
                     verifyHandler(expected: priorAll, actual: postAll, forType: type)
@@ -3142,6 +3196,36 @@ enum QuickLookRegistration {
                 "otherRegisteredCopies": String(entries.count - matching.count)]
     }
 
+    /// Read-only, path-free pending repair ledger status for `--quicklook-diagnostics` (H29-25).
+    /// Creates no lock files or directories and never echoes paths or raw JSON contents.
+    static func readOnlyPendingLedgerStatus(at ledgerURL: URL? = nil) -> String {
+        let targetURL = ledgerURL ?? resolvedDefaultGUILedgerURL()
+        guard ledgerPathNeedsInspection(at: targetURL) else {
+            return "none"
+        }
+        switch readBoundedLedgerFile(at: targetURL) {
+        case .missing:
+            return "none"
+        case .unreadable:
+            return "unreadable"
+        case .data(let data):
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let state = json["transactionState"] as? String else {
+                return "unreadable"
+            }
+            if state == "committed" {
+                return "committed"
+            }
+            if state == "active" {
+                if let schema = strictInt(json["schemaVersion"]), schema == 2 {
+                    return validateCompleteActiveV2Ledger(json) ? "active" : "unreadable"
+                }
+                return "active"
+            }
+            return "unreadable"
+        }
+    }
+
     static func diagnosticSummary(
         appURL: URL = Bundle.main.bundleURL,
         fileURL: URL? = nil,
@@ -3149,7 +3233,8 @@ enum QuickLookRegistration {
         orderProvider: (() -> [String])? = nil,
         orderStateProvider: () -> SavedOrderState = { currentOrderState() },
         editorProvider: (String) -> String? = currentEditor,
-        defaultsStore: UserDefaults = .standard
+        defaultsStore: UserDefaults = .standard,
+        ledgerURL: URL? = nil
     ) -> String {
         let ext = appURL.appendingPathComponent("Contents/PlugIns/MarkdownPreview.appex")
         let registration = runner("/usr/bin/pluginkit", ["-m", "-A", "-D", "-v", "-i", identifier])
@@ -3185,6 +3270,7 @@ enum QuickLookRegistration {
             }
         }
         fields["defaultMarkdownEditor"] = editorProvider("net.daringfireball.markdown") ?? "unknown"
+        fields["pendingRepairLedger"] = readOnlyPendingLedgerStatus(at: ledgerURL)
         fields["diagnosticSessionSchema"] = "2"
         fields["actualFinderProvider"] = "unknown-registration-is-not-runtime-proof"
         let latestProbe = defaultsStore.string(forKey: "quickLookLastProbeResult") ?? "not-run"

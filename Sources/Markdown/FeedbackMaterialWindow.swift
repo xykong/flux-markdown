@@ -911,7 +911,27 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     /// while unrelated dirty spills still block a clean quit (H22-43, H26-17).
     private static var unresolvedCleanupFailuresByIncident: [UUID: UnresolvedSpillFailureMarker] = [:]
 
-    /// Journaled discard staging transaction written under `.spill.lock` BEFORE renaming
+    /// Test hooks for deterministic fault injection on discard transaction commit writes and
+    /// rollback file writes/removals (H29-06, H29-09).
+    static var discardTransactionWriterForTesting: ((Data, URL, Bool) throws -> Void)? = nil
+    static var afterFirstDiscardRollbackWriteForTesting: ((URL) throws -> Void)? = nil
+    static var discardRollbackRemoverForTesting: ((URL) throws -> Void)? = nil
+
+    private static func writeDiscardTransaction(_ data: Data, to txURL: URL, committed: Bool) throws {
+        if let writer = discardTransactionWriterForTesting {
+            try writer(data, txURL, committed)
+        } else {
+            try PrivateFileWriter.writeAtomic(data, to: txURL)
+        }
+    }
+
+    private static func removeDiscardRollbackFile(at url: URL) throws {
+        if let remover = discardRollbackRemoverForTesting {
+            try remover(url)
+        } else {
+            try FileManager.default.removeItem(at: url)
+        }
+    }
     /// `.flux-discard-stage-*.tmp` so interrupted discards recover uncommitted drafts or finish
     /// committed unlinks on restart and never leave unaccounted private bytes (H26-19).
     private struct DiscardStagingTransaction: Codable {
@@ -1016,10 +1036,23 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         !unresolvedFailedSpillByIncident.isEmpty || !unresolvedCleanupFailuresByIncident.isEmpty
     }
 
-    /// Acknowledges dismissal of a cleanup-only failure for an already-evicted draft without
-    /// claiming disk removal succeeded and without touching any unrelated dirty spill failures (H22-43).
-    static func acknowledgeCleanupFailureDismissed(for incidentID: UUID) {
-        unresolvedCleanupFailuresByIncident.removeValue(forKey: incidentID)
+    /// Returns the active cleanup-failure token for `incidentID` so UI recovery rows bind
+    /// dismissal/restoration strictly to the originating failure without clearing newer tokens (H29-10).
+    static func currentCleanupFailureToken(for incidentID: UUID) -> UUID? {
+        unresolvedCleanupFailuresByIncident[incidentID]?.token
+    }
+
+    /// Acknowledges dismissal or cancellation of a cleanup-only failure for an already-evicted draft
+    /// without claiming disk removal succeeded and without touching any unrelated dirty spill failures
+    /// or newer cleanup tokens (H22-43, H29-10).
+    static func acknowledgeCleanupFailureDismissed(for incidentID: UUID, matchingToken: UUID? = nil) {
+        if let matchingToken {
+            if unresolvedCleanupFailuresByIncident[incidentID]?.token == matchingToken {
+                unresolvedCleanupFailuresByIncident.removeValue(forKey: incidentID)
+            }
+        } else {
+            unresolvedCleanupFailuresByIncident.removeValue(forKey: incidentID)
+        }
     }
 
     static func pendingSiblingCleanupFilenames(for incidentID: UUID) -> Set<String> {
@@ -1604,13 +1637,26 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     seenDiagDigests.insert(Self.textCoverageSignature(parentDiagnostics))
                 }
             }
-            func checkAlternateDiagnostics(includeDiag: Bool, customDiag: String?) {
-                guard allowDiagnosticsCheck, includeDiag, let customDiag else { return }
+            func checkAlternateDiagnostics(includeDiag: Bool, customDiag: String?, isAlternateSnapshot: Bool) {
+                guard includeDiag, let customDiag else { return }
                 guard !customDiag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                 let digest = Self.textCoverageSignature(customDiag)
-                // H23-05: Compare against actual parent export diagnostic bytes even when empty
-                // so a cleared included parent editor never hides unique alternate diagnostics.
-                if let parentDiagnostics {
+                // H23-05 & H29-02: Evaluate whether unique diagnostic edits remain absent from the
+                // exported bytes INDEPENDENTLY of `parentIncludeDiagnostics`! Respect the parent's
+                // opt-out in the exported file (never emit diagnostics here), while retaining the
+                // draft whenever an alternate or saved state holds unique diagnostic edits not
+                // covered by the export.
+                if !allowDiagnosticsCheck {
+                    if isAlternateSnapshot {
+                        hasDistinctAlternateDiag = true
+                    } else if let parentDiagnostics {
+                        if !customDiag.utf8.elementsEqual(parentDiagnostics.utf8) {
+                            hasDistinctAlternateDiag = true
+                        }
+                    } else {
+                        hasDistinctAlternateDiag = true
+                    }
+                } else if let parentDiagnostics {
                     if !customDiag.utf8.elementsEqual(parentDiagnostics.utf8) {
                         hasDistinctAlternateDiag = true
                     }
@@ -1651,14 +1697,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 appendSlot("\(prefix)Complete document", st.documentSlot)
                 appendSlot("\(prefix)Previous document", st.previousDocumentSlot)
                 appendUniqueNotes("\(prefix)Notes", st.notes)
-                checkAlternateDiagnostics(includeDiag: st.includeDiagnostics, customDiag: st.customDiagnostics)
+                checkAlternateDiagnostics(includeDiag: st.includeDiagnostics, customDiag: st.customDiagnostics, isAlternateSnapshot: false)
                 for (altIdx, alt) in st.allAlternates.enumerated() {
                     let altPrefix = "\(prefix)Saved Draft \(altIdx + 1) — "
                     appendSlot("\(altPrefix)Failed fragment", alt.sampleSlot)
                     appendSlot("\(altPrefix)Complete document", alt.documentSlot)
                     appendSlot("\(altPrefix)Previous document", alt.previousDocumentSlot)
                     appendUniqueNotes("\(altPrefix)Notes", alt.notes)
-                    checkAlternateDiagnostics(includeDiag: alt.includeDiagnostics, customDiag: alt.customDiagnostics)
+                    checkAlternateDiagnostics(includeDiag: alt.includeDiagnostics, customDiag: alt.customDiagnostics, isAlternateSnapshot: true)
                 }
             }
             // Diagnostic exclusions are strictly preserved: never emit diagnostics sections here (H22-35).
@@ -1944,7 +1990,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     if stagedErrno == 0 {
                         if restoreFileToOriginal(stagedURL) {
                             if let rbURL {
-                                try? FileManager.default.removeItem(at: rbURL)
+                                do {
+                                    try removeDiscardRollbackFile(at: rbURL)
+                                } catch {
+                                    if !isNoSuchFileError(error) {
+                                        allSettled = false
+                                    }
+                                }
                             }
                         } else {
                             allSettled = false
@@ -2341,36 +2393,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             rollbackStagedPairs(stagedPairs)
                             return
                         }
-                        // H28-07: Persist a durable on-disk rollback copy for EVERY readable entry
-                        // and record it in the uncommitted journal BEFORE unlinking ANY staged file
-                        // so a crash/restart at any unlink boundary restores ALL original files!
-                        var durableReadableEntries: [StagedUnlinkEntry] = []
-                        for item in readableEntries {
-                            if attemptHandle.isCancelled {
-                                cancelledBeforeMutation = true
-                                cleanupCreatedRollbacks()
-                                rollbackStagedPairs(stagedPairs)
-                                return
-                            }
+                        // H28-07 & H29-09: Preallocate deterministic rollback filenames AND persist
+                        // them in the uncommitted journal BEFORE writing ANY `.bak` file to disk so
+                        // an interruption after the first rollback write never leaves an untracked
+                        // backup consuming private material quota!
+                        let plannedReadableEntries: [StagedUnlinkEntry] = readableEntries.map { item in
                             let rbURL = dir.appendingPathComponent("\(Self.discardRollbackPrefix)\(UUID().uuidString).bak")
-                            do {
-                                try PrivateFileWriter.writeAtomic(item.rawData ?? Data(), to: rbURL)
-                                createdRollbackURLs.append(rbURL)
-                                durableReadableEntries.append(StagedUnlinkEntry(
-                                    original: item.original,
-                                    staged: item.staged,
-                                    rollback: rbURL,
-                                    rawData: item.rawData,
-                                    decoded: item.decoded
-                                ))
-                            } catch {
-                                firstError = error
-                                cleanupCreatedRollbacks()
-                                rollbackStagedPairs(stagedPairs)
-                                return
-                            }
+                            return StagedUnlinkEntry(
+                                original: item.original,
+                                staged: item.staged,
+                                rollback: rbURL,
+                                rawData: item.rawData,
+                                decoded: item.decoded
+                            )
                         }
-                        orderedUnlinkEntries = durableReadableEntries
+                        orderedUnlinkEntries = plannedReadableEntries
                         if let soleUnreadable = unreadableEntries.first {
                             // Placed LAST: if its unlink fails, `rename` restores it byte-for-byte
                             // with original permissions; all earlier unlinked files have durable rollback copies!
@@ -2391,12 +2428,32 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         }
                         do {
                             let updatedTxData = try JSONEncoder().encode(transaction)
-                            try PrivateFileWriter.writeAtomic(updatedTxData, to: txURL)
+                            try Self.writeDiscardTransaction(updatedTxData, to: txURL, committed: false)
                         } catch {
                             firstError = error
-                            cleanupCreatedRollbacks()
                             rollbackStagedPairs(stagedPairs)
                             return
+                        }
+                        for (rbIdx, item) in plannedReadableEntries.enumerated() {
+                            if attemptHandle.isCancelled {
+                                cancelledBeforeMutation = true
+                                cleanupCreatedRollbacks()
+                                rollbackStagedPairs(stagedPairs)
+                                return
+                            }
+                            guard let rbURL = item.rollback else { continue }
+                            do {
+                                try PrivateFileWriter.writeAtomic(item.rawData ?? Data(), to: rbURL)
+                                createdRollbackURLs.append(rbURL)
+                                if rbIdx == 0 {
+                                    try Self.afterFirstDiscardRollbackWriteForTesting?(rbURL)
+                                }
+                            } catch {
+                                firstError = error
+                                cleanupCreatedRollbacks()
+                                rollbackStagedPairs(stagedPairs)
+                                return
+                            }
                         }
                     } else {
                         orderedUnlinkEntries = stagedPairs.map {
@@ -2486,8 +2543,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         }
                     }
                     if firstError == nil && !cancelledBeforeMutation {
-                        // All staged drafts are now unlinked; record durable commit marker before
-                        // retiring rollback copies and the transaction journal (`H26-19`, `H27-03`, `H28-07`).
+                        // H26-19, H27-03, H28-07, H29-06: Writing `committed = true` is a CHECKED
+                        // transaction step. Only proceed to remove rollback files and report success
+                        // after the committed marker is durable on disk so startup can NEVER roll
+                        // back a discard reported as successful!
                         transaction.committed = true
                         transaction.entries = orderedUnlinkEntries.map {
                             DiscardStagingTransaction.Entry(
@@ -2496,14 +2555,55 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                                 rollbackFilename: $0.rollback?.lastPathComponent
                             )
                         }
-                        if let committedData = try? JSONEncoder().encode(transaction) {
-                            try? PrivateFileWriter.writeAtomic(committedData, to: txURL)
+                        do {
+                            let committedData = try JSONEncoder().encode(transaction)
+                            try Self.writeDiscardTransaction(committedData, to: txURL, committed: true)
+                        } catch {
+                            // Commit write failed while rollback backups and the uncommitted journal
+                            // are still intact: perform a verified rollback back to originals and
+                            // report failure (`firstError != nil`) rather than false success!
+                            firstError = error
+                            for removed in unlinkedEntries.reversed() {
+                                if let decoded = removed.decoded {
+                                    recoveredDiskStates.append(decoded)
+                                }
+                                var restoredRemoved = false
+                                if let rbURL = removed.rollback {
+                                    let rbRC = Self.performProductionDiscardRename(
+                                        from: rbURL,
+                                        to: removed.original,
+                                        exclusive: false,
+                                        hook: prodRename
+                                    )
+                                    if rbRC == 0 {
+                                        restoredRemoved = true
+                                    }
+                                }
+                                if !restoredRemoved {
+                                    if let rawData = removed.rawData {
+                                        do {
+                                            try PrivateFileWriter.writeAtomic(rawData, to: removed.original)
+                                            if let rbURL = removed.rollback {
+                                                try? FileManager.default.removeItem(at: rbURL)
+                                            }
+                                        } catch {
+                                            incompleteRollback = true
+                                        }
+                                    } else {
+                                        incompleteRollback = true
+                                    }
+                                }
+                            }
+                            if !incompleteRollback {
+                                try? FileManager.default.removeItem(at: txURL)
+                            }
+                            return
                         }
                         afterCommitHook?(incidentID)
                         var allRollbacksRemoved = true
                         for rbURL in createdRollbackURLs {
                             do {
-                                try FileManager.default.removeItem(at: rbURL)
+                                try Self.removeDiscardRollbackFile(at: rbURL)
                             } catch {
                                 if !isNoSuchFileError(error) {
                                     allRollbacksRemoved = false
@@ -6841,6 +6941,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         resourceSelectionRevision &+= 1
         let capturedSelectionRev = resourceSelectionRevision
         validatingResourceSelectionRevision = capturedSelectionRev
+        // H29-12: Capture whether a ZIP was already prepared/active BEFORE clearing it for
+        // validation so choosing a different valid resource set still replaces the stale
+        // "Saved ZIP..." success banner with the selection-changed warning!
+        let hadPreparedOrActiveZIPBeforeValidation = (prepareZIPArbiter != nil) || (zipCommitArbiter != nil) || (packageURL != nil)
         invalidatePendingZIP(clearStatusMessage: false)
         updateActionAvailability()
         // H24-17: Once-only settlement gate per validation attempt + owning-attempt deferred close
@@ -6907,7 +7011,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     && (self.pendingCloseOwnerValidationRevision == nil || self.pendingCloseOwnerValidationRevision == capturedSelectionRev)
                     && (self.pendingCloseFingerprint == nil || self.pendingCloseFingerprint == self.currentPersistedEditFingerprint())
                 if valid {
-                    let hadZIP = (self.zipCommitArbiter != nil) || (self.packageURL != nil)
+                    let hadZIP = hadPreparedOrActiveZIPBeforeValidation || (self.zipCommitArbiter != nil) || (self.packageURL != nil)
                     currentDoc.resources = selectedURLs
                     self.documentSlot = currentDoc
                     self.hasUserEditedLocalMaterials = true
@@ -6915,7 +7019,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     self.resourceSelectionRevision &+= 1
                     self.clearOperationFailure()
                     self.invalidatePendingZIP()
-                    if !hadZIP, case .key("Select only files referenced by this document inside its folder, without symbolic links, within the 20 MB limit.", _) = self.currentStatusKind {
+                    if hadZIP {
+                        self.setStatus(.key("Selection changed. Save a new ZIP before attaching it on GitHub."))
+                    } else if case .key("Select only files referenced by this document inside its folder, without symbolic links, within the 20 MB limit.", _) = self.currentStatusKind {
                         self.setStatus(.none)
                     }
                     self.updateFiles()

@@ -1260,6 +1260,17 @@ final class Round26HostAppTests: XCTestCase {
         XCTAssertTrue(restoredRow.unverifiableMaterialBaseline)
         XCTAssertTrue(restoredRow.materialsDriftDetected)
 
+        // H29-11: When the original parent draft no longer exists after restart, first explicit
+        // Current Version activation identifies the frozen report for review; second activation exports!
+        var firstReviewOK: Bool?
+        _ = freshStore.copyFailedReportSnapshot(failedID, allowChangedMaterials: true, using: { _ in
+            XCTFail("Missing-parent frozen report review must occur before clipboard copy")
+            return true
+        }) { ok in firstReviewOK = ok }
+        XCTAssertTrue(waitUntil { firstReviewOK != nil })
+        XCTAssertEqual(firstReviewOK, false)
+        XCTAssertEqual(freshStore.failedReportSaves.first(where: { $0.id == failedID })?.frozenReportExportReviewed, true)
+
         var approvedCopy: String?
         var approvedOK: Bool?
         _ = freshStore.copyFailedReportSnapshot(failedID, allowChangedMaterials: true, using: { text in

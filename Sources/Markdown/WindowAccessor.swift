@@ -277,13 +277,15 @@ struct WindowAccessor: NSViewRepresentable {
         canonicalPathResolutionQueue.async { [weak window, weak coordinator] in
             let resolved = resolver(url)
             DispatchQueue.main.async {
-                // Require the coordinator to still own this exact window and attachment epoch so a
-                // detached or stopped window never consumes a pending placement for another owner (H22-09).
+                // H22-09 & H29-19: Check attachment & URL identity FIRST. If the user manually
+                // moved or resized while canonical resolution was in flight, discard ONLY a stale
+                // pre-interaction placement under `resolved` (`peeked.sequence <= retiredSeq`,
+                // preserving any newer placement arriving during the lookup!) BEFORE checking the
+                // resolution generation guard!
                 guard let window, let coordinator,
                       coordinator.window === window,
                       coordinator.attachmentEpoch == capturedAttachmentEpoch,
-                      coordinator.currentFileURL == url,
-                      pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value == nextGen else {
+                      coordinator.currentFileURL == url else {
                     completion?(nil)
                     return
                 }
@@ -291,8 +293,6 @@ struct WindowAccessor: NSViewRepresentable {
                     CachedCanonicalPathBox(standardizedPath: stdPath, canonicalPath: resolved),
                     forKey: window
                 )
-                // If the user manually moved or resized while canonical resolution was in flight,
-                // retire any stale pre-interaction placement instead of overwriting their frame (H20-15).
                 let currentInteractionGen = userInteractionStates.object(forKey: window)?.interactionGeneration ?? 0
                 if currentInteractionGen != capturedInteractionGen {
                     let retiredSeq = Self.retiredPlacementSequence(for: window, store: store)
@@ -300,6 +300,10 @@ struct WindowAccessor: NSViewRepresentable {
                        peeked.sequence <= retiredSeq {
                         store.discard(for: url, id: peeked.id, canonicalPath: resolved, allowBlockingResolve: false)
                     }
+                    completion?(nil)
+                    return
+                }
+                guard pendingCanonicalResolveGenByWindow.object(forKey: window)?.uint64Value == nextGen else {
                     completion?(nil)
                     return
                 }
@@ -678,6 +682,7 @@ struct WindowAccessor: NSViewRepresentable {
             return false
         }
         private var isFullScreenTransitionInProgress = false
+        internal var isFullScreenTransitionInProgressForTesting: Bool { isFullScreenTransitionInProgress }
         private var lastScreenID: UInt32?
         private var frameBeforeScreenMove: CGRect?
         private var screenBeforeMoveID: UInt32?
@@ -706,6 +711,14 @@ struct WindowAccessor: NSViewRepresentable {
                 }
             }
             ownedFrameVersion = nil
+            // H29-21: Reset all per-window full-screen transition and cross-screen move state
+            // when detaching from a window so reparenting mid-transition never leaves frame
+            // persistence disabled in the replacement window!
+            isFullScreenTransitionInProgress = false
+            lastScreenID = nil
+            frameBeforeScreenMove = nil
+            screenBeforeMoveID = nil
+            isRestoringCrossScreenSize = false
             window = nil
         }
         

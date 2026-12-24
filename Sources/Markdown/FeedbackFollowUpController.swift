@@ -197,7 +197,10 @@ actor FeedbackGitHubClient {
         request.timeoutInterval = 20
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("FluxMarkdown-Feedback", forHTTPHeaderField: "User-Agent")
-        if let etag = cache[path]?.etag {
+        // H29-22: Capture the validated cache entry alongside its ETag BEFORE suspending on
+        // network I/O so FIFO eviction by concurrent requests cannot lose the body for a 304 reply!
+        let cachedEntryBeforeRequest = cache[path]
+        if let etag = cachedEntryBeforeRequest?.etag {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
 
@@ -226,7 +229,7 @@ actor FeedbackGitHubClient {
         guard let http = response as? HTTPURLResponse else {
             throw FeedbackGitHubError.invalidData
         }
-        if http.statusCode == 304, let previous = cache[path] {
+        if http.statusCode == 304, let previous = cache[path] ?? cachedEntryBeforeRequest {
             return (previous.data, previous.hasNextLink)
         }
         if http.statusCode == 403 || http.statusCode == 429 {
@@ -547,8 +550,74 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var syncGeneration = 0
     private var activeRefreshTask: Task<Void, Never>?
     private var statusMessageKey: String? = nil
+    private var statusMessageArgs: [String] = []
     private var statusOperationKey: FollowUpOperationKey? = nil
     private var isUpdatingManagedStatus = false
+    /// Durable suppression set retaining explicitly untracked incident IDs until their matching
+    /// pending Quick Look direct-registration marker on disk has been durably acknowledged, so a
+    /// subsequent scan or restart cannot undo Stop Tracking (H29-14).
+    private static let suppressedDirectRegistrationsDefaultsKey = "feedback.suppressedDirectRegistrations"
+    private var suppressedDirectRegistrations: Set<UUID> {
+        get {
+            let raw = (defaults.array(forKey: Self.suppressedDirectRegistrationsDefaultsKey) as? [String]) ?? []
+            return Set(raw.compactMap(UUID.init(uuidString:)))
+        }
+        set {
+            if newValue.isEmpty {
+                defaults.removeObject(forKey: Self.suppressedDirectRegistrationsDefaultsKey)
+            } else {
+                defaults.set(newValue.map(\.uuidString).sorted(), forKey: Self.suppressedDirectRegistrationsDefaultsKey)
+            }
+        }
+    }
+
+    private func recordSuppressedDirectRegistration(_ incidentID: UUID) {
+        var current = suppressedDirectRegistrations
+        current.insert(incidentID)
+        suppressedDirectRegistrations = current
+    }
+
+    private func clearSuppressedDirectRegistration(_ incidentID: UUID) {
+        var current = suppressedDirectRegistrations
+        if current.remove(incidentID) != nil {
+            suppressedDirectRegistrations = current
+        }
+    }
+
+    /// Serializes direct-registration acknowledgement on `directRegistrationQueue` and clears the
+    /// durable suppression record ONLY after verifying the marker file is absent on disk (H29-14).
+    private func acknowledgeSuppressedDirectRegistrationsAsync(_ incidentIDs: Set<UUID>) {
+        guard !incidentIDs.isEmpty else { return }
+        let directory = directRegistrationDirectory
+        directRegistrationQueue.async { [weak self] in
+            PendingDirectFeedbackRegistration.acknowledge(incidentIDs, in: directory)
+            var confirmedRemoved = Set<UUID>()
+            for id in incidentIDs {
+                let markerURL = directory.appendingPathComponent(PendingDirectFeedbackRegistration.prefix + id.uuidString + ".json")
+                var st = stat()
+                let gone = markerURL.withUnsafeFileSystemRepresentation { p -> Bool in
+                    guard let p else { return false }
+                    return Darwin.lstat(p, &st) != 0 && errno == ENOENT
+                }
+                if gone {
+                    confirmedRemoved.insert(id)
+                }
+            }
+            Task { @MainActor [weak self] in
+                guard let self, !confirmedRemoved.isEmpty else { return }
+                var current = self.suppressedDirectRegistrations
+                var changed = false
+                for id in confirmedRemoved where !self.pendingUntrackedIncidents.contains(id) {
+                    if current.remove(id) != nil {
+                        changed = true
+                    }
+                }
+                if changed {
+                    self.suppressedDirectRegistrations = current
+                }
+            }
+        }
+    }
     /// Per-Issue notification failure & acceptance tracking ordered by monotonic attempt sequence
     /// so an older reply's late success can never clear a newer attempt's delivery failure, and an
     /// earlier higher reply ID never suppresses a newer failed delivery attempt for an older unread reply (H12-11, H13-17, H14-21).
@@ -689,6 +758,22 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         }
     }
 
+    /// Retires reply-specific copy/open failures and managed status whose reply IDs are no longer
+    /// present in `state.unread` (e.g. after unlinking or untracking the last unread reply's report)
+    /// while preserving entries still shared by another tracked report (H29-24).
+    private func pruneObsoleteReplyRecovery(priorUnread: [FeedbackUnreadReply]) {
+        let remainingReplyIDs = Set(state.unread.map(\.id))
+        let retiredIDs = Set(priorUnread.map(\.id)).subtracting(remainingReplyIDs)
+        for replyID in retiredIDs {
+            dismissFailedCopyLink(forItemID: replyID)
+            clearFailure(for: .replyOpen(replyID))
+            clearStatus(for: .replyOpen(replyID))
+            if focusedReplyID == replyID {
+                focusedReplyID = nil
+            }
+        }
+    }
+
     private func invalidatePendingManualLink(for incident: UUID) {
         if let existing = activeLinkAttemptByIncident.removeValue(forKey: incident) {
             existing.task.cancel()
@@ -757,9 +842,17 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     /// Reconciles live delivered/pending notification owners into `activeNotificationOwnerByIssue`
     /// without overriding a newer in-session accepted attempt (`attemptSeq > 0`) (H27-17).
+    /// When reply checks are disabled, retires any returned system notifications instead of
+    /// repopulating active owners (H29-15).
     func reconcileSystemNotificationOwners() {
         if let provider = deliveredNotificationOwnersProviderForTesting {
             let liveOwners = provider()
+            if !effectiveEnabled {
+                for issueNumber in liveOwners.keys.sorted() {
+                    retireIssueNotification(issueNumber: issueNumber)
+                }
+                return
+            }
             for (issueNumber, replyID) in liveOwners where !replyID.isEmpty {
                 if let existing = activeNotificationOwnerByIssue[issueNumber], existing.attemptSeq > 0 {
                     continue
@@ -791,6 +884,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
+                    // H29-15: Recheck `effectiveEnabled` on callback; retire notifications if disabled!
+                    if !self.effectiveEnabled {
+                        for issueNumber in parsed.keys.sorted() {
+                            self.retireIssueNotification(issueNumber: issueNumber)
+                        }
+                        return
+                    }
                     for (issueNumber, replyID) in parsed {
                         if let existing = self.activeNotificationOwnerByIssue[issueNumber], existing.attemptSeq > 0 {
                             continue
@@ -893,17 +993,26 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         loadedDiscoveryProgressFromDisk = discoveryProgress
     }
 
-    private func setStatusKey(_ key: String, for operation: FollowUpOperationKey? = nil) {
+    private func setStatusKey(_ key: String, args: [String] = [], for operation: FollowUpOperationKey? = nil) {
         statusMessageKey = key
+        statusMessageArgs = args
         statusOperationKey = operation
         isUpdatingManagedStatus = true
-        status = ErrorFeedback.text(key)
+        let template = ErrorFeedback.text(key)
+        if args.isEmpty {
+            status = template
+        } else if args.count == 1 {
+            status = String(format: template, args[0])
+        } else {
+            status = String(format: template, arguments: args.map { $0 as CVarArg })
+        }
         isUpdatingManagedStatus = false
     }
 
     private func clearStatus(for operation: FollowUpOperationKey) {
         if statusOperationKey == operation {
             statusMessageKey = nil
+            statusMessageArgs = []
             statusOperationKey = nil
             isUpdatingManagedStatus = true
             status = ""
@@ -1660,9 +1769,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
                 var newlyAddedIDs = Set<UUID>()
                 var alreadyDurableIDs = Set<UUID>()
+                let suppressedIDs = self.suppressedDirectRegistrations
                 for record in batch.records {
-                    if self.pendingUntrackedIncidents.contains(record.incidentID) {
-                        if !self.hasUnsavedSessionChanges {
+                    if self.pendingUntrackedIncidents.contains(record.incidentID) || suppressedIDs.contains(record.incidentID) {
+                        if !self.hasUnsavedSessionChanges && !self.pendingUntrackedIncidents.contains(record.incidentID) {
                             alreadyDurableIDs.insert(record.incidentID)
                         }
                         continue
@@ -1689,7 +1799,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             self.directRegistrationQueue.async { [weak self] in
                                 PendingDirectFeedbackRegistration.acknowledge(toAck, in: directory)
                                 Task { @MainActor [weak self] in
-                                    self?.finishDirectRegistrationDrainCycle()
+                                    guard let self else { return }
+                                    for id in alreadyDurableIDs {
+                                        self.clearSuppressedDirectRegistration(id)
+                                    }
+                                    self.finishDirectRegistrationDrainCycle()
                                 }
                             }
                         } else {
@@ -1702,7 +1816,11 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     self.directRegistrationQueue.async { [weak self] in
                         PendingDirectFeedbackRegistration.acknowledge(toAck, in: directory)
                         Task { @MainActor [weak self] in
-                            self?.finishDirectRegistrationDrainCycle()
+                            guard let self else { return }
+                            for id in toAck {
+                                self.clearSuppressedDirectRegistration(id)
+                            }
+                            self.finishDirectRegistrationDrainCycle()
                         }
                     }
                 } else {
@@ -1715,6 +1833,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     func register(_ incident: ErrorIncident) {
         guard effectiveEnabled else { return }
         pendingUntrackedIncidents.remove(incident.id)
+        clearSuppressedDirectRegistration(incident.id)
         loadedFromDiskIncidents.remove(incident.id)
         persistedLinkedIssueByIncident.removeValue(forKey: incident.id)
         state.register(incident: incident.id, date: incident.date)
@@ -1727,13 +1846,18 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     func untrack(_ incident: UUID) {
         let priorIssueNumber = state.reports.first(where: { $0.incident == incident })?.issue?.number
+        let priorUnread = state.unread
         invalidatePendingManualLink(for: incident)
         retireIssueOpenRecovery(for: incident, keepingIssueNumber: nil)
         clearFailure(for: .manualLink(incident))
         clearStatus(for: .manualLink(incident))
         pendingUntrackedIncidents.insert(incident)
+        // H29-14: Persist untrack suppression until the matching direct-registration marker on disk
+        // is durably acknowledged after history persistence succeeds!
+        recordSuppressedDirectRegistration(incident)
         pendingRelinkedIssues.removeValue(forKey: incident)
         state.untrack(incident: incident)
+        pruneObsoleteReplyRecovery(priorUnread: priorUnread)
         if let priorIssueNumber {
             retireIssueNotificationIfNoUnread(issueNumber: priorIssueNumber)
         }
@@ -1774,6 +1898,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             completion?(false)
             return
         }
+        let priorUnread = state.unread
         guard state.unlinkIssue(incident: incident, expectedIssueNumber: expectedIssueNumber) else {
             completion?(false)
             return
@@ -1785,6 +1910,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         pendingRelinkedIssues.removeValue(forKey: incident)
         pendingConflictResolutions.removeValue(forKey: incident)
         retireIssueOpenRecovery(for: incident, keepingIssueNumber: nil)
+        pruneObsoleteReplyRecovery(priorUnread: priorUnread)
         clearFailure(for: .commentSyncLimit(incident))
         clearStatus(for: .commentSyncLimit(incident))
         clearFailure(for: .conflictResolve(incident))
@@ -1807,10 +1933,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     func resolveIssueConflict(incident: UUID, adoptConflicting: Bool) {
         do {
             let priorIssueNumber = state.reports.first(where: { $0.incident == incident })?.issue?.number
+            let priorUnread = state.unread
             guard let resolution = try state.resolveIssueConflict(incident: incident, adoptConflicting: adoptConflicting) else { return }
             let afterIssueNumber = state.reports.first(where: { $0.incident == incident })?.issue?.number
             if afterIssueNumber != priorIssueNumber {
                 retireIssueOpenRecovery(for: incident, keepingIssueNumber: afterIssueNumber)
+                pruneObsoleteReplyRecovery(priorUnread: priorUnread)
                 clearFailure(for: .commentSyncLimit(incident))
                 clearStatus(for: .commentSyncLimit(incident))
                 if let priorIssueNumber {
@@ -1878,11 +2006,16 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         } else {
             // Drain and discard any queued Quick Look direct markers while opted out (Q16-11).
             consumePendingDirectRegistrations()
-            // Retire all pending & delivered notifications for tracked Issues when reply checks turn off (H22-57).
-            let trackedIssues = Set(state.reports.compactMap { $0.issue?.number }).union(state.unread.map(\.issue.number))
-            for num in trackedIssues {
+            // Retire all pending & delivered notifications for tracked Issues AND any owners known
+            // only to the notification center / persisted owner map when reply checks turn off (H22-57, H29-15).
+            let trackedIssues = Set(state.reports.compactMap { $0.issue?.number })
+                .union(state.unread.map(\.issue.number))
+                .union(activeNotificationOwnerByIssue.keys)
+                .union(persistedNotificationOwners.keys.compactMap(Int.init))
+            for num in trackedIssues.sorted() {
                 retireIssueNotification(issueNumber: num)
             }
+            reconcileSystemNotificationOwners()
             failedNotificationAttemptByIssue.removeAll()
             clearFailure(for: .notificationDelivery)
             clearStatus(for: .notificationDelivery)
@@ -2329,9 +2462,17 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     // an explicit success message (H16-22).
                     self.clearStatus(for: .historySave)
                     if self.persistRevision == capturedRevision {
+                        let durablyUntrackedIDs = self.pendingUntrackedIncidents
                         self.state = merged
                         self.recordDurableSnapshotBaseline(merged)
                         self.pendingUntrackedIncidents.removeAll()
+                        // H29-14: Serialize acknowledgement of durably untracked direct registrations
+                        // on `directRegistrationQueue`, keeping `suppressedDirectRegistrations` active
+                        // until each marker file is confirmed removed!
+                        let toAckSuppressed = durablyUntrackedIDs.union(self.suppressedDirectRegistrations)
+                        if !toAckSuppressed.isEmpty {
+                            self.acknowledgeSuppressedDirectRegistrationsAsync(toAckSuppressed)
+                        }
                         self.pendingUnlinkedIssues.removeAll()
                         for (id, relink) in relinkedMap {
                             if self.pendingRelinkedIssues[id] == relink,
@@ -2700,18 +2841,24 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     return
                 }
                 let key: String
+                let args: [String]
                 switch error {
-                case .rateLimited:
-                    key = "Could not check replies. Existing reminders are preserved; checking will resume later."
+                case .rateLimited(let until):
+                    // H29-17: Never promise automatic reply-sync resumption for a manual link that
+                    // will not be queued; surface the available retry time and required Link Issue action!
+                    key = Self.manualLinkRateLimitMessageKey
+                    args = [Self.formattedRateLimitTime(until)]
                 default:
                     key = "Could not verify this Issue. Check the link and try again."
+                    args = []
                 }
-                self.setStatusKey(key, for: .manualLink(incident))
+                self.setStatusKey(key, args: args, for: .manualLink(incident))
                 self.recordFailure(
                     key: .manualLink(incident),
                     stage: "follow-up-manual-link",
                     error: error,
                     messageKey: key,
+                    messageArgs: args,
                     recoveryTitle: "Link Issue"
                 )
             } catch {
@@ -3236,6 +3383,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     initialStartPage: Int,
                     initialPerPage: Int,
                     maxPages: Int,
+                    totalPageCap: Int? = nil,
                     emitPartialOnRateLimit: Bool = false
                 ) async throws -> (items: [[String: Any]], hasMore: Bool, nextPage: Int, lastPageLastRow: [String: Any]?, effectivePerPage: Int, restarted: Bool, hitRateLimitPartial: Bool) {
                     var currentStart = initialStartPage
@@ -3244,11 +3392,21 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     var driftRetries = 0
                     let maxDriftRetries = 2
                     while true {
+                        // H29-16: Clamp each page request strictly to the remaining total discovery
+                        // page budget so a resumed scan starting near `maxTotalDiscoveryPages` never
+                        // fetches or auto-links pages past the configured limit!
+                        let effectiveMaxPages: Int
+                        let cap = totalPageCap ?? maxTotalDiscoveryPages
+                        let remaining = cap - currentStart + 1
+                        guard remaining >= 1 else {
+                            return ([], true, currentStart, nil, currentPerPage, restarted, false)
+                        }
+                        effectiveMaxPages = min(maxPages, remaining)
                         do {
                             let res = try await self.github.pages(
                                 "issues?state=all&sort=updated&direction=desc&since=\(sinceISO)",
                                 startPage: currentStart,
-                                maxPages: maxPages,
+                                maxPages: effectiveMaxPages,
                                 perPage: currentPerPage,
                                 boundaryKey: issueBoundaryKey,
                                 emitPartialOnRateLimit: emitPartialOnRateLimit,
@@ -3696,6 +3854,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 initialStartPage: progress.nextPage,
                                 initialPerPage: effectivePerPage,
                                 maxPages: discoveryMaxPages,
+                                totalPageCap: maxTotalDiscoveryPages,
                                 emitPartialOnRateLimit: true
                             )
                             effectivePerPage = resumed.effectivePerPage
@@ -3879,7 +4038,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             sinceISO: progress.sinceISO,
                             initialStartPage: progress.nextPage,
                             initialPerPage: effectivePerPage,
-                            maxPages: discoveryMaxPages
+                            maxPages: discoveryMaxPages,
+                            totalPageCap: maxTotalDiscoveryPages
                         )
                         effectivePerPage = fetched.effectivePerPage
                         pageResult = (fetched.items, fetched.hasMore, fetched.nextPage, fetched.lastPageLastRow)
@@ -4980,6 +5140,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     statusOperationKey = nil
                     status = ""
                 }
+            } else if !statusMessageArgs.isEmpty {
+                let template = ErrorFeedback.text(key)
+                if statusMessageArgs.count == 1 {
+                    status = String(format: template, statusMessageArgs[0])
+                } else {
+                    status = String(format: template, arguments: statusMessageArgs.map { $0 as CVarArg })
+                }
             } else {
                 status = ErrorFeedback.text(key)
             }
@@ -4993,6 +5160,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
 
     private static let rateLimitStatusMessageKey = "GitHub rate limit reached. Checking will resume after %@."
+    private static let manualLinkRateLimitMessageKey = "GitHub rate limit reached. Wait until %@ and select Link Issue again."
     static let githubIssuesListURL = URL(string: "https://github.com/xykong/flux-markdown/issues")!
     static let githubIssuesListLinkKey = "github-issues-list"
 

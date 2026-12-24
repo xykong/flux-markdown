@@ -174,8 +174,41 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// so a slow symlink alias never overtakes a newer document handoff (H22-06).
     private var nextURLEventArrivalSequence: UInt64 = 0
     /// Serializes unified arrival-sequence checks and mutations across position, search, and
-    /// window-placement stores per canonical document (H26-10).
+    /// window-placement stores per canonical document (H26-10), plus requested-URL pre-resolution
+    /// arrival sequences so a late resolution failure never covers a newer successful open (H29-18).
     private static let openRequestSequenceLock = NSLock()
+    private static var latestArrivalSequenceByRequestedPath: [String: UInt64] = [:]
+    private static var requestedPathOrder: [String] = []
+
+    internal static func resetRequestedURLOpenSequencesForTesting() {
+        openRequestSequenceLock.withLock {
+            latestArrivalSequenceByRequestedPath.removeAll()
+            requestedPathOrder.removeAll()
+        }
+    }
+
+    private static func recordRequestedURLArrival(_ sequence: UInt64, for requestedPath: String) {
+        openRequestSequenceLock.withLock {
+            let current = latestArrivalSequenceByRequestedPath[requestedPath] ?? 0
+            if sequence >= current {
+                latestArrivalSequenceByRequestedPath[requestedPath] = sequence
+            }
+            if let existingIdx = requestedPathOrder.firstIndex(of: requestedPath) {
+                requestedPathOrder.remove(at: existingIdx)
+            }
+            requestedPathOrder.append(requestedPath)
+            while requestedPathOrder.count > 256 {
+                let oldest = requestedPathOrder.removeFirst()
+                latestArrivalSequenceByRequestedPath.removeValue(forKey: oldest)
+            }
+        }
+    }
+
+    private static func isRequestedURLArrivalCurrent(_ sequence: UInt64, for requestedPath: String) -> Bool {
+        openRequestSequenceLock.withLock {
+            sequence >= (latestArrivalSequenceByRequestedPath[requestedPath] ?? 0)
+        }
+    }
 
     /// Injectable presenter hook for isolated open-failure tests so superseded URL requests can be
     /// verified without opening modal alerts (`H28-13`).
@@ -193,6 +226,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         onSuperseded: (() -> Void)? = nil
     ) {
         let arrivalSeq = DocumentPositionStore.nextArrivalSequence()
+        let requestedPath = request.fileURL.standardizedFileURL.path
+        Self.recordRequestedURLArrival(arrivalSeq, for: requestedPath)
         nextURLEventArrivalSequence = arrivalSeq
         os_log("Document URL request received; seq=%llu position=%{public}@ placement=%{public}d", type: .info,
                arrivalSeq, request.position == nil ? "none" : "explicit", request.windowPlacement == nil ? 0 : 1)
@@ -202,11 +237,26 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         resolveCanonical(request.fileURL) { result in
             switch result {
             case .failure(let error):
+                // H29-18: Check per-requested-URL arrival sequence BEFORE starting failure capture
+                // AND immediately before presenting so a late resolution error never covers a newer
+                // successful open for the same file URL, while preserving errors for distinct files!
+                guard Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath) else {
+                    onSuperseded?()
+                    return
+                }
                 DocumentOpenSupport.captureOpenFailureAsync(error, for: request.fileURL) { incident in
+                    guard Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath) else {
+                        onSuperseded?()
+                        return
+                    }
                     let recovery = DocumentOpenSupport.recoveryAction(for: incident, targetURL: request.fileURL) {
                         NSDocumentController.shared.openDocument(nil)
                     }
-                    ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                    if let testPresenter = Self.presentOpenFailureForTesting {
+                        testPresenter(incident, recovery.title)
+                    } else {
+                        ErrorFeedback.present(incident, recoveryTitle: recovery.title, recovery: recovery.action)
+                    }
                 }
             case .success(let resolved):
                 let resolvedURL = resolved.url
@@ -1200,6 +1250,14 @@ private struct DocumentPreviewScene: View {
                 starReminder: starReminder,
                 onDiskReload: { text, isTruncated, originalData in
                     file.document.recordDiskReload(text: text, isTruncated: isTruncated, originalData: originalData)
+                },
+                onReadingToolsTrailingInsetChanged: { inset in
+                    // H29-20: Bind toolbar trailing inset directly to this scene's MarkdownWebView
+                    // so two untitled windows (both `fileURL == nil`) or two windows showing the
+                    // same URL never leak toolbar padding across scenes!
+                    if nativeToolbarTrailingInset != inset {
+                        nativeToolbarTrailingInset = inset
+                    }
                 }
             )
 
@@ -1318,11 +1376,6 @@ private struct DocumentPreviewScene: View {
                 to: url,
                 isActiveWindow: isActive
             )
-        }
-        .onReceive(NotificationCenter.default.publisher(for: ReadingToolbarLayout.notification)) { note in
-            guard (note.object as? URL)?.standardizedFileURL == file.fileURL?.standardizedFileURL,
-                  let inset = note.userInfo?["inset"] as? CGFloat else { return }
-            if nativeToolbarTrailingInset != inset { nativeToolbarTrailingInset = inset }
         }
         .onAppear {
             trackedFileURL = file.fileURL

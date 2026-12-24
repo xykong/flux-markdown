@@ -1871,6 +1871,10 @@ enum CLIErrorGuidance {
             nextStepKey = "Reinstall FluxMarkdown from https://github.com/xykong/flux-markdown/releases/latest so the app bundle and Quick Look extension signature are intact."
         } else if stage == "repair-ledger-lock-busy" {
             nextStepKey = "Another Quick Look repair is currently running or did not finish releasing its lock. Wait a moment and retry `FluxMarkdown --repair-quicklook`."
+        } else if stage == "repair-startup-recovery" {
+            nextStepKey = "An earlier Quick Look repair did not finish cleanly or its pending recovery record could not be read. Inspect System Settings > Login Items & Extensions > Quick Look, check `FluxMarkdown --quicklook-diagnostics` (pendingRepairLedger), and verify permissions in Application Support before retrying."
+        } else if stage == "repair-baseline-ledger" || stage == "repair-ledger-lock" {
+            nextStepKey = "FluxMarkdown could not save a pre-repair recovery record before modifying Quick Look settings. Check disk space and permissions in Application Support, then retry `FluxMarkdown --repair-quicklook`."
         } else if stage == "repair-commit-ledger" {
             nextStepKey = "Quick Look settings were updated, but FluxMarkdown could not record repair completion on disk. Check disk space and permissions, then retry `FluxMarkdown --repair-quicklook` so settings are not reverted on next launch."
         } else if result.isSignatureInconclusive {
