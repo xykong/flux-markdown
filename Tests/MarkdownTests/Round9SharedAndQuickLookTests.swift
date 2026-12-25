@@ -382,7 +382,7 @@ final class Round9SharedAndQuickLookTests: XCTestCase {
         XCTAssertTrue(diagText.contains("Notes B"), "Archived diagnostics.txt must match edited Notes B")
 
         XCTAssertThrowsError(try FeedbackAttachmentJob.prepare(reopenDraft, zip: builtZip, expectedZipSHA256: reopenDraft.attachmentZipSHA256)) { error in
-            XCTAssertEqual(error as? FeedbackAttachmentError, .busy, "Journal reuse must reject mismatched notes when diagnostics are included")
+            XCTAssertEqual(error as? FeedbackAttachmentError, .existingJobConflict, "Journal reuse must reject mismatched notes when diagnostics are included")
         }
     }
 

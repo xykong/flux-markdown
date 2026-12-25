@@ -1072,6 +1072,20 @@ final class Round25HostAppTests: XCTestCase {
         let entryID = UUID()
         _ = try writeSpillFixture(in: matSpillDir, filename: "\(originID.uuidString).json", sampleText: "RECOVERED_REPRO_MATERIAL_H25_14")
 
+        // Capture the verified persistent material digest as recorded at original failure time,
+        // then clear all in-memory material registries to simulate a cold relaunch.
+        let digestExp = expectation(description: "compute verified material digest")
+        var expectedDigest: String?
+        FeedbackMaterialWindow.readMaterialExportSupplementAsync(for: originID, forceDiskScan: true) { res in
+            if case .success(let sup) = res {
+                expectedDigest = sup.persistentMaterialVersionDigest
+            }
+            digestExp.fulfill()
+        }
+        wait(for: [digestExp], timeout: 3.0)
+        let verifiedDigest = try XCTUnwrap(expectedDigest)
+        FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
+
         // Write a persisted failed-save payload + index simulating a relaunched app with empty process-local material sets!
         let payloadName = "failed-save-\(entryID.uuidString).md"
         try Data("BASE_REPORT_BODY_H25_14".utf8).write(to: reportSpillDir.appendingPathComponent(payloadName), options: .atomic)
@@ -1091,6 +1105,8 @@ final class Round25HostAppTests: XCTestCase {
                 "isArchivedOldestDraft": true,
                 "needsMaterialReassembly": true,
                 "expectedMaterialEditRevision": 1,
+                "expectedPersistentMaterialVersionDigest": verifiedDigest,
+                "unverifiableMaterialBaseline": false,
                 "parentNotesAtFailure": "small note",
                 "parentIncludeDiagnosticsAtFailure": false,
                 "materialsDriftDetected": false,
@@ -1110,23 +1126,12 @@ final class Round25HostAppTests: XCTestCase {
         wait(for: [recon], timeout: 3.0)
         XCTAssertEqual(store.failedReportSaves.count, 1)
 
-        // Retry save accepting genuine material change across relaunch:
-        // H29-11: First click with missing parent explicitly identifies the frozen snapshot before export;
-        // confirming on the second click writes the frozen snapshot + disk-scanned reproduction materials!
+        // Retrying a failed report after relaunch with matching verified material digest MUST scan
+        // disk (`forceDiskScan: true`) and include the saved reproduction materials directly!
         let outURL = isolation.rootDirectory.appendingPathComponent("h25-14-retried.md")
-        let warnExp = expectation(description: "first click warns missing parent")
-        var warnOK = true
-        store.retrySaveFailedReportSnapshot(entryID, to: outURL, allowChangedMaterials: true) { ok in
-            warnOK = ok
-            warnExp.fulfill()
-        }
-        wait(for: [warnExp], timeout: 3.0)
-        XCTAssertFalse(warnOK, "H29-11: First retry with missing parent must warn before exporting frozen snapshot")
-        XCTAssertEqual(store.failedReportSaves.first?.frozenReportExportReviewed, true)
-
-        let saveExp = expectation(description: "retried save succeeded after frozen-snapshot review")
+        let saveExp = expectation(description: "retried save succeeded with verified disk materials")
         var saveOK = false
-        store.retrySaveFailedReportSnapshot(entryID, to: outURL, allowChangedMaterials: true) { ok in
+        store.retrySaveFailedReportSnapshot(entryID, to: outURL, allowChangedMaterials: false) { ok in
             saveOK = ok
             saveExp.fulfill()
         }

@@ -2550,6 +2550,12 @@ try:
     _gis_pre = {}
     if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
         exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_pre)
+    elif Path('scripts/release-repo-guard.sh').is_file() and not Path('scripts/git_index_sync.py').is_file():
+        _g_txt_pre = Path('scripts/release-repo-guard.sh').read_text(encoding='utf-8')
+        _gm_pre = re.search(r"<<'PY_GIT_INDEX_SYNC'[^\n]*\n(.*?)\nPY_GIT_INDEX_SYNC(?:\n|$)", _g_txt_pre, re.S)
+        if not _gm_pre:
+            raise RuntimeError('scripts/release-repo-guard.sh missing PY_GIT_INDEX_SYNC')
+        exec(_gm_pre.group(1), _gis_pre)
     else:
         sys.path.insert(0, str(Path('scripts').resolve()))
         import git_index_sync as _gis_mod_pre

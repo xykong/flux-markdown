@@ -850,13 +850,13 @@ class Round20ScriptsHardeningTests(unittest.TestCase):
                     staged_cl_bytes = Path(repo / intent['staged_changelog_path']).read_bytes()
                     Path(intent['changelog_swap_path']).write_bytes(staged_cl_bytes)
 
-                # Step 2: First --resume completes CHANGELOG.md swap, then stubbed git fails `commit` ONCE!
+                # Step 2: First --resume completes CHANGELOG.md swap, then stubbed git fails commit creation ONCE!
                 real_git = shutil.which('git')
                 fail_once_flag = tmp / 'fail-commit-once'
                 fail_once_flag.write_text('1', encoding='utf-8')
                 (tools / 'git').write_text(
                     f'#!/bin/bash\n'
-                    f'if [ "$1" = "commit" ] && [ -f "{fail_once_flag}" ]; then rm -f "{fail_once_flag}"; echo "injected commit failure" >&2; exit 1; fi\n'
+                    f'if ([ "$1" = "commit" ] || [ "$1" = "commit-tree" ]) && [ -f "{fail_once_flag}" ]; then rm -f "{fail_once_flag}"; echo "injected commit failure" >&2; exit 1; fi\n'
                     f'exec "{real_git}" "$@"\n',
                     encoding='utf-8',
                 )

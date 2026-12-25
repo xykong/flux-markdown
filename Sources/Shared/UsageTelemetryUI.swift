@@ -337,6 +337,11 @@ final class UsageTelemetrySession {
     }
 
     private func disclose(in view: NSView) {
+        if let existing = disclosureBanner, existing.superview === view {
+            existing.isHidden = IncidentNotice.hasVisibleNotice(in: view)
+            refreshLocalization()
+            return
+        }
         let banner = NSStackView(); banner.orientation = .vertical; banner.alignment = .leading
         banner.wantsLayer = true; banner.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
         banner.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)

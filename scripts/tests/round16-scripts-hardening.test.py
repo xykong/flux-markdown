@@ -453,6 +453,7 @@ class Round16ScriptsHardeningTests(unittest.TestCase):
             git_run(repo, 'config', 'user.name', 'Test')
             (repo / 'scripts').mkdir()
             shutil.copy2(ROOT / 'scripts/release-manifest.py', repo / 'scripts/release-manifest.py')
+            shutil.copy2(ROOT / 'scripts/release-repo-guard.sh', repo / 'scripts/release-repo-guard.sh')
             (repo / '.version').write_text('1.0.0\n', encoding='utf-8')
             (repo / 'CHANGELOG.md').write_text('# Changelog\n\n## [Unreleased]\n- Item\n', encoding='utf-8')
             git_run(repo, 'add', '.')

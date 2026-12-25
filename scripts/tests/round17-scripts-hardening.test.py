@@ -1056,6 +1056,7 @@ class Round17ScriptsHardeningTests(unittest.TestCase):
             git_run(repo, 'config', 'user.name', 'Test')
             (repo / 'scripts').mkdir()
             shutil.copy2(ROOT / 'scripts/release-manifest.py', repo / 'scripts/release-manifest.py')
+            shutil.copy2(ROOT / 'scripts/release-repo-guard.sh', repo / 'scripts/release-repo-guard.sh')
 
             orig_ver = '1.2.0\n'
             orig_cl = '# Changelog\n\n## [Unreleased]\n- Fix partial bump\n'

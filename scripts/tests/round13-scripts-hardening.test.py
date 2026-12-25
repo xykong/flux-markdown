@@ -921,12 +921,24 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                 encoding='utf-8',
             )
             pk_stray.chmod(0o755)
+            pk_ok = tmp / 'pk-ok'
+            pk_ok.write_text(
+                f'#!/bin/bash\n'
+                f'if [ "$1" = "-m" ]; then\n'
+                f'  echo "+    com.xykong.Markdown.QuickLook(1.2.3) Path = {ext_path}"\n'
+                f'  exit 0\n'
+                f'fi\n'
+                f'exit 0\n',
+                encoding='utf-8',
+            )
+            pk_ok.chmod(0o755)
             tools = tmp / 'tools'
             tools.mkdir()
             for tname in ('qlmanage', 'duti'):
                 (tools / tname).write_text('#!/bin/bash\nexit 0\n', encoding='utf-8')
                 (tools / tname).chmod(0o755)
             make_open_ack_shim(tools / 'open')
+            # 3a. B13-13: Fractional 0.4s timeout bounds best-effort priority write and degrades cleanly.
             t0 = time.monotonic()
             r = subprocess.run(
                 ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(new_src)],
@@ -934,7 +946,7 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                     PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin',
                     FLUX_INSTALL_APPDIR=str(apps),
                     FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user.flock'),
-                    FLUX_DEFAULTS_BIN=str(slow_defaults), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(pk_stray),
+                    FLUX_DEFAULTS_BIN=str(slow_defaults), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(pk_ok),
                     FLUX_INSTALL_CMD_TIMEOUT_SECONDS='0.4',
                 ),
                 capture_output=True, text=True, timeout=20,
@@ -945,6 +957,40 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
             self.assertIn('Failed to verify QuickLook displayOrder priority', r.stderr)
             self.assertTrue(slow_write_started.is_file(), 'Priority write slow path must actually have started')
             self.assertLess(elapsed, 3.8, f'Fractional timeout 0.4s must abort BEFORE the full 4.0s sleep (took {elapsed:.2f}s)')
+
+            # 3b. B13-10, B14-18 & B30-08: Stray descendant left by normal zero-exit pluginkit -m
+            # must be reaped AND fail closed (rc=143) instead of proceeding past registration!
+            apps_stray = tmp / 'ApplicationsStray'
+            apps_stray.mkdir()
+            ext_path_stray = apps_stray / 'FluxMarkdown.app/Contents/PlugIns/MarkdownPreview.appex'
+            pk_stray.write_text(
+                f'#!/bin/bash\n'
+                f'if [ "$1" = "-m" ]; then\n'
+                f'  n=0; [ -f "{pk_count_file}" ] && n=$(cat "{pk_count_file}")\n'
+                f'  n=$((n + 1)); echo "$n" > "{pk_count_file}"\n'
+                f'  if [ "$n" -eq 2 ]; then\n'
+                f'    /usr/bin/python3 -c \'import os, pathlib, sys, time; pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding="utf-8"); time.sleep(30)\' "{stray_pid_file}" >/dev/null 2>&1 &\n'
+                f'    sleep 0.1\n'
+                f'  fi\n'
+                f'  echo "+    com.xykong.Markdown.QuickLook(1.2.3) Path = {ext_path_stray}"\n'
+                f'  exit 0\n'
+                f'fi\n'
+                f'exit 0\n',
+                encoding='utf-8',
+            )
+            pk_stray.chmod(0o755)
+            r_stray = subprocess.run(
+                ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(new_src)],
+                env=clean_git_env(
+                    PATH=f'{tools}:/usr/bin:/bin:/usr/sbin:/sbin',
+                    FLUX_INSTALL_APPDIR=str(apps_stray),
+                    FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user-stray.flock'),
+                    FLUX_DEFAULTS_BIN=str(slow_defaults), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(pk_stray),
+                    FLUX_INSTALL_CMD_TIMEOUT_SECONDS='0.4',
+                ),
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(r_stray.returncode, 143, f'B30-08: Forced SIGTERM on stray descendant must fail closed (143): {r_stray.stderr}')
             self.assertTrue(stray_pid_file.is_file(), 'B14-18: Verification pluginkit -m query must have spawned the stray worker')
             spid = int(stray_pid_file.read_text(encoding='utf-8').strip())
             # B15-43: Never send an unconditional SIGKILL to a numeric PID after confirming it disappeared!

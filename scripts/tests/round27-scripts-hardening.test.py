@@ -221,11 +221,16 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
                     ['/bin/bash', str(ROOT / 'scripts/install.sh'), 'Release', 'true', 'release', str(src)],
                     cwd=ROOT, env=env, capture_output=True, text=True, timeout=30,
                 )
-                self.assertNotEqual(res.returncode, 0, f'Expected registration failure, got 0: {res.stdout}')
-                self.assertIn('restored', res.stderr, f'Reverse swap rollback must have executed: {res.stderr}')
+                self.assertNotEqual(res.returncode, 0, f'Expected failure, got 0: {res.stdout}')
+                if label == 'lf':
+                    # B30-09: Paths containing LF/CR are rejected upfront BEFORE touching any directory.
+                    self.assertEqual(res.returncode, 2, f'Expected upfront path validation exit 2: {res.stderr}')
+                    self.assertIn('must not contain newline', res.stderr)
+                else:
+                    self.assertIn('restored', res.stderr, f'Reverse swap rollback must have executed: {res.stderr}')
                 self.assertTrue(sentinel.is_file(), f'B27-01 ({label}): sibling directory file was deleted!')
                 self.assertEqual(sentinel.read_text(encoding='utf-8'), 'precious-sibling-data')
-                # Original 1.0.0 bundle must be cleanly restored at appdir/FluxMarkdown.app
+                # Original 1.0.0 bundle must remain cleanly intact at appdir/FluxMarkdown.app
                 restored_plist = plistlib.loads((appdir / 'FluxMarkdown.app/Contents/Info.plist').read_bytes())
                 self.assertEqual(restored_plist['CFBundleShortVersionString'], '1.0.0')
                 # No leftover quarantine directories inside appdir
@@ -344,10 +349,18 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
                     env={**env_base, 'FLUX_TEST_KILL_AFTER_COMMIT_TXN': '1'},
                     capture_output=True, text=True, timeout=30,
                 )
+                if label == 'lf':
+                    # B30-09: Vendor installer rejects LF/CR paths upfront BEFORE staging or writing any journal!
+                    self.assertEqual(r1.returncode, 2, f'Expected upfront path rejection exit 2: {r1.stderr}')
+                    self.assertIn('must not contain newline', r1.stderr)
+                    self.assertFalse((appdir / '.flux-install.txn.json').exists(), 'Rejected LF path must not write journal')
+                    live_plist = plistlib.loads((appdir / 'FluxMarkdown.app/Contents/Info.plist').read_bytes())
+                    self.assertEqual(live_plist['CFBundleShortVersionString'], '1.0.0')
+                    continue
                 self.assertNotEqual(r1.returncode, 0, 'First run should kill after writing committed txn')
                 self.assertTrue((appdir / '.flux-install.txn.json').is_file(), 'Journal must exist after interrupted commit')
 
-                # Second identical invocation must losslessly decode the LF/US path from the journal
+                # Second identical invocation must losslessly decode the US path from the journal
                 # and complete/retire the committed upgrade cleanly without target mismatch!
                 r2 = subprocess.run(
                     ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(new_src), '--appdir', str(appdir)],
@@ -1200,10 +1213,10 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
             sha = hashlib.sha256(new_pf).hexdigest()
             r_stop = subprocess.run(
                 [sys.executable, '-c', commit_code, 'v1.2.3', sha],
-                cwd=tmp, env={**env, 'FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF': '1'},
+                cwd=tmp, env={**env, 'PYTHONPATH': str(ROOT / 'scripts'), 'FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF': '1'},
                 capture_output=True, text=True,
             )
-            self.assertEqual(r_stop.returncode, 96)
+            self.assertEqual(r_stop.returncode, 96, r_stop.stderr)
             # Confirm HEAD advanced AND git status reports MM macports/Portfile!
             st_mid = subprocess.check_output(['git', 'status', '--porcelain', '--', 'macports/Portfile'], cwd=tmp, env=env, text=True)
             self.assertIn('macports/Portfile', st_mid)
@@ -1223,10 +1236,10 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
             sha2 = hashlib.sha256(new_pf2).hexdigest()
             r_stop2 = subprocess.run(
                 [sys.executable, '-c', commit_code, 'v1.2.4', sha2],
-                cwd=tmp, env={**env, 'FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF': '1'},
+                cwd=tmp, env={**env, 'PYTHONPATH': str(ROOT / 'scripts'), 'FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF': '1'},
                 capture_output=True, text=True,
             )
-            self.assertEqual(r_stop2.returncode, 96)
+            self.assertEqual(r_stop2.returncode, 96, r_stop2.stderr)
             other_oid = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input='user-staged-edit\n', cwd=tmp, env=env, text=True).strip()
             subprocess.run(['git', 'update-index', '--cacheinfo', f'100644,{other_oid},macports/Portfile'], cwd=tmp, env=env, check=True)
             r_refuse = subprocess.run(

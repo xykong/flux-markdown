@@ -715,6 +715,8 @@ exit 1
             git_run(repo, 'init', '-b', 'master')
             git_run(repo, 'config', 'user.email', 'test@example.com')
             git_run(repo, 'config', 'user.name', 'Test')
+            (repo / 'scripts').mkdir()
+            shutil.copy2(ROOT / 'scripts/release-repo-guard.sh', repo / 'scripts/release-repo-guard.sh')
             orig_ver = '1.2.0\n'
             orig_cl = '# Changelog\n\n## [Unreleased]\n- Item\n'
             new_ver = '1.3.1\n'

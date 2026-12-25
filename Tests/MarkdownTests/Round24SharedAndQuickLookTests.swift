@@ -668,7 +668,7 @@ final class Round24SharedAndQuickLookTests: XCTestCase {
         XCTAssertEqual(legacyRepaired.key, legacyKey)
         XCTAssertTrue(FileManager.default.fileExists(atPath: legacyRepaired.zip.path))
 
-        // Control: uploaded job with missing ZIP must NEVER be replaced locally (must throw .busy).
+        // Control: uploaded job with missing ZIP must NEVER be replaced locally (must throw .existingJobConflict).
         let uploadedIncident = ErrorIncident(kind: .renderer, source: .app)
         let uploadedKey = String(repeating: "e", count: 64)
         let uploadedJob = FeedbackAttachmentJob(
@@ -693,7 +693,7 @@ final class Round24SharedAndQuickLookTests: XCTestCase {
         let uploadedDraft = try XCTUnwrap(FeedbackAttachmentJob.loadIfPresent(uploadedIncident.id)).draft()
         uploadedDraft.attachmentFingerprint = "changed-fp"
         XCTAssertThrowsError(try FeedbackAttachmentJob.prepare(uploadedDraft, zip: legacyZip)) { err in
-            XCTAssertEqual(err as? FeedbackAttachmentError, .busy)
+            XCTAssertEqual(err as? FeedbackAttachmentError, .existingJobConflict)
         }
     }
 

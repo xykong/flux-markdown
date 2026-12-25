@@ -220,9 +220,9 @@ class Round28ScriptsHardeningTests(unittest.TestCase):
             self.assertNotEqual(r_st.returncode, 0, 'Stage cleanup must reject non-regular entry at known metadata filename!')
             self.assertTrue((stage_dir / '.flux-stage-meta.json' / 'keep.txt').is_file(), 'Precious data must remain untouched!')
 
-        # B28-05 & B29-10: install.sh resolves relative EXPLICIT_APP_PATH / APP_PATH against ORIG_PWD before cd PROJECT_ROOT!
+        # B28-05, B29-10 & B30-09: install.sh resolves relative EXPLICIT_APP_PATH / APP_PATH against ORIG_PWD before cd PROJECT_ROOT!
         self.assertIn('ORIG_PWD="$(pwd)"', dev_src)
-        self.assertIn('EXPLICIT_APP_PATH=$(_resolve_install_path "$EXPLICIT_APP_PATH")', dev_src)
+        self.assertIn('EXPLICIT_APP_PATH_SENTINEL=$(_resolve_install_path "APP_PATH" "$EXPLICIT_APP_PATH")', dev_src)
 
     def test_b28_06_to_08_update_harnesses(self):
         # B28-06: prepare-acceptance-app.sh and prepare.py reject overlapping output via symlinked parent BEFORE mkdir!
