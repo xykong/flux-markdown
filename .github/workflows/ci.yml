@@ -29,6 +29,11 @@ jobs:
       - name: Check internal Markdown links
         run: bash scripts/check-links.sh
 
+      - name: Check Mermaid diagrams in docs
+        uses: jasonworden/mermaid-lint-action@2d000e1499185fc65d0f3cda77fd94b391367beb # v1.5.0
+        with:
+          files: 'README*.md docs/**/*.md'
+
       - name: Test workflow security and Feishu notification payloads
         run: node --test scripts/tests/feishu-notify.test.cjs scripts/tests/feishu-upstream-watch.test.cjs scripts/tests/workflow-security.test.cjs
 
