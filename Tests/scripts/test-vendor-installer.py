@@ -283,18 +283,45 @@ elif cmd == "delete":
         subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(app)], check=True, capture_output=True)
         return app
 
-    def invoke(self, source, receipt_name='receipt', extra_env=None):
-        env = {k: v for k, v in os.environ.items() if not k.startswith('FLUX_QL_USER_')}
+    def child_env(self, **overrides):
+        """B31-43: Single sanitized child environment builder stripping ALL inherited FLUX_TEST_*
+        hooks and installer overrides so a caller's environment can never write to an external
+        barrier path or change installer behavior."""
+        stripped_exact = {
+            'FLUX_DEFAULTS_BIN',
+            'FLUX_LSREGISTER_BIN',
+            'FLUX_PLUGINKIT_BIN',
+            'FLUX_REGISTER_ONLY_ACK_TOKEN',
+            'FLUX_LOCK_CONTENTION_FILE',
+        }
+        stripped_prefixes = (
+            'FLUX_TEST_',
+            'FLUX_QL_',
+            'FLUX_INSTALL_',
+        )
+        env = {
+            k: v for k, v in os.environ.items()
+            if k not in stripped_exact and not k.startswith(stripped_prefixes)
+        }
         env.update(
             FLUX_QL_USER_LOCK_FILE=str(self.ql_user_lock_file),
             FLUX_QL_USER_COMMIT_STATE_FILE=str(self.ql_user_commit_state_file),
+        )
+        for k, v in overrides.items():
+            if v is None:
+                env.pop(k, None)
+            else:
+                env[k] = str(v)
+        return env
+
+    def invoke(self, source, receipt_name='receipt', extra_env=None):
+        env = self.child_env(
             FLUX_TEST_RECEIPT=str(self.base / receipt_name),
             FLUX_DEFAULTS_BIN=str(self.defaults_shim),
             FLUX_LSREGISTER_BIN=str(self.noop_shim),
             FLUX_PLUGINKIT_BIN=str(self.noop_shim),
+            **(extra_env or {}),
         )
-        if extra_env:
-            env.update(extra_env)
         return subprocess.run(
             ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(source), '--appdir', str(self.apps)],
             env=env, capture_output=True, text=True, timeout=30
@@ -362,8 +389,7 @@ elif cmd == "delete":
         self.app(self.apps, 'old')
         src = self.app(self.base / 'dev-src', 'new', with_nested_bundle=True)
         self.fail_first_export_flag.write_text('fail-once')
-        env = dict(
-            os.environ,
+        env = self.child_env(
             PATH=self.safe_dev_path,
             FLUX_INSTALL_APPDIR=str(self.apps),
             FLUX_DEFAULTS_BIN=str(self.defaults_shim),
@@ -453,8 +479,7 @@ elif cmd == "delete":
         entered = self.base / 'kill-entered'
         never_release = self.base / 'never-release'
         hanging_src = self.app(self.base / 'src-hang', 'hang', enter_signal=entered, wait_release=never_release)
-        env = dict(
-            os.environ,
+        env = self.child_env(
             FLUX_TEST_RECEIPT=str(self.base / 'receipt-kill'),
             FLUX_DEFAULTS_BIN=str(self.defaults_shim),
             FLUX_LSREGISTER_BIN=str(self.noop_shim),
@@ -569,18 +594,9 @@ elif cmd == "delete":
                         lsregister_used = self.noop_shim
                         pid_file = sig_dir / 'installer.pid'
                         if boundary == 'after-move-old':
-                            mv_shim = sig_dir / 'mv'
-                            mv_shim.write_text(
-                                f'#!/bin/bash\n'
-                                f'/bin/mv "$@"\n'
-                                f'rc=$?\n'
-                                f'if [ "$rc" -eq 0 ] && [ ! -f "{fired_flag}" ] && printf "%s" "$2" | grep -Fq "previous.app"; then\n'
-                                f'  touch "{fired_flag}"\n'
-                                f'  kill -{sig_name} "$PPID"\n'
-                                f'fi\n'
-                                f'exit "$rc"\n'
-                            )
-                            mv_shim.chmod(0o755)
+                            # B31-09 replaced plain `mv` with atomic RENAME_EXCL; trigger signal
+                            # via the explicit narrow post-backup-move hook.
+                            pass
                         elif boundary == 'after-place-new' and installer == 'dev':
                             # Atomic renameatx_np replaces mv for placement (P2-01), so fire immediately after placement at lsregister.
                             # Target the actual saved installer PID (NOT $PPID, which is the Perl command supervisor — B12-45).
@@ -654,8 +670,7 @@ elif cmd == "delete":
                             )
                             bin_path.chmod(0o755)
                             subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(src)], check=True, capture_output=True)
-                        env = dict(
-                            os.environ,
+                        env = self.child_env(
                             PATH=f'{sig_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
                             FLUX_TEST_RECEIPT=str(sig_dir / 'receipt'),
                             FLUX_INSTALL_APPDIR=str(self.apps),
@@ -665,6 +680,8 @@ elif cmd == "delete":
                         )
                         if boundary == 'after-move-old':
                             env['FLUX_TEST_DISABLE_RENAME_SWAP'] = '1'
+                            env['FLUX_TEST_SIGNAL_AFTER_BACKUP_MOVE'] = sig_name
+                            env['FLUX_TEST_SIGNAL_AFTER_BACKUP_FIRED_FILE'] = str(fired_flag)
                         cmd = (
                             ['/bin/bash', str(ROOT / 'scripts/install-flux-markdown.sh'), '--source', str(src), '--appdir', str(self.apps)]
                             if installer == 'vendor'
@@ -708,29 +725,16 @@ elif cmd == "delete":
 
                 shim_dir = self.base / f'p201-shims-{installer}'
                 shim_dir.mkdir(exist_ok=True)
-                mv_shim = shim_dir / 'mv'
-                # Right after moving old FluxMarkdown.app -> previous.app, simulate an external
-                # non-locked writer recreating FluxMarkdown.app with the `concurrent` bundle!
-                mv_shim.write_text(
-                    f'#!/bin/bash\n'
-                    f'/bin/mv "$@"\n'
-                    f'rc=$?\n'
-                    f'if [ "$rc" -eq 0 ] && printf "%s" "$2" | grep -Fq "previous.app"; then\n'
-                    f'  /usr/bin/ditto "{concurrent_src}" "{target}"\n'
-                    f'fi\n'
-                    f'exit "$rc"\n'
-                )
-                mv_shim.chmod(0o755)
                 for tool in ('qlmanage', 'duti'):
                     t = shim_dir / tool
                     t.write_text('#!/bin/bash\nexit 0\n')
                     t.chmod(0o755)
                 self.write_open_ack_shim(shim_dir / 'open')
 
-                env = dict(
-                    os.environ,
+                env = self.child_env(
                     PATH=f'{shim_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
                     FLUX_TEST_DISABLE_RENAME_SWAP='1',
+                    FLUX_TEST_CONCURRENT_TARGET_SRC=str(concurrent_src),
                     FLUX_TEST_RECEIPT=str(shim_dir / 'receipt'),
                     FLUX_INSTALL_APPDIR=str(self.apps),
                     FLUX_DEFAULTS_BIN=str(self.defaults_shim),
@@ -783,8 +787,7 @@ elif cmd == "delete":
             f'sys.exit(res.returncode)\n'
         )
         partial_defaults.chmod(0o755)
-        env = dict(
-            os.environ,
+        env = self.child_env(
             PATH=f'{tool_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
             FLUX_INSTALL_APPDIR=str(self.apps),
             FLUX_DEFAULTS_BIN=str(partial_defaults),
@@ -917,8 +920,7 @@ elif cmd == "delete":
                         'displayOrder': ['com.other.QuickLook'],
                         'userHasOrdered': False,
                     }))
-                    env = dict(
-                        os.environ,
+                    env = self.child_env(
                         PATH=f'{tool_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
                         FLUX_TEST_DISABLE_RENAME_SWAP=disable_swap,
                         FLUX_TEST_RECEIPT=str(tool_dir / 'receipt'),
@@ -971,8 +973,7 @@ elif cmd == "delete":
             f'exit 0\n'
         )
         duti_shim.chmod(0o755)
-        env = dict(
-            os.environ,
+        env = self.child_env(
             PATH=f'{tool_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
             FLUX_INSTALL_APPDIR=str(self.apps),
             FLUX_DEFAULTS_BIN=str(self.defaults_shim),
@@ -1029,8 +1030,7 @@ elif cmd == "delete":
             f'sys.exit(res.returncode)\n'
         )
         concurrent_defaults.chmod(0o755)
-        env = dict(
-            os.environ,
+        env = self.child_env(
             PATH=f'{tool_dir}:/usr/bin:/bin:/usr/sbin:/sbin',
             FLUX_INSTALL_APPDIR=str(self.apps),
             FLUX_DEFAULTS_BIN=str(concurrent_defaults),
@@ -1112,6 +1112,26 @@ elif cmd == "delete":
                 self.assertIn('Timed out waiting for concurrent FluxMarkdown installer lock', res.stderr)
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+    # MARK: - B31-43: Inherited FLUX_TEST_* hooks in caller env cannot write to external barrier files
+
+    def test_inherited_flux_test_barrier_hook_is_stripped_during_rollback(self):
+        barrier = self.base / 'external-barrier.txt'
+        barrier.write_text('untouched-sentinel', encoding='utf-8')
+        prev = os.environ.get('FLUX_TEST_ROLLBACK_SWAP_READY_FILE')
+        os.environ['FLUX_TEST_ROLLBACK_SWAP_READY_FILE'] = str(barrier)
+        try:
+            self.app(self.apps, 'old')
+            source = self.app(self.base / 'source-b43', 'new', failure=True, mutate_prefs=True)
+            res = self.invoke(source, 'receipt-b43')
+            self.assertEqual(res.returncode, 42, res.stdout + res.stderr)
+            self.assertEqual(barrier.read_text(encoding='utf-8'), 'untouched-sentinel')
+        finally:
+            if prev is None:
+                os.environ.pop('FLUX_TEST_ROLLBACK_SWAP_READY_FILE', None)
+            else:
+                os.environ['FLUX_TEST_ROLLBACK_SWAP_READY_FILE'] = prev
 
 
 if __name__ == '__main__':

@@ -87,6 +87,7 @@ txn_file="$app_dir/.flux-install.txn.json"
 txn_owned_by_this_run=false
 work=""
 owned_work=""
+run_stage_dir=""
 work_dir_id=""
 placed=false
 staged_object_id=""
@@ -404,16 +405,25 @@ if ($group_alive->()) {
     $SIG{HUP} = "IGNORE";
     $SIG{INT} = "IGNORE";
     $SIG{TERM} = "IGNORE";
-    my $grace = $now->() + 0.5;
-    while ($now->() < $grace && $group_alive->()) {
-        my $rem = $grace - $now->();
-        last if $rem <= 0;
-        sleep($rem < 0.02 ? $rem : 0.02);
+    # B31-21: Cap natural descendant drain strictly at the remaining overall command budget
+    # (never grant a fresh 500ms window past $deadline) and recheck expiry after natural exit.
+    if (!$timed_out && !$interrupted_sig) {
+        my $grace = $now->() + 0.5;
+        $grace = $deadline if $deadline < $grace;
+        while ($now->() < $grace && $group_alive->()) {
+            my $rem = $grace - $now->();
+            last if $rem <= 0;
+            sleep($rem < 0.02 ? $rem : 0.02);
+        }
+        my $after_drain = $now->();
+        if ($after_drain > $deadline || ($group_alive->() && $after_drain >= $deadline)) {
+            $timed_out = 1;
+        }
     }
     if ($group_alive->()) {
         # B30-08: Record forced group termination BEFORE sending the first SIGTERM so even
         # TERM-responsive lingering descendants fail closed instead of returning 0!
-        $forced_group_term = 1;
+        $forced_group_term = 1 if !$timed_out && !$interrupted_sig;
         kill "TERM", -$pid;
         my $td = $now->() + 1.0;
         while ($now->() < $td && $group_alive->()) {
@@ -422,7 +432,7 @@ if ($group_alive->()) {
             sleep($rem < 0.05 ? $rem : 0.05);
         }
         if ($group_alive->()) {
-            $forced_group_kill = 1;
+            $forced_group_kill = 1 if !$timed_out && !$interrupted_sig;
             kill "KILL", -$pid;
             my $kd = $now->() + 5.0;
             while ($now->() < $kd && $group_alive->()) {
@@ -3416,10 +3426,12 @@ on_signal() {
 }
 
 is_committed_txn_for_this_run() {
-    # B21-01 (P1): Gate EXIT-time journal inspection/retirement strictly on BOTH held locks,
-    # non-empty staging identity belonging to THIS run, and supported schema version (1 or 2).
+    # B21-01 (P1) & B31-22: Gate EXIT-time journal inspection/retirement strictly on BOTH held locks,
+    # the immutable run staging identity ($run_stage_dir, kept separate from mutable $owned_work),
+    # and supported schema version (1 or 2).
+    local stage_id_path="${run_stage_dir:-${owned_work:-}}"
     [ "${lock_acquired:-false}" = true ] && [ "${ql_user_lock_acquired:-false}" = true ] || return 1
-    [ -n "${staged_object_id:-}" ] && [ -n "${owned_work:-}" ] || return 1
+    [ -n "${staged_object_id:-}" ] && [ -n "$stage_id_path" ] || return 1
     [ -n "${txn_file:-}" ] && [ -f "$txn_file" ] && [ ! -L "$txn_file" ] || return 1
     /usr/bin/perl -MEncode -MJSON::PP -e '
         my ($txn, $target_raw, $staged_id, $stage_dir_raw) = @ARGV;
@@ -3438,7 +3450,7 @@ is_committed_txn_for_this_run() {
         exit 1 unless ($rec->{staged_id} // "") eq $staged_id;
         exit 1 unless ($rec->{stage_dir} // "") eq $stage_dir;
         exit 0;
-    ' -- "$txn_file" "${target:-}" "${staged_object_id:-}" "${owned_work:-}" 2>/dev/null
+    ' -- "$txn_file" "${target:-}" "${staged_object_id:-}" "$stage_id_path" 2>/dev/null
 }
 
 cleanup() {
@@ -3486,7 +3498,9 @@ cleanup() {
                 printf 'Retaining cleanup journal %s because post-commit staging cleanup of %s was not verified (rc=%s).\n' "$txn_file" "$owned_work" "$post_clean_rc" >&2
             fi
         fi
-        if [ "$post_clean_rc" -eq 0 ] && [ "$keep_work" = false ] && [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ] && is_committed_txn_for_this_run; then
+        if [ "$post_clean_rc" -eq 0 ] && [ "$keep_work" = false ] && [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ] \
+            && [ -n "$run_stage_dir" ] && [ ! -e "$run_stage_dir" ] && [ ! -L "$run_stage_dir" ] \
+            && is_committed_txn_for_this_run; then
             rm -f "$txn_file" || true
         fi
     elif [ "$install_completed" != true ] && [ -n "$owned_work" ] && [ -d "$owned_work" ]; then
@@ -4070,6 +4084,7 @@ ql_commit_tx_id=$(/usr/bin/perl -e 'open(my $f, "<:raw", "/dev/urandom") or die;
 verify_replaceable_target "$target"
 work=$(umask 077 && mktemp -d "$app_dir/.flux-install.XXXXXX")
 owned_work="$work"
+run_stage_dir="$work"
 work_dir_id=$(/usr/bin/stat -f '%d:%i' "$work" 2>/dev/null || true)
 commit_txn_failed=false
 # Resolve snapshot errors BEFORE copying, placing, modifying preferences, or starting repair.
@@ -4279,10 +4294,35 @@ JXA_REV_PREV
         fi
     fi
     if [ "$swap_completed" != true ]; then
-        mv "$target" "$work/previous.app"
+        if [ "${FLUX_TEST_OCCUPY_PREVIOUS_SLOT:-0}" = "1" ]; then
+            mkdir -p "$work/previous.app"
+        fi
+        # B31-09: Use atomic exclusive rename (RENAME_EXCL) for the backup move too so an occupied
+        # $work/previous.app directory can NEVER nest $target into previous.app/FluxMarkdown.app!
+        backup_move_rc=0
+        /usr/bin/osascript -l JavaScript - "$target" "$work/previous.app" <<'JXA_BACKUP_EXCL' >/dev/null 2>&1 || backup_move_rc=$?
+ObjC.import('Foundation');
+ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
+function run(argv) {
+    var rc = $.renameatx_np(-2, argv[0], -2, argv[1], 4);
+    if (rc !== 0) throw Error('backup RENAME_EXCL failed rc=' + rc);
+}
+JXA_BACKUP_EXCL
+        if [ "$backup_move_rc" -ne 0 ]; then
+            keep_work_on_exit=true
+            cur_untouched_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+            if [ "$cur_untouched_id" = "$initial_target_id" ] && [ ! -L "$target" ]; then
+                txn_owned_by_this_run=false
+                rm -f "$txn_file" || true
+            fi
+            printf 'Atomic exclusive backup move of %s to %s/previous.app failed (rc=%s; slot may be occupied); left live target in place and preserved %s.\n' "$target" "$work" "$backup_move_rc" "$work" >&2
+            exit 1
+        fi
         moved_prev_id=$(/usr/bin/stat -f '%d:%i' "$work/previous.app" 2>/dev/null || true)
-        if [ "$moved_prev_id" != "$initial_target_id" ] || ! validate_flux_bundle_at_path "$work/previous.app"; then
-            if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_RACE'
+        if [ -z "$moved_prev_id" ] || [ "$moved_prev_id" != "$initial_target_id" ] || [ -e "$work/previous.app/FluxMarkdown.app" ] || [ -L "$work/previous.app/FluxMarkdown.app" ] || ! validate_flux_bundle_at_path "$work/previous.app"; then
+            restore_race_ok=false
+            if [ -n "$moved_prev_id" ] && [ ! -e "$work/previous.app/FluxMarkdown.app" ] && [ ! -L "$work/previous.app/FluxMarkdown.app" ]; then
+                if /usr/bin/osascript -l JavaScript - "$work/previous.app" "$target" <<'JXA_RESTORE_RACE'
 ObjC.import('Foundation');
 ObjC.bindFunction('renameatx_np', ['int', ['int', 'string', 'int', 'string', 'unsigned int']]);
 function run(argv) {
@@ -4290,14 +4330,33 @@ function run(argv) {
     if (rc !== 0) throw Error('restore race failed rc=' + rc);
 }
 JXA_RESTORE_RACE
-            then
+                then
+                    restored_race_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
+                    if [ "$restored_race_id" = "$moved_prev_id" ] && [ ! -e "$work/previous.app" ] && [ ! -L "$work/previous.app" ] && [ ! -e "$target/FluxMarkdown.app" ] && [ ! -L "$target/FluxMarkdown.app" ]; then
+                        restore_race_ok=true
+                    fi
+                fi
+            fi
+            if [ "$restore_race_ok" = true ]; then
+                txn_owned_by_this_run=false
                 rm -f "$txn_file" || true
-                printf 'Target %s changed or failed bundle validation after backup move (%s != %s); restored untouched and aborting.\n' "$target" "$moved_prev_id" "$initial_target_id" >&2
+                printf 'Target %s changed or failed bundle validation after backup move (%s != %s); restored verified object untouched and aborting.\n' "$target" "${moved_prev_id:-absent}" "$initial_target_id" >&2
             else
                 keep_work_on_exit=true
-                printf 'Target %s changed or failed bundle validation after backup move (%s != %s); preserved moved directory at %s/previous.app.\n' "$target" "$moved_prev_id" "$initial_target_id" "$work" >&2
+                printf 'Target %s changed or failed bundle validation after backup move (%s != %s) and verified restore could not be confirmed; preserving %s and %s untouched.\n' "$target" "${moved_prev_id:-absent}" "$initial_target_id" "$work" "$txn_file" >&2
             fi
             exit 1
+        fi
+        case "${FLUX_TEST_SIGNAL_AFTER_BACKUP_MOVE:-}" in
+            HUP|INT|TERM)
+                if [ -n "${FLUX_TEST_SIGNAL_AFTER_BACKUP_FIRED_FILE:-}" ]; then
+                    : > "$FLUX_TEST_SIGNAL_AFTER_BACKUP_FIRED_FILE"
+                fi
+                kill "-${FLUX_TEST_SIGNAL_AFTER_BACKUP_MOVE}" $$
+                ;;
+        esac
+        if [ -n "${FLUX_TEST_CONCURRENT_TARGET_SRC:-}" ] && [ -d "${FLUX_TEST_CONCURRENT_TARGET_SRC}" ]; then
+            /usr/bin/ditto "$FLUX_TEST_CONCURRENT_TARGET_SRC" "$target"
         fi
     fi
 fi
@@ -4417,7 +4476,7 @@ if [ "$keep_work_on_exit" = false ] && [ -n "$owned_work" ] && { [ -e "$owned_wo
     fi
 fi
 if [ "$live_clean_rc" -eq 0 ]; then
-    if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! rm -f "$txn_file"; then
+    if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! is_committed_txn_for_this_run || ! rm -f "$txn_file"; then
         printf 'Warning: installation committed cleanly, but failed to remove committed journal %s; next run will finish cleanup without rolling back.\n' "$txn_file" >&2
     fi
 fi

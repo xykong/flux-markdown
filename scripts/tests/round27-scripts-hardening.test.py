@@ -1694,11 +1694,11 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
                 self.assertIn('launchctlAmbiguous=true', r.stdout, f'B27-44 ({label}) vanished silently: {r.stdout!r}')
                 self.assertFalse(pids_f.exists(), f'B27-44 ({label}) must not emit PID')
 
-            # Control: normal top-level sample still succeeds!
+            # Control: normal top-level sample matching requested target still succeeds!
             r_ok = subprocess.run(
                 ['/usr/bin/awk', '-v', 'sample=1', '-v', 'domain=gui', '-v', 'job=updater', lctl_awk],
-                input='root = {\n  state = running\n  pid = 4242\n  last exit code = 0\n}\n',
-                env={**os.environ, 'FLUX_AWK_PIDS': str(pids_f)},
+                input='gui/501/com.xykong.Markdown-sparkle-updater = {\n  state = running\n  pid = 4242\n  last exit code = 0\n}\n',
+                env={**os.environ, 'FLUX_AWK_PIDS': str(pids_f), 'FLUX_AWK_TARGET': 'gui/501/com.xykong.Markdown-sparkle-updater'},
                 capture_output=True, text=True, check=True,
             )
             self.assertIn('state=running', r_ok.stdout)

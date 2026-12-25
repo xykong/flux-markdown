@@ -117,7 +117,8 @@ function parseActiveScriptTags(html, htmlPath) {
       let j = i + 2;
       while (j < n && isAsciiSpace(html[j])) j++;
       const nameStart = j;
-      while (j < n && /[A-Za-z0-9:-]/.test(html[j])) j++;
+      // B31-24: Consume complete HTML5 tag name up to ASCII whitespace, '/', or '>'!
+      while (j < n && !isAsciiSpace(html[j]) && html[j] !== '/' && html[j] !== '>') j++;
       const closeName = html.slice(nameStart, j).toLowerCase();
       const gt = html.indexOf('>', j);
       if (gt < 0) break;
@@ -134,7 +135,9 @@ function parseActiveScriptTags(html, htmlPath) {
       continue;
     }
     const nameStart = j;
-    while (j < n && /[A-Za-z0-9:-]/.test(html[j])) j++;
+    // B31-24: Consume complete HTML5 tag name up to ASCII whitespace, '/', or '>' so lookalike
+    // tags like `<script.disabled defer ...>` are never misread as `<script>`!
+    while (j < n && !isAsciiSpace(html[j]) && html[j] !== '/' && html[j] !== '>') j++;
     const tagName = html.slice(nameStart, j).toLowerCase();
 
     const attrs = new Map();

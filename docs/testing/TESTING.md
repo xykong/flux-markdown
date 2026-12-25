@@ -142,8 +142,8 @@ Look for these log messages:
 
 See:
 
-- `Tests/TEST_LINK_ALERT.md`
-- `Tests/test-link-navigation.md`
+- [Tests/TEST_LINK_ALERT.md](../../Tests/TEST_LINK_ALERT.md)
+- [Tests/fixtures/reading-workflow/origin.md](../../Tests/fixtures/reading-workflow/origin.md)
 
 ## Debug Tools
 
@@ -205,11 +205,16 @@ The issue may be that QuickLook system intercepts CMD+key combinations before th
 
 ## Helper Scripts (Repo)
 
-| Script | Purpose |
-|--------|---------|
-| `Tests/watch-console.sh` | Quick hint for inspecting logs |
-| `Tests/check-logs.sh` | Stream logs and filter image-related lines |
-| `Tests/scripts/watch-link-clicks.sh` | Stream link-click related logs |
+| Resource | Purpose |
+|----------|---------|
+| [Tests/scripts/watch-link-clicks.sh](../../Tests/scripts/watch-link-clicks.sh) | Stream link-click related logs |
+
+For general extension or image-loading log inspection, run `log stream` directly:
+
+```bash
+log stream --predicate 'subsystem == "com.markdownquicklook.app"' --level debug
+log stream --predicate 'subsystem == "com.markdownquicklook.app" AND eventMessage CONTAINS[c] "image"' --level debug
+```
 
 ## Automated Tests
 

@@ -4,13 +4,19 @@ SRC_ROOT="${FLUX_WEBKIT_SOURCE_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 cd "$SRC_ROOT"
 PROBE_DIR=$(mktemp -d)
 UNRESOLVED_GROUP_MARKER="$PROBE_DIR/.unresolved-group.txt"
+UNRESOLVED_GROUP_DETECTED=0
 cleanup() {
     local code=$?
-    # B30-27: Preserve PROBE_DIR and unresolved PGID evidence when a child process group
-    # remained alive after TERM/KILL deadlines; clean up normally for drained runs.
+    # B30-27 & B31-41: Preserve PROBE_DIR whenever a child process group remained unresolved
+    # (detected via marker file OR independent shell exit state if marker creation failed).
     if [ -f "$UNRESOLVED_GROUP_MARKER" ]; then
         printf '⚠️  Preserving WebKit probe directory %s because a child process group remained unresolved (marker: %s, exit=%s).\n' \
             "$PROBE_DIR" "$UNRESOLVED_GROUP_MARKER" "$code" >&2
+        return
+    fi
+    if [ "${UNRESOLVED_GROUP_DETECTED:-0}" -eq 1 ]; then
+        printf '⚠️  Preserving WebKit probe directory %s because a child process group remained unresolved (marker unavailable, exit=%s).\n' \
+            "$PROBE_DIR" "$code" >&2
         return
     fi
     rm -rf "$PROBE_DIR"
@@ -24,6 +30,7 @@ OUTER_TIMEOUT="${FLUX_WEBKIT_OUTER_TIMEOUT_SECONDS:-300}"
 run_bounded_group() {
     local budget_sec="$1"
     shift
+    local rc=0
     FLUX_WEBKIT_UNRESOLVED_MARKER="$UNRESOLVED_GROUP_MARKER" \
     FLUX_WEBKIT_PROBE_DIR="$PROBE_DIR" \
     /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
@@ -66,12 +73,19 @@ run_bounded_group() {
             sleep($rem < 0.05 ? $rem : 0.05);
         }
         if ($reaped && !$sig_hit && !$timed_out && $group_alive->()) {
-            # Brief natural teardown grace before treating surviving descendants as a leak!
+            # B31-21: Cap natural teardown strictly at the remaining outer command budget
+            # and recheck expiry after natural group exit!
             my $nat_dl = clock_gettime(CLOCK_MONOTONIC) + 0.25;
+            $nat_dl = $dl if $dl < $nat_dl;
             while ($group_alive->() && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) {
-                sleep 0.02;
+                my $rem = $nat_dl - clock_gettime(CLOCK_MONOTONIC);
+                last if $rem <= 0;
+                sleep($rem < 0.02 ? $rem : 0.02);
             }
-            if ($group_alive->()) {
+            my $after_nat = clock_gettime(CLOCK_MONOTONIC);
+            if ($after_nat > $dl || ($group_alive->() && $after_nat >= $dl)) {
+                $timed_out = 1;
+            } elsif ($group_alive->()) {
                 $forced_cleanup = 1;
             }
         }
@@ -96,13 +110,23 @@ run_bounded_group() {
                 }
             }
             if (!$reaped || $group_alive->()) {
+                my $marker_ok = 0;
                 if (defined($unresolved_marker) && length($unresolved_marker)) {
                     if (open(my $mf, ">", $unresolved_marker)) {
-                        print $mf "status=unresolved-child-group\npgid=$cpid\nprobe_dir=$probe_dir\n";
-                        close($mf);
+                        my $p_ok = print $mf "status=unresolved-child-group\npgid=$cpid\nprobe_dir=$probe_dir\n";
+                        my $c_ok = close($mf);
+                        if ($p_ok && $c_ok) {
+                            $marker_ok = 1;
+                        } else {
+                            unlink($unresolved_marker);
+                        }
                     }
                 }
-                warn "FAIL renderer-webkit outer supervisor: unresolved child group pgid=$cpid (preserving $probe_dir)\n";
+                if ($marker_ok) {
+                    warn "FAIL renderer-webkit outer supervisor: unresolved child group pgid=$cpid (preserving $probe_dir; marker=$unresolved_marker)\n";
+                } else {
+                    warn "FAIL renderer-webkit outer supervisor: unresolved child group pgid=$cpid (preserving $probe_dir; failed to write marker=$unresolved_marker)\n";
+                }
                 exit 125;
             }
         }
@@ -111,13 +135,21 @@ run_bounded_group() {
             warn "FAIL renderer-webkit outer deadline exceeded (${budget}s)\n";
             exit 124;
         }
-        # B23-39: Treat forced TERM/KILL escalation on surviving descendants after zero-exit leader as failure!
+        # B23-39 & B31-41: Treat forced TERM/KILL escalation on surviving descendants as failure,
+        # using internal exit 123 so the shell distinguishes drained forced cleanup from unresolved 125!
         if ($forced_cleanup) {
             warn "FAIL renderer-webkit outer supervisor: surviving descendant processes required forced cleanup\n";
-            exit 125;
+            exit 123;
         }
         exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
-    ' -- "$budget_sec" "$@"
+    ' -- "$budget_sec" "$@" || rc=$?
+    if [ "$rc" -eq 125 ]; then
+        UNRESOLVED_GROUP_DETECTED=1
+        return 125
+    elif [ "$rc" -eq 123 ]; then
+        return 125
+    fi
+    return "$rc"
 }
 
 COMPILE_TIMEOUT="${FLUX_WEBKIT_COMPILE_TIMEOUT_SECONDS:-120}"

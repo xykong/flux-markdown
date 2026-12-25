@@ -30,6 +30,23 @@ if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
     exit 1
 fi
 
+# B31-05: Reject an alternate GIT_INDEX_FILE upfront before any preflight or ref mutation so
+# preflight, commits, and atomic index synchronization always operate on the repo's real index!
+if [ -n "${GIT_INDEX_FILE:-}" ]; then
+    python3 - "$GIT_INDEX_FILE" <<'PY_CHECK_GIT_INDEX'
+import os, subprocess, sys
+from pathlib import Path
+custom = Path(sys.argv[1]).resolve()
+git_dir_raw = subprocess.check_output(["git", "rev-parse", "--git-dir"], text=True).strip()
+default_idx = (Path(git_dir_raw).resolve() / "index").resolve()
+if custom != default_idx:
+    sys.exit(
+        f"❌ Error: Custom GIT_INDEX_FILE={sys.argv[1]!r} is not supported during release preparation "
+        f"(expected default index {default_idx}); unset GIT_INDEX_FILE and retry."
+    )
+PY_CHECK_GIT_INDEX
+fi
+
 if [ "$#" -gt 1 ]; then
     echo "❌ Error: Too many arguments. Usage: $0 [major|minor|patch|--resume]" >&2
     exit 2
@@ -61,29 +78,57 @@ if [ "$(git branch --show-current)" != "master" ]; then
     exit 1
 fi
 
-# B20-07: On --resume, read and validate the target version and acquire the shared version lock
-# (strictly preserving checkout-lock -> version-lock order) BEFORE any early pre-commit recovery
-# writes (version bump, changelog, MacPorts Portfile/tarball) so deletion holding the version lock
-# cannot race with --resume commits!
+# B20-07 & B31-06: On --resume, discover any unfinished clean-tree pre-swap `prep-intent-v*.json`
+# BEFORE locking so a crash between intent creation and the first `.version` swap selects and locks
+# the intended target version rather than the old `.version`!
 if $RESUME; then
     if [ ! -f "$VERSION_FILE" ]; then
         echo "❌ Missing $VERSION_FILE file during --resume." >&2
         exit 1
     fi
     EARLY_RESUME_VERSION=$(tr -d '[:space:]' < "$VERSION_FILE")
-    if ! [[ "$EARLY_RESUME_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    if ! [[ "$EARLY_RESUME_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
         echo "❌ Invalid version in $VERSION_FILE ('$EARLY_RESUME_VERSION') during --resume." >&2
         exit 1
+    fi
+    if [ -z "$(git status --porcelain --untracked-files=no)" ] && compgen -G "build/artifacts/prep-intent-v*.json" >/dev/null 2>&1; then
+        PRESWAP_INTENT_VERSION=$(python3 - "$EARLY_RESUME_VERSION" <<'PY_FIND_PRESWAP'
+import json, re, sys
+from pathlib import Path
+cur_ver = sys.argv[1]
+art_dir = Path("build/artifacts")
+candidates = []
+for pf in sorted(art_dir.glob("prep-intent-v*.json")):
+    m = re.fullmatch(r"prep-intent-v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\.json", pf.name)
+    if not m or pf.is_symlink() or not pf.is_file():
+        continue
+    ver = m.group(1)
+    cp = art_dir / f"publication-checkpoint-v{ver}.json"
+    if cp.is_file():
+        try:
+            cp_d = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(cp_d, dict) and cp_d.get("version") == ver and cp_d.get("github") == "complete" and cp_d.get("sparkle") == "complete":
+                continue
+        except Exception:
+            pass
+    candidates.append(ver)
+if len(candidates) == 1 and candidates[0] != cur_ver:
+    print(candidates[0])
+PY_FIND_PRESWAP
+        )
+        if [ -n "$PRESWAP_INTENT_VERSION" ]; then
+            EARLY_RESUME_VERSION="$PRESWAP_INTENT_VERSION"
+        fi
     fi
     acquire_release_operation_lock "$TARGET_REPO" "$EARLY_RESUME_VERSION"
     RELEASE_VERSION_LOCK_HELD="$EARLY_RESUME_VERSION"
 fi
 
-# B16-04, B28-19 & B28-21: On --resume, recognize verified interrupted pre-commit version-bump
-# (.version/CHANGELOG.md), pre-commit MacPorts Portfile states, OR clean-tree pre-swap /
-# rollback-pending MacPorts export intents BEFORE applying the generic clean-tree check!
+# B16-04, B28-19, B28-21 & B31-06: On --resume, recognize verified interrupted pre-commit version-bump
+# (.version/CHANGELOG.md), clean-tree pre-swap prep-intent-v*.json, pre-commit MacPorts Portfile states,
+# OR clean-tree pre-swap / rollback-pending MacPorts export intents BEFORE applying the generic clean-tree check!
 HAS_PENDING_EXPORT_INTENT=false
-if [ -f "build/artifacts/.bump-commit-intent.json" ] || [ -f "build/artifacts/.portfile-commit-intent.json" ] || compgen -G "build/artifacts/.portfile-export-intent-v*.json" >/dev/null 2>&1; then
+if [ -f "build/artifacts/.bump-commit-intent.json" ] || [ -f "build/artifacts/.portfile-commit-intent.json" ] || compgen -G "build/artifacts/.portfile-export-intent-v*.json" >/dev/null 2>&1 || compgen -G "build/artifacts/prep-intent-v*.json" >/dev/null 2>&1; then
     HAS_PENDING_EXPORT_INTENT=true
 fi
 if $RESUME && { [ -n "$(git status --porcelain --untracked-files=no)" ] || [ "$HAS_PENDING_EXPORT_INTENT" = true ]; }; then
@@ -186,12 +231,18 @@ def _reconcile_clean_tree_macports_intent() -> None:
             elif bak_tar_raw and Path(bak_tar_raw).is_file() and not Path(bak_tar_raw).is_symlink():
                 if hashlib.sha256(Path(bak_tar_raw).read_bytes()).hexdigest() == orig_tar_sha:
                     Path(bak_tar_raw).unlink(missing_ok=True)
-        elif os.path.lexists(tar_path) and not os.path.islink(tar_path) and tar_path.is_file():
-            lst = os.lstat(tar_path)
-            if (not placed_id or f'{lst.st_dev}:{lst.st_ino}' == placed_id) and hashlib.sha256(tar_path.read_bytes()).hexdigest() == staged_tar_sha:
-                tar_path.unlink()
-            else:
-                sys.exit(f'❌ Live tarball {tar_path} diverged from pending rollback intent; preserving occupant and {export_intent_path}.')
+        else:
+            # B31-04: Match create_macports_tarball.sh strictly: permit ONLY absence or the exact
+            # recorded placed candidate `(dev:ino, sha256)`; fail closed on any other type/content!
+            if os.path.lexists(tar_path):
+                if os.path.islink(tar_path) or not tar_path.is_file():
+                    sys.exit(f'❌ Live tarball {tar_path} is a symlink or non-regular file during pending rollback; preserving occupant and {export_intent_path}.')
+                lst = os.lstat(tar_path)
+                live_sha = hashlib.sha256(tar_path.read_bytes()).hexdigest()
+                if placed_id and re.fullmatch(r'[0-9a-f]{64}', staged_tar_sha) and f'{lst.st_dev}:{lst.st_ino}' == placed_id and live_sha == staged_tar_sha:
+                    tar_path.unlink()
+                else:
+                    sys.exit(f'❌ Live tarball {tar_path} diverged from pending rollback intent; preserving occupant and {export_intent_path}.')
         if staged_tar_raw and Path(staged_tar_raw).is_file() and not Path(staged_tar_raw).is_symlink():
             if hashlib.sha256(Path(staged_tar_raw).read_bytes()).hexdigest() == staged_tar_sha:
                 Path(staged_tar_raw).unlink(missing_ok=True)
@@ -235,9 +286,149 @@ def _reconcile_clean_tree_macports_intent() -> None:
     export_intent_path.unlink(missing_ok=True)
     sys.stderr.write(f'ℹ️  Cleaned verified pre-swap MacPorts export intent for v{cur_ver}.\n')
 
+def _reconcile_clean_tree_preswap_intent() -> bool:
+    """B31-06: Clean-tree pre-swap `prep-intent-v<target>.json` recovery (interrupted after
+    persisting durable intent and staging/swap files, BEFORE `.version` was swapped).
+    Returns True if a matching same-base intent was swapped and handed off into Case 1."""
+    global cur_ver, dirty_paths
+    _preswap_intents = []
+    for _pf in sorted(Path('build/artifacts').glob('prep-intent-v*.json')):
+        _m = re.fullmatch(r'prep-intent-v((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))\.json', _pf.name)
+        if not _m or _pf.is_symlink() or not _pf.is_file():
+            continue
+        _ver = _m.group(1)
+        if _ver == cur_ver:
+            continue
+        _cp = Path(f'build/artifacts/publication-checkpoint-v{_ver}.json')
+        if _cp.is_file():
+            try:
+                _cpd = json.loads(_cp.read_text(encoding='utf-8'))
+                if isinstance(_cpd, dict) and _cpd.get('version') == _ver and _cpd.get('github') == 'complete' and _cpd.get('sparkle') == 'complete':
+                    continue
+            except Exception:
+                pass
+        _preswap_intents.append((_ver, _pf))
+    if len(_preswap_intents) > 1:
+        sys.exit(f'❌ Multiple unfinished pre-swap prep-intent records exist ({[str(p) for _, p in _preswap_intents]}); resolve manually.')
+    if len(_preswap_intents) != 1:
+        return False
+    _ps_ver, _ps_path = _preswap_intents[0]
+    try:
+        _ps = json.loads(_ps_path.read_text(encoding='utf-8'))
+    except Exception as exc:
+        sys.exit(f'❌ Unreadable pre-swap prep-intent {_ps_path}: {exc}')
+    if not isinstance(_ps, dict) or _ps.get('version') != _ps_ver or _ps.get('tag') != f'v{_ps_ver}':
+        sys.exit(f'❌ Malformed pre-swap prep-intent {_ps_path}; preserving files untouched.')
+    _ps_base = str(_ps.get('base_commit') or '')
+    _ps_base_ver_sha = str(_ps.get('base_version_sha256') or '')
+    _ps_new_ver_sha = str(_ps.get('new_version_sha256') or '')
+    _ps_base_cl_sha = str(_ps.get('base_changelog_sha256') or '')
+    _ps_new_cl_sha = str(_ps.get('changelog_sha256') or '')
+    _ps_notes_sha = str(_ps.get('notes_sha256') or '')
+    _ps_stage_ver = Path(str(_ps.get('staged_version_path') or ''))
+    _ps_stage_cl = Path(str(_ps.get('staged_changelog_path') or ''))
+    _ps_notes = Path(str(_ps.get('notes_path') or ''))
+    _ps_ver_swap_raw = str(_ps.get('version_swap_path') or '')
+    _ps_cl_swap_raw = str(_ps.get('changelog_swap_path') or '')
+
+    def _verify_optional_unused_file(raw_p: str, expected_sha: str, label: str) -> Path | None:
+        if not raw_p:
+            return None
+        p = Path(raw_p)
+        if not os.path.lexists(p):
+            return None
+        if p.is_symlink() or not p.is_file():
+            sys.exit(f'❌ Invalid {label} {p} during pre-swap intent recovery; preserving {_ps_path}.')
+        got_sha = hashlib.sha256(p.read_bytes()).hexdigest()
+        if not re.fullmatch(r'[0-9a-f]{64}', expected_sha) or got_sha != expected_sha:
+            sys.exit(
+                f'❌ {label} {p} digest ({got_sha[:12]}) disagrees with pre-swap intent '
+                f'({expected_sha[:12]}); preserving files and {_ps_path} untouched.'
+            )
+        return p
+
+    _verified_ver_swap = _verify_optional_unused_file(_ps_ver_swap_raw, _ps_new_ver_sha, 'pre-swap .version staging file')
+    _verified_cl_swap = _verify_optional_unused_file(_ps_cl_swap_raw, _ps_new_cl_sha, 'pre-swap CHANGELOG.md staging file')
+
+    if head != _ps_base:
+        _verified_stage_ver = _verify_optional_unused_file(str(_ps_stage_ver), _ps_new_ver_sha, 'staged version file')
+        _verified_stage_cl = _verify_optional_unused_file(str(_ps_stage_cl), _ps_new_cl_sha, 'staged changelog file')
+        _verified_notes = _verify_optional_unused_file(str(_ps_notes), _ps_notes_sha, 'staged release notes')
+        for _unused in (_verified_ver_swap, _verified_cl_swap, _verified_stage_ver, _verified_stage_cl, _verified_notes):
+            if _unused is not None:
+                _unused.unlink(missing_ok=True)
+        if Path('release_notes_tmp.md').is_file() and not Path('release_notes_tmp.md').is_symlink():
+            if hashlib.sha256(Path('release_notes_tmp.md').read_bytes()).hexdigest() == _ps_notes_sha:
+                Path('release_notes_tmp.md').unlink(missing_ok=True)
+        _ps_path.unlink(missing_ok=True)
+        sys.exit(
+            f'ℹ️  HEAD moved ({head[:12]} != recorded base {_ps_base[:12]}) before v{_ps_ver} modified '
+            f'.version or CHANGELOG.md; retired verified unused staging files and {_ps_path}. '
+            'Run a fresh release preparation for the new HEAD.'
+        )
+
+    live_ver_sha = hashlib.sha256(Path(version_file).read_bytes()).hexdigest()
+    live_cl_sha = hashlib.sha256(Path(changelog_file).read_bytes()).hexdigest()
+    if live_ver_sha != _ps_base_ver_sha or live_cl_sha != _ps_base_cl_sha:
+        sys.exit(
+            f'❌ Live .version or CHANGELOG.md disagrees with pre-swap intent {_ps_path}; '
+            'preserving working tree and intent untouched.'
+        )
+    if not _ps_stage_ver.is_file() or hashlib.sha256(_ps_stage_ver.read_bytes()).hexdigest() != _ps_new_ver_sha:
+        sys.exit(f'❌ Missing or modified staged version file {_ps_stage_ver} for pre-swap resume.')
+    if not _ps_stage_cl.is_file() or hashlib.sha256(_ps_stage_cl.read_bytes()).hexdigest() != _ps_new_cl_sha:
+        sys.exit(f'❌ Missing or modified staged changelog file {_ps_stage_cl} for pre-swap resume.')
+    if not _ps_notes.is_file() or hashlib.sha256(_ps_notes.read_bytes()).hexdigest() != _ps_notes_sha:
+        sys.exit(f'❌ Missing or modified staged release notes {_ps_notes} for pre-swap resume.')
+
+    import shutil as _sh_ps, stat as _st_ps, tempfile as _tf_ps
+    for _dst_s, _src_p in ((version_file, _ps_stage_ver), (changelog_file, _ps_stage_cl)):
+        _dst_p = Path(_dst_s)
+        _mode = _st_ps.S_IMODE(_dst_p.stat().st_mode)
+        _sfd, _stmp = _tf_ps.mkstemp(prefix=f'.{_dst_p.name}.resume.', dir=str(_dst_p.parent))
+        try:
+            os.fchmod(_sfd, _mode)
+            with os.fdopen(_sfd, 'wb') as _sfh:
+                _sfh.write(_src_p.read_bytes())
+                _sfh.flush()
+                os.fsync(_sfh.fileno())
+            os.replace(_stmp, _dst_p)
+        except BaseException:
+            try:
+                os.unlink(_stmp)
+            except OSError:
+                pass
+            raise
+    _sh_ps.copy2(_ps_notes, Path('release_notes_tmp.md'))
+    if _verified_ver_swap is not None:
+        _verified_ver_swap.unlink(missing_ok=True)
+    if _verified_cl_swap is not None:
+        _verified_cl_swap.unlink(missing_ok=True)
+    _ps_upd = dict(_ps)
+    _ps_upd['version_displaced_verified'] = True
+    _ps_upd['changelog_displaced_verified'] = True
+    _ifd, _itmp = _tf_ps.mkstemp(prefix=f'.{_ps_path.name}.', suffix='.tmp', dir=str(_ps_path.parent))
+    try:
+        with os.fdopen(_ifd, 'w', encoding='utf-8') as _ifh:
+            _ifh.write(json.dumps(_ps_upd, indent=2, sort_keys=True) + '\n')
+            _ifh.flush()
+            os.fsync(_ifh.fileno())
+        os.replace(_itmp, _ps_path)
+    except BaseException:
+        try:
+            os.unlink(_itmp)
+        except OSError:
+            pass
+        raise
+    cur_ver = _ps_ver
+    dirty_paths = {version_file, changelog_file}
+    sys.stderr.write(f'ℹ️  Resumed clean-tree pre-swap intent {_ps_path} for v{cur_ver}.\n')
+    return True
+
 if not dirty_paths:
     _reconcile_clean_tree_macports_intent()
-    raise SystemExit(0)
+    if not _reconcile_clean_tree_preswap_intent():
+        raise SystemExit(0)
 
 def _load_git_index_sync_ns() -> dict:
     ns: dict = {}
@@ -560,12 +751,16 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
             f'❌ Committed {path_s} at {new_commit[:12]}, but timed out waiting for Git index lock; '
             f'retaining {pf_marker_p} for resume.'
         )
-    reconciled, _ = verify_live_index_reconciled('.', sync_entries)
-    if reconciled:
-        try:
-            pf_marker_p.unlink(missing_ok=True)
-        except OSError:
-            pass
+    reconciled, stale_paths = verify_live_index_reconciled('.', sync_entries)
+    if not reconciled:
+        sys.exit(
+            f'❌ Committed {path_s} at {new_commit[:12]}, but live Git index remains stale for {stale_paths!r}; '
+            f'retaining {pf_marker_p} for resume before pushing.'
+        )
+    try:
+        pf_marker_p.unlink(missing_ok=True)
+    except OSError:
+        pass
     return new_commit
 
 # Case 1: Verified pre-commit version bump (.version + CHANGELOG.md matching prep-intent,
@@ -1336,8 +1531,10 @@ if [ ! -f "$VERSION_FILE" ]; then
 fi
 
 CURRENT_FULL_VERSION=$(tr -d '[:space:]' < "$VERSION_FILE")
-if ! [[ "$CURRENT_FULL_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
-    echo "❌ Error: Invalid version format in $VERSION_FILE: '$CURRENT_FULL_VERSION' (expected X.Y.Z)" >&2
+# B31-49: Reject leading zeros upfront (e.g. 1.010.973 / 1.08.973) AND use base-10 arithmetic so
+# Bash never interprets decimal components as octal!
+if ! [[ "$CURRENT_FULL_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+    echo "❌ Error: Invalid version format in $VERSION_FILE: '$CURRENT_FULL_VERSION' (expected canonical X.Y.Z without leading zeros)" >&2
     exit 1
 fi
 major="${BASH_REMATCH[1]}"
@@ -1355,16 +1552,16 @@ if ! [[ "$COMMIT_COUNT" =~ ^[0-9]+$ ]]; then
 fi
 
 if [[ "$BUMP_TYPE" == "major" ]]; then
-    major=$((major + 1))
+    major=$((10#$major + 1))
     minor=0
-    build=$COMMIT_COUNT
+    build=$((10#$COMMIT_COUNT))
     echo "🚀 Bumping Major Version: $CURRENT_FULL_VERSION -> $major.$minor.$build (aligned with commit #$COMMIT_COUNT)"
 elif [[ "$BUMP_TYPE" == "minor" ]]; then
-    minor=$((minor + 1))
-    build=$COMMIT_COUNT
+    minor=$((10#$minor + 1))
+    build=$((10#$COMMIT_COUNT))
     echo "🚀 Bumping Minor Version: $CURRENT_FULL_VERSION -> $major.$minor.$build (aligned with commit #$COMMIT_COUNT)"
 elif [[ "$BUMP_TYPE" == "patch" ]]; then
-    build=$COMMIT_COUNT
+    build=$((10#$COMMIT_COUNT))
     echo "🚀 Patch Version: $CURRENT_FULL_VERSION -> $major.$minor.$build (aligned with commit #$COMMIT_COUNT)"
 fi
 
@@ -2610,12 +2807,16 @@ if not sync_ok:
         f'❌ Committed {path_s} at {new_commit[:12]}, but timed out waiting for Git index lock; '
         f'retaining {pf_marker_p} for resume.'
     )
-reconciled, _ = verify_live_index_reconciled('.', sync_entries)
-if reconciled:
-    try:
-        pf_marker_p.unlink(missing_ok=True)
-    except OSError:
-        pass
+reconciled, stale_paths = verify_live_index_reconciled('.', sync_entries)
+if not reconciled:
+    sys.exit(
+        f'❌ Committed {path_s} at {new_commit[:12]}, but live Git index remains stale for {stale_paths!r}; '
+        f'retaining {pf_marker_p} for resume before pushing.'
+    )
+try:
+    pf_marker_p.unlink(missing_ok=True)
+except OSError:
+    pass
 print(new_commit)
 PY_COMMIT_PF
             )

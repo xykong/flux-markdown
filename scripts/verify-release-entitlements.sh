@@ -353,6 +353,88 @@ PY
     fi
 done
 
+# B31-14: Verify packaged embedded Sparkle.framework Mach-O and required update helpers cover all
+# required host architectures and have a macOS minimum OS compatible with macOS 11.0 (<= 11.0)!
+echo "🔐 Verifying embedded Sparkle.framework runtime architectures and minimum OS..."
+SPARKLE_FW="$APP_PATH/Contents/Frameworks/Sparkle.framework"
+[ -d "$SPARKLE_FW" ] && [ ! -L "$SPARKLE_FW" ] || fail "Missing embedded Sparkle.framework at $SPARKLE_FW"
+SPARKLE_VER_DIR=$(python3 - "$SPARKLE_FW" <<'PY_SPK_DIR'
+from pathlib import Path
+import sys
+fw = Path(sys.argv[1]).resolve()
+cur = fw / "Versions" / "Current"
+target = cur.resolve() if cur.exists() else (fw / "Versions" / "B").resolve()
+try:
+    target.relative_to(fw)
+except ValueError:
+    sys.exit(f"Sparkle.framework Versions/Current escapes framework bundle: {target}")
+if not target.is_dir():
+    sys.exit(f"Missing Sparkle.framework versioned directory under {fw}")
+print(str(target))
+PY_SPK_DIR
+)
+SPARKLE_BINARIES=(
+    "$SPARKLE_VER_DIR/Sparkle"
+    "$SPARKLE_VER_DIR/Autoupdate"
+    "$SPARKLE_VER_DIR/Updater.app/Contents/MacOS/Updater"
+    "$SPARKLE_VER_DIR/XPCServices/Downloader.xpc/Contents/MacOS/Downloader"
+    "$SPARKLE_VER_DIR/XPCServices/Installer.xpc/Contents/MacOS/Installer"
+)
+for spk_bin in "${SPARKLE_BINARIES[@]}"; do
+    [ -f "$spk_bin" ] && [ ! -L "$spk_bin" ] || fail "Missing required Sparkle binary: $spk_bin"
+    spk_archs=$(/usr/bin/lipo -archs "$spk_bin") || fail "Unable to inspect architectures via lipo: $spk_bin"
+    python3 - "$spk_bin" "$ALLOW_HOST_ARCH" "$spk_archs" "${REQUIRED_ARCHS[@]}" <<'PY_SPK_ARCH'
+import sys
+binary = sys.argv[1]
+allow_host_arch = sys.argv[2] == "1"
+actual = sorted(sys.argv[3].split())
+required = sorted(sys.argv[4:])
+if not allow_host_arch:
+    if actual != required:
+        sys.exit(f"Sparkle binary architecture mismatch for {binary}: expected exact {required}, got {actual}")
+else:
+    allowed = {"arm64", "x86_64"}
+    if not set(required).issubset(set(actual)):
+        sys.exit(f"Sparkle binary missing required host architecture {required} in {binary}: got {actual}")
+    unexpected = sorted(set(actual) - allowed)
+    if unexpected:
+        sys.exit(f"Sparkle binary contains unexpected architecture slice(s) {unexpected} in {binary}: got {actual}")
+PY_SPK_ARCH
+    if [ "$ALLOW_HOST_ARCH" -eq 0 ]; then
+        for arch in "${REQUIRED_ARCHS[@]}"; do
+            spk_vtool=$(/usr/bin/xcrun vtool -arch "$arch" -show-build "$spk_bin") \
+                || fail "Failed to inspect Sparkle build metadata via vtool for $arch slice of $spk_bin"
+            python3 - "$spk_bin" "$arch" "$spk_vtool" <<'PY_SPK_MINOS'
+import re, sys
+
+binary, arch, text = sys.argv[1:4]
+def parse_ver(s: str) -> tuple[int, ...]:
+    parts = [int(p) for p in s.strip().split(".")]
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:3])
+
+# Accept LC_BUILD_VERSION (platform MACOS + minos <= 11.0) OR legacy LC_VERSION_MIN_MACOSX (version <= 11.0).
+if "LC_BUILD_VERSION" in text:
+    platforms = re.findall(r'^\s*platform\s+(\S+)\s*$', text, re.MULTILINE)
+    minos = re.findall(r'^\s*minos\s+([0-9]+(?:\.[0-9]+)*)\s*$', text, re.MULTILINE)
+    if len(platforms) != 1 or platforms[0] != "MACOS" or len(minos) != 1:
+        sys.exit(f"Unexpected macOS build metadata for {arch} slice of Sparkle binary {binary}: {text!r}")
+    if parse_ver(minos[0]) > (11, 0, 0):
+        sys.exit(f"Sparkle binary {binary} ({arch}) requires macOS {minos[0]} > 11.0")
+elif "LC_VERSION_MIN_MACOSX" in text:
+    vers = re.findall(r'^\s*version\s+([0-9]+(?:\.[0-9]+)*)\s*$', text, re.MULTILINE)
+    if len(vers) != 1:
+        sys.exit(f"Unexpected LC_VERSION_MIN_MACOSX metadata for {arch} slice of Sparkle binary {binary}: {text!r}")
+    if parse_ver(vers[0]) > (11, 0, 0):
+        sys.exit(f"Sparkle binary {binary} ({arch}) requires macOS {vers[0]} > 11.0")
+else:
+    sys.exit(f"Missing macOS deployment target load command for {arch} slice of Sparkle binary {binary}")
+PY_SPK_MINOS
+        done
+    fi
+done
+
 echo "🔐 Verifying app signature..."
 /usr/bin/codesign --verify --strict --deep --verbose=2 "$APP_PATH"
 

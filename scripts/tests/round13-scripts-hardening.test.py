@@ -986,7 +986,9 @@ class Round13ScriptsHardeningTests(unittest.TestCase):
                     FLUX_INSTALL_APPDIR=str(apps_stray),
                     FLUX_QL_USER_LOCK_FILE=str(tmp / 'ql-user-stray.flock'),
                     FLUX_DEFAULTS_BIN=str(slow_defaults), FLUX_LSREGISTER_BIN=str(noop), FLUX_PLUGINKIT_BIN=str(pk_stray),
-                    FLUX_INSTALL_CMD_TIMEOUT_SECONDS='0.4',
+                    # B31-21: Use a 3.0s budget (> 0.5s natural drain grace) so the stray 30s child
+                    # triggers forced descendant SIGTERM (143) before overall command timeout (124).
+                    FLUX_INSTALL_CMD_TIMEOUT_SECONDS='3.0',
                 ),
                 capture_output=True, text=True, timeout=20,
             )

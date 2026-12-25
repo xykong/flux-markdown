@@ -95,41 +95,45 @@ cat build/artifacts/publication-status.txt
 检查实际失败阶段。脚本先验证签名/manifest，再公开 GitHub，推送 Sparkle，最后处理
 Homebrew。后续失败不能说“全部没发布”，也不能说“全部成功”。
 
-Homebrew 非交互退出 2 且已准备 cask 修改时，在确认只有本版对应改动后执行：
+Homebrew 非交互退出 2 且已准备 cask 修改时，在确认只有本版对应改动后，优先使用受保护的版本续跑入口完成提交、推送、远端回读与发布检查点闭环，再执行独立回读核验：
 
 ```bash
 (
 set -euo pipefail
+release_version=$(tr -d '[:space:]' < .version)
 git -C ../homebrew-tap status --short
 git -C ../homebrew-tap diff -- Casks/flux-markdown.rb Drafts/flux-markdown-official.rb
-git -C ../homebrew-tap fetch origin master
-git -C ../homebrew-tap add Casks/flux-markdown.rb Drafts/flux-markdown-official.rb
-if ! git -C ../homebrew-tap diff --cached --quiet -- Casks/flux-markdown.rb Drafts/flux-markdown-official.rb; then
-  git -C ../homebrew-tap commit --only -m "chore(cask): update flux-markdown to $release_tag" \
-    Casks/flux-markdown.rb Drafts/flux-markdown-official.rb
-fi
-git -C ../homebrew-tap push origin master
+HOMEBREW_TAP_DIR=../homebrew-tap ./scripts/update-homebrew-cask.sh --resume-manual "$release_version"
+
+# 独立回读核验：确认远端两个 cask、Ruby 语法、正式检查点及交接记录已完整闭环
 git -C ../homebrew-tap fetch origin master
 git -C ../homebrew-tap diff --exit-code origin/master -- Casks/flux-markdown.rb Drafts/flux-markdown-official.rb
 ruby -c ../homebrew-tap/Casks/flux-markdown.rb
 ruby -c ../homebrew-tap/Drafts/flux-markdown-official.rb
-python3 - <<'PY_CASK'
-import hashlib, re
+python3 - "$release_version" <<'PY_CASK'
+import hashlib, json, re, sys
 from pathlib import Path
-version = Path('.version').read_text().strip()
+version = sys.argv[1]
 checksum = hashlib.sha256(Path('build/artifacts/FluxMarkdown.dmg').read_bytes()).hexdigest()
 for relative in ['Casks/flux-markdown.rb', 'Drafts/flux-markdown-official.rb']:
     text = (Path('../homebrew-tap') / relative).read_text()
     assert re.findall(r'^\s*version "([^\"]+)"', text, re.M) == [version], relative
     assert re.findall(r'^\s*sha256 "([^\"]+)"', text, re.M) == [checksum], relative
-print('PASS both casks reference the intended version and DMG hash')
+pending = Path('../homebrew-tap') / f'.flux-cask-pending-v{version}.json'
+assert not pending.exists(), f'pending handoff still exists: {pending}'
+verified = Path('build/artifacts') / f'homebrew-verified-v{version}.json'
+checkpoint = Path('build/artifacts') / f'publication-checkpoint-v{version}.json'
+assert verified.is_file(), f'missing verified receipt: {verified}'
+cp = json.loads(checkpoint.read_text(encoding='utf-8'))
+assert cp.get('version') == version and cp.get('homebrew') == 'complete', cp
+print('PASS both casks, checkpoint, and retired handoff verified for v' + version)
 PY_CASK
 )
 ```
 
-若 tap 的 master 已前进，正常整合后再推送；不强推、不覆盖他人修改。
-若文件已经提交则无需制造空提交。updater 的“已经是最新版本”可能只比较本地值，
-上面的远端 fetch/diff 不能省略。草稿不等于官方 homebrew-cask 已接收。
+若 tap 的 master 已前进，正常整合后再运行上述 `--resume-manual` 续跑；不强推、不覆盖他人修改。
+不要仅靠裸 `git commit` + `git push` 结束退出 2 现场，否则 `homebrew-verified-v<version>.json`、
+正式检查点与 `.flux-cask-pending-v<version>.json` 不会被自动闭环。草稿不等于官方 homebrew-cask 已接收。
 
 ## D. 公共附件与更新源验证
 
@@ -310,7 +314,7 @@ PY
 | 现场 | 处理 |
 | --- | --- |
 | 已有版本/标签，准备失败且尚未发布附件 | 确认 notes、标签版本及 build inputs 未变化，用下方 resume；不重新 bump |
-| GitHub/Sparkle 已成功，Homebrew 失败或退出 2 | 只完成 C 节的 tap 提交/推送/远端比对，再独立核对已成功渠道 |
+| GitHub/Sparkle 已成功，Homebrew 失败或退出 2 | 运行 C 节的版本续跑命令 `./scripts/update-homebrew-cask.sh --resume-manual <version>` 完成受保护提交、推送、检查点与交接文件清理，再做独立远端回读 |
 | 缺少签名工具或密钥 | 修复实际签名条件；不跳过 Sparkle 后宣布成功 |
 | notes 或附件与 manifest 不一致 | 保留现场并调查；不重写 manifest 让错误产物通过 |
 | 已公开附件不一致 | 停止，报告具体差异；不覆盖附件或删除标签重来 |

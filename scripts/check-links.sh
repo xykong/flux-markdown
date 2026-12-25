@@ -50,17 +50,45 @@ const req = createRequire(path.join(root, 'web-renderer', 'package.json'));
 const MarkdownIt = req('markdown-it');
 const md = new MarkdownIt('commonmark', { html: true, linkify: false });
 
+// B31-46: Record exact source string + byte/character offset on every inline token at tokenize
+// time so multiline image alt text is never double-counted and multiline inline code spans (whose
+// newlines markdown-it normalizes to spaces) never under-count source lines!
+const origInlineTokenize = md.inline.tokenize.bind(md.inline);
+md.inline.tokenize = function tokenizeWithSourceOffsets(state) {
+  const origPush = state.push.bind(state);
+  state.push = function pushWithSourceOffset(type, tag, nesting) {
+    const tok = origPush(type, tag, nesting);
+    tok.meta = Object.assign({}, tok.meta, { src: state.src, srcPos: state.pos });
+    return tok;
+  };
+  return origInlineTokenize(state);
+};
+
+function countNewlinesBefore(str, pos) {
+  if (typeof str !== 'string' || typeof pos !== 'number' || pos <= 0) return 0;
+  let count = 0;
+  const limit = Math.min(pos, str.length);
+  for (let i = 0; i < limit; i++) {
+    if (str.charCodeAt(i) === 10) count++;
+  }
+  return count;
+}
+
 function collectTargets(text) {
   const env = {};
   const tokens = md.parse(text, env);
   const targets = [];
 
-  // B30-30: Track inline line offsets (`softbreak`, `hardbreak`, and embedded `\n` in inline
-  // tokens) within each container so multi-line paragraphs and list items report the exact 1-based
-  // source line of each link/image instead of collapsing everything to the container's first line!
-  function walkInlineChildren(children, state) {
+  function walkInlineChildren(children, baseLine, outerSrc) {
     for (const child of children || []) {
-      const curLine = state.baseLine !== null ? state.baseLine + state.lineOffset : null;
+      let curLine = baseLine;
+      if (baseLine !== null && child.meta && typeof child.meta.srcPos === 'number' && typeof child.meta.src === 'string') {
+        if (child.meta.src === outerSrc) {
+          curLine = baseLine + countNewlinesBefore(outerSrc, child.meta.srcPos);
+        } else {
+          curLine = baseLine + countNewlinesBefore(child.meta.src, child.meta.srcPos);
+        }
+      }
       if (child.type === 'link_open') {
         const href = child.attrGet('href');
         if (typeof href === 'string' && href.trim()) {
@@ -72,14 +100,11 @@ function collectTargets(text) {
           targets.push({ href: src.trim(), line: curLine });
         }
       }
-      if (child.type === 'softbreak' || child.type === 'hardbreak') {
-        state.lineOffset += 1;
-      } else if (typeof child.content === 'string' && child.content.includes('\n')) {
-        const nlMatches = child.content.match(/\n/g);
-        if (nlMatches) state.lineOffset += nlMatches.length;
-      }
       if (child.children && child.children.length > 0) {
-        walkInlineChildren(child.children, state);
+        // Nested children inside an image alt have their own `child.content` source starting at `curLine`.
+        const nextBase = child.type === 'image' ? curLine : baseLine;
+        const nextSrc = child.type === 'image' ? (typeof child.content === 'string' ? child.content : outerSrc) : outerSrc;
+        walkInlineChildren(child.children, nextBase, nextSrc);
       }
     }
   }
@@ -88,7 +113,7 @@ function collectTargets(text) {
     for (const tok of list || []) {
       const tokLine = tok.map ? tok.map[0] + 1 : inheritedLine;
       if (tok.type === 'inline' && tok.children && tok.children.length > 0) {
-        walkInlineChildren(tok.children, { baseLine: tokLine, lineOffset: 0 });
+        walkInlineChildren(tok.children, tokLine, typeof tok.content === 'string' ? tok.content : '');
         continue;
       }
       if (tok.type === 'link_open') {

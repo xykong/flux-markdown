@@ -266,9 +266,13 @@ class Round30ScriptsHardeningTests(unittest.TestCase):
             )
             self.assertNotEqual(r_val.returncode, 0, f'B30-20: bash validator must reject {bad_env}')
 
-        # B30-03: Send SIGTERM while `git update-index` is running on the scratch index -> must NOT strand index.lock!
-        with tempfile.TemporaryDirectory(prefix='flux-b30-03-') as d:
-            tmp = Path(d)
+        # B30-03 & B31-44: Send SIGTERM while `git update-index` is running on the scratch index ->
+        # must NOT strand index.lock, AND run driver in an owned session with bounded group teardown
+        # in `finally` (retaining temp dir if ownership remains unresolved)!
+        tmp = Path(tempfile.mkdtemp(prefix='flux-b30-03-'))
+        proc = None
+        unresolved_group = False
+        try:
             repo = tmp / 'repo'
             iso_env = clean_git_env()
             _init_git_repo(repo, {'appcast.xml': '<v1/>\n'})
@@ -310,9 +314,18 @@ class Round30ScriptsHardeningTests(unittest.TestCase):
                 )
             """)
             sub_env = clean_git_env(PATH=f'{fake_bin}:{os.environ.get("PATH", "")}')
-            proc = subprocess.Popen([sys.executable, '-c', driver], env=sub_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            proc = subprocess.Popen(
+                [sys.executable, '-c', driver],
+                env=sub_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
             dl = time.monotonic() + 10.0
             while time.monotonic() < dl and not ready_file.exists():
+                if proc.poll() is not None:
+                    break
                 time.sleep(0.02)
             self.assertTrue(ready_file.exists(), 'Wrapper did not enter git update-index')
             self.assertTrue((repo / '.git/index.lock').exists(), 'index.lock must be held during scratch update-index')
@@ -321,6 +334,51 @@ class Round30ScriptsHardeningTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 143, f'Expected SIGTERM exit 143, got {proc.returncode}: {err}')
             self.assertFalse((repo / '.git/index.lock').exists(), f'B30-03: SIGTERM must NOT strand .git/index.lock! stderr={err}')
             self.assertTrue(marker_file.is_file(), 'B30-03: Sync journal must remain preserved after SIGTERM')
+        finally:
+            if proc is not None:
+                pgid = proc.pid
+                def _group_alive() -> bool:
+                    try:
+                        os.killpg(pgid, 0)
+                        return True
+                    except ProcessLookupError:
+                        return False
+                    except PermissionError:
+                        return True
+                if proc.poll() is None or _group_alive():
+                    try:
+                        os.killpg(pgid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                    t_dl = time.monotonic() + 1.5
+                    while time.monotonic() < t_dl and (proc.poll() is None or _group_alive()):
+                        if proc.poll() is None:
+                            try:
+                                proc.wait(timeout=0.05)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        else:
+                            time.sleep(0.02)
+                if proc.poll() is None or _group_alive():
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    k_dl = time.monotonic() + 2.0
+                    while time.monotonic() < k_dl and (proc.poll() is None or _group_alive()):
+                        if proc.poll() is None:
+                            try:
+                                proc.wait(timeout=0.05)
+                            except subprocess.TimeoutExpired:
+                                pass
+                        else:
+                            time.sleep(0.02)
+                if proc.poll() is None or _group_alive():
+                    unresolved_group = True
+            if unresolved_group:
+                sys.stderr.write(f'WARNING: preserving {tmp} because test process group remained unresolved\n')
+            else:
+                shutil.rmtree(tmp, ignore_errors=True)
 
     # MARK: - B30-04 & B30-19: Remote build promotion verifies displaced identity + post-hash deadline
     def test_b30_04_and_19_remote_promotion_verified_displaced_cleanup_and_deadline(self):
@@ -348,6 +406,10 @@ class Round30ScriptsHardeningTests(unittest.TestCase):
             calls = {'n': 0}
 
             def link_eio_then_concurrent_save(src, dst):
+                # B31-30: Allow the same-directory hard-link preflight probe to succeed so we
+                # exercise EIO + concurrent save on the actual `appcast.xml` placement call.
+                if '.linkprobe.' in str(dst):
+                    return real_link(src, dst)
                 calls['n'] += 1
                 if calls['n'] == 1:
                     # Simulate concurrent editor saving a new file right as exclusive link hits EIO!

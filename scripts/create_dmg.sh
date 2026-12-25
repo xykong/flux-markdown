@@ -608,21 +608,58 @@ def _same_target(p1: Path, p2: Path) -> bool:
     return False
 
 def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, payload_bytes: bytes) -> None:
-    """B30-16: Publish DMG digest receipt via exclusive insertion when absent or reversible
-    RENAME_SWAP with displaced identity+bytes verification when pre-existing so concurrent edits
-    at `FLUX_DMG_DIGEST_OUT` are NEVER overwritten."""
-    st_r = os.lstat(rtmp_path)
-    rtmp_id = (st_r.st_dev, st_r.st_ino)
+    """B30-16 & B31-03: Takes EXCLUSIVE ownership of `rtmp_path` before publishing DMG digest receipt
+    via exclusive insertion when absent or reversible RENAME_SWAP with displaced identity+bytes
+    verification when pre-existing. Once swapped, `preserve_rtmp` defaults to True and is cleared
+    ONLY after positive verification of displaced bytes so reverse-swap or inspection errors NEVER
+    unlink a competing receipt."""
+    try:
+        st_r = os.lstat(rtmp_path)
+        rtmp_id = (st_r.st_dev, st_r.st_ino)
+    except BaseException:
+        try:
+            os.unlink(rtmp_path)
+        except OSError:
+            pass
+        raise
     if orig_snap is None:
         if not _rename_excl(rtmp_path, str(target_dp)):
+            try:
+                os.unlink(rtmp_path)
+            except OSError:
+                pass
             raise OSError(f"Concurrent file appeared at FLUX_DMG_DIGEST_OUT ({target_dp}) before commit")
         return
     if not _rename_swap(rtmp_path, str(target_dp)):
+        try:
+            os.unlink(rtmp_path)
+        except OSError:
+            pass
         raise OSError(f"Pre-existing DMG receipt {target_dp} changed or disappeared before atomic swap")
-    preserve_rtmp = False
+    # B31-03: Swap succeeded — `rtmp_path` now holds whatever was at `target_dp`! Default to
+    # preserving `rtmp_path` across ANY inspection or reverse-swap error until positively proven safe.
+    preserve_rtmp = True
     try:
-        disp_st = os.lstat(rtmp_path)
-        disp_bytes = Path(rtmp_path).read_bytes()
+        try:
+            disp_st = os.lstat(rtmp_path)
+            disp_bytes = Path(rtmp_path).read_bytes()
+        except OSError as inspect_err:
+            # Inspection failed after swap: attempt verified reverse swap only if target_dp still
+            # holds our exact generated receipt; otherwise keep `preserve_rtmp = True`!
+            rev_ok = False
+            try:
+                ls = os.lstat(target_dp)
+                if (ls.st_dev, ls.st_ino) == rtmp_id and target_dp.read_bytes() == payload_bytes:
+                    if _rename_swap(rtmp_path, str(target_dp)):
+                        if Path(rtmp_path).read_bytes() == payload_bytes:
+                            preserve_rtmp = False
+                            rev_ok = True
+            except OSError:
+                rev_ok = False
+            raise OSError(
+                f"Could not verify displaced DMG receipt for {target_dp} ({inspect_err})"
+                + ("; restored original receipt untouched" if rev_ok else f"; preserved displaced copy at {rtmp_path}")
+            ) from inspect_err
         if (disp_st.st_dev, disp_st.st_ino) != (orig_snap[0], orig_snap[1]) or disp_bytes != orig_snap[2]:
             live_ok = False
             try:
@@ -632,20 +669,20 @@ def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, pay
                 live_ok = False
             if live_ok and _rename_swap(rtmp_path, str(target_dp)):
                 try:
-                    if Path(rtmp_path).read_bytes() != payload_bytes:
-                        preserve_rtmp = True
+                    if Path(rtmp_path).read_bytes() == payload_bytes:
+                        preserve_rtmp = False
                 except OSError:
                     preserve_rtmp = True
-            else:
-                preserve_rtmp = True
             raise OSError(
                 f"Pre-existing DMG receipt {target_dp} was modified concurrently before commit"
                 + (f"; preserved competing copy at {rtmp_path}" if preserve_rtmp else "; restored competing copy untouched")
             )
+        # Displaced file positively verified identical to `orig_snap`! Safe to remove `rtmp_path`.
+        preserve_rtmp = False
     finally:
         if not preserve_rtmp:
             try:
-                if os.path.lexists(rtmp_path) and Path(rtmp_path).read_bytes() == orig_snap[2]:
+                if os.path.lexists(rtmp_path):
                     os.unlink(rtmp_path)
             except OSError:
                 pass
@@ -1104,8 +1141,12 @@ try:
             os._exit(99)
         if os.environ.get("FLUX_TEST_FAIL_DMG_RECEIPT_RENAME") == "1":
             raise OSError("injected DMG receipt rename failure")
-        _publish_checked_dmg_receipt(dtmp, dp, dp_orig_snap, Path(dtmp).read_bytes())
+        # B31-03: Transfer exclusive cleanup ownership of `dtmp` to `_publish_checked_dmg_receipt`
+        # BEFORE swapping so the outer `except` handler can NEVER unlink a preserved competing copy!
+        receipt_tmp_owned = dtmp
+        receipt_payload_bytes = Path(receipt_tmp_owned).read_bytes()
         dtmp = None
+        _publish_checked_dmg_receipt(receipt_tmp_owned, dp, dp_orig_snap, receipt_payload_bytes)
     # B26-10: Receipt replacement is the irrevocable commit point! Any post-commit intent cleanup
     # failure runs OUTSIDE this rollback handler so a verified published pair is NEVER rolled back!
     publication_committed = True

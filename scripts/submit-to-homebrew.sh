@@ -503,9 +503,15 @@ if [ -n "$EXISTING_PR_META" ]; then
         echo "❌ Open Homebrew PR $EXISTING_PR_URL ($EXISTING_PR_HEAD_OID) shares no history with upstream/master." >&2
         exit 1
     fi
+    # B31-38: Enforce the exact same single-commit, sole-parent, zero-merge, single-file, and
+    # 100644 mode validation on open PRs (against PR merge base) as on reused fork branches!
+    PR_COMMIT_COUNT=$(git rev-list --count "${PR_MERGE_BASE}..${EXISTING_PR_HEAD_OID}")
+    PR_PARENTS=$(git rev-list --parents -n 1 "$EXISTING_PR_HEAD_OID")
+    PR_MERGES=$(git rev-list --merges "${PR_MERGE_BASE}..${EXISTING_PR_HEAD_OID}")
     PR_DIFF_FILES=$(git diff --name-only "${PR_MERGE_BASE}..${EXISTING_PR_HEAD_OID}")
-    if [ "$PR_DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
-        echo "❌ Open Homebrew PR $EXISTING_PR_URL ($EXISTING_PR_HEAD_OID) touches unexpected files ('$PR_DIFF_FILES'); inspect manually." >&2
+    PR_CASK_MODE=$(git ls-tree "${EXISTING_PR_HEAD_OID}" -- Casks/f/flux-markdown.rb | awk '{print $1}')
+    if [ "$PR_COMMIT_COUNT" != "1" ] || [ "$PR_PARENTS" != "${EXISTING_PR_HEAD_OID} ${PR_MERGE_BASE}" ] || [ -n "$PR_MERGES" ] || [ "$PR_DIFF_FILES" != "Casks/f/flux-markdown.rb" ] || [ "$PR_CASK_MODE" != "100644" ]; then
+        echo "❌ Open Homebrew PR $EXISTING_PR_URL ($EXISTING_PR_HEAD_OID) has unexpected commits/parents/files/mode (commits=$PR_COMMIT_COUNT, mode='$PR_CASK_MODE', files='$PR_DIFF_FILES'); inspect manually." >&2
         exit 1
     fi
     PR_CASK_TMP="$WORK_DIR/open-pr-cask.rb"
@@ -549,8 +555,9 @@ if [ -n "$LS_REMOTE_BRANCH_OUT" ]; then
     REMOTE_PARENTS=$(git rev-list --parents -n 1 "$REMOTE_BRANCH_OID")
     REMOTE_MERGES=$(git rev-list --merges "${UPSTREAM_MASTER_OID}..${REMOTE_BRANCH_OID}")
     REMOTE_DIFF_FILES=$(git diff --name-only "${UPSTREAM_MASTER_OID}..${REMOTE_BRANCH_OID}")
-    if [ "$REMOTE_COMMIT_COUNT" != "1" ] || [ "$REMOTE_PARENTS" != "${REMOTE_BRANCH_OID} ${UPSTREAM_MASTER_OID}" ] || [ -n "$REMOTE_MERGES" ] || [ "$REMOTE_DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
-        echo "❌ Existing fork branch origin/$BRANCH has divergent commits/parents/files (commits=$REMOTE_COMMIT_COUNT, files='$REMOTE_DIFF_FILES'); inspect or delete it manually before retrying." >&2
+    REMOTE_CASK_MODE=$(git ls-tree "${REMOTE_BRANCH_OID}" -- Casks/f/flux-markdown.rb | awk '{print $1}')
+    if [ "$REMOTE_COMMIT_COUNT" != "1" ] || [ "$REMOTE_PARENTS" != "${REMOTE_BRANCH_OID} ${UPSTREAM_MASTER_OID}" ] || [ -n "$REMOTE_MERGES" ] || [ "$REMOTE_DIFF_FILES" != "Casks/f/flux-markdown.rb" ] || [ "$REMOTE_CASK_MODE" != "100644" ]; then
+        echo "❌ Existing fork branch origin/$BRANCH has divergent commits/parents/files/mode (commits=$REMOTE_COMMIT_COUNT, mode='$REMOTE_CASK_MODE', files='$REMOTE_DIFF_FILES'); inspect or delete it manually before retrying." >&2
         exit 1
     fi
     REMOTE_CASK_TMP="$WORK_DIR/remote-branch-cask.rb"

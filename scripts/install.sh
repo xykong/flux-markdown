@@ -90,6 +90,7 @@ LOCK_TIMEOUT="${FLUX_INSTALL_LOCK_TIMEOUT:-60}"
 
 TEMP_QUICKLOOK_ENTITLEMENTS=""
 STAGE_DIR=""
+RUN_STAGE_DIR=""
 SWIFT_TMP_DIR=""
 # B14-11 & B23-07: Shared per-user Quick Look lock (FD 8) and durable coordination state
 # stored under Application Support by default (immune to ~/Library/Caches purges!).
@@ -386,16 +387,25 @@ if ($group_alive->()) {
     $SIG{HUP} = "IGNORE";
     $SIG{INT} = "IGNORE";
     $SIG{TERM} = "IGNORE";
-    my $grace = $now->() + 0.5;
-    while ($now->() < $grace && $group_alive->()) {
-        my $rem = $grace - $now->();
-        last if $rem <= 0;
-        sleep($rem < 0.02 ? $rem : 0.02);
+    # B31-21: Cap natural descendant drain strictly at the remaining overall command budget
+    # (never grant a fresh 500ms window past $deadline) and recheck expiry after natural exit.
+    if (!$timed_out && !$interrupted_sig) {
+        my $grace = $now->() + 0.5;
+        $grace = $deadline if $deadline < $grace;
+        while ($now->() < $grace && $group_alive->()) {
+            my $rem = $grace - $now->();
+            last if $rem <= 0;
+            sleep($rem < 0.02 ? $rem : 0.02);
+        }
+        my $after_drain = $now->();
+        if ($after_drain > $deadline || ($group_alive->() && $after_drain >= $deadline)) {
+            $timed_out = 1;
+        }
     }
     if ($group_alive->()) {
         # B30-08: Record forced group termination BEFORE sending the first SIGTERM so even
         # TERM-responsive lingering descendants fail closed instead of returning 0!
-        $forced_group_term = 1;
+        $forced_group_term = 1 if !$timed_out && !$interrupted_sig;
         kill "TERM", -$pid;
         my $td = $now->() + 1.0;
         while ($now->() < $td && $group_alive->()) {
@@ -404,7 +414,7 @@ if ($group_alive->()) {
             sleep($rem < 0.05 ? $rem : 0.05);
         }
         if ($group_alive->()) {
-            $forced_group_kill = 1;
+            $forced_group_kill = 1 if !$timed_out && !$interrupted_sig;
             kill "KILL", -$pid;
             my $kd = $now->() + 5.0;
             while ($now->() < $kd && $group_alive->()) {
@@ -3592,12 +3602,14 @@ on_signal() {
 }
 
 is_committed_txn_for_this_run() {
-    # B21-01 (P1): Gate EXIT-time journal inspection/retirement strictly on BOTH held locks,
-    # non-empty staging identity belonging to THIS run, and supported schema version (1 or 2).
+    # B21-01 (P1) & B31-22: Gate EXIT-time journal inspection/retirement strictly on BOTH held locks,
+    # the immutable run staging identity ($RUN_STAGE_DIR, kept separate from mutable $STAGE_DIR),
+    # and supported schema version (1 or 2).
+    local stage_id_path="${RUN_STAGE_DIR:-${STAGE_DIR:-}}"
     [ "${LOCK_ACQUIRED:-false}" = true ] && [ "${QL_USER_LOCK_ACQUIRED:-false}" = true ] || return 1
-    [ -n "${STAGED_OBJECT_ID:-}" ] && [ -n "${STAGE_DIR:-}" ] || return 1
+    [ -n "${STAGED_OBJECT_ID:-}" ] && [ -n "$stage_id_path" ] || return 1
     [ -n "${TXN_FILE:-}" ] && [ -f "$TXN_FILE" ] && [ ! -L "$TXN_FILE" ] || return 1
-    python3 - "$TXN_FILE" "${TARGET_APP:-}" "${STAGED_OBJECT_ID:-}" "${STAGE_DIR:-}" <<'PY_CHK_COMMIT' 2>/dev/null
+    python3 - "$TXN_FILE" "${TARGET_APP:-}" "${STAGED_OBJECT_ID:-}" "$stage_id_path" <<'PY_CHK_COMMIT' 2>/dev/null
 import json, sys
 from pathlib import Path
 txn_p, target_app, staged_id, stage_dir = sys.argv[1:5]
@@ -3644,30 +3656,32 @@ cleanup() {
     if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ]; then
         keep_stage=true
     fi
-    if [ -n "$STAGE_DIR" ] && { [ -e "$STAGE_DIR" ] || [ -L "$STAGE_DIR" ]; }; then
+    if [ "$INSTALL_COMPLETED" = true ] && [ "${COMMIT_TXN_FAILED:-false}" != true ]; then
+        # Post-commit signal cleanup: verify stage identity/contents BEFORE removing and
+        # retain cleanup journal if replaced/unverified (B19-02, B22-01, B31-22).
+        local post_clean_rc=0
+        if [ "$keep_stage" = false ] && [ -n "$STAGE_DIR" ] && { [ -e "$STAGE_DIR" ] || [ -L "$STAGE_DIR" ]; }; then
+            local allow_post_prev=0
+            if [ "$INITIAL_TARGET_STATE" = "present" ] && [ -n "$INITIAL_TARGET_ID" ]; then
+                allow_post_prev=1
+            fi
+            cleanup_verified_dev_stage_dir "$STAGE_DIR" "$STAGE_DIR_ID" "$(id -u)" "$STAGED_OBJECT_ID" "$INITIAL_TARGET_ID" "$allow_post_prev" || post_clean_rc=$?
+            if [ "$post_clean_rc" -eq 0 ]; then
+                STAGE_DIR=""
+            else
+                keep_stage=true
+                echo "⚠️  Retaining cleanup journal $TXN_FILE because post-commit staging cleanup of $STAGE_DIR was not verified (rc=$post_clean_rc)." >&2
+            fi
+        fi
+        if [ "$post_clean_rc" -eq 0 ] && [ "$keep_stage" = false ] && [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ] \
+            && [ -n "$RUN_STAGE_DIR" ] && [ ! -e "$RUN_STAGE_DIR" ] && [ ! -L "$RUN_STAGE_DIR" ] \
+            && is_committed_txn_for_this_run; then
+            rm -f "$TXN_FILE" || true
+        fi
+    elif [ -n "$STAGE_DIR" ] && { [ -e "$STAGE_DIR" ] || [ -L "$STAGE_DIR" ]; }; then
         if [ "${COMMIT_TXN_FAILED:-false}" = true ]; then
             keep_stage=true
             echo "⚠️  Retaining transaction journal $TXN_FILE and recovery materials in $STAGE_DIR after commitment persistence failure." >&2
-        elif [ "$INSTALL_COMPLETED" = true ]; then
-            # Post-commit signal cleanup: verify stage identity/contents BEFORE removing and
-            # retain cleanup journal if replaced/unverified (B19-02, B22-01).
-            local post_clean_rc=0
-            if [ "$keep_stage" = false ]; then
-                local allow_post_prev=0
-                if [ "$INITIAL_TARGET_STATE" = "present" ] && [ -n "$INITIAL_TARGET_ID" ]; then
-                    allow_post_prev=1
-                fi
-                cleanup_verified_dev_stage_dir "$STAGE_DIR" "$STAGE_DIR_ID" "$(id -u)" "$STAGED_OBJECT_ID" "$INITIAL_TARGET_ID" "$allow_post_prev" || post_clean_rc=$?
-                if [ "$post_clean_rc" -eq 0 ]; then
-                    STAGE_DIR=""
-                else
-                    keep_stage=true
-                    echo "⚠️  Retaining cleanup journal $TXN_FILE because post-commit staging cleanup of $STAGE_DIR was not verified (rc=$post_clean_rc)." >&2
-                fi
-            fi
-            if [ "$post_clean_rc" -eq 0 ] && [ "$keep_stage" = false ] && [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" != "1" ] && is_committed_txn_for_this_run; then
-                rm -f "$TXN_FILE" || true
-            fi
         elif [ "$INSTALL_COMPLETED" != true ]; then
             # B15-02, B19-01, B19-05, B19-06: Inspect BOTH staged path, previous.app, AND TARGET_APP
             # against recorded (INITIAL_TARGET_ID, STAGED_OBJECT_ID) before deciding restoration or
@@ -4260,6 +4274,7 @@ IFS=$'\t' read -r QL_BASE_COMMIT_SEQ QL_BASE_COMMIT_EPOCH < <(ensure_ql_user_com
 QL_COMMIT_TX_ID=$(python3 -c 'import secrets; print(secrets.token_hex(16))')
 verify_replaceable_target "$TARGET_APP"
 STAGE_DIR=$(umask 077 && mktemp -d "$APP_DIR/.flux-dev-install.XXXXXX")
+RUN_STAGE_DIR="$STAGE_DIR"
 STAGE_DIR_ID=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR" 2>/dev/null || true)
 COMMIT_TXN_FAILED=false
 QL_PREFS_SNAPSHOT="$STAGE_DIR/ql-prefs-snapshot.json"
@@ -4499,10 +4514,36 @@ PY_REV_PREV
         fi
     fi
     if [ "$SWAP_COMPLETED" != true ]; then
-        mv "$TARGET_APP" "$STAGE_DIR/previous.app"
+        if [ "${FLUX_TEST_OCCUPY_PREVIOUS_SLOT:-0}" = "1" ]; then
+            mkdir -p "$STAGE_DIR/previous.app"
+        fi
+        # B31-09: Use atomic exclusive rename (RENAME_EXCL) for the backup move too so an occupied
+        # $STAGE_DIR/previous.app directory can NEVER nest $TARGET_APP into previous.app/FluxMarkdown.app!
+        BACKUP_MOVE_RC=0
+        python3 - "$TARGET_APP" "$STAGE_DIR/previous.app" <<'PY_BACKUP_EXCL' || BACKUP_MOVE_RC=$?
+import ctypes, os, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+libc.renameatx_np.restype = ctypes.c_int
+rc = libc.renameatx_np(-2, os.fsencode(sys.argv[1]), -2, os.fsencode(sys.argv[2]), 0x00000004)
+if rc != 0:
+    raise SystemExit(1)
+PY_BACKUP_EXCL
+        if [ "$BACKUP_MOVE_RC" -ne 0 ]; then
+            KEEP_STAGE_ON_EXIT=true
+            CUR_UNTOUCHED_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+            if [ "$CUR_UNTOUCHED_ID" = "$INITIAL_TARGET_ID" ] && [ ! -L "$TARGET_APP" ]; then
+                TXN_OWNED_BY_THIS_RUN=false
+                rm -f "$TXN_FILE" || true
+            fi
+            echo "❌ Atomic exclusive backup move of $TARGET_APP to $STAGE_DIR/previous.app failed (rc=$BACKUP_MOVE_RC; slot may be occupied); left live target in place and preserved $STAGE_DIR." >&2
+            exit 1
+        fi
         MOVED_PREV_ID=$(/usr/bin/stat -f '%d:%i' "$STAGE_DIR/previous.app" 2>/dev/null || true)
-        if [ "$MOVED_PREV_ID" != "$INITIAL_TARGET_ID" ] || ! validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
-            if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_RESTORE_RACE'
+        if [ -z "$MOVED_PREV_ID" ] || [ "$MOVED_PREV_ID" != "$INITIAL_TARGET_ID" ] || [ -e "$STAGE_DIR/previous.app/FluxMarkdown.app" ] || [ -L "$STAGE_DIR/previous.app/FluxMarkdown.app" ] || ! validate_flux_bundle_at_path "$STAGE_DIR/previous.app"; then
+            RESTORE_RACE_OK=false
+            if [ -n "$MOVED_PREV_ID" ] && [ ! -e "$STAGE_DIR/previous.app/FluxMarkdown.app" ] && [ ! -L "$STAGE_DIR/previous.app/FluxMarkdown.app" ]; then
+                if python3 - "$STAGE_DIR/previous.app" "$TARGET_APP" <<'PY_RESTORE_RACE'
 import ctypes, os, sys
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
@@ -4511,14 +4552,33 @@ rc = libc.renameatx_np(-2, os.fsencode(sys.argv[1]), -2, os.fsencode(sys.argv[2]
 if rc != 0:
     raise SystemExit(1)
 PY_RESTORE_RACE
-            then
+                then
+                    RESTORED_RACE_ID=$(/usr/bin/stat -f '%d:%i' "$TARGET_APP" 2>/dev/null || true)
+                    if [ "$RESTORED_RACE_ID" = "$MOVED_PREV_ID" ] && [ ! -e "$STAGE_DIR/previous.app" ] && [ ! -L "$STAGE_DIR/previous.app" ] && [ ! -e "$TARGET_APP/FluxMarkdown.app" ] && [ ! -L "$TARGET_APP/FluxMarkdown.app" ]; then
+                        RESTORE_RACE_OK=true
+                    fi
+                fi
+            fi
+            if [ "$RESTORE_RACE_OK" = true ]; then
+                TXN_OWNED_BY_THIS_RUN=false
                 rm -f "$TXN_FILE" || true
-                echo "❌ Target $TARGET_APP changed or failed bundle validation after backup move ($MOVED_PREV_ID != $INITIAL_TARGET_ID); restored untouched and aborting." >&2
+                echo "❌ Target $TARGET_APP changed or failed bundle validation after backup move (${MOVED_PREV_ID:-absent} != $INITIAL_TARGET_ID); restored verified object untouched and aborting." >&2
             else
                 KEEP_STAGE_ON_EXIT=true
-                echo "❌ Target $TARGET_APP changed or failed bundle validation after backup move ($MOVED_PREV_ID != $INITIAL_TARGET_ID); preserved moved directory at $STAGE_DIR/previous.app." >&2
+                echo "❌ Target $TARGET_APP changed or failed bundle validation after backup move (${MOVED_PREV_ID:-absent} != $INITIAL_TARGET_ID) and verified restore could not be confirmed; preserving $STAGE_DIR and $TXN_FILE untouched." >&2
             fi
             exit 1
+        fi
+        case "${FLUX_TEST_SIGNAL_AFTER_BACKUP_MOVE:-}" in
+            HUP|INT|TERM)
+                if [ -n "${FLUX_TEST_SIGNAL_AFTER_BACKUP_FIRED_FILE:-}" ]; then
+                    : > "$FLUX_TEST_SIGNAL_AFTER_BACKUP_FIRED_FILE"
+                fi
+                kill "-${FLUX_TEST_SIGNAL_AFTER_BACKUP_MOVE}" $$
+                ;;
+        esac
+        if [ -n "${FLUX_TEST_CONCURRENT_TARGET_SRC:-}" ] && [ -d "${FLUX_TEST_CONCURRENT_TARGET_SRC}" ]; then
+            /usr/bin/ditto "$FLUX_TEST_CONCURRENT_TARGET_SRC" "$TARGET_APP"
         fi
     fi
 fi
@@ -4803,7 +4863,7 @@ if [ "$KEEP_STAGE_ON_EXIT" = false ] && [ -n "$STAGE_DIR" ] && { [ -e "$STAGE_DI
     fi
 fi
 if [ "$LIVE_CLEAN_RC" -eq 0 ]; then
-    if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! rm -f "$TXN_FILE"; then
+    if [ "${FLUX_TEST_FAIL_TXN_UNLINK:-0}" = "1" ] || ! is_committed_txn_for_this_run || ! rm -f "$TXN_FILE"; then
         echo "⚠️  Installation committed cleanly, but failed to remove committed journal $TXN_FILE; next run will finish cleanup without rolling back." >&2
     fi
 fi

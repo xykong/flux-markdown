@@ -295,15 +295,18 @@ internal func evaluateBoundedSubprocessWaitDetailed(
         sleepSeconds(0.01)
     }
 
-    // If the leader exited before deadline, give a brief monotonic grace for normal kernel group
-    // teardown; any process still alive in the group is an unsupervised descendant and MUST be
-    // terminated and reaped before returning so delayed children cannot mutate fixtures afterwards!
+    // B31-21: Cap natural descendant drain strictly at the remaining mainDeadline (never grant a
+    // fresh post-deadline grace window) and recheck deadline expiry after natural exit.
     if leaderReaped && !timedOut && isGroupAlive() {
-        let exitTeardownGrace = monotonicDeadlineNanos(after: 0.02, from: nowNanos())
+        let rawGrace = monotonicDeadlineNanos(after: 0.02, from: nowNanos())
+        let exitTeardownGrace = min(rawGrace, mainDeadline)
         while isGroupAlive() && nowNanos() < exitTeardownGrace {
             sleepSeconds(0.005)
         }
-        if isGroupAlive() {
+        let afterDrain = nowNanos()
+        if afterDrain > mainDeadline || (isGroupAlive() && afterDrain >= mainDeadline) {
+            timedOut = true
+        } else if isGroupAlive() {
             killedSurvivingDescendants = true
         }
     }

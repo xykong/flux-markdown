@@ -990,16 +990,40 @@ _acquire_flock_fd() {
     else
         exec 8<>"$lock_file"
     fi
-    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MScalar::Util=looks_like_number -e '
+    if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MScalar::Util=looks_like_number -MPOSIX=isfinite -e '
         my ($fd, $timeout) = @ARGV;
         die "invalid lock timeout: $timeout\n"
             if !defined($timeout) || !looks_like_number($timeout) || $timeout !~ /\A[0-9]+(?:\.[0-9]+)?\z/;
+        my $t = 0.0 + $timeout;
+        die "lock timeout out of range: $timeout\n"
+            if !isfinite($t) || $t < 0 || $t > 86400;
         open(my $fh, "+<&=", $fd) or die "fdopen $fd failed: $!\n";
-        my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
+        my $start = clock_gettime(CLOCK_MONOTONIC);
+        my $deadline = $start + $t;
+        # B31-45: Zero denotes a single immediate nonblocking attempt; otherwise check remaining
+        # budget before every retry, clamp sleep strictly to remaining time, and release any lock
+        # acquired after the deadline.
+        if (flock($fh, LOCK_EX | LOCK_NB)) {
+            if ($t > 0 && clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+                flock($fh, LOCK_UN);
+                exit 11;
+            }
+            exit 0;
+        }
+        exit 11 if $t == 0;
         while (1) {
-            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            my $now = clock_gettime(CLOCK_MONOTONIC);
+            my $rem = $deadline - $now;
+            exit 11 if $rem <= 0;
+            sleep($rem < 0.05 ? $rem : 0.05);
             exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
-            sleep 0.05;
+            if (flock($fh, LOCK_EX | LOCK_NB)) {
+                if (clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+                    flock($fh, LOCK_UN);
+                    exit 11;
+                }
+                exit 0;
+            }
         }
     ' "$fd_num" "$timeout"; then
         if [ "$fd_num" = "7" ]; then
@@ -1142,6 +1166,118 @@ def resolve_git_dir(repo_dir: str | Path, *, env: dict[str, str] | None = None) 
     if not git_dir.is_absolute():
         git_dir = (repo / git_dir).resolve()
     return git_dir
+
+
+def resolve_git_index_path(repo_dir: str | Path, *, env: dict[str, str] | None = None) -> Path:
+    """B31-05: Resolve the effective Git index path consistently (honoring GIT_INDEX_FILE if set
+    or falling back to `<git-dir>/index`)."""
+    repo = Path(repo_dir)
+    custom = (env or os.environ).get("GIT_INDEX_FILE", "").strip()
+    if custom:
+        p = Path(custom)
+        return p if p.is_absolute() else (repo / p).resolve()
+    raw = subprocess.check_output(
+        ["git", "-C", str(repo), "rev-parse", "--git-path", "index"],
+        text=True,
+        env=env,
+    ).strip()
+    p = Path(raw)
+    return p if p.is_absolute() else (repo / p).resolve()
+
+
+def _publish_owned_lock_over_index(
+    lock_fd: int,
+    lock_identity: tuple[int, int],
+    lock_path: Path,
+    index_path: Path,
+    new_bytes: bytes,
+    *,
+    marker_hint: str | Path | None = None,
+) -> bool:
+    """B31-01: Write `new_bytes` to the open owned `lock_fd`, keep `lock_fd` open through
+    publication so its inode cannot be reused, verify `lock_path` still points to `lock_identity`
+    immediately before publication, and on Darwin use RENAME_SWAP with post-swap identity
+    verification + reverse-swap recovery so another writer's `index.lock` can NEVER be installed
+    over `index_path` or silently discarded."""
+    hint = f"; retaining sync journal {marker_hint}" if marker_hint else ""
+
+    def _verify_lock_path_identity() -> bool:
+        try:
+            cur_st = os.lstat(lock_path)
+            return (cur_st.st_dev, cur_st.st_ino) == lock_identity
+        except OSError:
+            return False
+
+    if not _verify_lock_path_identity():
+        sys.stderr.write(
+            f"❌ Refusing Git index publication: {lock_path} disappeared or was replaced by another writer "
+            f"(expected {lock_identity}); preserving foreign lock{hint}.\n"
+        )
+        return False
+
+    os.lseek(lock_fd, 0, os.SEEK_SET)
+    os.ftruncate(lock_fd, 0)
+    write_all_checked(lock_fd, new_bytes)
+
+    if not _verify_lock_path_identity():
+        sys.stderr.write(
+            f"❌ Refusing Git index publication after write: {lock_path} changed identity "
+            f"(expected {lock_identity}); preserving foreign lock{hint}.\n"
+        )
+        return False
+
+    # Keep `lock_fd` open across rename/swap so `lock_identity` remains pinned in the kernel!
+    used_checked_swap = False
+    if sys.platform == "darwin" and os.path.lexists(index_path):
+        try:
+            import ctypes as _ct_idx
+            orig_idx_st = os.lstat(index_path)
+            orig_idx_id = (orig_idx_st.st_dev, orig_idx_st.st_ino)
+            _libc_idx = _ct_idx.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            _libc_idx.renameatx_np.argtypes = [
+                _ct_idx.c_int, _ct_idx.c_char_p, _ct_idx.c_int, _ct_idx.c_char_p, _ct_idx.c_uint
+            ]
+            _libc_idx.renameatx_np.restype = _ct_idx.c_int
+            if _libc_idx.renameatx_np(-2, os.fsencode(str(lock_path)), -2, os.fsencode(str(index_path)), 0x00000002) == 0:
+                used_checked_swap = True
+                try:
+                    live_idx_st = os.lstat(index_path)
+                    live_idx_id = (live_idx_st.st_dev, live_idx_st.st_ino)
+                except OSError:
+                    live_idx_id = None
+                if live_idx_id != lock_identity:
+                    # A foreign lock raced in the microsecond before swap! Reverse-swap immediately
+                    # if `lock_path` still holds `orig_idx_id` so BOTH original index and foreign lock survive!
+                    try:
+                        disp_st = os.lstat(lock_path)
+                        if (disp_st.st_dev, disp_st.st_ino) == orig_idx_id:
+                            _libc_idx.renameatx_np(-2, os.fsencode(str(lock_path)), -2, os.fsencode(str(index_path)), 0x00000002)
+                    except OSError:
+                        pass
+                    sys.stderr.write(
+                        f"❌ Detected last-instant foreign lock race on {lock_path}; restored original index{hint}.\n"
+                    )
+                    return False
+                # Verified: `index_path` now holds our exact `lock_identity`! Remove displaced old index
+                # ONLY if `lock_path` still holds `orig_idx_id`.
+                try:
+                    disp_st = os.lstat(lock_path)
+                    if (disp_st.st_dev, disp_st.st_ino) == orig_idx_id:
+                        os.unlink(lock_path)
+                except OSError:
+                    pass
+                return True
+        except OSError:
+            pass
+
+    if not used_checked_swap:
+        if not _verify_lock_path_identity():
+            sys.stderr.write(
+                f"❌ Refusing Git index replace: {lock_path} changed identity right before replace{hint}.\n"
+            )
+            return False
+        os.replace(lock_path, index_path)
+    return True
 
 
 def write_all_checked(fd: int, data: bytes) -> None:
@@ -1309,8 +1445,8 @@ def sync_git_index_entries_atomically(
     base_env = (env.copy() if env is not None else os.environ.copy())
     repo_path = Path(repo_dir)
     git_dir = resolve_git_dir(repo_path, env=base_env)
-    index_path = git_dir / "index"
-    lock_path = git_dir / "index.lock"
+    index_path = resolve_git_index_path(repo_path, env=base_env)
+    lock_path = Path(f"{index_path}.lock")
 
     can_defer_signals = threading.current_thread() is threading.main_thread()
     deferred_signals: list[int] = []
@@ -1409,7 +1545,7 @@ def sync_git_index_entries_atomically(
                 )
                 return False, sorted(entries_map.keys())
 
-        sfd, scratch_idx = tempfile.mkstemp(prefix="flux-git-sync-", dir=str(git_dir))
+        sfd, scratch_idx = tempfile.mkstemp(prefix="flux-git-sync-", dir=str(index_path.parent))
         os.close(sfd)
         if index_path.is_file():
             shutil.copy2(index_path, scratch_idx)
@@ -1480,12 +1616,19 @@ def sync_git_index_entries_atomically(
                     new_bytes = Path(scratch_idx).read_bytes()
                     if on_before_write is not None:
                         on_before_write(new_bytes)
-                    os.lseek(lock_fd, 0, os.SEEK_SET)
-                    os.ftruncate(lock_fd, 0)
-                    write_all_checked(lock_fd, new_bytes)
+                    pub_ok = _publish_owned_lock_over_index(
+                        lock_fd,
+                        lock_identity,
+                        lock_path,
+                        index_path,
+                        new_bytes,
+                        marker_hint=marker_hint,
+                    )
                     os.close(lock_fd)
                     lock_fd = None
-                    os.replace(lock_path, index_path)
+                    if not pub_ok:
+                        lock_identity = None
+                        return False, sorted(entries_map.keys())
                     lock_replaced = True
                     os._exit(97)
             else:
@@ -1505,12 +1648,19 @@ def sync_git_index_entries_atomically(
             if on_before_write is not None:
                 on_before_write(new_bytes)
             _check_interrupted("before-replace")
-            os.lseek(lock_fd, 0, os.SEEK_SET)
-            os.ftruncate(lock_fd, 0)
-            write_all_checked(lock_fd, new_bytes)
+            pub_ok = _publish_owned_lock_over_index(
+                lock_fd,
+                lock_identity,
+                lock_path,
+                index_path,
+                new_bytes,
+                marker_hint=marker_hint,
+            )
             os.close(lock_fd)
             lock_fd = None
-            os.replace(lock_path, index_path)
+            if not pub_ok:
+                lock_identity = None
+                return False, sorted(entries_map.keys())
             lock_replaced = True
         else:
             _release_owned_lock_verified()

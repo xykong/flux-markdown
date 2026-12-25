@@ -94,8 +94,20 @@ function run(args){
     var stages=['prepared','fileRead','fileReadFailed','handshake','handshakeTimeout','renderStarted','rendered','rendererFailed','renderUnverified','sourceMode'];
     var re=/^FluxQuickLookStage schema=2 token=([A-F0-9-]{36}) version=([A-Za-z0-9._-]{1,64}) build=([A-Za-z0-9._-]{1,32}) attempt=([A-F0-9-]{36}) context=(compact|quicklook|unknown) stage=([A-Za-z]+) error=(none|NSCocoaErrorDomain|NSPOSIXErrorDomain|NSURLErrorDomain|WKErrorDomain|other) code=(-?\d{1,10})$/;
     records.slice(0,1000).forEach(function(e){
-        if(!e||typeof e!=='object')return;
-        var msg=typeof e.eventMessage==='string'?e.eventMessage:'';
+        if(!e||typeof e!=='object'){
+            out.capture.invalidRecords++;
+            return;
+        }
+        // B31-37: Count missing or non-string eventMessage records from the filtered application
+        // subsystem (or expected executable) as invalid BEFORE prefix checks so a corrupted
+        // conflicting terminal event never yields positive correlated-mismatch!
+        if(typeof e.eventMessage!=='string'){
+            if(e.subsystem==='com.markdownquicklook.app'||(typeof e.processImagePath==='string'&&canonical(e.processImagePath)===canonical(cfg.expectedExecutable))){
+                out.capture.invalidRecords++;
+            }
+            return;
+        }
+        var msg=e.eventMessage;
         var m=msg?msg.match(re):null;
         if(!m){
             // Any truncated/malformed FluxQuickLookStage record belonging to this session must

@@ -623,6 +623,17 @@ candidate_provenance = 'unknown'
 candidate_provenance_sha256 = None
 frozen_prov_entries = json.loads(frozen_prov_meta.read_text(encoding='utf-8'))
 
+def _loads_json_no_duplicates(raw_text: str, label: str) -> object:
+    # B31-16: Reject duplicate JSON object keys in candidate provenance and export structures.
+    def _hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f'Duplicate JSON key {k!r} in {label}')
+            obj[k] = v
+        return obj
+    return json.loads(raw_text, object_pairs_hook=_hook)
+
 matched_records = []
 provenance_conflict = False
 for entry in frozen_prov_entries:
@@ -636,7 +647,11 @@ for entry in frozen_prov_entries:
     if hashlib.sha256(raw_prov_bytes).hexdigest() != entry.get('sha256'):
         raise SystemExit(f'Frozen provenance snapshot mutated mid-run: {frozen_p}')
     try:
-        prov = json.loads(raw_prov_bytes.decode('utf-8'))
+        prov = _loads_json_no_duplicates(raw_prov_bytes.decode('utf-8'), str(entry.get('originalName') or frozen_p.name))
+    except ValueError as exc:
+        if 'Duplicate JSON key' in str(exc):
+            provenance_conflict = True
+        continue
     except Exception:
         continue
     if not isinstance(prov, dict):
@@ -729,10 +744,10 @@ if os.path.lexists(out / 'invalid.pdf'):
 valid_pdf_sha = digest(out / 'valid.pdf')
 recovery_pdf_sha = digest(out / 'recovery.pdf')
 valid_structure = validate_inspector_structure(
-    json.loads((out / 'structure.json').read_text(encoding='utf-8')), valid_pdf_sha, 'valid'
+    _loads_json_no_duplicates((out / 'structure.json').read_text(encoding='utf-8'), 'structure.json'), valid_pdf_sha, 'valid'
 )
 recovery_structure = validate_inspector_structure(
-    json.loads((out / 'recovery-structure.json').read_text(encoding='utf-8')), recovery_pdf_sha, 'recovery'
+    _loads_json_no_duplicates((out / 'recovery-structure.json').read_text(encoding='utf-8'), 'recovery-structure.json'), recovery_pdf_sha, 'recovery'
 )
 
 r = {

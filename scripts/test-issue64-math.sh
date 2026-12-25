@@ -81,18 +81,41 @@ for rel in src_files:
     dst.write_bytes(data)
     shutil.copymode(src, dst)
 status_raw = subprocess.check_output(['git', 'status', '--porcelain', '-z'])
-# B19-20: Snapshot complete web-renderer/ source, test, and configuration input bytes BEFORE build
-# and Jest so a mid-run edit to an already-dirty file can never produce a mixed-renderer pass!
-renderer_input_hashes = {}
-renderer_root = Path('web-renderer')
-excluded_top_dirs = {'dist', 'node_modules', '.vite', 'coverage'}
-for p in sorted(renderer_root.rglob('*')):
-    if not p.is_file() or p.is_symlink():
-        continue
-    rel_parts = p.relative_to(renderer_root).parts
-    if not rel_parts or rel_parts[0] in excluded_top_dirs or p.name == '.DS_Store':
-        continue
-    renderer_input_hashes[p.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+# B19-20 & B31-40: Snapshot complete web-renderer/ source, test, and configuration input bytes
+# BEFORE build and Jest, refusing ANY symlinked files/directories or walk errors inside the selected
+# source tree so an external symlink target change cannot evade all three inventory passes!
+import os, stat
+def _snapshot_renderer_inputs(root_dir: Path) -> dict[str, str]:
+    root_st = os.lstat(root_dir)
+    if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+        raise SystemExit(f'Renderer source root must be a real directory (not a symlink): {root_dir}')
+    excluded_top_dirs = {'dist', 'node_modules', '.vite', 'coverage'}
+    def _raise_err(exc: OSError) -> None:
+        raise exc
+    inv: dict[str, str] = {}
+    for cur_dir, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False, onerror=_raise_err):
+        cur_p = Path(cur_dir)
+        if cur_p == root_dir:
+            dirnames[:] = [d for d in sorted(dirnames) if d not in excluded_top_dirs]
+        else:
+            dirnames.sort()
+        filenames.sort()
+        for dname in dirnames:
+            dp = cur_p / dname
+            st = os.lstat(dp)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise SystemExit(f'Refusing symlinked or non-directory entry in web-renderer source tree: {dp.as_posix()}')
+        for fname in filenames:
+            if fname == '.DS_Store':
+                continue
+            fp = cur_p / fname
+            st = os.lstat(fp)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                raise SystemExit(f'Refusing symlinked or non-regular input in web-renderer source tree: {fp.as_posix()}')
+            inv[fp.as_posix()] = hashlib.sha256(fp.read_bytes()).hexdigest()
+    return inv
+
+renderer_input_hashes = _snapshot_renderer_inputs(Path('web-renderer'))
 pinned = {
     'startCommit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
     'startStatusSha256': hashlib.sha256(status_raw).hexdigest(),
@@ -232,18 +255,36 @@ run_supervised_stage "renderer-jest" "${ISSUE64_JEST_TIMEOUT:-300}" \
     -- "${FLUX_NPM_BIN:-npm}" test --prefix web-renderer -- --runInBand --silent
 python3 - "$ISSUE64_RUN/start-pin.json" <<'PY_VERIFY_RENDERER_INPUTS'
 from pathlib import Path
-import hashlib, json, sys
+import hashlib, json, os, stat, sys
 start_pin = json.loads(Path(sys.argv[1]).read_text(encoding='utf-8'))
 renderer_root = Path('web-renderer')
+root_st = os.lstat(renderer_root)
+if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+    raise SystemExit(f'Renderer source root must be a real directory (not a symlink): {renderer_root}')
 excluded_top_dirs = {'dist', 'node_modules', '.vite', 'coverage'}
+def _raise_err(exc: OSError) -> None:
+    raise exc
 current = {}
-for p in sorted(renderer_root.rglob('*')):
-    if not p.is_file() or p.is_symlink():
-        continue
-    rel_parts = p.relative_to(renderer_root).parts
-    if not rel_parts or rel_parts[0] in excluded_top_dirs or p.name == '.DS_Store':
-        continue
-    current[p.as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
+for cur_dir, dirnames, filenames in os.walk(renderer_root, topdown=True, followlinks=False, onerror=_raise_err):
+    cur_p = Path(cur_dir)
+    if cur_p == renderer_root:
+        dirnames[:] = [d for d in sorted(dirnames) if d not in excluded_top_dirs]
+    else:
+        dirnames.sort()
+    filenames.sort()
+    for dname in dirnames:
+        dp = cur_p / dname
+        st = os.lstat(dp)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f'Refusing symlinked or non-directory entry in web-renderer source tree: {dp.as_posix()}')
+    for fname in filenames:
+        if fname == '.DS_Store':
+            continue
+        fp = cur_p / fname
+        st = os.lstat(fp)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f'Refusing symlinked or non-regular input in web-renderer source tree: {fp.as_posix()}')
+        current[fp.as_posix()] = hashlib.sha256(fp.read_bytes()).hexdigest()
 if current != start_pin['rendererInputTreeHashes']:
     raise SystemExit('Renderer source/test/config inputs changed between build and Jest; refusing mixed-renderer report.')
 PY_VERIFY_RENDERER_INPUTS
@@ -498,15 +539,33 @@ if end_src_hashes != start_pin['validationSourceHashes']:
 if end_frozen_hashes != start_pin['validationSourceHashes']:
     raise SystemExit('Frozen validation directory changed mid-run; refusing mixed-source report.')
 renderer_root = Path('web-renderer')
+root_st = os.lstat(renderer_root)
+if stat.S_ISLNK(root_st.st_mode) or not stat.S_ISDIR(root_st.st_mode):
+    raise SystemExit(f'Renderer source root must be a real directory (not a symlink): {renderer_root}')
 excluded_top_dirs = {'dist', 'node_modules', '.vite', 'coverage'}
+def _raise_end_err(exc: OSError) -> None:
+    raise exc
 end_renderer_hashes = {}
-for rp in sorted(renderer_root.rglob('*')):
-    if not rp.is_file() or rp.is_symlink():
-        continue
-    rel_parts = rp.relative_to(renderer_root).parts
-    if not rel_parts or rel_parts[0] in excluded_top_dirs or rp.name == '.DS_Store':
-        continue
-    end_renderer_hashes[rp.as_posix()] = hashlib.sha256(rp.read_bytes()).hexdigest()
+for cur_dir, dirnames, filenames in os.walk(renderer_root, topdown=True, followlinks=False, onerror=_raise_end_err):
+    cur_p = Path(cur_dir)
+    if cur_p == renderer_root:
+        dirnames[:] = [d for d in sorted(dirnames) if d not in excluded_top_dirs]
+    else:
+        dirnames.sort()
+    filenames.sort()
+    for dname in dirnames:
+        dp = cur_p / dname
+        st = os.lstat(dp)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise SystemExit(f'Refusing symlinked or non-directory entry in web-renderer source tree: {dp.as_posix()}')
+    for fname in filenames:
+        if fname == '.DS_Store':
+            continue
+        fp = cur_p / fname
+        st = os.lstat(fp)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise SystemExit(f'Refusing symlinked or non-regular input in web-renderer source tree: {fp.as_posix()}')
+        end_renderer_hashes[fp.as_posix()] = hashlib.sha256(fp.read_bytes()).hexdigest()
 if end_renderer_hashes != start_pin['rendererInputTreeHashes']:
     raise SystemExit('Renderer source/test/config inputs changed mid-run; refusing mixed-renderer report.')
 if end_dist_tree != dist_pin['treeDigest']:

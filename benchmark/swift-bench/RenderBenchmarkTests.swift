@@ -20,13 +20,10 @@ import WebKit
 
 // MARK: - Timing helpers
 
-private struct TimingSample {
-    let runType: String       // "cold" | "warm"
-    let iteration: Int
-    let t_js_roundtrip_ms: Double
-    let t_collect_image_ms: Double
-    let html_length: Int
-    let fixture: String
+struct BenchmarkRenderMeasurement {
+    let roundtripMs: Double
+    let jsDurationMs: Double
+    let htmlLength: Int
 }
 
 private func stats(_ samples: [Double]) -> [String: Double] {
@@ -34,7 +31,7 @@ private func stats(_ samples: [Double]) -> [String: Double] {
     let sorted = samples.sorted()
     let n = sorted.count
     let mean = samples.reduce(0, +) / Double(n)
-    let variance = samples.reduce(0) { $0 + pow($1 - mean, 2) } / Double(n - 1)
+    let variance = n > 1 ? samples.reduce(0) { $0 + pow($1 - mean, 2) } / Double(n - 1) : 0
     let stddev = sqrt(variance)
     func pct(_ p: Int) -> Double { sorted[min(Int(ceil(Double(p) / 100 * Double(n))) - 1, n - 1)] }
     return [
@@ -59,8 +56,10 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     private(set) var webView: WKWebView!
     private var rendererReadyContinuation: CheckedContinuation<Void, Error>?
-    private var renderContinuation: CheckedContinuation<(Double, Int), Error>?
-    private var renderStartTime: CFAbsoluteTime = 0
+    private var renderContinuation: CheckedContinuation<BenchmarkRenderMeasurement, Error>?
+    private var activeRenderID: String?
+    private var activeRenderStartNanos: UInt64 = 0
+    private var activeRenderTimeoutWorkItem: DispatchWorkItem?
     private var readyAttempt = UUID()
 
     override init() {
@@ -84,6 +83,34 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
         webView.navigationDelegate = self
     }
 
+    private func finishReady(result: Result<Void, Error>) {
+        guard let pending = rendererReadyContinuation else { return }
+        rendererReadyContinuation = nil
+        switch result {
+        case .success:
+            pending.resume(returning: ())
+        case .failure(let error):
+            pending.resume(throwing: error)
+        }
+    }
+
+    private func finishActiveRender(requestID: String?, result: Result<BenchmarkRenderMeasurement, Error>) {
+        if let requestID, requestID != activeRenderID {
+            return
+        }
+        activeRenderTimeoutWorkItem?.cancel()
+        activeRenderTimeoutWorkItem = nil
+        activeRenderID = nil
+        guard let pending = renderContinuation else { return }
+        renderContinuation = nil
+        switch result {
+        case .success(let measurement):
+            pending.resume(returning: measurement)
+        case .failure(let error):
+            pending.resume(throwing: error)
+        }
+    }
+
     /// Use the same scheme as production so split JS/CSS/WASM assets can load.
     func loadAndWaitForReady() async throws {
         guard findIndexHTML() != nil else {
@@ -95,16 +122,24 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
             let attempt = readyAttempt
             webView.load(URLRequest(url: RendererBundleSchemeHandler.rendererURL()))
             DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
-                guard let self, self.readyAttempt == attempt,
-                      let pending = self.rendererReadyContinuation else { return }
-                self.rendererReadyContinuation = nil
-                pending.resume(throwing: NSError(domain: "Benchmark", code: 4,
-                    userInfo: [NSLocalizedDescriptionKey: "Renderer handshake exceeded 15 seconds"]))
+                guard let self, self.readyAttempt == attempt else { return }
+                self.finishReady(result: .failure(NSError(
+                    domain: "Benchmark",
+                    code: 4,
+                    userInfo: [NSLocalizedDescriptionKey: "Renderer handshake exceeded 15 seconds"]
+                )))
             }
         }
     }
 
     func dispose() {
+        let disposedError = NSError(
+            domain: "Benchmark",
+            code: 9,
+            userInfo: [NSLocalizedDescriptionKey: "Benchmark harness disposed while operation was in flight"]
+        )
+        finishReady(result: .failure(disposedError))
+        finishActiveRender(requestID: nil, result: .failure(disposedError))
         webView.stopLoading()
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "logger")
         webView.configuration.userContentController.removeScriptMessageHandler(forName: "benchResult")
@@ -118,10 +153,16 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
             ?? bundle.url(forResource: "index", withExtension: "html")
     }
 
-    /// Render markdown and return (roundtrip_ms, html_length).
-    /// The JS side must call window.webkit.messageHandlers.benchResult.postMessage(...)
-    /// to report completion. We inject a thin wrapper around renderMarkdown.
-    func renderMarkdown(_ content: String, options: [String: Any] = [:]) async throws -> (Double, Int) {
+    /// Render markdown and return monotonic Swift-measured round-trip latency, JS-only duration,
+    /// and resulting HTML length (B31-31 & B31-32).
+    func renderMarkdown(
+        _ content: String,
+        options: [String: Any] = [:],
+        timeoutSeconds: TimeInterval = 30.0
+    ) async throws -> BenchmarkRenderMeasurement {
+        guard renderContinuation == nil else {
+            throw NSError(domain: "Benchmark", code: 5, userInfo: [NSLocalizedDescriptionKey: "Concurrent renderMarkdown request already in flight"])
+        }
         guard let contentData = try? JSONSerialization.data(withJSONObject: [content]),
               let contentJsonArray = String(data: contentData, encoding: .utf8) else {
             throw NSError(domain: "Benchmark", code: 2, userInfo: [NSLocalizedDescriptionKey: "JSON encode failed"])
@@ -135,20 +176,33 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
             throw NSError(domain: "Benchmark", code: 3, userInfo: [NSLocalizedDescriptionKey: "Options encode failed"])
         }
 
-        // Inject timing wrapper on first call
+        // B31-32: Wrap renderMarkdown with per-request ID and structured promise-rejection reporting
+        // so async renderer failures settle immediately instead of hanging until test timeout!
         let setupJS = """
         (function() {
             if (!window.__benchWrapInstalled) {
                 window.__benchWrapInstalled = true;
-                const _orig = window.renderMarkdown.bind(window);
-                window.__benchRender = async function(text, opts) {
+                window.__benchRender = async function(requestId, text, opts) {
                     const t0 = performance.now();
-                    await _orig(text, opts);
-                    const t1 = performance.now();
-                    const htmlLen = document.getElementById('markdown-preview')?.innerHTML?.length ?? 0;
-                    window.webkit.messageHandlers.benchResult.postMessage(
-                        JSON.stringify({ duration_ms: t1 - t0, html_length: htmlLen })
-                    );
+                    try {
+                        if (typeof window.renderMarkdown !== 'function') {
+                            throw new Error('window.renderMarkdown is not a function');
+                        }
+                        await window.renderMarkdown(text, opts);
+                        const t1 = performance.now();
+                        const htmlLen = document.getElementById('markdown-preview')?.innerHTML?.length ?? 0;
+                        window.webkit.messageHandlers.benchResult.postMessage(
+                            JSON.stringify({ request_id: requestId, ok: true, duration_ms: t1 - t0, html_length: htmlLen })
+                        );
+                    } catch (err) {
+                        const base = err && err.message ? String(err.message) : String(err);
+                        const msg = err && err.stack && !String(err.stack).includes(base)
+                            ? base + '\\n' + String(err.stack)
+                            : (err && err.stack ? String(err.stack) : base);
+                        window.webkit.messageHandlers.benchResult.postMessage(
+                            JSON.stringify({ request_id: requestId, ok: false, error: msg })
+                        );
+                    }
                 };
             }
         })();
@@ -159,14 +213,39 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
             }
         }
 
+        let requestID = UUID().uuidString
+        guard let reqIDData = try? JSONSerialization.data(withJSONObject: [requestID]),
+              let reqIDArray = String(data: reqIDData, encoding: .utf8) else {
+            throw NSError(domain: "Benchmark", code: 2, userInfo: [NSLocalizedDescriptionKey: "Request ID encode failed"])
+        }
+        let safeRequestID = String(reqIDArray.dropFirst().dropLast())
+
         return try await withCheckedThrowingContinuation { continuation in
             renderContinuation = continuation
-            renderStartTime = CFAbsoluteTimeGetCurrent()
-            let js = "window.__benchRender(\(safeContent), \(optsJson)); undefined;"
-            webView.evaluateJavaScript(js) { _, error in
+            activeRenderID = requestID
+            activeRenderStartNanos = DispatchTime.now().uptimeNanoseconds
+
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                Task { @MainActor in
+                    self?.finishActiveRender(
+                        requestID: requestID,
+                        result: .failure(NSError(
+                            domain: "Benchmark",
+                            code: 6,
+                            userInfo: [NSLocalizedDescriptionKey: "renderMarkdown exceeded \(timeoutSeconds)s timeout (request \(requestID))"]
+                        ))
+                    )
+                }
+            }
+            activeRenderTimeoutWorkItem = timeoutItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+
+            let js = "window.__benchRender(\(safeRequestID), \(safeContent), \(optsJson)); undefined;"
+            webView.evaluateJavaScript(js) { [weak self] _, error in
                 if let error = error {
-                    continuation.resume(throwing: error)
-                    self.renderContinuation = nil
+                    Task { @MainActor in
+                        self?.finishActiveRender(requestID: requestID, result: .failure(error))
+                    }
                 }
             }
         }
@@ -178,19 +257,79 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
         _ userContentController: WKUserContentController,
         didReceive message: WKScriptMessage
     ) {
+        let arrivalNanos = DispatchTime.now().uptimeNanoseconds
         Task { @MainActor in
-            if message.name == "logger", let body = message.body as? String {
+            let messageName = message.name
+            let bodyString = message.body as? String
+            if messageName == "logger", let body = bodyString {
                 if body == "rendererReady" {
-                    rendererReadyContinuation?.resume(returning: ())
-                    rendererReadyContinuation = nil
+                    finishReady(result: .success(()))
                 }
-            } else if message.name == "benchResult", let body = message.body as? String {
-                guard let data = body.data(using: .utf8),
-                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let durationMs = json["duration_ms"] as? Double,
-                      let htmlLength = json["html_length"] as? Int else { return }
-                renderContinuation?.resume(returning: (durationMs, htmlLength))
-                renderContinuation = nil
+            } else if messageName == "benchResult" {
+                guard let body = bodyString,
+                      let data = body.data(using: .utf8),
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    finishActiveRender(
+                        requestID: nil,
+                        result: .failure(NSError(
+                            domain: "Benchmark",
+                            code: 7,
+                            userInfo: [NSLocalizedDescriptionKey: "Malformed non-JSON benchResult message"]
+                        ))
+                    )
+                    return
+                }
+                guard let replyID = json["request_id"] as? String else {
+                    finishActiveRender(
+                        requestID: nil,
+                        result: .failure(NSError(
+                            domain: "Benchmark",
+                            code: 7,
+                            userInfo: [NSLocalizedDescriptionKey: "Malformed benchResult message missing request_id"]
+                        ))
+                    )
+                    return
+                }
+                guard replyID == activeRenderID else {
+                    // Late reply from an already-timed-out or completed request: ignore safely.
+                    return
+                }
+                if (json["ok"] as? Bool) == false {
+                    let errMsg = (json["error"] as? String) ?? "Unknown asynchronous renderMarkdown rejection"
+                    finishActiveRender(
+                        requestID: replyID,
+                        result: .failure(NSError(
+                            domain: "Benchmark",
+                            code: 8,
+                            userInfo: [NSLocalizedDescriptionKey: "renderMarkdown rejected: \(errMsg)"]
+                        ))
+                    )
+                    return
+                }
+                guard (json["ok"] as? Bool) == true,
+                      let jsDurationMs = json["duration_ms"] as? Double,
+                      jsDurationMs.isFinite,
+                      let htmlLength = json["html_length"] as? Int else {
+                    finishActiveRender(
+                        requestID: replyID,
+                        result: .failure(NSError(
+                            domain: "Benchmark",
+                            code: 7,
+                            userInfo: [NSLocalizedDescriptionKey: "Malformed benchResult fields: \(json)"]
+                        ))
+                    )
+                    return
+                }
+                let elapsedNanos = arrivalNanos >= activeRenderStartNanos ? (arrivalNanos - activeRenderStartNanos) : 0
+                let roundtripMs = Double(elapsedNanos) / 1_000_000.0
+                finishActiveRender(
+                    requestID: replyID,
+                    result: .success(BenchmarkRenderMeasurement(
+                        roundtripMs: roundtripMs,
+                        jsDurationMs: jsDurationMs,
+                        htmlLength: htmlLength
+                    ))
+                )
             }
         }
     }
@@ -199,15 +338,25 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
 
     nonisolated func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         Task { @MainActor in
-            rendererReadyContinuation?.resume(throwing: error)
-            rendererReadyContinuation = nil
+            finishReady(result: .failure(error))
         }
     }
 
     nonisolated func webView(_ webView: WKWebView, didFailProvisionalNavigation nav: WKNavigation!, withError error: Error) {
         Task { @MainActor in
-            rendererReadyContinuation?.resume(throwing: error)
-            rendererReadyContinuation = nil
+            finishReady(result: .failure(error))
+        }
+    }
+
+    nonisolated func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        Task { @MainActor in
+            let crashError = NSError(
+                domain: "Benchmark",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "WKWebView WebContent process terminated during benchmark"]
+            )
+            finishReady(result: .failure(crashError))
+            finishActiveRender(requestID: nil, result: .failure(crashError))
         }
     }
 }
@@ -274,30 +423,30 @@ final class RenderBenchmarkTests: XCTestCase {
         print("\n  📄 \(fixtureName) (\(String(format: "%.1f", contentLengthKB)) KB)")
 
         var coldRoundtripSamples: [Double] = []
+        var coldJsSamples: [Double] = []
         var warmRoundtripSamples: [Double] = []
+        var warmJsSamples: [Double] = []
         var coldCollectSamples: [Double] = []
         var warmCollectSamples: [Double] = []
-
-        // ── T5: collectImageData (Swift-side, no images in most fixtures) ──
-        // Measure directly since it's pure Swift
-        let t5_ms = measureCollectImageData(content: content, fileURL: fixturePath)
-        coldCollectSamples.append(contentsOf: Array(repeating: t5_ms, count: coldRuns))
-        warmCollectSamples.append(contentsOf: Array(repeating: t5_ms, count: benchRuns))
 
         let renderOpts: [String: Any] = fixturePath.pathExtension.lowercased() == "tsv"
             ? ["format": "tsv", "context": "quicklook"]
             : ["context": "quicklook"]
 
-        // ── COLD: new WKWebView per run ────────────────────────────────────
+        // ── COLD: new WKWebView per run (measure T5 freshly per sample, B31-31) ──
         print("     Cold runs (\(coldRuns))...")
         for i in 0..<coldRuns {
+            let t5_ms = measureCollectImageData(content: content, fileURL: fixturePath)
+            coldCollectSamples.append(t5_ms)
+
             let harness = BenchmarkWebViewHarness()
             defer { harness.dispose() }
             try await harness.loadAndWaitForReady()
 
-            let (duration, _) = try await harness.renderMarkdown(content, options: renderOpts)
-            coldRoundtripSamples.append(duration)
-            print("     [cold-\(i)] T2=\(String(format: "%.1f", duration))ms")
+            let measurement = try await harness.renderMarkdown(content, options: renderOpts)
+            coldRoundtripSamples.append(measurement.roundtripMs)
+            coldJsSamples.append(measurement.jsDurationMs)
+            print("     [cold-\(i)] T2_rt=\(String(format: "%.1f", measurement.roundtripMs))ms T2_js=\(String(format: "%.1f", measurement.jsDurationMs))ms T5=\(String(format: "%.3f", t5_ms))ms")
         }
 
         // ── WARM: same WKWebView, multiple renders ──────────────────────────
@@ -307,14 +456,17 @@ final class RenderBenchmarkTests: XCTestCase {
         try await warmHarness.loadAndWaitForReady()
 
         for i in 0..<warmupRuns {
-            let (dur, _) = try await warmHarness.renderMarkdown(content, options: renderOpts)
-            print("     [warmup-\(i)] T2=\(String(format: "%.1f", dur))ms")
+            let m = try await warmHarness.renderMarkdown(content, options: renderOpts)
+            print("     [warmup-\(i)] T2_rt=\(String(format: "%.1f", m.roundtripMs))ms T2_js=\(String(format: "%.1f", m.jsDurationMs))ms")
         }
 
         for i in 0..<benchRuns {
-            let (duration, htmlLen) = try await warmHarness.renderMarkdown(content, options: renderOpts)
-            warmRoundtripSamples.append(duration)
-            print("     [warm-\(i)] T2=\(String(format: "%.1f", duration))ms html=\(htmlLen/1024)KB")
+            let t5_ms = measureCollectImageData(content: content, fileURL: fixturePath)
+            warmCollectSamples.append(t5_ms)
+            let measurement = try await warmHarness.renderMarkdown(content, options: renderOpts)
+            warmRoundtripSamples.append(measurement.roundtripMs)
+            warmJsSamples.append(measurement.jsDurationMs)
+            print("     [warm-\(i)] T2_rt=\(String(format: "%.1f", measurement.roundtripMs))ms T2_js=\(String(format: "%.1f", measurement.jsDurationMs))ms html=\(measurement.htmlLength/1024)KB")
         }
 
         return [
@@ -322,22 +474,73 @@ final class RenderBenchmarkTests: XCTestCase {
             "content_length_kb": contentLengthKB,
             "cold": [
                 "t2_roundtrip": stats(coldRoundtripSamples),
+                "t2_js_render": stats(coldJsSamples),
                 "t5_collect_image": stats(coldCollectSamples),
             ],
             "warm": [
                 "t2_roundtrip": stats(warmRoundtripSamples),
+                "t2_js_render": stats(warmJsSamples),
                 "t5_collect_image": stats(warmCollectSamples),
             ],
         ]
     }
 
-    // MARK: - T5: collectImageData measurement (calls production collector)
+    // MARK: - T5: collectImageData measurement (calls production collector with monotonic clock)
 
     private func measureCollectImageData(content: String, fileURL: URL) -> Double {
-        let start = CFAbsoluteTimeGetCurrent()
+        let start = DispatchTime.now().uptimeNanoseconds
         _ = MarkdownImageDataCollector.collectImageData(from: fileURL, content: content)
-        let end = CFAbsoluteTimeGetCurrent()
-        return (end - start) * 1000.0
+        let end = DispatchTime.now().uptimeNanoseconds
+        return Double(end >= start ? (end - start) : 0) / 1_000_000.0
+    }
+
+    func testBenchmarkHarnessMeasuresSwiftRoundtripAndRejectsAsyncErrorsWithoutHanging() async throws {
+        // B31-31 & B31-32: Verify Swift callback delay is reflected in roundtripMs (separate from
+        // jsDurationMs), and verify async promise rejections & malformed benchResult payloads settle
+        // quickly with structured errors instead of hanging!
+        let harness = BenchmarkWebViewHarness()
+        defer { harness.dispose() }
+        try await harness.loadAndWaitForReady()
+
+        // 1. Normal render measures Swift roundtrip >= JS duration (positive finite values).
+        let ok = try await harness.renderMarkdown("# Hello\n\nWorld", timeoutSeconds: 10.0)
+        XCTAssertGreaterThan(ok.roundtripMs, 0)
+        XCTAssertGreaterThanOrEqual(ok.jsDurationMs, 0)
+        XCTAssertGreaterThan(ok.htmlLength, 0)
+
+        // 2. Async rejection settles promptly with structured error (does NOT hang).
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            harness.webView.evaluateJavaScript("window.renderMarkdown = () => Promise.reject(new Error('synthetic-bench-reject')); undefined;") { _, err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            }
+        }
+        let rejectStart = DispatchTime.now().uptimeNanoseconds
+        do {
+            _ = try await harness.renderMarkdown("# Reject", timeoutSeconds: 5.0)
+            XCTFail("Expected async renderMarkdown rejection to throw")
+        } catch {
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - rejectStart) / 1_000_000.0
+            XCTAssertLessThan(elapsedMs, 3000.0, "Async rejection must settle promptly without waiting for timeout")
+            XCTAssertTrue(error.localizedDescription.contains("synthetic-bench-reject"), "Unexpected error: \(error)")
+        }
+
+        // 3. Malformed benchResult payload settles promptly with structured error (does NOT hang).
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            harness.webView.evaluateJavaScript(
+                "window.__benchRender = function() { window.webkit.messageHandlers.benchResult.postMessage('not-json'); }; undefined;"
+            ) { _, err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            }
+        }
+        let malStart = DispatchTime.now().uptimeNanoseconds
+        do {
+            _ = try await harness.renderMarkdown("# Malformed", timeoutSeconds: 5.0)
+            XCTFail("Expected malformed benchResult to throw")
+        } catch {
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - malStart) / 1_000_000.0
+            XCTAssertLessThan(elapsedMs, 3000.0, "Malformed benchResult must settle promptly without hanging")
+            XCTAssertTrue(error.localizedDescription.contains("Malformed"), "Unexpected error: \(error)")
+        }
     }
 
     func testBenchmarkLocalImageCollection() throws {

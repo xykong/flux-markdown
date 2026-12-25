@@ -31,16 +31,18 @@ run_swift_bench() {
     echo "── Layer 2: Swift / WKWebView rendering benchmark"
     local arch
     arch="$(uname -m)"
-    local extra_args=()
+    # B31-33: Build a nonempty command array so expanding under `set -u` never fails on macOS Bash 3.2!
+    local -a cmd=(
+        xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug
+        -destination "platform=macOS,arch=${arch}"
+    )
     if [ -n "${LOCAL_DEPLOYMENT_TARGET:-}" ]; then
-        extra_args+=("MACOSX_DEPLOYMENT_TARGET=${LOCAL_DEPLOYMENT_TARGET}")
+        cmd+=("MACOSX_DEPLOYMENT_TARGET=${LOCAL_DEPLOYMENT_TARGET}")
     fi
+    cmd+=("-only-testing:MarkdownTests/RenderBenchmarkTests")
     (cd "$SCRIPT_DIR/.." && \
         make generate >/dev/null && \
-        xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug \
-            -destination "platform=macOS,arch=${arch}" \
-            "${extra_args[@]}" \
-            -only-testing:MarkdownTests/RenderBenchmarkTests)
+        "${cmd[@]}")
 }
 
 run_ql_bench() {

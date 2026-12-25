@@ -88,6 +88,81 @@ function validateRestoredCursorState(state, { requireEstablished = false } = {})
       }
     }
   }
+  // B31-28: Strictly validate `unverifiedCommentTimestamps` shape, IDs, ISO timestamps, and
+  // consistency with the stored comment tuple BEFORE any migration, save, or delivery!
+  if (state.unverifiedCommentTimestamps !== undefined) {
+    if (!isPlainObject(state.unverifiedCommentTimestamps)) {
+      throw new Error(
+        `Malformed upstream watch state: 'unverifiedCommentTimestamps' must be a plain object mapping comment IDs to ISO timestamps (got ${Array.isArray(state.unverifiedCommentTimestamps) ? 'array' : typeof state.unverifiedCommentTimestamps}).`
+      );
+    }
+    for (const [cid, ts] of Object.entries(state.unverifiedCommentTimestamps)) {
+      if (!/^[1-9]\d*$/.test(cid) || typeof ts !== 'string' || !ts.trim()) {
+        throw new Error(
+          `Malformed unverifiedCommentTimestamps entry for key ${JSON.stringify(cid)}: ${JSON.stringify(ts)}`
+        );
+      }
+      normalizeIsoTimestamp(ts, `state.unverifiedCommentTimestamps[${cid}]`);
+      const storedTs = state.comments[cid];
+      if (!storedTs || !sameTimestampInstant(ts, storedTs)) {
+        throw new Error(
+          `Contradictory unverifiedCommentTimestamps entry for comment #${cid}: marker=${JSON.stringify(ts)} does not match stored comment timestamp=${JSON.stringify(storedTs)}.`
+        );
+      }
+      if (isPlainObject(state.commentDigests) && state.commentDigests[cid] !== undefined) {
+        throw new Error(
+          `Contradictory upstream watch state for comment #${cid}: present in both 'commentDigests' and 'unverifiedCommentTimestamps'.`
+        );
+      }
+    }
+  }
+}
+
+/**
+ * B31-27: Canonicalize upstream comment snapshots by comment ID before computing deltas.
+ * Collapses exact duplicates, selects the newer revision when pagination spans an edit, and
+ * rejects conflicting equal-timestamp versions for the same ID so reconcile never alternates!
+ */
+function canonicalizeCommentsSnapshot(rawComments) {
+  if (!Array.isArray(rawComments)) {
+    throw new Error(`Malformed upstream comments snapshot: expected array (got ${typeof rawComments}).`);
+  }
+  const byId = new Map();
+  const order = [];
+  for (const c of rawComments) {
+    if (!c || typeof c !== 'object') {
+      throw new Error('Malformed upstream comment entry: expected object.');
+    }
+    const cid = String(c.id ?? '');
+    if (!/^[1-9]\d*$/.test(cid)) {
+      throw new Error(`Malformed upstream comment ID: ${JSON.stringify(c.id)}`);
+    }
+    normalizeIsoTimestamp(c.updated_at, `upstream comment #${cid}.updated_at`);
+    const digest = commentContentDigest(c);
+    const existing = byId.get(cid);
+    if (!existing) {
+      byId.set(cid, { comment: c, digest });
+      order.push(cid);
+      continue;
+    }
+    const cmp = compareTimestampInstants(c.updated_at, existing.comment.updated_at);
+    if (cmp === null) {
+      throw new Error(`Invalid timestamp comparison for duplicate upstream comment #${cid}.`);
+    }
+    if (cmp === 0) {
+      if (digest === existing.digest) {
+        continue;
+      }
+      throw new Error(
+        `Conflicting duplicate upstream records for comment #${cid} at ${c.updated_at} ` +
+        `(sha256 ${existing.digest} vs ${digest}); refusing inconsistent snapshot until a fresh authoritative read succeeds.`
+      );
+    }
+    if (cmp > 0) {
+      byId.set(cid, { comment: c, digest });
+    }
+  }
+  return order.map(cid => byId.get(cid).comment);
 }
 
 function parseCanonicalMetadataCursor(rawJson) {
@@ -800,9 +875,10 @@ function advanceGeneration(state, floor = 0) {
  * sends the webhook, so runner loss or stale prefix-cache restores never double-send (B10-22).
  */
 function prepareNextDelivery(state, issue, comments, save, options = {}) {
-  // B22-76: Fail closed on malformed restored state (e.g., array-shaped `comments` or invalid entries)
-  // BEFORE computing deltas, queuing pending work, or preparing any send!
+  // B22-76 & B31-28: Fail closed on malformed restored state BEFORE computing deltas or mutating!
   validateRestoredCursorState(state);
+  // B31-27: Canonicalize upstream comments by ID before computing deltas or saving baselines!
+  comments = canonicalizeCommentsSnapshot(comments);
   const explicitBaselineInit = options.allowBaselineInit === true;
   const allowBaselineInit = options.allowBaselineInit !== undefined ? Boolean(options.allowBaselineInit) : true;
   const reconcileV1Migration = Boolean(options.reconcileV1Migration);
@@ -1215,13 +1291,23 @@ async function deliverPending(state, send, save) {
  */
 async function reconcile(state, issue, comments, send, save, options = {}) {
   const checkpointRemote = options.checkpointRemote || (() => {});
+  const canonicalComments = canonicalizeCommentsSnapshot(comments);
+  // B31-27: Bound transitions for one fixed snapshot (at most existing pending + metadata + 1 per comment + final settle).
+  const maxTransitions = canonicalComments.length + 3;
   let didInitial = false;
+  let transitions = 0;
   while (true) {
-    const res = prepareNextDelivery(state, issue, comments, save, didInitial ? { ...options, resolvePending: 'none' } : options);
+    const res = prepareNextDelivery(state, issue, canonicalComments, save, didInitial ? { ...options, resolvePending: 'none' } : options);
     didInitial = true;
     if (!res.hasPending) {
       await checkpointRemote(structuredClone(state));
       return res;
+    }
+    transitions += 1;
+    if (transitions > maxTransitions) {
+      throw new Error(
+        `Reconciliation exceeded bounded transition limit (${maxTransitions}) for a fixed snapshot; refusing non-convergent notification loop.`
+      );
     }
     // Durable remote checkpoint MUST succeed BEFORE calling send().
     await checkpointRemote(structuredClone(state));

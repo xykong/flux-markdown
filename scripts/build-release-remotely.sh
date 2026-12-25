@@ -256,6 +256,7 @@ def run_bounded(
         if post_rem <= 0:
             reaped = _terminate_and_reap_group(proc)
             if not reaped:
+                _record_unresolved_pgid(proc.pid)
                 sys.stderr.write(f'❌ Timed-out subprocess group pgid={proc.pid} could not be confirmed quiescent.\n')
                 return 125, '', 'subprocess group failed to terminate cleanly'
             return 124, '', 'shared remote release build deadline exceeded during launch'
@@ -270,6 +271,7 @@ def run_bounded(
             if _group_alive(proc.pid):
                 reaped = _terminate_and_reap_group(proc)
                 if not reaped:
+                    _record_unresolved_pgid(proc.pid)
                     sys.stderr.write(
                         f'❌ Subprocess group pgid={proc.pid} left surviving descendants after leader exit '
                         'and could not be confirmed quiescent.\n'
@@ -283,12 +285,13 @@ def run_bounded(
         assert proc is not None
         reaped = _terminate_and_reap_group(proc)
         if not reaped:
+            _record_unresolved_pgid(proc.pid)
             sys.stderr.write(f'❌ Timed-out subprocess group pgid={proc.pid} could not be confirmed quiescent.\n')
             return 125, '', 'subprocess group failed to terminate cleanly'
         return 124, '', ''
     except (_InterruptedSignal, KeyboardInterrupt) as exc:
-        # B17-16, B19-18, B22-18: Terminate and reap our owned local process group with repeat signals
-        # ignored during cleanup, verifying group quiescence while preserving run_state_path!
+        # B17-16, B19-18, B22-18 & B31-20: Terminate and reap our owned local process group with repeat signals
+        # ignored during cleanup, tracking unresolved PGIDs independently so working directories are preserved!
         sig_num = exc.signum if isinstance(exc, _InterruptedSignal) else signal.SIGINT
         if proc is not None:
             reaped = _terminate_and_reap_group(proc, restore_handlers=False)
@@ -298,6 +301,7 @@ def run_bounded(
                     f'reaped local subprocess group and preserved resumable run state at {run_state_path}.\n'
                 )
             else:
+                _record_unresolved_pgid(proc.pid)
                 sys.stderr.write(
                     f'❌ Remote release build waiter interrupted (signal={sig_num}); '
                     f'WARNING: subprocess group pgid={proc.pid} did not confirm quiescence; preserved state at {run_state_path}.\n'
@@ -305,10 +309,19 @@ def run_bounded(
         raise SystemExit(128 + sig_num)
     except BaseException:
         if proc is not None and (proc.poll() is None or _group_alive(proc.pid)):
-            _terminate_and_reap_group(proc)
+            if not _terminate_and_reap_group(proc):
+                _record_unresolved_pgid(proc.pid)
         raise
     finally:
         _defer_signals = False
+
+
+_unresolved_pgids: list[int] = []
+
+
+def _record_unresolved_pgid(pgid: int) -> None:
+    if pgid not in _unresolved_pgids:
+        _unresolved_pgids.append(pgid)
 
 
 def _is_definitive_not_found(err_text: str) -> bool:
@@ -750,6 +763,71 @@ def _recover_interrupted_promotions(
                         f'unresolved post-swap verification failure for {output_dir}; '
                         f'previous extraction preserved untouched at {prev_loc} (sidecar: {promo_state_path})'
                     )
+                if pstate.get('phase') == 'displaced_cleanup_mismatch':
+                    raise RuntimeError(
+                        f'unresolved displaced directory identity mismatch for {output_dir}; '
+                        f'preserved occupant untouched at {prev_loc} (sidecar: {promo_state_path})'
+                    )
+                if pstate.get('phase') == 'displaced_cleanup_pending':
+                    # B31-07: Phase-specific, identity-checked recovery for BOTH quarantined
+                    # (`.remote-release-<run>-displaced-.../prev`) and bare extraction
+                    # (`.remote-release-<run>-extract-...`) displaced layouts!
+                    disp_layout = str(pstate.get('displaced_layout') or '').strip()
+                    if not disp_layout:
+                        if prev_loc.name == 'prev' and stale_parent.name.startswith(f'.remote-release-{rec_run_id}-displaced-'):
+                            disp_layout = 'quarantine'
+                        elif prev_loc.parent.resolve() == build_root_real and prev_loc.name.startswith(f'.remote-release-{rec_run_id}-extract-'):
+                            disp_layout = 'bare_extract'
+                        else:
+                            raise ValueError(f'displaced_prev {prev_loc} has unrecognized layout for displaced_cleanup_pending')
+                    if disp_layout == 'quarantine':
+                        if prev_loc.name != 'prev' or stale_parent.parent.resolve() != build_root_real or not stale_parent.name.startswith(f'.remote-release-{rec_run_id}-displaced-'):
+                            raise ValueError(f'quarantined displaced_prev {prev_loc} has unexpected path layout')
+                        if stale_parent.exists() or stale_parent.is_symlink():
+                            cur_disp_parent_id = _dir_identity_or_none(stale_parent)
+                            if cur_disp_parent_id is None:
+                                raise RuntimeError(f'displaced quarantine parent {stale_parent} is not a real directory')
+                            if stale_dir_dev_ino and cur_disp_parent_id != stale_dir_dev_ino:
+                                raise RuntimeError(f'displaced quarantine parent {stale_parent} identity mismatch')
+                            unexpected_disp_siblings = sorted(set(os.listdir(stale_parent)) - {'prev'})
+                            if unexpected_disp_siblings:
+                                raise RuntimeError(f'unexpected sibling entries {unexpected_disp_siblings!r} inside {stale_parent}')
+                    elif disp_layout == 'bare_extract':
+                        if prev_loc.parent.resolve() != build_root_real or not prev_loc.name.startswith(f'.remote-release-{rec_run_id}-extract-'):
+                            raise ValueError(f'bare displaced_prev {prev_loc} has unexpected path layout')
+                    else:
+                        raise ValueError(f'unsupported displaced_layout {disp_layout!r}')
+                    # Verify promoted output_dir still holds our exact verified candidate before cleaning up displaced prev!
+                    live_out_id = _dir_identity_or_none(output_dir)
+                    live_out_plist = _bundle_plist_sha_or_none(output_dir)
+                    live_out_tree = _bundle_tree_inventory_sha_or_none(output_dir) if cand_tree_sha else None
+                    if (
+                        not cand_dev_ino
+                        or live_out_id != cand_dev_ino
+                        or (cand_plist_sha and live_out_plist != cand_plist_sha)
+                        or (cand_tree_sha and live_out_tree != cand_tree_sha)
+                    ):
+                        raise RuntimeError(
+                            f'promoted output {output_dir} no longer matches recorded candidate identity/inventory; '
+                            f'preserving displaced output at {prev_loc} and sidecar {promo_state_path}'
+                        )
+                    if prev_loc.exists() or prev_loc.is_symlink():
+                        cur_prev_id = _dir_identity_or_none(prev_loc)
+                        if cur_prev_id is None or not prev_dev_ino or cur_prev_id != prev_dev_ino:
+                            raise RuntimeError(
+                                f'displaced previous directory {prev_loc} identity mismatch '
+                                f'(live={cur_prev_id!r}, expected={prev_dev_ino!r}); refusing to delete substituted directory'
+                            )
+                        import shutil as _shutil_disp
+                        _shutil_disp.rmtree(prev_loc)
+                    if disp_layout == 'quarantine' and stale_parent.is_dir() and not stale_parent.is_symlink():
+                        rem_disp = os.listdir(stale_parent)
+                        if rem_disp:
+                            raise RuntimeError(f'displaced quarantine parent {stale_parent} not empty ({rem_disp!r}); retaining sidecar')
+                        os.rmdir(stale_parent)
+                    promo_state_path.unlink(missing_ok=True)
+                    sys.stderr.write(f'ℹ️  Completed pending displaced cleanup for remote extraction {output_dir}.\n')
+                    continue
                 if prev_loc.name != 'prev' or stale_parent.parent.resolve() != build_root_real:
                     raise ValueError(f'displaced_prev {prev_loc} has unexpected path layout')
                 if rec_run_id and not stale_parent.name.startswith(f'.remote-release-{rec_run_id}-stale-'):
@@ -1238,6 +1316,23 @@ def _run_remote_build() -> None:
         if staged_plist.is_symlink() or not staged_plist.is_file():
             sys.stderr.write(f'❌ Extracted FluxMarkdown.app for run {run_id} is missing Contents/Info.plist\n')
             raise SystemExit(1)
+        # B31-08: Capture complete candidate identity and tree inventory IMMEDIATELY after
+        # extraction (BEFORE verify_script and BEFORE _recover_interrupted_promotions), requiring
+        # exact agreement across verification, recovery, promotion, and failure cleanup!
+        extracted_dev_ino = _dir_identity_or_none(extract_dir) or ''
+        extracted_plist_sha = _bundle_plist_sha_or_none(extract_dir) or ''
+        extracted_tree_sha = _bundle_tree_inventory_sha_or_none(extract_dir) or ''
+        if (
+            not initial_extract_dev_ino
+            or extracted_dev_ino != initial_extract_dev_ino
+            or not extracted_plist_sha
+            or not extracted_tree_sha
+        ):
+            sys.stderr.write(
+                f'❌ Extracted directory {extract_dir} changed identity or could not be inventoried '
+                f'immediately after extraction (initial={initial_extract_dev_ino!r}, live={extracted_dev_ino!r}); aborting.\n'
+            )
+            raise SystemExit(1)
 
         rc, plist_out, err = run_bounded([
             '/usr/libexec/PlistBuddy', '-c', 'Print :CFBundleShortVersionString',
@@ -1293,14 +1388,22 @@ def _run_remote_build() -> None:
             libc.renameatx_np.restype = _ctypes.c_int
             return libc.renameatx_np(-2, os.fsencode(str(src_dir)), -2, os.fsencode(str(dst_dir)), 0x00000004) == 0
 
-        # B28-09 & B28-10: Capture the complete verified candidate identity and full bundle tree
-        # inventory immediately after final verification so any subsequent tampering/substitution
-        # before or during promotion is detected before retiring the previous extraction!
+        # B28-09, B28-10 & B31-08: Verify that `extract_dir` STILL matches the exact pre-verification
+        # `initial_extract_dev_ino`, `extracted_plist_sha`, and `extracted_tree_sha` captured right
+        # after extraction so a directory substituted after verification or during sidecar recovery
+        # can NEVER be adopted as the verified baseline!
         verified_cand_dev_ino = _dir_identity_or_none(extract_dir) or ''
         verified_cand_plist_sha = _bundle_plist_sha_or_none(extract_dir) or ''
         verified_cand_tree_sha = _bundle_tree_inventory_sha_or_none(extract_dir) or ''
-        if not verified_cand_dev_ino or not verified_cand_plist_sha or not verified_cand_tree_sha:
-            sys.stderr.write(f'❌ Could not capture complete verified candidate inventory for {extract_dir}; aborting promotion.\n')
+        if (
+            verified_cand_dev_ino != initial_extract_dev_ino
+            or verified_cand_plist_sha != extracted_plist_sha
+            or verified_cand_tree_sha != extracted_tree_sha
+        ):
+            sys.stderr.write(
+                f'❌ Extracted candidate {extract_dir} changed across verification/recovery '
+                f'(id={verified_cand_dev_ino!r} expected={initial_extract_dev_ino!r}); refusing promotion.\n'
+            )
             raise SystemExit(1)
 
         global _defer_signals, _deferred_sig
@@ -1393,10 +1496,13 @@ def _run_remote_build() -> None:
                                     'version': expected_version,
                                     'run_id': run_id,
                                     'phase': 'displaced_cleanup_pending',
+                                    'displaced_layout': 'bare_extract',
                                     'output_dir': str(output_dir),
                                     'displaced_prev': str(extract_dir),
                                     'prev_dev_ino': prev_dev_ino,
                                     'candidate_dev_ino': verified_cand_dev_ino,
+                                    'candidate_plist_sha256': verified_cand_plist_sha,
+                                    'candidate_tree_sha256': verified_cand_tree_sha,
                                 })
                                 raise RuntimeError(
                                     f'Promoted {output_dir}, but could not quarantine displaced directory {extract_dir} '
@@ -1436,11 +1542,14 @@ def _run_remote_build() -> None:
                                     'version': expected_version,
                                     'run_id': run_id,
                                     'phase': 'displaced_cleanup_pending',
+                                    'displaced_layout': 'quarantine',
                                     'output_dir': str(output_dir),
                                     'displaced_prev': str(q_disp_prev),
                                     'stale_dir_dev_ino': q_disp_id,
                                     'prev_dev_ino': prev_dev_ino,
                                     'candidate_dev_ino': verified_cand_dev_ino,
+                                    'candidate_plist_sha256': verified_cand_plist_sha,
+                                    'candidate_tree_sha256': verified_cand_tree_sha,
                                 })
                                 raise RuntimeError(
                                     f'Promoted {output_dir}, but failed to remove verified displaced output '
@@ -1628,42 +1737,46 @@ def _run_remote_build() -> None:
             raise _InterruptedSignal(sig_hit)
         print(str(output_dir / 'FluxMarkdown.app'))
     finally:
-        shutil.rmtree(dl_dir, ignore_errors=True)
-        shutil.rmtree(sealed_dir, ignore_errors=True)
-        if not published_extract and not preserve_extract_dir and not swapped_with_prev:
-            # B30-04: Restrict failure cleanup strictly to our recorded candidate directory identity
-            # via private quarantine so an unrelated substituted tree at `extract_dir` is NEVER deleted!
-            try:
-                cand_expected = (
-                    verified_cand_dev_ino
-                    if 'verified_cand_dev_ino' in locals() and verified_cand_dev_ino
-                    else initial_extract_dev_ino
-                )
-                if cand_expected and (extract_dir.exists() or extract_dir.is_symlink()):
-                    cur_ext_id = _dir_identity_or_none(extract_dir)
-                    if cur_ext_id == cand_expected:
-                        q_fin = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-cand-clean-', dir=str(build_root)))
-                        q_cand = q_fin / 'cand'
-                        if _rename_excl_dirs_outer(extract_dir, q_cand):
-                            if _dir_identity_or_none(q_cand) == cand_expected:
-                                shutil.rmtree(q_cand, ignore_errors=True)
-                                try:
-                                    os.rmdir(q_fin)
-                                except OSError:
-                                    pass
-                            else:
-                                if _rename_excl_dirs_outer(q_cand, extract_dir):
+        if _unresolved_pgids:
+            # B31-20: Subprocess group(s) did not confirm quiescence! Preserve working directories
+            # untouched and report surviving PGIDs so no live child races cleanup.
+            sys.stderr.write(
+                f'⚠️  Preserving remote build working directories (dl={dl_dir}, sealed={sealed_dir}, '
+                f'extract={extract_dir}) because subprocess group(s) {_unresolved_pgids!r} did not confirm quiescence.\n'
+            )
+        else:
+            shutil.rmtree(dl_dir, ignore_errors=True)
+            shutil.rmtree(sealed_dir, ignore_errors=True)
+            if not published_extract and not preserve_extract_dir and not swapped_with_prev:
+                # B30-04 & B31-08: Restrict failure cleanup strictly to our ORIGINAL `initial_extract_dev_ino`
+                # via private quarantine so an unrelated substituted tree at `extract_dir` is NEVER deleted!
+                try:
+                    cand_expected = initial_extract_dev_ino
+                    if cand_expected and (extract_dir.exists() or extract_dir.is_symlink()):
+                        cur_ext_id = _dir_identity_or_none(extract_dir)
+                        if cur_ext_id == cand_expected:
+                            q_fin = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-cand-clean-', dir=str(build_root)))
+                            q_cand = q_fin / 'cand'
+                            if _rename_excl_dirs_outer(extract_dir, q_cand):
+                                if _dir_identity_or_none(q_cand) == cand_expected:
+                                    shutil.rmtree(q_cand, ignore_errors=True)
                                     try:
                                         os.rmdir(q_fin)
                                     except OSError:
                                         pass
-                        else:
-                            try:
-                                os.rmdir(q_fin)
-                            except OSError:
-                                pass
-            except OSError:
-                pass
+                                else:
+                                    if _rename_excl_dirs_outer(q_cand, extract_dir):
+                                        try:
+                                            os.rmdir(q_fin)
+                                        except OSError:
+                                            pass
+                            else:
+                                try:
+                                    os.rmdir(q_fin)
+                                except OSError:
+                                    pass
+                except OSError:
+                    pass
 
 
 try:

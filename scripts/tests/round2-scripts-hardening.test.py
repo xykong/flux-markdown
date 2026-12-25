@@ -124,6 +124,42 @@ class Round2ScriptsHardeningTests(unittest.TestCase):
                     (bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps(info))
                     compile_universal(bundle / 'Contents/MacOS' / exe_name, arm_minos=arm_minos, x86_minos=x86_minos)
 
+                # B31-14: Include a minimal universal embedded Sparkle.framework with required update helpers!
+                sparkle_fw = app / 'Contents/Frameworks/Sparkle.framework'
+                sparkle_v = sparkle_fw / 'Versions/B'
+                sparkle_updater = sparkle_v / 'Updater.app'
+                sparkle_dl = sparkle_v / 'XPCServices/Downloader.xpc'
+                sparkle_inst = sparkle_v / 'XPCServices/Installer.xpc'
+                (sparkle_v / 'Resources').mkdir(parents=True, exist_ok=True)
+                (sparkle_v / 'Resources/Info.plist').write_bytes(plistlib.dumps({
+                    'CFBundleIdentifier': 'org.sparkle-project.Sparkle',
+                    'CFBundleExecutable': 'Sparkle',
+                    'CFBundlePackageType': 'FMWK',
+                    'CFBundleShortVersionString': '2.9.3',
+                    'CFBundleVersion': '2060',
+                }))
+                compile_universal(sparkle_v / 'Sparkle', arm_minos=arm_minos, x86_minos=x86_minos)
+                compile_universal(sparkle_v / 'Autoupdate', arm_minos=arm_minos, x86_minos=x86_minos)
+                for helper_bundle, helper_exe, helper_bid in [
+                    (sparkle_updater, 'Updater', 'org.sparkle-project.Sparkle.Updater'),
+                    (sparkle_dl, 'Downloader', 'org.sparkle-project.Sparkle.Downloader'),
+                    (sparkle_inst, 'Installer', 'org.sparkle-project.Sparkle.Installer'),
+                ]:
+                    (helper_bundle / 'Contents/MacOS').mkdir(parents=True, exist_ok=True)
+                    (helper_bundle / 'Contents/Info.plist').write_bytes(plistlib.dumps({
+                        'CFBundleIdentifier': helper_bid,
+                        'CFBundleExecutable': helper_exe,
+                        'CFBundleShortVersionString': '2.9.3',
+                        'CFBundleVersion': '2060',
+                    }))
+                    compile_universal(helper_bundle / 'Contents/MacOS' / helper_exe, arm_minos=arm_minos, x86_minos=x86_minos)
+                    subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(helper_bundle)], check=True, capture_output=True)
+                subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(sparkle_v / 'Autoupdate')], check=True, capture_output=True)
+                os.symlink('B', sparkle_fw / 'Versions/Current')
+                os.symlink('Versions/Current/Sparkle', sparkle_fw / 'Sparkle')
+                os.symlink('Versions/Current/Resources', sparkle_fw / 'Resources')
+                subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(sparkle_fw)], check=True, capture_output=True)
+
                 # Sign bottom-up: XPC -> Appex -> App. If bad_arch is set, construct a per-slice tampered binary by signing
                 # each arch separately with lipo -create so ONLY that specific (role, arch) slice carries the wrong entitlement!
                 role_configs = [
@@ -140,14 +176,14 @@ class Round2ScriptsHardeningTests(unittest.TestCase):
                         bad_ent_file = write_entitlements(tmp / f'{name}-{role}-bad.ent', bad_ent)
                         good_copy = tmp / f'{name}-{role}-good-copy.bundle'
                         bad_copy = tmp / f'{name}-{role}-bad-copy.bundle'
-                        shutil.copytree(bundle, good_copy)
-                        shutil.copytree(bundle, bad_copy)
+                        shutil.copytree(bundle, good_copy, symlinks=True)
+                        shutil.copytree(bundle, bad_copy, symlinks=True)
                         subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(ent_file), str(good_copy)], check=True, capture_output=True)
                         subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--entitlements', str(bad_ent_file), str(bad_copy)], check=True, capture_output=True)
 
                         # Replace bundle's _CodeSignature with good_copy's, and combine the single differing arch slice.
                         shutil.rmtree(bundle)
-                        shutil.copytree(good_copy, bundle)
+                        shutil.copytree(good_copy, bundle, symlinks=True)
                         exe_path = bundle / 'Contents/MacOS' / exe_name
                         slices = {}
                         for arch in ('arm64', 'x86_64'):

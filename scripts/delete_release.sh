@@ -114,6 +114,14 @@ if [ -n "$REMOTE_TAG_OID" ]; then
     REMOTE_TAG_COMMIT="${REMOTE_TAG_PEELED:-$REMOTE_TAG_OID}"
 fi
 
+# B31-02: Refuse symbolic local tags BEFORE confirmation (including dangling symbolic refs)
+# so `git update-ref -d` can never follow a symbolic tag to a target branch like refs/heads/master!
+if SYM_TAG_TARGET=$(git symbolic-ref --quiet "refs/tags/$TAG" 2>/dev/null); then
+    echo "❌ Error: Local tag refs/tags/$TAG is a symbolic ref targeting '$SYM_TAG_TARGET'." >&2
+    echo "   Refusing deletion to avoid modifying the target ref; inspect and remove the symbolic tag manually." >&2
+    exit 1
+fi
+
 # Capture exact local tag object ID AND peeled commit OID, distinguishing confirmed absence
 # from a Git query failure (B23-21).
 HAS_LOCAL_TAG=false
@@ -252,6 +260,10 @@ else
     fi
 fi
 
+if SYM_TAG_RECHECK=$(git symbolic-ref --quiet "refs/tags/$TAG" 2>/dev/null); then
+    echo "❌ Local tag refs/tags/$TAG became a symbolic ref targeting '$SYM_TAG_RECHECK' while awaiting confirmation; aborting." >&2
+    exit 1
+fi
 if [ "$HAS_LOCAL_TAG" = true ]; then
     RECHECK_LOCAL_OID=$(git rev-parse --verify "refs/tags/$TAG" 2>/dev/null || true)
     if [ "$RECHECK_LOCAL_OID" != "$LOCAL_TAG_OID" ]; then
@@ -1125,10 +1137,16 @@ PY_PRIOR_RT
 fi
 
 confirm_local_tag_state() {
-    # Sets LOCAL_PROBE_STATE to: absent | present | error, and LOCAL_PROBE_OID when present.
+    # Sets LOCAL_PROBE_STATE to: absent | present | symbolic | error, and LOCAL_PROBE_OID when present.
+    # B31-02: Explicitly detect symbolic refs (including dangling symbolic tags!) before reporting absent.
     LOCAL_PROBE_STATE="error"
     LOCAL_PROBE_OID=""
-    local err_f rc=0 out=""
+    local err_f rc=0 out="" sym_target=""
+    if sym_target=$(git symbolic-ref --quiet "refs/tags/$TAG" 2>/dev/null); then
+        LOCAL_PROBE_STATE="symbolic"
+        LOCAL_PROBE_OID="$sym_target"
+        return 0
+    fi
     err_f=$(mktemp)
     out=$(git show-ref --verify "refs/tags/$TAG" 2>"$err_f") || rc=$?
     if [ "$rc" -eq 0 ]; then
@@ -1151,12 +1169,16 @@ confirm_local_tag_state() {
 if [ "$HAS_LOCAL_TAG" = true ]; then
     echo "🗑️  Deleting Local Tag refs/tags/$TAG (expected oid=$LOCAL_TAG_OID)..."
     LOCAL_DEL_RC=0
-    git update-ref -d "refs/tags/$TAG" "$LOCAL_TAG_OID" || LOCAL_DEL_RC=$?
+    # B31-02: Always use --no-deref so a last-instant symbolic tag replacement can NEVER delete its target branch!
+    git update-ref --no-deref -d "refs/tags/$TAG" "$LOCAL_TAG_OID" || LOCAL_DEL_RC=$?
     confirm_local_tag_state
     if [ "$LOCAL_DEL_RC" -ne 0 ] || [ "$LOCAL_PROBE_STATE" != "absent" ]; then
         if [ "$LOCAL_PROBE_STATE" = "error" ]; then
             LOCAL_TAG_STEP_STATUS="unknown"
             update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-postcheck-git-error"
+        elif [ "$LOCAL_PROBE_STATE" = "symbolic" ]; then
+            LOCAL_TAG_STEP_STATUS="moved"
+            update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-became-symbolic"
         elif [ "$LOCAL_PROBE_STATE" = "absent" ]; then
             LOCAL_TAG_STEP_STATUS="unknown"
             update_delete_recovery "$GH_STEP_STATUS" "$REMOTE_TAG_STEP_STATUS" "$LOCAL_TAG_STEP_STATUS" "local-tag-update-ref-error-now-absent"

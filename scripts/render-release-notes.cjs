@@ -114,13 +114,23 @@ function dedentMarkdownBlock(blockText) {
     return lines.map((ln) => (ln.trim() ? ln.slice(minIndent) : '')).join('\n').trimEnd();
 }
 
+function stripHtmlComments(text) {
+    return String(text || '').replace(/<!--[\s\S]*?-->/g, '');
+}
+
+function isHtmlCommentOnlyText(text) {
+    const raw = String(text || '').trim();
+    if (!raw || !/<!--[\s\S]*?-->/.test(raw)) return false;
+    return stripHtmlComments(raw).trim().length === 0;
+}
+
 function isHtmlCommentOnlyInline(inlineToken) {
     if (!inlineToken || !Array.isArray(inlineToken.children) || inlineToken.children.length === 0) return false;
     let sawComment = false;
     for (const c of inlineToken.children) {
         if (c.type === 'text' && !(c.content || '').trim()) continue;
         if (c.type === 'softbreak' || c.type === 'hardbreak') continue;
-        if (c.type === 'html_inline' && /^<!--[\s\S]*-->$/.test((c.content || '').trim())) {
+        if (c.type === 'html_inline' && isHtmlCommentOnlyText(c.content)) {
             sawComment = true;
             continue;
         }
@@ -219,15 +229,93 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
         if (t.level !== 0) continue;
         if (t.type === 'html_block') {
             const rawBlock = t.content.trim();
-            if (/^<!--[\s\S]*-->$/.test(rawBlock)) continue;
+            if (isHtmlCommentOnlyText(rawBlock)) continue;
+            // B31-10: Remove ONLY actual HTML comment tokens (`<!-- ... -->`), preserving visible
+            // text surrounded by comments (e.g. `<!-- a --> RESTART FIRST <!-- b -->`)!
+            const cleanedBlock = /<!--[\s\S]*?-->/.test(rawBlock)
+                ? stripHtmlComments(rawBlock).trim()
+                : rawBlock;
+            if (!cleanedBlock || PLACEHOLDERS.has(cleanedBlock)) continue;
             flushSubheadings();
-            keptBlocks.push(rawBlock);
+            keptBlocks.push(cleanedBlock);
             continue;
         }
         if (t.type === 'bullet_list_open' || t.type === 'ordered_list_open') {
-            // B30-23: Extract visible user-facing list items recursively when an outer list item is
-            // empty or HTML-comment-only (e.g. `- <!-- heading -->\n  - Document fix...`), while
-            // still filtering internal-category items and placeholders!
+            // B30-23, B31-10 & B31-23: Extract visible user-facing list items (including code-only
+            // and other non-inline block items), recursively promote visible children under empty or
+            // comment-only parents, and strip nested internal-category child items from visible parents!
+            function inspectListItem(itemOpenIdx) {
+                const cur = secTokens[itemOpenIdx];
+                let firstInline = null;
+                let hasDirectVisibleBlock = false;
+                let itemCloseIdx = itemOpenIdx + 1;
+                const nestedListStarts = [];
+                let itemDepth = 0;
+                for (let k = itemOpenIdx + 1; k < secTokens.length; k++) {
+                    const probe = secTokens[k];
+                    if (probe.type === 'list_item_open') itemDepth++;
+                    else if (probe.type === 'list_item_close') {
+                        if (itemDepth === 0) {
+                            itemCloseIdx = k;
+                            break;
+                        }
+                        itemDepth--;
+                    }
+                    if (itemDepth === 0) {
+                        if (probe.type === 'bullet_list_open' || probe.type === 'ordered_list_open') {
+                            if (probe.level === cur.level + 1) {
+                                nestedListStarts.push(k);
+                            }
+                        } else if (nestedListStarts.length === 0) {
+                            if (!firstInline && probe.type === 'inline') {
+                                firstInline = probe;
+                            } else if (
+                                probe.type === 'fence'
+                                || probe.type === 'code_block'
+                                || probe.type === 'blockquote_open'
+                                || probe.type === 'table_open'
+                                || probe.type === 'hr'
+                            ) {
+                                hasDirectVisibleBlock = true;
+                            } else if (probe.type === 'html_block' && !isHtmlCommentOnlyText(probe.content)) {
+                                hasDirectVisibleBlock = true;
+                            }
+                        }
+                    }
+                }
+                return { firstInline, hasDirectVisibleBlock, itemCloseIdx, nestedListStarts };
+            }
+
+            function collectExcludedNestedRanges(itemOpenIdx, itemCloseIdx) {
+                const ranges = [];
+                let k = itemOpenIdx + 1;
+                while (k < itemCloseIdx) {
+                    const tk = secTokens[k];
+                    if (tk.type === 'list_item_open' && tk.map) {
+                        const info = inspectListItem(k);
+                        if (isExplicitlyFilteredCategoryInline(info.firstInline)) {
+                            ranges.push([tk.map[0], tk.map[1]]);
+                            k = info.itemCloseIdx + 1;
+                            continue;
+                        }
+                    }
+                    k++;
+                }
+                return ranges;
+            }
+
+            function sliceItemWithoutExcludedRanges(startLine, endLine, excludedChildRanges) {
+                if (excludedChildRanges.length === 0) {
+                    return secLines.slice(startLine, endLine).join('\n').trimEnd();
+                }
+                const kept = [];
+                for (let ln = startLine; ln < endLine; ln++) {
+                    if (excludedChildRanges.some(([s, e]) => ln >= s && ln < e)) continue;
+                    kept.push(secLines[ln]);
+                }
+                return kept.join('\n').trimEnd();
+            }
+
             function extractVisibleItemsFromList(listOpenIdx, parentIndentStrip) {
                 let d = 0;
                 let idx = listOpenIdx;
@@ -240,35 +328,19 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
                         if (d === 0) break;
                     }
                     if (cur.type === 'list_item_open' && d === 1 && cur.map) {
-                        let firstInline = null;
-                        let itemCloseIdx = idx + 1;
-                        const nestedListStarts = [];
-                        let itemDepth = 0;
-                        for (let k = idx + 1; k < secTokens.length; k++) {
-                            const probe = secTokens[k];
-                            if (probe.type === 'list_item_open') itemDepth++;
-                            else if (probe.type === 'list_item_close') {
-                                if (itemDepth === 0) {
-                                    itemCloseIdx = k;
-                                    break;
-                                }
-                                itemDepth--;
-                            }
-                            if (itemDepth === 0) {
-                                if (probe.type === 'bullet_list_open' || probe.type === 'ordered_list_open') {
-                                    if (probe.level === cur.level + 1) {
-                                        nestedListStarts.push(k);
-                                    }
-                                } else if (nestedListStarts.length === 0 && !firstInline && probe.type === 'inline') {
-                                    firstInline = probe;
-                                }
-                            }
-                        }
-                        if (isUserFacingInline(firstInline)) {
+                        const { firstInline, hasDirectVisibleBlock, itemCloseIdx, nestedListStarts } = inspectListItem(idx);
+                        const explicitlyFiltered = isExplicitlyFilteredCategoryInline(firstInline);
+                        const visibleOwnItem = !explicitlyFiltered && (
+                            isUserFacingInline(firstInline) || hasDirectVisibleBlock
+                        );
+                        if (visibleOwnItem) {
                             userItemCount++;
-                            const rawItem = secLines.slice(cur.map[0], cur.map[1]).join('\n').trimEnd();
-                            collected.push(parentIndentStrip ? dedentMarkdownBlock(rawItem) : rawItem);
-                        } else if (!isExplicitlyFilteredCategoryInline(firstInline) && nestedListStarts.length > 0) {
+                            const excludedNested = collectExcludedNestedRanges(idx, itemCloseIdx);
+                            const rawItem = sliceItemWithoutExcludedRanges(cur.map[0], cur.map[1], excludedNested);
+                            if (rawItem.trim()) {
+                                collected.push(parentIndentStrip ? dedentMarkdownBlock(rawItem) : rawItem);
+                            }
+                        } else if (!explicitlyFiltered && nestedListStarts.length > 0) {
                             // Empty or comment-only parent item: promote its visible user-facing child items!
                             for (const nlIdx of nestedListStarts) {
                                 const childRes = extractVisibleItemsFromList(nlIdx, true);
@@ -374,19 +446,21 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
     const originalKeptTokens = rawJoined
         ? mdSafe.parse(rawJoined, { references: Object.assign(Object.create(null), mergedReferences) })
         : [];
-    // B30-23: Also compute independently selected visible tokens directly from the ORIGINAL
-    // section AST (excluding ONLY explicitly internal-category / placeholder list items and
-    // HTML-comment-only lines) so parity verification catches any accidentally dropped visible
-    // nested items, links, or reporter handles!
+    // B30-23, B31-10 & B31-23: Build an independent retained-source token view directly from the
+    // original section (excluding ONLY explicitly internal-category / placeholder items, pure HTML
+    // comment blocks, and actual `<!-- ... -->` comment tokens inside comment-surrounded HTML blocks)
+    // so parity verification independently checks ALL retained text, code/fenced blocks, links, and
+    // attribution handles!
     const independentTokens = [];
     {
-        const rawSecTokens = mdSafe.parse(sectionRaw, { references: Object.assign(Object.create(null), mergedReferences) });
         const rawAstTokens = mdAst.parse(sectionRaw, { references: Object.assign(Object.create(null), mergedReferences) });
-        // Identify line ranges belonging to explicitly filtered internal-category or placeholder list items.
         const excludedRanges = [];
+        const commentLineOverrides = new Map();
+        const inExcludedLine = (ln) => excludedRanges.some(([s, e]) => ln >= s && ln < e);
         for (let idx = 0; idx < rawAstTokens.length; idx++) {
             const tk = rawAstTokens[idx];
             if (tk.type === 'list_item_open' && tk.map) {
+                if (inExcludedLine(tk.map[0])) continue;
                 let firstInl = null;
                 for (let k = idx + 1; k < rawAstTokens.length; k++) {
                     const pr = rawAstTokens[k];
@@ -405,17 +479,51 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
                 if (PLACEHOLDERS.has(pText)) {
                     excludedRanges.push([tk.map[0], tk.map[1]]);
                 }
+            } else if (tk.type === 'html_block' && tk.level === 0 && tk.map) {
+                const rawBlock = tk.content.trim();
+                if (isHtmlCommentOnlyText(rawBlock)) {
+                    excludedRanges.push([tk.map[0], tk.map[1]]);
+                } else if (/<!--[\s\S]*?-->/.test(rawBlock)) {
+                    const cleaned = stripHtmlComments(rawBlock).trim();
+                    if (!cleaned || PLACEHOLDERS.has(cleaned)) {
+                        excludedRanges.push([tk.map[0], tk.map[1]]);
+                    } else {
+                        commentLineOverrides.set(tk.map[0], cleaned);
+                        if (tk.map[1] > tk.map[0] + 1) {
+                            excludedRanges.push([tk.map[0] + 1, tk.map[1]]);
+                        }
+                    }
+                }
             }
         }
-        const inExcluded = (map) => {
-            if (!map) return false;
-            return excludedRanges.some(([s, e]) => map[0] >= s && map[1] <= e);
-        };
-        for (const tk of rawSecTokens) {
+        const retainedLines = [];
+        for (let ln = 0; ln < secLines.length; ln++) {
+            if (inExcludedLine(ln)) continue;
+            if (commentLineOverrides.has(ln)) {
+                retainedLines.push(commentLineOverrides.get(ln));
+            } else {
+                retainedLines.push(secLines[ln]);
+            }
+        }
+        const independentParsed = mdSafe.parse(retainedLines.join('\n'), {
+            references: Object.assign(Object.create(null), mergedReferences),
+        });
+        let inHeading = false;
+        for (const tk of independentParsed) {
+            if (tk.type === 'heading_open') {
+                inHeading = true;
+                continue;
+            }
+            if (tk.type === 'heading_close') {
+                inHeading = false;
+                continue;
+            }
+            if (inHeading) continue;
             if (tk.type === 'inline') {
-                if (inExcluded(tk.map)) continue;
                 const trimmed = (tk.content || '').trim();
-                if (!trimmed || PLACEHOLDERS.has(trimmed) || /^<!--[\s\S]*-->$/.test(trimmed)) continue;
+                if (!trimmed || PLACEHOLDERS.has(trimmed) || isHtmlCommentOnlyText(trimmed)) continue;
+                independentTokens.push(tk);
+            } else if (tk.type === 'fence' || tk.type === 'code_block' || tk.type === 'html_block') {
                 independentTokens.push(tk);
             }
         }
@@ -663,29 +771,44 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
         return out.trim();
     }
 
-    // B14-08: Emit full structural token stream (container type, heading level, list nesting,
-    // ordered-list start, item boundaries, table cells/alignment, code blocks, text, and hrefs)
-    // so changing `- fixed` into `> fixed`, `## fixed`, or `1. fixed` is ALWAYS rejected!
+    // B14-08 & B31-10: Emit full structural token stream AND non-heading content units (inlines,
+    // fences, code blocks, non-comment HTML blocks) so verifyReleaseNotesParity compares all
+    // retained user-facing content independently, not only links and handles!
+    const contentUnits = [];
+    let insideHeading = false;
     for (let i = 0; i < tokens.length; i++) {
         const t = tokens[i];
-        if (t.type === 'inline') {
+        if (t.type === 'heading_open') {
+            insideHeading = true;
+            blocks.push(JSON.stringify([t.type, t.level, t.tag]));
+        } else if (t.type === 'heading_close') {
+            insideHeading = false;
+            blocks.push(JSON.stringify([t.type, t.level, t.tag]));
+        } else if (t.type === 'inline') {
             walkInline(t);
             const normalized = renderInlinePreservingCodeWhitespace(t.children || []);
             items.push(normalized);
             blocks.push(JSON.stringify(['inline', t.level, normalized]));
+            if (!insideHeading && normalized) {
+                contentUnits.push(JSON.stringify(['inline', normalized]));
+            }
         } else if (t.type === 'fence') {
             // Preserve fenced command/code blocks with unambiguous JSON-encoded fields so colons
             // can never collide across the language info / content boundary (B10-09, B15-14).
             const info = (t.info || '').trim();
             const content = String(t.content || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
             blocks.push(JSON.stringify(['fence', t.level, info, content]));
+            contentUnits.push(JSON.stringify(['fence', info, content]));
         } else if (t.type === 'code_block') {
             const content = String(t.content || '').replace(/\r\n/g, '\n').replace(/\n+$/, '');
             blocks.push(JSON.stringify(['code_block', t.level, content]));
+            contentUnits.push(JSON.stringify(['code_block', content]));
         } else if (t.type === 'html_block') {
-            blocks.push(JSON.stringify(['html', t.level, String(t.content || '').trim()]));
-        } else if (t.type === 'heading_open' || t.type === 'heading_close') {
-            blocks.push(JSON.stringify([t.type, t.level, t.tag]));
+            const trimmedHtml = String(t.content || '').trim();
+            blocks.push(JSON.stringify(['html', t.level, trimmedHtml]));
+            if (trimmedHtml && !isHtmlCommentOnlyText(trimmedHtml)) {
+                contentUnits.push(JSON.stringify(['html', trimmedHtml]));
+            }
         } else if (t.type === 'ordered_list_open') {
             const startAttr = t.attrGet('start') || '1';
             blocks.push(JSON.stringify(['ordered_list_open', t.level, startAttr]));
@@ -700,6 +823,7 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
     return {
         items,
         blocks,
+        contentUnits,
         links,
         handles: [...handles].sort(),
         html: mdSafe.render(markdownText),
@@ -710,9 +834,9 @@ function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
     const fromGitHub = collectNormalizedSemantics(notesMarkdown);
     const extracted = extractReleaseNotes(stagedChangelog, version);
     const fromSparkle = collectNormalizedSemantics(extracted.markdown);
-    // B29-12 & B30-23: Verify extracted standalone links AND handles against BOTH the resolved
-    // kept tokens AND independently selected tokens from the original section so lossy reference
-    // extraction OR accidentally dropped visible nested items can never silently pass parity!
+    // B29-12, B30-23, B31-10 & B31-23: Verify extracted standalone links, handles, AND full
+    // non-heading retained content units (inlines, fences, code blocks, HTML blocks) against BOTH
+    // the resolved kept tokens AND the independent original-section pass!
     const fromOriginalSection = collectNormalizedSemantics(extracted.markdown, extracted.originalKeptTokens);
     const fromIndependentOriginal = collectNormalizedSemantics(extracted.markdown, extracted.independentTokens);
     if (fromGitHub.html !== fromSparkle.html) {
@@ -737,6 +861,12 @@ function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
         throw new Error(
             `Extracted release notes omitted visible attribution handle(s) from original changelog section for v${version}:\n` +
             `extracted=${JSON.stringify(fromGitHub.handles)} section=${JSON.stringify(fromIndependentOriginal.handles)}`
+        );
+    }
+    if (JSON.stringify(fromGitHub.contentUnits) !== JSON.stringify(fromIndependentOriginal.contentUnits)) {
+        throw new Error(
+            `Extracted release notes diverged from retained user-facing source content for v${version}:\n` +
+            `extracted=${JSON.stringify(fromGitHub.contentUnits)} section=${JSON.stringify(fromIndependentOriginal.contentUnits)}`
         );
     }
     const sparkleHtml = renderReleaseNotes(stagedChangelog, version);

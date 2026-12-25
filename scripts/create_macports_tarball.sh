@@ -762,13 +762,32 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                             except OSError:
                                 pass
                 else:
-                    if os.path.lexists(final_tarball) and not os.path.islink(final_tarball) and final_tarball.is_file():
+                    # B31-04: Mirror release.sh strictly — when `had_existing_tar=False`, permit
+                    # ONLY confirmed absence OR the exact recorded placed candidate `(dev:ino, sha256)`;
+                    # fail closed and preserve occupant + intent on ANY divergent file, type, or missing metadata!
+                    if os.path.lexists(final_tarball):
+                        if os.path.islink(final_tarball) or not final_tarball.is_file():
+                            sys.exit(
+                                f"❌ Live tarball {final_tarball} is a symlink or non-regular file during pending "
+                                f"tarball rollback; preserving occupant and {_pre_intent_path}."
+                            )
                         _cur_live_st = os.lstat(final_tarball)
                         _live_tar_sha = hashlib.sha256(final_tarball.read_bytes()).hexdigest()
-                        if (not _rb_placed_id or f"{_cur_live_st.st_dev}:{_cur_live_st.st_ino}" == _rb_placed_id) and _live_tar_sha == _rb_staged_sha:
-                            if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") == "1":
-                                sys.exit(f"❌ Injected tarball rollback failure; preserving {_pre_intent_path}.")
-                            final_tarball.unlink()
+                        if (
+                            not _rb_placed_id
+                            or not re.fullmatch(r"[0-9a-f]{64}", _rb_staged_sha)
+                            or f"{_cur_live_st.st_dev}:{_cur_live_st.st_ino}" != _rb_placed_id
+                            or _live_tar_sha != _rb_staged_sha
+                        ):
+                            sys.exit(
+                                f"❌ Live tarball {final_tarball} diverged from pending rollback intent "
+                                f"(live={_cur_live_st.st_dev}:{_cur_live_st.st_ino}/{_live_tar_sha[:12]} "
+                                f"expected={_rb_placed_id}/{_rb_staged_sha[:12]}); "
+                                f"preserving occupant and {_pre_intent_path} untouched."
+                            )
+                        if os.environ.get("FLUX_TEST_MACPORTS_FAIL_TARBALL_ROLLBACK") == "1":
+                            sys.exit(f"❌ Injected tarball rollback failure; preserving {_pre_intent_path}.")
+                        final_tarball.unlink()
                 if _rb_staged_path and Path(_rb_staged_path).is_file() and not Path(_rb_staged_path).is_symlink():
                     try:
                         if hashlib.sha256(Path(_rb_staged_path).read_bytes()).hexdigest() == _rb_staged_sha:
@@ -1217,8 +1236,28 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                     else:
                         if not _rename_swap(dtmp, str(dp)):
                             raise OSError(f"Atomic RENAME_SWAP failed for FLUX_PORTFILE_DIGEST_OUT ({dp})")
-                        disp_d_st = os.lstat(dtmp)
-                        disp_d_bytes = Path(dtmp).read_bytes()
+                        # B31-12: Swap succeeded — `dtmp` now holds the displaced prior receipt!
+                        # Default `preserve_dtmp = True` IMMEDIATELY before any fallible lstat/read
+                        # so an inspection error can NEVER discard the displaced receipt!
+                        preserve_dtmp = True
+                        try:
+                            disp_d_st = os.lstat(dtmp)
+                            disp_d_bytes = Path(dtmp).read_bytes()
+                        except OSError as inspect_d_err:
+                            rev_d_ok = False
+                            try:
+                                ld_st = os.lstat(dp)
+                                if (ld_st.st_dev, ld_st.st_ino) == dtmp_id and dp.read_bytes() == digest_payload:
+                                    if _rename_swap(dtmp, str(dp)):
+                                        if Path(dtmp).read_bytes() == digest_payload:
+                                            preserve_dtmp = False
+                                            rev_d_ok = True
+                            except OSError:
+                                rev_d_ok = False
+                            raise ValueError(
+                                f"Could not inspect displaced FLUX_PORTFILE_DIGEST_OUT ({dp}: {inspect_d_err})"
+                                + ("; restored original digest untouched" if rev_d_ok else f"; preserved displaced copy at {dtmp}")
+                            ) from inspect_d_err
                         if (disp_d_st.st_dev, disp_d_st.st_ino) != (digest_orig_snap[0], digest_orig_snap[1]) or disp_d_bytes != digest_orig_snap[2]:
                             live_d_ok = False
                             try:
@@ -1228,16 +1267,16 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                                 live_d_ok = False
                             if live_d_ok and _rename_swap(dtmp, str(dp)):
                                 try:
-                                    if Path(dtmp).read_bytes() != digest_payload:
-                                        preserve_dtmp = True
+                                    if Path(dtmp).read_bytes() == digest_payload:
+                                        preserve_dtmp = False
                                 except OSError:
                                     preserve_dtmp = True
-                            else:
-                                preserve_dtmp = True
                             raise ValueError(
                                 f"Concurrent replacement detected at FLUX_PORTFILE_DIGEST_OUT ({dp}); preserving competing file untouched"
                                 + (f" (preserved competing copy at {dtmp})" if preserve_dtmp else "")
                             )
+                        # Displaced receipt positively verified identical to `digest_orig_snap`!
+                        preserve_dtmp = False
                         try:
                             os.unlink(dtmp)
                         except OSError:

@@ -148,13 +148,15 @@ jobs:
             scripts/tests/round27-scripts-hardening.test.py \
             scripts/tests/round28-scripts-hardening.test.py \
             scripts/tests/round29-scripts-hardening.test.py \
-            scripts/tests/round30-scripts-hardening.test.py
+            scripts/tests/round30-scripts-hardening.test.py \
+            scripts/tests/round31-scripts-hardening.test.py
           do
             run_py_suite "$suite" python3
           done
-          # B29-07, B29-17 & B30-12: Also run Apple system Python 3.9 compatibility checks (provenance block + asset-closure).
+          # B29-07, B29-17, B30-12, B31-11, B31-25 & B31-39: Also run Apple system Python 3.9 compatibility checks.
           /usr/bin/python3 scripts/tests/round29-scripts-hardening.test.py Round29ScriptsHardeningTests.test_b29_07_product_export_python39_compat Round29ScriptsHardeningTests.test_b29_16_and_17_asset_closure_nbsp_and_rawtext_py39
           /usr/bin/python3 scripts/tests/round30-scripts-hardening.test.py Round30ScriptsHardeningTests.test_b30_12_asset_closure_plaintext_terminal_state
+          /usr/bin/python3 scripts/tests/round31-scripts-hardening.test.py Round31ScriptsHardeningTests.test_b31_11_and_25_and_39_asset_closure_script_eof_css_type_rawtext_py39_and_walk_error
           python3 - "${executed_suites[@]}" <<'PY'
           from pathlib import Path
           import sys

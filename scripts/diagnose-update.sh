@@ -1934,10 +1934,11 @@ while true; do
       job_rc=0
       CAPTURE_BUDGET_SEC="$rem_sec" capture_stdout_only "sample-$sample-$domain-$job" "${FLUX_LAUNCHCTL_BIN:-/bin/launchctl}" print "$domain/$uid/com.xykong.Markdown-sparkle-$job" || job_rc=$?
       if [ "$job_rc" -eq 0 ] && [ "$(/usr/bin/stat -f %z "$raw/sample-$sample-$domain-$job.txt")" -lt 32768 ]; then
-        # B24-21, B25-30, B27-43 & B27-44: Parse ONLY direct top-level fields of the launchd job
-        # block, pass pids via ENVIRON, and flag balanced-but-uninformative roots (0 top-level
-        # recognized fields) as launchctlAmbiguous=true instead of dropping the sample silently!
-        FLUX_AWK_PIDS="$raw/pids.txt" /usr/bin/awk -v sample="$sample" -v domain="$domain" -v job="$job" '
+        # B24-21, B25-30, B27-43, B27-44 & B31-36: Parse ONLY direct top-level fields of the
+        # requested launchd job block, require any named root header to match the exact requested
+        # service target (`FLUX_AWK_TARGET`, or domain/job pattern if invoked standalone), pass
+        # pids via ENVIRON, and flag mismatched/ambiguous roots as launchctlAmbiguous=true!
+        FLUX_AWK_TARGET="$domain/$uid/com.xykong.Markdown-sparkle-$job" FLUX_AWK_PIDS="$raw/pids.txt" /usr/bin/awk -v sample="$sample" -v domain="$domain" -v job="$job" '
           function is_struct_close(s) {
             return (s ~ /^[[:space:]]*\}[[:space:]]*$/)
           }
@@ -1949,6 +1950,19 @@ while true; do
           }
           function is_scalar_map_open(s) {
             return (s ~ /^[[:space:]]*((inherited|default)[[:space:]]+)?(environment|arguments)[[:space:]]*=[[:space:]]*\{[[:space:]]*$/)
+          }
+          function root_header_valid(s,    hdr, expected) {
+            if (s ~ /^[[:space:]]*\{\}[[:space:]]*$/ || s ~ /^[[:space:]]*\{[[:space:]]*$/) {
+              return 1
+            }
+            hdr = s
+            sub(/^[[:space:]]*/, "", hdr)
+            sub(/[[:space:]]*=[[:space:]]*\{[[:space:]]*\}?[[:space:]]*$/, "", hdr)
+            expected = ENVIRON["FLUX_AWK_TARGET"]
+            if (expected != "") {
+              return (hdr == expected) ? 1 : 0
+            }
+            return (hdr ~ ("^" domain "/[0-9]+/com\\.xykong\\.Markdown-sparkle-" job "$")) ? 1 : 0
           }
           function record_scalar(line, prefix) {
             if ($1 == "state" && $2 == "=") {
@@ -2049,7 +2063,7 @@ while true; do
             if (is_struct_empty(line)) {
               saw_brace = 1
               if (!seen_root) {
-                if ((f_state_count + f_pid_count + f_exit_count) == 0) {
+                if ((f_state_count + f_pid_count + f_exit_count) == 0 && root_header_valid(line)) {
                   seen_root = 1
                   root_closed = 1
                 } else {
@@ -2063,7 +2077,7 @@ while true; do
             if (is_struct_open(line)) {
               saw_brace = 1
               if (!seen_root) {
-                if ((f_state_count + f_pid_count + f_exit_count) == 0) {
+                if ((f_state_count + f_pid_count + f_exit_count) == 0 && root_header_valid(line)) {
                   seen_root = 1
                   depth = 1
                 } else {

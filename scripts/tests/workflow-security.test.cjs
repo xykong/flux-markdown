@@ -1356,3 +1356,62 @@ test('B29-14 & B29-24: label-merged-pr ignores external/mismatched linked issue 
     'Issues already carrying Done or PENDING-RELEASE (any case) must be skipped while #14 is labeled'
   );
 });
+
+test('B31-24: go/check.cjs rejects lookalike <script.disabled> elements', () => {
+  const os = require('node:os');
+  const repoRoot = path.resolve(__dirname, '../..');
+  const checkSrc = fs.readFileSync(path.join(repoRoot, 'go/check.cjs'), 'utf8');
+  const redirectJs = fs.readFileSync(path.join(repoRoot, 'go/redirect.js'), 'utf8');
+  const mod = { exports: {} };
+  const fn = new Function('require', 'module', 'exports', '__dirname', '__filename', checkSrc + '\nmodule.exports = { verifyRedirectPage };');
+  fn(require, mod, mod.exports, path.join(repoRoot, 'go'), path.join(repoRoot, 'go/check.cjs'));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'flux-b31-go-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'redirect.js'), redirectJs);
+    const badPath = path.join(tmpDir, 'bad.html');
+    fs.writeFileSync(badPath, '<!doctype html><script.disabled defer src="redirect.js"></script.disabled>\n');
+    assert.throws(() => mod.exports.verifyRedirectPage(badPath), /No active executable local <script/i);
+
+    const okPath = path.join(tmpDir, 'ok.html');
+    fs.writeFileSync(okPath, '<!doctype html><script defer src="redirect.js"></script>\n');
+    assert.equal(mod.exports.verifyRedirectPage(okPath).length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('B31-26: label-merged-pr skips parenthetical and comma-delimited qualifiers in negated clauses while preserving positive controls', async () => {
+  const wf = parseWorkflowYaml('label-merged-pr.yml');
+  const script = wf.jobs['mark-pending-release-on-merge'].steps[0].with.script;
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const runScript = new AsyncFunction('github', 'context', 'core', script);
+
+  const runBody = async (body) => {
+    const labeled = [];
+    const github = {
+      rest: {
+        issues: {
+          get: async ({ issue_number }) => ({ data: { number: issue_number, labels: [] } }),
+          addLabels: async ({ issue_number }) => { labeled.push(issue_number); },
+        },
+      },
+    };
+    const context = {
+      repo: { owner: 'xykong', repo: 'flux-markdown' },
+      payload: {
+        repository: { default_branch: 'master' },
+        pull_request: { number: 310, merged: true, base: { ref: 'master' }, body },
+      },
+    };
+    await runScript(github, context, { info: () => {} });
+    return labeled;
+  };
+
+  assert.deepEqual(await runBody('Does not (yet) fix #42.'), []);
+  assert.deepEqual(await runBody('This PR does not, by itself, fix #49.'), []);
+  assert.deepEqual(await runBody('Does not (currently) resolve #50 and does not, on its own, close #51.'), []);
+  assert.deepEqual(await runBody('Does not fix #54, but does fix #55.'), [55]);
+  assert.deepEqual(await runBody('Does not (yet) fix #56, but does fix #57.'), [57]);
+  assert.deepEqual(await runBody('This PR does not, by itself, fix #58, but resolves #59.'), [59]);
+});

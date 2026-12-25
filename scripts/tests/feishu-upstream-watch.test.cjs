@@ -1292,3 +1292,131 @@ test('B29-25: upstream watch comment truncation preserves emoji at code point 70
   assert.ok(state.pending.body.includes('x'.repeat(699) + '🔥'), 'Emoji at code point 700 must remain intact');
   assert.ok(!state.pending.body.includes('overflow'), 'Characters beyond code point 700 must be truncated');
 });
+
+test('B31-27: upstream watch canonicalizes duplicate comment IDs and rejects conflicting equal-timestamp versions', async () => {
+  const issue = {
+    title: 'Parameter Foundry #5412',
+    state: 'open',
+    state_reason: null,
+    labels: [{ name: 'hosting-request' }],
+    html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412',
+  };
+  const meta = JSON.stringify([issue.title, issue.state, null, ['hosting-request']]);
+
+  // 1. Conflicting equal-timestamp duplicate records MUST fail closed before saving or sending!
+  const conflictComments = [
+    {
+      id: 77,
+      body: 'v1 body',
+      updated_at: '2026-12-22T10:00:00Z',
+      user: { login: 'alice' },
+      html_url: `${issue.html_url}#issuecomment-77`,
+    },
+    {
+      id: 77,
+      body: 'v2 body',
+      updated_at: '2026-12-22T10:00:00Z',
+      user: { login: 'alice' },
+      html_url: `${issue.html_url}#issuecomment-77`,
+    },
+  ];
+  const state1 = { version: 1, generation: 1, metadata: meta, comments: {}, commentDigests: {} };
+  const snap1 = JSON.stringify(state1);
+  let saves1 = 0;
+  let sends1 = 0;
+  await assert.rejects(
+    () => reconcile(state1, issue, conflictComments, async () => { sends1++; }, () => { saves1++; }, { allowBaselineInit: false }),
+    /Conflicting duplicate upstream records for comment #77/i
+  );
+  assert.equal(saves1, 0);
+  assert.equal(sends1, 0);
+  assert.equal(JSON.stringify(state1), snap1);
+
+  // 2. Exact duplicates collapse cleanly and deliver ONCE!
+  const dupComments = [conflictComments[0], { ...conflictComments[0] }];
+  const state2 = { version: 1, generation: 1, metadata: meta, comments: {}, commentDigests: {} };
+  let sends2 = 0;
+  const res2 = await reconcile(state2, issue, dupComments, async () => { sends2++; }, () => {}, { allowBaselineInit: false });
+  assert.equal(res2.status, 'up-to-date');
+  assert.equal(sends2, 1);
+
+  // 3. Same ID with newer timestamp picks newer revision once and converges!
+  const newerComments = [
+    conflictComments[0],
+    { ...conflictComments[0], body: 'v2 newer', updated_at: '2026-12-22T10:05:00Z' },
+  ];
+  const state3 = { version: 1, generation: 1, metadata: meta, comments: {}, commentDigests: {} };
+  const sentBodies = [];
+  const res3 = await reconcile(state3, issue, newerComments, async (txt) => { sentBodies.push(txt); }, () => {}, { allowBaselineInit: false });
+  assert.equal(res3.status, 'up-to-date');
+  assert.equal(sentBodies.length, 1);
+  assert.ok(sentBodies[0].includes('v2 newer'));
+});
+
+test('B31-28: upstream watch fails closed without mutating state on malformed or contradictory unverifiedCommentTimestamps', () => {
+  const issue = {
+    title: 'Parameter Foundry #5412',
+    state: 'open',
+    state_reason: null,
+    labels: [{ name: 'hosting-request' }],
+    html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412',
+  };
+  const meta = JSON.stringify([issue.title, issue.state, null, ['hosting-request']]);
+  const editedComment = {
+    id: 88,
+    body: 'same-second edited body',
+    updated_at: '2026-12-22T12:00:00Z',
+    user: { login: 'bob' },
+    html_url: `${issue.html_url}#issuecomment-88`,
+  };
+
+  // Case 1: Array-shaped unverifiedCommentTimestamps MUST NOT silently fall through to migrated-digests!
+  const badArrayState = {
+    version: 1,
+    generation: 2,
+    metadata: meta,
+    comments: { '88': '2026-12-22T12:00:00Z' },
+    unverifiedCommentTimestamps: ['2026-12-22T12:00:00Z'],
+  };
+  const beforeArray = JSON.stringify(badArrayState);
+  let saves = 0;
+  assert.throws(
+    () => prepareNextDelivery(badArrayState, issue, [editedComment], () => { saves++; }, { allowBaselineInit: false }),
+    /unverifiedCommentTimestamps.*plain object/i
+  );
+  assert.equal(saves, 0);
+  assert.equal(JSON.stringify(badArrayState), beforeArray);
+
+  // Case 2: Mismatched timestamp in unverifiedCommentTimestamps vs comments[88] MUST throw without mutation!
+  const mismatchedState = {
+    version: 1,
+    generation: 2,
+    metadata: meta,
+    comments: { '88': '2026-12-22T12:00:00Z' },
+    unverifiedCommentTimestamps: { '88': '2026-12-22T11:59:59Z' },
+  };
+  const beforeMismatch = JSON.stringify(mismatchedState);
+  assert.throws(
+    () => prepareNextDelivery(mismatchedState, issue, [editedComment], () => { saves++; }, { allowBaselineInit: false }),
+    /Contradictory unverifiedCommentTimestamps/i
+  );
+  assert.equal(saves, 0);
+  assert.equal(JSON.stringify(mismatchedState), beforeMismatch);
+
+  // Case 3: Present in BOTH commentDigests and unverifiedCommentTimestamps MUST throw without mutation!
+  const dualState = {
+    version: 1,
+    generation: 2,
+    metadata: meta,
+    comments: { '88': '2026-12-22T12:00:00Z' },
+    commentDigests: { '88': 'a'.repeat(64) },
+    unverifiedCommentTimestamps: { '88': '2026-12-22T12:00:00Z' },
+  };
+  const beforeDual = JSON.stringify(dualState);
+  assert.throws(
+    () => prepareNextDelivery(dualState, issue, [editedComment], () => { saves++; }, { allowBaselineInit: false }),
+    /both 'commentDigests' and 'unverifiedCommentTimestamps'/i
+  );
+  assert.equal(saves, 0);
+  assert.equal(JSON.stringify(dualState), beforeDual);
+});

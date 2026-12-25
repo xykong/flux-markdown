@@ -509,8 +509,12 @@ cleanup() {
     if [ -n "$TMP_APPCAST_DIGEST" ] && [ -f "$TMP_APPCAST_DIGEST" ]; then
         rm -f "$TMP_APPCAST_DIGEST"
     fi
-    if [ -n "$TMP_PUBLIC_FEED" ] && [ -f "$TMP_PUBLIC_FEED" ]; then
-        rm -f "$TMP_PUBLIC_FEED"
+    if [ -n "$TMP_PUBLIC_FEED" ]; then
+        if [ -d "$TMP_PUBLIC_FEED" ]; then
+            rm -rf "$TMP_PUBLIC_FEED"
+        elif [ -f "$TMP_PUBLIC_FEED" ]; then
+            rm -f "$TMP_PUBLIC_FEED"
+        fi
     fi
     release_release_operation_lock
     LOCK_HELD=0
@@ -1707,12 +1711,16 @@ if not sync_ok:
         f'❌ Committed appcast.xml at {new_commit[:12]}, but timed out waiting for Git index lock; '
         f'retaining {ac_marker} for retry.'
     )
-reconciled, _ = verify_live_index_reconciled('.', sync_entries)
-if reconciled:
-    try:
-        ac_marker.unlink(missing_ok=True)
-    except OSError:
-        pass
+reconciled, stale_paths = verify_live_index_reconciled('.', sync_entries)
+if not reconciled:
+    sys.exit(
+        f'❌ Committed appcast.xml at {new_commit[:12]}, but live Git index remains stale for {stale_paths!r}; '
+        f'retaining {ac_marker} for retry before pushing.'
+    )
+try:
+    ac_marker.unlink(missing_ok=True)
+except OSError:
+    pass
 PY_COMMIT_APPCAST
 fi
 # Pin the exact publication commit OID ONCE, validate appcast.xml mode+bytes, macports/Portfile, and post-tag
@@ -1786,12 +1794,17 @@ PY_FEED_CFG
     )
     eval "$feed_cfg"
 
-    TMP_PUBLIC_FEED=$(mktemp)
+    # B31-47: Download into a private temp directory so write-appcast-item.py's sibling
+    # `.appcast.xml.lock` is removed cleanly with the directory on both pass and fail!
+    local pub_feed_dir
+    pub_feed_dir=$(mktemp -d)
+    TMP_PUBLIC_FEED="$pub_feed_dir"
+    local pub_feed_file="$pub_feed_dir/appcast.xml"
     local attempt=1 last_err=""
     while [ "$attempt" -le "$FEED_RETRIES" ]; do
         local curl_err
         curl_err=$(mktemp)
-        if curl -fsSL --connect-timeout "$FEED_CONNECT_TIMEOUT" --max-time "$FEED_MAX_TIME" -- "$TAG_EXPECTED_FEED_URL" > "$TMP_PUBLIC_FEED" 2>"$curl_err"; then
+        if curl -fsSL --connect-timeout "$FEED_CONNECT_TIMEOUT" --max-time "$FEED_MAX_TIME" -- "$TAG_EXPECTED_FEED_URL" > "$pub_feed_file" 2>"$curl_err"; then
             rm -f "$curl_err"
             local verify_err
             verify_err=$(mktemp)
@@ -1803,11 +1816,11 @@ PY_FEED_CFG
                 --expected-enclosure-length "$EXPECTED_DMG_LENGTH" \
                 --expected-build "$EXPECTED_BUILD_NUM" \
                 --expected-link "$EXPECTED_RELEASE_LINK" \
-                "$TMP_PUBLIC_FEED" "$NEW_FULL_VERSION" 2>"$verify_err"; then
+                "$pub_feed_file" "$NEW_FULL_VERSION" 2>"$verify_err"; then
                 local pub_sig=""
-                if pub_sig=$(extract_appcast_target_ed_signature "$TMP_PUBLIC_FEED" "$FROZEN_APPCAST_SHA256" 2>>"$verify_err") && [ "$pub_sig" = "$FROZEN_ED_SIGNATURE" ]; then
+                if pub_sig=$(extract_appcast_target_ed_signature "$pub_feed_file" "$FROZEN_APPCAST_SHA256" 2>>"$verify_err") && [ "$pub_sig" = "$FROZEN_ED_SIGNATURE" ]; then
                     rm -f "$verify_err"
-                    rm -f "$TMP_PUBLIC_FEED"
+                    rm -rf "$pub_feed_dir"
                     TMP_PUBLIC_FEED=""
                     return 0
                 fi
@@ -1825,7 +1838,7 @@ PY_FEED_CFG
         fi
         attempt=$((attempt + 1))
     done
-    rm -f "$TMP_PUBLIC_FEED"
+    rm -rf "$pub_feed_dir"
     TMP_PUBLIC_FEED=""
     echo "❌ Public Sparkle feed readback failed after ${FEED_RETRIES} attempt(s): $last_err" >&2
     return 1

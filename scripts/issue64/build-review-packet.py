@@ -127,8 +127,28 @@ def validate_pdf_structure_contract(struct: object, expected_pdf_sha: str | None
     return struct
 
 
-def validate_export_evidence(export_evidence: dict, actual_candidate_sha: str) -> dict:
-    """Validate imported Issue 64 export evidence strictly (B5-32, B9-32, B10-27, B11-40, B11-41, B24-36)."""
+def loads_json_no_duplicate_keys(raw: str | bytes, label: str = 'JSON') -> object:
+    """B28-48 & B31-16: Single duplicate-key-rejecting JSON decoder for candidate provenance,
+    export evidence, nested structures, case contracts, and reviewer receipts."""
+    text = raw.decode('utf-8') if isinstance(raw, (bytes, bytearray)) else raw
+    if not isinstance(text, str):
+        raise ValueError(f'Expected JSON text or UTF-8 bytes for {label}')
+
+    def _no_duplicate_keys_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        obj: dict[str, object] = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f'Duplicate JSON key {k!r} in {label}')
+            obj[k] = v
+        return obj
+
+    return json.loads(text, object_pairs_hook=_no_duplicate_keys_hook)
+
+
+def validate_export_evidence(export_evidence: dict | str | bytes, actual_candidate_sha: str) -> dict:
+    """Validate imported Issue 64 export evidence strictly (B5-32, B9-32, B10-27, B11-40, B11-41, B24-36, B31-16)."""
+    if isinstance(export_evidence, (str, bytes, bytearray)):
+        export_evidence = loads_json_no_duplicate_keys(export_evidence, 'app-export-evidence.json')
     if not isinstance(export_evidence, dict):
         raise ValueError('app-export-evidence.json root must be a JSON object')
     invalid_export = export_evidence.get('invalidExport')
@@ -371,8 +391,8 @@ def _build_review_packet_locked(root: Path, out: Path, os, time) -> Path:
 def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path: Path, fitz, os, time) -> Path:
     cases_path = root / 'docs/research/issue64/math-cases.json'
     cases_bytes = cases_path.read_bytes()
-    raw_cases = json.loads(cases_bytes.decode('utf-8'))
     try:
+        raw_cases = loads_json_no_duplicate_keys(cases_bytes, 'math-cases.json')
         cases = validate_cases_contract(raw_cases)
     except ValueError as exc:
         raise SystemExit(str(exc))
@@ -388,9 +408,9 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
     numbering_bytes = numbering_path.read_bytes()
     evidence_bytes = evidence_path.read_bytes()
 
-    export_evidence = json.loads(evidence_bytes.decode('utf-8'))
     actual_candidate_sha = hashlib.sha256(candidate_bytes).hexdigest()
     try:
+        export_evidence = loads_json_no_duplicate_keys(evidence_bytes, 'app-export-evidence.json')
         validated = validate_export_evidence(export_evidence, actual_candidate_sha)
     except ValueError as exc:
         raise SystemExit(str(exc))
@@ -521,16 +541,8 @@ def _build_review_packet_body(root: Path, out: Path, items: Path, manifest_path:
         manifest['reviewReceipt'] = str(receipt_path.relative_to(root))
         manifest['reviewReceiptSha256'] = receipt_sha
         try:
-            def _no_duplicate_keys_hook(pairs: list[tuple[str, object]]) -> dict[str, object]:
-                obj: dict[str, object] = {}
-                for k, v in pairs:
-                    if k in obj:
-                        raise ValueError(f'Duplicate JSON key {k!r} in human-review.json')
-                    obj[k] = v
-                return obj
-            # B28-48: Reject duplicate JSON object keys in human-review.json so hand-merged
-            # contradictory receipts (e.g. `"approved": false, "approved": true`) are invalid!
-            receipt = json.loads(receipt_bytes.decode('utf-8'), object_pairs_hook=_no_duplicate_keys_hook)
+            # B28-48 & B31-16: Share the single duplicate-key-rejecting JSON decoder!
+            receipt = loads_json_no_duplicate_keys(receipt_bytes, 'human-review.json')
         except Exception:
             receipt = None
         if not isinstance(receipt, dict):

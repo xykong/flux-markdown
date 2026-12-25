@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html as _html_mod
 import json
+import os
 import re
+import stat
 import sys
-from html.parser import HTMLParser
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
@@ -649,122 +651,255 @@ def _extract_css_local_dependencies(css_text: str) -> tuple[list[str], list[str]
     return imports, urls
 
 
-class EntryAssetParser(HTMLParser):
+_HTML5_ASCII_WS = frozenset('\t\n\f\r ')
+
+
+class EntryAssetParser:
+    """Deterministic HTML5 entry scanner consistent across Python 3.9 through 3.14+ (B25-35, B29-17, B30-12, B31-11, B31-25)."""
     _RESOURCE_ATTRS = frozenset({'type', 'src', 'href', 'rel', 'media', 'disabled', 'nomodule'})
-    # B29-17: Treat ALL HTML5 raw-text & escapable raw-text elements uniformly across Python 3.9–3.14+
-    # so tags inside `<textarea>...</textarea>`, `<title>...</title>`, `<iframe>...</iframe>`, etc.
-    # NEVER satisfy entry script or stylesheet closure on Apple Python 3.9.6!
     _RAWTEXT_AND_RCDATA_ELEMENTS = frozenset(
         {'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes'}
     )
-    CDATA_CONTENT_ELEMENTS = tuple(sorted(_RAWTEXT_AND_RCDATA_ELEMENTS))
+    _RAWTEXT_END_PATTERNS = {
+        tag: re.compile(rf'</{tag}(?:[\t\n\f\r /][^>]*)?>', re.IGNORECASE)
+        for tag in _RAWTEXT_AND_RCDATA_ELEMENTS
+    }
 
     def __init__(self):
-        super().__init__()
+        self._buf = ''
+        self.refs: list[str] = []
+        self.module_scripts: list[str] = []
+        self.stylesheets: list[str] = []
+        self.base_href: str | None = None
+        self.unclosed_script: bool = False
+
+    def feed(self, data: str) -> None:
+        self._buf += data
+        self._parse_buffer()
+
+    def close(self) -> None:
+        self._parse_buffer()
+        if self.unclosed_script:
+            raise ValueError('Unclosed <script> element in index.html')
+
+    def _parse_buffer(self) -> None:
         self.refs = []
         self.module_scripts = []
         self.stylesheets = []
         self.base_href = None
-        # B21-27, B22-51, B25-35, B29-17: Track `<template>`/`<noscript>` as inert AND track
-        # raw-text/RCDATA elements explicitly even when written with a trailing `/` (`<textarea/>`)!
-        self._inert_stack = []
-        self._rawtext_tag = None
-        self._plaintext_eof = False
+        self.unclosed_script = False
 
-    def handle_startendtag(self, tag, attrs):
-        tag_l = tag.lower()
-        self.handle_starttag(tag, attrs)
-        # B25-35 & B30-12: In HTML5 outside foreign content, trailing `/` on non-void elements
-        # does NOT close `<template/>`, `<noscript/>`, `<plaintext/>`, or raw-text/RCDATA elements.
-        if (
-            tag_l not in ('template', 'noscript', 'plaintext')
-            and tag_l not in self._RAWTEXT_AND_RCDATA_ELEMENTS
-        ):
-            self.handle_endtag(tag)
+        html = self._buf
+        n = len(html)
+        i = 0
+        inert_stack: list[str] = []
 
-    def handle_starttag(self, tag, attrs):
-        tag_l = tag.lower()
-        # B30-12: `<plaintext>` enters a terminal text state through EOF across all Python versions
-        # (including Apple Python 3.9.6 where stdlib HTMLParser does not model `<plaintext>`).
-        if self._plaintext_eof or self._rawtext_tag is not None:
-            return
-        if tag_l == 'plaintext':
-            self._plaintext_eof = True
-            return
-        if tag_l in ('template', 'noscript'):
-            self._inert_stack.append(tag_l)
-            return
-        if tag_l in self._RAWTEXT_AND_RCDATA_ELEMENTS and tag_l != 'script':
-            self._rawtext_tag = tag_l
-            return
-        if self._inert_stack:
-            if tag_l == 'script':
-                self._rawtext_tag = 'script'
-            return
-        # B25-35: Apply HTML5 first-attribute precedence (never last-wins!) AND reject duplicate
-        # resource-relevant attributes on `<script>`, `<link>`, `<base>` so checker and browser
-        # can never disagree on which script executes or which asset is loaded!
-        attr_map: dict[str, str | None] = {}
-        for k, v in attrs:
-            kl = k.lower()
-            if kl in attr_map:
-                if tag_l in ('script', 'link', 'base') and kl in self._RESOURCE_ATTRS:
-                    raise ValueError(
-                        f'Duplicate resource-relevant attribute {kl!r} on <{tag_l}> in index.html'
-                    )
-                continue
-            attr_map[kl] = v
-        if tag_l == 'script':
-            self._rawtext_tag = 'script'
-        if tag_l == 'base' and 'href' in attr_map and attr_map['href'] is not None:
-            if self.base_href is None:
-                self.base_href = attr_map['href']
-            return
-        if tag_l == 'script' and attr_map.get('src'):
-            if 'nomodule' in attr_map:
-                return
-            src = attr_map['src']
-            self.refs.append(src)
-            # B28-39: Match HTML ASCII whitespace only (nonbreaking spaces like `module\u00a0` are NOT module scripts!).
-            if _strip_html_ascii_ws(attr_map.get('type') or '').lower() == 'module':
-                self.module_scripts.append(src)
-        elif tag_l == 'link' and attr_map.get('href'):
-            rel_tokens = set(_split_html_ascii_ws((attr_map.get('rel') or '').lower()))
-            if rel_tokens & {'stylesheet', 'modulepreload', 'preload', 'icon'}:
-                if 'stylesheet' in rel_tokens:
-                    # B22-51 & B23-44: Disabled stylesheets, unselected alternate stylesheets, and
-                    # non-screen media queries (e.g. media="print" or media="not all") are NOT
-                    # active screen stylesheets in WebKit and must never satisfy entry CSS closure!
-                    if 'disabled' in attr_map or 'alternate' in rel_tokens:
-                        return
-                    media_raw = _strip_html_ascii_ws(attr_map.get('media') or '')
-                    if media_raw:
-                        matches_screen, unsupported_reason = _evaluate_screen_media_query(media_raw)
-                        if unsupported_reason is not None:
-                            raise ValueError(
-                                f'Stylesheet <link href="{attr_map.get("href")}"> has unsupported media query: {unsupported_reason}'
-                            )
-                        if not matches_screen:
-                            return
-                href = attr_map['href']
-                self.refs.append(href)
-                if 'stylesheet' in rel_tokens:
-                    self.stylesheets.append(href)
+        while i < n:
+            lt = html.find('<', i)
+            if lt < 0:
+                break
+            i = lt
+            if i + 1 >= n:
+                break
 
-    def handle_endtag(self, tag):
-        tag_l = tag.lower()
-        if self._plaintext_eof:
-            return
-        if self._rawtext_tag is not None:
-            if tag_l == self._rawtext_tag:
-                self._rawtext_tag = None
-            return
-        if tag_l in ('template', 'noscript') and self._inert_stack:
-            # Pop matching inert tag (tolerate minor nesting mismatch safely)
-            for idx in range(len(self._inert_stack) - 1, -1, -1):
-                if self._inert_stack[idx] == tag_l:
-                    del self._inert_stack[idx:]
+            # Comments: <!-- ... --> (including HTML5 abrupt closing <!--> and <!--->)
+            if html.startswith('<!--', i):
+                if html.startswith('<!-->', i):
+                    i += 5
+                    continue
+                if html.startswith('<!--->', i):
+                    i += 6
+                    continue
+                end_c = html.find('-->', i + 4)
+                if end_c < 0:
                     break
+                i = end_c + 3
+                continue
+
+            # Declarations / bogus comments / processing instructions: <!...> or <?...>
+            nxt = html[i + 1]
+            if nxt in ('!', '?'):
+                gt = html.find('>', i + 2)
+                if gt < 0:
+                    break
+                i = gt + 1
+                continue
+
+            # End tag: </name ...>
+            if nxt == '/':
+                j = i + 2
+                if j >= n or not ('A' <= html[j] <= 'Z' or 'a' <= html[j] <= 'z'):
+                    gt = html.find('>', j)
+                    if gt < 0:
+                        break
+                    i = gt + 1
+                    continue
+                name_start = j
+                while j < n and html[j] not in _HTML5_ASCII_WS and html[j] not in ('/', '>'):
+                    j += 1
+                close_name = html[name_start:j].lower()
+                gt = html.find('>', j)
+                if gt < 0:
+                    break
+                if close_name in ('template', 'noscript') and inert_stack:
+                    for idx in range(len(inert_stack) - 1, -1, -1):
+                        if inert_stack[idx] == close_name:
+                            del inert_stack[idx:]
+                            break
+                i = gt + 1
+                continue
+
+            # Start tag: <name ...>
+            j = i + 1
+            if not ('A' <= html[j] <= 'Z' or 'a' <= html[j] <= 'z'):
+                i = j
+                continue
+            name_start = j
+            while j < n and html[j] not in _HTML5_ASCII_WS and html[j] not in ('/', '>'):
+                j += 1
+            tag_l = html[name_start:j].lower()
+
+            attrs: list[tuple[str, str | None]] = []
+            tag_closed = False
+            while j < n:
+                while j < n and html[j] in _HTML5_ASCII_WS:
+                    j += 1
+                if j >= n:
+                    break
+                if html[j] == '>':
+                    j += 1
+                    tag_closed = True
+                    break
+                if html[j] == '/':
+                    if j + 1 < n and html[j + 1] == '>':
+                        j += 2
+                        tag_closed = True
+                        break
+                    j += 1
+                    continue
+                attr_start = j
+                while j < n and html[j] not in _HTML5_ASCII_WS and html[j] not in ('=', '>', '/'):
+                    j += 1
+                attr_name = html[attr_start:j].lower()
+                if not attr_name:
+                    j += 1
+                    continue
+                while j < n and html[j] in _HTML5_ASCII_WS:
+                    j += 1
+                attr_val: str | None = ''
+                if j < n and html[j] == '=':
+                    j += 1
+                    while j < n and html[j] in _HTML5_ASCII_WS:
+                        j += 1
+                    if j < n and html[j] in ('"', "'"):
+                        quote = html[j]
+                        j += 1
+                        val_start = j
+                        while j < n and html[j] != quote:
+                            j += 1
+                        attr_val = _html_mod.unescape(html[val_start:j])
+                        if j < n and html[j] == quote:
+                            j += 1
+                    else:
+                        val_start = j
+                        while j < n and html[j] not in _HTML5_ASCII_WS and html[j] != '>':
+                            j += 1
+                        attr_val = _html_mod.unescape(html[val_start:j])
+                else:
+                    attr_val = None
+                attrs.append((attr_name, attr_val))
+
+            if not tag_closed:
+                # Incomplete start tag at EOF: cannot execute/load; flag if <script.
+                if tag_l == 'script':
+                    self.unclosed_script = True
+                break
+
+            if tag_l == 'plaintext':
+                break
+
+            if tag_l in ('template', 'noscript'):
+                inert_stack.append(tag_l)
+                i = j
+                continue
+
+            # Raw-text / RCDATA elements (other than script): scan strictly for HTML5 ASCII-WS/slash/> end tag!
+            if tag_l in self._RAWTEXT_AND_RCDATA_ELEMENTS and tag_l != 'script':
+                end_m = self._RAWTEXT_END_PATTERNS[tag_l].search(html, j)
+                if not end_m:
+                    break
+                i = end_m.end()
+                continue
+
+            if inert_stack:
+                if tag_l == 'script':
+                    end_m = self._RAWTEXT_END_PATTERNS['script'].search(html, j)
+                    if not end_m:
+                        break
+                    i = end_m.end()
+                    continue
+                i = j
+                continue
+
+            # Active document context: apply HTML5 first-attribute precedence and reject duplicates!
+            attr_map: dict[str, str | None] = {}
+            for k, v in attrs:
+                if k in attr_map:
+                    if tag_l in ('script', 'link', 'base') and k in self._RESOURCE_ATTRS:
+                        raise ValueError(
+                            f'Duplicate resource-relevant attribute {k!r} on <{tag_l}> in index.html'
+                        )
+                    continue
+                attr_map[k] = v
+
+            if tag_l == 'script':
+                # B31-11 & B31-25: Require a valid HTML5 closing `</script>` tag before recording
+                # any script resource or module entry, and flag unclosed `<script>` at EOF!
+                end_m = self._RAWTEXT_END_PATTERNS['script'].search(html, j)
+                if not end_m:
+                    self.unclosed_script = True
+                    break
+                i = end_m.end()
+                if attr_map.get('src') and 'nomodule' not in attr_map:
+                    src = attr_map['src']
+                    self.refs.append(src)
+                    if _strip_html_ascii_ws(attr_map.get('type') or '').lower() == 'module':
+                        self.module_scripts.append(src)
+                continue
+
+            if tag_l == 'base' and 'href' in attr_map and attr_map['href'] is not None:
+                if self.base_href is None:
+                    self.base_href = attr_map['href']
+            elif tag_l == 'link' and attr_map.get('href'):
+                rel_tokens = set(_split_html_ascii_ws((attr_map.get('rel') or '').lower()))
+                if rel_tokens & {'stylesheet', 'modulepreload', 'preload', 'icon'}:
+                    if 'stylesheet' in rel_tokens:
+                        if 'disabled' in attr_map or 'alternate' in rel_tokens:
+                            i = j
+                            continue
+                        # B31-11: Stylesheets with an unsupported non-CSS `type` (e.g. `type="text/plain"`)
+                        # are ignored by WebKit and must never satisfy active entry CSS closure!
+                        if 'type' in attr_map:
+                            link_type = _strip_html_ascii_ws(attr_map.get('type') or '').lower()
+                            if link_type and link_type != 'text/css':
+                                i = j
+                                continue
+                        media_raw = _strip_html_ascii_ws(attr_map.get('media') or '')
+                        if media_raw:
+                            matches_screen, unsupported_reason = _evaluate_screen_media_query(media_raw)
+                            if unsupported_reason is not None:
+                                raise ValueError(
+                                    f'Stylesheet <link href="{attr_map.get("href")}"> has unsupported media query: {unsupported_reason}'
+                                )
+                            if not matches_screen:
+                                i = j
+                                continue
+                    href = attr_map['href']
+                    self.refs.append(href)
+                    if 'stylesheet' in rel_tokens:
+                        self.stylesheets.append(href)
+
+            i = j
 
 
 def is_host_only_typst_asset(rel_path: str) -> bool:
@@ -814,6 +949,7 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
     index_html = index_path.read_text(encoding='utf-8')
     parser = EntryAssetParser()
     parser.feed(index_html)
+    parser.close()
     effective_base = _SYNTHETIC_BASE
     if parser.base_href is not None:
         raw_base = _strip_url_c0_and_space(parser.base_href)
@@ -925,16 +1061,38 @@ def verify_bundle(bundle: Path, renderer: Path, *, extension_mode: bool = False)
                         f'Typst chunk {dep!r}; only optional dynamicImports may target stripped host-only chunks'
                     )
                 q.extend(manifest[dep].get('imports', []))
-        # B22-24: Scan assets/ RECURSIVELY so unmanifested Typst WASM/fonts in nested subdirectories
-        # cannot sneak into the Quick Look extension bundle!
+        # B22-24 & B31-39: Scan assets/ RECURSIVELY with an error-propagating os.walk so
+        # enumeration or stat errors at root or nested levels fail closed instead of silently
+        # skipping uninspected subtrees!
         assets_dir = bundle / 'assets'
-        if assets_dir.is_dir():
-            for child in sorted(assets_dir.rglob('*')):
-                if not child.is_file() and not child.is_symlink():
-                    continue
-                rel = child.relative_to(bundle).as_posix()
-                if is_host_only_typst_asset(rel):
-                    raise ValueError(f'Host-only Typst asset present in QuickLook extension assets: {rel}')
+        try:
+            assets_st = os.lstat(assets_dir)
+        except FileNotFoundError:
+            assets_st = None
+        if assets_st is not None:
+            if stat.S_ISLNK(assets_st.st_mode):
+                raise ValueError(f'QuickLook extension assets directory must not be a symlink: {assets_dir}')
+            if stat.S_ISDIR(assets_st.st_mode):
+                def _raise_walk_error(exc: OSError) -> None:
+                    raise exc
+                for cur_dir, dirnames, filenames in os.walk(
+                    assets_dir, topdown=True, followlinks=False, onerror=_raise_walk_error
+                ):
+                    dirnames.sort()
+                    filenames.sort()
+                    cur_p = Path(cur_dir)
+                    for dname in dirnames:
+                        dp = cur_p / dname
+                        st = os.lstat(dp)
+                        rel = dp.relative_to(bundle).as_posix()
+                        if stat.S_ISLNK(st.st_mode) and is_host_only_typst_asset(rel):
+                            raise ValueError(f'Host-only Typst asset present in QuickLook extension assets: {rel}')
+                    for fname in filenames:
+                        fp = cur_p / fname
+                        st = os.lstat(fp)
+                        rel = fp.relative_to(bundle).as_posix()
+                        if (stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode)) and is_host_only_typst_asset(rel):
+                            raise ValueError(f'Host-only Typst asset present in QuickLook extension assets: {rel}')
         if not stripped_verified:
             raise ValueError('Extension bundle check expected at least one stripped host-only Typst asset in manifest')
 

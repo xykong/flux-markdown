@@ -322,16 +322,37 @@ if [ -L "$TAP_LOCK_FILE" ] || [ -d "$TAP_LOCK_FILE" ]; then
     exit 1
 fi
 exec 7<>"$TAP_LOCK_FILE"
-if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MScalar::Util=looks_like_number -e '
+if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MScalar::Util=looks_like_number -MPOSIX=isfinite -e '
     my $timeout = shift @ARGV;
     die "invalid lock timeout: $timeout\n"
         if !defined($timeout) || !looks_like_number($timeout) || $timeout !~ /\A[0-9]+(?:\.[0-9]+)?\z/;
+    my $t = 0.0 + $timeout;
+    die "lock timeout out of range: $timeout\n"
+        if !isfinite($t) || $t < 0 || $t > 86400;
     open(my $fh, "+<&=", 7) or die "fdopen 7 failed: $!\n";
-    my $deadline = clock_gettime(CLOCK_MONOTONIC) + $timeout;
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + $t;
+    # B31-45: Zero denotes a single immediate nonblocking attempt; otherwise clamp sleep to remaining
+    # budget, check expiry before retrying, and release any lock acquired past deadline.
+    if (flock($fh, LOCK_EX | LOCK_NB)) {
+        if ($t > 0 && clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+            flock($fh, LOCK_UN);
+            exit 11;
+        }
+        exit 0;
+    }
+    exit 11 if $t == 0;
     while (1) {
-        exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+        my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
+        exit 11 if $rem <= 0;
+        sleep($rem < 0.05 ? $rem : 0.05);
         exit 11 if clock_gettime(CLOCK_MONOTONIC) >= $deadline;
-        sleep 0.05;
+        if (flock($fh, LOCK_EX | LOCK_NB)) {
+            if (clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+                flock($fh, LOCK_UN);
+                exit 11;
+            }
+            exit 0;
+        }
     }
 ' "$TAP_LOCK_TIMEOUT"; then
     { exec 7>&-; } 2>/dev/null || true
@@ -1060,6 +1081,59 @@ fi
 # B29-05: Also reconcile any pending tap index-sync journal before a fresh update run.
 reconcile_tap_index_sync_journal
 
+# B31-17: Under the tap lock BEFORE touching either cask, check for an existing
+# `.flux-cask-pending-v<VERSION>.json` handoff record! Validate its schema, version, tap repo,
+# manifest binding, and DMG digest so a normal update can NEVER clobber or discard another
+# checkout's or another manifest's manual handoff record!
+PENDING_MANUAL_DEV_INO=""
+PENDING_MANUAL_SHA256=""
+EXISTING_PENDING_MATCH=0
+if [ -L "$PENDING_MANUAL_FILE" ] || [ -e "$PENDING_MANUAL_FILE" ]; then
+    EXISTING_PENDING_EXPORTS=$(python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$EXPECTED_TAP_REPO_LOWER" "$MANIFEST_RECORD_SHA256" "${MANIFEST_BOUND_DMG_SHA:-${FLUX_EXPECTED_DMG_SHA256:-}}" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" <<'PY_PRECHECK_PENDING'
+import hashlib, json, os, re, shlex, sys
+from pathlib import Path
+
+p = Path(sys.argv[1])
+expected_ver, expected_tap_repo_lower, cur_mf_sha, exp_dmg_sha, allow_local_raw = sys.argv[2:7]
+if p.is_symlink() or not p.is_file():
+    sys.exit(f"❌ Existing pending handoff {p} is not a regular file; resolve manually.")
+raw = p.read_bytes()
+st = os.lstat(p)
+p_id = f"{st.st_dev}:{st.st_ino}"
+p_sha = hashlib.sha256(raw).hexdigest()
+try:
+    data = json.loads(raw.decode("utf-8"))
+except Exception as exc:
+    sys.exit(f"❌ Existing pending manual handoff {p} is unreadable ({exc}); refusing to overwrite.")
+if not isinstance(data, dict) or data.get("schema_version") not in (1, 2):
+    sys.exit(f"❌ Existing pending manual handoff {p} has unsupported schema; refusing to overwrite.")
+if data.get("version") != expected_ver:
+    sys.exit(f"❌ Existing pending manual handoff {p} belongs to v{data.get('version')!r}, not v{expected_ver}; refusing to overwrite.")
+h_repo = str(data.get("tap_repo") or "").strip().lower()
+if h_repo and h_repo != expected_tap_repo_lower:
+    sys.exit(f"❌ Existing pending manual handoff {p} targets {h_repo!r}, not {expected_tap_repo_lower!r}; refusing to overwrite.")
+h_mf = str(data.get("manifest_sha256") or "")
+if h_mf != cur_mf_sha:
+    sys.exit(
+        f"❌ Existing pending manual handoff {p} is bound to manifest {h_mf[:12] or '<none>'} "
+        f"(current checkout: {cur_mf_sha[:12] or '<none>'}); finish it with --resume-manual or remove it explicitly."
+    )
+h_dmg = str(data.get("dmg_sha256") or "")
+if exp_dmg_sha and h_dmg and h_dmg != exp_dmg_sha:
+    sys.exit(
+        f"❌ Existing pending manual handoff {p} is bound to DMG {h_dmg[:12]} "
+        f"(current: {exp_dmg_sha[:12]}); refusing to overwrite another build's handoff."
+    )
+if data.get("local_test_origin") is True and allow_local_raw != "1":
+    sys.exit(f"❌ Existing pending manual handoff {p} was created with local_test_origin=1; refusing to overwrite.")
+print(f"PENDING_MANUAL_DEV_INO={shlex.quote(p_id)}")
+print(f"PENDING_MANUAL_SHA256={shlex.quote(p_sha)}")
+print("EXISTING_PENDING_MATCH=1")
+PY_PRECHECK_PENDING
+    )
+    eval "$EXISTING_PENDING_EXPORTS"
+fi
+
 echo "🍺 Updating Homebrew Cask for v$VERSION..."
 echo ""
 
@@ -1785,10 +1859,12 @@ if [ "${#CHANGED_FILES[@]}" -gt 0 ]; then
         base_off_mode=$(git ls-tree "$base_oid" -- "$OFFICIAL_REL" 2>/dev/null | awk '{print $1}' | head -n 1 || true)
         [ -n "$base_tap_mode" ] || base_tap_mode="100644"
         [ -n "$base_off_mode" ] || base_off_mode="100644"
-        python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$base_oid" "$TAP_HAS_ORIGIN" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$SHA256" "$COMMIT_MSG" "$EXPECTED_TAP_REPO_LOWER" "$MANIFEST_RECORD_SHA256" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" "$base_tap_mode" "$base_off_mode" "${CHANGED_FILES[@]}" <<'PY_SAVE_PENDING'
-import json, os, sys, tempfile
+        python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$base_oid" "$TAP_HAS_ORIGIN" "$RENDERED_TAP_SHA256" "$RENDERED_OFFICIAL_SHA256" "$SHA256" "$COMMIT_MSG" "$EXPECTED_TAP_REPO_LOWER" "$MANIFEST_RECORD_SHA256" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" "$base_tap_mode" "$base_off_mode" "$EXISTING_PENDING_MATCH" "$PENDING_MANUAL_DEV_INO" "$PENDING_MANUAL_SHA256" "${CHANGED_FILES[@]}" <<'PY_SAVE_PENDING'
+import ctypes, hashlib, json, os, sys, tempfile
 from pathlib import Path
 out_p = Path(sys.argv[1])
+existing_match = (sys.argv[14] == "1")
+exp_existing_id, exp_existing_sha = sys.argv[15], sys.argv[16]
 payload = {
     "schema_version": 2,
     "version": sys.argv[2],
@@ -1804,15 +1880,39 @@ payload = {
     "local_test_origin": (sys.argv[11] == "1"),
     "expected_tap_mode": sys.argv[12],
     "expected_official_mode": sys.argv[13],
-    "changed_files": list(sys.argv[14:]),
+    "changed_files": list(sys.argv[17:]),
 }
+payload_bytes = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+# B31-17: If a validated matching handoff already exists, verify it still matches our exact rendered
+# payload without replacing another run's record; when creating a new record, create EXCLUSIVELY!
+if os.path.lexists(out_p):
+    if not existing_match or out_p.is_symlink() or not out_p.is_file():
+        sys.exit(f"❌ Refusing to overwrite existing pending manual handoff {out_p}.")
+    cur_st = os.lstat(out_p)
+    cur_bytes = out_p.read_bytes()
+    if f"{cur_st.st_dev}:{cur_st.st_ino}" != exp_existing_id or hashlib.sha256(cur_bytes).hexdigest() != exp_existing_sha:
+        sys.exit(f"❌ Existing pending manual handoff {out_p} changed concurrently; refusing to overwrite.")
+    cur_obj = json.loads(cur_bytes.decode("utf-8"))
+    if (
+        cur_obj.get("rendered_tap_sha256") != payload["rendered_tap_sha256"]
+        or cur_obj.get("rendered_official_sha256") != payload["rendered_official_sha256"]
+        or cur_obj.get("dmg_sha256") != payload["dmg_sha256"]
+        or cur_obj.get("expected_base_oid") != payload["expected_base_oid"]
+    ):
+        sys.exit(f"❌ Existing pending manual handoff {out_p} disagrees with current rendered casks/base; refusing to overwrite.")
+    raise SystemExit(0)
+
+_libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+_libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+_libc.renameatx_np.restype = ctypes.c_int
 fd, tmp = tempfile.mkstemp(prefix=".flux-cask-pending-", suffix=".tmp", dir=str(out_p.parent))
 try:
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(payload_bytes)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(tmp, out_p)
+    if _libc.renameatx_np(-2, os.fsencode(tmp), -2, os.fsencode(str(out_p)), 0x00000004) != 0:
+        raise FileExistsError(f"Concurrent pending manual handoff appeared at {out_p}")
 except BaseException:
     try:
         os.unlink(tmp)
@@ -2051,7 +2151,8 @@ PY_COMMIT_INT
                 exit 1
             fi
             git push origin "${COMMITTED_TAP_OID}:refs/heads/master"
-            rm -f "$PENDING_MANUAL_FILE" || true
+            # B31-17: Do NOT remove $PENDING_MANUAL_FILE before remote readback succeeds!
+            # Verified retirement runs below only after remote blobs, modes, and advertised OID pass.
             echo "✅ Changes committed and pushed to homebrew-tap"
         else
             persist_pending_manual_handoff
@@ -2062,17 +2163,36 @@ PY_COMMIT_INT
     fi
 fi
 
-# Verify BOTH remote origin/master blobs from the SAME captured REMOTE_MASTER_NOW OID (never
-# mutable FETCH_HEAD) and reconfirm origin's advertised master OID before reporting success (B7-03, B12-19).
+# B31-29: Pin exact expected Git tree modes from the verified local pre-update baseline
+# (`TAP_PRE_UPDATE_HEAD`, falling back to 100644) and compare BOTH remote blob digests AND
+# `ls-tree` modes in ALL completion paths (interactive push AND no-change branch)!
+MODE_BASE_OID="${TAP_PRE_UPDATE_HEAD:-$(git rev-parse --verify HEAD 2>/dev/null || true)}"
+if [ -z "${EXPECTED_TAP_TREE_MODE:-}" ]; then
+    EXPECTED_TAP_TREE_MODE=$(git ls-tree "$MODE_BASE_OID" -- "$CASK_REL" 2>/dev/null | awk '{print $1}' | head -n 1 || true)
+    [ -n "$EXPECTED_TAP_TREE_MODE" ] || EXPECTED_TAP_TREE_MODE="100644"
+fi
+if [ -z "${EXPECTED_OFF_TREE_MODE:-}" ]; then
+    EXPECTED_OFF_TREE_MODE=$(git ls-tree "$MODE_BASE_OID" -- "$OFFICIAL_REL" 2>/dev/null | awk '{print $1}' | head -n 1 || true)
+    [ -n "$EXPECTED_OFF_TREE_MODE" ] || EXPECTED_OFF_TREE_MODE="100644"
+fi
+
+# Verify BOTH remote origin/master blobs AND modes from the SAME captured REMOTE_MASTER_NOW OID (never
+# mutable FETCH_HEAD) and reconfirm origin's advertised master OID before reporting success (B7-03, B12-19, B31-29).
 git fetch origin master
 REMOTE_MASTER_NOW=$(git rev-parse --verify FETCH_HEAD)
 REMOTE_TAP_SHA=$(git show "${REMOTE_MASTER_NOW}:$CASK_REL" | shasum -a 256 | awk '{print $1}')
 REMOTE_OFF_SHA=$(git show "${REMOTE_MASTER_NOW}:$OFFICIAL_REL" | shasum -a 256 | awk '{print $1}')
-if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ]; then
+REMOTE_TAP_MODE=$(git ls-tree "${REMOTE_MASTER_NOW}" -- "$CASK_REL" | awk '{print $1}')
+REMOTE_OFF_MODE=$(git ls-tree "${REMOTE_MASTER_NOW}" -- "$OFFICIAL_REL" | awk '{print $1}')
+if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$RENDERED_OFFICIAL_SHA256" ] \
+    || [ "$REMOTE_TAP_MODE" != "$EXPECTED_TAP_TREE_MODE" ] || [ "$REMOTE_OFF_MODE" != "$EXPECTED_OFF_TREE_MODE" ]; then
     LOCAL_HEAD_OID=$(git rev-parse --verify HEAD)
     LOCAL_HEAD_TAP_SHA=$(git show "${LOCAL_HEAD_OID}:$CASK_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
     LOCAL_HEAD_OFF_SHA=$(git show "${LOCAL_HEAD_OID}:$OFFICIAL_REL" 2>/dev/null | shasum -a 256 | awk '{print $1}' || true)
-    if [ "$LOCAL_HEAD_TAP_SHA" = "$RENDERED_TAP_SHA256" ] && [ "$LOCAL_HEAD_OFF_SHA" = "$RENDERED_OFFICIAL_SHA256" ]; then
+    LOCAL_HEAD_TAP_MODE=$(git ls-tree "${LOCAL_HEAD_OID}" -- "$CASK_REL" 2>/dev/null | awk '{print $1}' || true)
+    LOCAL_HEAD_OFF_MODE=$(git ls-tree "${LOCAL_HEAD_OID}" -- "$OFFICIAL_REL" 2>/dev/null | awk '{print $1}' || true)
+    if [ "$LOCAL_HEAD_TAP_SHA" = "$RENDERED_TAP_SHA256" ] && [ "$LOCAL_HEAD_OFF_SHA" = "$RENDERED_OFFICIAL_SHA256" ] \
+        && [ "$LOCAL_HEAD_TAP_MODE" = "$EXPECTED_TAP_TREE_MODE" ] && [ "$LOCAL_HEAD_OFF_MODE" = "$EXPECTED_OFF_TREE_MODE" ]; then
         if git merge-base --is-ancestor "$REMOTE_MASTER_NOW" "$LOCAL_HEAD_OID" 2>/dev/null; then
             verify_outgoing_tap_commits_allowed "$REMOTE_MASTER_NOW" "$LOCAL_HEAD_OID" 0 || exit $?
             QUOTED_TAP_DIR=$(printf '%q' "$(pwd)")
@@ -2080,13 +2200,16 @@ if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$R
             exit 3
         fi
     fi
-    echo "❌ Remote published tap cask blobs on origin/master (${REMOTE_MASTER_NOW}) diverge from rendered v$VERSION digests (remote tap=$REMOTE_TAP_SHA official=$REMOTE_OFF_SHA, expected tap=$RENDERED_TAP_SHA256 official=$RENDERED_OFFICIAL_SHA256). Inspect 'git diff ${REMOTE_MASTER_NOW} -- $CASK_REL $OFFICIAL_REL' before pushing." >&2
+    echo "❌ Remote published tap cask blobs/modes on origin/master (${REMOTE_MASTER_NOW}) diverge from rendered v$VERSION digests/modes (remote tap=$REMOTE_TAP_SHA/$REMOTE_TAP_MODE official=$REMOTE_OFF_SHA/$REMOTE_OFF_MODE, expected tap=$RENDERED_TAP_SHA256/$EXPECTED_TAP_TREE_MODE official=$RENDERED_OFFICIAL_SHA256/$EXPECTED_OFF_TREE_MODE). Inspect 'git diff ${REMOTE_MASTER_NOW} -- $CASK_REL $OFFICIAL_REL' before pushing." >&2
     exit 4
 fi
 ADVERTISED_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
 if [ -z "$ADVERTISED_MASTER_OID" ] || [ "$ADVERTISED_MASTER_OID" != "$REMOTE_MASTER_NOW" ]; then
     echo "❌ Remote origin/master advertised OID (${ADVERTISED_MASTER_OID:-<empty>}) moved away from verified commit (${REMOTE_MASTER_NOW}); refusing completion." >&2
     exit 4
+fi
+if [ "$EXISTING_PENDING_MATCH" -eq 1 ]; then
+    remove_pending_manual_if_unchanged
 fi
 echo "✅ Both cask files match the published tap."
 

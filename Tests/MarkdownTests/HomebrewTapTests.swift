@@ -78,10 +78,13 @@ final class HomebrewTapTests: XCTestCase {
             timeout: 60.0
         )
         if dmgRes.unresolvedOwnership { preserveTempRoot = true }
-        XCTAssertFalse(dmgRes.unresolvedOwnership, "DMG creation left unresolved child group")
-        XCTAssertFalse(dmgRes.killedSurvivingDescendants, "DMG creation left surviving descendants")
-        XCTAssertFalse(dmgRes.timedOut, "Timed out creating disposable test DMG")
-        XCTAssertEqual(dmgRes.terminationStatus, 0, "Failed to create disposable test DMG: \(dmgRes.stderrString)")
+        guard !dmgRes.unresolvedOwnership, !dmgRes.killedSurvivingDescendants, !dmgRes.timedOut, dmgRes.terminationStatus == 0 else {
+            throw NSError(
+                domain: "HomebrewTapTests",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to create disposable test DMG (rc=\(dmgRes.terminationStatus), timedOut=\(dmgRes.timedOut), unresolved=\(dmgRes.unresolvedOwnership)): \(dmgRes.stderrString)"]
+            )
+        }
         let officialSeed = """
         cask "flux-markdown" do
           version "1.0.0"
@@ -107,14 +110,16 @@ final class HomebrewTapTests: XCTestCase {
             encoding: .utf8
         )
 
-        // B10-02 & B19-28: Use ONE sanitized environment for ALL git and bash child processes
-        // (stripping GIT_* variables AND operator release/DMG overrides like FLUX_DMG_PATH /
-        // FLUX_EXPECTED_DMG_SHA256 / HOMEBREW_TAP_* / RELEASE_TARGET_REPO) so neither the live
-        // Git index nor inherited operator release inputs can contaminate fixture execution!
+        // B10-02, B19-28 & B31-42: Use ONE sanitized environment for ALL git and bash child processes
+        // (stripping GIT_* variables AND operator release/DMG/installer overrides including
+        // FLUX_EXPECTED_INSTALLER_SHA256) so neither the live Git index nor inherited operator
+        // release inputs can contaminate fixture execution!
         let strippedReleaseOverrides: Set<String> = [
             "GH_REPO",
             "FLUX_DMG_PATH",
             "FLUX_EXPECTED_DMG_SHA256",
+            "FLUX_EXPECTED_INSTALLER_SHA256",
+            "FLUX_RELEASE_MANIFEST",
             "HOMEBREW_TAP_DIR",
             "HOMEBREW_TAP_REPO",
             "FLUX_ALLOW_LOCAL_TAP_ORIGIN",
@@ -135,6 +140,9 @@ final class HomebrewTapTests: XCTestCase {
             return env
         }
 
+        // B31-15: Throw immediately on unsuccessful, timed-out, or incompletely reaped Git setup
+        // commands so XCTest's continue-after-failure behavior can NEVER issue follow-up writes
+        // into an enclosing repository!
         @discardableResult
         func runGit(_ args: [String], in dir: URL) throws -> String {
             let res = try runBoundedSubprocess(
@@ -145,52 +153,47 @@ final class HomebrewTapTests: XCTestCase {
                 timeout: 30.0
             )
             if res.unresolvedOwnership { preserveTempRoot = true }
-            XCTAssertFalse(res.unresolvedOwnership, "git \(args.joined(separator: " ")) left unresolved child group")
-            XCTAssertFalse(res.killedSurvivingDescendants, "git \(args.joined(separator: " ")) left surviving descendants")
-            XCTAssertFalse(res.timedOut, "git \(args.joined(separator: " ")) timed out")
-            XCTAssertEqual(
-                res.terminationStatus,
-                0,
-                "git \(args.joined(separator: " ")) failed: \(res.stderrString)"
-            )
+            guard !res.unresolvedOwnership, !res.killedSurvivingDescendants, !res.timedOut, res.terminationStatus == 0 else {
+                throw NSError(
+                    domain: "HomebrewTapTests",
+                    code: 2,
+                    userInfo: [
+                        NSLocalizedDescriptionKey: "git \(args.joined(separator: " ")) failed (rc=\(res.terminationStatus), timedOut=\(res.timedOut), killedDescendants=\(res.killedSurvivingDescendants), unresolved=\(res.unresolvedOwnership)): \(res.stderrString)",
+                    ]
+                )
+            }
             return res.stdoutString.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         let originBare = tempRoot.appendingPathComponent("origin.git", isDirectory: true)
         try FileManager.default.createDirectory(at: originBare, withIntermediateDirectories: true)
-        try runGit(["init", "--bare", "-b", "master"], in: originBare)
-        try runGit(["init", "-b", "master"], in: tap)
-        // Verify resolved git directory belongs strictly inside the temporary tap before any write (B10-02).
-        let resolvedGitDir = URL(fileURLWithPath: try runGit(["rev-parse", "--absolute-git-dir"], in: tap))
-            .resolvingSymlinksInPath().path
-        let canonicalTap = tap.resolvingSymlinksInPath().path
-        XCTAssertTrue(
-            resolvedGitDir == canonicalTap + "/.git" || resolvedGitDir.hasPrefix(canonicalTap + "/"),
-            "Resolved git dir \(resolvedGitDir) must stay inside temporary tap \(canonicalTap)"
-        )
-        try runGit(["config", "user.email", "test@example.com"], in: tap)
-        try runGit(["config", "user.name", "Test"], in: tap)
-        try runGit(["remote", "add", "origin", originBare.path], in: tap)
-        try runGit(["add", "."], in: tap)
-        try runGit(["commit", "-m", "init"], in: tap)
-        try runGit(["push", "-u", "origin", "master"], in: tap)
+        try Self.initializeIsolatedTapRepository(tap: tap, originBare: originBare, runGit: runGit)
 
-        // B17-29: Record exact initial local HEAD, bare remote master ref, and DMG sha256 BEFORE running the script.
+        // B17-29 & B31-42: Record exact initial local HEAD, bare remote master ref, DMG sha256,
+        // and fixture installer sha256 BEFORE running the script.
         let initialHead = try runGit(["rev-parse", "HEAD"], in: tap)
         let initialRemoteRef = try runGit(["rev-parse", "refs/heads/master"], in: originBare)
-        let shaRes = try runBoundedSubprocess(
-            executable: "/usr/bin/shasum",
-            arguments: ["-a", "256", repo.appendingPathComponent("build/artifacts/FluxMarkdown.dmg").path],
-            timeout: 30.0
-        )
-        if shaRes.unresolvedOwnership { preserveTempRoot = true }
-        XCTAssertFalse(shaRes.unresolvedOwnership)
-        XCTAssertFalse(shaRes.killedSurvivingDescendants)
-        XCTAssertFalse(shaRes.timedOut)
-        XCTAssertEqual(shaRes.terminationStatus, 0)
-        let expectedSHA256 = try XCTUnwrap(shaRes.stdoutString.split(separator: " ").first.map(String.init))
-        XCTAssertEqual(expectedSHA256.count, 64)
-
+        func computeFileSHA256(_ filePath: String) throws -> String {
+            let res = try runBoundedSubprocess(
+                executable: "/usr/bin/shasum",
+                arguments: ["-a", "256", filePath],
+                timeout: 30.0
+            )
+            if res.unresolvedOwnership { preserveTempRoot = true }
+            guard !res.unresolvedOwnership, !res.killedSurvivingDescendants, !res.timedOut, res.terminationStatus == 0 else {
+                throw NSError(
+                    domain: "HomebrewTapTests",
+                    code: 3,
+                    userInfo: [NSLocalizedDescriptionKey: "shasum failed for \(filePath) (rc=\(res.terminationStatus)): \(res.stderrString)"]
+                )
+            }
+            let digest = try XCTUnwrap(res.stdoutString.split(separator: " ").first.map(String.init))
+            XCTAssertEqual(digest.count, 64)
+            return digest
+        }
         let fixtureDMGPath = repo.appendingPathComponent("build/artifacts/FluxMarkdown.dmg").path
+        let expectedSHA256 = try computeFileSHA256(fixtureDMGPath)
+        let expectedInstallerSHA256 = try computeFileSHA256(installerURL.path)
+
         let procRes = try runBoundedSubprocess(
             executable: "/bin/bash",
             arguments: [repo.appendingPathComponent("scripts/update-homebrew-cask.sh").path, "1.2.3"],
@@ -200,6 +203,7 @@ final class HomebrewTapTests: XCTestCase {
                 "FLUX_ALLOW_LOCAL_TAP_ORIGIN": "1",
                 "FLUX_DMG_PATH": fixtureDMGPath,
                 "FLUX_EXPECTED_DMG_SHA256": expectedSHA256,
+                "FLUX_EXPECTED_INSTALLER_SHA256": expectedInstallerSHA256,
                 "CI": "true",
             ]),
             timeout: 45.0
@@ -231,14 +235,92 @@ final class HomebrewTapTests: XCTestCase {
         XCTAssertTrue(tapContent.contains("sha256 \"\(expectedSHA256)\""), "Tap cask must contain exact DMG sha256")
     }
 
+    /// B31-15: Initialize isolated bare origin + tap repository and strictly guard BOTH canonical
+    /// top-level AND exact `.git` directory before issuing ANY Git write (`config`/`remote`/`add`/`commit`/`push`).
+    private static func initializeIsolatedTapRepository(
+        tap: URL,
+        originBare: URL,
+        runGit: ([String], URL) throws -> String
+    ) throws {
+        _ = try runGit(["init", "--bare", "-b", "master"], originBare)
+        _ = try runGit(["init", "-b", "master"], tap)
+        let canonicalTap = tap.resolvingSymlinksInPath().path
+        let resolvedTopLevel = URL(fileURLWithPath: try runGit(["rev-parse", "--show-toplevel"], tap))
+            .resolvingSymlinksInPath().path
+        let resolvedGitDir = URL(fileURLWithPath: try runGit(["rev-parse", "--absolute-git-dir"], tap))
+            .resolvingSymlinksInPath().path
+        guard resolvedTopLevel == canonicalTap, resolvedGitDir == canonicalTap + "/.git" else {
+            throw NSError(
+                domain: "HomebrewTapTests",
+                code: 4,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Refusing Git writes outside isolated tap \(canonicalTap): topLevel=\(resolvedTopLevel), gitDir=\(resolvedGitDir)",
+                ]
+            )
+        }
+        _ = try runGit(["config", "user.email", "test@example.com"], tap)
+        _ = try runGit(["config", "user.name", "Test"], tap)
+        _ = try runGit(["remote", "add", "origin", originBare.path], tap)
+        _ = try runGit(["add", "."], tap)
+        _ = try runGit(["commit", "-m", "init"], tap)
+        _ = try runGit(["push", "-u", "origin", "master"], tap)
+    }
+
+    func testFailedTapGitInitOrContainmentGuardIssuesZeroFollowUpWrites() throws {
+        // B31-15: Verify both a failed `git init` AND a containment mismatch throw immediately
+        // before ANY Git write (`config`, `remote`, `add`, `commit`, `push`) can ever be invoked!
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-b31-15-\(UUID().uuidString)", isDirectory: true)
+        let tap = tempRoot.appendingPathComponent("tap", isDirectory: true)
+        let origin = tempRoot.appendingPathComponent("origin.git", isDirectory: true)
+        try FileManager.default.createDirectory(at: tap, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: origin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let mutatingSubcommands: Set<String> = ["config", "remote", "add", "commit", "push"]
+
+        // Case 1: `git init` for tap fails -> must throw with zero follow-up writes.
+        var initFailCalls: [[String]] = []
+        XCTAssertThrowsError(
+            try Self.initializeIsolatedTapRepository(tap: tap, originBare: origin) { args, dir in
+                initFailCalls.append(args)
+                if args.first == "init" && dir == tap {
+                    throw NSError(domain: "TestStub", code: 1, userInfo: [NSLocalizedDescriptionKey: "simulated git init failure"])
+                }
+                return ""
+            }
+        )
+        XCTAssertTrue(
+            initFailCalls.allSatisfy { !mutatingSubcommands.contains($0.first ?? "") },
+            "No Git mutations may run after failed git init: \(initFailCalls)"
+        )
+
+        // Case 2: `rev-parse` resolves to an enclosing repository outside `tap` -> must throw with zero writes.
+        var containmentFailCalls: [[String]] = []
+        XCTAssertThrowsError(
+            try Self.initializeIsolatedTapRepository(tap: tap, originBare: origin) { args, _ in
+                containmentFailCalls.append(args)
+                if args == ["rev-parse", "--show-toplevel"] { return "/tmp/enclosing-repo" }
+                if args == ["rev-parse", "--absolute-git-dir"] { return "/tmp/enclosing-repo/.git" }
+                return ""
+            }
+        )
+        XCTAssertTrue(
+            containmentFailCalls.allSatisfy { !mutatingSubcommands.contains($0.first ?? "") },
+            "No Git mutations may run after containment guard failure: \(containmentFailCalls)"
+        )
+    }
+
     func testOfficialCaskDraftIgnoresConflictingInheritedReleaseOverrides() throws {
-        // B19-28: Even if the parent process environment carries conflicting FLUX_DMG_PATH and
-        // FLUX_EXPECTED_DMG_SHA256 values, the Homebrew tap test harness must isolate and bind
-        // strictly to the fixture DMG and produce identical cask output!
+        // B19-28 & B31-42: Even if the parent process environment carries conflicting FLUX_DMG_PATH,
+        // FLUX_EXPECTED_DMG_SHA256, and FLUX_EXPECTED_INSTALLER_SHA256 values, the Homebrew tap test
+        // harness must isolate and bind strictly to the fixture DMG & installer bytes!
         let priorPath = ProcessInfo.processInfo.environment["FLUX_DMG_PATH"]
         let priorSha = ProcessInfo.processInfo.environment["FLUX_EXPECTED_DMG_SHA256"]
+        let priorInstallerSha = ProcessInfo.processInfo.environment["FLUX_EXPECTED_INSTALLER_SHA256"]
         setenv("FLUX_DMG_PATH", "/nonexistent/operator/FluxMarkdown.dmg", 1)
         setenv("FLUX_EXPECTED_DMG_SHA256", String(repeating: "0", count: 64), 1)
+        setenv("FLUX_EXPECTED_INSTALLER_SHA256", String(repeating: "0", count: 64), 1)
         defer {
             if let priorPath {
                 setenv("FLUX_DMG_PATH", priorPath, 1)
@@ -249,6 +331,11 @@ final class HomebrewTapTests: XCTestCase {
                 setenv("FLUX_EXPECTED_DMG_SHA256", priorSha, 1)
             } else {
                 unsetenv("FLUX_EXPECTED_DMG_SHA256")
+            }
+            if let priorInstallerSha {
+                setenv("FLUX_EXPECTED_INSTALLER_SHA256", priorInstallerSha, 1)
+            } else {
+                unsetenv("FLUX_EXPECTED_INSTALLER_SHA256")
             }
         }
         try testOfficialCaskDraftIsGeneratedOutsideTapCasksDirectoryInIsolatedTempTap()
@@ -481,6 +568,67 @@ final class HomebrewTapTests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(started), 3.0)
         XCTAssertTrue(leakRes.killedSurvivingDescendants, "Surviving descendant keeping pipe open must be detected and cleaned up")
         XCTAssertFalse(leakRes.unresolvedOwnership)
+    }
+
+    func testB31_21_NaturalDescendantDrainRespectsMainDeadline() throws {
+        // B31-21: When a zero-exit leader exits just before mainDeadline and a same-group
+        // descendant finishes naturally AFTER mainDeadline (inside the old 20ms grace window),
+        // evaluateBoundedSubprocessWaitDetailed MUST return timedOut=true (exit 124), NOT 0!
+        // Case A: Natural late descendant exit at t=+13ms (past 10ms deadline, inside old +20ms grace)
+        // MUST still return timedOut=true (exit 124), NOT 0!
+        var clock: UInt64 = 1_000_000_000
+        let dl: UInt64 = clock + 10_000_000 // +10ms budget
+        var polls = 0
+        var termSent = false
+        let outcomeNatural = evaluateBoundedSubprocessWaitDetailed(
+            mainDeadline: dl,
+            termGrace: 0.05,
+            killGrace: 0.05,
+            nowNanos: { clock },
+            sleepSeconds: { clock += UInt64($0 * 1_000_000_000) },
+            pollLeader: {
+                polls += 1
+                if polls == 1 {
+                    clock += 8_000_000
+                    return .exited(0)
+                }
+                return .exited(0)
+            },
+            isGroupAlive: { clock < 1_013_000_000 },
+            sendTerm: { termSent = true },
+            sendKill: {}
+        )
+        XCTAssertTrue(outcomeNatural.timedOut, "Late natural descendant drain past mainDeadline must time out")
+        XCTAssertEqual(outcomeNatural.terminationStatus, 124)
+        XCTAssertFalse(termSent)
+        XCTAssertFalse(outcomeNatural.unresolvedOwnership)
+
+        // Case B: Descendant still alive past mainDeadline MUST trigger immediate SIGTERM teardown and exit 124!
+        clock = 1_000_000_000
+        polls = 0
+        termSent = false
+        let outcomeAlive = evaluateBoundedSubprocessWaitDetailed(
+            mainDeadline: dl,
+            termGrace: 0.05,
+            killGrace: 0.05,
+            nowNanos: { clock },
+            sleepSeconds: { clock += UInt64($0 * 1_000_000_000) },
+            pollLeader: {
+                polls += 1
+                if polls == 1 {
+                    clock += 8_000_000
+                    return .exited(0)
+                }
+                return .exited(0)
+            },
+            isGroupAlive: { !termSent && clock < 1_050_000_000 },
+            sendTerm: { termSent = true },
+            sendKill: {}
+        )
+        XCTAssertTrue(outcomeAlive.timedOut)
+        XCTAssertEqual(outcomeAlive.terminationStatus, 124)
+        XCTAssertTrue(termSent, "Descendant still alive at mainDeadline must be terminated immediately")
+        XCTAssertFalse(outcomeAlive.unresolvedOwnership)
     }
 
     func testLiveAdjacentHomebrewTapLayoutWhenExplicitlyEnabled() throws {

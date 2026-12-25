@@ -582,6 +582,44 @@ def main(argv=None) -> int:
                         f'Existing {versioned_record} differs from newly built manifest; '
                         'refusing to overwrite frozen release evidence'
                     )
+            def _check_other_unpublished_latest_record() -> None:
+                """B31-18: Under the manifest lock, refuse replacing a latest-only `release-manifest.json`
+                belonging to a DIFFERENT unpublished version unless its exact bytes are already durably
+                archived at `release-manifest-v<other>.json` or independently verified complete."""
+                if not latest_record.is_file():
+                    return
+                raw_b = latest_record.read_bytes()
+                parsed_l = loads_unique_json(raw_b.decode('utf-8'), context=str(latest_record))
+                if not isinstance(parsed_l, dict):
+                    sys.exit(f'Existing {latest_record} is not a valid manifest object; refusing to overwrite')
+                other_ver = str(parsed_l.get('version') or '').strip()
+                if not other_ver or other_ver == version:
+                    return
+                other_versioned = versioned_record.parent / f'release-manifest-v{other_ver}.json'
+                if other_versioned.is_file() and not other_versioned.is_symlink():
+                    if other_versioned.read_bytes() == raw_b:
+                        return
+                cp_path = versioned_record.parent / f'publication-checkpoint-v{other_ver}.json'
+                if cp_path.is_file() and not cp_path.is_symlink():
+                    try:
+                        cp_obj = loads_unique_json(cp_path.read_text(encoding='utf-8'), context=str(cp_path))
+                    except Exception:
+                        cp_obj = None
+                    if (
+                        isinstance(cp_obj, dict)
+                        and cp_obj.get('version') == other_ver
+                        and cp_obj.get('github') == 'complete'
+                        and cp_obj.get('sparkle') == 'complete'
+                        and cp_obj.get('manifest_sha256') == hashlib.sha256(raw_b).hexdigest()
+                    ):
+                        return
+                sys.exit(
+                    f'Existing latest-only {latest_record} belongs to unpublished release v{other_ver} '
+                    f'without matching archived {other_versioned.name} or verified completion checkpoint; '
+                    'refusing to overwrite frozen release evidence'
+                )
+
+            _check_other_unpublished_latest_record()
             if latest_record.is_file():
                 latest_raw_bytes = latest_record.read_bytes()
                 existing_latest = loads_unique_json(latest_raw_bytes.decode('utf-8'), context=str(latest_record))
@@ -625,8 +663,9 @@ def main(argv=None) -> int:
                         os.unlink(tmp_name)
                     except OSError:
                         pass
-            # B24-13 & B27-14: Copy the EXACT frozen versioned manifest bytes (preserving CRLF or
-            # compact encoding byte-for-byte!) to the latest alias so raw SHA-256 digests never diverge!
+            # B24-13, B27-14 & B31-18: Re-check latest alias immediately before replacement under lock
+            # so a backup restore between preflight and write never loses another unpublished version!
+            _check_other_unpublished_latest_record()
             assert frozen_versioned_bytes is not None
             latest_record.parent.mkdir(parents=True, exist_ok=True)
             lfd, ltmp = tempfile.mkstemp(prefix=f'.{latest_record.name}.', suffix='.tmp', dir=str(latest_record.parent))

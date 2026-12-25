@@ -156,10 +156,22 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
             except OSError:
                 pass
         else:
-            # B25-22: Non-Darwin or non-RENAME_SWAP volume fallback: move the live occupant to a
-            # private recovery name, verify its exact bytes match expected_prior_bytes, and place
-            # our staged file exclusively (os.link) so NO concurrent atomic or in-place save can
-            # ever be overwritten or lost!
+            # B25-22 & B31-30: Non-Darwin or non-RENAME_SWAP volume fallback: FIRST preflight
+            # same-directory hard-link support BEFORE moving the live `appcast.xml` so a filesystem
+            # that rejects `os.link` never leaves `appcast.xml` absent!
+            probe_link = path.parent / f'.{path.name}.linkprobe.{os.getpid()}.{time.time_ns()}'
+            try:
+                os.link(tmp_name, str(probe_link))
+            except OSError as probe_err:
+                raise OSError(
+                    f'Fallback appcast placement cannot preserve concurrent edits safely without hard-link support '
+                    f'({probe_err}); left live {path} untouched'
+                ) from probe_err
+            else:
+                try:
+                    os.unlink(probe_link)
+                except OSError:
+                    pass
             recovery_name = str(path.parent / f'.{path.name}.displaced.{os.getpid()}.{time.time_ns()}.bak')
             recovery_path = Path(recovery_name)
             moved_live = False

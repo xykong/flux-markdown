@@ -393,11 +393,19 @@ run_supervised_stage_rc() {
             $timed_out = 1;
         }
         if ($reaped && !$sig_hit && !$timed_out && ($group_alive->() || $extra_groups_alive->())) {
+            # B31-21: Cap natural descendant drain strictly at the remaining stage budget and
+            # recheck expiry after natural exit so late completions fail with 124!
             my $grace = clock_gettime(CLOCK_MONOTONIC) + 0.05;
+            $grace = $dl if $dl < $grace;
             while (($group_alive->() || $extra_groups_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $grace) {
-                sleep(0.01);
+                my $rem = $grace - clock_gettime(CLOCK_MONOTONIC);
+                last if $rem <= 0;
+                sleep($rem < 0.01 ? $rem : 0.01);
             }
-            if ($group_alive->() || $extra_groups_alive->()) {
+            my $after_drain = clock_gettime(CLOCK_MONOTONIC);
+            if ($after_drain > $dl || (($group_alive->() || $extra_groups_alive->()) && $after_drain >= $dl)) {
+                $timed_out = 1;
+            } elsif ($group_alive->() || $extra_groups_alive->()) {
                 $forced_cleanup = 1;
             }
         }
