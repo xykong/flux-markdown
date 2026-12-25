@@ -17,12 +17,12 @@ The Host App will use SwiftUI's document-based app lifecycle (`DocumentGroup`) t
 
 ```mermaid
 graph TD
-    A[App (SwiftUI)] --> B[DocumentGroup]
+    A["App (SwiftUI)"] --> B[DocumentGroup]
     B --> C[MarkdownDocument]
     C --> D[MarkdownEditorView]
     D --> E[MarkdownWebView]
-    E --> F[WKWebView (AppKit)]
-    F --> G[WebRenderer (JS/TS)]
+    E --> F["WKWebView (AppKit)"]
+    F --> G["WebRenderer (JS/TS)"]
 ```
 
 ### 2.2 Core Components
