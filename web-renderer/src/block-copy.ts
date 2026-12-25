@@ -94,6 +94,11 @@ function readPreNode(node: Node, boundary: Element, inheritedVisHidden: boolean)
     if (node.tagName === 'BR') {
         return visHidden ? '' : '\n';
     }
+    // W30-09: Match selection-content disclosure visibility inside preformatted containers.
+    if (node.tagName === 'DETAILS' && !(node as HTMLDetailsElement).open) {
+        const firstSummary = node.querySelector(':scope > summary');
+        return firstSummary ? readPreNode(firstSummary, boundary, visHidden) : '';
+    }
     let text = '';
     for (const child of Array.from(node.childNodes)) {
         text += readPreNode(child, boundary, visHidden);
@@ -170,6 +175,12 @@ export function blockPlainText(element: Element): string {
             return '';
         }
         if (node.tagName === 'BR') return isCopyVisibilityHidden(node, element) ? '' : '\n';
+        // W30-09: Match selection-content disclosure visibility — for a closed `<details>`,
+        // serialize only its first direct `<summary>` child and never its hidden body.
+        if (node.tagName === 'DETAILS' && !(node as HTMLDetailsElement).open) {
+            const firstSummary = node.querySelector(':scope > summary');
+            return firstSummary ? read(firstSummary) : '';
+        }
         if (node.tagName === 'UL' || node.tagName === 'OL') return Array.from(node.children).map(read).filter(Boolean).join('\n');
         if (node.tagName === 'TABLE') {
             const visibleRows: string[] = [];

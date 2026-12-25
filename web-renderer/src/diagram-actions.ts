@@ -1,6 +1,7 @@
 import { diagramForHost, type DiagramExportUnavailableReason } from './diagram-zoom-controls';
 import { createStandaloneIncidentFeedbackControls, feedbackGeneration, validateFeedbackSourceRange, type ErrorKind } from './error-feedback';
 import { collectStandaloneForeignObjectStylesDetailed, preloadBundledWebFonts } from './html-export';
+import { parseSrcset } from './image-source';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { rendererLabels } from './renderer-strings';
 import { sanitizeDiagramFragment } from './safe-html';
@@ -343,8 +344,12 @@ export function svgHasUnembeddedLinkedImages(svg: SVGSVGElement): boolean {
         if (src && !/^data:image\//i.test(src)) return true;
         const srcset = (imgEl.getAttribute('srcset') ?? '').trim();
         if (srcset) {
-            const candidates = srcset.split(',').map(part => part.trim().split(/\s+/)[0]).filter(Boolean);
-            if (candidates.some(url => !/^data:image\//i.test(url))) return true;
+            // W30-08: Use shared `parseSrcset` so embedded `data:image/...;base64,...` candidates
+            // are never split on the comma inside the data URI header.
+            const candidates = parseSrcset(srcset);
+            if (candidates.length === 0 || candidates.some(candidate => !/^data:image\//i.test(candidate.url.trim()))) {
+                return true;
+            }
         }
     }
     return false;
@@ -388,10 +393,23 @@ export function diagramSVG(host: Element): string {
     let svg: SVGSVGElement;
     if (entry.drawing instanceof SVGSVGElement) {
         // Temporarily remove renderer-owned search highlight classes from the live SVG while
-        // sampling computed styles so search highlights never leak into exported PNG/SVG (W5-06).
+        // sampling computed styles so search highlights never leak into exported PNG/SVG (W5-06),
+        // and record owned search-highlight wrapper indices (e.g. `<span data-match-index>` inside
+        // Mermaid `<foreignObject>` XHTML labels) BEFORE stripping classes so clones unwrap cleanly (W30-15).
         const temporarilyCleared: Array<{ el: Element; removed: string[] }> = [];
+        const ownedHighlightWrapperIndices: number[] = [];
         const allOriginals = [entry.drawing, ...Array.from(entry.drawing.querySelectorAll('*'))];
-        for (const node of allOriginals) {
+        for (let idx = 0; idx < allOriginals.length; idx++) {
+            const node = allOriginals[idx];
+            if (
+                node !== entry.drawing
+                && (
+                    isRendererOwned(node, 'search-highlight')
+                    || node.matches('mark.search-highlight, mark.search-highlight-active')
+                )
+            ) {
+                ownedHighlightWrapperIndices.push(idx);
+            }
             const removed = SEARCH_HIGHLIGHT_CLASSES.filter(cls => node.classList.contains(cls));
             if (removed.length > 0) {
                 node.classList.remove(...removed);
@@ -418,6 +436,14 @@ export function diagramSVG(host: Element): string {
                     }
                 }
             });
+            // Unwrap owned Find highlight wrappers (spans/marks) in reverse document order AFTER
+            // style sampling so live DOM stays untouched and genuine label spans survive (W30-15).
+            for (let k = ownedHighlightWrapperIndices.length - 1; k >= 0; k--) {
+                const cloneNode = clones[ownedHighlightWrapperIndices[k]];
+                if (cloneNode?.parentNode) {
+                    cloneNode.replaceWith(...Array.from(cloneNode.childNodes));
+                }
+            }
             // Embed scoped KaTeX / foreignObject stylesheet layout rules and cached @font-face
             // resources so standalone Mermaid exports preserve stacked math labels (W22-19),
             // failing explicitly when any bundled font required by this SVG is not embedded (W23-03).
@@ -438,11 +464,7 @@ export function diagramSVG(host: Element): string {
                 el.classList.add(...removed);
             }
         }
-        // Unwrap any <mark class="search-highlight"> inside foreignObject clones without touching live DOM,
-        // and strip any renderer-owned feedback chrome as defense-in-depth (W19-07).
-        svg.querySelectorAll('mark.search-highlight, mark.search-highlight-active').forEach(mark => {
-            mark.replaceWith(...Array.from(mark.childNodes));
-        });
+        // Strip any renderer-owned feedback chrome as defense-in-depth (W19-07).
         svg.querySelectorAll('.error-feedback-controls').forEach(ctrl => ctrl.remove());
         svg.querySelectorAll('.error-feedback-region').forEach(region => {
             region.replaceWith(...Array.from(region.childNodes));

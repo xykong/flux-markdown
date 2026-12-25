@@ -815,25 +815,52 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
     function syncMathHint(element: Element, entry: ControlEntry): void {
         let hintText: string | null = null;
+        let moduleNoticeTitle: string | null = null;
+        const lbl = rendererLabels();
         if (entry.kind === 'math') {
             if (element.classList.contains('math-resource-unsupported')) {
-                hintText = rendererLabels().mathUnsupportedResource;
+                hintText = lbl.mathUnsupportedResource;
             } else if (element.classList.contains('math-input-limit')) {
                 hintText = element.getAttribute('data-math-limit-kind') === 'document'
-                    ? rendererLabels().mathDocumentLimit
-                    : rendererLabels().mathExpressionLimit;
+                    ? lbl.mathDocumentLimit
+                    : lbl.mathExpressionLimit;
+            }
+        } else if (entry.reason === 'moduleUnavailable') {
+            // W30-14: Explain module-load failures (Mermaid init, Vega/Vega-Lite, GraphViz) with a
+            // localized title and actionable next step alongside the Retry/Report controls while
+            // leaving the raw source element intact for inspection and clean retry removal.
+            if (entry.kind === 'mermaid') {
+                moduleNoticeTitle = lbl.mermaidModuleUnavailable;
+                hintText = lbl.diagramModuleUnavailableGuidance;
+            } else if (entry.kind === 'vega') {
+                moduleNoticeTitle = lbl.vegaModuleUnavailable;
+                hintText = lbl.diagramModuleUnavailableGuidance;
+            } else if (entry.kind === 'graphviz') {
+                moduleNoticeTitle = lbl.graphvizModuleUnavailable;
+                hintText = lbl.diagramModuleUnavailableGuidance;
             }
         }
         const existingHint = entry.controls.querySelector<HTMLElement>('.error-feedback-hint');
         if (hintText) {
-            if (existingHint) {
-                existingHint.textContent = hintText;
-            } else {
-                const hintEl = document.createElement('span');
+            const hintEl = existingHint ?? document.createElement('span');
+            if (!existingHint) {
                 hintEl.className = 'error-feedback-hint';
                 hintEl.setAttribute('role', 'note');
-                hintEl.textContent = hintText;
                 entry.controls.insertBefore(hintEl, entry.controls.firstChild);
+            }
+            if (moduleNoticeTitle) {
+                hintEl.classList.add('error-feedback-module-notice');
+                hintEl.textContent = '';
+                const titleEl = document.createElement('strong');
+                titleEl.className = 'error-feedback-module-title';
+                titleEl.textContent = moduleNoticeTitle;
+                const guidanceEl = document.createElement('span');
+                guidanceEl.className = 'error-feedback-module-guidance';
+                guidanceEl.textContent = hintText;
+                hintEl.append(titleEl, ' ', guidanceEl);
+            } else {
+                hintEl.classList.remove('error-feedback-module-notice');
+                hintEl.textContent = hintText;
             }
         } else if (existingHint) {
             existingHint.remove();

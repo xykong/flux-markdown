@@ -4,6 +4,7 @@ import { readingRect } from './reading-geometry';
 import { clampRangeToRoot } from './selection-content';
 import { isRendererOwned } from './renderer-owned';
 import { advanceDisplayMathLineState } from './math-syntax';
+import { focusedDiagramHostForRoot } from './diagram-focus';
 
 /**
  * What a followed render keeps so the next append parses only its tail.
@@ -130,21 +131,36 @@ export function queryRoots(roots: readonly Element[], selector: string): Element
     return roots.flatMap(root => [...(root.matches(selector) ? [root] : []), ...Array.from(root.querySelectorAll(selector))]);
 }
 
+function selectionTargetsForRoot(root: HTMLElement): HTMLElement[] {
+    // W30-02: Include any diagram currently moved into Diagram Focus (`body > section#diagram-focus`)
+    // alongside `#markdown-preview` so Quick Look selection protection and Follow status dynamically
+    // cover focused diagram labels too.
+    const focused = focusedDiagramHostForRoot(root);
+    return focused && !root.contains(focused) ? [root, focused] : [root];
+}
+
 export function documentSelection(root: HTMLElement): boolean {
     const selection = window.getSelection();
     if (!selection || !selection.rangeCount || selection.isCollapsed) return false;
     const isControl = (node: Node | null): boolean => {
         const element = node instanceof Element ? node : node?.parentElement;
-        return !!element?.closest('button,input,textarea,select,[contenteditable="true"],.selection-copy-tools,.block-copy-tools,.error-feedback-controls,.diagram-tools,.mermaid-tools');
+        return !!element?.closest('button,input,textarea,select,[contenteditable="true"],.selection-copy-tools,.block-copy-tools,.error-feedback-controls,.diagram-tools,.mermaid-tools,.focus-toolbar');
     };
     if (isControl(selection.anchorNode) || isControl(selection.focusNode)) return false;
-    const clamped = clampRangeToRoot(root, selection.getRangeAt(0));
-    if (!clamped) return false;
-    return clamped.toString().length > 0 || !!clamped.cloneContents().querySelector('img, svg, hr');
+    const range = selection.getRangeAt(0);
+    for (const target of selectionTargetsForRoot(root)) {
+        const clamped = clampRangeToRoot(target, range);
+        if (clamped && (clamped.toString().length > 0 || !!clamped.cloneContents().querySelector('img, svg, hr'))) {
+            return true;
+        }
+    }
+    return false;
 }
 export function copyPending(root: HTMLElement): boolean {
-    for (const el of Array.from(root.querySelectorAll('[data-copy-state="pending"]'))) {
-        if (isRendererOwned(el, 'ui-control')) return true;
+    for (const target of selectionTargetsForRoot(root)) {
+        for (const el of Array.from(target.querySelectorAll('[data-copy-state="pending"]'))) {
+            if (isRendererOwned(el, 'ui-control')) return true;
+        }
     }
     return false;
 }

@@ -20,11 +20,13 @@ import './src/index.ts';
 const input=document.getElementById('input'),status=document.getElementById('status'),controls=document.getElementById('validation-controls');
 let exportGeneration=0;
 let actionSeq=0;
+// W30-16: Keep direct references to harness-owned export preview elements instead of looking up
+// document-wide IDs that can collide with rendered headings like `# Export Preview`.
+let exportPreviewFrame=null;
+let exportCloseBtn=null;
 function removeExportPreviewDOM(){
-const preview=document.getElementById('export-preview');
-if(preview)preview.remove();
-const closeBtn=document.getElementById('close-export-preview');
-if(closeBtn)closeBtn.remove();
+if(exportPreviewFrame){exportPreviewFrame.remove();exportPreviewFrame=null;}
+if(exportCloseBtn){exportCloseBtn.remove();exportCloseBtn=null;}
 }
 function closeExportPreview(){
 ++exportGeneration;
@@ -59,11 +61,9 @@ if(prep.status!=='ready'){removeExportPreviewDOM();status.textContent='Export bl
 const pkg=await window.exportHTMLPackage();
 if(myActionSeq!==actionSeq||myExportGen!==exportGeneration||window.lastRenderStatus().generation!==startRenderGen)return;
 if(pkg.status!=='ok'){removeExportPreviewDOM();status.textContent='Export failed ('+(pkg.error||'unknown')+')';controls.open=true;return;}
-let preview=document.getElementById('export-preview');
-if(!preview){preview=document.createElement('iframe');preview.id='export-preview';preview.title='Exported document';preview.style.cssText='position:fixed;inset:30px 0 0;width:100%;height:calc(100vh - 30px);border:0;background:white;z-index:9000';document.body.appendChild(preview);}
-let closeBtn=document.getElementById('close-export-preview');
-if(!closeBtn){closeBtn=document.createElement('button');closeBtn.id='close-export-preview';closeBtn.type='button';closeBtn.textContent='Close Preview';closeBtn.style.cssText='position:fixed;top:4px;right:8px;z-index:10001;font:12px sans-serif;padding:3px 8px';closeBtn.onclick=closeExportPreview;document.body.appendChild(closeBtn);}
-preview.srcdoc=pkg.html;
+if(!exportPreviewFrame||!exportPreviewFrame.isConnected){exportPreviewFrame=document.createElement('iframe');exportPreviewFrame.id='export-preview';exportPreviewFrame.title='Exported document';exportPreviewFrame.style.cssText='position:fixed;inset:30px 0 0;width:100%;height:calc(100vh - 30px);border:0;background:white;z-index:9000';document.body.appendChild(exportPreviewFrame);}
+if(!exportCloseBtn||!exportCloseBtn.isConnected){exportCloseBtn=document.createElement('button');exportCloseBtn.id='close-export-preview';exportCloseBtn.type='button';exportCloseBtn.textContent='Close Preview';exportCloseBtn.style.cssText='position:fixed;top:4px;right:8px;z-index:10001;font:12px sans-serif;padding:3px 8px';exportCloseBtn.onclick=closeExportPreview;document.body.appendChild(exportCloseBtn);}
+exportPreviewFrame.srcdoc=pkg.html;
 status.textContent=pkg.slots.length>0?'Exported preview ('+pkg.slots.length+' local asset slots require native assembly)':'Exported';
 }catch(err){
 if(myActionSeq!==actionSeq||myExportGen!==exportGeneration)return;

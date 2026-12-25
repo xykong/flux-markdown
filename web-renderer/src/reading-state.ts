@@ -33,6 +33,7 @@ let readingNavigationRevision = 0;
 let renderStartNavigationRev = 0;
 let saveTimer: ReturnType<typeof setTimeout> | undefined;
 let nativeHistory=false;
+let localHistoryFallback=false;
 let cachedNativeNavigation: { back: boolean; forward: boolean } | null = null;
 let readingEpoch = 0;
 let resyncFrameId: number | null = null;
@@ -82,8 +83,19 @@ function fingerprint(element: HTMLElement): string {
     let text='';
     let lastBlockHost: Element | null = null;
     // Exclude renderer-owned diff removal markers (`.diff-char-removed` / `.diff-gutter-badge`) so a
-    // modified source row hashes identically before and after diff marks clear (W25-12).
-    const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT,{acceptNode:node=>{
+    // modified source row hashes identically before and after diff marks clear (W25-12), and include
+    // semantic `<img alt="...">` text in DOM order so distinct image-only headings hash uniquely (W30-12).
+    const walker=document.createTreeWalker(element,NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT,{acceptNode:node=>{
+        if (node.nodeType === Node.ELEMENT_NODE) {
+            const el = node as Element;
+            if (el.matches('style,script,.diagram-tools,.block-copy-tools,.error-feedback-controls') || hasOwnedDiffMarkerAncestor(el, element)) {
+                return NodeFilter.FILTER_REJECT;
+            }
+            if (el.tagName === 'IMG' && (el.getAttribute('alt') || '').trim().length > 0 && el.getAttribute('aria-hidden') !== 'true') {
+                return NodeFilter.FILTER_ACCEPT;
+            }
+            return NodeFilter.FILTER_SKIP;
+        }
         const parent = node.parentElement;
         if (!parent) return NodeFilter.FILTER_ACCEPT;
         if (parent.closest('style,script,.diagram-tools,.block-copy-tools,.error-feedback-controls')) return NodeFilter.FILTER_REJECT;
@@ -92,13 +104,14 @@ function fingerprint(element: HTMLElement): string {
     }});
     let node:Node | null;
     while(text.length<4096 && (node=walker.nextNode())){
-        const chunk = node.textContent || '';
+        const isImg = node.nodeType === Node.ELEMENT_NODE;
+        const chunk = isImg ? ((node as Element).getAttribute('alt') || '').trim() : (node.textContent || '');
         if (!chunk) continue;
         // Avoid inserting synthetic spaces at renderer-created inline boundaries (e.g. Find
         // highlighting splitting `alphabet` into `al` + `pha` + `bet`), separating only distinct
-        // block descendants when needed (W9-14).
-        const host = node.parentElement?.closest(FINGERPRINT_BLOCK_SELECTOR) ?? element;
-        if (text && lastBlockHost && host !== lastBlockHost && !/\s$/.test(text) && !/^\s/.test(chunk)) {
+        // block descendants or inline image alt tokens when needed (W9-14, W30-12).
+        const host = (isImg ? (node as Element) : node.parentElement)?.closest(FINGERPRINT_BLOCK_SELECTOR) ?? element;
+        if (text && ((lastBlockHost && host !== lastBlockHost) || isImg) && !/\s$/.test(text) && !/^\s/.test(chunk)) {
             text += ' ';
         }
         text += chunk;
@@ -549,6 +562,7 @@ export function beginReadingRender(
     }
     if (!sameLocalDoc) {
         history = []; cursor = -1;
+        localHistoryFallback = false;
         if (nextId && !options?.preserveScroll) {
             window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
         }
@@ -574,6 +588,7 @@ export function resetReadingHistory(): void {
     committedLocalDocumentIdentity = '';
     history = [];
     cursor = -1;
+    localHistoryFallback = false;
     renderAnchor = undefined;
     renderStartZoomRev = getReadingZoomRevision();
     renderStartHadQueuedZoom = false;
@@ -688,7 +703,13 @@ function same(a: ReadingState, b: ReadingState): boolean {
 export function recordReadingJump(before: ReadingState, after: ReadingState): void {
     if(!isHistorySurfaceCommitted())return;
     if(same(before,after))return;
-    if(post('jump',{before,after}))return;
+    if(post('jump',{before,after})) {
+        localHistoryFallback = false;
+        return;
+    }
+    // W30-11: When a native history write fails and falls back to local history, derive Back/Forward
+    // button availability and traversal from the local cursor until the host synchronizes again.
+    localHistoryFallback = true;
     if(cursor<0){history=[before];cursor=0;}else history[cursor]=before;
     history.splice(cursor+1);history.push(after);if(history.length>100)history.shift();cursor=history.length-1;updateNavigation();
 }
@@ -744,7 +765,7 @@ export function jumpToReadingTop(beforeOverride?: ReadingState): boolean {
 export function navigateReadingHistory(direction: number): void {
     if(!isHistorySurfaceCommitted())return;
     ++readingNavigationRevision;
-    if(post('navigate',{direction,state:captureReadingState()}))return;
+    if(!localHistoryFallback && post('navigate',{direction,state:captureReadingState()}))return;
     const next=cursor+(direction<0?-1:1);
     if(next<0 || next>=history.length)return;
     history[cursor]=captureReadingState();cursor=next;restoreReadingState(history[cursor]);updateNavigation();
@@ -779,6 +800,7 @@ function resolveShellNavigation(): { nav: HTMLElement; back: HTMLButtonElement; 
 export function updateNavigation(back?: boolean, forward?: boolean): void {
     if (back !== undefined) {
         nativeHistory = true;
+        localHistoryFallback = false;
         cachedNativeNavigation = { back: Boolean(back), forward: Boolean(forward) };
     }
     const resolved = resolveShellNavigation();
@@ -786,7 +808,7 @@ export function updateNavigation(back?: boolean, forward?: boolean): void {
         if (back !== undefined) {
             resolved.back.disabled = !back;
             resolved.forward.disabled = !forward;
-        } else if (nativeHistory) {
+        } else if (nativeHistory && !localHistoryFallback) {
             // Apply the last known native availability (or disabled while pending after reset) (W22-36).
             resolved.back.disabled = !(cachedNativeNavigation?.back ?? false);
             resolved.forward.disabled = !(cachedNativeNavigation?.forward ?? false);

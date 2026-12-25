@@ -51,11 +51,17 @@ interface HtmlScopeEntry {
     tag: string;
     hardHidden: boolean;
     visibility: 'inherit' | 'hidden' | 'visible';
+    closedDetails?: boolean;
+    seenFirstSummary?: boolean;
+    revealsClosedDetails?: boolean;
 }
 
-function inspectHtmlOpenTag(rawTag: string, tagName: string): { hardHidden: boolean; visibility: 'inherit' | 'hidden' | 'visible' } {
+function inspectHtmlOpenTag(
+    rawTag: string,
+    tagName: string
+): { hardHidden: boolean; visibility: 'inherit' | 'hidden' | 'visible'; detailsOpen: boolean } {
     if (NON_PROSE_HTML_TAGS.has(tagName)) {
-        return { hardHidden: true, visibility: 'inherit' };
+        return { hardHidden: true, visibility: 'inherit', detailsOpen: false };
     }
     if (typeof document !== 'undefined') {
         const tpl = document.createElement('template');
@@ -66,10 +72,11 @@ function inspectHtmlOpenTag(rawTag: string, tagName: string): { hardHidden: bool
             const vis = (el as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
             const visibility: 'inherit' | 'hidden' | 'visible' =
                 vis === 'visible' ? 'visible' : (vis === 'hidden' || vis === 'collapse') ? 'hidden' : 'inherit';
-            return { hardHidden, visibility };
+            return { hardHidden, visibility, detailsOpen: tagName === 'details' && el.hasAttribute('open') };
         }
     }
     const hasHiddenAttr = /\bhidden(?=\s|=|\/|>)/i.test(rawTag);
+    const detailsOpen = tagName === 'details' && /\bopen(?=\s|=|\/|>)/i.test(rawTag);
     const styleMatch = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)')/i.exec(rawTag);
     const styleText = styleMatch ? (styleMatch[1] ?? styleMatch[2] ?? '') : '';
     const hasDisplayNone = /(?:^|;)\s*display\s*:\s*none\s*(?:!important)?\s*(?:;|$)/i.test(styleText);
@@ -77,28 +84,56 @@ function inspectHtmlOpenTag(rawTag: string, tagName: string): { hardHidden: bool
     const lastVis = visMatches.length ? visMatches[visMatches.length - 1][1].toLowerCase() : '';
     const visibility: 'inherit' | 'hidden' | 'visible' =
         lastVis === 'visible' ? 'visible' : (lastVis === 'hidden' || lastVis === 'collapse') ? 'hidden' : 'inherit';
-    return { hardHidden: hasHiddenAttr || hasDisplayNone, visibility };
+    return { hardHidden: hasHiddenAttr || hasDisplayNone, visibility, detailsOpen };
+}
+
+function pushHtmlScopeEntry(
+    targetStack: HtmlScopeEntry[],
+    immediateParent: HtmlScopeEntry | undefined,
+    tag: string,
+    info: { hardHidden: boolean; visibility: 'inherit' | 'hidden' | 'visible'; detailsOpen: boolean }
+): void {
+    // W30-10: Inside a closed `<details>`, only its first direct `<summary>` child is visible.
+    if (tag === 'summary' && immediateParent?.closedDetails && !immediateParent.seenFirstSummary) {
+        immediateParent.seenFirstSummary = true;
+        targetStack.push({
+            tag,
+            hardHidden: info.hardHidden,
+            visibility: info.visibility,
+            revealsClosedDetails: true,
+        });
+        return;
+    }
+    targetStack.push({
+        tag,
+        hardHidden: info.hardHidden,
+        visibility: info.visibility,
+        closedDetails: tag === 'details' && !info.detailsOpen,
+    });
 }
 
 function isScopeStackVisible(
     blockStack: readonly HtmlScopeEntry[],
     inlineStack: readonly HtmlScopeEntry[] = []
 ): boolean {
-    for (let i = 0; i < blockStack.length; i++) {
-        if (blockStack[i].hardHidden) return false;
-    }
-    for (let i = 0; i < inlineStack.length; i++) {
-        if (inlineStack[i].hardHidden) return false;
+    const combinedLen = blockStack.length + inlineStack.length;
+    const at = (idx: number): HtmlScopeEntry =>
+        idx < blockStack.length ? blockStack[idx] : inlineStack[idx - blockStack.length];
+    for (let i = 0; i < combinedLen; i++) {
+        const entry = at(i);
+        if (entry.hardHidden) return false;
+        if (entry.closedDetails) {
+            if (i + 1 >= combinedLen || !at(i + 1).revealsClosedDetails) {
+                return false;
+            }
+        }
     }
     // Mirror DOM `isAuthorVisibilityHidden`: nearer explicit `visibility: visible` overrides
     // ancestor `visibility: hidden`/`collapse`, while `display: none`/`hidden` cannot be overridden (W23-17).
-    for (let i = inlineStack.length - 1; i >= 0; i--) {
-        if (inlineStack[i].visibility === 'visible') return true;
-        if (inlineStack[i].visibility === 'hidden') return false;
-    }
-    for (let i = blockStack.length - 1; i >= 0; i--) {
-        if (blockStack[i].visibility === 'visible') return true;
-        if (blockStack[i].visibility === 'hidden') return false;
+    for (let i = combinedLen - 1; i >= 0; i--) {
+        const entry = at(i);
+        if (entry.visibility === 'visible') return true;
+        if (entry.visibility === 'hidden') return false;
     }
     return true;
 }
@@ -239,7 +274,7 @@ function processHtmlBlockWithScope(html: string, blockStack: HtmlScopeEntry[], p
                         }
                     }
                 } else {
-                    blockStack.push({ tag, hardHidden: info.hardHidden, visibility: info.visibility });
+                    pushHtmlScopeEntry(blockStack, blockStack[blockStack.length - 1], tag, info);
                 }
                 pos = tagEnd + 1;
                 textStart = pos;
@@ -300,7 +335,10 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
                                 }
                             }
                         } else {
-                            inlineStack.push({ tag, hardHidden: info.hardHidden, visibility: info.visibility });
+                            const parentEntry = inlineStack.length > 0
+                                ? inlineStack[inlineStack.length - 1]
+                                : blockStack[blockStack.length - 1];
+                            pushHtmlScopeEntry(inlineStack, parentEntry, tag, info);
                         }
                     } else if (closeMatch) {
                         const tag = closeMatch[1].toLowerCase();
@@ -390,6 +428,17 @@ export function extractVisibleProseFromElement(root: Element): string {
         }
         return false;
     };
+    const isInsideClosedDetailsBody = (node: Node): boolean => {
+        let cur: Element | null = node.parentElement;
+        while (cur && cur !== root) {
+            if (cur.tagName === 'DETAILS' && !(cur as HTMLDetailsElement).open) {
+                const firstSummary = cur.querySelector(':scope > summary');
+                if (!firstSummary || !firstSummary.contains(node)) return true;
+            }
+            cur = cur.parentElement;
+        }
+        return false;
+    };
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
     let node: Node | null;
     while ((node = walker.nextNode())) {
@@ -401,7 +450,8 @@ export function extractVisibleProseFromElement(root: Element): string {
                 !isAuthorDisplayOrAttrHidden(el) &&
                 !isAuthorVisibilityHidden(el, root) &&
                 !isRendererOwned(el, 'ui-control') &&
-                !isExcludedAncestor(el.parentElement)
+                !isExcludedAncestor(el.parentElement) &&
+                !isInsideClosedDetailsBody(el)
             ) {
                 const alt = el.getAttribute('alt');
                 if (alt) parts.push(alt);
@@ -409,7 +459,7 @@ export function extractVisibleProseFromElement(root: Element): string {
             continue;
         }
         const parent = node.parentElement;
-        if (!parent || isExcludedAncestor(parent) || isAuthorVisibilityHidden(parent, root)) continue;
+        if (!parent || isExcludedAncestor(parent) || isAuthorVisibilityHidden(parent, root) || isInsideClosedDetailsBody(node)) continue;
         if (node.nodeValue) parts.push(node.nodeValue);
     }
     return parts.join(' ');

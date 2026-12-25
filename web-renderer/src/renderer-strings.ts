@@ -12,6 +12,10 @@ export type RendererLabels = {
     typstRenderError: string;
     typstErrorGuidance: string;
     typstModuleUnavailable: string;
+    mermaidModuleUnavailable: string;
+    vegaModuleUnavailable: string;
+    graphvizModuleUnavailable: string;
+    diagramModuleUnavailableGuidance: string;
     diagramThemeRefreshError: string;
     mermaidSyntaxError: string;
     mermaidErrorGuidance: string;
@@ -55,6 +59,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstRenderError: '⚠️ Typst Render Error',
         typstErrorGuidance: 'This Typst math block could not be rendered. Check the Typst syntax in the source or open Technical Details.',
         typstModuleUnavailable: '⚠️ Typst renderer unavailable',
+        mermaidModuleUnavailable: '⚠️ Mermaid renderer unavailable',
+        vegaModuleUnavailable: '⚠️ Vega renderer unavailable',
+        graphvizModuleUnavailable: '⚠️ GraphViz renderer unavailable',
+        diagramModuleUnavailableGuidance: 'Could not initialize the diagram renderer. Try again or reload the preview; export is unavailable until this diagram renders.',
         diagramThemeRefreshError: '⚠️ Diagram could not refresh for the current theme',
         mermaidSyntaxError: '⚠️ Mermaid Syntax Error',
         mermaidErrorGuidance: 'This Mermaid diagram could not be rendered. Check the diagram syntax in the source or open Technical Details.',
@@ -94,6 +102,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstRenderError: '⚠️ Typst 渲染错误',
         typstErrorGuidance: '无法渲染此 Typst 数学公式块。请检查源码中的 Typst 语法，或展开“技术详情”查看具体原因。',
         typstModuleUnavailable: '⚠️ Typst 渲染模块不可用',
+        mermaidModuleUnavailable: '⚠️ Mermaid 渲染模块不可用',
+        vegaModuleUnavailable: '⚠️ Vega 渲染模块不可用',
+        graphvizModuleUnavailable: '⚠️ GraphViz 渲染模块不可用',
+        diagramModuleUnavailableGuidance: '无法初始化图表渲染模块。请重试或重新加载预览；在该图表成功渲染前暂无法导出。',
         diagramThemeRefreshError: '⚠️ 图表未能随当前主题刷新',
         mermaidSyntaxError: '⚠️ Mermaid 语法错误',
         mermaidErrorGuidance: '无法渲染此 Mermaid 图表。请检查源码中的图表语法，或展开“技术详情”查看具体原因。',
@@ -133,6 +145,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstRenderError: '⚠️ Typst-Renderfehler',
         typstErrorGuidance: 'Dieser Typst-Formelblock konnte nicht gerendert werden. Prüfe die Typst-Syntax in der Quelle oder öffne „Technische Details“.',
         typstModuleUnavailable: '⚠️ Typst-Renderer nicht verfügbar',
+        mermaidModuleUnavailable: '⚠️ Mermaid-Renderer nicht verfügbar',
+        vegaModuleUnavailable: '⚠️ Vega-Renderer nicht verfügbar',
+        graphvizModuleUnavailable: '⚠️ GraphViz-Renderer nicht verfügbar',
+        diagramModuleUnavailableGuidance: 'Der Diagramm-Renderer konnte nicht initialisiert werden. Versuche es erneut oder lade die Vorschau neu; der Export ist erst nach dem Rendern verfügbar.',
         diagramThemeRefreshError: '⚠️ Diagramm konnte für das aktuelle Design nicht aktualisiert werden',
         mermaidSyntaxError: '⚠️ Mermaid-Syntaxfehler',
         mermaidErrorGuidance: 'Dieses Mermaid-Diagramm konnte nicht gerendert werden. Prüfe die Diagrammsyntax in der Quelle oder öffne „Technische Details“.',
@@ -172,6 +188,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstRenderError: '⚠️ Erreur de rendu Typst',
         typstErrorGuidance: 'Impossible d’afficher ce bloc mathématique Typst. Vérifiez la syntaxe Typst dans la source ou ouvrez « Détails techniques ».',
         typstModuleUnavailable: '⚠️ Module de rendu Typst indisponible',
+        mermaidModuleUnavailable: '⚠️ Module de rendu Mermaid indisponible',
+        vegaModuleUnavailable: '⚠️ Module de rendu Vega indisponible',
+        graphvizModuleUnavailable: '⚠️ Module de rendu GraphViz indisponible',
+        diagramModuleUnavailableGuidance: 'Impossible d’initialiser le moteur de rendu du diagramme. Réessayez ou rechargez l’aperçu ; l’exportation est indisponible tant que ce diagramme n’est pas affiché.',
         diagramThemeRefreshError: '⚠️ Le diagramme n’a pas pu être actualisé pour le thème actuel',
         mermaidSyntaxError: '⚠️ Erreur de syntaxe Mermaid',
         mermaidErrorGuidance: 'Impossible d’afficher ce diagramme Mermaid. Vérifiez sa syntaxe dans la source ou ouvrez « Détails techniques ».',
@@ -211,6 +231,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstRenderError: '⚠️ Error de renderizado de Typst',
         typstErrorGuidance: 'No se pudo renderizar este bloque matemático de Typst. Revisa la sintaxis de Typst en el origen o abre «Detalles técnicos».',
         typstModuleUnavailable: '⚠️ Renderizador de Typst no disponible',
+        mermaidModuleUnavailable: '⚠️ Renderizador de Mermaid no disponible',
+        vegaModuleUnavailable: '⚠️ Renderizador de Vega no disponible',
+        graphvizModuleUnavailable: '⚠️ Renderizador de GraphViz no disponible',
+        diagramModuleUnavailableGuidance: 'No se pudo inicializar el renderizador del diagrama. Inténtalo de nuevo o recarga la vista previa; la exportación no estará disponible hasta que este diagrama se renderice.',
         diagramThemeRefreshError: '⚠️ El diagrama no pudo actualizarse para el tema actual',
         mermaidSyntaxError: '⚠️ Error de sintaxis de Mermaid',
         mermaidErrorGuidance: 'No se pudo renderizar este diagrama de Mermaid. Revisa la sintaxis en el origen o abre «Detalles técnicos».',
@@ -250,6 +274,10 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         typstRenderError: '⚠️ خطأ في عرض Typst',
         typstErrorGuidance: 'تعذر عرض كتلة Typst الرياضية هذه. راجع صياغة Typst في المصدر أو افتح «التفاصيل التقنية».',
         typstModuleUnavailable: '⚠️ وحدة عرض Typst غير متاحة',
+        mermaidModuleUnavailable: '⚠️ وحدة عرض Mermaid غير متاحة',
+        vegaModuleUnavailable: '⚠️ وحدة عرض Vega غير متاحة',
+        graphvizModuleUnavailable: '⚠️ وحدة عرض GraphViz غير متاحة',
+        diagramModuleUnavailableGuidance: 'تعذر تهيئة وحدة عرض المخطط. أعد المحاولة أو أعد تحميل المعاينة؛ التصدير غير متاح حتى يكتمل عرض هذا المخطط.',
         diagramThemeRefreshError: '⚠️ تعذر تحديث المخطط للسمة الحالية',
         mermaidSyntaxError: '⚠️ خطأ في صياغة Mermaid',
         mermaidErrorGuidance: 'تعذر عرض مخطط Mermaid هذا. راجع صياغة المخطط في المصدر أو افتح «التفاصيل التقنية».',

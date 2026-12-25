@@ -73,7 +73,50 @@ export function advanceDisplayMathLineState(
     return close;
 }
 
-const PROTECTED_HTML_TAG_RE = /^<\s*(\/?)\s*(code|pre|script|style|textarea|svg|math)(?=[\s/>])[^>]*>/i;
+const PROTECTED_HTML_TAG_NAMES = new Set([
+    'code', 'pre', 'kbd', 'samp', 'var', 'script', 'style', 'textarea', 'svg', 'math',
+]);
+
+/**
+ * Quote-aware parser for a leading HTML start/end tag belonging to `PROTECTED_HTML_TAG_NAMES` (W30-07).
+ * Scans past quoted attribute values (`"..."` / `'...'`) before finding the closing `>` so a
+ * quoted delimiter like `<code title="1/>2">` is never mistaken for a self-closing tag.
+ */
+function parseLeadingProtectedHtmlTag(
+    src: string,
+    from = 0,
+    limit = src.length
+): { end: number; closing: boolean; name: string; selfClosing: boolean } | null {
+    if (from >= limit || src[from] !== '<') return null;
+    const head = /^<\s*(\/?)\s*([a-z][a-z0-9-]*)(?=[\s/>])/i.exec(src.slice(from, Math.min(limit, from + 32)));
+    if (!head) return null;
+    const closing = head[1] === '/';
+    const name = head[2].toLowerCase();
+    if (!PROTECTED_HTML_TAG_NAMES.has(name)) return null;
+    let i = from + head[0].length;
+    let quote: '"' | "'" | null = null;
+    while (i < limit) {
+        const ch = src[i];
+        if (quote) {
+            if (ch === quote) quote = null;
+        } else if (ch === '"' || ch === "'") {
+            quote = ch;
+        } else if (ch === '>') {
+            let prev = i - 1;
+            while (prev > from && (src[prev] === ' ' || src[prev] === '\t' || src[prev] === '\n' || src[prev] === '\r')) {
+                prev--;
+            }
+            return {
+                end: i + 1,
+                closing,
+                name,
+                selfClosing: !closing && src[prev] === '/',
+            };
+        }
+        i++;
+    }
+    return null;
+}
 
 /** Recognize math before Markdown escapes, leaving TeX interpretation to the engine. */
 export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSource[] {
@@ -365,14 +408,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
         while (tracker.scannedCount < tokens.length) {
             const token = tokens[tracker.scannedCount++];
             if (token.type !== 'html_inline') continue;
-            const tag = PROTECTED_HTML_TAG_RE.exec(token.content);
+            const tag = parseLeadingProtectedHtmlTag(token.content);
             if (!tag) continue;
-            const name = tag[2].toLowerCase();
-            if (tag[1]) {
-                const index = tracker.stack.lastIndexOf(name);
+            if (tag.closing) {
+                const index = tracker.stack.lastIndexOf(tag.name);
                 if (index >= 0) tracker.stack.splice(index);
-            } else if (!/\/\s*>$/.test(tag[0])) {
-                tracker.stack.push(name);
+            } else if (!tag.selfClosing) {
+                tracker.stack.push(tag.name);
             }
         }
         return tracker.stack.length > 0;
@@ -446,13 +488,13 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             return pos;
         };
 
-        // Detect complete protected HTML tags (e.g. `<code>`, `<pre>`, `</code>`) so an earlier
-        // literal currency sign never pairs with a `$` inside protected HTML code (W13-08).
-        const PROTECTED_INLINE_TAG_AT_START = /^<(\/)?(?:code|pre|kbd|samp|var|script|style|textarea|svg|math)(?=[\s/>])[^>]*>/i;
+        // Detect complete protected HTML tags (e.g. `<code>`, `<kbd>`, `<pre>`, `</code>`) using
+        // the shared quote-aware parser so an earlier currency sign never pairs with a `$` inside
+        // protected HTML code (W13-08, W30-07).
         const HTML_COMMENT_AT_START = /^<!--[\s\S]*?-->/;
         const checkHtmlBoundary = (from: number): 'abort' | number => {
+            if (parseLeadingProtectedHtmlTag(state.src, from, limit)) return 'abort';
             const slice = state.src.slice(from, limit);
-            if (PROTECTED_INLINE_TAG_AT_START.test(slice)) return 'abort';
             const comment = HTML_COMMENT_AT_START.exec(slice);
             if (comment) return from + comment[0].length;
             return from + 1;
@@ -638,11 +680,44 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 const startsWithBoundary = rest.length > 0 && /^[\s,，;；:：.。!！?？\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(rest);
                 if (startsWithBoundary) {
                     const hasMarkdownLink = /\]\([^)]*\)/.test(rest);
-                    const restWithoutLinks = rest.replace(/\[[^\]]*\]\([^)]*\)/g, ' ');
-                    // Strip balanced Markdown emphasis spans (`**...**`, `*...*`, `___...___`, `__...__`, `_..._`)
-                    // before checking for math operators so prose emphasis between a price and formula
-                    // (e.g. `价格为$5，**折扣**为$x$。`) does not look like multiplication/subscripts (W29-10).
+                    // W30-06: Strip complete inline Markdown constructs (matched backtick code spans,
+                    // links, paired `==...==` marks, paired `++...++` insertions, and balanced emphasis)
+                    // before checking for math operators so prose formatting between a price and
+                    // formula (e.g. `价格为$5，==折扣==为$x$。`, `++折扣++`, `` `rate_id` ``) does not
+                    // look like math syntax, while keeping `$5 + x$` and `$5 = y$` as math (W29-10).
+                    let restWithoutCode = '';
+                    for (let ci = 0; ci < rest.length;) {
+                        if (rest[ci] === '`') {
+                            let runEnd = ci + 1;
+                            while (runEnd < rest.length && rest[runEnd] === '`') runEnd++;
+                            const runLen = runEnd - ci;
+                            let q = runEnd;
+                            let closed = -1;
+                            while (q < rest.length) {
+                                if (rest[q] === '`') {
+                                    let cEnd = q + 1;
+                                    while (cEnd < rest.length && rest[cEnd] === '`') cEnd++;
+                                    if (cEnd - q === runLen) { closed = cEnd; break; }
+                                    q = cEnd;
+                                } else {
+                                    q++;
+                                }
+                            }
+                            if (closed >= 0) {
+                                restWithoutCode += ' ';
+                                ci = closed;
+                                continue;
+                            }
+                            restWithoutCode += rest.slice(ci, runEnd);
+                            ci = runEnd;
+                            continue;
+                        }
+                        restWithoutCode += rest[ci++];
+                    }
+                    const restWithoutLinks = restWithoutCode.replace(/\[[^\]]*\]\([^)]*\)/g, ' ');
                     const restWithoutEmphasis = restWithoutLinks
+                        .replace(/==(?=[^\s=$])([^$]*?[^\s=$])==/g, ' $1 ')
+                        .replace(/\+\+(?=[^\s+$])([^$]*?[^\s+$])\+\+/g, ' $1 ')
                         .replace(/(\*{1,3})(?=[^\s*$])([^$]*?[^\s*$])\1/g, ' $2 ')
                         .replace(/(^|[\s,，;；:：.。!！?？\-–—、([{"'“‘])(_{1,3})(?=[^\s_$])([^$]*?[^\s_$])\2(?=$|[\s,，;；:：.。!！?？\-–—、)\]}"'”’])/g, '$1 $3 ');
                     const hasMathSyntax = /[\\^_=+*]/.test(restWithoutEmphasis);
