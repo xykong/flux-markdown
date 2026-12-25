@@ -32,7 +32,7 @@ jobs:
       - name: Check Mermaid diagrams in docs
         uses: jasonworden/mermaid-lint-action@v1
         with:
-          files: 'README.md README_ES.md README_ZH.md docs/**/*.md'
+          files: 'README*.md docs/**/*.md'
 
       - name: Test workflow security and Feishu notification payloads
         run: node --test scripts/tests/feishu-notify.test.cjs scripts/tests/feishu-upstream-watch.test.cjs scripts/tests/workflow-security.test.cjs
