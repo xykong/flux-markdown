@@ -245,12 +245,14 @@ enum QuickLookShortcutProbeScanner {
                 atDepthCap: depth >= maxDepth
             )
             let info = inspectNode(nodeID, budget)
+            // Q31-16: Record any AX read error on this node BEFORE exiting on deadline expiration
+            // so `axErrorCount` accurately reflects the failed read that exhausted the budget.
+            if info.axErrorOccurred {
+                axErrorCount += 1
+            }
             if isDeadlineExceeded() {
                 truncatedByDeadline = true
                 break
-            }
-            if info.axErrorOccurred {
-                axErrorCount += 1
             }
 
             if QuickLookShortcutIdentity.viewID(from: info.identifier) != nil {

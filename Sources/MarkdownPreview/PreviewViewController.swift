@@ -672,6 +672,59 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var imageAnalysisTimeoutWorkItem: DispatchWorkItem?
     private var imageAnalysisOutcomeSettlement: ((QuickLookReloadOutcome) -> Void)?
     private var activeImageAnalysisCancelToken: ReadCancellationToken?
+    // Q31-04: Bound physical off-main image analysis workers globally and per document path so
+    // repeated timeouts against a stalled volume cannot accumulate unbounded blocked workers.
+    private final class PhysicalImageAnalysisLimiter: @unchecked Sendable {
+        static let shared = PhysicalImageAnalysisLimiter()
+        private let lock = NSLock()
+        private var activeGlobal = 0
+        private var activeByPath: [String: Int] = [:]
+        var maxGlobalOverrideForTesting: Int?
+        var maxPerPathOverrideForTesting: Int?
+
+        func tryAcquire(pathKey: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            let maxGlobal = max(1, maxGlobalOverrideForTesting ?? 4)
+            let maxPerPath = max(1, maxPerPathOverrideForTesting ?? 1)
+            let curPath = activeByPath[pathKey, default: 0]
+            guard activeGlobal < maxGlobal, curPath < maxPerPath else { return false }
+            activeGlobal += 1
+            activeByPath[pathKey] = curPath + 1
+            return true
+        }
+
+        func release(pathKey: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            activeGlobal = max(0, activeGlobal - 1)
+            let rem = activeByPath[pathKey, default: 0] - 1
+            if rem <= 0 {
+                activeByPath.removeValue(forKey: pathKey)
+            } else {
+                activeByPath[pathKey] = rem
+            }
+        }
+
+        var activeCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return activeGlobal
+        }
+    }
+    internal static var maxPhysicalImageAnalysesGlobalForTesting: Int? {
+        get { PhysicalImageAnalysisLimiter.shared.maxGlobalOverrideForTesting }
+        set { PhysicalImageAnalysisLimiter.shared.maxGlobalOverrideForTesting = newValue }
+    }
+    internal static var maxPhysicalImageAnalysesPerPathForTesting: Int? {
+        get { PhysicalImageAnalysisLimiter.shared.maxPerPathOverrideForTesting }
+        set { PhysicalImageAnalysisLimiter.shared.maxPerPathOverrideForTesting = newValue }
+    }
+    internal static var activePhysicalImageAnalysesCountForTesting: Int {
+        PhysicalImageAnalysisLimiter.shared.activeCount
+    }
+    internal var hasPendingDeferredImageIncidentForTesting: Bool { pendingDeferredImageIncident != nil }
+    internal var imageAnalysisRunnerForTesting: ((URL, String, @escaping () -> Bool) -> MarkdownImageDataCollector.AnalysisResult)?
     private var activeReadingLimitRecheckToken: UInt64?
     private var readingLimitRecheckTokenCounter: UInt64 = 0
     private var activeReadingLimitRecheckKey: (docGen: Int, url: URL)?
@@ -946,13 +999,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     activeImageResourceGeneration = stagedImgGen
                     dismissedImageFailureGeneration = nil
                     unreadableImageCause = staged.unreadableImageCause
-                    // Q29-05: Replay any image scheme failure latched on this staged generation
-                    // before DOM commit so broken images never lose their native recovery notice.
+                    // Q29-05 & Q31-07: Replay any image scheme failure latched on this staged generation
+                    // before DOM commit, or clear previous generation's image failure & queued deferred
+                    // notice ONLY now that the replacement generation has actually committed.
                     if pendingStagedFailedImageResourceGeneration == stagedImgGen {
                         pendingStagedFailedImageResourceGeneration = nil
                         failedImageResourceGeneration = stagedImgGen
                     } else {
                         pendingStagedFailedImageResourceGeneration = nil
+                        if failedImageResourceGeneration != stagedImgGen {
+                            failedImageResourceGeneration = nil
+                        }
+                        if pendingDeferredImageIncident?.imageGen != stagedImgGen {
+                            pendingDeferredImageIncident = nil
+                        }
                     }
                 }
                 let promotedPreCommitImageFailure = (staged.imageResourceGeneration != nil
@@ -1105,6 +1165,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
     }
 
+    /// Handoff and preflight notice stages that represent independent user-initiated actions
+    /// (Finder reveal/copy, opening in host app, or preflight size checks) and must NOT be cleared
+    /// by ordinary preview reads or renders until their own operation succeeds or is dismissed (Q29-11, Q31-06).
+    private static let preservedHandoffNoticeStages: Set<String> = [
+        "reveal-finder",
+        "finder-copy-path",
+        "open-document",
+        "preflight-size",
+    ]
+
     private func removeResolvedRenderNotices() {
         let resolvedKinds: Set<FailureKind> = [.fileRead, .renderer, .source]
         let clearFollowStatus = pendingFollowStatusNoticeResolution || followState.enabled
@@ -1113,15 +1183,22 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         let preserveSelectionDeferred = (suppressedDeferredRevision != nil)
         // Keep active feedback fallback overlays, unresolved `follow-status` notices,
-        // unresolved `selection-deferred` notices, and Finder reveal / copy-path notices
-        // intact across ordinary/mode-switch renders until explicitly resolved or dismissed (Q10-04, Q20-04, Q27-02, Q29-11).
+        // unresolved `selection-deferred` notices, and unresolved handoff/Finder notices
+        // intact across ordinary/mode-switch renders until explicitly resolved or dismissed (Q10-04, Q20-04, Q27-02, Q29-11, Q31-06).
         for notice in view.subviews.compactMap({ $0 as? IncidentNotice })
             where !notice.isFallbackOverlay
                 && resolvedKinds.contains(notice.failureKind)
-                && notice.incidentForTesting.stage != "reveal-finder"
-                && notice.incidentForTesting.stage != "finder-copy-path"
+                && !Self.preservedHandoffNoticeStages.contains(notice.incidentForTesting.stage ?? "")
                 && (clearFollowStatus || notice.incidentForTesting.stage != "follow-status")
                 && (!preserveSelectionDeferred || notice.incidentForTesting.stage != "selection-deferred") {
+            notice.removeFromSuperview()
+        }
+    }
+
+    private func removeOpenDocumentHandoffNotices() {
+        for notice in view.subviews.compactMap({ $0 as? IncidentNotice })
+            where !notice.isFallbackOverlay
+                && (notice.incidentForTesting.stage == "open-document" || notice.incidentForTesting.stage == "preflight-size") {
             notice.removeFromSuperview()
         }
     }
@@ -1399,6 +1476,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 }
                 switch outcome {
                 case .confirmed, .confirmedTrackingPending:
+                    self.removeOpenDocumentHandoffNotices()
                     onSuccess?()
                 case .failed, .unconfirmedTimeout:
                     let oversized = (kind == .previewLimitBeyondApp) || self.isObservedBeyondAppLimit
@@ -1613,6 +1691,98 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         launchHost()
     }
 
+    /// Bounded metadata-only size preflight for diagram Save PNG/SVG actions in Quick Look so a
+    /// paused Follow preview whose file grew past 32 MiB offers local Copy PNG instead of launching
+    /// a document the host app will reject (Q31-05).
+    private func preflightDiagramOpenForReading(
+        url: URL,
+        capturedDocGen: Int,
+        generation: String,
+        completion: @escaping (DiagramOpenPreflightOutcome) -> Void
+    ) {
+        if isObservedBeyondAppLimit {
+            completion(.oversized)
+            return
+        }
+        let pathKey = url.standardizedFileURL.path
+        let rejectSymlink = !currentURLOriginallySymlink
+        let revLookup = readingLimitRecheckForTesting
+        let timeoutSeconds = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
+        readingLimitRecheckTokenCounter &+= 1
+        let recheckToken = readingLimitRecheckTokenCounter
+        var settled = false
+        let finish: (Result<UInt64, Error>) -> Void = { [weak self] result in
+            guard !settled else { return }
+            settled = true
+            guard let self,
+                  self.documentGeneration == capturedDocGen,
+                  self.currentURL == url,
+                  self.errorRegistry.scope.uuidString == generation else {
+                completion(.failed(CocoaError(.userCancelled)))
+                return
+            }
+            if self.isObservedBeyondAppLimit {
+                completion(.oversized)
+                return
+            }
+            switch result {
+            case .success(let freshSize):
+                self.previewFileSize = max(self.previewFileSize, freshSize)
+                self.previewSizeObservationEpoch &+= 1
+                if freshSize > UInt64(BoundedFileReader.documentLimit) {
+                    self.previewFileSizeState = .unstable(lastObserved: freshSize)
+                    completion(.oversized)
+                } else {
+                    self.previewFileSizeState = .stable(freshSize)
+                    completion(.allowHost)
+                }
+            case .failure(let error):
+                completion(.failed(error))
+            }
+        }
+        if let existingProbe = activePhysicalReadingLimitProbes.first(where: {
+            $0.docGen == capturedDocGen && $0.pathKey == pathKey
+        }) {
+            existingProbe.attachWaiter(token: recheckToken, timeout: timeoutSeconds, handler: finish)
+            return
+        }
+        let maxCap = max(1, maxPhysicalReadingLimitProbesForTesting ?? defaultMaxPhysicalReadingLimitProbes)
+        readingLimitProbeCapLock.lock()
+        let admitted: Bool
+        if activePhysicalReadingLimitProbesTotal < maxCap {
+            activePhysicalReadingLimitProbesTotal += 1
+            admitted = true
+        } else {
+            admitted = false
+        }
+        readingLimitProbeCapLock.unlock()
+        guard admitted else {
+            finish(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))))
+            return
+        }
+        let probe = ActivePhysicalReadingLimitProbe(docGen: capturedDocGen, pathKey: pathKey)
+        activePhysicalReadingLimitProbes.append(probe)
+        probe.attachWaiter(token: recheckToken, timeout: timeoutSeconds, handler: finish)
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, weak probe] in
+            let result = Result<UInt64, Error> {
+                if let revLookup {
+                    return try revLookup(url)
+                }
+                return try PreviewFileReader.revision(at: url, rejectSymlink: rejectSymlink).size
+            }
+            if let self {
+                self.readingLimitProbeCapLock.lock()
+                self.activePhysicalReadingLimitProbesTotal = max(0, self.activePhysicalReadingLimitProbesTotal - 1)
+                self.readingLimitProbeCapLock.unlock()
+            }
+            DispatchQueue.main.async {
+                guard let self, let probe else { return }
+                self.activePhysicalReadingLimitProbes.removeAll { $0 === probe }
+                probe.deliver(result)
+            }
+        }
+    }
+
     internal var readingLimitRecheckForTesting: ((URL) throws -> UInt64)?
     private var previewIsTruncated = false
     /// Resource generation whose image read failed so switching Source <-> Preview with fresh
@@ -1685,8 +1855,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var showsTailWindow: Bool { windowStartByte > 0 }
     private var displayedShowsTailOrIncomplete: Bool {
         let activeStart = hasCommittedUsableRenderForCurrentDocument ? displayedWindowStartByte : windowStartByte
+        let activeEnd = hasCommittedUsableRenderForCurrentDocument ? displayedWindowEndByte : windowEndByte
+        let activeSize = hasCommittedUsableRenderForCurrentDocument ? displayedPreviewFileSize : previewFileSize
         let activeIncomplete = hasCommittedUsableRenderForCurrentDocument ? displayedHasIncompleteTrailingSequence : windowHasIncompleteTrailingSequence
-        return activeStart > 0 || activeIncomplete
+        let sampledEnd = max(activeStart, activeEnd)
+        // Q31-15: Match `tailNotice` visibility whenever pending bytes exist beyond `sampledEnd`,
+        // even when the committed window starts at byte 0 (`activeStart == 0`).
+        return activeStart > 0 || activeIncomplete || activeSize > sampledEnd
     }
     /// Leaving the end of a file for its beginning starts at the top, not at the old offset.
     private var scrollToTopAfterRender = false
@@ -2757,8 +2932,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         failedContentRevision = nil
         failedContentOriginatedFromTail = false
         stagedCommittedSnapshot = nil
-        activeSearchLaunchToken = nil
-        searchLaunchToken &+= 1
+        retireActiveSearchLaunchState()
         blockCopyBridge.reset()
         diagramExportBridge.cancelAll()
         localSchemeHandler?.invalidateResources()
@@ -3225,6 +3399,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func reconcileNativePreferenceLabelsIfNeeded(from snapshot: [String: Any], revision: UInt64) {
         guard revision > lastReconciledNativePreferenceRevision else { return }
         lastReconciledNativePreferenceRevision = revision
+        // Q31-12: Apply accepted cached appearance mode into `appearancePreferences` (read-only)
+        // before refreshing the view and WebKit so a cold read completing after timeout updates theme
+        // while still preserving any session-local `sessionThemeOverride`.
+        _ = appearancePreferences.applyCachedSnapshot(snapshot)
         LocalizationManager.apply(languageCode: AppearancePreference.validatedUILanguage(snapshot["uiLanguage"] as? String))
         if isViewLoaded {
             applySelectedAppearanceToView()
@@ -3312,6 +3490,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.lastSubmittedRenderingPreferences = refreshedRendering
                         self.lastSubmittedRenderingPreferenceRevision = max(self.lastSubmittedRenderingPreferenceRevision, refreshedRev)
                         self.fontSizeFallbackRetriedRevision = nil
+                        // Q31-13: Record confirmed in-place font update on the active scope for FUTURE
+                        // incidents while keeping already-recorded incidents completely immutable.
+                        self.errorRegistry.updateCurrentFontSize(
+                            refreshedRendering.fontSize,
+                            isCompact: self.currentPreviewMode == .compact
+                        )
                     } else if self.fontSizeFallbackRetriedRevision != refreshedRev {
                         self.fontSizeFallbackRetriedRevision = refreshedRev
                         if self.isRenderBusy {
@@ -3810,6 +3994,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         return nil
     }
 
+    private func retireActiveSearchLaunchState() {
+        searchLaunchToken &+= 1
+        activeSearchLaunchToken = nil
+        activeSearchSizeRecheckToken = nil
+        activeSearchLaunchKey = nil
+    }
+
     private func requestSearch() {
         os_log("QuickLook find requested (renderer=%d, search=%d)", log: logger, type: .default,
                isWebViewLoaded, isSearchReady)
@@ -3833,10 +4024,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         // Allocate a fresh intent token before any early local rejection so an older in-flight
         // search launch completion can never dismiss this attempt's notice or toast (Q16-14).
-        searchLaunchToken &+= 1
-        activeSearchLaunchToken = nil
-        activeSearchSizeRecheckToken = nil
-        activeSearchLaunchKey = nil
+        retireActiveSearchLaunchState()
         pendingSearchRequest = true
         pendingSearchRequestBoundToDocument = (currentURL != nil)
         completePendingSearchRequest()
@@ -4046,6 +4234,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             pendingSearchRequestBoundToDocument = false
             let capturedDocGen = documentGeneration
             let capturedURL = currentURL
+            let capturedReadEpoch = previewReadEpoch
+            let capturedSizeEpoch = previewSizeObservationEpoch
             let capturedRevision = previewRevision
             let rejectSymlink = !currentURLOriginallySymlink
             searchLaunchToken &+= 1
@@ -4064,6 +4254,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                       self.searchLaunchToken == recheckToken else { return }
                 if self.activeSearchSizeRecheckToken == recheckToken {
                     self.activeSearchSizeRecheckToken = nil
+                }
+                // Q31-01: If a newer disk read or size observation arrived while this `.unknown`
+                // metadata lookup was in flight (e.g. a successful reload established `.stable`),
+                // re-evaluate Search against the latest state instead of overwriting it with `.failed`!
+                if self.previewReadEpoch != capturedReadEpoch || self.previewSizeObservationEpoch != capturedSizeEpoch {
+                    self.activeSearchLaunchKey = nil
+                    self.pendingSearchRequest = true
+                    self.pendingSearchRequestBoundToDocument = true
+                    self.completePendingSearchRequest()
+                    return
                 }
                 switch res {
                 case .success(let freshSize):
@@ -5359,7 +5559,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 capturedURL: capturedURL,
                 feedbackGeneration: feedbackGeneration,
                 renderDeadlineSeconds: renderDeadlineSeconds,
-                probeTimeoutSeconds: probeTimeoutSeconds
+                probeTimeoutSeconds: probeTimeoutSeconds,
+                settingsOverrides: frozenOverrides
             )
             if let runner = self.asyncScriptRunnerForTesting {
                 runner(callJs, handleAsyncResult)
@@ -5374,19 +5575,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             }
         }
 
-        let analysisDeadlineWork = DispatchWorkItem { [weak self] in
-            guard let self,
-                  self.documentGeneration == capturedDocGen,
-                  self.webViewEpoch == capturedWebViewEpoch,
-                  self.renderVersion.isCurrent(capturedRenderVersion),
-                  self.currentURL == capturedURL else { return }
-            self.imageAnalysisTimeoutWorkItem = nil
-            self.imageAnalysisOutcomeSettlement = nil
-            analysisCancelToken.cancel()
-            if self.activeImageAnalysisCancelToken === analysisCancelToken {
-                self.activeImageAnalysisCancelToken = nil
-            }
-            os_log("🟡 Image analysis timed out (%{public}.1fs); proceeding with text-only render and image notice.", log: self.logger, type: .default, analysisTimeout)
+        let analysisPathKey = capturedCanonicalPath ?? capturedURL?.standardizedFileURL.path ?? "doc-\(capturedDocGen)"
+        let customImageAnalysisRunner = self.imageAnalysisRunnerForTesting
+        let buildFallbackOptions: () -> [String: Any] = {
             let contextValue = capturedPreviewMode == .compact ? "finder" : "quicklook"
             var fallbackOptions: [String: Any] = ["context": contextValue, "renderVersion": capturedRenderVersion]
             WebRendererHost.applyRenderingPreferences(to: &fallbackOptions, preferences: capturedPreferences)
@@ -5417,12 +5608,52 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             if effectiveAppended == nil, let prev = capturedPrevMarkdown, !prev.isEmpty {
                 fallbackOptions["prevContent"] = prev
             }
-            submitPreparedRenderOnMain(fallbackOptions, nil, capturedCanonicalPath, true)
+            return fallbackOptions
+        }
+
+        // Q31-04: Reserve bounded global & per-path physical image-analysis capacity BEFORE
+        // spawning a detached worker; when previous blocked scans already occupy capacity,
+        // fall back immediately to text-only rendering instead of accumulating detached workers.
+        let needsPhysicalImageScan = capturedURL != nil && capturedURL?.pathExtension.lowercased() != "tsv"
+        var acquiredImageScanSlot = false
+        if needsPhysicalImageScan {
+            acquiredImageScanSlot = PhysicalImageAnalysisLimiter.shared.tryAcquire(pathKey: analysisPathKey)
+            if !acquiredImageScanSlot {
+                os_log("🟡 Physical image analysis capacity occupied; proceeding with text-only fallback.", log: self.logger, type: .default)
+                self.imageAnalysisOutcomeSettlement = nil
+                if self.activeImageAnalysisCancelToken === analysisCancelToken {
+                    self.activeImageAnalysisCancelToken = nil
+                }
+                submitPreparedRenderOnMain(buildFallbackOptions(), nil, capturedCanonicalPath, true)
+                return
+            }
+        }
+
+        let analysisDeadlineWork = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.documentGeneration == capturedDocGen,
+                  self.webViewEpoch == capturedWebViewEpoch,
+                  self.renderVersion.isCurrent(capturedRenderVersion),
+                  self.currentURL == capturedURL else { return }
+            self.imageAnalysisTimeoutWorkItem = nil
+            self.imageAnalysisOutcomeSettlement = nil
+            analysisCancelToken.cancel()
+            if self.activeImageAnalysisCancelToken === analysisCancelToken {
+                self.activeImageAnalysisCancelToken = nil
+            }
+            os_log("🟡 Image analysis timed out (%{public}.1fs); proceeding with text-only render and image notice.", log: self.logger, type: .default, analysisTimeout)
+            submitPreparedRenderOnMain(buildFallbackOptions(), nil, capturedCanonicalPath, true)
         }
         self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
         DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: analysisDeadlineWork)
 
+        let reservedSlot = acquiredImageScanSlot
         Task.detached(priority: .userInitiated) { [weak self] in
+            defer {
+                if reservedSlot {
+                    PhysicalImageAnalysisLimiter.shared.release(pathKey: analysisPathKey)
+                }
+            }
             // Capture ONLY immutable inputs across the potentially blocking image scan so a
             // stalled volume never retains `PreviewViewController` after timeout or dismissal (Q14-05).
             let isObsolete: () -> Bool = {
@@ -5478,15 +5709,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 options["filename"] = url.lastPathComponent
                 let isTSV = url.pathExtension.lowercased() == "tsv"
                 if !isTSV {
-                    let analysis = MarkdownImageDataCollector.analyze(
-                        from: url,
-                        content: content,
-                        limits: .default,
-                        includeInlinePayload: true,
-                        readableRoots: MarkdownImageDataCollector.quickLookReadableRoots,
-                        stripLeadingFrontMatter: capturedWindowStart == 0 && !capturedWindowLineUnknown,
-                        shouldCancel: isObsolete
-                    )
+                    let analysis: MarkdownImageDataCollector.AnalysisResult
+                    if let customImageAnalysisRunner {
+                        analysis = customImageAnalysisRunner(url, content, isObsolete)
+                    } else {
+                        analysis = MarkdownImageDataCollector.analyze(
+                            from: url,
+                            content: content,
+                            limits: .default,
+                            includeInlinePayload: true,
+                            readableRoots: MarkdownImageDataCollector.quickLookReadableRoots,
+                            stripLeadingFrontMatter: capturedWindowStart == 0 && !capturedWindowLineUnknown,
+                            shouldCancel: isObsolete
+                        )
+                    }
                     imageAnalysis = analysis
                     // Derive image baseUrl from the collector's canonical directory so parent-relative
                     // paths (`../img.png`) through symlinked directories match authorized scheme keys (Q15-07).
@@ -5916,9 +6152,43 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return
         }
         if message.name == "diagramAction" {
-            let generation=errorRegistry.scope.uuidString
+            let generation = errorRegistry.scope.uuidString
+            let capturedDocGen = documentGeneration
             let canOpenInHostApp = !isObservedBeyondAppLimit
-            diagramExportBridge.handle(message,generation:generation,fileURL:currentURL,quickLook:true,canOpenInHostApp:canOpenInHostApp,noticeHostView:view,isCurrent:{[weak self] in self?.errorRegistry.scope.uuidString==generation},reload:{[weak self] in self?.reloadFileManually()});return
+            let isPausedFollow = followState.enabled && (followState.paused || followState.linesWaiting)
+            let needsFreshPreflight: Bool
+            switch previewFileSizeState {
+            case .unstable, .unknown, .failed:
+                needsFreshPreflight = true
+            case .stable:
+                needsFreshPreflight = isPausedFollow
+            }
+            let preflight: ((URL, @escaping (DiagramOpenPreflightOutcome) -> Void) -> Void)? = needsFreshPreflight
+                ? { [weak self] url, finish in
+                    guard let self else {
+                        finish(.failed(CocoaError(.userCancelled)))
+                        return
+                    }
+                    self.preflightDiagramOpenForReading(
+                        url: url,
+                        capturedDocGen: capturedDocGen,
+                        generation: generation,
+                        completion: finish
+                    )
+                }
+                : nil
+            diagramExportBridge.handle(
+                message,
+                generation: generation,
+                fileURL: currentURL,
+                quickLook: true,
+                canOpenInHostApp: canOpenInHostApp,
+                preflightOpenForReading: preflight,
+                noticeHostView: view,
+                isCurrent: { [weak self] in self?.errorRegistry.scope.uuidString == generation },
+                reload: { [weak self] in self?.reloadFileManually() }
+            )
+            return
         }
         if message.name == "readingJourney" {
             ReadingJourneyBridge.handle(
@@ -7087,11 +7357,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     let deferDisplayedWindowUntilCommit = needsRender && self.hasCommittedUsableRenderForCurrentDocument
                     for notice in self.view.subviews.compactMap({ $0 as? IncidentNotice })
                         // Following shows the end, so the incomplete-preview panel goes until Follow is off.
-                        // Preserve any active feedback fallback overlay and Finder reveal / copy-path
-                        // recovery notices until explicitly dismissed or document changes (Q10-04, Q29-11).
+                        // Preserve any active feedback fallback overlay and unresolved Finder / host-open
+                        // / size-preflight recovery notices until resolved or dismissed (Q10-04, Q29-11, Q31-06).
                         where !notice.isFallbackOverlay
-                            && notice.incidentForTesting.stage != "reveal-finder"
-                            && notice.incidentForTesting.stage != "finder-copy-path"
+                            && !Self.preservedHandoffNoticeStages.contains(notice.incidentForTesting.stage ?? "")
                             && (((!preserveTailFailureNotice && notice.failureKind == .reload) || notice.failureKind == .fileRead) || (!deferDisplayedWindowUntilCommit && [.previewLimit, .previewLimitBeyondApp].contains(notice.failureKind) && !snapshot.isTruncated)) {
                         notice.removeFromSuperview()
                     }
@@ -7103,7 +7372,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     if self.pendingSearchRequest {
                         self.completePendingSearchRequest()
                     }
-                    if needsRender {
+                    // Q31-07: Only clear image-failure state immediately when no committed page stays
+                    // displayed; while a replacement is deferred (e.g. text selected), preserve the
+                    // visible page's queued image warning until the replacement actually commits.
+                    if needsRender && !deferDisplayedWindowUntilCommit {
                         self.previewHasUnreadableImages = false
                         self.pendingDeferredImageIncident = nil
                     }

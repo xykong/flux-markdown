@@ -1,6 +1,12 @@
 import AppKit
 import WebKit
 
+enum DiagramOpenPreflightOutcome {
+    case allowHost
+    case oversized
+    case failed(Error)
+}
+
 final class DiagramExportBridge {
     let service: DiagramExportService
     var pasteboard: NSPasteboard
@@ -166,14 +172,14 @@ final class DiagramExportBridge {
         return action == "copy" ? "Try Again" : "Choose Another Folder"
     }
 
-    func handle(_ message: WKScriptMessage, generation: String, fileURL: URL?, quickLook: Bool, canOpenInHostApp: Bool = true, noticeHostView: NSView? = nil, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
+    func handle(_ message: WKScriptMessage, generation: String, fileURL: URL?, quickLook: Bool, canOpenInHostApp: Bool = true, preflightOpenForReading: ((URL, @escaping (DiagramOpenPreflightOutcome) -> Void) -> Void)? = nil, noticeHostView: NSView? = nil, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
         guard RendererBridgePolicy.accepts(message),
               let request = DiagramExportRequest.decode(message.body, generation: generation),
               let webView = message.webView else { return }
-        handleRequest(request, webView: webView, generation: generation, fileURL: fileURL, quickLook: quickLook, canOpenInHostApp: canOpenInHostApp, noticeHostView: noticeHostView, isCurrent: isCurrent, reload: reload)
+        handleRequest(request, webView: webView, generation: generation, fileURL: fileURL, quickLook: quickLook, canOpenInHostApp: canOpenInHostApp, preflightOpenForReading: preflightOpenForReading, noticeHostView: noticeHostView, isCurrent: isCurrent, reload: reload)
     }
 
-    func handleRequest(_ request: DiagramExportRequest, webView: WKWebView, generation: String, fileURL: URL?, quickLook: Bool, canOpenInHostApp: Bool = true, noticeHostView: NSView? = nil, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
+    func handleRequest(_ request: DiagramExportRequest, webView: WKWebView, generation: String, fileURL: URL?, quickLook: Bool, canOpenInHostApp: Bool = true, preflightOpenForReading: ((URL, @escaping (DiagramOpenPreflightOutcome) -> Void) -> Void)? = nil, noticeHostView: NSView? = nil, isCurrent: @escaping () -> Bool, reload: @escaping () -> Void) {
         let noticeContainer: NSView = noticeHostView ?? webView
         weak var weakNoticeContainer: NSView? = noticeContainer
         if scope != generation {
@@ -307,13 +313,14 @@ final class DiagramExportBridge {
                     }
                 }
             }
-            if !canOpenInHostApp {
-                // Do not launch the host app for files above its 32 MiB limit; offer local Copy PNG instead (Q10-03).
+            func showOversizedCopyPNGNotice() {
+                // Do not launch the host app for files above its 32 MiB limit; offer local Copy PNG instead (Q10-03, Q31-05).
                 // Use cached preferences in Quick Look so a stalled home volume never blocks mounting Copy PNG (Q29-03).
                 emitReply("failed")
+                let view = weakNoticeContainer ?? noticeContainer
                 let incident = ErrorFeedback.capture(.previewLimitBeyondApp, scope: UUID(uuidString: generation), stage: "export-diagram", useCachedPreferences: quickLook)
                 let attached = IncidentNotice.attach(
-                    to: noticeContainer,
+                    to: view,
                     incident: incident,
                     guidance: PreviewLimitNotice.copyPNGFallbackGuidance,
                     recoveryTitle: "Copy PNG",
@@ -324,13 +331,18 @@ final class DiagramExportBridge {
                 )
                 notice = attached
                 trackNotice(attached)
+            }
+            if !canOpenInHostApp {
+                showOversizedCopyPNGNotice()
                 return
             }
-            func openApp() {
+            func openApp(alreadyAcknowledged: Bool = false) {
                 guard isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
                 // Acknowledge ownership immediately before the 8s XPC host-launch wait so JS's 5s
                 // unacknowledged transport timeout never reports false failure before success (Q25-05).
-                emitReply("acknowledged", effectiveAction: "openApp")
+                if !alreadyAcknowledged {
+                    emitReply("acknowledged", effectiveAction: "openApp")
+                }
                 self.performOpenForReading(fileURL) { [weak self, weak webView] outcome in
                     guard let self, isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
                     switch outcome {
@@ -369,6 +381,46 @@ final class DiagramExportBridge {
                         }
                     }
                 }
+            }
+            if let preflightOpenForReading {
+                // Q31-05: Acknowledge immediately while running the bounded size preflight so
+                // paused Follow or stale-size previews never launch a >32 MiB document into the host.
+                emitReply("acknowledged", effectiveAction: "openApp")
+                preflightOpenForReading(fileURL) { [weak self, weak webView] outcome in
+                    guard let self, isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
+                    switch outcome {
+                    case .allowHost:
+                        openApp(alreadyAcknowledged: true)
+                    case .oversized:
+                        showOversizedCopyPNGNotice()
+                    case .failed(let error):
+                        if let view = weakNoticeContainer ?? webView {
+                            emitReply("failed")
+                            let errInc = ErrorFeedback.capture(
+                                .diagramExport,
+                                error: error,
+                                scope: UUID(uuidString: generation),
+                                stage: "preflight-size",
+                                useCachedPreferences: quickLook
+                            )
+                            let attached = IncidentNotice.attach(
+                                to: view,
+                                incident: errInc,
+                                guidance: "Could not open this document in FluxMarkdown to save the diagram. You can copy this diagram as PNG instead.",
+                                recoveryTitle: "Copy PNG",
+                                recovery: copyLocalPNG,
+                                dismissesOnRecovery: false,
+                                attemptSequence: initialSequence,
+                                noticeGroupKey: "diagram-export"
+                            )
+                            notice = attached
+                            self.trackNotice(attached)
+                        } else {
+                            emitReply("cancelled")
+                        }
+                    }
+                }
+                return
             }
             openApp()
             return

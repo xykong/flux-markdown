@@ -152,11 +152,12 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
         }
         AXUIElementSetMessagingTimeout(element, 0.1)
         let roleQuery = attributeWithStatus(element, kAXRoleAttribute as CFString)
+        let roleErr = isFatalAXReadError(roleQuery.error)
         if Date() >= deadline {
-            return QuickLookShortcutProbeScanner.NodeResult()
+            return QuickLookShortcutProbeScanner.NodeResult(axErrorOccurred: roleErr)
         }
         let idQuery = attributeWithStatus(element, kAXIdentifierAttribute as CFString)
-        var nodeErr = isFatalAXReadError(roleQuery.error)
+        var nodeErr = roleErr
             || isFatalAXReadError(idQuery.error)
 
         let role = roleQuery.value as? String ?? ""

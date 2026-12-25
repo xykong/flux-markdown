@@ -360,6 +360,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     /// Exposed internally for unit testing async prepare-replacement and restored-state behavior.
     var isPreparingForTesting: Bool { isPreparingAttachment }
     var isReplacingDocumentForTesting: Bool { isReplacingDocument }
+    var isBrowserLaunchFailedForTesting: Bool { browserLaunchFailed }
+    var isHostHandoffRetryButtonHiddenForTesting: Bool { hostHandoffRetryButton.isHidden }
     var isUploadingOrDeletingForTesting: Bool { uploadTask != nil }
     var isFailureActionsHiddenForTesting: Bool { failureActions.isHidden }
     var isSaveReportHiddenForTesting: Bool { saveReportButton?.isHidden ?? true }
@@ -1576,9 +1578,21 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             browserLaunchFailed = false
             browserLaunchUnconfirmed = false
         }
+        // Q31-09: Only offer "Continue Without Fragment" when a non-mutating check confirms that
+        // dropping the captured sample actually resolves the overflow; otherwise keep the fragment
+        // intact and direct the user to shorten the description.
+        let effectiveViolation: ErrorFeedback.QuickLookPayloadLimitViolation
+        if violation == .combinedPayloadExceeded
+            && !ErrorFeedback.canResolvePayloadOverflowByDroppingSample(draft, transport: transport) {
+            effectiveViolation = .notesExceeded
+        } else {
+            effectiveViolation = violation
+        }
         quickLookPayloadSizeValidationAction = transport
-        quickLookPayloadSizeViolation = violation
-        if violation == .combinedPayloadExceeded && (transport == .hostMaterials || transport == .hostDocumentReview) && draft.materialContext?.sample != nil {
+        quickLookPayloadSizeViolation = effectiveViolation
+        if effectiveViolation == .combinedPayloadExceeded
+            && (transport == .hostMaterials || transport == .hostDocumentReview)
+            && draft.materialContext?.sample != nil {
             hostHandoffRetryButton.title = ErrorFeedback.text("Continue Without Fragment")
             hostHandoffRetryButton.isHidden = false
         } else {
@@ -1586,7 +1600,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
         let wasHidden = failureActions.isHidden
         failureActions.isHidden = false
-        setActionableStatusError(Self.payloadSizeErrorMessage(for: violation))
+        setActionableStatusError(Self.payloadSizeErrorMessage(for: effectiveViolation))
         if wasHidden != failureActions.isHidden {
             fitWindowHeightToContent(animated: false)
         }
@@ -1602,12 +1616,16 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     @objc private func retryHostHandoffAction() {
         draft.notes = notes.string
-        // Q29-27: Allow continuing without the captured sample fragment when combined JSON
-        // escaping pushed the materials handoff past 16 KB while keeping the description intact.
+        // Q29-27 & Q31-09: Allow continuing without the captured sample fragment ONLY when a
+        // non-mutating check confirms that dropping `sample` resolves the overflow.
         if quickLookPayloadSizeViolation == .combinedPayloadExceeded,
            let pendingTransport = quickLookPayloadSizeValidationAction,
            (pendingTransport == .hostMaterials || pendingTransport == .hostDocumentReview),
            let ctx = draft.materialContext, ctx.sample != nil {
+            guard ErrorFeedback.canResolvePayloadOverflowByDroppingSample(draft, transport: pendingTransport) else {
+                showQuickLookPayloadSizeError(for: pendingTransport, violation: .notesExceeded)
+                return
+            }
             draft.materialContext = FeedbackMaterialContext(
                 document: ctx.document,
                 sample: nil,
@@ -3103,6 +3121,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         Self.documentReplaceCapLock.unlock()
 
         let reader = documentReaderForTesting ?? { try FeedbackReproduction.document($0) }
+        let capturedIncidentID = draft.incident.id
+        let capturedDiagnosticsForBudget = draft.includeDiagnostics ? draft.diagnosticsText : ""
         let deliver: (Result<FeedbackReproduction.Snapshot, Error>) -> Void = { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -3125,7 +3145,25 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             return
         }
         Self.documentReplaceQueue.async {
-            let result = Result { try reader(url) }
+            let result = Result<FeedbackReproduction.Snapshot, Error> {
+                let snapshot = try reader(url)
+                // Q31-08: Verify the full package budget (document + diagnostics + manifest.json)
+                // off-main BEFORE committing the replacement so a 20 MiB document that overflows
+                // with `manifest.json` never wipes the user's prior usable attachment selection.
+                let budgetOutcome = FeedbackReproduction.fitsWithinPackageBudgetDetailed(
+                    source: snapshot.source,
+                    mode: "document",
+                    diagnostics: capturedDiagnosticsForBudget,
+                    incident: capturedIncidentID,
+                    originalURL: url,
+                    resources: [],
+                    provenance: "selected-at-report-time"
+                )
+                if budgetOutcome == .exceedsLimit {
+                    throw CocoaError(.fileReadTooLarge)
+                }
+                return snapshot
+            }
             Self.documentReplaceCapLock.lock()
             Self.activeDocumentReplacePhysicalReads = max(0, Self.activeDocumentReplacePhysicalReads - 1)
             Self.documentReplaceCapLock.unlock()
@@ -3166,10 +3204,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             shareFile.isEnabled = true
             updateSubmitAvailability()
             prepareAttachment()
-        case .failure:
-            // Q29-23: Preserve the user's previously captured reproduction material and package
+        case .failure(let error):
+            // Q29-23 & Q31-08: Preserve the user's previously captured reproduction material and package
             // metadata (with consent invalidated so renewed review is required) when the chosen
-            // replacement fails, times out, or hits capacity limits.
+            // replacement fails, exceeds the 20 MB package limit, times out, or hits capacity limits.
+            let isTooLarge = (error as? CocoaError)?.code == .fileReadTooLarge
             if priorSelection.materialContext != nil {
                 draft.materialContext = priorSelection.materialContext
                 draft.attachmentResources = priorSelection.attachmentResources
@@ -3196,7 +3235,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 shareFile.isEnabled = draft.includeDocument
                 revealFile.isEnabled = draft.attachmentURL != nil
                 submit.title = ErrorFeedback.text((!isQuickLookFallback && draft.includeDocument) ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
-                let keptMsg = ErrorFeedback.text("Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue.")
+                let keptMsg = isTooLarge
+                    ? ErrorFeedback.text("Could not read this document within the 20 MB limit. Choose another file or paste a smaller sample.")
+                    : ErrorFeedback.text("Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue.")
                 attachmentInfo.stringValue = keptMsg
                 setActionableStatusError(keptMsg)
                 updateSubmitAvailability()

@@ -746,6 +746,11 @@ public class AppearancePreference: ObservableObject {
     }
 
     @discardableResult
+    func applyCachedSnapshot(_ snap: [String: Any]) -> Bool {
+        applyObservedSnapshot(snap)
+    }
+
+    @discardableResult
     func observePreferenceChanges() -> [String: Any] {
         let snap = sharedStore.snapshot()
         _ = applyObservedSnapshot(snap)

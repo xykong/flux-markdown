@@ -365,7 +365,11 @@ enum ErrorFeedback {
     static var followRepliesEnabled: (() -> Bool)?
     static var setFollowReplies: ((Bool) -> Void)?
     static var supplementProvider: ((ErrorIncident, @escaping (ErrorIncident) -> Void) -> Void)?
-    private static var pending = Set<UUID>()
+    private struct PendingReportKey: Hashable {
+        let incidentID: UUID
+        let transport: QuickLookFeedbackTransport
+    }
+    private static var pending = Set<PendingReportKey>()
     /// Optional hook wired by FeedbackFollowUpController to check whether an attachment job key
     /// was explicitly deleted before startup restoration presents it (H14-18).
     static var isRestoredAttachmentStillValid: ((UUID, String) -> Bool)?
@@ -803,14 +807,82 @@ enum ErrorFeedback {
         guard let data = try? JSONEncoder().encode(request),
               data.count <= 16384,
               IncidentFeedbackRequest.decode(data) != nil else {
-            // Q25-11, Q29-21 & Q29-27: Attribute a 16 KB envelope overflow to combined payload when
-            // a captured fragment or document transfer token is included; for direct Quick Look
-            // reports with no attachment/fragment, the description itself (e.g. JSON-escaped
-            // control characters) caused the overflow.
-            let hasCombinedExtras = (materialReview && request.sample != nil) || hasDocumentTransfer
-            return hasCombinedExtras ? .combinedPayloadExceeded : .notesExceeded
+            // Q25-11, Q29-21, Q29-27 & Q31-09: Only report `.combinedPayloadExceeded` when a
+            // non-mutating check confirms that removing the captured `sample` actually makes the
+            // encoded request fit; when notes/metadata alone exceed 16 KB (including `.hostDocumentReview`
+            // where `sample` lives in `IncidentDocumentTransfer` rather than `request`), keep the
+            // excerpt intact and report `.notesExceeded`.
+            if materialReview && request.sample != nil {
+                var sampleFree = request
+                sampleFree.sample = nil
+                if let trimmed = try? JSONEncoder().encode(sampleFree),
+                   trimmed.count <= 16384,
+                   IncidentFeedbackRequest.decode(trimmed) != nil {
+                    return .combinedPayloadExceeded
+                }
+            }
+            return .notesExceeded
         }
         return nil
+    }
+
+    /// Non-mutating check confirming whether clearing `draft.materialContext?.sample` would allow
+    /// the Quick Look handoff for `transport` to fit within XPC/envelope bounds (Q31-09).
+    static func canResolvePayloadOverflowByDroppingSample(
+        _ draft: IncidentDraft,
+        transport: QuickLookFeedbackTransport
+    ) -> Bool {
+        guard let ctx = draft.materialContext, ctx.sample != nil else { return false }
+        guard draft.notes.utf8.count <= 8000 else { return false }
+        switch transport {
+        case .hostMaterials:
+            var request = IncidentFeedbackRequest(
+                incident: draft.incident,
+                includeDiagnostics: draft.includeDiagnostics,
+                notes: draft.notes
+            )
+            request.materialReview = true
+            request.sample = nil
+            request.sourceFormat = ctx.sourceFormat
+            request.windowScope = ctx.windowScope
+            request.startLineOffset = ctx.startLineOffset
+            request.startLineUnknown = ctx.startLineUnknown
+            request.operationID = UUID()
+            guard let data = try? JSONEncoder().encode(request),
+                  data.count <= 16384,
+                  IncidentFeedbackRequest.decode(data) != nil else { return false }
+            return true
+        case .hostDocumentReview:
+            guard draft.includeDocument, let document = ctx.document else { return false }
+            var request = IncidentFeedbackRequest(
+                incident: draft.incident,
+                includeDiagnostics: draft.includeDiagnostics,
+                notes: draft.notes
+            )
+            request.review = true
+            request.includeDocument = draft.includeDocument
+            request.operationID = UUID()
+            var brokerPreview = request
+            brokerPreview.transferToken = UUID()
+            guard let previewBytes = try? JSONEncoder().encode(brokerPreview),
+                  previewBytes.count <= 16384,
+                  IncidentFeedbackRequest.decode(previewBytes) != nil else { return false }
+            let transferWithoutSample = IncidentDocumentTransfer(
+                request: request,
+                document: document,
+                sample: nil,
+                displayName: draft.documentName.replacingOccurrences(of: "\\", with: "_"),
+                sourceFormat: ctx.sourceFormat,
+                windowScope: ctx.windowScope,
+                startLineOffset: ctx.startLineOffset,
+                startLineUnknown: ctx.startLineUnknown
+            )
+            guard let transferBytes = try? JSONEncoder().encode(transferWithoutSample),
+                  IncidentDocumentTransfer.decode(transferBytes) != nil else { return false }
+            return true
+        case .directGitHub, .hostReview, .hostFollowUp:
+            return false
+        }
     }
 
     static func quickLookFeedbackRequestExceedsLimit(
@@ -1057,13 +1129,13 @@ enum ErrorFeedback {
         }
         let notifyFailure: (IncidentDraft, Bool) -> Void = { failedDraft, unconfirmed in
             if let onDeliveryFailureHandled {
-                if !onDeliveryFailureHandled(failedDraft, unconfirmed) && !isQuickLookProcess {
+                if !onDeliveryFailureHandled(failedDraft, unconfirmed) {
                     // Originating surface disappeared or was superseded: route to the live replacement
-                    // window for the same incident (preserving its latest edits) or reopen the failed
-                    // draft in an independent native window instead of dropping the failure (H14-16, H30-09).
+                    // window for the same incident (in BOTH Host and Quick Look, preserving newer edits
+                    // and any existing handoff recovery), or reopen in Host if no replacement exists (H14-16, H30-09, Q31-11).
                     if let liveReplacement = windows[failedDraft.incident.id] {
                         liveReplacement.updateStatus(failed: true, unconfirmed: unconfirmed)
-                    } else {
+                    } else if !isQuickLookProcess {
                         showDraft(failedDraft, failed: true, unconfirmed: unconfirmed)
                     }
                 }
@@ -1071,12 +1143,10 @@ enum ErrorFeedback {
                 onDeliveryFailure(failedDraft, unconfirmed)
             } else if let failure {
                 failure(failedDraft)
+            } else if let liveReplacement = windows[failedDraft.incident.id] {
+                liveReplacement.updateStatus(failed: true, unconfirmed: unconfirmed)
             } else if !isQuickLookProcess {
-                if let liveReplacement = windows[failedDraft.incident.id] {
-                    liveReplacement.updateStatus(failed: true, unconfirmed: unconfirmed)
-                } else {
-                    showDraft(failedDraft, failed: true, unconfirmed: unconfirmed)
-                }
+                showDraft(failedDraft, failed: true, unconfirmed: unconfirmed)
             }
         }
 
@@ -1125,8 +1195,16 @@ enum ErrorFeedback {
             materialChanged = forceInvalidateConsent || remembered.materialChanged
             effectivePayload = isQuickLookProcess ? nil : FrozenBrowserLaunchPayload(from: draft)
         }
+        let pendingTransport: QuickLookFeedbackTransport
+        if isQuickLookProcess {
+            let hasDoc = review && draft.includeDocument && draft.materialContext?.document != nil
+            pendingTransport = !review ? .directGitHub : (hasDoc ? .hostDocumentReview : .hostReview)
+        } else {
+            pendingTransport = .directGitHub
+        }
+        let pendingKey = PendingReportKey(incidentID: draft.incident.id, transport: pendingTransport)
         guard pending.count < 100 else { notifyFailure(effectivePayload?.makeFallbackDraft() ?? draft, false); return }
-        guard pending.insert(draft.incident.id).inserted else { return }
+        guard pending.insert(pendingKey).inserted else { return }
         if collectSupplement, (effectivePayload?.includeDiagnostics ?? draft.includeDiagnostics),
            (effectivePayload?.incident.quickLookCheck ?? draft.incident.quickLookCheck) == nil,
            (effectivePayload?.incident.historyUnavailable ?? draft.incident.historyUnavailable) != true,
@@ -1147,7 +1225,7 @@ enum ErrorFeedback {
                         return tmp
                     }()
                 )
-                pending.remove(draft.incident.id)
+                pending.remove(pendingKey)
                 reportInternal(
                     draft,
                     review: false,
@@ -1204,14 +1282,14 @@ enum ErrorFeedback {
             // Keep the Quick Look transport honest: `directGitHub` cannot carry uploaded attachment
             // receipts or host-only attachment workflows (Q22-40).
             if transport == .directGitHub && (draft.uploadedAttachment != nil || draft.uploadedAttachmentReference != nil) {
-                pending.remove(draft.incident.id)
+                pending.remove(pendingKey)
                 draft.clearQuickLookOperationID(for: opKey)
                 notifyFailure(draft, false)
                 return
             }
 
             let finishOutcome: (SearchLaunchOutcome) -> Void = { outcome in
-                pending.remove(draft.incident.id)
+                pending.remove(pendingKey)
                 switch outcome {
                 case .confirmed:
                     draft.clearQuickLookOperationID(for: opKey)
@@ -1274,11 +1352,14 @@ enum ErrorFeedback {
                     guard brokerRequestFits,
                           let data = try? JSONEncoder().encode(transfer),
                           IncidentDocumentTransfer.decode(data) != nil else {
-                        pending.remove(draft.incident.id)
+                        pending.remove(pendingKey)
                         draft.clearQuickLookOperationID(for: opKey)
-                        let violation: QuickLookPayloadLimitViolation = capturedNotes.utf8.count > 8000
-                            ? .notesExceeded
-                            : .combinedPayloadExceeded
+                        // Q31-09: Distinguish metadata-envelope overflow (which removing `sample`
+                        // cannot fix) from transfer overflow resolvable by dropping `sample`.
+                        let violation: QuickLookPayloadLimitViolation = (
+                            brokerRequestFits
+                                && canResolvePayloadOverflowByDroppingSample(draft, transport: .hostDocumentReview)
+                        ) ? .combinedPayloadExceeded : .notesExceeded
                         showDraft(
                             draft,
                             failed: false,
@@ -1297,7 +1378,7 @@ enum ErrorFeedback {
                 }
 
                 guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
-                    pending.remove(draft.incident.id)
+                    pending.remove(pendingKey)
                     draft.clearQuickLookOperationID(for: opKey)
                     notifyFailure(draft, false)
                     return
@@ -1345,7 +1426,7 @@ enum ErrorFeedback {
             // Release the in-flight entry BEFORE invoking a definite failure callback so an
             // immediate retry is never discarded; keep the 1s debounce strictly for confirmed launches (Q22-39).
             if !opened {
-                pending.remove(draft.incident.id)
+                pending.remove(pendingKey)
                 notifyFailure(draft, false)
             } else {
                 // Register for follow-up Issue discovery only after the browser handoff actually succeeded.
@@ -1360,7 +1441,7 @@ enum ErrorFeedback {
                         await FeedbackAttachmentCoordinator.shared.markOpened(incident: incidentID, expectedKey: expectedKey)
                     }
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pending.remove(draft.incident.id) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pending.remove(pendingKey) }
             }
         }
     }
@@ -1369,10 +1450,21 @@ enum ErrorFeedback {
     private static let handoffReceiveQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackHandoffReceive", qos: .userInitiated)
     /// Test hook invoked on `handoffReceiveQueue` right before consuming a file-backed handoff (Q9-16).
     static var beforeHandoffConsumeForTesting: (() -> Void)?
-    /// Maps authenticated broker `operationID` -> presented host draft UUID so a retried handoff
-    /// after XPC timeout or broker restart brings the single existing editor forward instead of
-    /// opening a duplicate report window (Q14-06).
-    private static var receivedHandoffByOperationID: [UUID: (incidentID: UUID, receivedAt: Date)] = [:]
+    private final class ReceivedHandoffEntry {
+        let incidentID: UUID
+        weak var draft: IncidentDraft?
+        let receivedAt: Date
+
+        init(incidentID: UUID, draft: IncidentDraft, receivedAt: Date) {
+            self.incidentID = incidentID
+            self.draft = draft
+            self.receivedAt = receivedAt
+        }
+    }
+    /// Maps authenticated broker `operationID` -> presented host draft UUID and weak live draft
+    /// reference so a retried handoff after XPC timeout or broker restart brings the single
+    /// existing report OR materials editor forward instead of opening a duplicate window (Q14-06, Q31-02).
+    private static var receivedHandoffByOperationID: [UUID: ReceivedHandoffEntry] = [:]
 
     static func resetReceivedHandoffDeduplicationForTesting() {
         receivedHandoffByOperationID.removeAll()
@@ -1450,7 +1542,9 @@ enum ErrorFeedback {
                     if let opID = request.operationID {
                         pruneReceivedHandoffDeduplication()
                         if let existingEntry = receivedHandoffByOperationID[opID],
-                           let existingDraft = drafts[existingEntry.incidentID] ?? windows[existingEntry.incidentID]?.draft {
+                           let existingDraft = drafts[existingEntry.incidentID]
+                            ?? windows[existingEntry.incidentID]?.draft
+                            ?? existingEntry.draft {
                             if request.materialReview == true {
                                 materialPresenter?(existingDraft)
                             } else if request.followUp == true {
@@ -1487,7 +1581,11 @@ enum ErrorFeedback {
                     draft.includeDocument = (draft.materialContext?.document != nil) && (request.includeDocument ?? true)
                     if let opID = request.operationID {
                         pruneReceivedHandoffDeduplication()
-                        receivedHandoffByOperationID[opID] = (incidentID: draft.incident.id, receivedAt: Date())
+                        receivedHandoffByOperationID[opID] = ReceivedHandoffEntry(
+                            incidentID: draft.incident.id,
+                            draft: draft,
+                            receivedAt: Date()
+                        )
                     }
                     if request.materialReview == true {
                         // Carry validated optional source format, preview window scope, and line certainty
@@ -1864,12 +1962,22 @@ final class RendererErrorRegistry {
     private var pendingSameScopeSourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?
     private var pendingSameScopeSourceWindowMetadata: (() -> (format: FeedbackDocumentFormat, scope: FeedbackPreviewWindowScope, startLineUnknown: Bool))?
     private var pendingSameScopeCaptureSettingsOverrides: (() -> [String: Any])?
-    /// Q30-09: Tracks in-place appearance toggles on the active committed document scope for
-    /// FUTURE incidents without mutating already-recorded immutable incidents.
+    /// Q30-09 & Q31-13: Tracks confirmed in-place appearance and font-size updates on the active
+    /// committed document scope for FUTURE incidents without mutating already-recorded incidents.
     private var liveSessionPreferredAppearanceMode: String?
+    private var liveSessionBaseFontSize: Double?
+    private var liveSessionFinderPaneFontSize: Double?
 
     func updateCurrentPreferredAppearanceMode(_ mode: String) {
         liveSessionPreferredAppearanceMode = mode
+    }
+
+    func updateCurrentFontSize(_ fontSize: Double, isCompact: Bool) {
+        if isCompact {
+            liveSessionFinderPaneFontSize = fontSize
+        } else {
+            liveSessionBaseFontSize = fontSize
+        }
     }
 
     private func mergedCurrentSettingsOverrides() -> [String: Any] {
@@ -1877,12 +1985,20 @@ final class RendererErrorRegistry {
         if let mode = liveSessionPreferredAppearanceMode {
             overrides["preferredAppearanceMode"] = mode
         }
+        if let baseFont = liveSessionBaseFontSize {
+            overrides["baseFontSize"] = baseFont
+        }
+        if let finderFont = liveSessionFinderPaneFontSize {
+            overrides["finderPaneFontSize"] = finderFont
+        }
         return overrides
     }
 
     func beginDocument() -> String {
         documentEpoch &+= 1
         liveSessionPreferredAppearanceMode = nil
+        liveSessionBaseFontSize = nil
+        liveSessionFinderPaneFontSize = nil
         return rotateScopeForSameDocument()
     }
 
@@ -1908,6 +2024,8 @@ final class RendererErrorRegistry {
         sourceVirtualWrapperLines = nil
         sourceWindowMetadata = nil
         captureSettingsOverrides = nil
+        liveSessionBaseFontSize = nil
+        liveSessionFinderPaneFontSize = nil
         return scope.uuidString
     }
 
@@ -1946,6 +2064,8 @@ final class RendererErrorRegistry {
             self.sourceWindowMetadata = sourceWindowMetadata
             self.captureSettingsOverrides = captureSettingsOverrides
             self.liveSessionPreferredAppearanceMode = nil
+            self.liveSessionBaseFontSize = nil
+            self.liveSessionFinderPaneFontSize = nil
         }
     }
 
@@ -2038,6 +2158,8 @@ final class RendererErrorRegistry {
         sourceVirtualWrapperLines = stagedSourceVirtualWrapperLines
         sourceWindowMetadata = stagedSourceWindowMetadata
         captureSettingsOverrides = stagedCaptureSettingsOverrides
+        liveSessionBaseFontSize = nil
+        liveSessionFinderPaneFontSize = nil
         stagedScope = nil
         stagedSourceContext = nil
         stagedSourceLineOffset = nil
