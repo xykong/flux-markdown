@@ -212,4 +212,15 @@ final class DocumentWindowPlacementStore {
         order.removeAll { $0 == path }
         standardizedToCanonical = standardizedToCanonical.filter { $0.value != path }
     }
+
+    /// Discards a pending placement strictly by its stable request ID without performing any
+    /// filesystem symlink resolution on the calling thread (H30-10).
+    func discard(id: UUID) {
+        guard hasPendingPlacements else { return }
+        lock.lock(); defer { lock.unlock() }
+        guard let matchedPath = items.first(where: { $0.value.id == id })?.key else { return }
+        items.removeValue(forKey: matchedPath)
+        order.removeAll { $0 == matchedPath }
+        standardizedToCanonical = standardizedToCanonical.filter { $0.value != matchedPath }
+    }
 }

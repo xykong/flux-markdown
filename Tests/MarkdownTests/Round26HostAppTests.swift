@@ -1260,8 +1260,10 @@ final class Round26HostAppTests: XCTestCase {
         XCTAssertTrue(restoredRow.unverifiableMaterialBaseline)
         XCTAssertTrue(restoredRow.materialsDriftDetected)
 
-        // H29-11: When the original parent draft no longer exists after restart, first explicit
-        // Current Version activation identifies the frozen report for review; second activation exports!
+        // H29-11 & H30-02: When the original parent draft no longer exists after restart, first explicit
+        // Current Version activation identifies that ONLY the frozen report snapshot remains; second
+        // activation exports ONLY that stored frozen snapshot (never later-read disk text, even if
+        // disk materials change again between clicks!).
         var firstReviewOK: Bool?
         _ = freshStore.copyFailedReportSnapshot(failedID, allowChangedMaterials: true, using: { _ in
             XCTFail("Missing-parent frozen report review must occur before clipboard copy")
@@ -1271,6 +1273,9 @@ final class Round26HostAppTests: XCTestCase {
         XCTAssertEqual(firstReviewOK, false)
         XCTAssertEqual(freshStore.failedReportSaves.first(where: { $0.id == failedID })?.frozenReportExportReviewed, true)
 
+        // Mutate disk materials AGAIN between click 1 and click 2; frozen export must still emit ONLY the promised frozen snapshot!
+        _ = try writeSpillFixture(in: spillDir, filename: spillFile.lastPathComponent, sampleText: "BETWEEN_CLICKS_PRIVATE_TEXT")
+
         var approvedCopy: String?
         var approvedOK: Bool?
         _ = freshStore.copyFailedReportSnapshot(failedID, allowChangedMaterials: true, using: { text in
@@ -1279,7 +1284,12 @@ final class Round26HostAppTests: XCTestCase {
         }) { ok in approvedOK = ok }
         XCTAssertTrue(waitUntil { approvedOK != nil })
         XCTAssertEqual(approvedOK, true)
-        XCTAssertTrue(approvedCopy?.contains("LATER_PRIVATE_DOCUMENT_TEXT") == true)
+        XCTAssertFalse(approvedCopy?.contains("LATER_PRIVATE_DOCUMENT_TEXT") == true,
+                       "H30-02: Frozen-snapshot confirmation must NOT append later-read disk document text")
+        XCTAssertFalse(approvedCopy?.contains("BETWEEN_CLICKS_PRIVATE_TEXT") == true,
+                       "H30-02: Frozen-snapshot confirmation must NOT append text changed between clicks")
+        XCTAssertTrue(approvedCopy?.contains(oldestID.uuidString) == true,
+                      "H30-02: Frozen snapshot must contain the stored base report")
     }
 
     // MARK: - H26-15 (P2): Relinking same Issue during unlink persistence survives and persists

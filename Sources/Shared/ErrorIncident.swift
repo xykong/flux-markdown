@@ -7,7 +7,7 @@ enum IncidentReason: String, Codable { case operationFailed, invalidInput, modul
 enum IncidentPhase: String, Codable { case started, failed, completed, timeout }
 enum FailureKind: String, Codable, CaseIterable {
     case general
-    case diagramExport, attribution, copy, usageSettings, update, relaunch, fileRead, fileTooLarge, reload, exportHTML, exportPDF, renderer, rendererResources, source
+    case diagramExport, attribution, copy, usageSettings, update, relaunch, fileRead, fileSave, fileTooLarge, reload, exportHTML, exportPDF, renderer, rendererResources, source
     case diagram, mermaid, typst, graphviz, vega, math, search, quickLook, images, previewLimit, previewLimitBeyondApp, link, browser
 
     var title: String {
@@ -21,6 +21,7 @@ enum FailureKind: String, Codable, CaseIterable {
         case .update: return "Update could not be completed"
         case .relaunch: return "FluxMarkdown could not relaunch automatically"
         case .fileRead, .fileTooLarge: return "Document could not be opened"
+        case .fileSave: return "File could not be saved"
         case .reload: return "Document could not be reloaded"
         case .exportHTML, .exportPDF: return "Export could not be completed"
         case .rendererResources: return "Preview could not start"
@@ -44,6 +45,7 @@ enum FailureKind: String, Codable, CaseIterable {
         case .update: return "You can download the latest version and install it manually."
         case .relaunch: return "Your preference has been saved. Quit FluxMarkdown and open it again to apply the change."
         case .fileRead: return "Choose a readable UTF-8 Markdown file, or open it in your editor to check it."
+        case .fileSave: return "Choose another writable folder, or copy the report instead."
         case .fileTooLarge: return "Open this document in your editor, or split it into smaller files before trying again."
         case .reload: return "Try reloading again when the file is available. Your current document has not been discarded."
         case .exportHTML, .exportPDF: return "Try exporting again and choose another writable folder."
@@ -137,6 +139,21 @@ struct ErrorIncident: Codable {
     var quickLookCheck: IncidentQuickLookCheck?
     var updateSession: UpdateSessionSnapshot?
 
+    /// Shared allowlisted stage constants for host report saves and spill cleanup (H30-12).
+    enum Stage {
+        static let reportSave = "report-save"
+        static let archiveSave = "archive-save"
+        static let reportSaveRestored = "report-save-restored"
+        static let archiveSaveRestored = "archive-save-restored"
+        static let failedSaveSpillCleanup = "failed-save-spill-cleanup"
+    }
+
+    /// Unified set of supported Quick Look self-test probe outcomes across persistence, capture,
+    /// incident validation, and supplement sanitization (H30-14).
+    static let allowedProbeOutcomes: Set<String> = [
+        "rendered", "unconfirmed", "evidence-unavailable", "setup-failed", "not-run"
+    ]
+
     static let allowedStages: Set<String> = [
         "preference-save", "diagnostic-history-save", "relaunch",
         "quit-save", "quit-save-preferences", "quit-save-history", "quit-save-followup", "quit-save-telemetry", "quit-save-publication", "quit-save-quicklook-repair", "quit-save-history-clear", "quit-save-material-spill", "quit-save-multiple",
@@ -167,7 +184,8 @@ struct ErrorIncident: Codable {
         "export-diagram", "export-image", "export-image-remote", "export-image-embedded", "export-timeout",
         "open-document", "open-download-page", "copy-download-link", "copy-link", "finder-copy-path",
         "reveal-finder", "selection-deferred", "preflight-size",
-        "external-editor", "report-copy", "report-browser", "github-open"
+        "external-editor", "report-copy", "report-browser", "github-open",
+        Stage.reportSave, Stage.archiveSave, Stage.reportSaveRestored, Stage.archiveSaveRestored, Stage.failedSaveSpillCleanup
     ]
 
     init(kind: FailureKind, source: IncidentSource, phase: IncidentPhase = .failed, scope: UUID? = nil,
@@ -213,6 +231,13 @@ struct ErrorIncident: Codable {
     func withFreshIdentity() -> ErrorIncident {
         let fresh = UUID()
         return ErrorIncident(copying: self, id: fresh, scope: fresh)
+    }
+
+    /// Restores a persisted general-feedback draft identity under its original UUID so saved
+    /// reproduction materials remain discoverable and recoverable across relaunches (H30-01).
+    static func restoredGeneralDraft(id: UUID, environment: [String: String]) -> ErrorIncident {
+        let base = ErrorIncident(kind: .general, source: .app, phase: .started, environment: environment)
+        return ErrorIncident(copying: base, id: id, scope: id)
     }
 
     private static func matches(_ value: String, _ pattern: String) -> Bool {
@@ -311,7 +336,7 @@ struct ErrorIncident: Codable {
         (stage == nil || Self.allowedStages.contains(stage!)) &&
         schema == 1 && (-62135596800...253402300799).contains(date.timeIntervalSince1970) && codes.count <= 8 && steps.count <= 12 &&
         (quickLookCheck?.isValid ?? true) && (updateSession?.isValid ?? true) && settingChanges.count <= 5 && settingChanges.allSatisfy(\.isValid) &&
-        (previewTest == nil || ["rendered", "unconfirmed", "evidence-unavailable", "not-run"].contains(previewTest!)) &&
+        (previewTest == nil || Self.allowedProbeOutcomes.contains(previewTest!)) &&
         codes.allSatisfy { IncidentCode.domains.contains($0.domain) } &&
         steps.allSatisfy { (-62135596800...253402300799).contains($0.date.timeIntervalSince1970) } &&
         environment == Self.cleanEnvironment(environment) && settings == Self.cleanSettings(settings)
@@ -2069,7 +2094,7 @@ struct IncidentQuickLookCheck: Codable {
             case "signature": return ["valid", "invalid", "timeout", "launch-failed"].contains(value)
             case "registrationQuery": return value == "failed"
             case "extensionVersion", "lastExplicitPreviewTestVersion", "lastVerifiedPreviewTestVersion": return value == "unknown" || ErrorIncident.cleanEnvironment(["appVersion": value])["appVersion"] != nil
-            case "lastExplicitPreviewTest": return ["rendered", "unconfirmed", "evidence-unavailable", "not-run"].contains(value)
+            case "lastExplicitPreviewTest": return ErrorIncident.allowedProbeOutcomes.contains(value)
             case "lastVerifiedPreviewTest": return ["rendered", "unconfirmed"].contains(value)
             case "lastExplicitPreviewTestAt", "lastVerifiedPreviewTestAt": return value.utf8.count <= 40 && ISO8601DateFormatter().date(from: value) != nil
             case "actualFinderProvider": return value == "unknown-registration-is-not-runtime-proof"
@@ -2598,17 +2623,41 @@ struct PendingDirectFeedbackRegistration: Codable, Equatable {
         return PeekBatch(records: records, hadTransientFailure: hadTransient)
     }
 
-    /// Removes acknowledged direct-registration marker files under the shared directory lock (H18-10).
-    static func acknowledge(_ incidentIDs: Set<UUID>, in directory: URL = IncidentDocumentTransfer.directory) {
-        guard !incidentIDs.isEmpty, FileManager.default.fileExists(atPath: directory.path) else { return }
+    /// Removes acknowledged direct-registration marker files under the shared directory lock and
+    /// returns the subset of `incidentIDs` confirmed absent on disk so callers never clear
+    /// Stop Tracking suppression when unlink fails (e.g. Finder-locked marker) (H18-10, H30-07).
+    @discardableResult
+    static func acknowledge(_ incidentIDs: Set<UUID>, in directory: URL = IncidentDocumentTransfer.directory) -> Set<UUID> {
+        guard !incidentIDs.isEmpty else { return [] }
+        guard FileManager.default.fileExists(atPath: directory.path) else {
+            return incidentIDs
+        }
+        var confirmedAbsent = Set<UUID>()
         _ = try? IncidentDocumentTransfer.withDirectoryLock(in: directory) {
             for id in incidentIDs {
                 let file = directory.appendingPathComponent(Self.prefix + id.uuidString + ".json")
                 if (try? IncidentDocumentTransfer.verifyPrivateRegularFile(file)) != nil {
-                    _ = file.withUnsafeFileSystemRepresentation { p in p.map { Darwin.unlink($0) } ?? -1 }
+                    let unlinked = file.withUnsafeFileSystemRepresentation { p -> Bool in
+                        guard let p else { return false }
+                        if Darwin.unlink(p) == 0 { return true }
+                        return errno == ENOENT
+                    }
+                    if unlinked {
+                        confirmedAbsent.insert(id)
+                    }
+                } else {
+                    var st = stat()
+                    let missing = file.withUnsafeFileSystemRepresentation { p -> Bool in
+                        guard let p else { return false }
+                        return Darwin.lstat(p, &st) != 0 && errno == ENOENT
+                    }
+                    if missing {
+                        confirmedAbsent.insert(id)
+                    }
                 }
             }
         }
+        return confirmedAbsent
     }
 
     /// Reads valid unexpired direct-registration markers and acknowledges ONLY those successfully

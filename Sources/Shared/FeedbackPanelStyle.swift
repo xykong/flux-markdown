@@ -42,7 +42,7 @@ enum FeedbackPanelStyle {
             return ("function", ["chart.bar.doc.horizontal", "exclamationmark.triangle.fill"], .systemOrange)
         case .images:
             return ("photo.badge.exclamationmark", ["photo.fill", "exclamationmark.triangle.fill"], .systemOrange)
-        case .exportPDF, .exportHTML, .diagramExport:
+        case .exportPDF, .exportHTML, .diagramExport, .fileSave:
             return ("square.and.arrow.up.trianglebadge.exclamationmark", ["doc.text.fill", "square.and.arrow.up"], .systemOrange)
         case .copy:
             return ("doc.on.clipboard", ["doc.on.doc", "exclamationmark.circle.fill"], .systemOrange)

@@ -75,6 +75,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let parentIncludeDiagnosticsAtFailure: Bool?
         var materialsDriftDetected: Bool
         var frozenReportExportReviewed: Bool = false
+        /// Digest of the changed material version observed when warning the user so a subsequent
+        /// material edit between warning and approval cannot slip through unreviewed (H30-02).
+        var lastReviewedMaterialVersionDigest: String? = nil
         var lastRetryErrorKey: String?
         let error: Error?
         let failureDraft: IncidentDraft
@@ -135,8 +138,10 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             if let failureDraft {
                 self.failureDraft = failureDraft
             } else {
-                let stage = isArchivedOldestDraft ? "archive-save" : "report-save"
-                let captured = ErrorFeedback.capture(.fileRead, error: error, reason: .operationFailed, stage: stage)
+                // H30-12: Use `.fileSave` and allowlisted stage constants so report/archive save
+                // failures retain their exact operation and stage across diagnostics and round-trips.
+                let stage = isArchivedOldestDraft ? ErrorIncident.Stage.archiveSave : ErrorIncident.Stage.reportSave
+                let captured = ErrorFeedback.capture(.fileSave, error: error, reason: .operationFailed, stage: stage)
                 let d = IncidentDraft(captured)
                 d.includeDocument = false
                 d.materialContext = nil
@@ -597,6 +602,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     var failedSpillCleanupURLs: [URL] { failedSpillCleanupFailures.map(\.url) }
     /// Contextual copy/browser failure record preserved across draft switches & settings changes (H22-45).
     @Published var operationActionFailure: OperationActionFailure? = nil
+    /// Unclaimed persisted material drafts saved on quit or spill without an active draft/upload/failed-save row (H30-01).
+    @Published private(set) var recoveredUnsentDrafts: [FeedbackMaterialWindow.RecoveredSpillDraftSummary] = []
+    @Published private(set) var discardingRecoveredDraftIDs: Set<UUID> = []
+    /// Test hook overriding `FeedbackMaterialWindow.show(...)` when restoring an unclaimed draft (H30-01).
+    var openMaterialsWindowHandlerForTesting: ((IncidentDraft) -> Void)?
     @Published private(set) var hasInitializedDiagnostics = false
     @Published private(set) var previousDrafts: [ArchivedDraft] = []
     private var userEditedDiagnostics = false
@@ -1433,6 +1443,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         latestSaveRequestID &+= 1
         let saveReqID = latestSaveRequestID
         let beforeHook = Self.beforeReportWriteHookForTesting
+        let replaceConfirmProvider = replaceConfirmationProviderForTesting
         let ticket = DestinationPublicationQueue.shared.reserveTicket(for: url)
         DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, releaseQueue in
             if isSuperseded() {
@@ -1440,8 +1451,42 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 Task { @MainActor in completion?(false) }
                 return
             }
+            // H30-06: Resolve `.unconfirmedExisting` through the same revision-bound replacement
+            // confirmation path as normal report saves so saving over an existing file after
+            // clipboard failure succeeds instead of throwing `destinationChanged`.
+            let resolvedExp: DestinationExpectation
+            var resolveErr: Error? = nil
+            if writer == nil {
+                switch DestinationPublicationQueue.shared.resolveEffectiveExpectationOffMain(
+                    targetURL: url,
+                    expectation: expectation,
+                    selfPublishedRevision: selfPubRev,
+                    hostWindow: nil,
+                    confirmationProvider: replaceConfirmProvider
+                ) {
+                case .success(let exp):
+                    resolvedExp = exp
+                case .failure(let err):
+                    if (err as? CocoaError)?.code == .userCancelled {
+                        releaseQueue(.cancelled, nil)
+                        Task { @MainActor in completion?(false) }
+                        return
+                    }
+                    resolvedExp = expectation
+                    resolveErr = err
+                }
+                if resolveErr == nil && isSuperseded() {
+                    releaseQueue(.superseded, nil)
+                    Task { @MainActor in completion?(false) }
+                    return
+                }
+            } else {
+                resolvedExp = expectation
+            }
             let writeResult: Result<BoundedFileReader.FileRevisionSnapshot?, Error>
-            if expectation == .captureTimedOut {
+            if let resolveErr {
+                writeResult = .failure(resolveErr)
+            } else if resolvedExp == .captureTimedOut {
                 writeResult = .failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT)))
             } else if let writer {
                 writeResult = Result {
@@ -1454,7 +1499,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     try PrivateFileWriter.writeAtomicWithExpectation(
                         expectedBytes,
                         to: url,
-                        expectation: expectation,
+                        expectation: resolvedExp,
                         selfPublishedRevision: selfPubRev
                     )
                 }
@@ -1539,7 +1584,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     private func recordFailedSpillCleanupFailure(url: URL, error: Error) {
         if !failedSpillCleanupFailures.contains(where: { $0.url.standardizedFileURL == url.standardizedFileURL }) {
-            let incident = ErrorFeedback.capture(.fileRead, error: error, reason: .operationFailed, stage: "failed-save-spill-cleanup")
+            let incident = ErrorFeedback.capture(.fileSave, error: error, reason: .operationFailed, stage: ErrorIncident.Stage.failedSaveSpillCleanup)
             let draft = IncidentDraft(incident)
             draft.includeDocument = false
             draft.materialContext = nil
@@ -2525,13 +2570,13 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     // H25-15: Reconstruct the original failure draft WITHOUT calling
                     // `ErrorFeedback.capture` so restarting never records fabricated errors!
                     let restoredIncident = rec.persistedIncident ?? ErrorIncident(
-                        kind: .fileRead,
+                        kind: .fileSave,
                         source: .app,
                         phase: .failed,
                         error: nil,
                         environment: [:],
                         settings: [:],
-                        stage: rec.isArchivedOldestDraft ? "archive-save-restored" : "report-save-restored"
+                        stage: rec.isArchivedOldestDraft ? ErrorIncident.Stage.archiveSaveRestored : ErrorIncident.Stage.reportSaveRestored
                     )
                     let restoredDraft = IncidentDraft(restoredIncident)
                     restoredDraft.includeDocument = false
@@ -2581,7 +2626,119 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 for (failedURL, err) in cleanupErrors {
                     self.recordFailedSpillCleanupFailure(url: failedURL, error: err)
                 }
+                // H30-01: Reconcile any persisted material drafts saved on quit that are not
+                // already claimed by active/archived drafts or failed-save rows so users can
+                // restore or discard them and reclaim shared 64 MiB quota.
+                self.reconcileRecoveredUnsentMaterialDraftsOnLaunch {
+                    completion?()
+                }
+            }
+        }
+    }
+
+    /// Scans material spill storage for unclaimed drafts saved in earlier sessions (e.g., >24 MiB
+    /// drafts spilled cleanly on quit with no attachment job or failed report save) (H30-01).
+    func reconcileRecoveredUnsentMaterialDraftsOnLaunch(completion: (() -> Void)? = nil) {
+        var excluded = Set<UUID>()
+        excluded.insert(trackingIncident.id)
+        for archived in previousDrafts { excluded.insert(archived.id) }
+        for failed in failedReportSaves { excluded.insert(failed.originIncidentID) }
+        for overflow in overflowFailedReportSaves { excluded.insert(overflow.originIncidentID) }
+        excluded.formUnion(FeedbackMaterialWindow.activeWindowIncidentIDs)
+        FeedbackMaterialWindow.scanUnclaimedSpillDraftsAsync(excluding: excluded) { [weak self] summaries in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion?()
+                    return
+                }
+                self.recoveredUnsentDrafts = summaries
                 completion?()
+            }
+        }
+    }
+
+    /// Restores an unclaimed persisted general draft by adopting its original UUID so opening
+    /// Attach Reproduction Materials recovers the saved spill directly (H30-01).
+    @discardableResult
+    func restoreRecoveredUnsentDraft(_ incidentID: UUID, openMaterialsWindow: Bool = true) -> Bool {
+        guard !isDiscardingDraft else { return false }
+        guard let idx = recoveredUnsentDrafts.firstIndex(where: { $0.incidentID == incidentID }) else {
+            return false
+        }
+        recoveredUnsentDrafts.remove(at: idx)
+        archiveMutationGeneration &+= 1
+        if hasUnsavedEditableContent {
+            let outgoingOrder = allocateArchiveOrder(preserving: currentDraftArchiveOrder)
+            let outgoing = ArchivedDraft(
+                incident: trackingIncident,
+                notes: notes,
+                diagnostics: diagnostics,
+                includeDiagnostics: includeDiagnostics,
+                notesEditRevision: notesEditRevision,
+                diagnosticsEditRevision: diagnosticsEditRevision,
+                diagnosticsContentRevision: diagnosticsContentRevision,
+                userDiagnosticsEditRevision: userDiagnosticsEditRevision,
+                explicitDiagnosticsChoice: explicitDiagnosticsChoice,
+                userEditedDiagnostics: userEditedDiagnostics,
+                archivedAtOrder: outgoingOrder
+            )
+            previousDrafts.append(outgoing)
+        }
+        isRestoringOrResetting = true
+        isApplyingGeneratedDiagnostics = true
+        diagnosticRequestGeneration &+= 1
+        let restoredEnv = DiagnosticEnvironment.current(languagePreference: languagePreferenceProvider())
+        trackingIncident = ErrorIncident.restoredGeneralDraft(id: incidentID, environment: restoredEnv)
+        notes = ""
+        diagnostics = ""
+        includeDiagnostics = true
+        notesEditRevision = 0
+        diagnosticsEditRevision = 0
+        diagnosticsContentRevision = 0
+        userDiagnosticsEditRevision = 0
+        explicitDiagnosticsChoice = false
+        userEditedDiagnostics = false
+        currentDraftArchiveOrder = nil
+        hasInitializedDiagnostics = false
+        lastGeneratedDiagnostics = ""
+        operationActionFailure = nil
+        setManagedStatusKey("Previous draft restored.")
+        isApplyingGeneratedDiagnostics = false
+        isRestoringOrResetting = false
+        let matDraft = makeMaterialDraft()
+        if let hook = openMaterialsWindowHandlerForTesting {
+            hook(matDraft)
+        } else if openMaterialsWindow && !FeedbackPanelStyle.isRunningUnderXCTest {
+            FeedbackMaterialWindow.show(matDraft)
+        }
+        return true
+    }
+
+    /// Explicitly discards an unclaimed persisted general draft's spill files on disk and
+    /// reclaims its shared 64 MiB spill quota (H30-01).
+    func discardRecoveredUnsentDraft(_ incidentID: UUID, completion: ((Bool) -> Void)? = nil) {
+        guard !discardingRecoveredDraftIDs.contains(incidentID) else {
+            completion?(false)
+            return
+        }
+        discardingRecoveredDraftIDs.insert(incidentID)
+        _ = FeedbackMaterialWindow.discardArchivedMaterials(
+            for: incidentID,
+            isEvictedCleanup: false
+        ) { [weak self] ok, _ in
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    completion?(ok)
+                    return
+                }
+                self.discardingRecoveredDraftIDs.remove(incidentID)
+                if ok {
+                    self.recoveredUnsentDrafts.removeAll { $0.incidentID == incidentID }
+                    self.setManagedStatusKey("Saved materials discarded.")
+                } else {
+                    self.setManagedStatusKey("Could not discard saved reproduction materials. Try again.")
+                }
+                completion?(ok)
             }
         }
     }
@@ -3415,9 +3572,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
             if liveEntry.needsMaterialReassembly {
                 let originID = liveEntry.originIncidentID
-                // H29-11: When copying "Current Version", assemble parent AND materials from ONE
-                // coherent live/archived draft revision and verify before output; if the parent
-                // no longer exists, explicitly identify the frozen report before exporting it.
+                // H29-11 & H30-02: When copying "Current Version":
+                // - If the original parent draft still exists, assemble parent AND materials from ONE
+                //   coherent revision and re-verify before output (requiring re-confirmation if disk
+                //   materials changed again between warning and approval).
+                // - If the original parent draft is gone (e.g. after relaunch), first activation
+                //   explicitly identifies that only the frozen report snapshot remains; second
+                //   activation exports ONLY the stored frozen `baseBody` directly without reading
+                //   or appending later-modified disk materials!
                 let capturedLiveParent: (baseBody: String, notes: String, includeDiagnostics: Bool, diagnostics: String, notesRev: UInt64, diagRev: UInt64, diagContentRev: UInt64)?
                 if allowChangedMaterials {
                     if let currentParent = self.liveParentReportSnapshot(for: originID) {
@@ -3430,9 +3592,20 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         completion?(false)
                         return
                     } else {
-                        // Missing parent was already explicitly identified & reviewed (`frozenReportExportReviewed`):
-                        // allow proceeding with the frozen failure-time parent + current materials!
-                        capturedLiveParent = nil
+                        // H30-02: Export the stored frozen snapshot bytes directly — never read or
+                        // append post-failure disk materials that were outside the promised snapshot.
+                        if writer(baseBody) {
+                            if self.trackingIncident.id == originID {
+                                self.setManagedStatusKey("Report copied.")
+                            }
+                            completion?(true)
+                        } else {
+                            self.mutateFailedReportSave(id) { item in
+                                item.lastRetryErrorKey = "Could not copy the report. Select the text or save it instead."
+                            }
+                            completion?(false)
+                        }
+                        return
                     }
                 } else {
                     capturedLiveParent = nil
@@ -3485,11 +3658,26 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             if (revisionChanged || materialsAbsent) && !allowChangedMaterials {
                                 self.mutateFailedReportSave(id) { item in
                                     item.materialsDriftDetected = true
+                                    item.lastReviewedMaterialVersionDigest = supplement.persistentMaterialVersionDigest
                                     item.lastRetryErrorKey = "Reproduction materials changed or are unavailable since this failed save. Review the current draft before copying or saving."
                                 }
                                 if currentEntry.spilledSnapshotURL != nil {
                                     let token = self.beginRecoveryPersistenceToken()
                                     self.persistFailedSaveIndexAsync(recoveryToken: token)
+                                }
+                                completion?(false)
+                                return
+                            }
+                            // H30-02: When approving changed materials for a live parent, bind approval
+                            // to the exact material version seen at the warning; if materials changed
+                            // again between warning and click, update the observed version and require
+                            // renewed confirmation before exporting.
+                            if allowChangedMaterials,
+                               let reviewedDigest = currentEntry.lastReviewedMaterialVersionDigest,
+                               reviewedDigest != supplement.persistentMaterialVersionDigest {
+                                self.mutateFailedReportSave(id) { item in
+                                    item.lastReviewedMaterialVersionDigest = supplement.persistentMaterialVersionDigest
+                                    item.lastRetryErrorKey = "The draft changed while preparing the current version. Try again to copy the latest text."
                                 }
                                 completion?(false)
                                 return
@@ -3679,9 +3867,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             }
             if liveEntry.needsMaterialReassembly {
                 let originID = liveEntry.originIncidentID
-                // H29-11: Build "Save Current Version" parent AND supplement from ONE coherent
-                // revision of the live/archived draft and verify before output; if the parent no
-                // longer exists, explicitly identify the frozen report before exporting it.
+                // H29-11 & H30-02: Build "Save Current Version" parent AND supplement from ONE
+                // coherent revision of the live/archived draft; if the original parent draft is
+                // gone, first activation identifies that only the frozen report snapshot remains
+                // and second activation saves ONLY `baseSnapshot` directly without reading or
+                // appending later disk materials!
                 let capturedLiveParent: (baseBody: String, notes: String, includeDiagnostics: Bool, diagnostics: String, notesRev: UInt64, diagRev: UInt64, diagContentRev: UInt64)?
                 if allowChangedMaterials {
                     if let currentParent = self.liveParentReportSnapshot(for: originID) {
@@ -3695,9 +3885,9 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                         completion?(false)
                         return
                     } else {
-                        // Missing parent was already explicitly identified & reviewed (`frozenReportExportReviewed`):
-                        // allow proceeding with the frozen failure-time parent + current materials!
-                        capturedLiveParent = nil
+                        // H30-02: Save ONLY the stored frozen snapshot bytes directly!
+                        performWrite(liveEntry, baseSnapshot)
+                        return
                     }
                 } else {
                     capturedLiveParent = nil
@@ -3752,11 +3942,24 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .cancelled)
                                 self.mutateFailedReportSave(id) { item in
                                     item.materialsDriftDetected = true
+                                    item.lastReviewedMaterialVersionDigest = supplement.persistentMaterialVersionDigest
                                     item.lastRetryErrorKey = "Reproduction materials changed or are unavailable since this failed save. Review the current draft before copying or saving."
                                 }
                                 if currentEntry.spilledSnapshotURL != nil {
                                     let token = self.beginRecoveryPersistenceToken()
                                     self.persistFailedSaveIndexAsync(recoveryToken: token)
+                                }
+                                completion?(false)
+                                return
+                            }
+                            // H30-02: Bind approval to the exact material version seen at the warning.
+                            if allowChangedMaterials,
+                               let reviewedDigest = currentEntry.lastReviewedMaterialVersionDigest,
+                               reviewedDigest != supplement.persistentMaterialVersionDigest {
+                                DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .cancelled)
+                                self.mutateFailedReportSave(id) { item in
+                                    item.lastReviewedMaterialVersionDigest = supplement.persistentMaterialVersionDigest
+                                    item.lastRetryErrorKey = "The draft changed while preparing the current version. Try again to save the latest text."
                                 }
                                 completion?(false)
                                 return
@@ -5116,6 +5319,34 @@ struct FeedbackView: View {
                             }
                             .disabled(draft.isDiscardingDraft)
                         }
+                    }
+                    if !draft.recoveredUnsentDrafts.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text(feedbackText("Saved reproduction materials from an earlier session were found on disk."))
+                                .font(.caption)
+                                .foregroundColor(.primary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            ForEach(draft.recoveredUnsentDrafts) { item in
+                                HStack(spacing: 8) {
+                                    Text(String(item.incidentID.uuidString.prefix(8)))
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(.secondary)
+                                    Button(feedbackText("Restore Saved Materials")) {
+                                        _ = draft.restoreRecoveredUnsentDraft(item.incidentID)
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(draft.isDiscardingDraft || draft.discardingRecoveredDraftIDs.contains(item.incidentID))
+                                    Button(feedbackText("Discard Saved Materials")) {
+                                        draft.discardRecoveredUnsentDraft(item.incidentID)
+                                    }
+                                    .controlSize(.small)
+                                    .disabled(draft.isDiscardingDraft || draft.discardingRecoveredDraftIDs.contains(item.incidentID))
+                                }
+                            }
+                        }
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 6).fill(Color(NSColor.controlBackgroundColor)))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color(NSColor.separatorColor), lineWidth: 1))
                     }
                     Text(feedbackText("What happened? Include steps to reproduce and what you expected."))
                         .font(.headline)

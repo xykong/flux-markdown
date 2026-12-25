@@ -399,3 +399,8 @@
 "FluxMarkdown could not save a pre-repair recovery record before modifying Quick Look settings. Check disk space and permissions in Application Support, then retry `FluxMarkdown --repair-quicklook`." = "تعذر على FluxMarkdown حفظ سجل استرداد قبل تعديل إعدادات المعاينة السريعة. تحقق من مساحة القرص والأذونات في Application Support ثم أعد تشغيل `FluxMarkdown --repair-quicklook`.";
 "A selected linked resource file could not be read. Reselect or remove unavailable resources, or uncheck the attachment to continue." = "تعذر قراءة أحد ملفات الموارد المرتبطة المحددة. أعد تحديد الموارد غير المتاحة أو أزلها، أو ألغِ تحديد المرفق للمتابعة.";
 "Attachment uploaded, but the local record could not be verified in time. Click Retry Reading Attachment to check status before continuing." = "تم رفع المرفق، لكن تعذر التحقق من السجل المحلي في الوقت المناسب. انقر على «إعادة محاولة قراءة المرفق» للتحقق من الحالة قبل المتابعة.";
+"File could not be saved" = "تعذر حفظ الملف";
+"Choose another writable folder, or copy the report instead." = "اختر مجلدًا آخر قابلًا للكتابة، أو انسخ التقرير بدلًا من ذلك.";
+"Not enough local disk space to prepare the attachment. Free up space and retry, or uncheck the attachment to continue." = "لا توجد مساحة تخزين محلية كافية لتجهيز المرفق. وفّر مساحة ثم أعد المحاولة، أو ألغِ تحديد المرفق للمتابعة.";
+"Could not prepare the attachment locally. Retry, or uncheck the attachment to continue." = "تعذر تجهيز المرفق محليًا. أعد المحاولة، أو ألغِ تحديد المرفق للمتابعة.";
+"Local attachment record was already missing. Remote upload status could not be confirmed." = "سجل المرفق المحلي مفقود بالفعل. تعذر تأكيد حالة الرفع عن بُعد.";

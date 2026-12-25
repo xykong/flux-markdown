@@ -47,7 +47,7 @@ struct FeedbackAttachmentReceipt: Codable {
 }
 
 enum FeedbackAttachmentError: Error, Equatable {
-    case invalid, http(Int), tooLarge, busy, capacityReached, tampered, unreadableJournal, transientReadError, persistenceFailed, timedOut, existingReceiptMissing, existingReceiptMismatch
+    case invalid, http(Int), tooLarge, busy, existingJobConflict, capacityReached, tampered, unreadableJournal, transientReadError, persistenceFailed, timedOut, existingReceiptMissing, existingReceiptMismatch
 }
 
 enum ExistingReceiptVerificationResult {
@@ -1339,7 +1339,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                     return try repairMissingStagedZIP(&previous)
                 }
                 // Retain any already prepared/uploaded revision and its delete capability rather than overwriting it.
-                throw FeedbackAttachmentError.busy
+                throw FeedbackAttachmentError.existingJobConflict
             }
 
             let root = Self.root
@@ -1633,11 +1633,16 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                 startLineUnknown: resolvedStartLineUnknown
             )
             draft.restoredSourceDocumentMissing = true
-            if !hasVerifiedZipOnDisk {
+            if hasVerifiedZipOnDisk {
+                // H30-05: Keep an intact, integrity-verified saved reproduction.zip reviewable and
+                // explicitly reusable even when `document.txt` sidecar is missing!
+                draft.includeDocument = true
+            } else {
                 draft.includeDocument = false
             }
         }
         draft.attachmentURL = hasVerifiedZipOnDisk ? zip : nil
+        draft.attachmentZipVerified = hasVerifiedZipOnDisk
         draft.restoredUpload = true
         draft.preparedAttachmentJobKey = key
         draft.attachmentFingerprint = fingerprint

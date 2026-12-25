@@ -848,6 +848,7 @@ enum ErrorFeedback {
 
     /// Test-injectable preference provider so error-capture tests never touch live user preferences (P2-03).
     static var preferenceProvider: () -> AppearancePreference = { .shared }
+    static var probeDefaultsProvider: () -> UserDefaults = { .standard }
     /// Test-injectable update diagnostics provider so update tests never touch UserDefaults.standard (P1-02).
     static var updateDiagnosticsProvider: () -> UpdateDiagnostics = { .shared }
 
@@ -866,7 +867,7 @@ enum ErrorFeedback {
             rawSettings[key] = value
         }
         let allSettings = DiagnosticSettings.sanitize(rawSettings)
-        let settings = [.attribution, .update, .browser, .link, .fileRead, .fileTooLarge].contains(kind)
+        let settings = [.attribution, .update, .browser, .link, .fileRead, .fileSave, .fileTooLarge].contains(kind)
             ? allSettings.filter { $0.key == "uiLanguage" } : allSettings
         let uiLanguage = useCachedPreferences ? preferences.cachedUILanguage : preferences.uiLanguage
         let lang = DiagnosticEnvironment.current(languagePreference: uiLanguage)["languagePreference"] ?? "unknown"
@@ -889,7 +890,7 @@ enum ErrorFeedback {
             rawSettings[key] = value
         }
         let allSettings = DiagnosticSettings.sanitize(rawSettings)
-        let settings = [.attribution, .update, .browser, .link, .fileRead, .fileTooLarge].contains(kind)
+        let settings = [.attribution, .update, .browser, .link, .fileRead, .fileSave, .fileTooLarge].contains(kind)
             ? allSettings.filter { $0.key == "uiLanguage" } : allSettings
         var incident = ErrorIncident(kind: kind, source: source, phase: phase, scope: scope, error: error,
                                      environment: environment, settings: settings, stage: stage)
@@ -905,8 +906,8 @@ enum ErrorFeedback {
             return change.isValid ? change : nil
         } ?? []
         if source == .app, [.quickLook, .images, .previewLimit, .previewLimitBeyondApp].contains(kind) {
-            let result = UserDefaults.standard.string(forKey: "quickLookLastProbeResult") ?? "not-run"
-            incident.previewTest = ["rendered", "unconfirmed", "evidence-unavailable", "not-run"].contains(result) ? result : "not-run"
+            let result = probeDefaultsProvider().string(forKey: "quickLookLastProbeResult") ?? "not-run"
+            incident.previewTest = ErrorIncident.allowedProbeOutcomes.contains(result) ? result : "not-run"
         }
         if let scope {
             incident.steps = store.incidents.filter { $0.scope == scope }.suffix(12).map { IncidentStep(kind: $0.kind, phase: $0.phase, date: $0.date) }
@@ -1057,16 +1058,25 @@ enum ErrorFeedback {
         let notifyFailure: (IncidentDraft, Bool) -> Void = { failedDraft, unconfirmed in
             if let onDeliveryFailureHandled {
                 if !onDeliveryFailureHandled(failedDraft, unconfirmed) && !isQuickLookProcess {
-                    // Originating surface disappeared or was superseded: reopen the original draft
-                    // in an independent native window instead of dropping the browser failure (H14-16).
-                    showDraft(failedDraft, failed: true)
+                    // Originating surface disappeared or was superseded: route to the live replacement
+                    // window for the same incident (preserving its latest edits) or reopen the failed
+                    // draft in an independent native window instead of dropping the failure (H14-16, H30-09).
+                    if let liveReplacement = windows[failedDraft.incident.id] {
+                        liveReplacement.updateStatus(failed: true, unconfirmed: unconfirmed)
+                    } else {
+                        showDraft(failedDraft, failed: true, unconfirmed: unconfirmed)
+                    }
                 }
             } else if let onDeliveryFailure {
                 onDeliveryFailure(failedDraft, unconfirmed)
             } else if let failure {
                 failure(failedDraft)
             } else if !isQuickLookProcess {
-                showDraft(failedDraft, failed: true)
+                if let liveReplacement = windows[failedDraft.incident.id] {
+                    liveReplacement.updateStatus(failed: true, unconfirmed: unconfirmed)
+                } else {
+                    showDraft(failedDraft, failed: true, unconfirmed: unconfirmed)
+                }
             }
         }
 
@@ -1077,6 +1087,7 @@ enum ErrorFeedback {
             let (draft, rememberedChanged) = remember(requestDraft)
             let materialChanged = forceInvalidateConsent || rememberedChanged
             if collectSupplement, draft.includeDiagnostics, draft.incident.quickLookCheck == nil,
+               draft.incident.historyUnavailable != true,
                [.quickLook, .images, .previewLimit, .previewLimitBeyondApp, .fileRead].contains(draft.incident.kind),
                let provider = supplementProvider {
                 var finished = false
@@ -1118,6 +1129,7 @@ enum ErrorFeedback {
         guard pending.insert(draft.incident.id).inserted else { return }
         if collectSupplement, (effectivePayload?.includeDiagnostics ?? draft.includeDiagnostics),
            (effectivePayload?.incident.quickLookCheck ?? draft.incident.quickLookCheck) == nil,
+           (effectivePayload?.incident.historyUnavailable ?? draft.incident.historyUnavailable) != true,
            [.quickLook, .images, .previewLimit, .previewLimitBeyondApp, .fileRead].contains(draft.incident.kind),
            let provider = supplementProvider, Bundle.main.bundleIdentifier != "com.xykong.Markdown.QuickLook" {
             let capturedPayload = effectivePayload ?? FrozenBrowserLaunchPayload(from: draft)
@@ -1786,7 +1798,10 @@ enum ErrorFeedback {
     }
     static func showLatest() {
         guard let incident = store.incidents.last(where: { $0.phase == .failed || $0.phase == .timeout }) else { return }
-        showDraft(cachedDraft(for: incident.id) ?? IncidentDraft(incident))
+        // H30-08: Route Review Last Error through the same bounded supplement-collection review
+        // path as `report(..., review: true)` so the diagnostics shown for inspection match the
+        // exact payload submitted to GitHub (and timeout freezes the partial result).
+        report(cachedDraft(for: incident.id) ?? IncidentDraft(incident), review: true)
     }
     static func windowForTesting(incidentID: UUID) -> IncidentReportWindow? {
         windows[incidentID]

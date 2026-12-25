@@ -430,13 +430,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         window.title = ErrorFeedback.text("Report This Problem"); window.minSize = geometry.minSize
         window.contentView = FeedbackCanvasView(frame: NSRect(origin: .zero, size: geometry.initialSize))
         collapsedPreferredHeight = geometry.initialSize.height
-        // Bind default feedback submission back to this live window so Quick Look fallback
-        // submissions surface failed, unconfirmed-timeout, or local-validation outcomes directly
-        // in the editor with retry/copy/save controls instead of dropping them silently (Q21-07).
+        // Bind default feedback submission back to this live window via `onDeliveryFailureHandled`
+        // so Quick Look fallback submissions surface outcomes directly here AND, if this window is
+        // closed and replaced before a delayed browser launch fails, the failure routes to the
+        // live replacement window instead of being dropped silently (Q21-07, H30-09).
         self.openFeedback = { [weak self] submittedDraft in
-            ErrorFeedback.report(submittedDraft, onDeliveryFailure: { [weak self] failedDraft, unconfirmed in
-                guard let self, !self.isClosed, self.draft.incident.id == failedDraft.incident.id else { return }
+            ErrorFeedback.report(submittedDraft, onDeliveryFailureHandled: { [weak self] failedDraft, unconfirmed in
+                guard let self, !self.isClosed, self.draft.incident.id == failedDraft.incident.id else { return false }
                 self.updateStatus(failed: true, unconfirmed: unconfirmed)
+                return true
             })
         }
 
@@ -965,6 +967,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.attachmentZipSHA256 = nil
         draft.preparedAttachmentJobKey = nil
         draft.clearUploadedReceipt()
+        syncManualCopyFallbackIfVisible()
         draft.restoredUpload = false
         revealFile.isEnabled = false
     }
@@ -1835,6 +1838,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.attachmentURL = nil
             draft.attachmentZipVerified = false
             draft.clearUploadedReceipt()
+            syncManualCopyFallbackIfVisible()
             reviewedPackage = nil
             attachmentInfo.stringValue = ErrorFeedback.text("Document excluded."); revealFile.isEnabled = false
             pendingConsent = nil
@@ -2020,7 +2024,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     persistedProbeHook?(Thread.isMainThread)
                     if let loaded = try? FeedbackAttachmentJob.load(incidentID),
                        loaded.key == jobMeta.key,
-                       loaded.document == snapshotDocument,
+                       (loaded.document == snapshotDocument || (snapshotDocument == nil && snapshotRestoredUpload && loaded.document.isEmpty)),
                        (loaded.sharePublic ?? false) == snapshotSharePublic,
                        loaded.includeDiagnostics == snapshotIncludeDiagnostics,
                        (!snapshotIncludeDiagnostics || loaded.notes == snapshotNotes),
@@ -2213,6 +2217,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     // whose package fingerprint differs, while preserving the old job key for deletion (Q20-01).
                     if self.draft.uploadedAttachmentFingerprint != fp {
                         self.draft.clearUploadedReceipt()
+                        self.syncManualCopyFallbackIfVisible()
                     }
                     self.reviewedPackage = ReviewedPackage(url: finalURL, fingerprint: fp, zipSHA256: finalSHA, selection: boundLiveConsent)
                     self.revealFile.isEnabled = true
@@ -2559,12 +2564,32 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
                 self.setActionableStatusError(ErrorFeedback.text("The attachment package does not match the reviewed file. Delete it or prepare it again before continuing."))
                 return
+            } catch FeedbackAttachmentError.existingJobConflict {
+                guard !self.isClosed else { return }
+                self.manageAttachmentsButton.isHidden = true
+                self.deleteAttachment.isHidden = !self.hasPersistedJob()
+                let conflictMsg = ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue.")
+                self.refreshAttachmentInfoFromPersistedState(fallback: conflictMsg)
+                self.setActionableStatusError(conflictMsg)
+                return
             } catch {
                 guard !self.isClosed else { return }
                 self.manageAttachmentsButton.isHidden = true
                 self.deleteAttachment.isHidden = !self.hasPersistedJob()
-                self.refreshAttachmentInfoFromPersistedState(fallback: ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue."))
-                self.setActionableStatusError(ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue."))
+                let nsErr = error as NSError
+                let isOutOfSpace = (nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileWriteOutOfSpaceError)
+                    || (nsErr.domain == NSPOSIXErrorDomain && nsErr.code == Int(ENOSPC))
+                let prepMsg: String
+                if isOutOfSpace {
+                    // H30-11: Distinguish local disk-space / staging I/O failures from prior-job conflicts.
+                    prepMsg = ErrorFeedback.text("Not enough local disk space to prepare the attachment. Free up space and retry, or uncheck the attachment to continue.")
+                } else if self.hasPersistedJob() && (error as? FeedbackAttachmentError) == .busy {
+                    prepMsg = ErrorFeedback.text("Could not prepare upload. Delete the previous uploaded attachment before changing it, or exclude the file to continue.")
+                } else {
+                    prepMsg = ErrorFeedback.text("Could not prepare the attachment locally. Retry, or uncheck the attachment to continue.")
+                }
+                self.refreshAttachmentInfoFromPersistedState(fallback: prepMsg)
+                self.setActionableStatusError(prepMsg)
                 return
             }
             self.manageAttachmentsButton.isHidden = true
@@ -2663,6 +2688,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.draft.uploadedAttachmentReference = receipt.visibility == "private" ? receipt.reference : nil
                 self.draft.uploadedAttachmentFingerprint = preparedJob.fingerprint
                 self.draft.uploadedAttachmentVisibility = receipt.visibility
+                self.syncManualCopyFallbackIfVisible()
                 self.attachmentInfo.stringValue = ErrorFeedback.text(receipt.visibility == "private" ? "Attachment submitted privately; only maintainers can retrieve it." : "Attachment uploaded and download verified.")
                 self.openFeedback(self.draft)
             } catch FeedbackAttachmentError.existingReceiptMissing {
@@ -2835,7 +2861,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.refreshAttachmentInfoFromPersistedState()
                     self.status.stringValue = ErrorFeedback.text("Attachment changed since review. Review the updated attachment before deleting.")
                 case .notFound:
-                    // Genuinely absent on disk (H9-32).
+                    // H30-04: Missing local record proves only local absence — never claim the
+                    // local draft was discarded or that a remote upload was removed! Match My Feedback's
+                    // honest unconfirmed-remote guidance and expose Open My Feedback for refresh/follow-up.
+                    let savedReference = self.draft.uploadedAttachmentReference
+                        ?? (self.cachedMetadataInspection.flatMap { inspection -> String? in
+                            if case .loaded(let meta) = inspection { return meta.receipt?.reference }
+                            return nil
+                        })
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
                     self.draft.restoredUpload = false
@@ -2843,7 +2876,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.displayedDeleteJobState = .none
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
-                    self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
+                    self.manageAttachmentsButton.isHidden = false
+                    let missingMsg = ErrorFeedback.text("Local attachment record was already missing. Remote upload status could not be confirmed.")
+                    if let savedReference, !savedReference.isEmpty {
+                        self.attachmentInfo.stringValue = "\(missingMsg) (\(savedReference))"
+                    } else {
+                        self.attachmentInfo.stringValue = missingMsg
+                    }
+                    self.setActionableStatusError(missingMsg)
+                    self.syncManualCopyFallbackIfVisible()
                 case .serverRevoked:
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
@@ -2920,6 +2961,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         cancelActiveVerify()
         draft.shareAttachment = sender.state == .on
         draft.clearUploadedReceipt()
+        syncManualCopyFallbackIfVisible()
         // Sharing toggle does not change ZIP contents when a reviewed package already matches inputs;
         // update visibility on it and clear any cancelled pre-upload verification busy state (Q25-10).
         if let existing = reviewedPackage, matchesPackageInputs(existing.selection, currentConsentSnapshot()) {
@@ -2945,6 +2987,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         cancelActivePrepare()
         cancelActiveVerify()
         draft.includeDocument = sender.state == .on
+        syncManualCopyFallbackIfVisible()
         prepareAttachment()
     }
     @objc private func reviewAttachment() { if let url = draft.attachmentURL { NSWorkspace.shared.activateFileViewerSelecting([url]) } }
@@ -3112,6 +3155,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             draft.attachmentZipVerified = false
             draft.preparedAttachmentJobKey = nil
             draft.clearUploadedReceipt()
+            syncManualCopyFallbackIfVisible()
             draft.materialRevision &+= 1
             // Keep displayedMaterialRevision synchronized with local document replacement so the
             // user's first Continue click proceeds immediately without rebuilding the ZIP (S5-27, H5-08).

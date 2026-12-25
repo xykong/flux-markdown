@@ -35,7 +35,9 @@ struct WindowAccessor: NSViewRepresentable {
             return
         }
         deferredSearchPlacements.removeObject(forKey: window)
-        binding.store?.discard(for: binding.url, id: binding.id, canonicalPath: binding.canonicalPath)
+        // H30-10: Discard strictly by stable placement ID with ZERO synchronous symlink resolution
+        // on the main thread when closing/reusing a window while other placements remain pending.
+        binding.store?.discard(id: binding.id)
     }
 
     /// Transfers ownership of an unowned deferred binding (or one matching the coordinator's URL)

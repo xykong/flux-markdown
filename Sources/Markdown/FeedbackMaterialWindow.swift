@@ -2874,6 +2874,96 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         return String(format: "%@.draft-%016llx-%08llx-%@.json", id.uuidString, micros, seq, UUID().uuidString)
     }
 
+    /// Lightweight summary of an unclaimed persisted material spill on disk discovered across
+    /// relaunches so unsent general drafts saved on quit remain restorable and discardable (H30-01).
+    struct RecoveredSpillDraftSummary: Identifiable, Equatable {
+        var id: UUID { incidentID }
+        let incidentID: UUID
+        let fileCount: Int
+        let totalBytes: Int
+        let latestModifiedAt: Date
+    }
+
+    static var activeWindowIncidentIDs: Set<UUID> {
+        Set(retained.filter { !$0.value.isClosed }.keys)
+    }
+
+    /// Parses the leading incident UUID from a recognized material spill filename
+    /// (`<UUID>.json`, `<UUID>.new-draft.json`, or `<UUID>.draft-*.json`).
+    private static func extractIncidentID(fromSpillFilename filename: String) -> UUID? {
+        guard filename.hasSuffix(".json"), !filename.hasPrefix(".") else { return nil }
+        guard filename.count >= 41 else { return nil } // 36 UUID + ".json"
+        let prefix = String(filename.prefix(36))
+        guard let uuid = UUID(uuidString: prefix) else { return nil }
+        guard isSpillFilename(filename, for: uuid) else { return nil }
+        return uuid
+    }
+
+    /// Scans the material spill directory off-main for persisted drafts not claimed by any active
+    /// draft, archived draft, failed-save row, or open materials editor (H30-01).
+    static func scanUnclaimedSpillDraftsAsync(
+        excluding excludedIDs: Set<UUID>,
+        in directory: URL? = nil,
+        completion: @escaping ([RecoveredSpillDraftSummary]) -> Void
+    ) {
+        let dir = directory ?? spillDirectory
+        let enumerator = spillDirectoryEnumeratorForTesting
+        enqueueSpillWork { _ in
+            var grouped: [UUID: (count: Int, bytes: Int, mtime: Date)] = [:]
+            if let enumerator {
+                if let listed = try? enumerator(dir) {
+                    for item in listed {
+                        guard let id = Self.extractIncidentID(fromSpillFilename: item.url.lastPathComponent),
+                              !excludedIDs.contains(id) else { continue }
+                        let existing = grouped[id] ?? (0, 0, .distantPast)
+                        grouped[id] = (
+                            count: existing.count + 1,
+                            bytes: existing.bytes + max(0, item.size),
+                            mtime: max(existing.mtime, item.mtime)
+                        )
+                    }
+                }
+            } else if let listed = try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+            ) {
+                for url in listed {
+                    guard let id = Self.extractIncidentID(fromSpillFilename: url.lastPathComponent),
+                          !excludedIDs.contains(id) else { continue }
+                    let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
+                    guard values?.isRegularFile == true, values?.isSymbolicLink != true else { continue }
+                    let size = max(0, values?.fileSize ?? 0)
+                    let mtime = values?.contentModificationDate ?? .distantPast
+                    let existing = grouped[id] ?? (0, 0, .distantPast)
+                    grouped[id] = (
+                        count: existing.count + 1,
+                        bytes: existing.bytes + size,
+                        mtime: max(existing.mtime, mtime)
+                    )
+                }
+            }
+            let summaries = grouped.map { id, info in
+                RecoveredSpillDraftSummary(
+                    incidentID: id,
+                    fileCount: info.count,
+                    totalBytes: info.bytes,
+                    latestModifiedAt: info.mtime
+                )
+            }.sorted { lhs, rhs in
+                if lhs.latestModifiedAt != rhs.latestModifiedAt {
+                    return lhs.latestModifiedAt > rhs.latestModifiedAt
+                }
+                return lhs.incidentID.uuidString < rhs.incidentID.uuidString
+            }
+            DispatchQueue.main.async {
+                for s in summaries {
+                    Self.incidentsWithSpillFiles.insert(s.incidentID)
+                }
+                completion(summaries)
+            }
+        }
+    }
+
     private static func isSpillFilename(_ filename: String, for id: UUID) -> Bool {
         let prefix = id.uuidString
         return filename == "\(prefix).json"

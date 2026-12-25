@@ -1606,29 +1606,17 @@ enum QuickLookRegistration {
             return false
         }
 
-        // H17-29, H22-20: Reject unknown schema versions or unrecognized transaction states so an
-        // incomplete/future active record is never silently committed and deleted.
-        let schemaVersion: Int?
-        if let rawSchema = json["schemaVersion"] {
-            guard let versionNum = strictInt(rawSchema), versionNum == 1 || versionNum == 2 else {
-                return false
-            }
-            schemaVersion = versionNum
-        } else {
-            schemaVersion = nil
-        }
-
+        // H17-29, H22-20, H30-13: Share the exact schema & required-field classifier with
+        // `--quicklook-diagnostics` so invalid or unsupported records are handled identically.
         let effectiveMaxBytes = recoveredLegacyOversized ? maxLegacyOversizedLedgerRecoveryBytes : maxLedgerBytes
-
-        if schemaVersion == 2 {
-            guard let txID = json["transactionID"] as? String, !txID.isEmpty else {
-                return false
-            }
-            guard let txState = json["transactionState"] as? String,
-                  txState == "committed" || txState == "active" else {
-                return false
-            }
-            if txState == "committed" {
+        let schemaVersion: Int?
+        let expectedTxID: String?
+        switch classifyRepairLedgerRecord(json) {
+        case .unsupportedSchema, .invalid:
+            return false
+        case .committed(let ver, let txID):
+            if ver == 2 {
+                guard let txID else { return false }
                 // Use the same bounded read cap as initial recovery so an oversized committed v2
                 // legacy ledger confirms its transaction ID and retires cleanly on first launch (H24-41).
                 if readTransactionID(at: targetURL, maxBytes: effectiveMaxBytes) == txID {
@@ -1637,27 +1625,15 @@ enum QuickLookRegistration {
                 }
                 return true
             }
-            guard validateCompleteActiveV2Ledger(json) else {
-                // Leave incomplete active v2 record intact without mutating system state (H22-20).
-                return false
+            if txID == nil || readTransactionID(at: targetURL, maxBytes: effectiveMaxBytes) == txID {
+                let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
+                try? remover(targetURL)
             }
-        } else if let rawTxState = json["transactionState"] {
-            guard let txState = rawTxState as? String,
-                  txState == "committed" || txState == "active" else {
-                return false
-            }
-            // H15-01: A terminal committed app-owned transaction succeeded completely — remove the
-            // ledger record cleanly without replaying ANY rollback commands.
-            if txState == "committed" {
-                let expectedTxID = json["transactionID"] as? String
-                if expectedTxID == nil || readTransactionID(at: targetURL, maxBytes: effectiveMaxBytes) == expectedTxID {
-                    let remover = removeLedgerProvider ?? { try FileManager.default.removeItem(at: $0) }
-                    try? remover(targetURL)
-                }
-                return true
-            }
+            return true
+        case .active(let ver, let txID):
+            schemaVersion = ver
+            expectedTxID = txID
         }
-        let expectedTxID = json["transactionID"] as? String
 
         let appIdentifier = "com.xykong.Markdown"
         @inline(__always) func sameApp(_ lhs: String?, _ rhs: String?) -> Bool {
@@ -3198,6 +3174,63 @@ enum QuickLookRegistration {
 
     /// Read-only, path-free pending repair ledger status for `--quicklook-diagnostics` (H29-25).
     /// Creates no lock files or directories and never echoes paths or raw JSON contents.
+    /// Side-effect-free schema and required-field classifier shared between `--quicklook-diagnostics`
+    /// and startup repair reconciliation so invalid schema-2 records (e.g. `committed` without
+    /// `transactionID`) or unsupported numeric schemas are never reported as valid states (H30-13).
+    enum RepairLedgerClassification: Equatable {
+        case committed(schemaVersion: Int?, transactionID: String?)
+        case active(schemaVersion: Int?, transactionID: String?)
+        case unsupportedSchema
+        case invalid
+    }
+
+    static func classifyRepairLedgerRecord(_ json: [String: Any]) -> RepairLedgerClassification {
+        let schemaVersion: Int?
+        if let rawSchema = json["schemaVersion"] {
+            guard let versionNum = strictInt(rawSchema) else {
+                return .invalid
+            }
+            guard versionNum == 1 || versionNum == 2 else {
+                return .unsupportedSchema
+            }
+            schemaVersion = versionNum
+        } else {
+            schemaVersion = nil
+        }
+
+        if schemaVersion == 2 {
+            guard let txID = json["transactionID"] as? String, !txID.isEmpty else {
+                return .invalid
+            }
+            guard let txState = json["transactionState"] as? String else {
+                return .invalid
+            }
+            if txState == "committed" {
+                return .committed(schemaVersion: 2, transactionID: txID)
+            }
+            if txState == "active" {
+                return validateCompleteActiveV2Ledger(json) ? .active(schemaVersion: 2, transactionID: txID) : .invalid
+            }
+            return .invalid
+        }
+
+        if let rawTxState = json["transactionState"] {
+            guard let txState = rawTxState as? String else {
+                return .invalid
+            }
+            let txID = json["transactionID"] as? String
+            if txState == "committed" {
+                return .committed(schemaVersion: schemaVersion, transactionID: txID)
+            }
+            if txState == "active" {
+                return .active(schemaVersion: schemaVersion, transactionID: txID)
+            }
+            return .invalid
+        }
+        // Valid legacy schema-nil/v1 ledger written before `transactionState` existed.
+        return .active(schemaVersion: schemaVersion, transactionID: json["transactionID"] as? String)
+    }
+
     static func readOnlyPendingLedgerStatus(at ledgerURL: URL? = nil) -> String {
         let targetURL = ledgerURL ?? resolvedDefaultGUILedgerURL()
         guard ledgerPathNeedsInspection(at: targetURL) else {
@@ -3209,20 +3242,19 @@ enum QuickLookRegistration {
         case .unreadable:
             return "unreadable"
         case .data(let data):
-            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let state = json["transactionState"] as? String else {
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 return "unreadable"
             }
-            if state == "committed" {
+            switch classifyRepairLedgerRecord(json) {
+            case .committed:
                 return "committed"
-            }
-            if state == "active" {
-                if let schema = strictInt(json["schemaVersion"]), schema == 2 {
-                    return validateCompleteActiveV2Ledger(json) ? "active" : "unreadable"
-                }
+            case .active:
                 return "active"
+            case .unsupportedSchema:
+                return "unsupported"
+            case .invalid:
+                return "unreadable"
             }
-            return "unreadable"
         }
     }
 

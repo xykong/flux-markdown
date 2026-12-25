@@ -404,3 +404,8 @@
 "FluxMarkdown could not save a pre-repair recovery record before modifying Quick Look settings. Check disk space and permissions in Application Support, then retry `FluxMarkdown --repair-quicklook`." = "FluxMarkdown 在修改快速查看设置前无法保存修复前恢复记录。请检查 Application Support 的磁盘空间与权限，然后重试 `FluxMarkdown --repair-quicklook`。";
 "A selected linked resource file could not be read. Reselect or remove unavailable resources, or uncheck the attachment to continue." = "无法读取某个已选择的关联资源文件。请重新选择或移除不可用的资源，或取消勾选附件以继续。";
 "Attachment uploaded, but the local record could not be verified in time. Click Retry Reading Attachment to check status before continuing." = "附件已上传，但未能及时验证本地记录。请点击“重试读取附件”检查状态后再继续。";
+"File could not be saved" = "无法保存文件";
+"Choose another writable folder, or copy the report instead." = "请选择其他可写文件夹，或改为复制报告。";
+"Not enough local disk space to prepare the attachment. Free up space and retry, or uncheck the attachment to continue." = "本地磁盘空间不足，无法准备附件。请清理空间后重试，或取消勾选附件以继续。";
+"Could not prepare the attachment locally. Retry, or uncheck the attachment to continue." = "无法在本地准备附件。请重试，或取消勾选附件以继续。";
+"Local attachment record was already missing. Remote upload status could not be confirmed." = "本地附件记录已不存在，无法确认远端上传文件的状态。";

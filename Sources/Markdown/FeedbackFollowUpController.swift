@@ -1797,10 +1797,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         guard let self else { return }
                         if saved {
                             self.directRegistrationQueue.async { [weak self] in
-                                PendingDirectFeedbackRegistration.acknowledge(toAck, in: directory)
+                                // H30-07: Only clear Stop Tracking suppression for markers confirmed
+                                // absent on disk so Finder-locked/unremovable markers never revive
+                                // an explicitly untracked report on the next refresh!
+                                let confirmedAbsent = PendingDirectFeedbackRegistration.acknowledge(toAck, in: directory)
                                 Task { @MainActor [weak self] in
                                     guard let self else { return }
-                                    for id in alreadyDurableIDs {
+                                    for id in alreadyDurableIDs where confirmedAbsent.contains(id) {
                                         self.clearSuppressedDirectRegistration(id)
                                     }
                                     self.finishDirectRegistrationDrainCycle()
@@ -1814,10 +1817,10 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 } else if !alreadyDurableIDs.isEmpty {
                     let toAck = alreadyDurableIDs
                     self.directRegistrationQueue.async { [weak self] in
-                        PendingDirectFeedbackRegistration.acknowledge(toAck, in: directory)
+                        let confirmedAbsent = PendingDirectFeedbackRegistration.acknowledge(toAck, in: directory)
                         Task { @MainActor [weak self] in
                             guard let self else { return }
-                            for id in toAck {
+                            for id in toAck where confirmedAbsent.contains(id) {
                                 self.clearSuppressedDirectRegistration(id)
                             }
                             self.finishDirectRegistrationDrainCycle()
