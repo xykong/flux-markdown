@@ -55,9 +55,42 @@ function collectTargets(text) {
   const tokens = md.parse(text, env);
   const targets = [];
 
+  // B30-30: Track inline line offsets (`softbreak`, `hardbreak`, and embedded `\n` in inline
+  // tokens) within each container so multi-line paragraphs and list items report the exact 1-based
+  // source line of each link/image instead of collapsing everything to the container's first line!
+  function walkInlineChildren(children, state) {
+    for (const child of children || []) {
+      const curLine = state.baseLine !== null ? state.baseLine + state.lineOffset : null;
+      if (child.type === 'link_open') {
+        const href = child.attrGet('href');
+        if (typeof href === 'string' && href.trim()) {
+          targets.push({ href: href.trim(), line: curLine });
+        }
+      } else if (child.type === 'image') {
+        const src = child.attrGet('src');
+        if (typeof src === 'string' && src.trim()) {
+          targets.push({ href: src.trim(), line: curLine });
+        }
+      }
+      if (child.type === 'softbreak' || child.type === 'hardbreak') {
+        state.lineOffset += 1;
+      } else if (typeof child.content === 'string' && child.content.includes('\n')) {
+        const nlMatches = child.content.match(/\n/g);
+        if (nlMatches) state.lineOffset += nlMatches.length;
+      }
+      if (child.children && child.children.length > 0) {
+        walkInlineChildren(child.children, state);
+      }
+    }
+  }
+
   function walk(list, inheritedLine = null) {
     for (const tok of list || []) {
       const tokLine = tok.map ? tok.map[0] + 1 : inheritedLine;
+      if (tok.type === 'inline' && tok.children && tok.children.length > 0) {
+        walkInlineChildren(tok.children, { baseLine: tokLine, lineOffset: 0 });
+        continue;
+      }
       if (tok.type === 'link_open') {
         const href = tok.attrGet('href');
         if (typeof href === 'string' && href.trim()) {

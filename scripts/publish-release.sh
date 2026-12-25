@@ -603,10 +603,11 @@ if [ -n "${HOMEBREW_TAP_REPO:-}" ]; then
         exit 1
     fi
 fi
-if [ -n "${HOMEBREW_TAP_DIR:-}" ]; then
+if [ "$FEED_ONLY" -ne 1 ] && [ -n "${HOMEBREW_TAP_DIR:-}" ]; then
     verify_origin_matches_target_repo "$CANONICAL_HOMEBREW_TAP_REPO" "$HOMEBREW_TAP_DIR"
 fi
 STAGE="preflight"
+validate_git_index_lock_timeout
 verify_origin_matches_target_repo
 acquire_release_operation_lock "$TARGET_REPO" "$NEW_FULL_VERSION"
 LOCK_HELD=1
@@ -686,6 +687,7 @@ else:
     _gis_ns = vars(_gis_mod)
 sync_git_index_entries_atomically = _gis_ns['sync_git_index_entries_atomically']
 verify_live_index_reconciled = _gis_ns['verify_live_index_reconciled']
+parse_git_index_lock_timeout = _gis_ns['parse_git_index_lock_timeout']
 if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE'):
     Path(os.environ['FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
 if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_RELEASE_FILE'):
@@ -701,9 +703,10 @@ sync_entries = {
         'new_oid': rec['blob_oid'],
     }
 }
-lock_to = float(os.environ.get('FLUX_GIT_INDEX_LOCK_TIMEOUT', '5.0'))
+lock_to = parse_git_index_lock_timeout()
 sync_ok, _ = sync_git_index_entries_atomically(
-    '.', sync_entries, lock_timeout=lock_to, marker_hint=marker
+    '.', sync_entries, lock_timeout=lock_to, marker_hint=marker,
+    expected_branch_ref='refs/heads/master', expected_head_oid=cur_head,
 )
 if not sync_ok:
     sys.exit(
@@ -1650,7 +1653,15 @@ try:
         except OSError:
             pass
         raise
-    subprocess.run(['git', 'update-ref', '-m', f'commit: {commit_msg}', 'HEAD', new_commit, old_head], check=True)
+    _gis_pre = {}
+    if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
+        exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_pre)
+    else:
+        sys.path.insert(0, str(Path(script_dir_s).resolve()))
+        import git_index_sync as _gis_mod_pre
+        _gis_pre = vars(_gis_mod_pre)
+    lock_to = _gis_pre['parse_git_index_lock_timeout']()
+    _gis_pre['advance_branch_ref_checked']('.', 'refs/heads/master', new_commit, old_head, commit_msg)
     if os.environ.get('FLUX_TEST_STOP_AFTER_APPCAST_UPDATE_REF') == '1':
         os._exit(96)
 finally:
@@ -1659,8 +1670,8 @@ finally:
     except OSError:
         pass
 
-# B29-04: Synchronize the real index atomically under Git's `index.lock`, preserving any
-# concurrent staged edit on appcast.xml!
+# B29-04 & B30-03: Synchronize the real index atomically under Git's `index.lock` with signal
+# deferral and verified inode cleanup, preserving any concurrent staged edit on appcast.xml!
 _gis_ns = {}
 if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
     exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
@@ -1670,6 +1681,7 @@ else:
     _gis_ns = vars(_gis_mod)
 sync_git_index_entries_atomically = _gis_ns['sync_git_index_entries_atomically']
 verify_live_index_reconciled = _gis_ns['verify_live_index_reconciled']
+parse_git_index_lock_timeout = _gis_ns['parse_git_index_lock_timeout']
 if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE'):
     Path(os.environ['FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
 if os.environ.get('FLUX_TEST_APPCAST_BEFORE_INDEX_SYNC_RELEASE_FILE'):
@@ -1685,9 +1697,10 @@ sync_entries = {
         'new_oid': blob_oid,
     }
 }
-lock_to = float(os.environ.get('FLUX_GIT_INDEX_LOCK_TIMEOUT', '5.0'))
+lock_to = parse_git_index_lock_timeout()
 sync_ok, _ = sync_git_index_entries_atomically(
-    '.', sync_entries, lock_timeout=lock_to, marker_hint=ac_marker
+    '.', sync_entries, lock_timeout=lock_to, marker_hint=ac_marker,
+    expected_branch_ref='refs/heads/master', expected_head_oid=new_commit,
 )
 if not sync_ok:
     sys.exit(
@@ -1820,6 +1833,16 @@ PY_FEED_CFG
 
 verify_public_sparkle_feed_readback
 SPARKLE_CHANNEL_STATUS="complete"
+# B30-22: Finish --feed-only recovery immediately after public Sparkle feed readback succeeds;
+# never invoke update-homebrew-cask.sh and preserve any existing durable Homebrew channel status!
+if [ "$FEED_ONLY" -eq 1 ]; then
+    load_existing_checkpoint "$MANIFEST_SHA256"
+    HOMEBREW_CHANNEL_STATUS="$DURABLE_HOMEBREW_STATUS"
+    COMPLETED=1
+    record "github=complete sparkle=complete homebrew=${HOMEBREW_CHANNEL_STATUS} (v$NEW_FULL_VERSION)" 1
+    printf 'Sparkle feed verified (--feed-only): %s (%s); Homebrew untouched (status=%s).\n' "$TAG" "$TARGET_REPO" "$HOMEBREW_CHANNEL_STATUS"
+    exit 0
+fi
 record "github=complete sparkle=complete homebrew=pending (v$NEW_FULL_VERSION)" 1
 
 STAGE=homebrew

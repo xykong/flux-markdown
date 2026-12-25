@@ -286,13 +286,15 @@ function extractActiveLocalScripts(htmlPath) {
     if (/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(rawSrc) || rawSrc.includes('\\')) {
       throw new Error(`External or scheme-qualified script src is not allowed in ${htmlPath}: ${rawSrc}`);
     }
-    // B28-27: Resolve against a static page URL first so directory URLs (`redirect.js/`,
-    // `redirect.js/.`, `redirect.js/..`) are rejected before mapping to local files!
+    // B28-27 & B30-25: Resolve against the deployed `/go/` base URL, verify the resolved pathname
+    // stays under `/go/`, and strip `/go/` exactly once before mapping to the local `go/` directory
+    // so `../redirect.js` and `/redirect.js` are rejected while `redirect.js` and `/go/redirect.js` pass!
     const rawPathOnly = rawSrc.split('#', 1)[0].split('?', 1)[0];
     if (!rawPathOnly || rawPathOnly.endsWith('/') || /(?:^|\/)\.\.?$/.test(rawPathOnly)) {
       throw new Error(`Directory or non-file script src is not allowed in ${htmlPath}: ${rawSrc}`);
     }
-    const baseUrl = new URL('https://redirect.local/');
+    const deployPrefix = '/go/';
+    const baseUrl = new URL(`https://redirect.local${deployPrefix}`);
     let resolvedUrl;
     try {
       resolvedUrl = new URL(rawSrc, baseUrl);
@@ -305,7 +307,14 @@ function extractActiveLocalScripts(htmlPath) {
     if (!resolvedUrl.pathname || resolvedUrl.pathname.endsWith('/')) {
       throw new Error(`Directory script src URL is not allowed in ${htmlPath}: ${rawSrc}`);
     }
-    const relSegments = resolvedUrl.pathname.slice(1).split('/');
+    if (!resolvedUrl.pathname.startsWith(deployPrefix)) {
+      throw new Error(`Script src escapes deployed ${deployPrefix} prefix in ${htmlPath}: ${rawSrc} (resolved: ${resolvedUrl.pathname})`);
+    }
+    const relAfterPrefix = resolvedUrl.pathname.slice(deployPrefix.length);
+    if (!relAfterPrefix || relAfterPrefix.endsWith('/')) {
+      throw new Error(`Empty or directory script src under ${deployPrefix} in ${htmlPath}: ${rawSrc}`);
+    }
+    const relSegments = relAfterPrefix.split('/');
     const decodedSegments = [];
     for (const seg of relSegments) {
       let dec;

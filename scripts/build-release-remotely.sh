@@ -1120,9 +1120,17 @@ def _run_remote_build() -> None:
     sealed_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-sealed-', dir=str(build_root)))
     os.chmod(sealed_dir, 0o700)
     extract_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-extract-', dir=str(build_root)))
+    initial_extract_dev_ino = _dir_identity_or_none(extract_dir) or ''
     published_extract = False
     preserve_extract_dir = False
     swapped_with_prev = False
+    import ctypes as _ctypes_clean
+
+    def _rename_excl_dirs_outer(src_dir: Path, dst_dir: Path) -> bool:
+        libc = _ctypes_clean.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+        libc.renameatx_np.argtypes = [_ctypes_clean.c_int, _ctypes_clean.c_char_p, _ctypes_clean.c_int, _ctypes_clean.c_char_p, _ctypes_clean.c_uint]
+        libc.renameatx_np.restype = _ctypes_clean.c_int
+        return libc.renameatx_np(-2, os.fsencode(str(src_dir)), -2, os.fsencode(str(dst_dir)), 0x00000004) == 0
     try:
         rc, out, err = run_bounded(['gh', 'run', 'download', run_id, '--repo', target_repo, '-n', 'release-app', '-D', str(dl_dir)])
         if rc == 124:
@@ -1352,6 +1360,12 @@ def _run_remote_build() -> None:
                     if output_dir.exists() or output_dir.is_symlink():
                         if _dir_identity_or_none(extract_dir) != verified_cand_dev_ino or _bundle_tree_inventory_sha_or_none(extract_dir) != verified_cand_tree_sha:
                             raise RuntimeError(f'verified candidate extraction {extract_dir} changed before promotion; preserving previous output')
+                        # B30-19: Recheck absolute monotonic deadline AFTER candidate inventory hashing
+                        # and immediately BEFORE atomic exchange!
+                        if remaining_budget() <= 0:
+                            raise _PromotionTimeoutExpired(
+                                f'Shared remote release build deadline exceeded after candidate verification for run {run_id}'
+                            )
                         prev_dev_ino = _dir_identity_or_none(output_dir) or ''
                         if _atomic_swap_dirs(extract_dir, output_dir):
                             # B29-03: Mark exchange immediately BEFORE reading either tree so any
@@ -1364,8 +1378,74 @@ def _run_remote_build() -> None:
                                 raise RuntimeError(f'promoted output {output_dir} failed post-swap verification')
                             published_extract = True
                             swapped_with_prev = False
-                            # Old output_dir now lives at extract_dir and is retired only after verification!
-                            shutil.rmtree(extract_dir, ignore_errors=True)
+                            # B30-04: Quarantine displaced previous output under a private dir and
+                            # verify its exact `(dev:ino)` matches `prev_dev_ino` before deleting!
+                            # On mismatch or cleanup failure, preserve paths and recovery sidecar!
+                            q_disp_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-displaced-', dir=str(build_root)))
+                            q_disp_id = _dir_identity_or_none(q_disp_dir) or ''
+                            q_disp_prev = q_disp_dir / 'prev'
+                            if not _rename_excl_dirs(extract_dir, q_disp_prev):
+                                try:
+                                    os.rmdir(q_disp_dir)
+                                except OSError:
+                                    pass
+                                atomic_write_json(promo_state_path, {
+                                    'version': expected_version,
+                                    'run_id': run_id,
+                                    'phase': 'displaced_cleanup_pending',
+                                    'output_dir': str(output_dir),
+                                    'displaced_prev': str(extract_dir),
+                                    'prev_dev_ino': prev_dev_ino,
+                                    'candidate_dev_ino': verified_cand_dev_ino,
+                                })
+                                raise RuntimeError(
+                                    f'Promoted {output_dir}, but could not quarantine displaced directory {extract_dir} '
+                                    f'for verified cleanup; retained recovery sidecar {promo_state_path}'
+                                )
+                            cur_disp_id = _dir_identity_or_none(q_disp_prev)
+                            if not prev_dev_ino or cur_disp_id != prev_dev_ino:
+                                restored_foreign_loc = str(q_disp_prev)
+                                if _rename_excl_dirs(q_disp_prev, extract_dir):
+                                    restored_foreign_loc = str(extract_dir)
+                                    try:
+                                        os.rmdir(q_disp_dir)
+                                    except OSError:
+                                        pass
+                                atomic_write_json(promo_state_path, {
+                                    'version': expected_version,
+                                    'run_id': run_id,
+                                    'phase': 'displaced_cleanup_mismatch',
+                                    'output_dir': str(output_dir),
+                                    'displaced_prev': restored_foreign_loc,
+                                    'expected_prev_dev_ino': prev_dev_ino,
+                                    'observed_dev_ino': cur_disp_id,
+                                    'candidate_dev_ino': verified_cand_dev_ino,
+                                })
+                                raise RuntimeError(
+                                    f'Promoted {output_dir}, but displaced directory identity mismatch '
+                                    f'(observed={cur_disp_id!r}, expected={prev_dev_ino!r}); preserved untouched at '
+                                    f'{restored_foreign_loc} with recovery sidecar {promo_state_path}'
+                                )
+                            try:
+                                if os.environ.get('FLUX_TEST_FAIL_DISPLACED_CLEANUP') == '1':
+                                    raise OSError('injected displaced directory cleanup failure')
+                                shutil.rmtree(q_disp_prev)
+                                os.rmdir(q_disp_dir)
+                            except OSError as disp_rm_err:
+                                atomic_write_json(promo_state_path, {
+                                    'version': expected_version,
+                                    'run_id': run_id,
+                                    'phase': 'displaced_cleanup_pending',
+                                    'output_dir': str(output_dir),
+                                    'displaced_prev': str(q_disp_prev),
+                                    'stale_dir_dev_ino': q_disp_id,
+                                    'prev_dev_ino': prev_dev_ino,
+                                    'candidate_dev_ino': verified_cand_dev_ino,
+                                })
+                                raise RuntimeError(
+                                    f'Promoted {output_dir}, but failed to remove verified displaced output '
+                                    f'{q_disp_prev} ({disp_rm_err}); retained paths and sidecar {promo_state_path}'
+                                ) from disp_rm_err
                         else:
                             stale_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-stale-', dir=str(build_root)))
                             stale_target = stale_dir / 'prev'
@@ -1418,9 +1498,9 @@ def _run_remote_build() -> None:
                                 raise _PromotionTimeoutExpired(
                                     f'Shared remote release build deadline exceeded after displacement for run {run_id}'
                                 )
-                            # B28-09: Re-verify exact candidate identity AND full bundle inventory
-                            # immediately BEFORE exclusive placement AND immediately AFTER placement
-                            # before retiring the displaced previous bundle!
+                            # B28-09 & B30-19: Re-verify exact candidate identity AND full bundle
+                            # inventory, then recheck monotonic deadline IMMEDIATELY BEFORE exclusive
+                            # placement so an expired budget routes through verified restoration!
                             if (
                                 _dir_identity_or_none(extract_dir) != cand_dev_ino
                                 or _bundle_plist_sha_or_none(extract_dir) != cand_plist_sha
@@ -1429,6 +1509,10 @@ def _run_remote_build() -> None:
                                 raise RuntimeError(
                                     f'candidate extraction {extract_dir} changed or was substituted before placement; '
                                     f'restoring/preserving previous extraction at {stale_target}'
+                                )
+                            if remaining_budget() <= 0:
+                                raise _PromotionTimeoutExpired(
+                                    f'Shared remote release build deadline exceeded after fallback candidate verification for run {run_id}'
                                 )
                             if not _rename_excl_dirs(extract_dir, output_dir):
                                 raise OSError(f'exclusive placement of candidate into {output_dir} failed (destination occupied)')
@@ -1547,7 +1631,39 @@ def _run_remote_build() -> None:
         shutil.rmtree(dl_dir, ignore_errors=True)
         shutil.rmtree(sealed_dir, ignore_errors=True)
         if not published_extract and not preserve_extract_dir and not swapped_with_prev:
-            shutil.rmtree(extract_dir, ignore_errors=True)
+            # B30-04: Restrict failure cleanup strictly to our recorded candidate directory identity
+            # via private quarantine so an unrelated substituted tree at `extract_dir` is NEVER deleted!
+            try:
+                cand_expected = (
+                    verified_cand_dev_ino
+                    if 'verified_cand_dev_ino' in locals() and verified_cand_dev_ino
+                    else initial_extract_dev_ino
+                )
+                if cand_expected and (extract_dir.exists() or extract_dir.is_symlink()):
+                    cur_ext_id = _dir_identity_or_none(extract_dir)
+                    if cur_ext_id == cand_expected:
+                        q_fin = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-cand-clean-', dir=str(build_root)))
+                        q_cand = q_fin / 'cand'
+                        if _rename_excl_dirs_outer(extract_dir, q_cand):
+                            if _dir_identity_or_none(q_cand) == cand_expected:
+                                shutil.rmtree(q_cand, ignore_errors=True)
+                                try:
+                                    os.rmdir(q_fin)
+                                except OSError:
+                                    pass
+                            else:
+                                if _rename_excl_dirs_outer(q_cand, extract_dir):
+                                    try:
+                                        os.rmdir(q_fin)
+                                    except OSError:
+                                        pass
+                        else:
+                            try:
+                                os.rmdir(q_fin)
+                            except OSError:
+                                pass
+            except OSError:
+                pass
 
 
 try:

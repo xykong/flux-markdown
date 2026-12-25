@@ -480,13 +480,12 @@ function resolvePendingIfRequested(
           state.commentDigests[cid] = resolvedDigest;
           clearUnverifiedCommentTimestamp(state, cid);
         } else {
+          // B30-15: Preserve unverifiedCommentTimestamps whenever an acknowledged transition lacks
+          // a confirmed digest — even if liveComment exists with an older/regressed timestamp — so
+          // a subsequent poll at the acknowledged second cannot silently absorb a same-second edit!
           if (isPlainObject(state.commentDigests)) delete state.commentDigests[cid];
-          if (!liveComment) {
-            if (!isPlainObject(state.unverifiedCommentTimestamps)) state.unverifiedCommentTimestamps = {};
-            state.unverifiedCommentTimestamps[cid] = canonicalTransition.updatedAt;
-          } else {
-            clearUnverifiedCommentTimestamp(state, cid);
-          }
+          if (!isPlainObject(state.unverifiedCommentTimestamps)) state.unverifiedCommentTimestamps = {};
+          state.unverifiedCommentTimestamps[cid] = canonicalTransition.updatedAt;
         }
       }
       delete state.pending;
@@ -551,13 +550,11 @@ function resolvePendingIfRequested(
         state.commentDigests[commentId] = confirmedDigest;
         clearUnverifiedCommentTimestamp(state, commentId);
       } else {
+        // B30-15: Preserve unverifiedCommentTimestamps whenever an acknowledged legacy transition
+        // lacks a confirmed digest (including when liveComment is regressed/older)!
         if (isPlainObject(state.commentDigests)) delete state.commentDigests[commentId];
-        if (!liveComment) {
-          if (!isPlainObject(state.unverifiedCommentTimestamps)) state.unverifiedCommentTimestamps = {};
-          state.unverifiedCommentTimestamps[commentId] = confirmedUpdatedAt;
-        } else {
-          clearUnverifiedCommentTimestamp(state, commentId);
-        }
+        if (!isPlainObject(state.unverifiedCommentTimestamps)) state.unverifiedCommentTimestamps = {};
+        state.unverifiedCommentTimestamps[commentId] = confirmedUpdatedAt;
       }
       delete state.pending;
       save();

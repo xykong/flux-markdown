@@ -669,18 +669,27 @@ class EntryAssetParser(HTMLParser):
         # raw-text/RCDATA elements explicitly even when written with a trailing `/` (`<textarea/>`)!
         self._inert_stack = []
         self._rawtext_tag = None
+        self._plaintext_eof = False
 
     def handle_startendtag(self, tag, attrs):
         tag_l = tag.lower()
         self.handle_starttag(tag, attrs)
-        # B25-35: In HTML5 outside foreign content, trailing `/` on non-void elements does NOT
-        # close `<template/>`, `<noscript/>`, `<script/>`, `<textarea/>`, `<title/>`, etc.
-        if tag_l not in ('template', 'noscript') and tag_l not in self._RAWTEXT_AND_RCDATA_ELEMENTS:
+        # B25-35 & B30-12: In HTML5 outside foreign content, trailing `/` on non-void elements
+        # does NOT close `<template/>`, `<noscript/>`, `<plaintext/>`, or raw-text/RCDATA elements.
+        if (
+            tag_l not in ('template', 'noscript', 'plaintext')
+            and tag_l not in self._RAWTEXT_AND_RCDATA_ELEMENTS
+        ):
             self.handle_endtag(tag)
 
     def handle_starttag(self, tag, attrs):
         tag_l = tag.lower()
-        if self._rawtext_tag is not None:
+        # B30-12: `<plaintext>` enters a terminal text state through EOF across all Python versions
+        # (including Apple Python 3.9.6 where stdlib HTMLParser does not model `<plaintext>`).
+        if self._plaintext_eof or self._rawtext_tag is not None:
+            return
+        if tag_l == 'plaintext':
+            self._plaintext_eof = True
             return
         if tag_l in ('template', 'noscript'):
             self._inert_stack.append(tag_l)
@@ -744,6 +753,8 @@ class EntryAssetParser(HTMLParser):
 
     def handle_endtag(self, tag):
         tag_l = tag.lower()
+        if self._plaintext_eof:
+            return
         if self._rawtext_tag is not None:
             if tag_l == self._rawtext_tag:
                 self._rawtext_tag = None

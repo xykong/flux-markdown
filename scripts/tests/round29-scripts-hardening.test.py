@@ -440,72 +440,84 @@ class Round29ScriptsHardeningTests(unittest.TestCase):
                 'LAST-GOOD-PREV',
             )
 
-    # MARK: - B29-04, B29-05, B29-06: Shared Git index lock sync + checked full write + Homebrew lock timeout
+    # MARK: - B29-04, B29-05, B29-06 & B30-07: Shared Git index lock sync + checked full write + Homebrew lock timeout
     def test_b29_04_05_06_git_index_sync_checked_write_concurrent_edit_and_timeout(self):
         sync_mod = _load_py_module(ROOT / 'scripts/git_index_sync.py', 'git_index_sync_mod')
 
-        # 1) B29-06: Partial os.write loops until complete; partial write + OSError leaves real .git/index untouched!
+        # 1) B29-06 & B30-07: Partial os.write loops until complete; partial write + OSError leaves real .git/index untouched!
+        # Scope a sanitized environment around every raw Git and in-process sync helper invocation so an
+        # inherited external GIT_DIR / GIT_INDEX_FILE can NEVER redirect writes outside the fixture!
         with tempfile.TemporaryDirectory(prefix='flux-b29-06-') as d:
             repo = Path(d) / 'repo'
             _init_git_repo(repo, {'a.txt': 'v1\n', 'other.txt': 'keep\n'})
-            orig_index_bytes = (repo / '.git/index').read_bytes()
-            orig_oid = _git(repo, 'ls-files', '--stage', '--', 'a.txt').stdout.split()[1]
-            new_oid = subprocess.check_output(
-                ['git', '-C', str(repo), 'hash-object', '-w', '--stdin'], input=b'v2\n'
-            ).decode('utf-8').strip()
-            entries = {
-                'a.txt': {'orig_idx_mode': '100644', 'orig_idx_oid': orig_oid, 'new_mode': '100644', 'new_oid': new_oid}
-            }
+            iso_env = clean_git_env()
+            with mock.patch.dict(os.environ, iso_env, clear=True):
+                resolved_git_dir = sync_mod.resolve_git_dir(repo, env=iso_env).resolve()
+                self.assertEqual(resolved_git_dir, (repo / '.git').resolve())
+                self.assertTrue(str((resolved_git_dir / 'index').resolve()).startswith(str(repo.resolve())))
+                orig_index_bytes = (repo / '.git/index').read_bytes()
+                orig_oid = _git(repo, 'ls-files', '--stage', '--', 'a.txt', env=iso_env).stdout.split()[1]
+                new_oid = subprocess.check_output(
+                    ['git', '-C', str(repo), 'hash-object', '-w', '--stdin'], input=b'v2\n', env=iso_env
+                ).decode('utf-8').strip()
+                entries = {
+                    'a.txt': {'orig_idx_mode': '100644', 'orig_idx_oid': orig_oid, 'new_mode': '100644', 'new_oid': new_oid}
+                }
 
-            # Short write followed by EIO -> must raise OSError, remove index.lock, leave real index intact!
-            real_write = os.write
-            calls = {'n': 0}
-            def partial_then_fail(fd, buf):
-                calls['n'] += 1
-                if calls['n'] == 1:
-                    return real_write(fd, bytes(buf[:2]))
-                raise OSError(28, 'No space left on device')
+                # Short write followed by EIO -> must raise OSError, remove index.lock, leave real index intact!
+                real_write = os.write
+                calls = {'n': 0}
+                def partial_then_fail(fd, buf):
+                    calls['n'] += 1
+                    if calls['n'] == 1:
+                        return real_write(fd, bytes(buf[:2]))
+                    raise OSError(28, 'No space left on device')
 
-            with mock.patch('os.write', side_effect=partial_then_fail):
-                with self.assertRaises(OSError):
-                    sync_mod.sync_git_index_entries_atomically(repo, entries, lock_timeout=1.0)
-            self.assertFalse((repo / '.git/index.lock').exists(), 'index.lock must be cleaned on failed write')
-            self.assertEqual((repo / '.git/index').read_bytes(), orig_index_bytes, 'Real index must stay completely untouched')
+                with mock.patch('os.write', side_effect=partial_then_fail):
+                    with self.assertRaises(OSError):
+                        sync_mod.sync_git_index_entries_atomically(repo, entries, lock_timeout=1.0, env=iso_env)
+                self.assertFalse((repo / '.git/index.lock').exists(), 'index.lock must be cleaned on failed write')
+                self.assertEqual((repo / '.git/index').read_bytes(), orig_index_bytes, 'Real index must stay completely untouched')
 
-            # Chunked partial writes that finish cleanly -> must succeed completely!
-            def chunked_write(fd, buf):
-                return real_write(fd, bytes(buf[:5]))
-            with mock.patch('os.write', side_effect=chunked_write):
-                ok, preserved = sync_mod.sync_git_index_entries_atomically(repo, entries, lock_timeout=1.0)
-            self.assertTrue(ok)
-            self.assertEqual(preserved, [])
-            self.assertEqual(_git(repo, 'ls-files', '--stage', '--', 'a.txt').stdout.split()[1], new_oid)
+                # Chunked partial writes that finish cleanly -> must succeed completely!
+                def chunked_write(fd, buf):
+                    return real_write(fd, bytes(buf[:5]))
+                with mock.patch('os.write', side_effect=chunked_write):
+                    ok, preserved = sync_mod.sync_git_index_entries_atomically(repo, entries, lock_timeout=1.0, env=iso_env)
+                self.assertTrue(ok)
+                self.assertEqual(preserved, [])
+                self.assertEqual(_git(repo, 'ls-files', '--stage', '--', 'a.txt', env=iso_env).stdout.split()[1], new_oid)
 
-        # 2) B29-04: Concurrent staged edit on same path is preserved untouched under index.lock!
+        # 2) B29-04 & B30-07: Concurrent staged edit on same path is preserved untouched under index.lock!
         with tempfile.TemporaryDirectory(prefix='flux-b29-04-') as d:
             repo = Path(d) / 'repo'
             _init_git_repo(repo, {'macports/Portfile': 'v1\n'})
-            orig_oid = _git(repo, 'ls-files', '--stage', '--', 'macports/Portfile').stdout.split()[1]
-            rel_oid = subprocess.check_output(
-                ['git', '-C', str(repo), 'hash-object', '-w', '--stdin'], input=b'release-v2\n'
-            ).decode('utf-8').strip()
-            # Concurrent Git client stages distinct edit BEFORE sync acquires index.lock
-            (repo / 'macports/Portfile').write_text('user-concurrent-edit\n', encoding='utf-8')
-            _git(repo, 'add', 'macports/Portfile')
-            user_oid = _git(repo, 'ls-files', '--stage', '--', 'macports/Portfile').stdout.split()[1]
+            iso_env = clean_git_env()
+            with mock.patch.dict(os.environ, iso_env, clear=True):
+                resolved_git_dir = sync_mod.resolve_git_dir(repo, env=iso_env).resolve()
+                self.assertEqual(resolved_git_dir, (repo / '.git').resolve())
+                orig_oid = _git(repo, 'ls-files', '--stage', '--', 'macports/Portfile', env=iso_env).stdout.split()[1]
+                rel_oid = subprocess.check_output(
+                    ['git', '-C', str(repo), 'hash-object', '-w', '--stdin'], input=b'release-v2\n', env=iso_env
+                ).decode('utf-8').strip()
+                # Concurrent Git client stages distinct edit BEFORE sync acquires index.lock
+                (repo / 'macports/Portfile').write_text('user-concurrent-edit\n', encoding='utf-8')
+                _git(repo, 'add', 'macports/Portfile', env=iso_env)
+                user_oid = _git(repo, 'ls-files', '--stage', '--', 'macports/Portfile', env=iso_env).stdout.split()[1]
 
-            ok, preserved = sync_mod.sync_git_index_entries_atomically(
-                repo,
-                {'macports/Portfile': {'orig_idx_mode': '100644', 'orig_idx_oid': orig_oid, 'new_mode': '100644', 'new_oid': rel_oid}},
-                lock_timeout=1.0,
-            )
-            self.assertTrue(ok)
-            self.assertEqual(preserved, ['macports/Portfile'])
-            self.assertEqual(
-                _git(repo, 'ls-files', '--stage', '--', 'macports/Portfile').stdout.split()[1],
-                user_oid,
-                'B29-04: concurrent staged edit must NOT be overwritten',
-            )
+                ok, preserved = sync_mod.sync_git_index_entries_atomically(
+                    repo,
+                    {'macports/Portfile': {'orig_idx_mode': '100644', 'orig_idx_oid': orig_oid, 'new_mode': '100644', 'new_oid': rel_oid}},
+                    lock_timeout=1.0,
+                    env=iso_env,
+                )
+                self.assertTrue(ok)
+                self.assertEqual(preserved, ['macports/Portfile'])
+                self.assertEqual(
+                    _git(repo, 'ls-files', '--stage', '--', 'macports/Portfile', env=iso_env).stdout.split()[1],
+                    user_oid,
+                    'B29-04: concurrent staged edit must NOT be overwritten',
+                )
 
         # 3) B29-05: Held index.lock causes --resume-manual to exit non-zero BEFORE push or deleting pending handoff,
         # AND even if remote already matches on retry, local index sync journal is reconciled BEFORE remote shortcut!

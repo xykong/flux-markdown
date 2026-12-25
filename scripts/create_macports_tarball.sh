@@ -145,8 +145,11 @@ for idx in range(len(named)):
                 f"(canonical path: {c1} vs {c2}). Supply distinct output paths."
             )
 
-# B25-13: Reserve prep records, manifests, checkpoints, and status files against auxiliary outputs!
+# B25-13 & B30-06: Reserve prep records, manifests, checkpoints, status files, and the export lock
+# file itself against auxiliary outputs!
 reserved_paths: list[tuple[str, Path]] = [
+    (".macports-export.lock", tarball_p.parent / ".macports-export.lock"),
+    (".macports-export.lock", out_dir / ".macports-export.lock"),
     (f"prep-v{ver}.json", out_dir / f"prep-v{ver}.json"),
     (f"prep-intent-v{ver}.json", out_dir / f"prep-intent-v{ver}.json"),
     (f"release-manifest-v{ver}.json", out_dir / f"release-manifest-v{ver}.json"),
@@ -475,8 +478,38 @@ def compute_rmd160(payload: bytes) -> str:
     sys.exit(f"❌ Failed to calculate rmd160 digest: {err_text or f'rc={proc.returncode}'}")
 
 
-with open(lock_path, "w", encoding="utf-8") as lock_file:
-    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+# B30-06: Open the export lock file WITHOUT truncating (O_CREAT|O_RDWR|O_NOFOLLOW), verify regular
+# file type before & after flock, and confirm the locked fd still corresponds to `lock_path`!
+def _acquire_export_lock(path_obj: Path) -> int:
+    while True:
+        if os.path.islink(path_obj) or os.path.isdir(path_obj):
+            sys.exit(f"❌ Refusing unsafe MacPorts export lock path (symlink or directory): {path_obj}")
+        open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+        lfd = os.open(str(path_obj), open_flags, 0o600)
+        try:
+            fst = os.fstat(lfd)
+            if not stat.S_ISREG(fst.st_mode):
+                raise OSError(f"MacPorts export lock {path_obj} is not a regular file")
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            try:
+                pst = os.lstat(path_obj)
+            except FileNotFoundError:
+                os.close(lfd)
+                continue
+            if not stat.S_ISREG(pst.st_mode) or (pst.st_dev, pst.st_ino) != (fst.st_dev, fst.st_ino):
+                os.close(lfd)
+                continue
+            return lfd
+        except BaseException:
+            try:
+                os.close(lfd)
+            except OSError:
+                pass
+            raise
+
+
+_export_lock_fd = _acquire_export_lock(lock_path)
+with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
     try:
         # Compute ALL digests on the exact staged tarball bytes BEFORE touching final tarball or Portfile (P2-11).
         data = staged_tarball.read_bytes()
@@ -842,6 +875,8 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             ac = _canon(aux_p)
             art_dir = final_tarball.parent
             res_candidates = [
+                lock_path,
+                art_dir / ".macports-export.lock",
                 art_dir / f"prep-v{version}.json",
                 art_dir / f"prep-intent-v{version}.json",
                 art_dir / f"release-manifest-v{version}.json",
@@ -935,8 +970,13 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                 else (final_tarball.parent / f".portfile-export-intent-v{version}.json")
             )
             _validate_aux_output_path(cand_intent_path, "FLUX_PORTFILE_INTENT_OUT")
+            digest_orig_snap = None
             if digest_out:
-                _validate_aux_output_path(Path(digest_out), "FLUX_PORTFILE_DIGEST_OUT")
+                _dp_pre = Path(digest_out)
+                _validate_aux_output_path(_dp_pre, "FLUX_PORTFILE_DIGEST_OUT")
+                if _dp_pre.is_file() and not _dp_pre.is_symlink():
+                    _st_dpre = os.lstat(_dp_pre)
+                    digest_orig_snap = (_st_dpre.st_dev, _st_dpre.st_ino, _dp_pre.read_bytes())
             cand_intent_path.parent.mkdir(parents=True, exist_ok=True)
             ifd, itmp = tempfile.mkstemp(prefix=".pf-intent.", suffix=".tmp", dir=str(cand_intent_path.parent))
             try:
@@ -1071,10 +1111,58 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
                     except OSError:
                         live_cand_ok = False
                     if live_cand_ok and _rename_swap(tmp_tar, str(final_tarball)):
-                        tar_replaced = False
-                        preserve_tmp_tar = False
-                        preserve_tar_backup = False
-                        retain_export_intent = False
+                        # B30-14: Keep preservation flags set until BOTH sides of the reverse
+                        # exchange are verified! If a second concurrent save B replaced
+                        # `final_tarball` right before reverse-swap, `tmp_tar` now holds B and
+                        # MUST be preserved untouched along with its mapping!
+                        rev_tmp_ok = False
+                        rev_live_ok = False
+                        try:
+                            rt_st = os.lstat(tmp_tar)
+                            rt_bytes = Path(tmp_tar).read_bytes()
+                            rev_tmp_ok = (
+                                not os.path.islink(tmp_tar)
+                                and stat.S_ISREG(rt_st.st_mode)
+                                and placed_tar_dev_ino is not None
+                                and f"{rt_st.st_dev}:{rt_st.st_ino}" == placed_tar_dev_ino
+                                and hashlib.sha256(rt_bytes).hexdigest() == sha256
+                            )
+                            rl_st = os.lstat(final_tarball)
+                            rev_live_ok = (
+                                not os.path.islink(final_tarball)
+                                and stat.S_ISREG(rl_st.st_mode)
+                                and f"{rl_st.st_dev}:{rl_st.st_ino}" == displaced_tar_id
+                            )
+                        except OSError:
+                            rev_tmp_ok = False
+                            rev_live_ok = False
+                        if rev_tmp_ok and rev_live_ok:
+                            tar_replaced = False
+                            preserve_tmp_tar = False
+                            preserve_tar_backup = False
+                            retain_export_intent = False
+                        else:
+                            # Second concurrent save landed in `tmp_tar` (or verification failed):
+                            # preserve `tmp_tar`, `tar_backup`, and updated intent without clobbering `final_tarball`!
+                            tar_replaced = False
+                            preserve_tmp_tar = True
+                            preserve_tar_backup = True
+                            retain_export_intent = True
+                            if export_intent_path is not None and intent_installed_by_this_run:
+                                conflict_intent = dict(export_intent_dict)
+                                conflict_intent["rollback_phase"] = "concurrent_tarball_conflict"
+                                conflict_intent["preserved_divergent_tarball_path"] = tmp_tar
+                                conflict_intent["live_tarball_path"] = str(final_tarball)
+                                try:
+                                    installed_intent_dev_ino, installed_intent_bytes = _persist_export_intent_update(
+                                        export_intent_path, conflict_intent
+                                    )
+                                except OSError:
+                                    pass
+                            sys.stderr.write(
+                                f"⚠️  Second concurrent archive edit detected during reverse exchange for {final_tarball}; "
+                                f"preserved divergent archive at {tmp_tar} and recovery mapping at {export_intent_path}.\n"
+                            )
                     else:
                         sys.stderr.write(
                             f"⚠️  Concurrent tarball edit detected at {final_tarball} and safe reverse-swap could not be verified; "
@@ -1102,26 +1190,64 @@ with open(lock_path, "w", encoding="utf-8") as lock_file:
             if os.environ.get("FLUX_TEST_MACPORTS_KILL_AFTER_TARBALL_REPLACE") == "1":
                 os._exit(137)
 
-            # B12-14 & B25-13: Freeze exact verified rendered Portfile digest when requested by scripts/release.sh
-            # inside the rollback transaction so digest write failure rolls back both tarball and Portfile.
+            # B12-14, B25-13 & B30-16: Freeze exact verified rendered Portfile digest using
+            # exclusive insertion when absent or reversible verified exchange when pre-existing so
+            # concurrent edits at `FLUX_PORTFILE_DIGEST_OUT` are NEVER overwritten!
             if digest_out:
                 dp = Path(digest_out)
                 _validate_aux_output_path(dp, "FLUX_PORTFILE_DIGEST_OUT")
                 dp.parent.mkdir(parents=True, exist_ok=True)
+                digest_payload = (rendered_pf_sha + "\n").encode("utf-8")
                 dfd, dtmp = tempfile.mkstemp(prefix=".pf-sha.", suffix=".tmp", dir=str(dp.parent))
+                preserve_dtmp = False
                 try:
-                    with os.fdopen(dfd, "w", encoding="utf-8") as dh:
-                        dh.write(rendered_pf_sha + "\n")
+                    with os.fdopen(dfd, "wb") as dh:
+                        dh.write(digest_payload)
                         dh.flush()
                         os.fsync(dh.fileno())
+                    st_dtmp = os.lstat(dtmp)
+                    dtmp_id = (st_dtmp.st_dev, st_dtmp.st_ino)
                     if os.environ.get("FLUX_TEST_FAIL_MACPORTS_DIGEST_RENAME") == "1":
                         raise OSError("injected digest rename failure")
-                    os.replace(dtmp, dp)
+                    if digest_orig_snap is None:
+                        if not _rename_excl(dtmp, str(dp)):
+                            raise ValueError(
+                                f"Concurrent file appeared at FLUX_PORTFILE_DIGEST_OUT ({dp}); preserving competing file untouched."
+                            )
+                    else:
+                        if not _rename_swap(dtmp, str(dp)):
+                            raise OSError(f"Atomic RENAME_SWAP failed for FLUX_PORTFILE_DIGEST_OUT ({dp})")
+                        disp_d_st = os.lstat(dtmp)
+                        disp_d_bytes = Path(dtmp).read_bytes()
+                        if (disp_d_st.st_dev, disp_d_st.st_ino) != (digest_orig_snap[0], digest_orig_snap[1]) or disp_d_bytes != digest_orig_snap[2]:
+                            live_d_ok = False
+                            try:
+                                ld_st = os.lstat(dp)
+                                live_d_ok = (ld_st.st_dev, ld_st.st_ino) == dtmp_id and dp.read_bytes() == digest_payload
+                            except OSError:
+                                live_d_ok = False
+                            if live_d_ok and _rename_swap(dtmp, str(dp)):
+                                try:
+                                    if Path(dtmp).read_bytes() != digest_payload:
+                                        preserve_dtmp = True
+                                except OSError:
+                                    preserve_dtmp = True
+                            else:
+                                preserve_dtmp = True
+                            raise ValueError(
+                                f"Concurrent replacement detected at FLUX_PORTFILE_DIGEST_OUT ({dp}); preserving competing file untouched"
+                                + (f" (preserved competing copy at {dtmp})" if preserve_dtmp else "")
+                            )
+                        try:
+                            os.unlink(dtmp)
+                        except OSError:
+                            pass
                 except BaseException:
-                    try:
-                        os.unlink(dtmp)
-                    except OSError:
-                        pass
+                    if not preserve_dtmp:
+                        try:
+                            os.unlink(dtmp)
+                        except OSError:
+                            pass
                     raise
 
             # B20-08 & B27-23: Make export intent retirement a checked transition verifying BOTH

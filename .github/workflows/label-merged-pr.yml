@@ -620,6 +620,44 @@ jobs:
                     i += codeElem[0].length;
                     continue;
                   }
+                  // B30-24: Track enclosing HTML `<a ...>...</a>` anchors and pass their label and
+                  // href destination through the exact same `filterLinkedLabelProse` local-issue
+                  // check used for Markdown links; suppress ambiguous/unclosed/nested anchor issue refs!
+                  const openAnchor = rest.match(/^<a(?=\s|>)((?:\s+[A-Za-z_:][A-Za-z0-9_.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|'[^']*'|"[^"]*"))?)*)\s*(\/?)>/i);
+                  if (openAnchor) {
+                    const attrStr = openAnchor[1] || '';
+                    const selfClosed = openAnchor[2] === '/';
+                    if (selfClosed) {
+                      out += ' ';
+                      i += openAnchor[0].length;
+                      continue;
+                    }
+                    let hrefVal = '';
+                    let sawHref = false;
+                    const attrRe = /\s+([A-Za-z_:][A-Za-z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+                    let am;
+                    while ((am = attrRe.exec(attrStr)) !== null) {
+                      if (am[1].toLowerCase() === 'href' && !sawHref) {
+                        sawHref = true;
+                        hrefVal = am[2] !== undefined ? am[2] : (am[3] !== undefined ? am[3] : (am[4] || ''));
+                      }
+                    }
+                    const afterOpen = rest.slice(openAnchor[0].length);
+                    const closeAnchor = afterOpen.match(/<\/a\s*>/i);
+                    if (!closeAnchor) {
+                      // Unclosed anchor: suppress any issue references inside the remainder conservatively!
+                      out += ' ' + filterLinkedLabelProse(extractInlineProse(afterOpen), '') + ' ';
+                      i = n;
+                      continue;
+                    }
+                    const innerRaw = afterOpen.slice(0, closeAnchor.index);
+                    const hasNestedAnchor = /<a(?=\s|>)/i.test(innerRaw);
+                    const innerProse = extractInlineProse(innerRaw);
+                    const effectiveDest = (sawHref && !hasNestedAnchor) ? hrefVal : '';
+                    out += ' ' + filterLinkedLabelProse(innerProse, effectiveDest) + ' ';
+                    i += openAnchor[0].length + closeAnchor.index + closeAnchor[0].length;
+                    continue;
+                  }
                   const autoUri = rest.match(/^<(https?:\/\/[^\s<>]+)>/i);
                   if (autoUri) {
                     out += autoUri[1];

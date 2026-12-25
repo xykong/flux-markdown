@@ -3,7 +3,19 @@ set -euo pipefail
 SRC_ROOT="${FLUX_WEBKIT_SOURCE_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 cd "$SRC_ROOT"
 PROBE_DIR=$(mktemp -d)
-trap 'rm -rf "$PROBE_DIR"' EXIT
+UNRESOLVED_GROUP_MARKER="$PROBE_DIR/.unresolved-group.txt"
+cleanup() {
+    local code=$?
+    # B30-27: Preserve PROBE_DIR and unresolved PGID evidence when a child process group
+    # remained alive after TERM/KILL deadlines; clean up normally for drained runs.
+    if [ -f "$UNRESOLVED_GROUP_MARKER" ]; then
+        printf '⚠️  Preserving WebKit probe directory %s because a child process group remained unresolved (marker: %s, exit=%s).\n' \
+            "$PROBE_DIR" "$UNRESOLVED_GROUP_MARKER" "$code" >&2
+        return
+    fi
+    rm -rf "$PROBE_DIR"
+}
+trap cleanup EXIT
 
 # B22-73: Supervise WebKit integration steps in an owned process group under an independent outer
 # monotonic deadline so a wedged rule-store callback or blocked main queue always fails boundedly
@@ -12,8 +24,12 @@ OUTER_TIMEOUT="${FLUX_WEBKIT_OUTER_TIMEOUT_SECONDS:-300}"
 run_bounded_group() {
     local budget_sec="$1"
     shift
+    FLUX_WEBKIT_UNRESOLVED_MARKER="$UNRESOLVED_GROUP_MARKER" \
+    FLUX_WEBKIT_PROBE_DIR="$PROBE_DIR" \
     /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
         my ($budget, @cmd) = @ARGV;
+        my $unresolved_marker = $ENV{FLUX_WEBKIT_UNRESOLVED_MARKER} // "";
+        my $probe_dir = $ENV{FLUX_WEBKIT_PROBE_DIR} // "";
         die "Invalid timeout: $budget\n" unless defined $budget && $budget =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $budget > 0 && $budget <= 900;
         my $sig_hit = 0;
         $SIG{TERM} = sub { $sig_hit ||= 15; };
@@ -80,7 +96,13 @@ run_bounded_group() {
                 }
             }
             if (!$reaped || $group_alive->()) {
-                warn "FAIL renderer-webkit outer supervisor: unresolved child group\n";
+                if (defined($unresolved_marker) && length($unresolved_marker)) {
+                    if (open(my $mf, ">", $unresolved_marker)) {
+                        print $mf "status=unresolved-child-group\npgid=$cpid\nprobe_dir=$probe_dir\n";
+                        close($mf);
+                    }
+                }
+                warn "FAIL renderer-webkit outer supervisor: unresolved child group pgid=$cpid (preserving $probe_dir)\n";
                 exit 125;
             }
         }

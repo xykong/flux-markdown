@@ -50,6 +50,7 @@ fi
 
 resolve_canonical_release_repo
 verify_origin_matches_target_repo
+validate_git_index_lock_timeout
 # Acquire checkout-wide lock BEFORE inspecting branch, git status, .version, or commit count
 # so concurrent major/minor/patch/publish runs cannot interleave working tree changes (B8-03).
 acquire_checkout_release_lock "$TARGET_REPO"
@@ -82,7 +83,7 @@ fi
 # (.version/CHANGELOG.md), pre-commit MacPorts Portfile states, OR clean-tree pre-swap /
 # rollback-pending MacPorts export intents BEFORE applying the generic clean-tree check!
 HAS_PENDING_EXPORT_INTENT=false
-if [ -f "build/artifacts/.portfile-commit-intent.json" ] || compgen -G "build/artifacts/.portfile-export-intent-v*.json" >/dev/null 2>&1; then
+if [ -f "build/artifacts/.bump-commit-intent.json" ] || [ -f "build/artifacts/.portfile-commit-intent.json" ] || compgen -G "build/artifacts/.portfile-export-intent-v*.json" >/dev/null 2>&1; then
     HAS_PENDING_EXPORT_INTENT=true
 fi
 if $RESUME && { [ -n "$(git status --porcelain --untracked-files=no)" ] || [ "$HAS_PENDING_EXPORT_INTENT" = true ]; }; then
@@ -238,6 +239,84 @@ if not dirty_paths:
     _reconcile_clean_tree_macports_intent()
     raise SystemExit(0)
 
+def _load_git_index_sync_ns() -> dict:
+    ns: dict = {}
+    if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
+        exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], ns)
+    elif Path('scripts/release-repo-guard.sh').is_file() and not Path('scripts/git_index_sync.py').is_file():
+        g_txt = Path('scripts/release-repo-guard.sh').read_text(encoding='utf-8')
+        gm = re.search(r"<<'PY_GIT_INDEX_SYNC'[^\n]*\n(.*?)\nPY_GIT_INDEX_SYNC(?:\n|$)", g_txt, re.S)
+        if not gm:
+            raise RuntimeError('scripts/release-repo-guard.sh missing PY_GIT_INDEX_SYNC')
+        exec(gm.group(1), ns)
+    else:
+        sys.path.insert(0, str(Path('scripts').resolve()))
+        import git_index_sync as gis_mod
+        ns = vars(gis_mod)
+    return ns
+
+
+def _reconcile_interrupted_bump_commit_index() -> bool:
+    """B30-01: Reconcile an interrupted private-index version-bump commit whose branch ref already
+    advanced to `new_commit` before `sync_git_index_entries_atomically` completed, preserving any
+    concurrent staged edits untouched."""
+    marker = Path('build/artifacts/.bump-commit-intent.json')
+    if marker.is_symlink() or not marker.is_file():
+        return False
+    try:
+        rec = json.loads(marker.read_text(encoding='utf-8'))
+    except Exception:
+        return False
+    if not isinstance(rec, dict) or not isinstance(rec.get('entries'), dict):
+        return False
+    gis = _load_git_index_sync_ns()
+    lock_to = gis['parse_git_index_lock_timeout']()
+    branch_ref = str(rec.get('branch_ref') or 'refs/heads/master')
+    cur_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+    if cur_head == rec.get('old_head'):
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+    if cur_head != rec.get('new_commit'):
+        return False
+    entries = rec['entries']
+    for rel_k, spec_v in entries.items():
+        if not isinstance(spec_v, dict):
+            return False
+        t_lines = [l for l in git_out('ls-tree', 'HEAD', '--', rel_k).splitlines() if l.strip()]
+        if spec_v.get('new_mode') == '' and spec_v.get('new_oid') == '':
+            if t_lines:
+                return False
+        else:
+            if len(t_lines) != 1:
+                return False
+            hm = t_lines[0].split('\t', 1)[0].split()
+            if len(hm) < 3 or hm[0] != spec_v.get('new_mode') or hm[2] != spec_v.get('new_oid'):
+                return False
+    sync_ok, preserved = gis['sync_git_index_entries_atomically'](
+        '.',
+        entries,
+        lock_timeout=lock_to,
+        marker_hint=marker,
+        expected_branch_ref=branch_ref,
+        expected_head_oid=cur_head,
+    )
+    if not sync_ok:
+        sys.exit(
+            f'❌ Could not reconcile interrupted version-bump Git index update for {cur_head[:12]}; '
+            f'retaining {marker} for retry.'
+        )
+    reconciled, stale = gis['verify_live_index_reconciled']('.', entries)
+    if not reconciled:
+        sys.exit(
+            f'❌ Live Git index still contains stale version-bump entry {stale!r}; retaining {marker}.'
+        )
+    marker.unlink(missing_ok=True)
+    return not preserved
+
+
 def _reconcile_interrupted_portfile_commit_index(path_s: str, expected_bytes: bytes | None = None) -> bool:
     """B27-22: If a previous Portfile commit succeeded in advancing HEAD via `update-ref` and was
     interrupted BEFORE updating the real git index, reconcile ONLY that exact recorded state under
@@ -313,9 +392,10 @@ def _reconcile_interrupted_portfile_commit_index(path_s: str, expected_bytes: by
                 'new_oid': head_oid,
             }
         }
-        lock_to = float(os.environ.get('FLUX_GIT_INDEX_LOCK_TIMEOUT', '5.0'))
+        lock_to = _gis_ns['parse_git_index_lock_timeout']()
         sync_ok, preserved = sync_git_index_entries_atomically(
-            '.', sync_entries, lock_timeout=lock_to, marker_hint=marker
+            '.', sync_entries, lock_timeout=lock_to, marker_hint=marker,
+            expected_branch_ref='refs/heads/master', expected_head_oid=cur_head,
         )
         if not sync_ok:
             sys.exit(
@@ -333,10 +413,9 @@ def _reconcile_interrupted_portfile_commit_index(path_s: str, expected_bytes: by
     return False
 
 
-# B27-22: Reconcile an exact interrupted Portfile index update (after HEAD already advanced via
-# `update-ref`) BEFORE checking dirty_paths or entering pre-commit cases, so we never reject or
-# duplicate-commit an already-committed Portfile while genuinely differing staged edits stay rejected!
-if _reconcile_interrupted_portfile_commit_index('macports/Portfile'):
+# B30-01 & B27-22: Reconcile any interrupted private-index bump or Portfile index update (after
+# HEAD already advanced via `update-ref`) BEFORE checking dirty_paths or entering pre-commit cases!
+if _reconcile_interrupted_bump_commit_index() or _reconcile_interrupted_portfile_commit_index('macports/Portfile'):
     raw_after = git_bytes('status', '--porcelain=v1', '-z', '--untracked-files=no')
     dirty_paths = {
         e[3:].decode('utf-8', 'surrogateescape')
@@ -344,7 +423,7 @@ if _reconcile_interrupted_portfile_commit_index('macports/Portfile'):
         if len(e) >= 4
     }
     if not dirty_paths:
-        sys.stderr.write('ℹ️  Reconciled interrupted git index update for committed macports/Portfile.\n')
+        sys.stderr.write('ℹ️  Reconciled interrupted git index update.\n')
         raise SystemExit(0)
 
 
@@ -439,7 +518,9 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
             except OSError:
                 pass
             raise
-        subprocess.run(['git', 'update-ref', '-m', f'commit: {commit_msg}', 'HEAD', new_commit, old_head], check=True)
+        gis_pre = _load_git_index_sync_ns()
+        lock_to = gis_pre['parse_git_index_lock_timeout']()
+        gis_pre['advance_branch_ref_checked']('.', 'refs/heads/master', new_commit, old_head, commit_msg)
         if os.environ.get('FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF') == '1':
             os._exit(96)
     finally:
@@ -450,19 +531,7 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
     # B29-04: Reconcile real index under Git's exclusive `index.lock`, updating ONLY if its
     # live stage-0 entry still equals our captured pre-commit entry so concurrent staged edits
     # are NEVER overwritten!
-    _gis_ns = {}
-    if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
-        exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
-    elif Path('scripts/release-repo-guard.sh').is_file() and not Path('scripts/git_index_sync.py').is_file():
-        _g_txt = Path('scripts/release-repo-guard.sh').read_text(encoding='utf-8')
-        _gm = re.search(r"<<'PY_GIT_INDEX_SYNC'[^\n]*\n(.*?)\nPY_GIT_INDEX_SYNC(?:\n|$)", _g_txt, re.S)
-        if not _gm:
-            raise RuntimeError('scripts/release-repo-guard.sh missing PY_GIT_INDEX_SYNC')
-        exec(_gm.group(1), _gis_ns)
-    else:
-        sys.path.insert(0, str(Path('scripts').resolve()))
-        import git_index_sync as _gis_mod
-        _gis_ns = vars(_gis_mod)
+    _gis_ns = _load_git_index_sync_ns()
     sync_git_index_entries_atomically = _gis_ns['sync_git_index_entries_atomically']
     verify_live_index_reconciled = _gis_ns['verify_live_index_reconciled']
     if os.environ.get('FLUX_TEST_PORTFILE_BEFORE_INDEX_SYNC_READY_FILE'):
@@ -481,9 +550,10 @@ def commit_verified_file_isolated(path_s: str, expected_bytes: bytes, commit_msg
             'new_oid': blob_oid,
         }
     }
-    lock_to = float(os.environ.get('FLUX_GIT_INDEX_LOCK_TIMEOUT', '5.0'))
+    lock_to = _gis_ns['parse_git_index_lock_timeout']()
     sync_ok, _ = sync_git_index_entries_atomically(
-        '.', sync_entries, lock_timeout=lock_to, marker_hint=pf_marker_p
+        '.', sync_entries, lock_timeout=lock_to, marker_hint=pf_marker_p,
+        expected_branch_ref='refs/heads/master', expected_head_oid=new_commit,
     )
     if not sync_ok:
         sys.exit(
@@ -695,20 +765,110 @@ if dirty_paths <= allowed_bump_paths and intent_path.is_file():
         else:
             sys.exit('❌ Working CHANGELOG.md differs from recorded pre-bump intent digest; preserving edits and aborting --resume.')
 
-    check_index_matches_worktree(version_file, ver_bytes)
-    check_index_matches_worktree(changelog_file, cl_bytes)
+    # B30-01: Build the resumed version-bump commit tree in a private index from the pinned parent
+    # and frozen verified bump bytes, advance refs/heads/master atomically, journal original live
+    # index entries, and reconcile ONLY unchanged live entries under Git's `index.lock`!
+    import tempfile as _tf_rb
+    gis_rb = _load_git_index_sync_ns()
+    lock_to_rb = gis_rb['parse_git_index_lock_timeout']()
+    v_head_mode, v_orig_m, v_orig_o = check_index_matches_worktree(version_file, ver_bytes)
+    c_head_mode, c_orig_m, c_orig_o = check_index_matches_worktree(changelog_file, cl_bytes)
+    opt_removals: list[tuple[str, str, str]] = []
     for opt_rm in ('.build_number', 'scripts/increment_version.sh'):
         if opt_rm in dirty_paths and Path(opt_rm).exists():
             sys.exit(f'❌ Unexpected modification to {opt_rm} during pre-bump --resume; resolve manually.')
-    commit_paths = [version_file, changelog_file]
-    subprocess.run(['git', 'add', '--', version_file, changelog_file], check=True)
-    for opt_rm in ('.build_number', 'scripts/increment_version.sh'):
-        if opt_rm in dirty_paths:
-            commit_paths.append(opt_rm)
-    subprocess.run(
-        ['git', 'commit', '--only', '-m', f'chore(release): bump version to {cur_ver}', '--', *commit_paths],
-        check=True,
+        tr_lines = [l for l in git_out('ls-tree', head, '--', opt_rm).splitlines() if l.strip()]
+        if tr_lines:
+            st_lines = [l for l in git_out('ls-files', '--stage', '--', opt_rm).splitlines() if l.strip()]
+            if len(st_lines) == 1:
+                sm = st_lines[0].split('\t', 1)[0].split()
+                tm = tr_lines[0].split('\t', 1)[0].split()
+                if len(sm) < 3 or sm[2] != '0' or sm[0] != tm[0] or sm[1] != tm[2]:
+                    sys.exit(f'❌ Staged edit detected on legacy file {opt_rm} during --resume; resolve manually.')
+                opt_removals.append((opt_rm, sm[0], sm[1]))
+            elif len(st_lines) == 0:
+                opt_removals.append((opt_rm, '', ''))
+            else:
+                sys.exit(f'❌ Unexpected index state for {opt_rm} during --resume; resolve manually.')
+    ver_blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=ver_bytes).decode('utf-8').strip()
+    cl_blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=cl_bytes).decode('utf-8').strip()
+    git_dir_rb = gis_rb['resolve_git_dir']('.')
+    tfd_rb, tmp_idx_rb = _tf_rb.mkstemp(prefix='flux-bump-resume-idx-', dir=str(git_dir_rb))
+    os.close(tfd_rb)
+    bump_marker_rb = Path('build/artifacts/.bump-commit-intent.json')
+    commit_msg_rb = f'chore(release): bump version to {cur_ver}'
+    sync_entries_rb = {
+        version_file: {'orig_idx_mode': v_orig_m, 'orig_idx_oid': v_orig_o, 'new_mode': v_head_mode, 'new_oid': ver_blob},
+        changelog_file: {'orig_idx_mode': c_orig_m, 'orig_idx_oid': c_orig_o, 'new_mode': c_head_mode, 'new_oid': cl_blob},
+    }
+    for opt_rm, om, oo in opt_removals:
+        sync_entries_rb[opt_rm] = {'orig_idx_mode': om, 'orig_idx_oid': oo, 'new_mode': '', 'new_oid': ''}
+    try:
+        os.unlink(tmp_idx_rb)
+        iso_env_rb = os.environ.copy()
+        iso_env_rb['GIT_INDEX_FILE'] = tmp_idx_rb
+        subprocess.run(['git', 'read-tree', head], env=iso_env_rb, check=True)
+        subprocess.run(['git', 'update-index', '--cacheinfo', f'{v_head_mode},{ver_blob},{version_file}'], env=iso_env_rb, check=True)
+        subprocess.run(['git', 'update-index', '--cacheinfo', f'{c_head_mode},{cl_blob},{changelog_file}'], env=iso_env_rb, check=True)
+        for opt_rm, _, _ in opt_removals:
+            subprocess.run(['git', 'update-index', '--force-remove', '--', opt_rm], env=iso_env_rb, check=True)
+        tree_oid_rb = subprocess.check_output(['git', 'write-tree'], env=iso_env_rb, text=True).strip()
+        new_commit_rb = subprocess.check_output(
+            ['git', 'commit-tree', tree_oid_rb, '-p', head, '-m', commit_msg_rb],
+            env=iso_env_rb, text=True,
+        ).strip()
+        # Re-verify live index entries immediately before advancing branch ref so concurrent staged edits abort cleanly!
+        _, rv_m, rv_o = check_index_matches_worktree(version_file, ver_bytes)
+        _, rc_m, rc_o = check_index_matches_worktree(changelog_file, cl_bytes)
+        if (rv_m, rv_o) != (v_orig_m, v_orig_o) or (rc_m, rc_o) != (c_orig_m, c_orig_o):
+            sys.exit('❌ Concurrent staged index edit detected on .version or CHANGELOG.md right before --resume commit; leaving HEAD and index untouched.')
+        bump_marker_rb.parent.mkdir(parents=True, exist_ok=True)
+        bmfd, bmtmp = _tf_rb.mkstemp(prefix='.bump-commit-', suffix='.tmp', dir=str(bump_marker_rb.parent))
+        try:
+            with os.fdopen(bmfd, 'w', encoding='utf-8') as bfh:
+                bfh.write(json.dumps({
+                    'version': cur_ver,
+                    'branch_ref': 'refs/heads/master',
+                    'old_head': head,
+                    'new_commit': new_commit_rb,
+                    'entries': sync_entries_rb,
+                }, indent=2, sort_keys=True) + '\n')
+                bfh.flush()
+                os.fsync(bfh.fileno())
+            os.replace(bmtmp, bump_marker_rb)
+        except BaseException:
+            try:
+                os.unlink(bmtmp)
+            except OSError:
+                pass
+            raise
+        gis_rb['advance_branch_ref_checked']('.', 'refs/heads/master', new_commit_rb, head, commit_msg_rb)
+    finally:
+        try:
+            os.unlink(tmp_idx_rb)
+        except OSError:
+            pass
+    sync_ok_rb, _ = gis_rb['sync_git_index_entries_atomically'](
+        '.',
+        sync_entries_rb,
+        lock_timeout=lock_to_rb,
+        marker_hint=bump_marker_rb,
+        expected_branch_ref='refs/heads/master',
+        expected_head_oid=new_commit_rb,
     )
+    if not sync_ok_rb:
+        sys.exit(
+            f'❌ Committed resumed version bump at {new_commit_rb[:12]}, but timed out waiting for Git index lock; '
+            f'retaining {bump_marker_rb} for retry.'
+        )
+    reconciled_rb, stale_rb = gis_rb['verify_live_index_reconciled']('.', sync_entries_rb)
+    if not reconciled_rb:
+        sys.exit(
+            f'❌ Live Git index still holds stale pre-commit entry {stale_rb!r}; retaining {bump_marker_rb}.'
+        )
+    bump_marker_rb.unlink(missing_ok=True)
+    for opt_rm, _, _ in opt_removals:
+        Path(opt_rm).unlink(missing_ok=True)
     for k in ('staged_version_path', 'staged_changelog_path'):
         sp = str(intent.get(k) or '')
         if sp:
@@ -1835,21 +1995,192 @@ for displaced in (ver_stage, cl_stage, str(temp_cl)):
         pass
 PY_EXCHANGE_BUMP
 
-    echo "💾 Committing version bump (path-limited)..."
-    COMMIT_PATHS=("$VERSION_FILE" "$CHANGELOG_FILE")
-    git add -- "$VERSION_FILE" "$CHANGELOG_FILE"
-    if git ls-files --error-unmatch .build_number >/dev/null 2>&1; then
-        git rm -- .build_number
-        COMMIT_PATHS+=(".build_number")
-    fi
-    if git ls-files --error-unmatch scripts/increment_version.sh >/dev/null 2>&1; then
-        git rm -- scripts/increment_version.sh
-        COMMIT_PATHS+=("scripts/increment_version.sh")
-    fi
+    echo "💾 Committing version bump (isolated index from pinned parent & frozen bytes)..."
+    COMMITTED_HEAD=$(python3 - "$BASE_COMMIT" "$VERSION_FILE" "$CHANGELOG_FILE" "$NEW_FULL_VERSION" "$STAGED_VER_RECOVERY" "$STAGED_CL_RECOVERY" "$INTENT_FILE" <<'PY_COMMIT_BUMP'
+import hashlib, json, os, re, stat, subprocess, sys, tempfile, time
+from pathlib import Path
 
-    git commit --only -m "chore(release): bump version to $NEW_FULL_VERSION" -- "${COMMIT_PATHS[@]}"
+base_commit, ver_file, cl_file, new_ver, staged_ver_p, staged_cl_p, intent_path_s = sys.argv[1:8]
+
+_gis_ns = {}
+if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
+    exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_ns)
+elif Path('scripts/release-repo-guard.sh').is_file() and not Path('scripts/git_index_sync.py').is_file():
+    _g_txt = Path('scripts/release-repo-guard.sh').read_text(encoding='utf-8')
+    _gm = re.search(r"<<'PY_GIT_INDEX_SYNC'[^\n]*\n(.*?)\nPY_GIT_INDEX_SYNC(?:\n|$)", _g_txt, re.S)
+    if not _gm:
+        raise RuntimeError('scripts/release-repo-guard.sh missing PY_GIT_INDEX_SYNC')
+    exec(_gm.group(1), _gis_ns)
+else:
+    sys.path.insert(0, str(Path('scripts').resolve()))
+    import git_index_sync as _gis_mod
+    _gis_ns = vars(_gis_mod)
+
+lock_to = _gis_ns['parse_git_index_lock_timeout']()
+resolve_git_dir = _gis_ns['resolve_git_dir']
+advance_branch_ref_checked = _gis_ns['advance_branch_ref_checked']
+sync_git_index_entries_atomically = _gis_ns['sync_git_index_entries_atomically']
+verify_live_index_reconciled = _gis_ns['verify_live_index_reconciled']
+
+def git_out(*args: str, env=None) -> str:
+    return subprocess.check_output(['git', *args], text=True, env=env)
+
+intent = json.loads(Path(intent_path_s).read_text(encoding='utf-8'))
+frozen_ver_bytes = Path(staged_ver_p).read_bytes()
+frozen_cl_bytes = Path(staged_cl_p).read_bytes()
+if hashlib.sha256(frozen_ver_bytes).hexdigest() != intent.get('new_version_sha256'):
+    sys.exit('❌ Staged .version snapshot diverged from pre-bump intent digest; aborting.')
+if hashlib.sha256(frozen_cl_bytes).hexdigest() != intent.get('changelog_sha256'):
+    sys.exit('❌ Staged CHANGELOG.md snapshot diverged from pre-bump intent digest; aborting.')
+
+def verify_bump_targets():
+    cur_head = git_out('rev-parse', '--verify', 'HEAD').strip()
+    if cur_head != base_commit:
+        sys.exit(f'❌ HEAD moved before version bump commit ({cur_head[:12]} != {base_commit[:12]}); aborting.')
+    captured = {}
+    for rel, expected_bytes in ((ver_file, frozen_ver_bytes), (cl_file, frozen_cl_bytes)):
+        tr_lines = [l for l in git_out('ls-tree', base_commit, '--', rel).splitlines() if l.strip()]
+        if len(tr_lines) != 1:
+            sys.exit(f'❌ Unexpected base tree entry for {rel}: {tr_lines!r}')
+        tm = tr_lines[0].split('\t', 1)[0].split()
+        head_mode, head_oid = tm[0], tm[2]
+        st_lines = [l for l in git_out('ls-files', '--stage', '--', rel).splitlines() if l.strip()]
+        if len(st_lines) != 1:
+            sys.exit(f'❌ Unmerged or unexpected git index state for {rel}: {st_lines!r}')
+        sm = st_lines[0].split('\t', 1)[0].split()
+        if len(sm) < 3 or sm[2] != '0':
+            sys.exit(f'❌ Non-stage-0 git index entry for {rel}: {st_lines[0]!r}')
+        idx_mode, idx_oid = sm[0], sm[1]
+        if idx_mode != head_mode or idx_oid != head_oid:
+            sys.exit(
+                f'❌ Concurrent staged index edit detected on {rel} before release bump commit '
+                f'(index={idx_mode}:{idx_oid[:12]}, base={head_mode}:{head_oid[:12]}); preserving staged edit untouched.'
+            )
+        p = Path(rel)
+        wst = os.lstat(p)
+        if stat.S_ISLNK(wst.st_mode) or not stat.S_ISREG(wst.st_mode):
+            sys.exit(f'❌ Working-tree {rel} is not a regular file; aborting.')
+        wt_mode = '100755' if (wst.st_mode & 0o111) else '100644'
+        if wt_mode != head_mode:
+            sys.exit(f'❌ Working-tree mode for {rel} ({wt_mode}) differs from HEAD mode ({head_mode}); aborting.')
+        if p.read_bytes() != expected_bytes:
+            sys.exit(f'❌ Working-tree {rel} changed on disk before commit; preserving edits untouched.')
+        captured[rel] = (head_mode, idx_mode, idx_oid)
+    opt_removals = {}
+    for opt_rm in ('.build_number', 'scripts/increment_version.sh'):
+        tr_lines = [l for l in git_out('ls-tree', base_commit, '--', opt_rm).splitlines() if l.strip()]
+        if not tr_lines:
+            continue
+        tm = tr_lines[0].split('\t', 1)[0].split()
+        st_lines = [l for l in git_out('ls-files', '--stage', '--', opt_rm).splitlines() if l.strip()]
+        if len(st_lines) != 1:
+            sys.exit(f'❌ Unexpected git index state for legacy file {opt_rm}; aborting.')
+        sm = st_lines[0].split('\t', 1)[0].split()
+        if len(sm) < 3 or sm[2] != '0' or sm[0] != tm[0] or sm[1] != tm[2]:
+            sys.exit(f'❌ Concurrent staged edit detected on legacy file {opt_rm}; aborting.')
+        opt_removals[opt_rm] = (sm[0], sm[1])
+    return captured, opt_removals
+
+cap, opt_rm_map = verify_bump_targets()
+ver_blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=frozen_ver_bytes).decode('utf-8').strip()
+cl_blob = subprocess.check_output(['git', 'hash-object', '-w', '--stdin'], input=frozen_cl_bytes).decode('utf-8').strip()
+git_dir = resolve_git_dir('.')
+tfd, tmp_idx = tempfile.mkstemp(prefix='flux-bump-idx-', dir=str(git_dir))
+os.close(tfd)
+commit_msg = f'chore(release): bump version to {new_ver}'
+bump_marker = Path('build/artifacts/.bump-commit-intent.json')
+sync_entries = {
+    ver_file: {'orig_idx_mode': cap[ver_file][1], 'orig_idx_oid': cap[ver_file][2], 'new_mode': cap[ver_file][0], 'new_oid': ver_blob},
+    cl_file: {'orig_idx_mode': cap[cl_file][1], 'orig_idx_oid': cap[cl_file][2], 'new_mode': cap[cl_file][0], 'new_oid': cl_blob},
+}
+for opt_rm, (om, oo) in opt_rm_map.items():
+    sync_entries[opt_rm] = {'orig_idx_mode': om, 'orig_idx_oid': oo, 'new_mode': '', 'new_oid': ''}
+
+try:
+    os.unlink(tmp_idx)
+    iso_env = os.environ.copy()
+    iso_env['GIT_INDEX_FILE'] = tmp_idx
+    subprocess.run(['git', 'read-tree', base_commit], env=iso_env, check=True)
+    subprocess.run(['git', 'update-index', '--cacheinfo', f"{cap[ver_file][0]},{ver_blob},{ver_file}"], env=iso_env, check=True)
+    subprocess.run(['git', 'update-index', '--cacheinfo', f"{cap[cl_file][0]},{cl_blob},{cl_file}"], env=iso_env, check=True)
+    for opt_rm in sorted(opt_rm_map.keys()):
+        subprocess.run(['git', 'update-index', '--force-remove', '--', opt_rm], env=iso_env, check=True)
+    tree_oid = subprocess.check_output(['git', 'write-tree'], env=iso_env, text=True).strip()
+    allowed = {ver_file.encode(), cl_file.encode(), b'.build_number', b'scripts/increment_version.sh'}
+    raw_diff = subprocess.check_output(['git', 'diff-tree', '--no-commit-id', '--name-only', '-r', '-z', base_commit, tree_oid])
+    diff_paths = {p for p in raw_diff.split(b'\0') if p}
+    if not {ver_file.encode(), cl_file.encode()}.issubset(diff_paths) or (diff_paths - allowed):
+        sys.exit(f'❌ Candidate version-bump tree touches unexpected paths ({diff_paths!r}); aborting.')
+    new_commit = subprocess.check_output(
+        ['git', 'commit-tree', tree_oid, '-p', base_commit, '-m', commit_msg],
+        env=iso_env, text=True,
+    ).strip()
+    if os.environ.get('FLUX_TEST_BUMP_BEFORE_UPDATE_REF_READY_FILE'):
+        Path(os.environ['FLUX_TEST_BUMP_BEFORE_UPDATE_REF_READY_FILE']).write_text('ready\n', encoding='utf-8')
+    if os.environ.get('FLUX_TEST_BUMP_BEFORE_UPDATE_REF_RELEASE_FILE'):
+        dl = time.monotonic() + 10.0
+        while time.monotonic() < dl and not Path(os.environ['FLUX_TEST_BUMP_BEFORE_UPDATE_REF_RELEASE_FILE']).exists():
+            time.sleep(0.02)
+    recheck_cap, recheck_opt = verify_bump_targets()
+    if recheck_cap != cap or recheck_opt != opt_rm_map:
+        sys.exit('❌ Concurrent staged index edit detected right before release bump commit; leaving HEAD and index untouched.')
+    bump_marker.parent.mkdir(parents=True, exist_ok=True)
+    mfd, mtmp = tempfile.mkstemp(prefix='.bump-commit-', suffix='.tmp', dir=str(bump_marker.parent))
+    try:
+        with os.fdopen(mfd, 'w', encoding='utf-8') as mfh:
+            mfh.write(json.dumps({
+                'version': new_ver,
+                'branch_ref': 'refs/heads/master',
+                'old_head': base_commit,
+                'new_commit': new_commit,
+                'entries': sync_entries,
+            }, indent=2, sort_keys=True) + '\n')
+            mfh.flush()
+            os.fsync(mfh.fileno())
+        os.replace(mtmp, bump_marker)
+    except BaseException:
+        try:
+            os.unlink(mtmp)
+        except OSError:
+            pass
+        raise
+    advance_branch_ref_checked('.', 'refs/heads/master', new_commit, base_commit, commit_msg)
+finally:
+    try:
+        os.unlink(tmp_idx)
+    except OSError:
+        pass
+
+if os.environ.get('FLUX_TEST_BUMP_BEFORE_INDEX_SYNC_READY_FILE'):
+    Path(os.environ['FLUX_TEST_BUMP_BEFORE_INDEX_SYNC_READY_FILE']).write_text('ready\n', encoding='utf-8')
+if os.environ.get('FLUX_TEST_BUMP_BEFORE_INDEX_SYNC_RELEASE_FILE'):
+    dl = time.monotonic() + 10.0
+    while time.monotonic() < dl and not Path(os.environ['FLUX_TEST_BUMP_BEFORE_INDEX_SYNC_RELEASE_FILE']).exists():
+        time.sleep(0.02)
+
+sync_ok, _ = sync_git_index_entries_atomically(
+    '.',
+    sync_entries,
+    lock_timeout=lock_to,
+    marker_hint=bump_marker,
+    expected_branch_ref='refs/heads/master',
+    expected_head_oid=new_commit,
+)
+if not sync_ok:
+    sys.exit(
+        f'❌ Committed version bump at {new_commit[:12]}, but timed out waiting for Git index lock; '
+        f'retaining {bump_marker} for resume.'
+    )
+reconciled, stale = verify_live_index_reconciled('.', sync_entries)
+if not reconciled:
+    sys.exit(f'❌ Live Git index still holds stale pre-commit entry {stale!r}; retaining {bump_marker}.')
+bump_marker.unlink(missing_ok=True)
+for opt_rm in sorted(opt_rm_map.keys()):
+    Path(opt_rm).unlink(missing_ok=True)
+print(new_commit)
+PY_COMMIT_BUMP
+    )
     rm -f "$STAGED_VER_RECOVERY" "$STAGED_CL_RECOVERY" || true
-    COMMITTED_HEAD=$(git rev-parse --verify HEAD)
 
     # Verify committed HEAD has EXACTLY BASE_COMMIT as its sole parent, touches ONLY allowed
     # release paths, matches pre-bump intent, AND passes GitHub/Sparkle notes parity BEFORE
@@ -2216,7 +2547,15 @@ try:
         except OSError:
             pass
         raise
-    subprocess.run(['git', 'update-ref', '-m', f'commit: {msg}', 'HEAD', new_commit, old_head], check=True)
+    _gis_pre = {}
+    if os.environ.get('FLUX_GIT_INDEX_SYNC_PY'):
+        exec(os.environ['FLUX_GIT_INDEX_SYNC_PY'], _gis_pre)
+    else:
+        sys.path.insert(0, str(Path('scripts').resolve()))
+        import git_index_sync as _gis_mod_pre
+        _gis_pre = vars(_gis_mod_pre)
+    lock_to_pre = _gis_pre['parse_git_index_lock_timeout']()
+    _gis_pre['advance_branch_ref_checked']('.', 'refs/heads/master', new_commit, old_head, msg)
     if os.environ.get('FLUX_TEST_STOP_AFTER_PORTFILE_UPDATE_REF') == '1':
         os._exit(96)
 finally:
@@ -2255,9 +2594,10 @@ sync_entries = {
         'new_oid': blob_oid,
     }
 }
-lock_to = float(os.environ.get('FLUX_GIT_INDEX_LOCK_TIMEOUT', '5.0'))
+lock_to = _gis_ns['parse_git_index_lock_timeout']()
 sync_ok, _ = sync_git_index_entries_atomically(
-    '.', sync_entries, lock_timeout=lock_to, marker_hint=pf_marker_p
+    '.', sync_entries, lock_timeout=lock_to, marker_hint=pf_marker_p,
+    expected_branch_ref='refs/heads/master', expected_head_oid=new_commit,
 )
 if not sync_ok:
     sys.exit(

@@ -13,21 +13,51 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 [[ "$source_app" = /* && "$app_dir" = /* ]] || { printf '%s\n' 'Absolute source and application directory required.' >&2; exit 2; }
+# B30-09: Reject unsupported newline/CR bytes BEFORE creating directories and normalize path
+# across the shell boundary using a trailing sentinel so trailing LF bytes can NEVER be stripped
+# onto a sibling directory!
+case "$source_app" in
+    *$'\n'*|*$'\r'*) printf '%s\n' 'Source application path must not contain newline or carriage return characters.' >&2; exit 2 ;;
+esac
+case "$app_dir" in
+    *$'\n'*|*$'\r'*) printf '%s\n' 'Application directory path must not contain newline or carriage return characters.' >&2; exit 2 ;;
+esac
 [ -d "$source_app" ] && [ -x "$source_app/Contents/MacOS/FluxMarkdown" ] || exit 2
 identifier=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$source_app/Contents/Info.plist")
 [ "$identifier" = 'com.xykong.Markdown' ] || exit 2
 /usr/bin/codesign --verify --deep --strict "$source_app"
-# Keep $source_app strictly read-only: quarantine removal happens ONLY on the private
-# staged copy after acquiring the installer lock (B8-11).
-mkdir -p "$app_dir"
-# B28-02: Normalize trailing slashes and redundant path components once after ensuring parent exists
-# so journaling uses a stable path while recovery accepts equivalent spellings after checking parent identity.
-app_dir=$(/usr/bin/perl -MFile::Spec -e '
+# B28-02 & B30-09: Normalize trailing slashes and redundant path components while preserving all
+# path bytes via a trailing 'x' sentinel; check helper exit and reject resolved newlines BEFORE mkdir!
+app_dir_sentinel=$(/usr/bin/perl -MFile::Spec -e '
     my $d = $ARGV[0];
     my $n = File::Spec->canonpath($d);
     die "Invalid appdir\n" unless defined($n) && length($n);
-    print $n;
-' -- "$app_dir")
+    print $n, "x";
+' -- "$app_dir") || exit 2
+app_dir="${app_dir_sentinel%x}"
+case "$app_dir" in
+    *$'\n'*|*$'\r'*) printf '%s\n' 'Normalized application directory path contains unsupported newline characters.' >&2; exit 2 ;;
+esac
+# Keep $source_app strictly read-only: quarantine removal happens ONLY on the private
+# staged copy after acquiring the installer lock (B8-11).
+mkdir -p "$app_dir"
+# B30-21: Validate explicit command timeout once against the unified finite decimal range [0.01, 120]
+# and emit non-exponent decimal notation so callers and the Perl supervisor agree strictly.
+if [ -n "${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-}" ]; then
+    validated_cmd_timeout=$(/usr/bin/perl -e '
+        my $raw = $ARGV[0];
+        $raw =~ s/^\s+|\s+$//g;
+        die "Invalid FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS: $ARGV[0] (must be finite decimal in [0.01, 120])\n"
+            unless defined($raw) && $raw =~ /\A(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\z/;
+        my $val = 0 + $raw;
+        die "Invalid FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS: $ARGV[0] (must be in [0.01, 120])\n"
+            unless $val >= 0.01 && $val <= 120;
+        my $fmt = sprintf("%.6f", $val);
+        $fmt =~ s/\.?0+\z//;
+        print $fmt;
+    ' -- "$FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS") || exit 2
+    export FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS="$validated_cmd_timeout"
+fi
 target="$app_dir/FluxMarkdown.app"
 quarantine_journal_file="$app_dir/.flux-install.quarantine.json"
 editor_state=""
@@ -150,7 +180,21 @@ use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use POSIX qw(:sys_wait_h :errno_h);
 
 my ($timeout, $out_path, $err_path, $unresolved_path, $user_unresolved_path, $marker_path, @cmd) = @ARGV;
-$timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
+# B30-21: Parse unified finite numeric grammar and enforce [0.01, 120] strictly (rejecting values below resolution).
+if (!defined($timeout) || !length($timeout)) {
+    $timeout = 15;
+} else {
+    $timeout =~ s/^\s+|\s+$//g;
+    if ($timeout !~ /\A(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\z/) {
+        warn "Invalid supervisor timeout: $timeout\n";
+        exit 2;
+    }
+    $timeout = 0 + $timeout;
+    if ($timeout < 0.01 || $timeout > 120) {
+        warn "Out-of-range supervisor timeout: $timeout (must be in [0.01, 120])\n";
+        exit 2;
+    }
+}
 $user_unresolved_path = ($ENV{FLUX_QL_USER_UNRESOLVED_FILE} // "") unless defined $user_unresolved_path && length($user_unresolved_path);
 my @owner_paths = ();
 my %seen_owner = ();
@@ -354,6 +398,7 @@ if (!$reaped) {
     exit 143;
 }
 
+my $forced_group_term = 0;
 my $forced_group_kill = 0;
 if ($group_alive->()) {
     $SIG{HUP} = "IGNORE";
@@ -366,6 +411,9 @@ if ($group_alive->()) {
         sleep($rem < 0.02 ? $rem : 0.02);
     }
     if ($group_alive->()) {
+        # B30-08: Record forced group termination BEFORE sending the first SIGTERM so even
+        # TERM-responsive lingering descendants fail closed instead of returning 0!
+        $forced_group_term = 1;
         kill "TERM", -$pid;
         my $td = $now->() + 1.0;
         while ($now->() < $td && $group_alive->()) {
@@ -392,8 +440,10 @@ if ($group_alive->()) {
 $retire_owner->();
 exit(128 + $interrupted_sig) if $interrupted_sig;
 exit 124 if $timed_out;
-# B22-09: Forcibly killing surviving same-group descendants after a zero-exit leader must fail closed!
+# B22-09 & B30-08: Forcibly stopping surviving same-group descendants after a zero-exit leader
+# (whether stopped by SIGTERM or escalated to SIGKILL) must fail closed!
 exit 137 if $forced_group_kill;
+exit 143 if $forced_group_term;
 if (($status & 127) != 0) {
     exit(128 + ($status & 127));
 }
@@ -2950,11 +3000,15 @@ function run(argv) {
     var cmdSeq = 0;
     var envDict = $.NSProcessInfo.processInfo.environment;
     var timeoutRaw = envDict.objectForKey('FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS');
-    var cmdTimeoutSec = 15.0;
+    var cmdTimeoutStr = '15';
     if (timeoutRaw && !timeoutRaw.isNil()) {
-        var parsedTimeout = Number(ObjC.unwrap(timeoutRaw));
-        if (isFinite(parsedTimeout) && parsedTimeout > 0 && parsedTimeout <= 120) {
-            cmdTimeoutSec = parsedTimeout;
+        var rawTimeoutText = String(ObjC.unwrap(timeoutRaw)).trim();
+        if (rawTimeoutText.length > 0) {
+            var parsedTimeout = Number(rawTimeoutText);
+            if (!isFinite(parsedTimeout) || parsedTimeout < 0.01 || parsedTimeout > 120) {
+                failSchema('Invalid FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS (must be finite in [0.01, 120]): ' + rawTimeoutText);
+            }
+            cmdTimeoutStr = parsedTimeout.toFixed(6).replace(/\.?0+$/, '');
         }
     }
     function runCmd(args) {
@@ -2967,7 +3021,7 @@ function run(argv) {
         fm.createFileAtPathContentsAttributes(errFile, $.NSData.data, $({ NSFilePosixPermissions: 0o600 }));
         var task = $.NSTask.alloc.init;
         task.executableURL = $.NSURL.fileURLWithPath('/usr/bin/perl');
-        var fullArgs = ['-e', perlSupervisor, '--', String(cmdTimeoutSec), outFile, errFile, lockUnresolvedPath, userUnresolvedPath, unresolvedMarker, defaultsBin].concat(args);
+        var fullArgs = ['-e', perlSupervisor, '--', cmdTimeoutStr, outFile, errFile, lockUnresolvedPath, userUnresolvedPath, unresolvedMarker, defaultsBin].concat(args);
         task.arguments = $(fullArgs);
         var launched = false;
         try {
@@ -4132,8 +4186,14 @@ function run(argv) {
 JXA_UNSWAP
                 if [ "$unswap_rc" -eq 0 ]; then
                     placed=false
-                    rm -rf "$work/previous.app" 2>/dev/null || keep_work_on_exit=true
-                    printf 'Target %s failed bundle validation during atomic swap; restored untouched and aborting.\n' "$target" >&2
+                    # B30-10: Never run bare `rm -rf` by pathname after unswap; route through
+                    # private quarantine-and-verify removal so a replacement is preserved untouched!
+                    if remove_verified_bundle_quarantined "$work/previous.app" "$staged_object_id" "$work" "$work_dir_id"; then
+                        printf 'Target %s failed bundle validation during atomic swap; restored untouched and aborting.\n' "$target" >&2
+                    else
+                        keep_work_on_exit=true
+                        printf 'Target %s failed bundle validation during atomic swap; restored target, but preserved unexpected or unremovable occupant in %s.\n' "$target" "$work" >&2
+                    fi
                 else
                     keep_work_on_exit=true
                     printf 'Target %s failed bundle validation during atomic swap and compensating restore failed; preserving %s untouched.\n' "$target" "$work" >&2
@@ -4198,8 +4258,13 @@ function run(argv) {
 }
 JXA_REV_PREV
                 if [ "$rev_rc" -eq 0 ]; then
-                    rm -rf "$work/previous.app" 2>/dev/null || keep_work_on_exit=true
-                    printf 'Atomic swap helper exited abnormally (rc=%s); reversed verified swap and restored previous %s.\n' "$swap_rc" "$target" >&2
+                    # B30-10: Route reversed staged-bundle cleanup through quarantine-and-verify!
+                    if remove_verified_bundle_quarantined "$work/previous.app" "$staged_object_id" "$work" "$work_dir_id"; then
+                        printf 'Atomic swap helper exited abnormally (rc=%s); reversed verified swap and restored previous %s.\n' "$swap_rc" "$target" >&2
+                    else
+                        keep_work_on_exit=true
+                        printf 'Atomic swap helper exited abnormally (rc=%s); restored previous %s, but preserved unexpected or unremovable occupant in %s.\n' "$swap_rc" "$target" "$work" >&2
+                    fi
                     exit 1
                 else
                     keep_work_on_exit=true

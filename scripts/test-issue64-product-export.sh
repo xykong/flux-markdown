@@ -72,7 +72,16 @@ mkdir "$ISSUE64_EXPORT"
 ISSUE64_EXPORT=$(cd "$ISSUE64_EXPORT" && pwd)
 SNAPSHOT_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-issue64-candidate.XXXXXX")
 FROZEN_APP="$SNAPSHOT_DIR/FluxMarkdown.app"
+UNRESOLVED_GROUP_MARKER="$SNAPSHOT_DIR/.unresolved-group.json"
 cleanup() {
+    local code=$?
+    # B30-27: Preserve candidate snapshot and evidence when a child process group remained
+    # unresolved after TERM/KILL deadlines; clean normally for completed or drained runs.
+    if [ -f "$UNRESOLVED_GROUP_MARKER" ]; then
+        printf '⚠️  Preserving candidate snapshot %s and evidence %s because a child process group remained unresolved (marker: %s, exit=%s).\n' \
+            "$SNAPSHOT_DIR" "$ISSUE64_EXPORT" "$UNRESOLVED_GROUP_MARKER" "$code" >&2
+        return
+    fi
     rm -rf "$SNAPSHOT_DIR"
 }
 trap cleanup EXIT
@@ -97,12 +106,37 @@ PY_TO
 run_supervised_step() {
     local stage="$1" timeout_sec="$2" out_file="$3" err_file="$4"
     shift 4
+    FLUX_ISSUE64_UNRESOLVED_MARKER="$UNRESOLVED_GROUP_MARKER" \
+    FLUX_ISSUE64_SNAPSHOT_DIR="$SNAPSHOT_DIR" \
+    FLUX_ISSUE64_EXPORT_DIR="$ISSUE64_EXPORT" \
     python3 - "$stage" "$timeout_sec" "$out_file" "$err_file" "$@" <<'PY_SUP'
-import errno, os, signal, subprocess, sys, time
+import errno, json, os, signal, subprocess, sys, time
 
 stage, timeout_raw, out_path, err_path = sys.argv[1:5]
 cmd = sys.argv[5:]
+unresolved_marker_path = os.environ.get("FLUX_ISSUE64_UNRESOLVED_MARKER", "")
+snapshot_dir = os.environ.get("FLUX_ISSUE64_SNAPSHOT_DIR", "")
+export_dir = os.environ.get("FLUX_ISSUE64_EXPORT_DIR", "")
 timeout = float(timeout_raw)
+
+def _record_unresolved_group(pgid_val: int, reason: str) -> None:
+    if not unresolved_marker_path:
+        return
+    try:
+        payload = json.dumps({
+            "status": "unresolved-child-group",
+            "stage": stage,
+            "pgid": pgid_val,
+            "reason": reason,
+            "snapshotDir": snapshot_dir,
+            "exportDir": export_dir,
+        }, indent=2, sort_keys=True) + "\n"
+        with open(unresolved_marker_path, "w", encoding="utf-8") as mf:
+            mf.write(payload)
+            mf.flush()
+            os.fsync(mf.fileno())
+    except OSError:
+        pass
 
 same_stream = (out_path == err_path)
 if same_stream:
@@ -195,14 +229,17 @@ try:
     if interrupted_sig:
         quiesced = _quiesce_group(proc, pgid, allow_grace=False)
         if not quiesced:
-            msg = f"\n[issue64-unresolved-group] stage={stage} pgid={pgid} survived interruption cleanup\n"
+            _record_unresolved_group(pgid, f"interrupted(sig={interrupted_sig})")
+            msg = f"\n[issue64-unresolved-group] stage={stage} pgid={pgid} survived interruption cleanup (preserved={snapshot_dir})\n"
             err_fh.write(msg.encode("utf-8")); err_fh.flush(); sys.stderr.write(msg)
             raise SystemExit(125)
         raise SystemExit(128 + interrupted_sig)
 
     if timed_out:
         quiesced = _quiesce_group(proc, pgid, allow_grace=False)
-        msg = f"\n[issue64-timeout] stage={stage} exceeded {timeout:g}s deadline (groupQuiesced={quiesced})\n"
+        if not quiesced:
+            _record_unresolved_group(pgid, "timeout")
+        msg = f"\n[issue64-timeout] stage={stage} exceeded {timeout:g}s deadline (pgid={pgid} groupQuiesced={quiesced})\n"
         err_fh.write(msg.encode("utf-8"))
         err_fh.flush()
         sys.stderr.write(msg)
@@ -216,6 +253,8 @@ try:
             time.sleep(0.02)
         if _group_alive(pgid):
             quiesced = _quiesce_group(proc, pgid, allow_grace=False)
+            if not quiesced:
+                _record_unresolved_group(pgid, "descendant-leak-unresolved")
             msg = (
                 f"\n[issue64-descendant-leak] stage={stage} leader exited rc={proc.returncode} "
                 f"while descendant process group pgid={pgid} remained running (groupQuiesced={quiesced})\n"

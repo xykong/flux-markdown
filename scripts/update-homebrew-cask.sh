@@ -91,11 +91,11 @@ fi
 
 # B13-23 & B24-19: Resolve manifest candidates anchored to $ARTIFACTS_DIR (not caller cwd),
 # also capturing MANIFEST_RECORD_SHA256 for B24-18 publisher checkpoint finalization!
-MANIFEST_DMG_META=$(python3 - "$VERSION" "${DMG_PATH:-}" "${FLUX_EXPECTED_DMG_SHA256:-}" "$ARTIFACTS_DIR" "$REPO_ROOT" <<'PY_HB_MF'
-import hashlib, json, os, re, shlex, sys
+MANIFEST_DMG_META=$(python3 - "$VERSION" "${DMG_PATH:-}" "${FLUX_EXPECTED_DMG_SHA256:-}" "$ARTIFACTS_DIR" "$REPO_ROOT" "${FLUX_EXPECTED_INSTALLER_SHA256:-}" <<'PY_HB_MF'
+import hashlib, json, os, re, shlex, subprocess, sys
 from pathlib import Path
 
-version, explicit_dmg, explicit_sha, art_dir_raw, repo_root_raw = sys.argv[1:6]
+version, explicit_dmg, explicit_sha, art_dir_raw, repo_root_raw, explicit_inst_sha = sys.argv[1:7]
 art_dir = Path(art_dir_raw)
 repo_root = Path(repo_root_raw)
 versioned_mf = art_dir / f"release-manifest-v{version}.json"
@@ -182,12 +182,41 @@ if not resolved_dmg:
 elif not os.path.isabs(resolved_dmg) and not Path(resolved_dmg).exists() and (repo_root / resolved_dmg).exists():
     resolved_dmg = str(repo_root / resolved_dmg)
 
+resolved_installer_sha = ""
+if explicit_inst_sha:
+    if not re.fullmatch(r"[0-9a-f]{64}", explicit_inst_sha):
+        sys.exit(f"❌ Error: Invalid FLUX_EXPECTED_INSTALLER_SHA256 ({explicit_inst_sha!r}).")
+    resolved_installer_sha = explicit_inst_sha
+if chosen is not None:
+    manifest_inst_sha = ""
+    raw_inst = chosen.get("installer_sha256")
+    if isinstance(raw_inst, str) and re.fullmatch(r"[0-9a-f]{64}", raw_inst):
+        manifest_inst_sha = raw_inst
+    else:
+        raw_commit = chosen.get("commit")
+        if isinstance(raw_commit, str) and re.fullmatch(r"[0-9a-f]{40,64}", raw_commit):
+            inst_proc = subprocess.run(
+                ["git", "-C", str(repo_root), "show", f"{raw_commit}:scripts/install-flux-markdown.sh"],
+                capture_output=True,
+            )
+            if inst_proc.returncode == 0 and inst_proc.stdout:
+                manifest_inst_sha = hashlib.sha256(inst_proc.stdout).hexdigest()
+    if manifest_inst_sha:
+        if resolved_installer_sha and resolved_installer_sha != manifest_inst_sha:
+            sys.exit(
+                f"❌ Error: FLUX_EXPECTED_INSTALLER_SHA256 ({resolved_installer_sha}) disagrees with "
+                f"pinned release installer digest ({manifest_inst_sha}); refusing cask update."
+            )
+        resolved_installer_sha = manifest_inst_sha
+
 print(f"DMG_PATH={shlex.quote(resolved_dmg)}")
 print(f"MANIFEST_BOUND_DMG_SHA={shlex.quote(resolved_sha)}")
 print(f"MANIFEST_RECORD_SHA256={shlex.quote(chosen_mf_sha)}")
+print(f"MANIFEST_BOUND_INSTALLER_SHA={shlex.quote(resolved_installer_sha)}")
 PY_HB_MF
 )
 eval "$MANIFEST_DMG_META"
+validate_git_index_lock_timeout
 
 if [ "$RESUME_MANUAL" -ne 1 ]; then
 if [ ! -f "$DMG_PATH" ]; then
@@ -353,6 +382,8 @@ else:
     import git_index_sync as _gis_mod
     _gis_ns = vars(_gis_mod)
 resolve_git_dir = _gis_ns["resolve_git_dir"]
+parse_git_index_lock_timeout = _gis_ns["parse_git_index_lock_timeout"]
+verify_head_branch_target = _gis_ns["verify_head_branch_target"]
 sync_git_index_entries_atomically = _gis_ns["sync_git_index_entries_atomically"]
 verify_live_index_reconciled = _gis_ns["verify_live_index_reconciled"]
 
@@ -370,7 +401,14 @@ except (json.JSONDecodeError, ValueError, TypeError, OSError) as exc:
 if not isinstance(rec, dict):
     sys.exit(f"❌ Malformed Homebrew Git index sync journal {sync_marker}.")
 
-cur_head_oid = git_out("rev-parse", "--verify", "HEAD").strip()
+expected_branch_ref = str(rec.get("branch_ref") or "refs/heads/master")
+br_ok, br_reason = verify_head_branch_target(tap_dir, expected_branch_ref)
+if not br_ok:
+    sys.exit(
+        f"❌ Refusing Homebrew Git index reconciliation after branch change ({br_reason}); "
+        f"retaining {sync_marker}."
+    )
+cur_head_oid = git_out("rev-parse", "--verify", expected_branch_ref).strip()
 if rec.get("old_head") == cur_head_oid:
     sync_marker.unlink(missing_ok=True)
     raise SystemExit(0)
@@ -378,7 +416,7 @@ if rec.get("new_commit") == cur_head_oid and isinstance(rec.get("entries"), dict
     entries = rec["entries"]
     head_ok = True
     for rel_k, spec_v in entries.items():
-        t_lines = [l for l in git_out("ls-tree", "HEAD", "--", rel_k).splitlines() if l.strip()]
+        t_lines = [l for l in git_out("ls-tree", expected_branch_ref, "--", rel_k).splitlines() if l.strip()]
         if len(t_lines) != 1:
             head_ok = False
             break
@@ -388,12 +426,17 @@ if rec.get("new_commit") == cur_head_oid and isinstance(rec.get("entries"), dict
             break
     if not head_ok:
         sys.exit(
-            f"❌ Homebrew Git index sync journal {sync_marker} disagrees with HEAD {cur_head_oid[:12]}; "
+            f"❌ Homebrew Git index sync journal {sync_marker} disagrees with {expected_branch_ref} {cur_head_oid[:12]}; "
             "resolve manually before continuing."
         )
-    lock_to = float(os.environ.get("FLUX_GIT_INDEX_LOCK_TIMEOUT", "5.0"))
+    lock_to = parse_git_index_lock_timeout()
     sync_ok, _ = sync_git_index_entries_atomically(
-        tap_dir, entries, lock_timeout=lock_to, marker_hint=sync_marker
+        tap_dir,
+        entries,
+        lock_timeout=lock_to,
+        marker_hint=sync_marker,
+        expected_branch_ref=expected_branch_ref,
+        expected_head_oid=cur_head_oid,
     )
     if not sync_ok:
         sys.exit(
@@ -771,11 +814,20 @@ else:
     import git_index_sync as _gis_mod
     _gis_ns = vars(_gis_mod)
 resolve_git_dir = _gis_ns["resolve_git_dir"]
+parse_git_index_lock_timeout = _gis_ns["parse_git_index_lock_timeout"]
+verify_head_branch_target = _gis_ns["verify_head_branch_target"]
+advance_branch_ref_checked = _gis_ns["advance_branch_ref_checked"]
 sync_git_index_entries_atomically = _gis_ns["sync_git_index_entries_atomically"]
 verify_live_index_reconciled = _gis_ns["verify_live_index_reconciled"]
+lock_to = parse_git_index_lock_timeout()
+expected_branch_ref = "refs/heads/master"
 
 def git_out(*args: str, env=None) -> str:
     return subprocess.check_output(["git", "-C", tap_dir, *args], text=True, env=env)
+
+br_ok, br_reason = verify_head_branch_target(tap_dir, expected_branch_ref)
+if not br_ok:
+    sys.exit(f"❌ Refusing guarded resume after branch change ({br_reason}).")
 
 git_dir = resolve_git_dir(tap_dir)
 sync_marker = git_dir / "flux-hb-index-sync.json"
@@ -883,18 +935,22 @@ try:
         ["git", "-C", tap_dir, "commit-tree", tree_oid, "-p", cur_head_oid, "-m", commit_msg],
         env=iso_env, text=True,
     ).strip()
-    # Re-verify worktree bytes + stage-0 entries immediately before advancing HEAD!
+    # Re-verify branch binding, worktree bytes + stage-0 entries immediately before advancing refs/heads/master!
+    br_ok2, br_reason2 = verify_head_branch_target(tap_dir, expected_branch_ref, expected_oid=cur_head_oid)
+    if not br_ok2:
+        sys.exit(f"❌ Refusing guarded resume commit after branch/HEAD change ({br_reason2}); leaving refs and index untouched.")
     recheck = verify_all_targets()
     for rel in to_commit:
         if recheck[rel][2:4] != cap[rel][2:4]:
             sys.exit(f"❌ Concurrent staged index edit detected on {rel} right before commit; leaving HEAD and index untouched.")
-    # B28-22: Persist exact old/new commit + pre-commit stage-0 entries BEFORE moving HEAD!
+    # B28-22 & B30-02: Persist exact branch ref, old/new commit + pre-commit stage-0 entries BEFORE moving refs/heads/master!
     _atomic_write_json(sync_marker, {
+        "branch_ref": expected_branch_ref,
         "old_head": cur_head_oid,
         "new_commit": new_commit,
         "entries": sync_entries,
     })
-    subprocess.run(["git", "-C", tap_dir, "update-ref", "-m", f"commit: {commit_msg}", "HEAD", new_commit, cur_head_oid], check=True)
+    advance_branch_ref_checked(tap_dir, expected_branch_ref, new_commit, cur_head_oid, commit_msg)
     if os.environ.get("FLUX_TEST_HB_STOP_AFTER_UPDATE_REF") == "1":
         os._exit(96)
 finally:
@@ -911,13 +967,14 @@ if os.environ.get("FLUX_TEST_HB_BEFORE_INDEX_SYNC_RELEASE_FILE"):
     while time.monotonic() < _dl_is and not Path(os.environ["FLUX_TEST_HB_BEFORE_INDEX_SYNC_RELEASE_FILE"]).exists():
         time.sleep(0.02)
 
-lock_to = float(os.environ.get("FLUX_GIT_INDEX_LOCK_TIMEOUT", "5.0"))
 sync_ok, _ = sync_git_index_entries_atomically(
     tap_dir,
     sync_entries,
     lock_timeout=lock_to,
     allow_test_partial=True,
     marker_hint=sync_marker,
+    expected_branch_ref=expected_branch_ref,
+    expected_head_oid=new_commit,
 )
 if not sync_ok:
     sys.exit(
@@ -964,6 +1021,13 @@ for c in commits:
         rendered = ', '.join(repr(p.decode('utf-8', 'surrogateescape')) for p in extra)
         sys.exit(f"❌ Refusing tap push: commit {c[:12]} touches unrelated path(s) ({rendered}).")
 PY_RESUME_OUTGOING
+        # B30-02: Refuse push if HEAD switched away from refs/heads/master or refs/heads/master moved!
+        PUSH_SYMREF=$(git symbolic-ref -q HEAD || true)
+        PUSH_MASTER_OID=$(git rev-parse --verify refs/heads/master 2>/dev/null || true)
+        if [ "$PUSH_SYMREF" != "refs/heads/master" ] || [ "$PUSH_MASTER_OID" != "$COMMITTED_TAP_OID" ]; then
+            echo "❌ Refusing tap push: HEAD ($PUSH_SYMREF) or refs/heads/master ($PUSH_MASTER_OID) diverged from committed OID ($COMMITTED_TAP_OID)." >&2
+            exit 1
+        fi
         git push origin "${COMMITTED_TAP_OID}:refs/heads/master"
         git fetch origin master
         REMOTE_MASTER_NOW=$(git rev-parse --verify FETCH_HEAD)
@@ -1170,9 +1234,18 @@ if [ "$ATTACH_RC" -ne 0 ]; then
         exit 1
     fi
 fi
-if [ ! -x "$verify_mount/install-flux-markdown.sh" ]; then
-    echo "❌ DMG lacks the executable vendor installer; refusing migration" >&2
+# B30-13: Require a regular non-symlink executable vendor installer (never accept a directory or symlink!),
+# and verify its SHA-256 against the pinned release commit digest whenever available!
+if [ -L "$verify_mount/install-flux-markdown.sh" ] || [ ! -f "$verify_mount/install-flux-markdown.sh" ] || [ ! -x "$verify_mount/install-flux-markdown.sh" ]; then
+    echo "❌ DMG vendor installer must be a regular non-symlink executable file; refusing cask update" >&2
     exit 1
+fi
+if [ -n "${MANIFEST_BOUND_INSTALLER_SHA:-}" ]; then
+    MOUNTED_INSTALLER_SHA=$(shasum -a 256 "$verify_mount/install-flux-markdown.sh" | awk '{print $1}')
+    if [ "$MOUNTED_INSTALLER_SHA" != "$MANIFEST_BOUND_INSTALLER_SHA" ]; then
+        echo "❌ Mounted DMG install-flux-markdown.sh SHA-256 ($MOUNTED_INSTALLER_SHA) does not match pinned digest ($MANIFEST_BOUND_INSTALLER_SHA); refusing cask update" >&2
+        exit 1
+    fi
 fi
 MOUNTED_APP="$verify_mount/FluxMarkdown.app"
 if [ ! -d "$MOUNTED_APP" ]; then
@@ -1719,6 +1792,7 @@ out_p = Path(sys.argv[1])
 payload = {
     "schema_version": 2,
     "version": sys.argv[2],
+    "expected_branch_ref": "refs/heads/master",
     "expected_base_oid": sys.argv[3],
     "tap_has_origin": (sys.argv[4] == "1"),
     "rendered_tap_sha256": sys.argv[5],
@@ -1780,11 +1854,11 @@ PY_SAVE_PENDING
             # B23-23, B25-18, B26-18 & B29-04: Commit verified rendered cask bytes via an isolated
             # Git index and synchronize the real index atomically under Git's `index.lock` (matching
             # --resume-manual) so a concurrent staged edit between preflight and commit is NEVER overwritten!
-            INT_COMMIT_EXPORTS=$(python3 - "$TAP_DIR" "$COMMIT_MSG" "$CASK_REL" "$RENDERED_TAP_SHA256" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" "$SCRIPT_DIR" <<'PY_COMMIT_INT'
+            INT_COMMIT_EXPORTS=$(python3 - "$TAP_DIR" "$COMMIT_MSG" "$CASK_REL" "$RENDERED_TAP_SHA256" "$OFFICIAL_REL" "$RENDERED_OFFICIAL_SHA256" "$SCRIPT_DIR" "$TAP_PRE_UPDATE_HEAD" <<'PY_COMMIT_INT'
 import hashlib, json, os, shlex, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
-tap_dir, commit_msg, c_rel, c_sha, o_rel, o_sha, script_dir_s = sys.argv[1:8]
+tap_dir, commit_msg, c_rel, c_sha, o_rel, o_sha, script_dir_s, expected_base_oid = sys.argv[1:9]
 _gis_ns = {}
 if os.environ.get("FLUX_GIT_INDEX_SYNC_PY"):
     exec(os.environ["FLUX_GIT_INDEX_SYNC_PY"], _gis_ns)
@@ -1793,11 +1867,20 @@ else:
     import git_index_sync as _gis_mod
     _gis_ns = vars(_gis_mod)
 resolve_git_dir = _gis_ns["resolve_git_dir"]
+parse_git_index_lock_timeout = _gis_ns["parse_git_index_lock_timeout"]
+verify_head_branch_target = _gis_ns["verify_head_branch_target"]
+advance_branch_ref_checked = _gis_ns["advance_branch_ref_checked"]
 sync_git_index_entries_atomically = _gis_ns["sync_git_index_entries_atomically"]
 verify_live_index_reconciled = _gis_ns["verify_live_index_reconciled"]
+lock_to = parse_git_index_lock_timeout()
+expected_branch_ref = "refs/heads/master"
 
 def git_out(*args: str, env=None) -> str:
     return subprocess.check_output(["git", "-C", tap_dir, *args], text=True, env=env)
+
+br_ok, br_reason = verify_head_branch_target(tap_dir, expected_branch_ref, expected_oid=expected_base_oid)
+if not br_ok:
+    sys.exit(f"❌ Refusing interactive Homebrew tap commit after branch/HEAD change ({br_reason}); leaving refs and index untouched.")
 
 git_dir = resolve_git_dir(tap_dir)
 sync_marker = git_dir / "flux-hb-index-sync.json"
@@ -1896,16 +1979,20 @@ if to_commit:
             ["git", "-C", tap_dir, "commit-tree", tree_oid, "-p", cur_head, "-m", commit_msg],
             env=iso_env, text=True,
         ).strip()
+        br_ok2, br_reason2 = verify_head_branch_target(tap_dir, expected_branch_ref, expected_oid=cur_head)
+        if not br_ok2:
+            sys.exit(f"❌ Refusing interactive Homebrew tap commit after branch/HEAD change ({br_reason2}); leaving refs and index untouched.")
         recheck, _ = verify_targets()
         for rel in to_commit:
             if recheck[rel][2:4] != cap[rel][2:4]:
                 sys.exit(f"❌ Concurrent staged index edit detected on {rel} right before commit; leaving HEAD and index untouched.")
         _atomic_write_json(sync_marker, {
+            "branch_ref": expected_branch_ref,
             "old_head": cur_head,
             "new_commit": new_commit,
             "entries": sync_entries,
         })
-        subprocess.run(["git", "-C", tap_dir, "update-ref", "-m", f"commit: {commit_msg}", "HEAD", new_commit, cur_head], check=True)
+        advance_branch_ref_checked(tap_dir, expected_branch_ref, new_commit, cur_head, commit_msg)
     finally:
         try:
             os.unlink(tmp_idx)
@@ -1917,9 +2004,13 @@ if to_commit:
         _dl_is = time.monotonic() + 10.0
         while time.monotonic() < _dl_is and not Path(os.environ["FLUX_TEST_HB_BEFORE_INDEX_SYNC_RELEASE_FILE"]).exists():
             time.sleep(0.02)
-    lock_to = float(os.environ.get("FLUX_GIT_INDEX_LOCK_TIMEOUT", "5.0"))
     sync_ok, _ = sync_git_index_entries_atomically(
-        tap_dir, sync_entries, lock_timeout=lock_to, marker_hint=sync_marker
+        tap_dir,
+        sync_entries,
+        lock_timeout=lock_to,
+        marker_hint=sync_marker,
+        expected_branch_ref=expected_branch_ref,
+        expected_head_oid=new_commit,
     )
     if not sync_ok:
         sys.exit(
@@ -1951,6 +2042,13 @@ PY_COMMIT_INT
             fi
             if [ "$TAP_HAS_ORIGIN" -eq 1 ]; then
                 verify_outgoing_tap_commits_allowed "$TAP_REMOTE_BASE_OID" "$COMMITTED_TAP_OID" 0
+            fi
+            # B30-02: Refuse push if HEAD switched away from refs/heads/master or refs/heads/master moved!
+            INT_PUSH_SYMREF=$(git symbolic-ref -q HEAD || true)
+            INT_PUSH_MASTER_OID=$(git rev-parse --verify refs/heads/master 2>/dev/null || true)
+            if [ "$INT_PUSH_SYMREF" != "refs/heads/master" ] || [ "$INT_PUSH_MASTER_OID" != "$COMMITTED_TAP_OID" ]; then
+                echo "❌ Refusing interactive tap push: HEAD ($INT_PUSH_SYMREF) or refs/heads/master ($INT_PUSH_MASTER_OID) diverged from committed OID ($COMMITTED_TAP_OID)." >&2
+                exit 1
             fi
             git push origin "${COMMITTED_TAP_OID}:refs/heads/master"
             rm -f "$PENDING_MANUAL_FILE" || true

@@ -56,22 +56,40 @@ function run(args){
     var uuid=/^[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}$/;
     if(!uuid.test(cfg.selfToken)||!uuid.test(cfg.finderToken)||cfg.selfToken===cfg.finderToken||!canonical(cfg.expectedExecutable))throw Error('Invalid session identity');
     function empty(){return {status:'unconfirmed',lastStage:null,identityMismatches:0,actualHost:'not-verified',attempts:[],events:[]};}
-    var out={schema:1,selfTest:empty(),finder:empty(),observed:choice(cfg.observed,['rendered','plain-text','blank','error','not-checked'],'not-reported'),capture:{stream:choice(cfg.stream,['completed','stopped','unavailable','exited-early','output-limit'],'unknown'),logRead:input.state,invalidRecords:invalid,ignoredHeaderLines:ignoredHeaderLines,eventLimitReached:records.length>1000,selfTestCommand:choice(cfg.selfTest,['rendered','unconfirmed','failed','timed-out','skipped'],'unknown')},visibleOutcomeMismatch:false,visibleOutcomeCorrelation:'uncorrelated-no-rendered-full-attempt',absenceIsNotProof:true,systemCandidateRecords:0};
+    // B30-28: Strictly validate scalar types, allowed values, and cross-field agreement of
+    // capture health fields so non-scalar replay inputs (e.g. `[0]`, `[]`) or contradictory
+    // baseline fields (`baselineState="ok"` with `baselineExit="7"`) NEVER count as verified evidence!
+    var observedVal=(typeof cfg.observed==='string')?choice(cfg.observed,['rendered','plain-text','blank','error','not-checked'],'not-reported'):'not-reported';
+    var streamVal=(typeof cfg.stream==='string')?choice(cfg.stream,['completed','stopped','unavailable','exited-early','output-limit'],'unknown'):'unknown';
+    var selfTestVal=(typeof cfg.selfTest==='string')?choice(cfg.selfTest,['rendered','unconfirmed','failed','timed-out','skipped'],'unknown'):'unknown';
+    var out={schema:1,selfTest:empty(),finder:empty(),observed:observedVal,capture:{stream:streamVal,logRead:input.state,invalidRecords:invalid,ignoredHeaderLines:ignoredHeaderLines,eventLimitReached:records.length>1000,selfTestCommand:selfTestVal},visibleOutcomeMismatch:false,visibleOutcomeCorrelation:'uncorrelated-no-rendered-full-attempt',absenceIsNotProof:true,systemCandidateRecords:0};
     var streamExitOk=true;
-    if(cfg.streamExit!==undefined&&cfg.streamExit!==null&&String(cfg.streamExit)!==''){
-        if(/^\d{1,5}$/.test(String(cfg.streamExit))){
+    if(cfg.streamExit!==undefined&&cfg.streamExit!==null&&cfg.streamExit!==''){
+        if(typeof cfg.streamExit==='number'&&Number.isInteger(cfg.streamExit)&&cfg.streamExit>=0&&cfg.streamExit<=99999){
+            out.capture.streamExit=cfg.streamExit;
+            streamExitOk=(cfg.streamExit===0);
+        }else if(typeof cfg.streamExit==='string'&&/^\d{1,5}$/.test(cfg.streamExit)){
             out.capture.streamExit=Number(cfg.streamExit);
             streamExitOk=(out.capture.streamExit===0);
         }else{
-            // B29-18: Never echo arbitrary malformed strings (which could contain paths) into report.json.
+            // B29-18 & B30-28: Reject non-scalar (e.g. `[0]`) or malformed values without echoing raw text!
             out.capture.streamExit='invalid';
             streamExitOk=false;
         }
     }
     var streamQuiescedOk=true;
-    if(cfg.streamQuiesced!==undefined&&cfg.streamQuiesced!==null&&String(cfg.streamQuiesced)!==''){
-        streamQuiescedOk=(cfg.streamQuiesced===true||cfg.streamQuiesced==='true'||cfg.streamQuiesced==='yes');
-        out.capture.streamQuiesced=streamQuiescedOk;
+    if(cfg.streamQuiesced!==undefined&&cfg.streamQuiesced!==null&&cfg.streamQuiesced!==''){
+        if(typeof cfg.streamQuiesced==='boolean'){
+            streamQuiescedOk=cfg.streamQuiesced;
+            out.capture.streamQuiesced=streamQuiescedOk;
+        }else if(typeof cfg.streamQuiesced==='string'&&(cfg.streamQuiesced==='true'||cfg.streamQuiesced==='yes'||cfg.streamQuiesced==='false'||cfg.streamQuiesced==='no')){
+            streamQuiescedOk=(cfg.streamQuiesced==='true'||cfg.streamQuiesced==='yes');
+            out.capture.streamQuiesced=streamQuiescedOk;
+        }else{
+            // B30-28: Reject arrays (`[]`), objects, numbers, or arbitrary strings as invalid!
+            out.capture.streamQuiesced='invalid';
+            streamQuiescedOk=false;
+        }
     }
     var stages=['prepared','fileRead','fileReadFailed','handshake','handshakeTimeout','renderStarted','rendered','rendererFailed','renderUnverified','sourceMode'];
     var re=/^FluxQuickLookStage schema=2 token=([A-F0-9-]{36}) version=([A-Za-z0-9._-]{1,64}) build=([A-Za-z0-9._-]{1,32}) attempt=([A-F0-9-]{36}) context=(compact|quicklook|unknown) stage=([A-Za-z]+) error=(none|NSCocoaErrorDomain|NSPOSIXErrorDomain|NSURLErrorDomain|WKErrorDomain|other) code=(-?\d{1,10})$/;
@@ -195,14 +213,41 @@ function run(args){
         out.visibleOutcomeMismatch=false;
     }
     out.baseline={};
-    // B29-18: Restrict baselineState strictly to the collector's finite allowlisted set so malformed
-    // replay inputs can never leak arbitrary strings into out.baseline.status or out.capture.baselineRead.
-    var rawBaselineState=(typeof cfg.baselineState==='string'&&cfg.baselineState)?cfg.baselineState:'ok';
-    var baselineState=choice(rawBaselineState,['ok','failed','timed-out','unresolved','skipped'],'unknown');
+    // B29-18 & B30-28: Validate baselineState scalar type + allowlist, baselineExit scalar type,
+    // and cross-field agreement (`baselineState === 'ok'` requires omitted or 0 exitCode; failure
+    // states cannot pair with exitCode 0) before extracting any baseline facts!
+    var hasBaselineState=(cfg.baselineState!==undefined&&cfg.baselineState!==null&&cfg.baselineState!=='');
+    var baselineState;
+    if(!hasBaselineState){
+        baselineState='ok';
+    }else if(typeof cfg.baselineState==='string'){
+        baselineState=choice(cfg.baselineState,['ok','failed','timed-out','unresolved','skipped'],'unknown');
+    }else{
+        baselineState='unknown';
+    }
+    var hasBaselineExit=(cfg.baselineExit!==undefined&&cfg.baselineExit!==null&&cfg.baselineExit!=='');
+    var baselineExitValid=true;
+    var baselineExitNum=null;
+    if(hasBaselineExit){
+        if(typeof cfg.baselineExit==='number'&&Number.isInteger(cfg.baselineExit)&&cfg.baselineExit>=0&&cfg.baselineExit<=99999){
+            baselineExitNum=cfg.baselineExit;
+            out.baseline.exitCode=baselineExitNum;
+        }else if(typeof cfg.baselineExit==='string'&&/^\d{1,5}$/.test(cfg.baselineExit)){
+            baselineExitNum=Number(cfg.baselineExit);
+            out.baseline.exitCode=baselineExitNum;
+        }else{
+            baselineExitValid=false;
+            out.baseline.exitCode='invalid';
+        }
+    }
+    var baselineContradictory=!baselineExitValid
+        || (baselineState==='ok'&&baselineExitNum!==null&&baselineExitNum!==0)
+        || ((baselineState==='failed'||baselineState==='timed-out'||baselineState==='unresolved')&&baselineExitNum===0);
+    if(baselineContradictory&&baselineState!=='unknown'){
+        baselineState='inconsistent';
+    }
     out.baseline.status=baselineState;
-    if(typeof cfg.baselineExit==='string'&&/^\d{1,5}$/.test(cfg.baselineExit)){out.baseline.exitCode=Number(cfg.baselineExit);}
-    // B21-22: Only extract baseline facts from a successful, complete baseline capture;
-    // keep partial output from failed or timed-out captures private in raw/baseline.txt!
+    // B21-22 & B30-28: Only extract baseline facts from a verified, consistent, successful capture!
     if(baselineState==='ok'&&cfg.baselinePath){var b=readLimited(cfg.baselinePath);out.capture.baselineRead=b.state;b.text.split('\n').forEach(function(line){var m=line.match(/^- (installedCopyEnabled|installedCopyRegistered|registeredCopies|otherRegisteredCopies|signature|diagnosticSessionSchema|registrationQuery): ([^\s]+)$/);if(!m)return;var k=m[1],v=m[2],ok=false;if(k==='installedCopyEnabled'||k==='installedCopyRegistered')ok=/^(true|false)$/.test(v);else if(k==='registeredCopies'||k==='otherRegisteredCopies'||k==='diagnosticSessionSchema')ok=/^\d{1,5}$/.test(v);else if(k==='signature')ok=/^(valid|invalid|timeout|launch-failed|failed|unknown)$/.test(v);else if(k==='registrationQuery')ok=/^(true|false|ok|valid|invalid|failed|timeout|unavailable|unknown|\d{1,5})$/.test(v);if(ok)out.baseline[k]=v;});}
     else if(baselineState!=='ok'){out.capture.baselineRead='skipped-'+baselineState;}
     out.processEvidence={expectedExtensionObserved:false,otherExtensionObserved:false,finderObserved:false,quickLookHostObserved:false,samples:0};

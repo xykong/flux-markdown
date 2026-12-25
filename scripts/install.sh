@@ -30,11 +30,24 @@ case "$INSTALL_MODE" in
 esac
 
 APP_DIR="${FLUX_INSTALL_APPDIR:-/Applications}"
-# B27-05, B28-02, B28-05 & B29-10: Resolve BOTH FLUX_INSTALL_APPDIR AND EXPLICIT_APP_PATH / APP_PATH
-# against ORIG_PWD by walking path components left-to-right and resolving existing symlinks BEFORE
-# processing `..` (matching kernel filesystem traversal instead of lexical normpath collapse!).
+# B27-05, B28-02, B28-05, B29-10 & B30-09: Reject unsupported newline/CR bytes BEFORE touching
+# directories and resolve BOTH FLUX_INSTALL_APPDIR AND EXPLICIT_APP_PATH / APP_PATH against
+# ORIG_PWD using a trailing 'x' sentinel across the shell boundary so trailing LF bytes can NEVER
+# be silently stripped onto a sibling directory!
+_reject_newline_path() {
+    local label="$1" val="$2"
+    case "$val" in
+        *$'\n'*|*$'\r'*)
+            echo "❌ Invalid $label: path must not contain newline or carriage return characters." >&2
+            exit 2
+            ;;
+    esac
+}
 _resolve_install_path() {
-    python3 - "$ORIG_PWD" "$1" <<'PY_RESOLVE_PATH'
+    local label="$1" raw_val="$2"
+    _reject_newline_path "$label" "$raw_val"
+    local sentinel_out=""
+    sentinel_out=$(python3 - "$ORIG_PWD" "$raw_val" <<'PY_RESOLVE_PATH'
 import os, sys
 
 base, raw = sys.argv[1], sys.argv[2]
@@ -52,14 +65,23 @@ for part in parts:
         cur = os.path.realpath(nxt)
     else:
         cur = nxt
-print(os.path.realpath(cur))
+resolved = os.path.realpath(cur)
+if "\n" in resolved or "\r" in resolved:
+    sys.exit(f"❌ Invalid resolved path {resolved!r}: unsupported newline or carriage return character.")
+sys.stdout.write(resolved + "x")
 PY_RESOLVE_PATH
+    ) || exit 2
+    printf '%s' "$sentinel_out"
 }
 if [ -n "$APP_DIR" ]; then
-    APP_DIR=$(_resolve_install_path "$APP_DIR")
+    APP_DIR_SENTINEL=$(_resolve_install_path "FLUX_INSTALL_APPDIR" "$APP_DIR")
+    APP_DIR="${APP_DIR_SENTINEL%x}"
+    _reject_newline_path "FLUX_INSTALL_APPDIR" "$APP_DIR"
 fi
 if [ -n "$EXPLICIT_APP_PATH" ]; then
-    EXPLICIT_APP_PATH=$(_resolve_install_path "$EXPLICIT_APP_PATH")
+    EXPLICIT_APP_PATH_SENTINEL=$(_resolve_install_path "APP_PATH" "$EXPLICIT_APP_PATH")
+    EXPLICIT_APP_PATH="${EXPLICIT_APP_PATH_SENTINEL%x}"
+    _reject_newline_path "APP_PATH" "$EXPLICIT_APP_PATH"
 fi
 DEFAULTS_BIN="${FLUX_DEFAULTS_BIN:-/usr/bin/defaults}"
 LSREGISTER_BIN="${FLUX_LSREGISTER_BIN:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
@@ -103,22 +125,23 @@ KEEP_STAGE_ON_EXIT=false
 UNRESOLVED_CHILD_OWNERSHIP=false
 INITIAL_TARGET_STATE="absent"
 INITIAL_TARGET_ID=""
-# B13-13: Parse ONE finite positive timeout <= 120s ONCE before staging and share it across
-# every command supervisor (shell, election snapshot/readback/rollback, preference snapshot/writer/rollback).
+# B13-13 & B30-21: Parse ONE finite positive timeout in [0.01, 120] ONCE before staging, reject
+# invalid or below-resolution values explicitly (never silently expanding 1e-05 to 15s!), and emit
+# fixed-point decimal notation shared across shell, Python, and Perl supervisors!
 RAW_CMD_TIMEOUT="${FLUX_INSTALL_CMD_TIMEOUT_SECONDS:-${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-15}}"
 CMD_TIMEOUT=$(python3 - "$RAW_CMD_TIMEOUT" <<'PY_TIMEOUT'
 import math, sys
 raw = sys.argv[1].strip()
 try:
     v = float(raw)
-    if math.isfinite(v) and 0 < v <= 120:
-        print(f"{v:g}")
-    else:
-        print("15")
 except ValueError:
-    print("15")
+    sys.exit(f"❌ Invalid installer command timeout {raw!r}: must be a finite number in [0.01, 120].")
+if not math.isfinite(v) or v < 0.01 or v > 120:
+    sys.exit(f"❌ Out-of-range installer command timeout {raw!r}: must be finite in [0.01, 120] seconds.")
+fmt = f"{v:.6f}".rstrip("0").rstrip(".")
+print(fmt)
 PY_TIMEOUT
-)
+) || exit 2
 LOCK_UNRESOLVED_FILE="$APP_DIR/.flux-install.unresolved-owner"
 
 # Record an unresolved process group so subsequent installers wait until group quiescence (B12-08, B12-09).
@@ -145,7 +168,21 @@ use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use POSIX qw(:sys_wait_h :errno_h);
 
 my ($timeout, $out_path, $err_path, $unresolved_path, $user_unresolved_path, @cmd) = @ARGV;
-$timeout = 15 unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout > 0 && $timeout <= 120;
+# B30-21: Parse unified finite numeric grammar and enforce [0.01, 120] strictly (rejecting values below resolution).
+if (!defined($timeout) || !length($timeout)) {
+    $timeout = 15;
+} else {
+    $timeout =~ s/^\s+|\s+$//g;
+    if ($timeout !~ /\A(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?\z/) {
+        warn "Invalid supervisor timeout: $timeout\n";
+        exit 2;
+    }
+    $timeout = 0 + $timeout;
+    if ($timeout < 0.01 || $timeout > 120) {
+        warn "Out-of-range supervisor timeout: $timeout (must be in [0.01, 120])\n";
+        exit 2;
+    }
+}
 $user_unresolved_path = ($ENV{FLUX_QL_USER_UNRESOLVED_FILE} // "") unless defined $user_unresolved_path && length($user_unresolved_path);
 my @owner_paths = ();
 my %seen_owner = ();
@@ -343,6 +380,7 @@ if (!$reaped) {
     exit 143;
 }
 
+my $forced_group_term = 0;
 my $forced_group_kill = 0;
 if ($group_alive->()) {
     $SIG{HUP} = "IGNORE";
@@ -355,6 +393,9 @@ if ($group_alive->()) {
         sleep($rem < 0.02 ? $rem : 0.02);
     }
     if ($group_alive->()) {
+        # B30-08: Record forced group termination BEFORE sending the first SIGTERM so even
+        # TERM-responsive lingering descendants fail closed instead of returning 0!
+        $forced_group_term = 1;
         kill "TERM", -$pid;
         my $td = $now->() + 1.0;
         while ($now->() < $td && $group_alive->()) {
@@ -381,8 +422,10 @@ if ($group_alive->()) {
 $retire_owner->();
 exit(128 + $interrupted_sig) if $interrupted_sig;
 exit 124 if $timed_out;
-# B22-09: Forcibly killing surviving same-group descendants after a zero-exit leader must fail closed!
+# B22-09 & B30-08: Forcibly stopping surviving same-group descendants after a zero-exit leader
+# (whether stopped by SIGTERM or escalated to SIGKILL) must fail closed!
 exit 137 if $forced_group_kill;
+exit 143 if $forced_group_term;
 if (($status & 127) != 0) {
     exit(128 + ($status & 127));
 }
@@ -418,7 +461,9 @@ def run_supervised_bytes(argv, timeout_val, unresolved_path, user_unresolved_pat
         if _up and (_os.path.exists(_up) or _os.path.islink(_up)):
             return (125, b"", b"")
     perl_src = _os.environ["FLUX_INSTALL_PERL_SUPERVISOR"]
-    t_str = f"{timeout_val:g}" if (_m.isfinite(timeout_val) and 0 < timeout_val <= 120) else "15"
+    if not (_m.isfinite(timeout_val) and 0.01 <= timeout_val <= 120):
+        raise ValueError(f"Out-of-range supervised timeout {timeout_val!r} (must be finite in [0.01, 120])")
+    t_str = f"{timeout_val:.6f}".rstrip("0").rstrip(".")
     out_fd, out_p = _tf.mkstemp(prefix=".flux-sup-out-")
     err_fd, err_p = _tf.mkstemp(prefix=".flux-sup-err-")
     _os.close(out_fd)
@@ -4367,8 +4412,13 @@ if f"{st_p.st_dev}:{st_p.st_ino}" != expected_staged:
 PY_UNSWAP
                 if [ "$UNSWAP_RC" -eq 0 ]; then
                     PLACED=false
-                    rm -rf "$STAGE_DIR/previous.app" 2>/dev/null || KEEP_STAGE_ON_EXIT=true
-                    echo "❌ Target $TARGET_APP failed bundle validation during atomic swap; restored untouched and aborting." >&2
+                    # B30-10: Route reversed staged-bundle cleanup through quarantine-and-verify!
+                    if remove_verified_bundle_quarantined "$STAGE_DIR/previous.app" "$STAGED_OBJECT_ID" "$STAGE_DIR" "$STAGE_DIR_ID"; then
+                        echo "❌ Target $TARGET_APP failed bundle validation during atomic swap; restored untouched and aborting." >&2
+                    else
+                        KEEP_STAGE_ON_EXIT=true
+                        echo "❌ Target $TARGET_APP failed bundle validation during atomic swap; restored target, but preserved unexpected or unremovable occupant in $STAGE_DIR." >&2
+                    fi
                 else
                     KEEP_STAGE_ON_EXIT=true
                     echo "❌ Target $TARGET_APP failed bundle validation during atomic swap and compensating restore could not be confirmed; preserving $STAGE_DIR untouched." >&2
@@ -4428,8 +4478,13 @@ if f"{st_t.st_dev}:{st_t.st_ino}" != exp_old or f"{st_p.st_dev}:{st_p.st_ino}" !
     raise SystemExit(2)
 PY_REV_PREV
                 if [ "$REV_RC" -eq 0 ]; then
-                    rm -rf "$STAGE_DIR/previous.app" 2>/dev/null || KEEP_STAGE_ON_EXIT=true
-                    echo "❌ Atomic swap helper exited abnormally (rc=$SWAP_RC); reversed verified swap and restored previous $TARGET_APP." >&2
+                    # B30-10: Route reversed staged-bundle cleanup through quarantine-and-verify!
+                    if remove_verified_bundle_quarantined "$STAGE_DIR/previous.app" "$STAGED_OBJECT_ID" "$STAGE_DIR" "$STAGE_DIR_ID"; then
+                        echo "❌ Atomic swap helper exited abnormally (rc=$SWAP_RC); reversed verified swap and restored previous $TARGET_APP." >&2
+                    else
+                        KEEP_STAGE_ON_EXIT=true
+                        echo "❌ Atomic swap helper exited abnormally (rc=$SWAP_RC); restored previous $TARGET_APP, but preserved unexpected or unremovable occupant in $STAGE_DIR." >&2
+                    fi
                     exit 1
                 else
                     KEEP_STAGE_ON_EXIT=true

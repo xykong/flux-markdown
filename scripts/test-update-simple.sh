@@ -26,10 +26,48 @@ if ! [[ "$ORIG_BUILD" =~ ^[0-9]+$ ]]; then
     echo "❌ Invalid original CFBundleVersion in source app: '$ORIG_BUILD'" >&2
     exit 1
 fi
-# B29-29: Force base-10 conversion with `10#` so zero-padded decimal builds like `08` or `010`
-# never fail or miscompute as octal in Bash arithmetic!
-ORIG_BUILD_DEC=$((10#$ORIG_BUILD))
-if [ "$ORIG_BUILD_DEC" -le 0 ]; then
+# B29-29 & B30-31: Compare arbitrary-length decimal build strings after normalizing leading zeros
+# so zero-padded builds (`08`, `010`) work AND overflowing 64-bit values (`18446744073709551616`)
+# can NEVER wrap to 0 in Bash integer arithmetic and pass as a downgrade!
+normalize_decimal() {
+    local s="$1"
+    while [[ "$s" == 0?* ]]; do
+        s="${s#0}"
+    done
+    printf '%s' "$s"
+}
+
+decimal_lt() {
+    local a="$1" b="$2"
+    if [ "${#a}" -ne "${#b}" ]; then
+        [ "${#a}" -lt "${#b}" ]
+        return
+    fi
+    [[ "$a" < "$b" ]]
+}
+
+decimal_decrement() {
+    local s="$1"
+    local len="${#s}"
+    local out="" borrow=1 i d
+    for ((i = len - 1; i >= 0; i--)); do
+        d="${s:i:1}"
+        if [ "$borrow" -eq 1 ]; then
+            if [ "$d" -eq 0 ]; then
+                out="9${out}"
+            else
+                out="$((d - 1))${out}"
+                borrow=0
+            fi
+        else
+            out="${d}${out}"
+        fi
+    done
+    normalize_decimal "$out"
+}
+
+ORIG_BUILD_NORM=$(normalize_decimal "$ORIG_BUILD")
+if [ "$ORIG_BUILD_NORM" = "0" ]; then
     echo "❌ Cannot construct a strictly lower build below CFBundleVersion=$ORIG_BUILD." >&2
     exit 1
 fi
@@ -37,14 +75,14 @@ fi
 if [ -n "$TEST_BUILD_ARG" ]; then
     TEST_BUILD="$TEST_BUILD_ARG"
 else
-    TEST_BUILD=$((ORIG_BUILD_DEC - 1))
+    TEST_BUILD=$(decimal_decrement "$ORIG_BUILD_NORM")
 fi
 if ! [[ "$TEST_BUILD" =~ ^[0-9]+$ ]]; then
     echo "❌ Invalid test build number '$TEST_BUILD' (expected non-negative integer)." >&2
     exit 2
 fi
-TEST_BUILD_DEC=$((10#$TEST_BUILD))
-if [ "$TEST_BUILD_DEC" -ge "$ORIG_BUILD_DEC" ]; then
+TEST_BUILD_NORM=$(normalize_decimal "$TEST_BUILD")
+if ! decimal_lt "$TEST_BUILD_NORM" "$ORIG_BUILD_NORM"; then
     echo "❌ Test build ($TEST_BUILD) must be strictly lower than source app build ($ORIG_BUILD)." >&2
     exit 2
 fi

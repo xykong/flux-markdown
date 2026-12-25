@@ -607,6 +607,66 @@ def _same_target(p1: Path, p2: Path) -> bool:
         pass
     return False
 
+def _publish_checked_dmg_receipt(rtmp_path: str, target_dp: Path, orig_snap, payload_bytes: bytes) -> None:
+    """B30-16: Publish DMG digest receipt via exclusive insertion when absent or reversible
+    RENAME_SWAP with displaced identity+bytes verification when pre-existing so concurrent edits
+    at `FLUX_DMG_DIGEST_OUT` are NEVER overwritten."""
+    st_r = os.lstat(rtmp_path)
+    rtmp_id = (st_r.st_dev, st_r.st_ino)
+    if orig_snap is None:
+        if not _rename_excl(rtmp_path, str(target_dp)):
+            raise OSError(f"Concurrent file appeared at FLUX_DMG_DIGEST_OUT ({target_dp}) before commit")
+        return
+    if not _rename_swap(rtmp_path, str(target_dp)):
+        raise OSError(f"Pre-existing DMG receipt {target_dp} changed or disappeared before atomic swap")
+    preserve_rtmp = False
+    try:
+        disp_st = os.lstat(rtmp_path)
+        disp_bytes = Path(rtmp_path).read_bytes()
+        if (disp_st.st_dev, disp_st.st_ino) != (orig_snap[0], orig_snap[1]) or disp_bytes != orig_snap[2]:
+            live_ok = False
+            try:
+                ls = os.lstat(target_dp)
+                live_ok = (ls.st_dev, ls.st_ino) == rtmp_id and target_dp.read_bytes() == payload_bytes
+            except OSError:
+                live_ok = False
+            if live_ok and _rename_swap(rtmp_path, str(target_dp)):
+                try:
+                    if Path(rtmp_path).read_bytes() != payload_bytes:
+                        preserve_rtmp = True
+                except OSError:
+                    preserve_rtmp = True
+            else:
+                preserve_rtmp = True
+            raise OSError(
+                f"Pre-existing DMG receipt {target_dp} was modified concurrently before commit"
+                + (f"; preserved competing copy at {rtmp_path}" if preserve_rtmp else "; restored competing copy untouched")
+            )
+    finally:
+        if not preserve_rtmp:
+            try:
+                if os.path.lexists(rtmp_path) and Path(rtmp_path).read_bytes() == orig_snap[2]:
+                    os.unlink(rtmp_path)
+            except OSError:
+                pass
+
+
+def _write_pub_intent_atomic(target: Path, payload: dict) -> None:
+    ifd, itmp = tempfile.mkstemp(prefix=".dmg-intent.", suffix=".tmp", dir=str(target.parent))
+    try:
+        with os.fdopen(ifd, "w", encoding="utf-8") as ih:
+            ih.write(json.dumps(payload, sort_keys=True) + "\n")
+            ih.flush()
+            os.fsync(ih.fileno())
+        os.replace(itmp, target)
+    except BaseException:
+        try:
+            os.unlink(itmp)
+        except OSError:
+            pass
+        raise
+
+
 dst_p = Path(dst)
 pub_intent_candidate = dst_p.parent / f".{dst_p.name}.pub-intent.json"
 dp: Path | None = None
@@ -692,19 +752,27 @@ if pub_intent_candidate.is_file():
     old_dp_raw = old_int.get("digest_path")
     old_dp = Path(old_dp_raw) if isinstance(old_dp_raw, str) and old_dp_raw else dp
 
-    def _cleanup_verified_old_prev() -> None:
+    def _cleanup_verified_old_prev() -> tuple[bool, str]:
+        """B30-18: Return `(True, '')` ONLY when any verified predecessor backup is absent or
+        cleanly unlinked; retain intent on unlink error or identity mismatch."""
         if not isinstance(old_prev, str) or not old_prev or not os.path.lexists(old_prev):
-            return
+            return True, ""
         if os.path.islink(old_prev) or os.path.isdir(old_prev):
-            return
+            return False, f"unexpected backup type at {old_prev}"
         if old_prev_dev is not None and old_prev_ino is not None:
-            st_op = os.lstat(old_prev)
+            try:
+                st_op = os.lstat(old_prev)
+            except OSError as exc:
+                return False, f"could not stat backup {old_prev}: {exc}"
             if (st_op.st_dev, st_op.st_ino) != (old_prev_dev, old_prev_ino):
-                return
+                return False, f"backup {old_prev} identity changed"
         try:
+            if os.environ.get("FLUX_TEST_FAIL_DMG_BACKUP_UNLINK") == "1":
+                raise OSError("injected DMG backup unlink failure")
             os.unlink(old_prev)
-        except OSError:
-            pass
+            return True, ""
+        except OSError as exc:
+            return False, f"failed to unlink backup {old_prev}: {exc}"
 
     def _remove_verified_unused_candidate() -> None:
         try:
@@ -715,8 +783,9 @@ if pub_intent_candidate.is_file():
         except OSError:
             pass
 
-    # Case 1 (B26-10 & B27-08 cleanup-only retry): Both live DMG and live receipt already match
-    # old_int AND old_rec binds this exact destination!
+    # Case 1 (B26-10, B27-08 & B30-18 cleanup-only retry): Both live DMG and live receipt already
+    # match old_int AND old_rec binds this exact destination! Keep committed pair intact and retain
+    # intent whenever verified backup unlink fails!
     live_dst_matches_old = (
         dst_p.is_file()
         and not dst_p.is_symlink()
@@ -733,7 +802,14 @@ if pub_intent_candidate.is_file():
     )
     same_requested_receipt = _same_target(_canonical_path(str(old_dp)), _canonical_path(str(dp)))
     if live_dst_matches_old and live_dp_matches_old:
-        _cleanup_verified_old_prev()
+        bak_cleaned, bak_err = _cleanup_verified_old_prev()
+        if not bak_cleaned:
+            _remove_verified_unused_candidate()
+            sys.stderr.write(
+                f"❌ Committed DMG and receipt pair is intact, but prior backup cleanup is still pending "
+                f"({bak_err}); retained publication intent {pub_intent_candidate} for retry.\n"
+            )
+            raise SystemExit(1)
         pub_intent_candidate.unlink(missing_ok=True)
         if old_sha == actual_sha and old_size == expected["size"]:
             if same_requested_receipt:
@@ -746,24 +822,16 @@ if pub_intent_candidate.is_file():
             dp.parent.mkdir(parents=True, exist_ok=True)
             rfd, rtmp = tempfile.mkstemp(prefix=".dmg-sha.", suffix=".tmp", dir=str(dp.parent))
             try:
-                rpayload = json.dumps({"dmg_path": dst, "sha256": actual_sha, "size": expected["size"]}, sort_keys=True) + "\n"
-                with os.fdopen(rfd, "w", encoding="utf-8") as rh:
-                    rh.write(rpayload)
+                rpayload_bytes = (json.dumps({"dmg_path": dst, "sha256": actual_sha, "size": expected["size"]}, sort_keys=True) + "\n").encode("utf-8")
+                with os.fdopen(rfd, "wb") as rh:
+                    rh.write(rpayload_bytes)
                     rh.flush()
                     os.fsync(rh.fileno())
-                if dp_orig_snap is not None:
-                    if not dp.is_file() or dp.is_symlink():
-                        raise OSError(f"Pre-existing DMG receipt {dp} changed type or disappeared before commit")
-                    st_dp_now = os.lstat(dp)
-                    if (st_dp_now.st_dev, st_dp_now.st_ino) != (dp_orig_snap[0], dp_orig_snap[1]) or dp.read_bytes() != dp_orig_snap[2]:
-                        raise OSError(f"Pre-existing DMG receipt {dp} was modified concurrently before commit")
-                    os.replace(rtmp, dp)
-                else:
-                    if not _rename_excl(rtmp, str(dp)):
-                        raise OSError(f"Concurrent file appeared at FLUX_DMG_DIGEST_OUT ({dp}) before commit")
+                _publish_checked_dmg_receipt(rtmp, dp, dp_orig_snap, rpayload_bytes)
             except BaseException:
                 try:
-                    os.unlink(rtmp)
+                    if os.path.lexists(rtmp) and Path(rtmp).read_bytes() == rpayload_bytes:
+                        os.unlink(rtmp)
                 except OSError:
                     pass
                 raise
@@ -947,15 +1015,63 @@ if dp is not None:
 dmg_replaced = False
 publication_committed = False
 rollback_verified = False
+displaced_conflict_recorded = False
 try:
     if prev_backup is not None:
         if not _rename_excl(dst, prev_backup):
             raise OSError(f"Could not displace previous DMG {dst} to exclusive backup {prev_backup}")
-        st_bak = os.lstat(prev_backup)
-        if prev_backup_dev_ino is not None and (st_bak.st_dev, st_bak.st_ino) != prev_backup_dev_ino:
-            _rename_excl(prev_backup, dst)
-            raise RuntimeError(f"Displaced previous DMG identity changed at {prev_backup}; restored")
+        # B30-11: Mark displacement IMMEDIATELY after the backup move so no exception path can
+        # drop the recovery intent while a displaced DMG exists at `prev_backup`!
         prev_displaced = True
+        st_bak = os.lstat(prev_backup)
+        actual_bak_id = (st_bak.st_dev, st_bak.st_ino)
+        if prev_backup_dev_ino is not None and actual_bak_id != prev_backup_dev_ino:
+            # Verify BOTH exclusive restore return AND restored destination identity before clearing
+            # intent; on conflict (dst reoccupied) retain an explicit conflict record with BOTH paths!
+            restored_excl = _rename_excl(prev_backup, dst)
+            restored_id_ok = False
+            if restored_excl:
+                try:
+                    st_rest = os.lstat(dst)
+                    restored_id_ok = (st_rest.st_dev, st_rest.st_ino) == actual_bak_id
+                except OSError:
+                    restored_id_ok = False
+            if restored_excl and restored_id_ok:
+                prev_displaced = False
+                prev_backup = None
+                if intent_installed_by_this_run and pub_intent_path is not None:
+                    pub_intent_path.unlink(missing_ok=True)
+                    pub_intent_path = None
+                raise RuntimeError(
+                    f"Displaced previous DMG identity changed before backup (expected {prev_backup_dev_ino}, "
+                    f"observed {actual_bak_id}); restored concurrent DMG back to {dst}"
+                )
+            displaced_conflict_recorded = True
+            if pub_intent_path is not None:
+                try:
+                    _write_pub_intent_atomic(pub_intent_path, {
+                        "status": "displaced_conflict",
+                        "dmg_path": str(dst_p),
+                        "digest_path": str(dp) if dp is not None else None,
+                        "staged_path": str(src),
+                        "staged_dev": st_src.st_dev,
+                        "staged_ino": st_src.st_ino,
+                        "sha256": actual_sha,
+                        "size": expected["size"],
+                        "had_prev": True,
+                        "prev_backup": prev_backup,
+                        "prev_dev": actual_bak_id[0],
+                        "prev_ino": actual_bak_id[1],
+                        "expected_prev_dev": prev_backup_dev_ino[0],
+                        "expected_prev_ino": prev_backup_dev_ino[1],
+                    })
+                except OSError:
+                    pass
+            raise RuntimeError(
+                f"Displaced previous DMG identity changed and exclusive restore to {dst} failed (destination occupied); "
+                f"preserving live occupant at {dst}, displaced replacement at {prev_backup}, "
+                f"and conflict record at {pub_intent_path}"
+            )
         if os.environ.get("FLUX_TEST_STOP_AFTER_DMG_BACKUP") == "1":
             os._exit(98)
 
@@ -988,16 +1104,7 @@ try:
             os._exit(99)
         if os.environ.get("FLUX_TEST_FAIL_DMG_RECEIPT_RENAME") == "1":
             raise OSError("injected DMG receipt rename failure")
-        if dp_orig_snap is not None:
-            if not dp.is_file() or dp.is_symlink():
-                raise OSError(f"Pre-existing DMG receipt {dp} changed type or disappeared before commit")
-            st_dp_now = os.lstat(dp)
-            if (st_dp_now.st_dev, st_dp_now.st_ino) != (dp_orig_snap[0], dp_orig_snap[1]) or dp.read_bytes() != dp_orig_snap[2]:
-                raise OSError(f"Pre-existing DMG receipt {dp} was modified concurrently before commit")
-            os.replace(dtmp, dp)
-        else:
-            if not _rename_excl(dtmp, str(dp)):
-                raise OSError(f"Concurrent file appeared at FLUX_DMG_DIGEST_OUT ({dp}) before commit")
+        _publish_checked_dmg_receipt(dtmp, dp, dp_orig_snap, Path(dtmp).read_bytes())
         dtmp = None
     # B26-10: Receipt replacement is the irrevocable commit point! Any post-commit intent cleanup
     # failure runs OUTSIDE this rollback handler so a verified published pair is NEVER rolled back!
@@ -1098,7 +1205,7 @@ except BaseException:
                     f"⚠️  Could not roll back DMG at {dst} after receipt failure ({rb_exc}); "
                     f"preserving publication intent at {pub_intent_path}.\n"
                 )
-    elif prev_displaced and prev_backup is not None and os.path.lexists(prev_backup):
+    elif prev_displaced and not displaced_conflict_recorded and prev_backup is not None and os.path.lexists(prev_backup):
         try:
             if os.environ.get("FLUX_TEST_FAIL_DMG_ROLLBACK_RESTORE") == "1":
                 raise OSError("injected DMG rollback restore failure")
@@ -1126,8 +1233,9 @@ except BaseException:
             pass
     raise
 finally:
-    # B25-01 & B26-10: NEVER delete prev_backup unless publication committed OR restoration was verified!
-    if (publication_committed or rollback_verified) and prev_displaced and prev_backup is not None and os.path.lexists(prev_backup):
+    # B25-01, B26-10 & B30-18: Only clean up rollback-verified backup in `finally`; post-commit
+    # backup cleanup runs explicitly below so unlink errors NEVER silently retire `pub_intent_path`!
+    if rollback_verified and prev_displaced and prev_backup is not None and os.path.lexists(prev_backup):
         try:
             st_pb = os.lstat(prev_backup)
             if prev_backup_dev_ino is None or (st_pb.st_dev, st_pb.st_ino) == prev_backup_dev_ino:
@@ -1135,19 +1243,38 @@ finally:
         except OSError:
             pass
 
-# B26-10: Post-commit intent retirement happens strictly AFTER the commit point and rollback block
-# so an intent unlink error NEVER rolls back the verified committed DMG+receipt pair!
-if publication_committed and intent_installed_by_this_run and pub_intent_path is not None:
-    try:
-        if os.environ.get("FLUX_TEST_FAIL_DMG_INTENT_UNLINK") == "1":
-            raise OSError("injected DMG intent unlink failure")
-        pub_intent_path.unlink(missing_ok=True)
-    except OSError as cleanup_exc:
-        sys.stderr.write(
-            f"❌ DMG and receipt were committed and verified, but failed to retire publication intent "
-            f"{pub_intent_path} ({cleanup_exc}); keeping verified pair intact for cleanup-only retry.\n"
-        )
-        raise SystemExit(1)
+# B26-10 & B30-18: Post-commit backup removal and intent retirement happen strictly AFTER the
+# commit point and rollback block. Retain `pub_intent_path` (with backup identity) and report
+# pending cleanup if removing `prev_backup` fails!
+if publication_committed:
+    if prev_displaced and prev_backup is not None and os.path.lexists(prev_backup):
+        try:
+            if os.path.islink(prev_backup) or os.path.isdir(prev_backup):
+                raise OSError(f"unexpected backup type at {prev_backup}")
+            st_pb = os.lstat(prev_backup)
+            if prev_backup_dev_ino is not None and (st_pb.st_dev, st_pb.st_ino) != prev_backup_dev_ino:
+                raise OSError(f"backup {prev_backup} identity changed before cleanup")
+            if os.environ.get("FLUX_TEST_FAIL_DMG_BACKUP_UNLINK") == "1":
+                raise OSError("injected DMG backup unlink failure")
+            os.unlink(prev_backup)
+        except OSError as bak_rm_exc:
+            sys.stderr.write(
+                f"❌ DMG and receipt were committed and verified, but failed to remove prior DMG backup "
+                f"{prev_backup} ({bak_rm_exc}); keeping verified pair intact and retaining publication intent "
+                f"{pub_intent_path} for cleanup-only retry.\n"
+            )
+            raise SystemExit(1)
+    if intent_installed_by_this_run and pub_intent_path is not None:
+        try:
+            if os.environ.get("FLUX_TEST_FAIL_DMG_INTENT_UNLINK") == "1":
+                raise OSError("injected DMG intent unlink failure")
+            pub_intent_path.unlink(missing_ok=True)
+        except OSError as cleanup_exc:
+            sys.stderr.write(
+                f"❌ DMG and receipt were committed and verified, but failed to retire publication intent "
+                f"{pub_intent_path} ({cleanup_exc}); keeping verified pair intact for cleanup-only retry.\n"
+            )
+            raise SystemExit(1)
 PY_PUB_DMG
 TMP_DMG=""
 rmdir "$TMP_DMG_STAGE_DIR" 2>/dev/null || true

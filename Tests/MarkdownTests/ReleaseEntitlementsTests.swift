@@ -51,8 +51,11 @@ final class ReleaseEntitlementsTests: XCTestCase {
         XCTAssertTrue(script.contains("verify-entitlements-plist.py"))
 
         // Execute the real Python validator via stdin with a valid plist, an integer-for-bool plist, and a debug entitlement plist.
+        // B30-29: Assert a cleanly reaped subprocess (no timeout, no lost status, no unresolved ownership,
+        // no forced descendant cleanup), exact exit status 1 on negative cases, AND the policy-difference
+        // diagnostic naming the exact offending key (never passing on usage/malformed-input/125 errors!).
         let validator = root.appendingPathComponent("scripts/verify-entitlements-plist.py").path
-        func runValidator(role: String, plist: [String: Any]) throws -> Int32 {
+        func runValidator(role: String, plist: [String: Any]) throws -> BoundedSubprocessResult {
             let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
             let res = try runBoundedSubprocess(
                 executable: "/usr/bin/python3",
@@ -61,7 +64,11 @@ final class ReleaseEntitlementsTests: XCTestCase {
                 timeout: 15.0
             )
             XCTAssertFalse(res.timedOut, "verify-entitlements-plist.py timed out for role \(role)")
-            return res.terminationStatus
+            XCTAssertTrue(res.leaderReaped, "verify-entitlements-plist.py leader was not cleanly reaped")
+            XCTAssertFalse(res.statusUnavailable, "verify-entitlements-plist.py wait status was unavailable")
+            XCTAssertFalse(res.unresolvedOwnership, "verify-entitlements-plist.py had unresolved process ownership")
+            XCTAssertFalse(res.killedSurvivingDescendants, "verify-entitlements-plist.py required forced descendant cleanup")
+            return res
         }
 
         let validApp: [String: Any] = [
@@ -71,15 +78,28 @@ final class ReleaseEntitlementsTests: XCTestCase {
             "com.apple.security.print": true,
             "com.apple.security.files.downloads.read-write": true,
         ]
-        XCTAssertEqual(try runValidator(role: "FluxMarkdown.app", plist: validApp), 0)
+        let validRes = try runValidator(role: "FluxMarkdown.app", plist: validApp)
+        XCTAssertEqual(validRes.terminationStatus, 0, "Expected valid app entitlements to pass; stderr=\(validRes.stderrString)")
 
         var badInt = validApp
         badInt["com.apple.security.print"] = 1 // integer instead of boolean
-        XCTAssertNotEqual(try runValidator(role: "FluxMarkdown.app", plist: badInt), 0)
+        let badIntRes = try runValidator(role: "FluxMarkdown.app", plist: badInt)
+        XCTAssertEqual(badIntRes.terminationStatus, 1, "Expected integer-for-bool rejection with status 1; stderr=\(badIntRes.stderrString)")
+        XCTAssertTrue(badIntRes.stderrString.contains("release entitlements differ from audited policy:"),
+                      "Expected policy-difference diagnostic; got: \(badIntRes.stderrString)")
+        XCTAssertTrue(badIntRes.stderrString.contains("changed={") && badIntRes.stderrString.contains("com.apple.security.print"),
+                      "Expected changed key com.apple.security.print in diagnostic; got: \(badIntRes.stderrString)")
+        XCTAssertFalse(badIntRes.stderrString.contains("invalid entitlements plist"))
 
         var badDebug = validApp
         badDebug["com.apple.security.get-task-allow"] = true
-        XCTAssertNotEqual(try runValidator(role: "FluxMarkdown.app", plist: badDebug), 0)
+        let badDebugRes = try runValidator(role: "FluxMarkdown.app", plist: badDebug)
+        XCTAssertEqual(badDebugRes.terminationStatus, 1, "Expected debug entitlement rejection with status 1; stderr=\(badDebugRes.stderrString)")
+        XCTAssertTrue(badDebugRes.stderrString.contains("release entitlements differ from audited policy:"),
+                      "Expected policy-difference diagnostic; got: \(badDebugRes.stderrString)")
+        XCTAssertTrue(badDebugRes.stderrString.contains("extra=['com.apple.security.get-task-allow']"),
+                      "Expected extra debug entitlement key in diagnostic; got: \(badDebugRes.stderrString)")
+        XCTAssertFalse(badDebugRes.stderrString.contains("invalid entitlements plist"))
     }
 
     private func projectRoot() -> URL {

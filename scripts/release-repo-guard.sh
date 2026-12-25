@@ -1065,27 +1065,78 @@ release_release_operation_lock() {
     release_checkout_release_lock
 }
 
-# B29-04, B29-05, B29-06 & B29-08: Single-source-of-truth atomic Git index synchronization helpers
-# exported alongside release-repo-guard.sh so release.sh, publish-release.sh, and
-# update-homebrew-cask.sh always have them (even inside minimal copied test checkouts!).
+# B29-04, B29-05, B29-06, B29-08, B30-01, B30-02, B30-03 & B30-20: Single-source-of-truth atomic
+# Git index synchronization, timeout validation, and branch-bound ref update helpers exported
+# alongside release-repo-guard.sh so release.sh, publish-release.sh, and update-homebrew-cask.sh
+# always have them (even inside minimal copied test checkouts!).
 IFS= read -r -d '' FLUX_GIT_INDEX_SYNC_PY <<'PY_GIT_INDEX_SYNC' || true
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Callable
 
+MIN_GIT_INDEX_LOCK_TIMEOUT = 0.01
+MAX_GIT_INDEX_LOCK_TIMEOUT = 600.0
 
-def resolve_git_dir(repo_dir: str | Path) -> Path:
+
+def parse_git_index_lock_timeout(
+    raw: str | float | int | None = None,
+    *,
+    default: float = 5.0,
+    min_val: float = MIN_GIT_INDEX_LOCK_TIMEOUT,
+    max_val: float = MAX_GIT_INDEX_LOCK_TIMEOUT,
+) -> float:
+    """Validate `FLUX_GIT_INDEX_LOCK_TIMEOUT` (or explicit timeout) as a finite bounded float."""
+    if raw is None:
+        env_raw = os.environ.get("FLUX_GIT_INDEX_LOCK_TIMEOUT")
+        if env_raw is None or not env_raw.strip():
+            raw = default
+        else:
+            raw = env_raw
+    if isinstance(raw, bool):
+        raise ValueError(
+            f"FLUX_GIT_INDEX_LOCK_TIMEOUT must be a finite number in [{min_val}, {max_val}], got {raw!r}"
+        )
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            raise ValueError(
+                f"FLUX_GIT_INDEX_LOCK_TIMEOUT must be a finite number in [{min_val}, {max_val}], got {raw!r}"
+            )
+        try:
+            val = float(stripped)
+        except ValueError as exc:
+            raise ValueError(
+                f"FLUX_GIT_INDEX_LOCK_TIMEOUT must be a finite number in [{min_val}, {max_val}], got {raw!r}"
+            ) from exc
+    elif isinstance(raw, (int, float)):
+        val = float(raw)
+    else:
+        raise ValueError(
+            f"FLUX_GIT_INDEX_LOCK_TIMEOUT must be a finite number in [{min_val}, {max_val}], got {raw!r}"
+        )
+    if not math.isfinite(val) or val < min_val or val > max_val:
+        raise ValueError(
+            f"FLUX_GIT_INDEX_LOCK_TIMEOUT must be a finite number in [{min_val}, {max_val}], got {raw!r}"
+        )
+    return val
+
+
+def resolve_git_dir(repo_dir: str | Path, *, env: dict[str, str] | None = None) -> Path:
     repo = Path(repo_dir)
     raw = subprocess.check_output(
         ["git", "-C", str(repo), "rev-parse", "--git-dir"],
         text=True,
+        env=env,
     ).strip()
     git_dir = Path(raw)
     if not git_dir.is_absolute():
@@ -1121,6 +1172,85 @@ def _git_out(repo_dir: str | Path, *args: str, env: dict[str, str] | None = None
     )
 
 
+def verify_head_branch_target(
+    repo_dir: str | Path,
+    expected_branch_ref: str,
+    *,
+    expected_oid: str | None = None,
+    env: dict[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Verify HEAD is symbolically attached to `expected_branch_ref` (using `symref-verify`)
+    and optionally that both `expected_branch_ref` and `HEAD` resolve to `expected_oid`."""
+    sym = subprocess.run(
+        ["git", "-C", str(repo_dir), "symbolic-ref", "-q", "HEAD"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    actual_ref = sym.stdout.strip() if sym.returncode == 0 else "<detached>"
+    if sym.returncode != 0 or actual_ref != expected_branch_ref:
+        return False, f"HEAD points to {actual_ref!r} instead of {expected_branch_ref!r}"
+    sv = subprocess.run(
+        ["git", "-C", str(repo_dir), "update-ref", "--no-deref", "--stdin"],
+        input=f"symref-verify HEAD {expected_branch_ref}\n",
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if sv.returncode != 0:
+        return False, (sv.stderr.strip() or f"symref-verify HEAD {expected_branch_ref} failed")
+    if expected_oid is not None:
+        branch_oid = _git_out(repo_dir, "rev-parse", "--verify", expected_branch_ref, env=env).strip()
+        head_oid = _git_out(repo_dir, "rev-parse", "--verify", "HEAD", env=env).strip()
+        if branch_oid != expected_oid or head_oid != expected_oid:
+            return (
+                False,
+                f"branch {expected_branch_ref} ({branch_oid[:12]}) / HEAD ({head_oid[:12]}) != expected {expected_oid[:12]}",
+            )
+    return True, ""
+
+
+def advance_branch_ref_checked(
+    repo_dir: str | Path,
+    expected_branch_ref: str,
+    new_commit: str,
+    old_head: str,
+    commit_msg: str,
+    *,
+    env: dict[str, str] | None = None,
+) -> None:
+    """Verify HEAD is symbolically on `expected_branch_ref` at `old_head`, advance ONLY
+    `expected_branch_ref` via compare-and-swap (never touching any other branch if HEAD switched),
+    and re-verify HEAD remains on `expected_branch_ref` at `new_commit`."""
+    ok, reason = verify_head_branch_target(
+        repo_dir, expected_branch_ref, expected_oid=old_head, env=env
+    )
+    if not ok:
+        raise RuntimeError(f"Refusing branch ref update: {reason}")
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_dir),
+            "update-ref",
+            "-m",
+            f"commit: {commit_msg}",
+            expected_branch_ref,
+            new_commit,
+            old_head,
+        ],
+        env=env,
+        check=True,
+    )
+    post_ok, post_reason = verify_head_branch_target(
+        repo_dir, expected_branch_ref, expected_oid=new_commit, env=env
+    )
+    if not post_ok:
+        raise RuntimeError(
+            f"Branch changed right after advancing {expected_branch_ref} to {new_commit[:12]}: {post_reason}"
+        )
+
+
 def verify_live_index_reconciled(
     repo_dir: str | Path,
     entries_map: dict[str, dict[str, str]],
@@ -1143,7 +1273,10 @@ def verify_live_index_reconciled(
             for ln in _git_out(repo_dir, "ls-files", "--stage", "--", rel, env=env).splitlines()
             if ln.strip()
         ]
-        if len(stage_lines) == 1:
+        if orig_m == "" and orig_o == "":
+            if len(stage_lines) == 0:
+                stale.append(rel)
+        elif len(stage_lines) == 1:
             pm = stage_lines[0].split("\t", 1)[0].split()
             if len(pm) >= 3 and pm[2] == "0" and pm[0] == orig_m and pm[1] == orig_o:
                 stale.append(rel)
@@ -1154,55 +1287,139 @@ def sync_git_index_entries_atomically(
     repo_dir: str | Path,
     entries_map: dict[str, dict[str, str]],
     *,
-    lock_timeout: float = 5.0,
+    lock_timeout: float | str | None = 5.0,
     allow_test_partial: bool = False,
     marker_hint: str | Path | None = None,
     on_before_write: Callable[[bytes], None] | None = None,
+    on_after_lock_acquired: Callable[[Path], None] | None = None,
+    expected_branch_ref: str | None = None,
+    expected_head_oid: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Acquire Git's real `index.lock` exclusively (`O_CREAT | O_EXCL`), copy `.git/index`
-    into a private scratch index, update ONLY entries whose live stage-0 `(mode, oid)` still
-    equals the exact recorded pre-commit `(orig_idx_mode, orig_idx_oid)`, write the updated
-    index completely via `write_all_checked`, and atomically `os.replace` `index.lock` over
-    `index`."""
+    """Acquire Git's real `index.lock` exclusively (`O_CREAT | O_EXCL`) with catchable termination
+    signals deferred across lock ownership, copy `.git/index` into a private scratch index, update
+    ONLY entries whose live stage-0 `(mode, oid)` still equals the exact recorded pre-commit
+    `(orig_idx_mode, orig_idx_oid)`, write the updated index completely via `write_all_checked`,
+    and atomically `os.replace` `index.lock` over `index`. On interruption or error, verify
+    `(st_dev, st_ino)` before unlinking `index.lock` so a foreign lock is never deleted."""
+    validated_timeout = parse_git_index_lock_timeout(lock_timeout)
     if not entries_map:
         return True, []
 
+    base_env = (env.copy() if env is not None else os.environ.copy())
     repo_path = Path(repo_dir)
-    git_dir = resolve_git_dir(repo_path)
+    git_dir = resolve_git_dir(repo_path, env=base_env)
     index_path = git_dir / "index"
     lock_path = git_dir / "index.lock"
 
-    lock_fd: int | None = None
-    deadline = time.monotonic() + float(lock_timeout)
-    while True:
-        try:
-            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                hint = f"; retaining sync journal {marker_hint}" if marker_hint else ""
-                sys.stderr.write(
-                    f"⚠️  Timed out waiting for Git index lock {lock_path}{hint}.\n"
-                )
-                return False, sorted(entries_map.keys())
-            time.sleep(0.05)
+    can_defer_signals = threading.current_thread() is threading.main_thread()
+    deferred_signals: list[int] = []
+    prev_handlers: dict[int, object] = {}
 
+    def _defer_sig(signum: int, _frame: object) -> None:
+        if not deferred_signals:
+            deferred_signals.append(signum)
+
+    lock_fd: int | None = None
+    lock_identity: tuple[int, int] | None = None
     scratch_idx: str | None = None
     updated_any = False
     incomplete_rels: list[str] = []
     synced_rels: list[str] = []
     lock_replaced = False
+
+    def _release_owned_lock_verified() -> None:
+        nonlocal lock_fd, lock_identity, lock_replaced
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+            lock_fd = None
+        if not lock_replaced and lock_identity is not None:
+            try:
+                cur_st = os.lstat(lock_path)
+                if (cur_st.st_dev, cur_st.st_ino) == lock_identity:
+                    os.unlink(lock_path)
+                else:
+                    sys.stderr.write(
+                        f"⚠️  Refusing to unlink {lock_path}: inode changed "
+                        f"(owned={lock_identity}, current={(cur_st.st_dev, cur_st.st_ino)}); "
+                        "verify no active Git writer owns it before removing.\n"
+                    )
+            except FileNotFoundError:
+                pass
+            except OSError as rm_err:
+                sys.stderr.write(
+                    f"⚠️  Could not remove Git index lock {lock_path} ({rm_err}); "
+                    "verify no active Git writer (e.g. `lsof` on index.lock) before manual removal.\n"
+                )
+            lock_identity = None
+
+    def _check_interrupted(stage: str) -> None:
+        if deferred_signals:
+            sig = deferred_signals[0]
+            hint = f"; preserved sync journal {marker_hint} for retry" if marker_hint else ""
+            sys.stderr.write(
+                f"⚠️  Interrupted by signal {sig} during Git index sync ({stage}); "
+                f"releasing owned index lock{hint}. "
+                f"(After a hard crash, verify no active Git writer owns {lock_path} before removing it.)\n"
+            )
+            raise SystemExit(128 + sig)
+
     try:
+        if can_defer_signals:
+            for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _defer_sig)
+
+        deadline = time.monotonic() + validated_timeout
+        while True:
+            _check_interrupted("waiting-for-lock")
+            try:
+                lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                st = os.fstat(lock_fd)
+                lock_identity = (st.st_dev, st.st_ino)
+                break
+            except FileExistsError:
+                if time.monotonic() >= deadline:
+                    hint = f"; retaining sync journal {marker_hint}" if marker_hint else ""
+                    sys.stderr.write(
+                        f"⚠️  Timed out waiting for Git index lock {lock_path}{hint}. "
+                        f"(If a prior process crashed hard, verify no active Git writer owns {lock_path} before removing it.)\n"
+                    )
+                    return False, sorted(entries_map.keys())
+                time.sleep(0.05)
+
+        if on_after_lock_acquired is not None:
+            on_after_lock_acquired(lock_path)
+        _check_interrupted("post-lock-acquire")
+
+        if expected_branch_ref is not None:
+            br_ok, br_reason = verify_head_branch_target(
+                repo_path,
+                expected_branch_ref,
+                expected_oid=expected_head_oid,
+                env=base_env,
+            )
+            if not br_ok:
+                hint = f"; retaining sync journal {marker_hint}" if marker_hint else ""
+                sys.stderr.write(
+                    f"❌ Refusing Git index synchronization after branch/HEAD change ({br_reason}){hint}.\n"
+                )
+                return False, sorted(entries_map.keys())
+
         sfd, scratch_idx = tempfile.mkstemp(prefix="flux-git-sync-", dir=str(git_dir))
         os.close(sfd)
         if index_path.is_file():
             shutil.copy2(index_path, scratch_idx)
         else:
             os.unlink(scratch_idx)
-        sync_env = os.environ.copy()
+        sync_env = base_env.copy()
         sync_env["GIT_INDEX_FILE"] = scratch_idx
         ordered_rels = sorted(entries_map.keys())
         for idx_pos, rel in enumerate(ordered_rels):
+            _check_interrupted(f"before-entry:{rel}")
             spec = entries_map[rel]
             orig_m, orig_o = spec["orig_idx_mode"], spec["orig_idx_oid"]
             new_m, new_o = spec["new_mode"], spec["new_oid"]
@@ -1211,6 +1428,30 @@ def sync_git_index_entries_atomically(
                 for ln in _git_out(repo_path, "ls-files", "--stage", "--", rel, env=sync_env).splitlines()
                 if ln.strip()
             ]
+            # Removal entry: new_mode == "" and new_oid == ""
+            if new_m == "" and new_o == "":
+                if len(stage_lines) == 0:
+                    synced_rels.append(rel)
+                    continue
+                if len(stage_lines) != 1:
+                    incomplete_rels.append(rel)
+                    continue
+                pm = stage_lines[0].split("\t", 1)[0].split()
+                if len(pm) < 3 or pm[2] != "0":
+                    incomplete_rels.append(rel)
+                    continue
+                if pm[0] == orig_m and pm[1] == orig_o:
+                    subprocess.run(
+                        ["git", "-C", str(repo_path), "update-index", "--force-remove", "--", rel],
+                        env=sync_env,
+                        check=True,
+                    )
+                    updated_any = True
+                    synced_rels.append(rel)
+                else:
+                    incomplete_rels.append(rel)
+                continue
+
             if len(stage_lines) != 1:
                 incomplete_rels.append(rel)
                 continue
@@ -1234,7 +1475,7 @@ def sync_git_index_entries_atomically(
                     allow_test_partial
                     and idx_pos == 0
                     and len(ordered_rels) > 1
-                    and os.environ.get("FLUX_TEST_HB_STOP_BETWEEN_INDEX_ENTRIES") == "1"
+                    and base_env.get("FLUX_TEST_HB_STOP_BETWEEN_INDEX_ENTRIES") == "1"
                 ):
                     new_bytes = Path(scratch_idx).read_bytes()
                     if on_before_write is not None:
@@ -1249,6 +1490,9 @@ def sync_git_index_entries_atomically(
                     os._exit(97)
             else:
                 incomplete_rels.append(rel)
+
+        _check_interrupted("before-commit-index")
+
         if updated_any:
             subprocess.run(
                 ["git", "-C", str(repo_path), "update-index", "-q", "--refresh"],
@@ -1256,9 +1500,11 @@ def sync_git_index_entries_atomically(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            _check_interrupted("before-write-lock")
             new_bytes = Path(scratch_idx).read_bytes()
             if on_before_write is not None:
                 on_before_write(new_bytes)
+            _check_interrupted("before-replace")
             os.lseek(lock_fd, 0, os.SEEK_SET)
             os.ftruncate(lock_fd, 0)
             write_all_checked(lock_fd, new_bytes)
@@ -1267,26 +1513,23 @@ def sync_git_index_entries_atomically(
             os.replace(lock_path, index_path)
             lock_replaced = True
         else:
-            os.close(lock_fd)
-            lock_fd = None
-            os.unlink(lock_path)
+            _release_owned_lock_verified()
             lock_replaced = True
     finally:
-        if lock_fd is not None:
-            try:
-                os.close(lock_fd)
-            except OSError:
-                pass
-        if not lock_replaced:
-            try:
-                os.unlink(lock_path)
-            except OSError:
-                pass
+        _release_owned_lock_verified()
         if scratch_idx is not None:
             try:
                 os.unlink(scratch_idx)
             except OSError:
                 pass
+        for sig, handler in prev_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass
+
+    if deferred_signals:
+        raise SystemExit(128 + deferred_signals[0])
 
     if incomplete_rels:
         sys.stderr.write(
@@ -1295,3 +1538,15 @@ def sync_git_index_entries_atomically(
     return True, incomplete_rels
 PY_GIT_INDEX_SYNC
 export FLUX_GIT_INDEX_SYNC_PY
+
+validate_git_index_lock_timeout() {
+    python3 - <<'PY_VAL_IDX_TO'
+import os, sys
+ns = {}
+exec(os.environ["FLUX_GIT_INDEX_SYNC_PY"], ns)
+try:
+    ns["parse_git_index_lock_timeout"]()
+except ValueError as exc:
+    sys.exit(f"❌ {exc}")
+PY_VAL_IDX_TO
+}

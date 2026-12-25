@@ -54,7 +54,10 @@ def snapshot() -> dict:
     status_lines = subprocess.check_output(['git', '-C', str(root), 'status', '--porcelain', '--', 'web-renderer'], text=True).splitlines()
     lock_sha = hashlib.sha256((src / 'package-lock.json').read_bytes()).hexdigest()
     h = hashlib.sha256()
-    for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+    # B30-26: Fail closed on any directory enumeration error in BOTH snapshot passes.
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+    for dirpath, dirnames, filenames in os.walk(src, followlinks=False, onerror=_raise_walk_error):
         kept_dirs = []
         for d in sorted(dirnames):
             if d in ('node_modules', 'dist', '.git'):
@@ -112,7 +115,10 @@ post_raw_status = subprocess.check_output(['git', '-C', str(root), 'status', '--
 post_status_sha = hashlib.sha256(post_raw_status).hexdigest()
 post_lock_sha = hashlib.sha256((src / 'package-lock.json').read_bytes()).hexdigest()
 h = hashlib.sha256()
-for dirpath, dirnames, filenames in os.walk(src, followlinks=False):
+# B30-26: Fail closed on any directory enumeration error in BOTH snapshot passes.
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+for dirpath, dirnames, filenames in os.walk(src, followlinks=False, onerror=_raise_walk_error):
     kept_dirs = []
     for d in sorted(dirnames):
         if d in ('node_modules', 'dist', '.git'):

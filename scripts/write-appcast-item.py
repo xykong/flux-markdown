@@ -163,30 +163,46 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
             recovery_name = str(path.parent / f'.{path.name}.displaced.{os.getpid()}.{time.time_ns()}.bak')
             recovery_path = Path(recovery_name)
             moved_live = False
+            def _restore_recovery_no_replace() -> tuple[bool, str]:
+                """B30-05: Restore displaced prior feed strictly via no-replace os.link so a
+                concurrently saved feed at `path` can NEVER be overwritten."""
+                try:
+                    os.link(recovery_name, str(path))
+                except FileExistsError:
+                    return (
+                        False,
+                        f'live feed {path} was concurrently recreated; preserving live feed at {path} '
+                        f'and displaced prior feed at {recovery_path}',
+                    )
+                except OSError as rest_err:
+                    return (
+                        False,
+                        f'exclusive restore to {path} failed ({rest_err}); preserving displaced prior '
+                        f'feed at {recovery_path} (target: {path})',
+                    )
+                try:
+                    os.unlink(recovery_name)
+                except OSError:
+                    pass
+                return True, ''
+
             try:
                 os.rename(path, recovery_path)
                 moved_live = True
                 displaced_bytes = recovery_path.read_bytes()
                 if displaced_bytes != expected_prior_bytes:
                     # Concurrent external save (atomic OR in-place!) captured safely in recovery_path.
-                    try:
-                        os.link(recovery_name, str(path))
-                        os.unlink(recovery_name)
+                    restored_ok, rest_detail = _restore_recovery_no_replace()
+                    if restored_ok:
                         moved_live = False
-                    except FileExistsError:
-                        # A second concurrent save B already recreated `path` — keep B live and keep A at recovery_path!
                         raise ValueError(
-                            'Two concurrent external edits to appcast.xml detected during fallback publication; '
-                            f'preserving latest live edit at {path} and displaced edit at {recovery_path}'
+                            'Concurrent external edit to appcast.xml detected during fallback publication; '
+                            'restored concurrent edits untouched'
                         )
-                    except OSError as rest_err:
-                        raise ValueError(
-                            f'Concurrent external edit to appcast.xml detected during fallback publication and restore failed '
-                            f'({rest_err}); displaced edit preserved untouched at {recovery_path}'
-                        )
+                    moved_live = False
                     raise ValueError(
                         'Concurrent external edit to appcast.xml detected during fallback publication; '
-                        'restored concurrent edits untouched'
+                        + rest_detail
                     )
                 # Displaced bytes verified identical to expected_prior_bytes; place exclusively via os.link!
                 try:
@@ -203,15 +219,19 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
                         'preserving concurrent file untouched'
                     )
                 except OSError as link_err:
-                    # Filesystem cannot perform exclusive link placement; restore recovery_path and fail closed!
-                    try:
-                        if not os.path.lexists(path):
-                            os.rename(recovery_path, path)
-                            moved_live = False
-                    except OSError:
-                        pass
+                    # B30-05: Restore strictly via no-replace link; if live `path` was concurrently
+                    # recreated or exclusive restore is unsupported, preserve recovery_path untouched
+                    # and identify BOTH paths in the error!
+                    restored_ok, rest_detail = _restore_recovery_no_replace()
+                    moved_live = False
+                    if restored_ok:
+                        raise OSError(
+                            f'Fallback appcast placement cannot preserve concurrent edits safely ({link_err}); '
+                            f'restored prior feed at {path}'
+                        ) from link_err
                     raise OSError(
-                        f'Fallback appcast placement cannot preserve concurrent edits safely ({link_err})'
+                        f'Fallback appcast placement cannot preserve concurrent edits safely ({link_err}); '
+                        f'{rest_detail}'
                     ) from link_err
                 # Exclusive placement succeeded; remove staged temp and verified prior backup.
                 moved_live = False
@@ -224,11 +244,10 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
                 except OSError:
                     pass
             except BaseException:
-                if moved_live and recovery_path.exists() and not os.path.lexists(path):
-                    try:
-                        os.rename(recovery_path, path)
-                    except OSError:
-                        pass
+                if moved_live and recovery_path.exists():
+                    restored_ok, rest_detail = _restore_recovery_no_replace()
+                    if not restored_ok:
+                        sys.stderr.write(f'⚠️  Fallback appcast rollback could not replace {path}: {rest_detail}\n')
                 raise
     except BaseException:
         if not preserve_tmp_path and tmp_path.exists():
@@ -339,9 +358,60 @@ def _write_receipt_recovery(rec_map_path: Path, payload: dict) -> None:
         raise
 
 
+_RECOGNIZED_RECEIPT_RECOVERY_STATUSES = {
+    'new-receipt-link-failed',
+    'preflight-link-unavailable',
+    'displaced',
+    'concurrent-conflict-preserved',
+    'concurrent-new-receipt-conflict',
+}
+_RECOGNIZED_RECEIPT_RECOVERY_PREFIXES = (
+    'displaced-preserved-',
+    'restored-',
+    'concurrent-occupant-',
+)
+
+
+def _is_valid_receipt_recovery_record(info: object, out_sha_target: Path) -> bool:
+    """B30-17: Validate recognized status, matching receipt_path, and strict field types before
+    claiming or deleting any `.recovery.json` sibling file."""
+    if not isinstance(info, dict):
+        return False
+    status = info.get('status')
+    if not isinstance(status, str) or (
+        status not in _RECOGNIZED_RECEIPT_RECOVERY_STATUSES
+        and not any(status.startswith(pref) for pref in _RECOGNIZED_RECEIPT_RECOVERY_PREFIXES)
+    ):
+        return False
+    rec_target = info.get('receipt_path')
+    if not isinstance(rec_target, str) or not rec_target:
+        return False
+    if os.path.realpath(rec_target) != os.path.realpath(str(out_sha_target)) and rec_target != str(out_sha_target):
+        return False
+    app_sha = info.get('appcast_sha256')
+    if not isinstance(app_sha, str) or not re.fullmatch(r'[0-9a-f]{64}', app_sha):
+        return False
+    disp_raw = info.get('displaced_path')
+    if disp_raw is not None and not isinstance(disp_raw, str):
+        return False
+    prior_sha = info.get('prior_sha256')
+    if prior_sha is not None and not isinstance(prior_sha, str):
+        return False
+    prior_dev_ino = info.get('prior_dev_ino')
+    if prior_dev_ino is not None:
+        if (
+            not isinstance(prior_dev_ino, list)
+            or len(prior_dev_ino) != 2
+            or not all(isinstance(v, int) and not isinstance(v, bool) for v in prior_dev_ino)
+        ):
+            return False
+    return True
+
+
 def _reconcile_prior_receipt_recovery(out_sha_target: Path) -> None:
-    """B26-15: After a receipt is cleanly committed on retry, clean up any prior recovery mapping
-    and its verified displaced backup (leaving any unverified or mismatched file untouched)."""
+    """B26-15 & B30-17: After a receipt is cleanly committed on retry, clean up ONLY a recognized
+    recovery mapping owned by `out_sha_target`, and retain the mapping whenever a referenced
+    displaced backup fails verification or cannot be removed."""
     rec_map_path = _receipt_recovery_path(out_sha_target)
     if not rec_map_path.is_file() or rec_map_path.is_symlink():
         return
@@ -349,14 +419,17 @@ def _reconcile_prior_receipt_recovery(out_sha_target: Path) -> None:
         info = json.loads(rec_map_path.read_text(encoding='utf-8'))
     except Exception:
         return
-    if not isinstance(info, dict):
+    if not _is_valid_receipt_recovery_record(info, out_sha_target):
         return
     disp_raw = info.get('displaced_path')
     prior_dev_ino = info.get('prior_dev_ino')
     prior_sha = info.get('prior_sha256')
     if isinstance(disp_raw, str) and disp_raw and disp_raw != str(out_sha_target):
         disp_p = Path(disp_raw)
-        if disp_p.is_file() and not disp_p.is_symlink():
+        if os.path.lexists(disp_p):
+            if disp_p.is_symlink() or not disp_p.is_file():
+                # Unresolved/unexpected backup occupant -> retain recovery map!
+                return
             try:
                 st = os.lstat(disp_p)
                 id_ok = (
@@ -368,10 +441,13 @@ def _reconcile_prior_receipt_recovery(out_sha_target: Path) -> None:
                     isinstance(prior_sha, str)
                     and disp_p.read_text(encoding='utf-8', errors='replace').strip() == prior_sha
                 )
-                if id_ok and body_ok:
-                    disp_p.unlink(missing_ok=True)
+                if not (id_ok and body_ok):
+                    # Displaced backup diverged -> preserve BOTH backup and recovery map!
+                    return
+                disp_p.unlink()
             except OSError:
-                pass
+                # Could not verify or unlink backup -> retain recovery map!
+                return
     try:
         rec_map_path.unlink(missing_ok=True)
     except OSError:

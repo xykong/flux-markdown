@@ -146,6 +146,8 @@ struct BoundedSubprocessResult {
     let killedSurvivingDescendants: Bool
     let unresolvedOwnership: Bool
     let preservedEvidenceDirectory: URL?
+    let leaderReaped: Bool
+    let statusUnavailable: Bool
 
     init(
         terminationStatus: Int32,
@@ -154,7 +156,9 @@ struct BoundedSubprocessResult {
         stderr: Data,
         killedSurvivingDescendants: Bool = false,
         unresolvedOwnership: Bool = false,
-        preservedEvidenceDirectory: URL? = nil
+        preservedEvidenceDirectory: URL? = nil,
+        leaderReaped: Bool = true,
+        statusUnavailable: Bool = false
     ) {
         self.terminationStatus = terminationStatus
         self.timedOut = timedOut
@@ -163,6 +167,8 @@ struct BoundedSubprocessResult {
         self.killedSurvivingDescendants = killedSurvivingDescendants
         self.unresolvedOwnership = unresolvedOwnership
         self.preservedEvidenceDirectory = preservedEvidenceDirectory
+        self.leaderReaped = leaderReaped
+        self.statusUnavailable = statusUnavailable
     }
 
     var stdoutString: String { String(decoding: stdout, as: UTF8.self) }
@@ -524,7 +530,9 @@ func runBoundedSubprocess(
             stderr: errData,
             killedSurvivingDescendants: outcome.killedSurvivingDescendants,
             unresolvedOwnership: true,
-            preservedEvidenceDirectory: tmpDir
+            preservedEvidenceDirectory: tmpDir,
+            leaderReaped: outcome.leaderReaped,
+            statusUnavailable: outcome.statusUnavailable
         )
     }
 
@@ -536,6 +544,8 @@ func runBoundedSubprocess(
         stderr: errData,
         killedSurvivingDescendants: outcome.killedSurvivingDescendants,
         unresolvedOwnership: false,
-        preservedEvidenceDirectory: nil
+        preservedEvidenceDirectory: nil,
+        leaderReaped: outcome.leaderReaped,
+        statusUnavailable: outcome.statusUnavailable
     )
 }
