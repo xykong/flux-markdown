@@ -147,8 +147,13 @@ struct FeedbackTrackedReport: Codable, Identifiable {
     /// Issue numbers explicitly unlinked by the user for this report so automatic discovery never
     /// relinks them until the user explicitly links the Issue manually (H25-18).
     var excludedIssueNumbers: Set<Int>? = nil
+    /// Q30-24: Set when >64 distinct Issues were unlinked for one report so automatic discovery
+    /// stays disabled until the user explicitly selects a link, preventing any overflowed lower-numbered
+    /// exclusion from being auto-associated again.
+    var excludedIssueOverflow: Bool? = nil
 
     var effectiveExcludedIssueNumbers: Set<Int> { excludedIssueNumbers ?? [] }
+    var isAutomaticDiscoveryDisabledByExclusionOverflow: Bool { excludedIssueOverflow == true }
 
     var effectiveLastReplyDate: Date? {
         let candidates = [replies.map(\.createdAt).max(), lastReplyDate, lastScannedCommentDate].compactMap { $0 }
@@ -227,7 +232,17 @@ struct FeedbackFollowUpState: Codable {
         var excluded = reports[index].excludedIssueNumbers ?? []
         excluded.insert(expectedIssueNumber)
         if excluded.count > 64 {
-            excluded = Set(excluded.sorted().suffix(64))
+            // Q30-24: Always preserve the newly unlinked Issue in the bounded set AND mark overflow
+            // so automatic discovery cannot auto-relink any evicted exclusion either.
+            var trimmed = Set(excluded.sorted().suffix(64))
+            if !trimmed.contains(expectedIssueNumber) {
+                if let minKept = trimmed.min() {
+                    trimmed.remove(minKept)
+                }
+                trimmed.insert(expectedIssueNumber)
+            }
+            excluded = trimmed
+            reports[index].excludedIssueOverflow = true
         }
         reports[index].excludedIssueNumbers = excluded
         resetPerIssueScanState(at: index)
@@ -640,6 +655,9 @@ struct FeedbackFollowUpState: Codable {
     mutating func associate(incident: UUID, candidates: [FeedbackIssue], manual: Bool = false, allowExcluded: Bool = false, compact: Bool = true) throws {
         guard let index = reports.firstIndex(where: { $0.incident == incident }) else { throw FeedbackStateError.association }
         let excluded = reports[index].effectiveExcludedIssueNumbers
+        if !manual && !allowExcluded && reports[index].isAutomaticDiscoveryDisabledByExclusionOverflow {
+            throw FeedbackStateError.association
+        }
         let matches = candidates.filter { issue in
             guard issue.number > 0 else { return false }
             if !allowExcluded && excluded.contains(issue.number) { return false }

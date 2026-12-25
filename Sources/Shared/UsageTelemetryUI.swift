@@ -67,9 +67,11 @@ final class UsageTelemetrySession {
     private var noticeObserver: NSObjectProtocol?
     private let source: String
     private let telemetry: UsageTelemetry
-    init(source: String, telemetry: UsageTelemetry = .shared) {
+    private let clock: () -> Date
+    init(source: String, telemetry: UsageTelemetry = .shared, clock: @escaping () -> Date = Date.init) {
         self.source = source
         self.telemetry = telemetry
+        self.clock = clock
         self.noticeObserver = NotificationCenter.default.addObserver(
             forName: IncidentNotice.didChangeVisibilityNotification,
             object: nil,
@@ -123,19 +125,26 @@ final class UsageTelemetrySession {
     var onSnapshotCallbackFinishedForTesting: (() -> Void)?
     /// Test hook allowing deterministic tick advancement without waiting for a 1s RunLoop timer.
     func simulateTickForTesting(seconds: Int = 1, now: Date = Date()) { sample(seconds: seconds, now: now) }
+    /// Test hook allowing deterministic delayed-tick gap flushes with an injected clock (Q30-20).
+    func simulateDelayedGapFlushForTesting(at now: Date) { flush(at: now) }
     deinit {
         if let noticeObserver { NotificationCenter.default.removeObserver(noticeObserver) }
         flush()
         timer?.invalidate()
     }
-    private func flush() {
+    private func flush(at flushNow: Date? = nil) {
         if pendingSeconds > 0 {
+            // Q30-20: Keep `pendingDate` strictly for day attribution and activity spans while
+            // reading the current clock at upload preparation so delayed flushes never backdate
+            // outgoing upload timestamps or shorten the 1-hour interval.
+            let uploadTime = max(pendingDate, flushNow ?? clock())
             telemetry.record(
                 source: source,
                 seconds: pendingSeconds,
                 views: 0,
                 installationID: generation,
                 now: pendingDate,
+                uploadNow: uploadTime,
                 spans: pendingSpans.isEmpty ? nil : pendingSpans
             )
         }
@@ -145,8 +154,9 @@ final class UsageTelemetrySession {
     private func tick() {
         let uptime = ProcessInfo.processInfo.systemUptime
         let elapsed = uptime - lastTick; lastTick = uptime
-        guard elapsed > 0, elapsed < 2.5 else { flush(); return }
-        sample(seconds: 1)
+        let now = clock()
+        guard elapsed > 0, elapsed < 2.5 else { flush(at: now); return }
+        sample(seconds: 1, now: now)
     }
     private func requestSnapshotRefresh(now: Date, pendingTickSeconds: Int = 0) {
         guard !snapshotReadInFlight, ready, let expectedDoc = document, let expectedView = view else { return }
@@ -224,7 +234,7 @@ final class UsageTelemetrySession {
         } else {
             pendingDeferredDisclosure = false
         }
-        if UsageTelemetryState.day(now) != UsageTelemetryState.day(pendingDate) { flush() }
+        if UsageTelemetryState.day(now) != UsageTelemetryState.day(pendingDate) { flush(at: now) }
         pendingDate = now
         let second = Int(now.timeIntervalSince1970)
         if seconds > 0 {
@@ -239,20 +249,22 @@ final class UsageTelemetrySession {
             pendingSeconds += seconds
         }
         if !counted {
-            telemetry.record(source: source, seconds: 0, views: 1, installationID: generation, now: now)
+            telemetry.record(source: source, seconds: 0, views: 1, installationID: generation, now: now, uploadNow: now)
             counted = true
         }
-        if pendingSeconds >= 15 { flush() }
+        if pendingSeconds >= 15 { flush(at: now) }
     }
 
-    private func sample(seconds: Int, now: Date = Date()) {
+    private func sample(seconds: Int, now: Date? = nil) {
+        let sampleNow = now ?? clock()
         guard ready, document != nil, let view else { return }
         if source == "quicklook" {
-            guard hostVisible else { flush(); return }
+            guard hostVisible else { flush(at: sampleNow); return }
         } else {
             guard let window = view.window, window.isVisible, !window.isMiniaturized,
-                  window.occlusionState.contains(.visible), NSApp.isActive, window.isKeyWindow else { flush(); return }
+                  window.occlusionState.contains(.visible), NSApp.isActive, window.isKeyWindow else { flush(at: sampleNow); return }
         }
+        let now = sampleNow
         let second = Int(now.timeIntervalSince1970)
         if seconds > 0 { guard second != lastSecond else { return }; lastSecond = second }
         // Coalesce an off-main filesystem snapshot refresh so the 1 Hz UI timer NEVER runs stat/read/write

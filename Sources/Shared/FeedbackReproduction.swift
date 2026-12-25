@@ -138,7 +138,9 @@ enum FeedbackReproduction {
         startLineUnknown: Bool = false,
         shouldCancel: (() -> Bool)? = nil
     ) -> [String] {
-        guard sourceFormat != .tsv else { return [] }
+        // Q30-22: Only Markdown sources use Markdown/HTML local image references; standalone `.mmd`
+        // Mermaid diagrams and `.tsv` tables never invent Markdown image dependencies.
+        guard sourceFormat == .markdown else { return [] }
         let beginsAtFileStart = windowScope == .full || (windowScope == .head && !startLineUnknown)
         return MarkdownImageDataCollector.extractDocumentImageDestinations(
             in: source,
@@ -520,7 +522,9 @@ struct FeedbackMaterialContext {
                     localLast = min(totalLines, localLast)
                 }
             }
-            if localFirst > 0, localLast >= localFirst, localLast <= 1_000_000,
+            // Q30-23: `document` is already byte-bounded and `last - first < 100` + `value.utf8.count <= 6000`
+            // bound extraction without arbitrarily discarding valid high line numbers past 1,000,000.
+            if localFirst > 0, localLast >= localFirst,
                let value = sliceLines(in: document, first: localFirst, last: localLast),
                value.utf8.count <= 6000 {
                 sample = FeedbackMaterialContext.withReferenceContext(value, document: document)

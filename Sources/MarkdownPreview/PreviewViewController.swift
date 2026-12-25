@@ -675,6 +675,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var activeReadingLimitRecheckToken: UInt64?
     private var readingLimitRecheckTokenCounter: UInt64 = 0
     private var activeReadingLimitRecheckKey: (docGen: Int, url: URL)?
+    /// Q30-11: Coalesces active "Open in FluxMarkdown" reading launches by `(docGen, url)` and
+    /// gives each accepted launch a monotonic intent token so superseded timeouts cannot attach
+    /// an error notice after a successful launch.
+    private var activeReadingOpenToken: UInt64 = 0
+    private var activeReadingOpenKey: (docGen: Int, url: URL)?
     /// Coalesces physical `Open in FluxMarkdown` preflight size probes by `(docGen, pathKey)` and
     /// caps concurrent physical workers so retrying a stalled check attaches to the running call
     /// instead of starting additional blocked `stat`/`lstat` threads (Q27-09).
@@ -1331,7 +1336,14 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     preferFinderOnLimit: false,
                     onSuccess: { mountedNotice?.removeFromSuperview() }
                 )
-            }, dismissesOnRecovery: false, onDismiss: onDismiss)
+            }, dismissesOnRecovery: false, onDismiss: { [weak self] in
+                if let self, let activeOpen = self.activeReadingOpenKey,
+                   activeOpen.docGen == capturedDocGen, activeOpen.url == capturedURL {
+                    self.activeReadingOpenToken &+= 1
+                    self.activeReadingOpenKey = nil
+                }
+                onDismiss?()
+            })
         }
     }
 
@@ -1349,6 +1361,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         recheckDepth: Int = 0,
         onSuccess: (() -> Void)? = nil
     ) {
+        // Q30-11: Coalesce duplicate "Open in FluxMarkdown" launches while an open for the same
+        // document and URL is already in flight (both on direct launches and preflight rechecks).
+        if let activeOpen = activeReadingOpenKey,
+           activeOpen.docGen == capturedDocGen,
+           activeOpen.url == url {
+            return
+        }
         let handleOversized: () -> Void = { [weak self] in
             guard let self else { return }
             if preferFinderOnLimit {
@@ -1360,18 +1379,45 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
         let launchHost: () -> Void = { [weak self] in
             guard let self else { return }
+            if let activeOpen = self.activeReadingOpenKey,
+               activeOpen.docGen == capturedDocGen,
+               activeOpen.url == url {
+                return
+            }
+            self.activeReadingOpenToken &+= 1
+            let launchToken = self.activeReadingOpenToken
+            self.activeReadingOpenKey = (docGen: capturedDocGen, url: url)
             self.performReadingDocumentOpen(url) { [weak self] outcome in
                 guard let self,
                       self.documentGeneration == capturedDocGen,
-                      self.currentURL == url else { return }
+                      self.currentURL == url,
+                      self.activeReadingOpenToken == launchToken else { return }
+                if let activeOpen = self.activeReadingOpenKey,
+                   activeOpen.docGen == capturedDocGen,
+                   activeOpen.url == url {
+                    self.activeReadingOpenKey = nil
+                }
                 switch outcome {
                 case .confirmed, .confirmedTrackingPending:
                     onSuccess?()
                 case .failed, .unconfirmedTimeout:
                     let oversized = (kind == .previewLimitBeyondApp) || self.isObservedBeyondAppLimit
+                    // Q30-12: Capture a fresh open-document incident (`stage: "open-document"`)
+                    // for failed or timed-out reading launches instead of mislabeling them as the
+                    // earlier truncation incident; `attachDocumentHandoffFailure` uses
+                    // `preserveOtherKinds: true` so the truncation notice remains accessible too.
+                    let openError: Error? = outcome == .unconfirmedTimeout
+                        ? NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                        : nil
+                    let handoffIncident = self.errorRegistry.nativeFailure(
+                        .fileRead,
+                        phase: outcome == .unconfirmedTimeout ? .timeout : .failed,
+                        error: openError,
+                        stage: "open-document"
+                    )
                     IncidentNotice.attachDocumentHandoffFailure(
                         to: self.view,
-                        incident: incident,
+                        incident: handoffIncident,
                         fileURL: url,
                         isOversized: oversized,
                         unconfirmed: outcome == .unconfirmedTimeout
@@ -1750,13 +1796,26 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let existingLimitNotice = view.subviews.compactMap { $0 as? IncidentNotice }
             .first { !$0.isFallbackOverlay && [.previewLimit, .previewLimitBeyondApp].contains($0.failureKind) }
         let expectedTitle: String
+        let expectedGuidanceKey: String?
         switch PreviewLimitNotice.recovery(for: expectedKind, followAvailable: followEligible, isBeyondAppLimit: isObservedBeyondAppLimit) {
-        case .follow: expectedTitle = ErrorFeedback.text("Follow Changes")
-        case .revealInFinder: expectedTitle = ErrorFeedback.text(PreviewLimitNotice.revealTitle)
-        case .openInApp: expectedTitle = ErrorFeedback.text("Open in FluxMarkdown")
+        case .follow:
+            expectedTitle = ErrorFeedback.text("Follow Changes")
+            expectedGuidanceKey = nil
+        case .revealInFinder:
+            expectedTitle = ErrorFeedback.text(PreviewLimitNotice.revealTitle)
+            expectedGuidanceKey = PreviewLimitNotice.revealGuidance
+        case .openInApp:
+            expectedTitle = ErrorFeedback.text("Open in FluxMarkdown")
+            expectedGuidanceKey = (expectedKind == .previewLimit && !followEligible) ? PreviewLimitNotice.openInAppGuidance : nil
         }
         let needsReattach = existingLimitNotice != nil
             && (existingLimitNotice?.failureKind != expectedKind || existingLimitNotice?.primaryRecoveryTitleForTesting != expectedTitle)
+        // Q30-10: When Follow eligibility changes (e.g., Preview -> Source or expanded -> compact)
+        // while the kind and primary recovery title remain identical, refresh the guidance key in
+        // place so we never instruct the user to click a hidden Follow button.
+        if !needsReattach, let existingLimitNotice {
+            existingLimitNotice.updateGuidanceKey(expectedGuidanceKey)
+        }
         updateTruncationNotice(true, presentIncident: needsReattach)
     }
 
@@ -2561,6 +2620,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         activePhysicalReadingLimitProbes.removeAll()
         activeReadingLimitRecheckToken = nil
         activeReadingLimitRecheckKey = nil
+        activeReadingOpenToken &+= 1
+        activeReadingOpenKey = nil
         lastCommittedPreviewRevision = nil
         lastCommittedTailSnapshot = nil
         suppressedDeferredRevision = nil
@@ -2799,6 +2860,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // Keep Quick Look's toolbar toggle session-local instead of writing dirty keys
         // into the read-only shared preference store (S2-20).
         sessionThemeOverride = newMode
+        // Q30-09: Update the registry's live appearance context for FUTURE incidents on this scope
+        // while keeping already-recorded incidents completely immutable.
+        errorRegistry.updateCurrentPreferredAppearanceMode(newMode.rawValue)
         applySelectedAppearanceToView()
         
         updateThemeButtonState()
@@ -3202,14 +3266,20 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         let refreshedFinderFont = AppearancePreference.validatedFinderPaneFontSize(refreshedPrefs["finderPaneFontSize"])
         let refreshedFontSize: Double = (self.currentPreviewMode == .compact) ? refreshedFinderFont : refreshedBaseFont
         let refreshedRendering = WebRendererHost.RenderingPreferences(fromSnapshot: refreshedPrefs, fontSizeOverride: refreshedFontSize)
-        guard refreshedRendering != submitted else {
+        // Q30-08: When a fast font-size reversal (e.g. 14 -> 18 -> 14) arrives while an in-flight
+        // JS `setFontSize(18)` is still outstanding, do NOT short-circuit on `refreshedRendering == submitted`:
+        // supersede the stale token and push the reverted font size to JS!
+        let reversesInFlightFontUpdate = refreshedRendering == submitted
+            && self.inFlightFontSizeUpdate?.docGen == capturedDocGen
+            && self.inFlightFontSizeUpdate?.fontSize != refreshedRendering.fontSize
+        if refreshedRendering == submitted && !reversesInFlightFontUpdate {
             if self.lastSubmittedRenderingDocGen == capturedDocGen {
                 self.lastSubmittedRenderingPreferenceRevision = max(self.lastSubmittedRenderingPreferenceRevision, refreshedRev)
             }
             return
         }
 
-        if refreshedRendering.differsOnlyInFontSize(from: submitted),
+        if (refreshedRendering.differsOnlyInFontSize(from: submitted) || reversesInFlightFontUpdate),
            self.hasCommittedUsableRenderForCurrentDocument,
            !self.isRenderBusy,
            self.lastSubmittedRenderingDocGen == capturedDocGen {
@@ -4228,6 +4298,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         activePhysicalReadingLimitProbes.removeAll()
         activeReadingLimitRecheckToken = nil
         activeReadingLimitRecheckKey = nil
+        activeReadingOpenToken &+= 1
+        activeReadingOpenKey = nil
         lastCommittedPreviewRevision = nil
         lastCommittedTailSnapshot = nil
         suppressedDeferredRevision = nil
@@ -4267,6 +4339,8 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         previewSizeObservationEpoch &+= 1
         activeReadingLimitRecheckToken = nil
         activeReadingLimitRecheckKey = nil
+        activeReadingOpenToken &+= 1
+        activeReadingOpenKey = nil
         activeSearchLaunchKey = nil
         failedImageResourceGeneration = nil
         lastPresentedReloadFailureSignature = nil
@@ -4923,13 +4997,15 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         stagedImageGen = self.localSchemeHandler?.stageAuthorizedResources(
                             analysis.authorizedResources,
                             baseDirectory: analysis.canonicalBaseDirectory,
-                            prefixAliases: analysis.prefixAliases
+                            prefixAliases: analysis.prefixAliases,
+                            renderVersion: capturedRenderVersion
                         )
                         stagedUnreadableCause = analysis.unreadableImageCause
                     } else {
                         stagedImageGen = self.localSchemeHandler?.stageAuthorizedResources(
                             [],
-                            baseDirectory: url.deletingLastPathComponent()
+                            baseDirectory: url.deletingLastPathComponent(),
+                            renderVersion: capturedRenderVersion
                         )
                         stagedUnreadableCause = nil
                     }
@@ -4938,11 +5014,16 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                         self.activeImageResourceGeneration = self.localSchemeHandler?.setAuthorizedResources(
                             analysis.authorizedResources,
                             baseDirectory: analysis.canonicalBaseDirectory,
-                            prefixAliases: analysis.prefixAliases
+                            prefixAliases: analysis.prefixAliases,
+                            renderVersion: capturedRenderVersion
                         ) ?? 0
                         self.unreadableImageCause = analysis.unreadableImageCause
                     } else {
-                        self.activeImageResourceGeneration = self.localSchemeHandler?.setAuthorizedResources([], baseDirectory: url.deletingLastPathComponent()) ?? 0
+                        self.activeImageResourceGeneration = self.localSchemeHandler?.setAuthorizedResources(
+                            [],
+                            baseDirectory: url.deletingLastPathComponent(),
+                            renderVersion: capturedRenderVersion
+                        ) ?? 0
                         self.unreadableImageCause = nil
                     }
                     self.dismissedImageFailureGeneration = nil
@@ -5729,6 +5810,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         clearRenderBusy()
         lostOwner?.settle(.failed)
         finishPendingManualReloads(outcome: .failed)
+        // Q30-06: Settle any queued Find bound to the failing preparation on main before completion
+        // so a later Reload never unexpectedly fires an abandoned earlier Command-F!
+        pendingSearchRequest = false
+        pendingSearchRequestBoundToDocument = false
         showFailure(.renderer, error: error)
         finishPendingPrepare(nil)
     }
@@ -6050,6 +6135,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             self.cancelActiveRead()
             self.diagramExportBridge.cancelAll()
             self.finishPendingManualReloads(outcome: .failed)
+            // Q30-06: Clear any queued Find bound to the expiring preparation before completion.
+            self.pendingSearchRequest = false
+            self.pendingSearchRequestBoundToDocument = false
             self.showFailure(.renderer)
             self.finishPendingPrepare(nil)
         }
@@ -6463,9 +6551,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             } else {
                 activeWebView.evaluateJavaScript(statusScript, completionHandler: handleStatusReply)
             }
-        } else if followSuspendedByStatusProbeFailure && showsTailWindow {
-            // Live Follow was suspended by status probe failure: preserve the currently displayed
-            // tail window and its recovery notice until explicit user recovery or document change (Q20-04).
+        } else if followSuspendedByStatusProbeFailure {
+            // Q30-05: Live Follow was suspended by status probe failure — pause ALL automatic
+            // refreshes consistently (for both zero and nonzero window offsets) until explicit
+            // user recovery or document change (Q20-04).
             return
         } else if hasUnresolvedReloadContentFailure && !lastReloadFailureOriginatedFromTail && reloadContentRecoveryRetryRemaining > 0 {
             reloadContentRecoveryRetryRemaining -= 1
@@ -7121,6 +7210,18 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         failedRevision: PreviewFileRevision? = nil
     ) {
         pendingFollowStatusNoticeResolution = false
+        // Q30-02: Invalidate any obsolete `.stable` size state and advance the observation epoch
+        // whenever a current-generation refresh fails so Find never routes using an old small size
+        // (preserving >32 MiB observed sizes for Finder routing while requiring a bounded fresh
+        // probe before any in-range host launch).
+        previewSizeObservationEpoch &+= 1
+        if let failedRevision, failedRevision.size > UInt64(BoundedFileReader.documentLimit) {
+            previewFileSize = failedRevision.size
+            windowObservedFileSize = failedRevision.size
+            previewFileSizeState = .unstable(lastObserved: failedRevision.size)
+        } else if !isObservedBeyondAppLimit {
+            previewFileSizeState = .unknown
+        }
         let nsError = error as NSError
         let signature = SuppressedReloadFailureSignature(
             documentGeneration: documentGeneration,

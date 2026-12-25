@@ -525,13 +525,26 @@ final class DestinationPublicationQueue {
             self.lock.lock()
             let existingHigh = self.highWaterByKey[destKey] ?? 0
             if mySeq < existingHigh {
-                self.inFlightTickets.remove(mySeq)
-                self.recordOutcomeLocked(.superseded)
-                self.pruneHighWaterLocked()
-                let waiters = self.takeDrainWaitersIfIdleLocked()
                 self.lock.unlock()
-                self.notifyDrainedWaiters(waiters)
-                execute({ true }, ticketExpectation, nil, { _, _ in })
+                // Q30-13: Keep superseded ticket registered in `inFlightTickets` until its caller
+                // settles cleanup and signals completion so `waitUntilDrained` never reports idle
+                // while staging cleanup or replacement handlers are still running!
+                let finishLock = NSLock()
+                var finished = false
+                let finishSupersededOnce: (PublicationOutcome, BoundedFileReader.FileRevisionSnapshot?) -> Void = { _, _ in
+                    finishLock.lock()
+                    guard !finished else { finishLock.unlock(); return }
+                    finished = true
+                    finishLock.unlock()
+                    self.lock.lock()
+                    self.inFlightTickets.remove(mySeq)
+                    self.recordOutcomeLocked(.superseded)
+                    self.pruneHighWaterLocked()
+                    let waiters = self.takeDrainWaitersIfIdleLocked()
+                    self.lock.unlock()
+                    self.notifyDrainedWaiters(waiters)
+                }
+                execute({ true }, ticketExpectation, nil, finishSupersededOnce)
                 return
             }
             self.highWaterByKey[destKey] = mySeq

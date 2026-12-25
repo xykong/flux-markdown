@@ -165,7 +165,7 @@ struct ErrorIncident: Codable {
         "validate-input", "read-input", "load-renderer", "render-markdown", "follow-status",
         "prepare-export", "write-html", "print-pdf", "commit-pdf", "timeout",
         "export-diagram", "export-image", "export-image-remote", "export-image-embedded", "export-timeout",
-        "open-document", "open-download-page", "copy-download-link", "finder-copy-path",
+        "open-document", "open-download-page", "copy-download-link", "copy-link", "finder-copy-path",
         "reveal-finder", "selection-deferred", "preflight-size",
         "external-editor", "report-copy", "report-browser", "github-open"
     ]
@@ -1059,6 +1059,9 @@ struct IncidentFeedbackRequest: Codable {
     var windowScope: FeedbackPreviewWindowScope?
     var startLineOffset: Int?
     var startLineUnknown: Bool?
+    /// Bounded allowlisted reason when a Quick Look review handoff could not carry its original
+    /// document excerpt (e.g. `"excerptExpired"` after 100+ renderer errors — Q30-18).
+    var materialUnavailableReason: String?
     static func decode(_ data: Data) -> IncidentFeedbackRequest? {
         guard data.count <= 16384, let request = try? JSONDecoder().decode(Self.self, from: data),
               request.incident.isValid, request.notes.utf8.count <= 8000,
@@ -1070,6 +1073,11 @@ struct IncidentFeedbackRequest: Codable {
             || request.startLineOffset != nil || request.startLineUnknown != nil
         if hasSampleMeta && request.materialReview != true {
             return nil
+        }
+        if let reason = request.materialUnavailableReason {
+            guard reason == "excerptExpired", (request.review || request.materialReview == true) else {
+                return nil
+            }
         }
         return request
     }

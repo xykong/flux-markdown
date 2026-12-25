@@ -519,6 +519,8 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
     let startLineOffset: Int?
     let startLineUnknown: Bool?
     let provenance: String?
+    let stagedRetryAt: Date?
+    let receiptIDConflictDetected: Bool?
 
     enum CodingKeys: String, CodingKey {
         case incident, notes, includeDiagnostics, displayName, fingerprint, key
@@ -526,6 +528,7 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
         case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
         case hasCustomDiagnosticsSidecar, linkedIssueNumber, resourceCount, customDiagnosticsSHA256
         case sourceFormat, windowScope, startLineOffset, startLineUnknown, provenance
+        case stagedRetryAt, receiptIDConflictDetected
     }
 
     init(from decoder: Decoder) throws {
@@ -557,6 +560,8 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
         startLineOffset = try c.decodeIfPresent(Int.self, forKey: .startLineOffset)
         startLineUnknown = try c.decodeIfPresent(Bool.self, forKey: .startLineUnknown)
         provenance = try c.decodeIfPresent(String.self, forKey: .provenance)
+        stagedRetryAt = try c.decodeIfPresent(Date.self, forKey: .stagedRetryAt)
+        receiptIDConflictDetected = try c.decodeIfPresent(Bool.self, forKey: .receiptIDConflictDetected)
     }
 
     func toJob() throws -> FeedbackAttachmentJob {
@@ -588,7 +593,9 @@ private struct FeedbackAttachmentMetadataProjection: Decodable {
             windowScope: windowScope,
             startLineOffset: startLineOffset,
             startLineUnknown: startLineUnknown,
-            provenance: provenance
+            provenance: provenance,
+            stagedRetryAt: stagedRetryAt,
+            receiptIDConflictDetected: receiptIDConflictDetected
         )
         try job.validateMetadata()
         return job
@@ -638,6 +645,12 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     var startLineOffset: Int? = nil
     var startLineUnknown: Bool? = nil
     var provenance: String? = nil
+    /// Refreshed local retry timestamp recorded when the server confirms 404 expiry so an explicit
+    /// replacement upload isn't immediately pruned by the 7-day staged-job sweep (Q30-01).
+    var stagedRetryAt: Date? = nil
+    /// Durable flag recording a confirmed HTTP 200 receipt ID conflict (`existingReceiptMismatch`)
+    /// so subsequent retries stay blocked until explicit deletion reconciles the server copy (Q30-14).
+    var receiptIDConflictDetected: Bool? = nil
     /// Transient in-memory carrier used only when rewriting nonterminal metadata of a legacy job
     /// that has no verified `document.txt` sidecar yet, so the inline `"document"` field is never lost (S2-03).
     private var preservedInlineLegacyDocument: String? = nil
@@ -707,6 +720,7 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         case uploadState, revision, mode, lastAttemptAt, uncertainDeletionRequestedAt
         case hasCustomDiagnosticsSidecar, linkedIssueNumber, resourceCount, customDiagnosticsSHA256
         case sourceFormat, windowScope, startLineOffset, startLineUnknown, provenance
+        case stagedRetryAt, receiptIDConflictDetected
     }
 
     init(
@@ -737,7 +751,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         windowScope: FeedbackPreviewWindowScope? = nil,
         startLineOffset: Int? = nil,
         startLineUnknown: Bool? = nil,
-        provenance: String? = nil
+        provenance: String? = nil,
+        stagedRetryAt: Date? = nil,
+        receiptIDConflictDetected: Bool? = nil
     ) {
         self.incident = incident
         self.notes = notes
@@ -767,6 +783,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         self.startLineOffset = startLineOffset
         self.startLineUnknown = startLineUnknown
         self.provenance = provenance
+        self.stagedRetryAt = stagedRetryAt
+        self.receiptIDConflictDetected = receiptIDConflictDetected
     }
 
     init(from decoder: Decoder) throws {
@@ -799,6 +817,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         startLineOffset = try c.decodeIfPresent(Int.self, forKey: .startLineOffset)
         startLineUnknown = try c.decodeIfPresent(Bool.self, forKey: .startLineUnknown)
         provenance = try c.decodeIfPresent(String.self, forKey: .provenance)
+        stagedRetryAt = try c.decodeIfPresent(Date.self, forKey: .stagedRetryAt)
+        receiptIDConflictDetected = try c.decodeIfPresent(Bool.self, forKey: .receiptIDConflictDetected)
         try validateMetadata()
     }
 
@@ -836,6 +856,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         try c.encodeIfPresent(startLineOffset, forKey: .startLineOffset)
         try c.encodeIfPresent(startLineUnknown, forKey: .startLineUnknown)
         try c.encodeIfPresent(provenance, forKey: .provenance)
+        try c.encodeIfPresent(stagedRetryAt, forKey: .stagedRetryAt)
+        try c.encodeIfPresent(receiptIDConflictDetected, forKey: .receiptIDConflictDetected)
     }
 
     /// Verifies that `job.json` will STILL fit within `maxBytes` after adding the largest valid
@@ -862,6 +884,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
         probe.uploadState = .uncertain
         probe.lastAttemptAt = Date(timeIntervalSince1970: 253402300799)
         probe.uncertainDeletionRequestedAt = Date(timeIntervalSince1970: 253402300799)
+        probe.stagedRetryAt = Date(timeIntervalSince1970: 253402300799)
+        probe.receiptIDConflictDetected = true
         probe.linkedIssueNumber = Int.max
         probe.linked = true
         probe.opened = true
@@ -884,6 +908,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
             throw FeedbackAttachmentError.invalid
         }
         if let uncertainDeletionRequestedAt, (!uncertainDeletionRequestedAt.timeIntervalSince1970.isFinite || !validDates.contains(uncertainDeletionRequestedAt.timeIntervalSince1970)) {
+            throw FeedbackAttachmentError.invalid
+        }
+        if let stagedRetryAt, (!stagedRetryAt.timeIntervalSince1970.isFinite || !validDates.contains(stagedRetryAt.timeIntervalSince1970)) {
             throw FeedbackAttachmentError.invalid
         }
         if let revision {
@@ -1200,7 +1227,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     ) throws -> Self {
         if shouldCancel?() == true { throw CancellationError() }
         if let deadline, Date() >= deadline { throw FeedbackAttachmentError.timedOut }
-        try pruneExpiredThrowing(deadline: deadline, shouldCancel: shouldCancel)
+        // Q30-01: Never prune the active input incident's own recovery folder before reading its ZIP!
+        try pruneExpiredThrowing(deadline: deadline, shouldCancel: shouldCancel, excludingIncidentID: draft.incident.id)
         if shouldCancel?() == true { throw CancellationError() }
         if let deadline, Date() >= deadline { throw FeedbackAttachmentError.timedOut }
         if shouldAbortBeforeCommit?() == true { throw FeedbackAttachmentError.busy }
@@ -1409,7 +1437,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
     private static func pruneExpiredThrowing(
         now: Date = Date(),
         deadline: Date?,
-        shouldCancel: (() -> Bool)?
+        shouldCancel: (() -> Bool)?,
+        excludingIncidentID: UUID? = nil
     ) throws {
         var removedAny = false
         try FeedbackAttachmentJournalLock.withLock(root: Self.root, deadline: deadline, shouldCancel: shouldCancel) {
@@ -1427,8 +1456,9 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                     }
                     continue
                 }
-                guard let id = UUID(uuidString: name),
-                      let job = try? loadMetadata(id) else { continue }
+                guard let id = UUID(uuidString: name) else { continue }
+                if let excludingIncidentID, id == excludingIncidentID { continue }
+                guard let job = try? loadMetadata(id) else { continue }
                 let shouldRemove: Bool
                 if job.effectiveUploadState == .revoked {
                     shouldRemove = true
@@ -1441,7 +1471,8 @@ struct FeedbackAttachmentJob: Codable, Identifiable {
                     let expiry = Date(timeIntervalSince1970: TimeInterval(receipt.expires_at))
                     shouldRemove = expiry < now.addingTimeInterval(-3600)
                 } else if job.effectiveUploadState == .staged {
-                    shouldRemove = job.created < now.addingTimeInterval(-7 * 86400)
+                    let retryAnchor = max(job.created, job.stagedRetryAt ?? job.created)
+                    shouldRemove = retryAnchor < now.addingTimeInterval(-7 * 86400)
                 } else {
                     // Keep `.uploading` / `.uncertain` (including legacy receipt-less jobs) so deletion can reconcile.
                     shouldRemove = false
@@ -1978,6 +2009,11 @@ actor FeedbackAttachmentCoordinator {
               job.uncertainDeletionRequestedAt == nil else {
             throw FeedbackAttachmentError.busy
         }
+        // Q30-14: A confirmed server receipt-ID conflict remains durably blocked until explicit
+        // deletion reconciles the live server object so retries never appear resolved while `.uncertain`.
+        if job.receiptIDConflictDetected == true {
+            throw FeedbackAttachmentError.existingReceiptMismatch
+        }
         let bytes = try job.readVerifiedZIP()
         guard FeedbackAttachmentClient.digest(bytes) == expectedSHA256 else {
             throw FeedbackAttachmentError.tampered
@@ -2014,14 +2050,16 @@ actor FeedbackAttachmentCoordinator {
                         current.linkedIssueNumber = nil
                         current.opened = false
                         current.uploadState = .staged
+                        current.stagedRetryAt = now()
+                        current.receiptIDConflictDetected = nil
                         return true
                     }
                     throw FeedbackAttachmentError.existingReceiptMissing
                 case .mismatched(let serverReceipt):
-                    // Q29-02: Server returned HTTP 200 with a valid schema-2 receipt for this key
+                    // Q29-02 & Q30-14: Server returned HTTP 200 with a valid schema-2 receipt for this key
                     // carrying a different object ID. Retain the job in `.uncertain` with the observed
-                    // server receipt so Delete MUST reconcile/revoke the live server copy instead of
-                    // dropping the record locally!
+                    // server receipt and a durable conflict flag so retries remain blocked until Delete
+                    // reconciles/revokes the live server copy!
                     _ = try? FeedbackAttachmentJob.updateMetadataCAS(
                         incident: incident,
                         expectedKey: expectedKey,
@@ -2036,6 +2074,7 @@ actor FeedbackAttachmentCoordinator {
                         current.linkedIssueNumber = nil
                         current.opened = false
                         current.uploadState = .uncertain
+                        current.receiptIDConflictDetected = true
                         return true
                     }
                     throw FeedbackAttachmentError.existingReceiptMismatch

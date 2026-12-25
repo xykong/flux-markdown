@@ -160,6 +160,14 @@ enum QuickLookShortcutProbeScanner {
         )
     }
 
+    /// Q30-21: Distinguishes confirmed focus loss from an AX focus-window read failure so a
+    /// timed-out focus check is recorded as an AX error instead of a Finder focus change.
+    enum FocusCheckResult: Equatable {
+        case unchanged
+        case changed
+        case readFailure
+    }
+
     static func scanWithBudget(
         rootID: Int,
         maxNodes: Int = 256,
@@ -168,6 +176,30 @@ enum QuickLookShortcutProbeScanner {
         permissionGranted: Bool,
         isDeadlineExceeded: () -> Bool,
         isFocusUnchanged: () -> Bool,
+        inspectNode: (Int, NodeBudget) -> NodeResult,
+        authenticatePID: (pid_t) -> (valid: Bool, identifier: String, expected: Bool)
+    ) -> ScanReport {
+        scanWithBudget(
+            rootID: rootID,
+            maxNodes: maxNodes,
+            maxDepth: maxDepth,
+            finderPID: finderPID,
+            permissionGranted: permissionGranted,
+            isDeadlineExceeded: isDeadlineExceeded,
+            checkFocus: { isFocusUnchanged() ? .unchanged : .changed },
+            inspectNode: inspectNode,
+            authenticatePID: authenticatePID
+        )
+    }
+
+    static func scanWithBudget(
+        rootID: Int,
+        maxNodes: Int = 256,
+        maxDepth: Int = 10,
+        finderPID: pid_t,
+        permissionGranted: Bool,
+        isDeadlineExceeded: () -> Bool,
+        checkFocus: () -> FocusCheckResult,
         inspectNode: (Int, NodeBudget) -> NodeResult,
         authenticatePID: (pid_t) -> (valid: Bool, identifier: String, expected: Bool)
     ) -> ScanReport {
@@ -182,14 +214,23 @@ enum QuickLookShortcutProbeScanner {
         var childrenEnumerationFailed = false
         var axErrorCount = 0
         var focusChanged = false
+        var focusReadFailed = false
 
         while visited < queue.count {
             if isDeadlineExceeded() {
                 truncatedByDeadline = true
                 break
             }
-            if !isFocusUnchanged() {
+            switch checkFocus() {
+            case .unchanged:
+                break
+            case .changed:
                 focusChanged = true
+            case .readFailure:
+                focusReadFailed = true
+                axErrorCount += 1
+            }
+            if focusChanged || focusReadFailed {
                 break
             }
             if visited >= maxNodes {
@@ -266,8 +307,16 @@ enum QuickLookShortcutProbeScanner {
             }
         }
 
-        if !focusChanged && !isFocusUnchanged() {
-            focusChanged = true
+        if !focusChanged && !focusReadFailed {
+            switch checkFocus() {
+            case .unchanged:
+                break
+            case .changed:
+                focusChanged = true
+            case .readFailure:
+                focusReadFailed = true
+                axErrorCount += 1
+            }
         }
         if !truncatedByDeadline && isDeadlineExceeded() {
             truncatedByDeadline = true

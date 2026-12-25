@@ -83,6 +83,8 @@ final class IncidentDraft {
     var restoredUpload = false
     /// Non-empty when a Quick Look handoff requested document material that could not be consumed (Q7-19).
     var handoffMaterialUnavailableNotice: String?
+    /// Bounded allowlisted reason for unavailable handoff material forwarded across Quick Look -> Host review (Q30-18).
+    var handoffMaterialUnavailableReason: String?
     /// Typed retry identity for Quick Look handoffs so unchanged retries coalesce onto one broker/host
     /// operation while real edits (including toggling `includeDiagnostics`) mint a fresh ID (Q14-06, Q26-08).
     struct QuickLookOperationKey: Hashable {
@@ -502,6 +504,12 @@ enum ErrorFeedback {
                     existing.attachmentResources = incoming.attachmentResources
                     return (existing, true)
                 }
+                if existing.handoffMaterialUnavailableReason == nil, let reason = incoming.handoffMaterialUnavailableReason {
+                    existing.handoffMaterialUnavailableReason = reason
+                }
+                if existing.handoffMaterialUnavailableNotice == nil, let notice = incoming.handoffMaterialUnavailableNotice {
+                    existing.handoffMaterialUnavailableNotice = notice
+                }
             }
             return (existing, false)
         }
@@ -761,12 +769,17 @@ enum ErrorFeedback {
         if materialReview {
             request.materialReview = true
             request.sample = draft.materialContext?.sample
+            if request.sample == nil && draft.handoffMaterialUnavailableReason == "excerptExpired" {
+                request.materialUnavailableReason = "excerptExpired"
+            }
             if let ctx = draft.materialContext {
                 request.sourceFormat = ctx.sourceFormat
                 request.windowScope = ctx.windowScope
                 request.startLineOffset = ctx.startLineOffset
                 request.startLineUnknown = ctx.startLineUnknown
             }
+        } else if review && !hasDocumentTransfer && draft.handoffMaterialUnavailableReason == "excerptExpired" {
+            request.materialUnavailableReason = "excerptExpired"
         }
         request.operationID = UUID()
         if hasDocumentTransfer {
@@ -1219,6 +1232,9 @@ enum ErrorFeedback {
                 request.review = review
                 request.includeDocument = review ? capturedIncludeDocument : nil
                 request.operationID = operationID
+                if review && !hasDocumentForReview && draft.handoffMaterialUnavailableReason == "excerptExpired" {
+                    request.materialUnavailableReason = "excerptExpired"
+                }
                 if transport == .directGitHub {
                     request.trackReplies = resolvedTrackReplies ?? false
                 }
@@ -1451,6 +1467,9 @@ enum ErrorFeedback {
                         )
                     } else if transferFailed {
                         draft.handoffMaterialUnavailableNotice = text("The attached Quick Look document expired or could not be transferred. Choose the file again or continue without it.")
+                    } else if request.materialUnavailableReason == "excerptExpired" {
+                        draft.handoffMaterialUnavailableReason = "excerptExpired"
+                        draft.handoffMaterialUnavailableNotice = text("The original document excerpt is no longer retained after many errors. The original error details were preserved.")
                     }
                     // Only enable document attachment by default when actual document material was transferred (S5-26).
                     draft.includeDocument = (draft.materialContext?.document != nil) && (request.includeDocument ?? true)
@@ -1499,6 +1518,10 @@ enum ErrorFeedback {
         draft.includeDiagnostics = request.includeDiagnostics
         draft.notes = request.notes
         draft.includeDocument = false
+        if request.materialUnavailableReason == "excerptExpired" {
+            draft.handoffMaterialUnavailableReason = "excerptExpired"
+            draft.handoffMaterialUnavailableNotice = text("The original document excerpt is no longer retained after many errors. The original error details were preserved.")
+        }
         if request.materialReview == true {
             draft.materialContext = FeedbackMaterialContext(
                 document: nil,
@@ -1572,6 +1595,9 @@ enum ErrorFeedback {
         )
         var request = IncidentFeedbackRequest(incident: draft.incident, includeDiagnostics: draft.includeDiagnostics, notes: draft.notes)
         request.materialReview = true; request.sample = draft.materialContext?.sample
+        if request.sample == nil && draft.handoffMaterialUnavailableReason == "excerptExpired" {
+            request.materialUnavailableReason = "excerptExpired"
+        }
         if let ctx = draft.materialContext {
             request.sourceFormat = ctx.sourceFormat
             request.windowScope = ctx.windowScope
@@ -1692,9 +1718,19 @@ enum ErrorFeedback {
         let selected = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
         // Complete the original modal before presenting an editor or browser handoff.
         if selected == reportIndex {
-            report(draft, failure: { draft in
-                showDraft(draft, failed: true)
-            })
+            // Q30-04 & Q30-16: Freeze default notes BEFORE the first broker dispatch so an untouched
+            // retry after timeout keeps the exact same operationID, carry `unconfirmed` into the
+            // fallback window, and surface `.confirmedTrackingPending` with the tracking-only retry!
+            draft.prepareDefaultContent()
+            report(
+                draft,
+                onDeliveryFailure: { failedDraft, unconfirmed in
+                    showDraft(failedDraft, failed: true, unconfirmed: unconfirmed)
+                },
+                onTrackingPending: { pendingDraft in
+                    showDraft(pendingDraft, failed: false, trackingPending: true)
+                }
+            )
         }
         else if selected == 0 && reportIndex == 1 { recovery?() }
     }
@@ -1702,9 +1738,11 @@ enum ErrorFeedback {
     static func showDraft(
         _ incoming: IncidentDraft,
         failed: Bool = false,
+        unconfirmed: Bool = false,
         bringForward: Bool = true,
         forceInvalidateConsent: Bool = false,
         hostHandoffFailure: QuickLookHostHandoffFailure? = nil,
+        trackingPending: Bool? = nil,
         payloadLimitError: (transport: QuickLookFeedbackTransport, violation: QuickLookPayloadLimitViolation)? = nil
     ) {
         let (draft, rememberedChange) = remember(incoming)
@@ -1715,7 +1753,9 @@ enum ErrorFeedback {
             existing.refreshFromDraft(
                 invalidateConsent: materialChanged,
                 failed: failed,
+                unconfirmed: unconfirmed,
                 hostHandoffFailure: hostHandoffFailure,
+                trackingPending: trackingPending,
                 payloadLimitError: payloadLimitError
             )
             if shouldPresent { existing.showWindow(nil); NSApp.activate(ignoringOtherApps: true); existing.window?.makeKeyAndOrderFront(nil) }
@@ -1730,7 +1770,12 @@ enum ErrorFeedback {
                 drafts.removeValue(forKey: draft.incident.id)
             }
         }
-        controller.updateStatus(failed: failed, hostHandoffFailure: hostHandoffFailure)
+        controller.updateStatus(
+            failed: failed,
+            unconfirmed: unconfirmed,
+            hostHandoffFailure: hostHandoffFailure,
+            trackingPending: trackingPending
+        )
         if let payloadLimitError {
             controller.presentQuickLookPayloadSizeError(
                 for: payloadLimitError.transport,
@@ -1804,9 +1849,25 @@ final class RendererErrorRegistry {
     private var pendingSameScopeSourceVirtualWrapperLines: (() -> (leading: Int, trailing: Int))?
     private var pendingSameScopeSourceWindowMetadata: (() -> (format: FeedbackDocumentFormat, scope: FeedbackPreviewWindowScope, startLineUnknown: Bool))?
     private var pendingSameScopeCaptureSettingsOverrides: (() -> [String: Any])?
+    /// Q30-09: Tracks in-place appearance toggles on the active committed document scope for
+    /// FUTURE incidents without mutating already-recorded immutable incidents.
+    private var liveSessionPreferredAppearanceMode: String?
+
+    func updateCurrentPreferredAppearanceMode(_ mode: String) {
+        liveSessionPreferredAppearanceMode = mode
+    }
+
+    private func mergedCurrentSettingsOverrides() -> [String: Any] {
+        var overrides = captureSettingsOverrides?() ?? [:]
+        if let mode = liveSessionPreferredAppearanceMode {
+            overrides["preferredAppearanceMode"] = mode
+        }
+        return overrides
+    }
 
     func beginDocument() -> String {
         documentEpoch &+= 1
+        liveSessionPreferredAppearanceMode = nil
         return rotateScopeForSameDocument()
     }
 
@@ -1869,6 +1930,7 @@ final class RendererErrorRegistry {
             self.sourceVirtualWrapperLines = sourceVirtualWrapperLines
             self.sourceWindowMetadata = sourceWindowMetadata
             self.captureSettingsOverrides = captureSettingsOverrides
+            self.liveSessionPreferredAppearanceMode = nil
         }
     }
 
@@ -1976,6 +2038,7 @@ final class RendererErrorRegistry {
 
     func nativeFailure(
         _ kind: FailureKind,
+        phase: IncidentPhase = .failed,
         error: Error? = nil,
         reason: IncidentReason? = nil,
         renderingBlocker: FailureKind? = nil,
@@ -1991,17 +2054,17 @@ final class RendererErrorRegistry {
                 resolvedOverrides = explicitOverrides ?? stagedCaptureSettingsOverrides?() ?? [:]
             } else if scope.uuidString == generation {
                 targetScope = scope
-                resolvedOverrides = explicitOverrides ?? captureSettingsOverrides?() ?? [:]
+                resolvedOverrides = explicitOverrides ?? mergedCurrentSettingsOverrides()
             } else if let parsed = UUID(uuidString: generation) {
                 targetScope = parsed
                 resolvedOverrides = explicitOverrides ?? [:]
             } else {
                 targetScope = scope
-                resolvedOverrides = explicitOverrides ?? captureSettingsOverrides?() ?? [:]
+                resolvedOverrides = explicitOverrides ?? mergedCurrentSettingsOverrides()
             }
         } else {
             targetScope = scope
-            resolvedOverrides = explicitOverrides ?? captureSettingsOverrides?() ?? [:]
+            resolvedOverrides = explicitOverrides ?? mergedCurrentSettingsOverrides()
         }
         let useCached = Thread.isMainThread
         let settingsSignature = ErrorFeedback.effectiveDiagnosticDeduplicationSignature(
@@ -2009,12 +2072,13 @@ final class RendererErrorRegistry {
             settingsOverrides: resolvedOverrides,
             useCachedPreferences: useCached
         )
-        let key = "native:\(targetScope.uuidString):" + kind.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none") + ":" + (stage ?? "none") + ":" + settingsSignature
-        let codes = ErrorIncident(kind: kind, source: .app, error: error).codes
+        let key = "native:\(targetScope.uuidString):" + kind.rawValue + ":" + phase.rawValue + ":" + (reason?.rawValue ?? "none") + ":" + (renderingBlocker?.rawValue ?? "none") + ":" + (stage ?? "none") + ":" + settingsSignature
+        let codes = ErrorIncident(kind: kind, source: .app, phase: phase, error: error).codes
         if let existing = incidents[key], existing.codes == codes { return existing }
         let incident = ErrorFeedback.capture(
             kind,
             error: error,
+            phase: phase,
             scope: targetScope,
             reason: reason,
             renderingBlocker: renderingBlocker,
@@ -2049,7 +2113,7 @@ final class RendererErrorRegistry {
             kind,
             scope: scope,
             reason: reason,
-            settingsOverrides: captureSettingsOverrides?() ?? [:],
+            settingsOverrides: mergedCurrentSettingsOverrides(),
             useCachedPreferences: Thread.isMainThread
         )
         incidents[id] = incident
@@ -2141,6 +2205,7 @@ final class RendererErrorRegistry {
             if let ctx = contexts[id] {
                 draft.materialContext = ctx
             } else if let evicted = evictedIncidents[id], evicted.contextExpired {
+                draft.handoffMaterialUnavailableReason = "excerptExpired"
                 draft.handoffMaterialUnavailableNotice = ErrorFeedback.text("The original document excerpt is no longer retained after many errors. The original error details were preserved.")
             }
         }

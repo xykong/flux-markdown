@@ -273,7 +273,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     private func resumeDeferredPrepareAfterSlotRelease() {
-        guard !isClosed, pendingPrepareRebuildAfterSlotRelease else { return }
+        guard !isClosed, !isQuickLookFallback, pendingPrepareRebuildAfterSlotRelease else { return }
         pendingPrepareRebuildAfterSlotRelease = false
         if draft.includeDocument && uploadTask == nil && !isReplacingDocument && !isPreparingAttachment {
             prepareAttachment(consent: nil, deferIfSlotBusy: true)
@@ -330,7 +330,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private var activeMetadataRefreshCompletions: [(FeedbackAttachmentMetadataInspection) -> Void] = []
     private var queuedMetadataRefreshCompletions: [(FeedbackAttachmentMetadataInspection) -> Void] = []
     private var lastRestoredArchivedBucket: String?
-    private var pendingRefreshState: (invalidateConsent: Bool, failed: Bool)?
+    private var pendingRefreshState: (invalidateConsent: Bool, failed: Bool, unconfirmed: Bool, trackingPending: Bool?)?
     /// Test hook for explicit local-discard confirmation on confirmed-corrupt attachment metadata (H10-01).
     var confirmCorruptLocalDiscardForTesting: (() -> Bool)?
     private var lastObservedRevocationGeneration: UInt64
@@ -416,10 +416,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     init(draft: IncidentDraft) {
         self.draft = draft
         self.isQuickLookFallback = ErrorFeedback.isQuickLookProcess
-        if self.isQuickLookFallback {
-            draft.includeDocument = false
-            draft.shareAttachment = false
-        }
+        // Q30-17: Never mutate `draft.includeDocument` / `draft.shareAttachment` when opening the
+        // Quick Look fallback window — keep attachment controls hidden locally while preserving the
+        // cached draft's captured document selection for any later explicit host review!
         self.displayedMaterialRevision = draft.materialRevision
         self.lastObservedRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id)
         draft.prepareDefaultContent()
@@ -746,7 +745,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let cancel = NSButton(title: ErrorFeedback.text("Cancel"), target: self, action: #selector(dismiss))
         FeedbackPanelStyle.styleSecondaryButton(cancel)
         cancel.keyEquivalent = "\u{1b}"
-        submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
+        submit.title = ErrorFeedback.text((!isQuickLookFallback && draft.includeDocument) ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         FeedbackPanelStyle.stylePrimaryButton(submit)
         submit.target = self; submit.action = #selector(openPage); submit.keyEquivalent = "\r"
         actions.addArrangedSubview(cancel)
@@ -889,7 +888,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     func refreshFromDraft(
         invalidateConsent: Bool,
         failed: Bool,
+        unconfirmed: Bool = false,
         hostHandoffFailure: ErrorFeedback.QuickLookHostHandoffFailure? = nil,
+        trackingPending: Bool? = nil,
         payloadLimitError: (transport: ErrorFeedback.QuickLookFeedbackTransport, violation: ErrorFeedback.QuickLookPayloadLimitViolation)? = nil
     ) {
         if uploadTask != nil {
@@ -897,7 +898,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             let existing = pendingRefreshState
             pendingRefreshState = (
                 invalidateConsent: (existing?.invalidateConsent ?? false) || invalidateConsent,
-                failed: (existing?.failed ?? false) || failed
+                failed: (existing?.failed ?? false) || failed,
+                unconfirmed: (existing?.unconfirmed ?? false) || unconfirmed,
+                trackingPending: trackingPending ?? existing?.trackingPending
             )
             if let hostHandoffFailure {
                 self.hostHandoffFailure = hostHandoffFailure
@@ -912,12 +915,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         syncManualCopyFallbackIfVisible()
         restoreArchivedNotesButton.isHidden = draft.archivedUnrelatedJobNotes.isEmpty
         syncIncludeDocumentTitle()
-        includeFile.state = draft.includeDocument ? .on : .off
+        includeFile.state = (!isQuickLookFallback && draft.includeDocument) ? .on : .off
         includeDiagnosticsCheckbox.state = draft.includeDiagnostics ? .on : .off
         syncDiagnosticsIndicator()
-        shareFile.state = draft.shareAttachment ? .on : .off
-        shareFile.isEnabled = draft.includeDocument
-        updateStatus(failed: failed, hostHandoffFailure: hostHandoffFailure)
+        shareFile.state = (!isQuickLookFallback && draft.shareAttachment) ? .on : .off
+        shareFile.isEnabled = !isQuickLookFallback && draft.includeDocument
+        updateStatus(
+            failed: failed,
+            unconfirmed: unconfirmed,
+            hostHandoffFailure: hostHandoffFailure,
+            trackingPending: trackingPending
+        )
         if let payloadLimitError {
             presentQuickLookPayloadSizeError(
                 for: payloadLimitError.transport,
@@ -925,7 +933,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             )
         }
         scheduleMetadataRefresh(forceRebindDeleteTarget: true)
-        submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
+        submit.title = ErrorFeedback.text((!isQuickLookFallback && draft.includeDocument) ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         if invalidateConsent {
             // Retire any in-flight file-picker read and restore controls when a newer material revision arrives (Q9-03).
             activeDocumentReplaceTimeoutWorkItem?.cancel()
@@ -936,8 +944,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             reviewedResourceDigests = nil
             cancelActivePrepare()
             cancelActiveVerify()
-            includeFile.isEnabled = true
-            shareFile.isEnabled = draft.includeDocument
+            includeFile.isEnabled = !isQuickLookFallback
+            shareFile.isEnabled = !isQuickLookFallback && draft.includeDocument
             revealFile.isEnabled = false
             updateSubmitAvailability()
             prepareAttachment()
@@ -965,7 +973,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let revisionDrifted = displayedMaterialRevision != draft.materialRevision
         if let pending = pendingRefreshState {
             pendingRefreshState = nil
-            refreshFromDraft(invalidateConsent: pending.invalidateConsent || revisionDrifted, failed: pending.failed)
+            refreshFromDraft(
+                invalidateConsent: pending.invalidateConsent || revisionDrifted,
+                failed: pending.failed,
+                unconfirmed: pending.unconfirmed,
+                trackingPending: pending.trackingPending
+            )
         } else if revisionDrifted {
             refreshFromDraft(invalidateConsent: true, failed: false)
         }
@@ -1047,7 +1060,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         if wasHidden != failureActions.isHidden {
             fitWindowHeightToContent(animated: false)
         }
-        if draft.includeDiagnostics && draft.includeDocument {
+        if !isQuickLookFallback && draft.includeDiagnostics && draft.includeDocument {
             updateSubmitAvailability()
             prepareAttachment(consent: nil, deferIfSlotBusy: true)
         }
@@ -1281,7 +1294,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     }
 
     private var awaitingInitialPersistedJobMetadata: Bool {
-        draft.includeDocument && (draft.preparedAttachmentJobKey != nil || draft.restoredUpload) && cachedMetadataInspection == nil && metadataRefreshInFlight
+        !isQuickLookFallback && draft.includeDocument && (draft.preparedAttachmentJobKey != nil || draft.restoredUpload) && cachedMetadataInspection == nil && metadataRefreshInFlight
     }
 
     private func updateSubmitAvailability() {
@@ -1292,12 +1305,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             displayedDeleteJobState = .none
             deleteAttachment.title = ErrorFeedback.text("Delete Uploaded Attachment")
         }
-        deleteAttachment.isHidden = !hasJob
+        deleteAttachment.isHidden = isQuickLookFallback || !hasJob
         if uploadTask != nil || isReplacingDocument || verifyingReviewedResources || awaitingInitialPersistedJobMetadata {
             submit.isEnabled = false
             return
         }
-        if draft.includeDocument, let blocked = persistedBlockingMessage() {
+        if !isQuickLookFallback && draft.includeDocument, let blocked = persistedBlockingMessage() {
             submit.isEnabled = false
             attachmentInfo.stringValue = draft.documentName + " · " + blocked
         } else {
@@ -1337,7 +1350,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         draft.notes = notes.string
         draft.textEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
         let hadActiveVerify = verifyingReviewedResources
-        if draft.includeDiagnostics {
+        if !isQuickLookFallback && draft.includeDiagnostics {
             // Editing notes changes `diagnostics.txt` inside the ZIP: invalidate any in-flight restored-ZIP
             // verification, local review, and any previously confirmed upload receipt while preserving
             // `preparedAttachmentJobKey` so the old upload remains deletable (Q9-02, Q20-01).
@@ -1359,7 +1372,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         updateStatus(failed: nil)
         // Recompute submission availability and rebuild local ZIP after invalidating review during
         // verification/preparation without carrying forward prior consent (Q16-06).
-        if draft.includeDiagnostics {
+        if !isQuickLookFallback && draft.includeDiagnostics {
             if draft.includeDocument {
                 updateSubmitAvailability()
                 prepareAttachment(consent: nil, deferIfSlotBusy: true)
@@ -1790,6 +1803,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             if job.uncertainDeletionRequestedAt != nil {
                 return (ErrorFeedback.text("Deletion pending confirmation. Retry Delete shortly to confirm removal."), true)
             }
+            // Q30-14: A confirmed server receipt-ID conflict blocks Continue until Delete reconciles it.
+            if job.receiptIDConflictDetected == true {
+                return (ErrorFeedback.text("A different uploaded attachment already exists on the server for this report. Delete the uploaded attachment before retrying, or uncheck the attachment to continue."), true)
+            }
             return (ErrorFeedback.text("Upload status unconfirmed. Continue to verify receipt or Delete to cancel."), false)
         case .uploaded:
             return (ErrorFeedback.text("A previous upload is saved. Continue to verify its receipt."), false)
@@ -1801,14 +1818,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private func prepareAttachment(consent: ConsentSnapshot? = nil, deferIfSlotBusy: Bool = false) {
         guard uploadTask == nil, !isReplacingDocument else { return }
         if isQuickLookFallback {
-            draft.includeDocument = false
-            draft.shareAttachment = false
             submit.title = ErrorFeedback.text("Continue Without Attachment…")
             submit.isEnabled = true
             return
         }
         cancelActiveVerify()
-        submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
+        submit.title = ErrorFeedback.text((!isQuickLookFallback && draft.includeDocument) ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
         submit.isEnabled = !awaitingInitialPersistedJobMetadata
         shareFile.isEnabled = draft.includeDocument
         guard draft.includeDocument else {
@@ -2413,6 +2428,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 }
 
                 if resourceUnavailable {
+                    // Q30-15: Linked resource read failure keeps the source document intact, clears
+                    // the busy status banner, and tells the user to reselect or exclude the missing resource.
                     self.pendingConsent = nil
                     self.reviewedPackage = nil
                     self.retireSupersededTemporaryAttachments(keeping: nil)
@@ -2421,7 +2438,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.draft.attachmentZipSHA256 = nil
                     self.draft.attachmentZipVerified = false
                     self.revealFile.isEnabled = false
-                    self.attachmentInfo.stringValue = ErrorFeedback.text("Current document unavailable. Choose a document or uncheck its attachment to continue.")
+                    let resourceMsg = ErrorFeedback.text("A selected linked resource file could not be read. Reselect or remove unavailable resources, or uncheck the attachment to continue.")
+                    self.attachmentInfo.stringValue = self.draft.documentName + " · " + resourceMsg
+                    self.setActionableStatusError(resourceMsg)
                     return
                 }
 
@@ -2596,7 +2615,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 let postUploadInspection = await self.inspectMetadataOffMain(incidentID)
                 guard !self.isClosed, !Task.isCancelled else { return }
                 self.cachedMetadataInspection = postUploadInspection
-                self.applyDeleteJobBinding(from: postUploadInspection, forceRebind: false)
+                let isPostUploadTransientReadError: Bool
+                if case .transientIOError = postUploadInspection {
+                    isPostUploadTransientReadError = true
+                } else {
+                    isPostUploadTransientReadError = false
+                }
+                self.applyDeleteJobBinding(from: postUploadInspection, forceRebind: isPostUploadTransientReadError)
                 let persistedKeyMatches: Bool
                 if case .loaded(let liveMeta) = postUploadInspection {
                     persistedKeyMatches = (liveMeta.key == key)
@@ -2609,7 +2634,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                       FeedbackAttachmentCoordinator.currentRevocationGeneration(for: incidentID) == capturedRevGen,
                       persistedKeyMatches else {
                     self.draft.clearUploadedReceipt()
-                    self.refreshAttachmentInfoFromPersistedState()
+                    if isPostUploadTransientReadError {
+                        // Q30-03: Never leave busy upload text stuck after a post-upload metadata
+                        // read timeout; explain that the upload was accepted and offer Retry Reading Attachment.
+                        let retryMsg = ErrorFeedback.text("Attachment uploaded, but the local record could not be verified in time. Click Retry Reading Attachment to check status before continuing.")
+                        self.attachmentInfo.stringValue = self.draft.documentName + " · " + retryMsg
+                        self.setActionableStatusError(retryMsg)
+                    } else {
+                        self.refreshAttachmentInfoFromPersistedState()
+                    }
                     return
                 }
                 let live = self.currentConsentSnapshot(fingerprint: preparedJob.fingerprint, zipSHA256: expectedSHA)
@@ -3118,7 +3151,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 shareFile.state = draft.shareAttachment ? .on : .off
                 shareFile.isEnabled = draft.includeDocument
                 revealFile.isEnabled = draft.attachmentURL != nil
-                submit.title = ErrorFeedback.text(draft.includeDocument ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
+                submit.title = ErrorFeedback.text((!isQuickLookFallback && draft.includeDocument) ? "Upload Attachment and Continue…" : "Continue Without Attachment…")
                 let keptMsg = ErrorFeedback.text("Could not read the selected document. Your previous captured content was kept; choose another file or uncheck the attachment to continue.")
                 attachmentInfo.stringValue = keptMsg
                 setActionableStatusError(keptMsg)
@@ -3193,14 +3226,19 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             updateStatus(failed: false)
         }
         let consent = currentConsentSnapshot()
-        if isQuickLookFallback || !draft.includeDocument {
-            draft.includeDocument = false
-            draft.clearUploadedReceipt()
-            if isQuickLookFallback,
-               let violation = ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: false, materialReview: false) {
+        if isQuickLookFallback {
+            if let violation = ErrorFeedback.quickLookFeedbackRequestLimitViolation(draft, review: false, materialReview: false) {
                 showQuickLookPayloadSizeError(for: .directGitHub, violation: violation)
                 return
             }
+            quickLookPayloadSizeValidationAction = nil
+            quickLookPayloadSizeViolation = nil
+            openFeedback(draft)
+            return
+        }
+        if !draft.includeDocument {
+            draft.includeDocument = false
+            draft.clearUploadedReceipt()
             quickLookPayloadSizeValidationAction = nil
             quickLookPayloadSizeViolation = nil
             openFeedback(draft)

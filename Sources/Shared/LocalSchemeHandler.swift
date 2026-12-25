@@ -61,6 +61,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     private var deliveringWaiters: [ObjectIdentifier: (waiter: InFlightWaiter, generation: Int)] = [:]
     private var pendingGenerationCancelledTasks: [ObjectIdentifier: (task: WKURLSchemeTask, token: UUID)] = [:]
     private var resourceGeneration = 0
+    private var committedRenderVersion: Int?
     private var _baseDirectory: URL?
 
     private func isGenerationLiveLocked(_ generation: Int) -> Bool {
@@ -244,6 +245,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         stateLock.lock()
         resourceGeneration = max(resourceGeneration, nextStagedGeneration) + 1
         nextStagedGeneration = resourceGeneration
+        committedRenderVersion = nil
         stagedResources = nil
         rotateGenerationQueueLocked()
         let retired = retireInFlightGroupsLocked(matchingGeneration: nil)
@@ -256,6 +258,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
 
     private struct StagedResourceSet {
         let generation: Int
+        let renderVersion: Int?
         let baseDirectory: URL?
         let resourcesByPath: [String: AuthorizedLocalResource]
         let prefixAliases: [(rawPrefix: String, canonicalPrefix: String)]
@@ -272,7 +275,8 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     func stageAuthorizedResources(
         _ resources: [AuthorizedLocalResource],
         baseDirectory: URL?,
-        prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
+        prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = [],
+        renderVersion: Int? = nil
     ) -> Int {
         var map: [String: AuthorizedLocalResource] = [:]
         map.reserveCapacity(resources.count)
@@ -290,6 +294,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         )
         stagedResources = StagedResourceSet(
             generation: assigned,
+            renderVersion: renderVersion,
             baseDirectory: baseDirectory,
             resourcesByPath: map,
             prefixAliases: prefixAliases,
@@ -314,6 +319,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         let replacedGeneration = resourceGeneration
         stagedResources = nil
         resourceGeneration = staged.generation
+        committedRenderVersion = staged.renderVersion
         currentGenerationQueue = staged.queue
         let retired = retireInFlightGroupsLocked(matchingGeneration: replacedGeneration)
         _baseDirectory = staged.baseDirectory
@@ -352,7 +358,8 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
     func setAuthorizedResources(
         _ resources: [AuthorizedLocalResource],
         baseDirectory: URL?,
-        prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = []
+        prefixAliases: [(rawPrefix: String, canonicalPrefix: String)] = [],
+        renderVersion: Int? = nil
     ) -> Int {
         var map: [String: AuthorizedLocalResource] = [:]
         map.reserveCapacity(resources.count)
@@ -362,6 +369,7 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         stateLock.lock()
         resourceGeneration = max(resourceGeneration, nextStagedGeneration) + 1
         nextStagedGeneration = resourceGeneration
+        committedRenderVersion = renderVersion
         stagedResources = nil
         rotateGenerationQueueLocked()
         let assigned = resourceGeneration
@@ -561,6 +569,17 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         taskToFail?.didFailWithError(error)
     }
 
+    private static func requestedRenderVersion(from url: URL) -> Int? {
+        guard let query = url.query, !query.isEmpty else { return nil }
+        for part in query.split(separator: "&") {
+            let kv = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            if kv.count == 2, kv[0] == "v", let ver = Int(kv[1]) {
+                return ver
+            }
+        }
+        return nil
+    }
+
     func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
         guard let url = urlSchemeTask.request.url else { return }
 
@@ -569,32 +588,61 @@ class LocalSchemeHandler: NSObject, WKURLSchemeHandler {
         var generation = resourceGeneration
         var workerQueue = currentGenerationQueue
         let readLimits = activeLimits
+        let reqRenderVersion = Self.requestedRenderVersion(from: url)
+        var staleRenderVersionRequested = false
         let resource: AuthorizedLocalResource?
         if hasBase {
-            let committedHit = (_baseDirectory != nil) ? lookupAuthorizedResourceLocked(for: url) : nil
-            if let committedHit {
-                resource = committedHit
-            } else if let staged = stagedResources, staged.baseDirectory != nil {
-                let rawPath = resolveFilePath(from: url)
+            // Q30-07: When a request carries `?v=<renderVersion>` matching the staged candidate,
+            // bind it strictly to the staged generation (even when the committed generation also
+            // authorizes the same path!) so committing the staged candidate never cancels its own
+            // in-flight waiter alongside retired old-page waiters. When render versions are tracked
+            // and a request carries an unrecognized/retired `?v=`, cancel it cleanly without firing
+            // a false failure on the active generation.
+            let lookupStaged: () -> AuthorizedLocalResource? = {
+                guard let staged = self.stagedResources, staged.baseDirectory != nil else { return nil }
+                let rawPath = self.resolveFilePath(from: url)
                 let standardized = URL(fileURLWithPath: rawPath).standardizedFileURL.path
-                if let stagedHit = Self.lookupNormalizedResource(
+                return Self.lookupNormalizedResource(
                     standardizedPath: standardized,
                     resources: staged.resourcesByPath,
                     prefixAliases: staged.prefixAliases
-                ) {
+                )
+            }
+            let tracksRenderVersions = (committedRenderVersion != nil || stagedResources?.renderVersion != nil)
+            if let reqVer = reqRenderVersion, tracksRenderVersions {
+                if let staged = stagedResources,
+                   staged.renderVersion == reqVer,
+                   staged.baseDirectory != nil {
+                    generation = staged.generation
+                    workerQueue = staged.queue
+                    resource = lookupStaged()
+                } else if committedRenderVersion == reqVer {
+                    resource = (_baseDirectory != nil) ? lookupAuthorizedResourceLocked(for: url) : nil
+                } else {
+                    staleRenderVersionRequested = true
+                    resource = nil
+                }
+            } else {
+                let committedHit = (_baseDirectory != nil) ? lookupAuthorizedResourceLocked(for: url) : nil
+                if let committedHit {
+                    resource = committedHit
+                } else if let staged = stagedResources, staged.baseDirectory != nil, let stagedHit = lookupStaged() {
                     resource = stagedHit
                     generation = staged.generation
                     workerQueue = staged.queue
                 } else {
                     resource = nil
                 }
-            } else {
-                resource = nil
             }
         } else {
             resource = nil
         }
         stateLock.unlock()
+
+        if staleRenderVersionRequested {
+            urlSchemeTask.didFailWithError(CocoaError(.userCancelled))
+            return
+        }
 
         guard hasBase else {
             os_log("🔴 Base directory not set", log: logger, type: .error)

@@ -833,6 +833,20 @@ final class PDFPrintOperationRunner: NSObject {
                     removeStagingFileBounded(wait: false)
                     return
                 }
+                // Q30-13: Check supersession BEFORE prompting for existing-destination replacement
+                // confirmation and clean up staging before signaling completion!
+                if isSuperseded() {
+                    settledOutcome = .superseded
+                    removeStagingFileBounded(wait: true)
+                    if self.arbiter.tryMarkRunnerPreCommitFailure() {
+                        guard !self.arbiter.isExternallyCancelled else { return }
+                        DispatchQueue.main.async {
+                            guard self.arbiter.tryClaimRunnerPreCommitDelivery() else { return }
+                            callback(false)
+                        }
+                    }
+                    return
+                }
                 // Resolve `.unconfirmedExisting(observed)` through shared revision-bound replacement
                 // confirmation BEFORE claiming `.committing`, keeping user cancel distinct from failure (Q28-02, H28-04).
                 let effectiveExpectation: DestinationExpectation

@@ -611,11 +611,13 @@ final class UsageTelemetry {
         views: Int,
         installationID: String,
         now: Date = Date(),
+        uploadNow: Date? = nil,
         spans: [UsageTelemetryState.ActivitySpan]? = nil
     ) {
         let bundle = Bundle.main
         let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
         let os = ProcessInfo.processInfo.operatingSystemVersion
+        let effectiveUploadNow = uploadNow ?? now
         queue.async {
             self.transaction { state in
                 guard state.enabled, state.installationID == installationID else { return }
@@ -637,7 +639,7 @@ final class UsageTelemetry {
             }
             if Bundle.main.bundleURL.pathExtension == "appex" {
                 self.wakeUploadBroker()
-            } else { self.uploadIfDue(now: now) }
+            } else { self.uploadIfDue(now: effectiveUploadNow) }
         }
     }
     private func wakeUploadBroker() {

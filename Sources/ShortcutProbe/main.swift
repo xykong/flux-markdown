@@ -129,17 +129,22 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
     finderPID: finder.processIdentifier,
     permissionGranted: trusted,
     isDeadlineExceeded: { Date() >= deadline },
-    isFocusUnchanged: {
+    checkFocus: {
         guard let currentFront = NSWorkspace.shared.frontmostApplication,
               currentFront.bundleIdentifier == "com.apple.finder",
               currentFront.processIdentifier == finder.processIdentifier else {
-            return false
+            return .changed
         }
         let focused = attributeWithStatus(finderAX, kAXFocusedWindowAttribute as CFString)
-        guard let currentWin = focused.value, CFGetTypeID(currentWin) == AXUIElementGetTypeID() else {
-            return false
+        if focused.error == .noValue || focused.error == .attributeUnsupported {
+            return .changed
         }
-        return CFEqual(currentWin, window)
+        guard focused.error == .success,
+              let currentWin = focused.value,
+              CFGetTypeID(currentWin) == AXUIElementGetTypeID() else {
+            return .readFailure
+        }
+        return CFEqual(currentWin, window) ? .unchanged : .changed
     },
     inspectNode: { nodeID, budget in
         guard let element = elementsByID[nodeID] else {

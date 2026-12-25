@@ -90,7 +90,7 @@ final class IncidentNotice: NSView {
     let attemptSequence: UInt64
     let noticeGroupKey: String?
     private let draft: IncidentDraft
-    private let guidanceKey: String?
+    private var guidanceKey: String?
     private let recoveryTitleKey: String?
     private let recovery: (() -> Void)?
     private let onDismiss: (() -> Void)?
@@ -293,6 +293,16 @@ final class IncidentNotice: NSView {
         // Always apply the active localization layout direction at construction so newly created
         // notices match an in-process language override (e.g. English -> Arabic; Q22-55).
         refreshLocalization(applyLayoutDirection: true)
+    }
+
+    var guidanceKeyForTesting: String? { guidanceKey }
+
+    /// Updates the displayed guidance key in place (e.g., when switching Preview -> Source hides
+    /// Follow Changes while the truncation incident and primary recovery remain identical) (Q30-10).
+    func updateGuidanceKey(_ newKey: String?) {
+        guard guidanceKey != newKey else { return }
+        guidanceKey = newKey
+        refreshLocalization(applyLayoutDirection: false)
     }
 
     /// Re-resolves all localized text, tooltips, accessibility help, menu items, and layout direction
@@ -1290,9 +1300,26 @@ enum SafePasteboard {
     static func copyLinkWithAlertFallback(
         _ text: String,
         writer: (String) -> Bool = { SafePasteboard.write($0) },
-        presentAlert: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() }
+        presentAlert: (NSAlert) -> NSApplication.ModalResponse = { $0.runModal() },
+        onReport: ((ErrorIncident) -> Void)? = nil
     ) -> Bool {
         if writer(text) { return true }
+        // Q30-19: Capture one contextual copy incident on the first rejected pasteboard write and
+        // keep "Report This Problem" reachable on both the initial and follow-up fallback alerts.
+        let incident = ErrorFeedback.capture(.copy, stage: "copy-link")
+        let triggerReport: () -> Void = {
+            if let onReport {
+                onReport(incident)
+            } else {
+                let draft = IncidentDraft(incident)
+                draft.prepareDefaultContent()
+                ErrorFeedback.report(draft, onDeliveryFailure: { failedDraft, unconfirmed in
+                    ErrorFeedback.showDraft(failedDraft, failed: true, unconfirmed: unconfirmed)
+                }, onTrackingPending: { pendingDraft in
+                    ErrorFeedback.showDraft(pendingDraft, failed: false, trackingPending: true)
+                })
+            }
+        }
         let alert = NSAlert()
         alert.messageText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
         let field = NSTextField(wrappingLabelWithString: text)
@@ -1301,10 +1328,12 @@ enum SafePasteboard {
         field.frame = NSRect(x: 0, y: 0, width: 420, height: 42)
         alert.accessoryView = field
         alert.addButton(withTitle: ErrorFeedback.text("Try Again"))
+        alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
         alert.addButton(withTitle: ErrorFeedback.text("Close"))
-        if presentAlert(alert) == .alertFirstButtonReturn {
+        let firstResponse = presentAlert(alert)
+        if firstResponse == .alertFirstButtonReturn {
             if writer(text) { return true }
-            // Keep the selectable URL visible with explicit feedback on a second clipboard failure.
+            // Keep the selectable URL and the SAME captured incident visible on a second failure.
             let finalAlert = NSAlert()
             finalAlert.messageText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
             let finalField = NSTextField(wrappingLabelWithString: text)
@@ -1312,9 +1341,15 @@ enum SafePasteboard {
             finalField.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
             finalField.frame = NSRect(x: 0, y: 0, width: 420, height: 42)
             finalAlert.accessoryView = finalField
+            finalAlert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
             finalAlert.addButton(withTitle: ErrorFeedback.text("Close"))
-            _ = presentAlert(finalAlert)
+            if presentAlert(finalAlert) == .alertFirstButtonReturn {
+                triggerReport()
+            }
             return false
+        }
+        if firstResponse == .alertSecondButtonReturn {
+            triggerReport()
         }
         return false
     }
