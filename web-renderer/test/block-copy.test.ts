@@ -1,6 +1,7 @@
 import { TextEncoder } from 'util';
 Object.assign(globalThis, { TextEncoder });
 import { blockPlainText, installBlockCopy, CopyRequest } from '../src/block-copy';
+import { markRendererOwned } from '../src/renderer-owned';
 
 function fixture(html: string): HTMLElement {
     document.body.innerHTML = `<main>${html}</main>`;
@@ -14,6 +15,7 @@ test('code preserves tabs, decoded entities, blank lines and final newline', () 
 
 test('quotes retain semantic boundaries, alt and labels, without controls or duplicate nested text', () => {
     const root = fixture('<blockquote><p>Hello <a href="https://example.com">link</a> <img alt="diagram"></p><ul><li>one</li><li>two</li></ul><blockquote><p>nested</p></blockquote><pre><code>\tx\n  y\n</code></pre><span class="block-copy-tools">Copy</span><div class="error-feedback-controls">Report</div></blockquote>');
+    root.querySelectorAll('.block-copy-tools, .error-feedback-controls').forEach(el => markRendererOwned(el, 'ui-control'));
     expect(blockPlainText(root.querySelector('blockquote')!)).toBe('Hello link diagram\n\none\ntwo\n\nnested\n\n\tx\n  y\n');
 });
 

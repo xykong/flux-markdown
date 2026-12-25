@@ -501,6 +501,7 @@ export class HelpOverlay {
                 !(e.target instanceof HTMLTextAreaElement) &&
                 !e.metaKey && !e.ctrlKey
             ) {
+                if (!this.isHelpAvailableContext()) return;
                 e.preventDefault();
                 this.toggle();
                 return;
@@ -543,7 +544,7 @@ export class HelpOverlay {
                 return;
             }
 
-            if ((e.key === 'Meta' || e.key === 'Control') && !e.repeat && !this.cmdHoldActive && !this.cmdHoldTimer && this.isCmdHoldEnabled()) {
+            if ((e.key === 'Meta' || e.key === 'Control') && !e.repeat && !this.cmdHoldActive && !this.cmdHoldTimer && this.isCmdHoldEnabled() && this.isHelpAvailableContext()) {
                 this.unsubscribeWheel?.();
                 this.unsubscribeWheel = subscribePassiveWheel(() => this.cancelPendingHold());
                 this.cmdHoldTimer = setTimeout(() => {
@@ -575,9 +576,13 @@ export class HelpOverlay {
         document.addEventListener('flux-overlay-changed', this.overlayChangeHandler);
     }
 
-    private isToastEligibleContext(): boolean {
+    private isHelpAvailableContext(): boolean {
         const ctx = window.__fluxContext || document.documentElement.getAttribute('data-context') || 'app';
         return ctx !== 'finder';
+    }
+
+    private isToastEligibleContext(): boolean {
+        return this.isHelpAvailableContext();
     }
 
     private clearToastTimers(): void {
@@ -589,6 +594,9 @@ export class HelpOverlay {
     private showFirstRunToast(): void {
         // Suppress first-run hint in compact Finder preview pane (no Help toolbar button) and
         // persist FIRST_RUN_KEY only when an eligible tip actually displays (W12-14).
+        if (this.toastEl && !this.toastEl.isConnected) {
+            this.toastEl = null;
+        }
         if (!this.isToastEligibleContext() || this.toastEl || this.toastPendingMount) return;
         try {
             if (localStorage.getItem(FIRST_RUN_KEY)) return;
@@ -618,8 +626,8 @@ export class HelpOverlay {
         toast.id = 'help-toast';
         toast.className = 'help-toast';
         toast.innerHTML = `
-            <span>${s.toastText}</span>
-            <button class="help-toast-close" aria-label="${s.closeLabel}">✕</button>
+            <span class="help-toast-text">${s.toastText}</span>
+            <button class="help-toast-close" aria-label="${escapeHtml(s.closeLabel)}">✕</button>
         `;
 
         toast.querySelector('.help-toast-close')?.addEventListener('click', () => this.dismissToast());
@@ -683,9 +691,20 @@ export class HelpOverlay {
         this.overlayEl.setAttribute('aria-label', strings.title);
         if (!this.isToastEligibleContext()) {
             this.dismissToast();
-        } else if (this.renderedContext !== ctx) {
-            // Re-evaluate first-run hint eligibility upon promotion from compact Finder to expanded preview (W12-14).
-            this.showFirstRunToast();
+            this.hide();
+        } else {
+            // W31-18: Refresh an already-mounted first-run shortcut tip in place on live language change
+            // while preserving its dismissal timer and FIRST_RUN_KEY state.
+            if (this.toastEl) {
+                const textEl = this.toastEl.querySelector<HTMLElement>('.help-toast-text');
+                if (textEl) textEl.innerHTML = strings.toastText;
+                const closeEl = this.toastEl.querySelector<HTMLElement>('.help-toast-close');
+                if (closeEl) closeEl.setAttribute('aria-label', strings.closeLabel);
+            }
+            if (this.renderedContext !== ctx) {
+                // Re-evaluate first-run hint eligibility upon promotion from compact Finder to expanded preview (W12-14).
+                this.showFirstRunToast();
+            }
         }
         if (this.renderedLang === lang && this.renderedContext === ctx) return;
         this.renderedLang = lang;
@@ -745,8 +764,12 @@ export class HelpOverlay {
         if (wasVisible) document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
     }
 
-    public show(): void {
-        if (this.isVisible || !this.overlayEl) return;
+    public show(): boolean {
+        if (!this.isHelpAvailableContext()) {
+            this.hide();
+            return false;
+        }
+        if (this.isVisible || !this.overlayEl) return this.isVisible;
         if (!this.overlayEl.isConnected) {
             document.body.appendChild(this.overlayEl);
         }
@@ -781,6 +804,7 @@ export class HelpOverlay {
         const closeBtn = this.overlayEl.querySelector<HTMLElement>('#help-overlay-close');
         closeBtn?.focus();
         document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
+        return true;
     }
 
     public hide(): void {
@@ -801,7 +825,15 @@ export class HelpOverlay {
         document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
     }
 
-    public toggle(): void {
-        this.isVisible ? this.hide() : this.show();
+    public toggle(): boolean {
+        if (!this.isHelpAvailableContext()) {
+            this.hide();
+            return false;
+        }
+        if (this.isVisible) {
+            this.hide();
+            return true;
+        }
+        return this.show();
     }
 }

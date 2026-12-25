@@ -43,10 +43,15 @@ export type RendererLabels = {
     mathUnsupportedResource: string;
     mathExpressionLimit: string;
     mathDocumentLimit: string;
+    mathUnresolvedReference: string;
+    mathModuleUnavailable: string;
+    mathModuleUnavailableGuidance: string;
     diffDeleted: string;
     linkOpenFailed: string;
     copyLink: string;
     linkCopied: string;
+    linkManualCopyLabel: string;
+    linkManualCopyInstruction: string;
     reportProblem: string;
     dismiss: string;
 };
@@ -88,10 +93,15 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathUnsupportedResource: 'This formula references an unsupported image resource.',
         mathExpressionLimit: 'This formula exceeds the 64 KB size limit. Simplify or split it into smaller formulas.',
         mathDocumentLimit: 'This document reached the math rendering limit. Split the document or reduce the number of formulas.',
+        mathUnresolvedReference: 'This formula references a label that is not defined in this document. Check the equation label or \\eqref target.',
+        mathModuleUnavailable: '⚠️ Math renderer unavailable',
+        mathModuleUnavailableGuidance: 'Could not initialize the math renderer. Try again or reload the preview; export is unavailable until this formula renders.',
         diffDeleted: 'deleted',
         linkOpenFailed: 'Could not open this link.',
         copyLink: 'Copy Link',
         linkCopied: 'Link copied.',
+        linkManualCopyLabel: 'Link URL to copy manually',
+        linkManualCopyInstruction: 'Clipboard unavailable. Press ⌘C to copy the selected link.',
         reportProblem: 'Report This Problem',
         dismiss: 'Dismiss',
     },
@@ -131,10 +141,15 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathUnsupportedResource: '此公式包含不受支持的图片资源。',
         mathExpressionLimit: '此公式超过 64 KB 大小限制。请简化或拆分为更小的公式。',
         mathDocumentLimit: '此文档已达到数学公式渲染上限。请拆分文档或减少公式数量。',
+        mathUnresolvedReference: '此公式引用了文档中未定义的标签。请检查公式标签或 \\eqref 引用目标。',
+        mathModuleUnavailable: '⚠️ 数学公式渲染模块不可用',
+        mathModuleUnavailableGuidance: '无法初始化数学公式渲染模块。请重试或重新加载预览；在该公式成功渲染前暂无法导出。',
         diffDeleted: '已删除',
         linkOpenFailed: '无法打开此链接。',
         copyLink: '复制链接',
         linkCopied: '已复制链接。',
+        linkManualCopyLabel: '需手动复制的链接地址',
+        linkManualCopyInstruction: '剪贴板不可用。请按 ⌘C 复制已选中的链接。',
         reportProblem: '报告此问题',
         dismiss: '关闭',
     },
@@ -174,10 +189,15 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathUnsupportedResource: 'Diese Formel enthält eine nicht unterstützte Bildressource.',
         mathExpressionLimit: 'Diese Formel überschreitet das Größenlimit von 64 KB. Vereinfache oder teile sie in kleinere Formeln auf.',
         mathDocumentLimit: 'Dieses Dokument hat das Limit für das Rendern von Formeln erreicht. Teile das Dokument auf oder reduziere die Anzahl der Formeln.',
+        mathUnresolvedReference: 'Diese Formel verweist auf eine im Dokument nicht definierte Marke. Prüfe das Gleichungslabel oder das \\eqref-Ziel.',
+        mathModuleUnavailable: '⚠️ Formel-Renderer nicht verfügbar',
+        mathModuleUnavailableGuidance: 'Der Formel-Renderer konnte nicht initialisiert werden. Versuche es erneut oder lade die Vorschau neu; der Export ist erst nach dem Rendern verfügbar.',
         diffDeleted: 'gelöscht',
         linkOpenFailed: 'Dieser Link konnte nicht geöffnet werden.',
         copyLink: 'Link kopieren',
         linkCopied: 'Link kopiert.',
+        linkManualCopyLabel: 'Link-URL zum manuellen Kopieren',
+        linkManualCopyInstruction: 'Zwischenablage nicht verfügbar. Drücke ⌘C, um den ausgewählten Link zu kopieren.',
         reportProblem: 'Problem melden',
         dismiss: 'Schließen',
     },
@@ -217,10 +237,15 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathUnsupportedResource: 'Cette formule contient une image non prise en charge.',
         mathExpressionLimit: 'Cette formule dépasse la limite de 64 Ko. Simplifiez-la ou divisez-la en formules plus courtes.',
         mathDocumentLimit: 'Ce document a atteint la limite de rendu mathématique. Divisez le document ou réduisez le nombre de formules.',
+        mathUnresolvedReference: 'Cette formule référence une étiquette introuvable dans ce document. Vérifiez l’étiquette d’équation ou la cible \\eqref.',
+        mathModuleUnavailable: '⚠️ Module de rendu mathématique indisponible',
+        mathModuleUnavailableGuidance: 'Impossible d’initialiser le moteur de rendu mathématique. Réessayez ou rechargez l’aperçu ; l’exportation est indisponible tant que cette formule n’est pas affichée.',
         diffDeleted: 'supprimé',
         linkOpenFailed: 'Impossible d’ouvrir ce lien.',
         copyLink: 'Copier le lien',
         linkCopied: 'Lien copié.',
+        linkManualCopyLabel: 'URL du lien à copier manuellement',
+        linkManualCopyInstruction: 'Presse-papiers indisponible. Appuyez sur ⌘C pour copier le lien sélectionné.',
         reportProblem: 'Signaler ce problème',
         dismiss: 'Fermer',
     },
@@ -260,10 +285,15 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathUnsupportedResource: 'Esta fórmula incluye una imagen que no es compatible.',
         mathExpressionLimit: 'Esta fórmula supera el límite de 64 KB. Simplifícala o divídela en fórmulas más pequeñas.',
         mathDocumentLimit: 'Este documento alcanzó el límite de renderizado matemático. Divide el documento o reduce la cantidad de fórmulas.',
+        mathUnresolvedReference: 'Esta fórmula hace referencia a una etiqueta que no está definida en este documento. Revisa la etiqueta de la ecuación o el destino de \\eqref.',
+        mathModuleUnavailable: '⚠️ Renderizador matemático no disponible',
+        mathModuleUnavailableGuidance: 'No se pudo inicializar el renderizador matemático. Inténtalo de nuevo o recarga la vista previa; la exportación no estará disponible hasta que esta fórmula se renderice.',
         diffDeleted: 'eliminado',
         linkOpenFailed: 'No se pudo abrir este enlace.',
         copyLink: 'Copiar enlace',
         linkCopied: 'Enlace copiado.',
+        linkManualCopyLabel: 'URL del enlace para copiar manualmente',
+        linkManualCopyInstruction: 'Portapapeles no disponible. Pulsa ⌘C para copiar el enlace seleccionado.',
         reportProblem: 'Informar del problema',
         dismiss: 'Cerrar',
     },
@@ -303,10 +333,15 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         mathUnsupportedResource: 'تحتوي هذه الصيغة على صورة غير مدعومة.',
         mathExpressionLimit: 'تتجاوز هذه الصيغة حد الحجم البالغ 64 كيلوبايت. بسّطها أو قسّمها إلى صيغ أصغر.',
         mathDocumentLimit: 'بلغ هذا المستند الحد الأقصى لعرض الصيغ الرياضية. قسّم المستند أو قلّل عدد الصيغ.',
+        mathUnresolvedReference: 'تشير هذه الصيغة إلى تسمية غير معرّفة في هذا المستند. راجع تسمية المعادلة أو هدف \\eqref.',
+        mathModuleUnavailable: '⚠️ وحدة عرض الصيغ الرياضية غير متاحة',
+        mathModuleUnavailableGuidance: 'تعذر تهيئة وحدة عرض الصيغ الرياضية. أعد المحاولة أو أعد تحميل المعاينة؛ التصدير غير متاح حتى يكتمل عرض هذه الصيغة.',
         diffDeleted: 'محذوف',
         linkOpenFailed: 'تعذر فتح هذا الرابط.',
         copyLink: 'نسخ الرابط',
         linkCopied: 'تم نسخ الرابط.',
+        linkManualCopyLabel: 'رابط النسخ اليدوي',
+        linkManualCopyInstruction: 'الحافظة غير متاحة. اضغط ⌘C لنسخ الرابط المحدد.',
         reportProblem: 'الإبلاغ عن هذه المشكلة',
         dismiss: 'إغلاق',
     },

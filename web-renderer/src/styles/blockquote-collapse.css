@@ -66,10 +66,6 @@
 }
 
 @media print {
-    .blockquote-placeholder {
-        display: none !important;
-    }
-
     blockquote[data-flux-collapsed="true"],
     .markdown-alert[data-flux-collapsed="true"] {
         display: block !important;

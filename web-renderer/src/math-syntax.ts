@@ -667,9 +667,9 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     }
                 }
             }
-            // Case 5: Outer `$` starts a currency amount followed by prose, CJK text, or a Markdown
-            // link/punctuation boundary and `candidateClose` opens an independently complete inner
-            // `$...$` formula (e.g. `售价 $5，面积为$x^2$。` or `Show $5 and [this](a.md),$x$ now`) (W24-08).
+            // Case 5: Outer `$` starts a currency amount followed by prose, CJK/Arabic text, or a
+            // Markdown link/punctuation boundary and `candidateClose` opens an independently complete
+            // inner `$...$` formula (e.g. `售价 $5，面积为$x^2$。` or `السعر $5، والصيغة:$x^2$`) (W24-08, W31-05).
             const between = state.src.slice(start + 1, candidateClose);
             const innerBody = state.src.slice(candidateClose + 1, innerClose);
             const currencyAmount = /^\d[\d,]*(?:\.\d+)?/.exec(between);
@@ -677,7 +677,7 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             // formula payloads alongside ASCII letters/digits/backslashes (W25-08).
             if (currencyAmount && /[\p{L}\p{N}\p{Sm}\\]/u.test(innerBody)) {
                 const rest = between.slice(currencyAmount[0].length);
-                const startsWithBoundary = rest.length > 0 && /^[\s,，;；:：.。!！?？\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(rest);
+                const startsWithBoundary = rest.length > 0 && /^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(rest);
                 if (startsWithBoundary) {
                     const hasMarkdownLink = /\]\([^)]*\)/.test(rest);
                     // W30-06: Strip complete inline Markdown constructs (matched backtick code spans,
@@ -719,17 +719,97 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                         .replace(/==(?=[^\s=$])([^$]*?[^\s=$])==/g, ' $1 ')
                         .replace(/\+\+(?=[^\s+$])([^$]*?[^\s+$])\+\+/g, ' $1 ')
                         .replace(/(\*{1,3})(?=[^\s*$])([^$]*?[^\s*$])\1/g, ' $2 ')
-                        .replace(/(^|[\s,，;；:：.。!！?？\-–—、([{"'“‘])(_{1,3})(?=[^\s_$])([^$]*?[^\s_$])\2(?=$|[\s,，;；:：.。!！?？\-–—、)\]}"'”’])/g, '$1 $3 ');
+                        .replace(/(^|[\s,，،;；؛:：.。۔!！?？؟\-–—、([{"'“‘])(_{1,3})(?=[^\s_$])([^$]*?[^\s_$])\2(?=$|[\s,，،;；؛:：.。۔!！?？؟\-–—、)\]}"'”’])/g, '$1 $3 ');
                     const hasMathSyntax = /[\\^_=+*]/.test(restWithoutEmphasis);
                     if (!hasMathSyntax) {
-                        const hasCjkOrProsePunct = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}，。；：！？、]/u.test(restWithoutEmphasis);
-                        const hasProseWord = /(?:^|[\s,;:(\[{'"“‘\-–—])([A-Za-z]{2,})(?=$|[\s,.;:!?)\]}'"”’\-–—])/.test(restWithoutEmphasis);
-                        const endsWithClausePunct = /[，,;:；：.!?。！？]$/.test(rest);
+                        const hasCjkOrProsePunct = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}，。；：！？、،؛؟۔]/u.test(restWithoutEmphasis);
+                        const hasProseWord = /(?:^|[\s,،;؛:(\[{'"“‘\-–—])([A-Za-z]{2,})(?=$|[\s,،.;؛:!?؟)\]}'"”’\-–—])/.test(restWithoutEmphasis);
+                        const endsWithClausePunct = /[，,،;:；؛：.۔!?؟。！？]$/.test(rest);
                         if (hasMarkdownLink || hasCjkOrProsePunct || hasProseWord || endsWithClausePunct) {
                             return true;
                         }
                     }
                 }
+            }
+            return false;
+        };
+
+        // W31-04: When a `$` opens a currency-like amount followed by prose (no math operators),
+        // do not let a `$` inside a complete Markdown link/image destination or title (e.g.
+        // `Cost $5; see [docs](rates/$USD.md).`) close the price and destroy the link.
+        const currencyLinkDestContains = (candidateClose: number): boolean => {
+            const between = state.src.slice(start + 1, candidateClose);
+            const currencyAmount = /^\d[\d,]*(?:\.\d+)?/.exec(between);
+            if (!currencyAmount) return false;
+            const afterCurrency = between.slice(currencyAmount[0].length);
+            if (!afterCurrency || !/^[\s,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(afterCurrency)) {
+                return false;
+            }
+            const scanStart = start + 1 + currencyAmount[0].length;
+            let p = scanStart;
+            while (p < candidateClose) {
+                const ch = state.src[p];
+                if (ch === '\\') { p += 2; continue; }
+                if (ch === '`') { p = skipMatchedCodeSpan(p); continue; }
+                const isImg = ch === '!' && p + 1 < candidateClose && state.src[p + 1] === '[';
+                if (ch === '[' || isImg) {
+                    const labelOpen = isImg ? p + 1 : p;
+                    // Check text before this link for explicit math operators (`+`, `=`, `^`, `_`, `\`, `*`).
+                    const prefixBeforeLink = state.src.slice(scanStart, p);
+                    if (/[\\^_=+*]/.test(prefixBeforeLink)) return false;
+                    let bDepth = 1;
+                    let q = labelOpen + 1;
+                    while (q < limit && bDepth > 0) {
+                        const qc = state.src[q];
+                        if (qc === '\\') { q += 2; continue; }
+                        if (qc === '`') { q = skipMatchedCodeSpan(q); continue; }
+                        if (qc === '\n' && q + 1 < limit && state.src[q + 1] === '\n') break;
+                        if (qc === '[') bDepth++;
+                        else if (qc === ']') bDepth--;
+                        q++;
+                    }
+                    if (bDepth === 0 && q < limit && state.src[q] === '(') {
+                        const destOpen = q;
+                        let r = destOpen + 1;
+                        let parenDepth = 1;
+                        let inAngle = false;
+                        let titleQuote: '"' | "'" | null = null;
+                        while (r < limit && parenDepth > 0) {
+                            const rc = state.src[r];
+                            if (rc === '\\') { r += 2; continue; }
+                            if (rc === '\n' && r + 1 < limit && state.src[r + 1] === '\n') break;
+                            if (titleQuote) {
+                                if (rc === titleQuote) titleQuote = null;
+                                r++;
+                                continue;
+                            }
+                            if (inAngle) {
+                                if (rc === '>') inAngle = false;
+                                else if (rc === '\n') break;
+                                r++;
+                                continue;
+                            }
+                            if (rc === '<' && r === destOpen + 1) { inAngle = true; r++; continue; }
+                            if ((rc === '"' || rc === "'") && r > destOpen + 1 && /\s/.test(state.src[r - 1])) {
+                                titleQuote = rc;
+                                r++;
+                                continue;
+                            }
+                            if (rc === '(') parenDepth++;
+                            else if (rc === ')') parenDepth--;
+                            r++;
+                        }
+                        if (parenDepth === 0) {
+                            const destClose = r - 1;
+                            if (candidateClose > destOpen && candidateClose < destClose) {
+                                return true;
+                            }
+                            p = r;
+                            continue;
+                        }
+                    }
+                }
+                p++;
             }
             return false;
         };
@@ -776,8 +856,9 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 }
                 if (c === '$') {
                     // Prefer literal currency when closing here would steal an inner `$...$` inside
-                    // Markdown emphasis or a link label (W14-02).
-                    if (stealsInnerDelimitedMath(cursor, innerBracketDepth)) {
+                    // Markdown emphasis or a link label (W14-02), or land inside a Markdown link or
+                    // image destination/title (W31-04).
+                    if (stealsInnerDelimitedMath(cursor, innerBracketDepth) || currencyLinkDestContains(cursor)) {
                         return false;
                     }
                     // An unescaped `$` cannot appear inside inline TeX math: the very first unescaped `$`
@@ -996,8 +1077,9 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 // (CommonMark §4.2 allows ATX headings to interrupt paragraphs — W27-06, W28-01).
                 if (atBlockIndent && /^#{1,6}(?:[ \t]|$)/.test(candidate)) {
                     crossedMarkdownHeading = true;
-                } else if (sawBlankLine && atBlockIndent && (/^>(?:[ \t]|$)/.test(candidate) || /^(?:[-+*]|\d{1,9}[.)])[ \t]+\S/.test(candidate))) {
-                    // Track independent blank-separated blockquotes and lists (W22-15).
+                } else if (sawBlankLine && atBlockIndent && (/^>/.test(candidate) || /^(?:[-+*]|\d{1,9}[.)])[ \t]+\S/.test(candidate))) {
+                    // Track independent blank-separated blockquotes (with or without space after `>`,
+                    // per CommonMark §5.1 — W22-15, W31-06) and lists.
                     crossedMarkdownQuoteOrList = true;
                 }
                 const closerIdx = firstUnescapedCloserIndex(candidate);

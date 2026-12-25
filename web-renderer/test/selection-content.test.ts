@@ -3,6 +3,7 @@ import { computeLineDiff } from '../src/diff-engine';
 import { copySelectionWithFormat, copySourceSelectionAsPlainText, selectedContent } from '../src/selection-content';
 import { rememberDiagramSource } from '../src/diagram-source-store';
 import { rememberRenderedSource } from '../src/selection-content';
+import { markRendererOwned } from '../src/renderer-owned';
 
 function select(html: string, selector: string, start: number, end: number) {
     document.body.innerHTML = `<main>${html}</main>`;
@@ -23,6 +24,7 @@ test('partial link keeps destination and selected label', () => {
 test('code preserves tabs and final newline and excludes controls', () => {
     document.body.innerHTML = '<main><pre><code>\tx\n</code></pre><div class="block-copy-tools">Copy</div></main>';
     const root = document.querySelector('main')!;
+    markRendererOwned(root.querySelector('.block-copy-tools')!, 'ui-control');
     const range = document.createRange(); range.selectNodeContents(root);
     expect(selectedContent(root, range, 'plain')).toBe('\tx\n');
     expect(selectedContent(root, range, 'markdown')).toContain('```');

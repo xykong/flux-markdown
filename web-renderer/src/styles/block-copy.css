@@ -33,4 +33,3 @@ blockquote:hover > .block-copy-tools,
 @media (prefers-reduced-motion: reduce) {
   .block-copy-tools { transition: none; }
 }
-@media print { .block-copy-tools { display: none !important; } }

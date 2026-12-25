@@ -377,10 +377,16 @@ export class SearchUI {
 		}
 		this.isVisible = true;
 		this.container.style.display = "flex";
-		// Record monotonic overlay open order so Escape dismisses the topmost non-modal overlay first (W23-21).
+		// Record monotonic overlay open order so Escape dismisses the topmost non-modal overlay first (W23-21)
+		// and synchronize stacking z-index so the topmost overlay stays visually above the other (W31-13).
 		const nextOrder = (Number(document.documentElement.dataset.overlayOpenSeq) || 0) + 1;
 		document.documentElement.dataset.overlayOpenSeq = String(nextOrder);
 		this.container.dataset.overlayOrder = String(nextOrder);
+		this.container.style.zIndex = '1003';
+		const tocContainer = shellElementById('toc-container');
+		if (tocContainer && tocContainer.dataset.layout === 'overlay') {
+			tocContainer.style.zIndex = '1002';
+		}
 		updateReadingControlsLayout();
 
 		this.searchInput.focus({ preventScroll: true });
@@ -408,6 +414,7 @@ export class SearchUI {
 		this.isVisible = false;
 		this.isComposing = false;
 		delete this.container.dataset.composing;
+		this.container.style.zIndex = '';
 		delete this.container.dataset.overlayOrder;
 		this.hasValidQuery = false;
 		this.container.style.display = "none";
@@ -462,6 +469,7 @@ export class SearchUI {
 		this.isVisible = false;
 		this.isComposing = false;
 		delete this.container.dataset.composing;
+		this.container.style.zIndex = '';
 		delete this.container.dataset.overlayOrder;
 		this.hasValidQuery = false;
 		this.searchEngine.clear();

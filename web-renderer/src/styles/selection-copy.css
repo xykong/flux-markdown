@@ -5,7 +5,6 @@
 .selection-copy-tools > button:first-child { border: 0; min-width: 28px; height: 28px; padding: 3px 6px; font: 18px system-ui; }
 .selection-copy-tools button:focus-visible { outline: 2px solid Highlight; }
 .selection-copy-tools [role=status]:empty { display: none; }
-@media print { .selection-copy-tools { display: none !important; } }
 .selection-copy-tools[data-copy-state=pending] > button:first-child { opacity: .5; cursor: progress; }
 .selection-copy-tools[data-copy-state=success] > button:first-child { color: #1a7f37; }
 .selection-copy-tools[data-copy-state=success] > [role=status] { padding: 0 6px 0 2px; }

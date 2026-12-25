@@ -562,8 +562,12 @@ describe('Codex Round 15 Web Renderer Regressions (W15-01..W15-24)', () => {
         expect(plain).not.toContain('Try Again');
         expect(plain).not.toContain('Could not complete');
 
-        const printCss = fs.readFileSync(path.resolve(__dirname, '../src/styles/print.css'), 'utf8');
-        expect(printCss).toMatch(/\.diagram-action-error[\s\S]*display:\s*none\s*!important/);
+        // W31-08: Print detaches renderer-owned `.diagram-action-error` nodes via beforeprint/afterprint
+        // instead of hiding authored elements sharing that class in static print CSS.
+        window.dispatchEvent(new Event('beforeprint'));
+        expect(document.querySelectorAll('#markdown-preview .diagram-action-error')).toHaveLength(0);
+        window.dispatchEvent(new Event('afterprint'));
+        expect(document.querySelectorAll('#markdown-preview .diagram-action-error')).toHaveLength(2);
     });
 
     test('W15-14: Distinct diagram action failures allocate distinct incident IDs with matching ranges and honor sourceLineStartUnknown', async () => {

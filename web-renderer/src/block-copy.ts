@@ -12,7 +12,11 @@ export interface CopyController {
 }
 const snapshots = new WeakMap<Element, string>();
 
-const ignored = '.diagram-tools, .mermaid-tools, .block-copy-tools, .selection-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, svg, script, style, [hidden], [aria-hidden="true"]';
+const ignored = 'svg, script, style, [hidden], [aria-hidden="true"]';
+
+function isOwnedChrome(el: Element): boolean {
+    return isRendererOwned(el, 'ui-control') || isRendererOwned(el, 'blockquote-placeholder') || isRendererOwned(el, 'diff-marker');
+}
 
 /**
  * Checks CSS `display: none` or `[hidden]` / `[aria-hidden="true"]` on a descendant element
@@ -20,7 +24,7 @@ const ignored = '.diagram-tools, .mermaid-tools, .block-copy-tools, .selection-c
  */
 function isCopySubtreeExcluded(el: Element, boundary: Element): boolean {
     if (el === boundary) return false;
-    if (el.matches(ignored) || isRendererOwned(el, 'ui-control') || isRendererOwned(el, 'diff-marker')) return true;
+    if (el.matches(ignored) || isOwnedChrome(el)) return true;
     const inlineDisplay = (el as HTMLElement).style?.display?.trim().toLowerCase() || '';
     if (inlineDisplay === 'none') return true;
     if (typeof getComputedStyle === 'function' && getComputedStyle(el).display === 'none') return true;
@@ -56,7 +60,7 @@ export function soleCodeChild(pre: Element): HTMLElement | null {
             continue;
         }
         if (child instanceof HTMLElement) {
-            if (child.matches(ignored)) continue;
+            if (child.matches(ignored) || isOwnedChrome(child)) continue;
             if (child.tagName === 'CODE' && !codeEl) {
                 codeEl = child;
                 continue;
@@ -75,7 +79,7 @@ function readPreNode(node: Node, boundary: Element, inheritedVisHidden: boolean)
     if (!(node instanceof Element)) return '';
     let visHidden = inheritedVisHidden;
     if (node !== boundary) {
-        if (node.matches(ignored) || isRendererOwned(node, 'ui-control') || isRendererOwned(node, 'diff-marker')) return '';
+        if (node.matches(ignored) || isOwnedChrome(node)) return '';
         const inlineDisplay = (node as HTMLElement).style?.display?.trim().toLowerCase() || '';
         if (inlineDisplay === 'none') return '';
         const inlineVis = (node as HTMLElement).style?.visibility?.trim().toLowerCase() || '';
@@ -134,12 +138,19 @@ export function directTableRows(table: Element): HTMLTableRowElement[] {
 }
 
 export function recordPreSnapshot(pre: Element): void {
+    // W31-14: Keep immutable snapshots strictly for static code blocks without interactive
+    // `<details>` descendants so toggling a disclosure inside `<pre>` always reflects live state.
+    if (pre.querySelector('details')) {
+        snapshots.delete(pre);
+        return;
+    }
     if (!snapshots.has(pre)) {
         snapshots.set(pre, readPreText(pre));
     }
 }
 
 export function preOriginalSnapshot(pre: Element): string | undefined {
+    if (pre.querySelector('details')) return undefined;
     return snapshots.get(pre);
 }
 const blocks = new Set(['P', 'DIV', 'BLOCKQUOTE', 'PRE', 'UL', 'OL', 'TABLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
@@ -165,7 +176,9 @@ export function blockPlainText(element: Element): string {
         // so copying a diagram-containing blockquote never drops it or sends an empty string (W14-08).
         const diagram = originalDiagramSource(node);
         if (diagram !== undefined) return isCopyVisibilityHidden(node, element) ? '' : diagram.source;
-        if (node.tagName === 'PRE') return isCopyVisibilityHidden(node, element) ? readPreText(node, element) : (snapshots.get(node) ?? readPreText(node, element));
+        if (node.tagName === 'PRE') return (isCopyVisibilityHidden(node, element) || node.querySelector('details'))
+            ? readPreText(node, element)
+            : (snapshots.get(node) ?? readPreText(node, element));
         if (node.tagName === 'IMG') return isCopyVisibilityHidden(node, element) ? '' : (node.getAttribute('alt') || '');
         if (node.tagName === 'INPUT' && (node as HTMLInputElement).type === 'checkbox') {
             if (isCopyVisibilityHidden(node, element)) return '';

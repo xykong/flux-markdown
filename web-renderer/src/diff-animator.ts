@@ -242,6 +242,15 @@ export class DiffAnimator {
     let staggerIdx = 0;
     const linePrefix = relativeLines ? '+' : '';
     const charDiffBudget = { remaining: MAX_AGGREGATE_CHAR_DIFF_WORK };
+    // W31-15: Bound stagger delays to 300ms and use a static tint for large batches (> 40 rows)
+    // so big appends never schedule delayed animations minutes after the update.
+    const MAX_DIFF_STAGGER_MS = 300;
+    const LARGE_DIFF_STATIC_THRESHOLD = 40;
+    let enteringRowCount = 0;
+    for (const diff of diffs) {
+      if (diff.type === 'added' || diff.type === 'modified') enteringRowCount++;
+    }
+    const useStaticTint = enteringRowCount > LARGE_DIFF_STATIC_THRESHOLD;
 
     for (const diff of diffs) {
       const rawLineNum = diff.newLineNumber ?? diff.oldLineNumber;
@@ -254,12 +263,14 @@ export class DiffAnimator {
 
       switch (diff.type) {
         case 'added':
-          gutterClass += ' diff-added diff-entering';
-          contentClass += ' diff-entering';
+          gutterClass += useStaticTint ? ' diff-added diff-static-tint' : ' diff-added diff-entering';
+          contentClass += useStaticTint ? ' diff-static-tint' : ' diff-entering';
           badge = `<span class="diff-gutter-badge">+</span>`;
           lineContent = escapeHtml(diff.newContent);
-          staggerStyle = `style="animation-delay:${staggerIdx * 25}ms"`;
-          staggerIdx++;
+          if (!useStaticTint) {
+            staggerStyle = `style="animation-delay:${Math.min(staggerIdx * 25, MAX_DIFF_STAGGER_MS)}ms"`;
+            staggerIdx++;
+          }
           break;
 
         case 'removed':
@@ -270,12 +281,14 @@ export class DiffAnimator {
           break;
 
         case 'modified':
-          gutterClass += ' diff-modified diff-entering';
-          contentClass += ' diff-modified diff-entering';
+          gutterClass += useStaticTint ? ' diff-modified diff-static-tint' : ' diff-modified diff-entering';
+          contentClass += useStaticTint ? ' diff-modified diff-static-tint' : ' diff-modified diff-entering';
           badge = `<span class="diff-gutter-badge">~</span>`;
           lineContent = renderCharDiffHtml(diff.oldContent, diff.newContent, charDiffBudget);
-          staggerStyle = `style="animation-delay:${staggerIdx * 25}ms"`;
-          staggerIdx++;
+          if (!useStaticTint) {
+            staggerStyle = `style="animation-delay:${Math.min(staggerIdx * 25, MAX_DIFF_STAGGER_MS)}ms"`;
+            staggerIdx++;
+          }
           break;
 
         case 'equal':
@@ -327,6 +340,9 @@ export class DiffAnimator {
       }
     }
 
+    container.querySelectorAll<HTMLElement>('.source-diff-gutter').forEach(el => {
+      markRendererOwned(el, 'ui-control');
+    });
     container.querySelectorAll<HTMLElement>('.diff-char-removed, .diff-gutter-badge').forEach(el => {
       markRendererOwned(el, 'diff-marker');
     });
@@ -334,12 +350,17 @@ export class DiffAnimator {
       markRendererOwned(el, 'diff-char-added');
       recordDiffStyledElement(el, ['diff-char-added']);
     });
-    container.querySelectorAll<HTMLElement>('.source-diff-line-num.diff-added, .source-diff-line-num.diff-modified, .source-diff-line-num.diff-entering').forEach(el => {
-      recordDiffStyledElement(el, DIFF_TRACKED_CLASSES.filter(c => el.classList.contains(c)));
+    container.querySelectorAll<HTMLElement>('.source-diff-line-num.diff-added, .source-diff-line-num.diff-modified, .source-diff-line-num.diff-entering, .source-diff-line-num.diff-static-tint').forEach(el => {
+      recordDiffStyledElement(el, [...DIFF_TRACKED_CLASSES.filter(c => el.classList.contains(c)), ...(el.classList.contains('diff-static-tint') ? ['diff-static-tint'] : [])]);
     });
 
     const addBg  = getComputedStyle(document.documentElement).getPropertyValue('--diff-add-bg').trim();
     const modBg  = getComputedStyle(document.documentElement).getPropertyValue('--diff-mod-bg').trim();
+    for (const el of container.querySelectorAll<HTMLElement>('.source-diff-line.diff-static-tint')) {
+      recordDiffStyledElement(el, [...DIFF_TRACKED_CLASSES.filter(c => el.classList.contains(c)), 'diff-static-tint']);
+      const isModified = el.classList.contains('diff-modified');
+      el.style.backgroundColor = isModified ? modBg : addBg;
+    }
     for (const el of container.querySelectorAll<HTMLElement>('.source-diff-line.diff-entering')) {
       recordDiffStyledElement(el, DIFF_TRACKED_CLASSES.filter(c => el.classList.contains(c)));
       const isModified = el.classList.contains('diff-modified');
@@ -598,7 +619,10 @@ export class DiffAnimator {
       return false;
     };
 
-    let staggerIdx = 0;
+    const MAX_DIFF_STAGGER_MS = 300;
+    const LARGE_DIFF_STATIC_THRESHOLD = 40;
+    const blockKinds: Array<{ el: DiffStyledElement; kind: 'added' | 'modified' }> = [];
+    let addedBlockCount = 0;
 
     for (const block of mappedBlocks) {
       const { el, start: startLine, end: endLine } = block;
@@ -609,14 +633,27 @@ export class DiffAnimator {
           : null;
 
       if (!blockType) continue;
+      blockKinds.push({ el, kind: blockType });
+      if (blockType === 'added') addedBlockCount++;
+    }
 
+    const useStaticTint = addedBlockCount > LARGE_DIFF_STATIC_THRESHOLD;
+    let staggerIdx = 0;
+
+    for (const { el, kind: blockType } of blockKinds) {
       if (blockType === 'added') {
-        recordDiffStyledElement(el, ['render-diff-block-enter']);
-        el.classList.add('render-diff-block-enter');
-        el.style.animationDelay = `${staggerIdx * 30}ms`;
-        staggerIdx++;
-        // render-diff-block-enter fires 2 animations: diff-line-enter + diff-add-pulse
-        freezeBackgroundOnAnimationEnd(el, addBg, ['diff-line-enter', 'diff-add-pulse']);
+        if (useStaticTint) {
+          recordDiffStyledElement(el, ['diff-static-tint']);
+          el.classList.add('diff-static-tint');
+          el.style.backgroundColor = addBg;
+        } else {
+          recordDiffStyledElement(el, ['render-diff-block-enter']);
+          el.classList.add('render-diff-block-enter');
+          el.style.animationDelay = `${Math.min(staggerIdx * 30, MAX_DIFF_STAGGER_MS)}ms`;
+          staggerIdx++;
+          // render-diff-block-enter fires 2 animations: diff-line-enter + diff-add-pulse
+          freezeBackgroundOnAnimationEnd(el, addBg, ['diff-line-enter', 'diff-add-pulse']);
+        }
       } else {
         recordDiffStyledElement(el, ['render-diff-block-modified']);
         el.classList.add('render-diff-block-modified');

@@ -1,7 +1,7 @@
 import { clampRangeToRoot, selectedContent, CopyFormat } from './selection-content';
 import { cancelNativeCopy, nativeCopy, nextCopyID } from './block-copy';
 import { isAltOnly } from './keyboard-shortcuts';
-import { markRendererOwned } from './renderer-owned';
+import { isRendererOwned, markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage } from './renderer-strings';
 
 const labels: Record<string, string[]> = {
@@ -52,8 +52,13 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
         target.addEventListener(type, handler); listeners.push(() => target.removeEventListener(type, handler));
     }
     function editable(node: Node | null): boolean {
-        const element = node instanceof Element ? node : node?.parentElement;
-        return !!element?.closest('button,input,textarea,select,[contenteditable="true"],.selection-copy-tools,.block-copy-tools,.error-feedback-controls,.diagram-tools,.mermaid-tools');
+        let cur: Element | null = node instanceof Element ? node : node?.parentElement ?? null;
+        while (cur) {
+            if (cur.matches('button,input,textarea,select,[contenteditable="true"]')) return true;
+            if (isRendererOwned(cur, 'ui-control') || isRendererOwned(cur, 'blockquote-placeholder')) return true;
+            cur = cur.parentElement;
+        }
+        return false;
     }
     function capture(): Range | null {
         const selection = window.getSelection();
@@ -295,14 +300,21 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
             if (focusedInsideTools) active?.blur();
             return;
         }
-        if (tools.contains(key.target as Node) && ['ArrowLeft','ArrowRight','Home','End'].includes(key.key)) {
+        if (
+            tools.contains(key.target as Node)
+            && !key.shiftKey && !key.ctrlKey && !key.metaKey && !key.altKey
+            && ['ArrowLeft','ArrowRight','Home','End'].includes(key.key)
+        ) {
+            // W31-12: Apply roving-focus shortcuts strictly when focus is already on an actual
+            // toolbar button (never intercept inputs/textareas such as manual report fallback fields).
+            const active = document.activeElement;
             const buttons = Array.from(tools.querySelectorAll<HTMLButtonElement>('button:not([disabled])'));
-            if (buttons.length > 0) {
-                const current = buttons.indexOf(document.activeElement as HTMLButtonElement);
+            const current = active instanceof HTMLButtonElement ? buttons.indexOf(active) : -1;
+            if (current >= 0 && buttons.length > 0) {
                 const next = key.key === 'Home' ? 0 : key.key === 'End' ? buttons.length - 1 : (current + (key.key === 'ArrowLeft' ? buttons.length - 1 : 1)) % buttons.length;
                 buttons[next]?.focus();
+                key.preventDefault();
             }
-            key.preventDefault();
         }
         // Match Option+C by physical `code` when present so macOS Option-modified characters
         // (e.g. `key: 'ç', code: 'KeyC'`) still focus the copy toolbar (W26-12).

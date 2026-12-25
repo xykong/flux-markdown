@@ -22,6 +22,18 @@
     position: static; top: auto; right: auto; z-index: auto;
     justify-content: flex-start;
 }
+/* W31-11: Keep link-open failure feedback and its manual fallback in wrapping flow inside a
+ * viewport-bounded scrolling notice so it grows upward from the bottom instead of clipping offscreen. */
+.link-open-failure-notice {
+    max-height: calc(100vh - 32px);
+    overflow-y: auto;
+    box-sizing: border-box;
+}
+.link-open-failure-notice > .link-open-failure-feedback,
+.link-open-failure-notice > .error-feedback-controls {
+    position: static; top: auto; right: auto; z-index: auto;
+    justify-content: flex-start;
+}
 .error-feedback-hint {
     display: inline-block; padding: 2px 6px; border-radius: 4px;
     background: rgba(189, 36, 36, 0.08); color: #bd2424; font: 500 12px/18px system-ui;

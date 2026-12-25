@@ -193,6 +193,7 @@ let restoreSearchPrint: (() => void) | undefined;
 let restoreDiffPrint: (() => void) | undefined;
 let restoreSelectionPrint: (() => void) | undefined;
 let restoreFocusPrint: (() => void) | undefined;
+let restoreUiControlsPrint: (() => void) | undefined;
 let isPrintingActive = false;
 let pendingClearDiffDuringPrint = false;
 let publishedSurfaceId = 0;
@@ -254,6 +255,7 @@ function discardStalePrintRestores(): void {
     restoreSourcePrint = undefined;
     restoreSearchPrint = undefined;
     restoreDiffPrint = undefined;
+    restoreUiControlsPrint = undefined;
     restoreSelectionPrint = undefined;
     restoreFocusPrint = undefined;
     isPrintingActive = false;
@@ -381,6 +383,34 @@ window.addEventListener('beforeprint', () => {
         };
     }
 
+    // W31-08: Temporarily detach ONLY renderer-owned UI controls and collapsed-blockquote
+    // placeholders during print so authored elements sharing class names like `.mermaid-tools`
+    // remain visible in print/PDF while genuine renderer chrome stays hidden.
+    const detachedUiControls: Array<{ control: Element; placeholder: Comment }> = [];
+    const detachOwnedUiCandidate = (el: Element) => {
+        if (!el.isConnected || !el.parentNode) return;
+        if (!isRendererOwned(el, 'ui-control') && !isRendererOwned(el, 'blockquote-placeholder')) return;
+        const placeholder = document.createComment('flux-print-ui-control');
+        el.before(placeholder);
+        el.remove();
+        detachedUiControls.push({ control: el, placeholder });
+    };
+    root.querySelectorAll('*').forEach(detachOwnedUiCandidate);
+    if (linkFailureNoticeEl && !root.contains(linkFailureNoticeEl)) {
+        detachOwnedUiCandidate(linkFailureNoticeEl);
+    }
+    if (detachedUiControls.length > 0) {
+        restoreUiControlsPrint = () => {
+            if (!isSamePrintDoc()) return;
+            for (let i = detachedUiControls.length - 1; i >= 0; i--) {
+                const { control, placeholder } = detachedUiControls[i];
+                if (placeholder.isConnected) {
+                    placeholder.replaceWith(control);
+                }
+            }
+        };
+    }
+
     // Temporarily strip renderer-owned search highlights during print and re-apply on afterprint
     // without resetting the active match index or scrolling away. Also record the index in
     // `pendingPreservedSearch` so a same-file reload during printing keeps the active match (W28-13).
@@ -487,6 +517,7 @@ window.addEventListener('afterprint', () => {
         restoreMathPrint?.(); restoreMathPrint = undefined;
         restoreFrontMatterPrint?.(); restoreFrontMatterPrint = undefined;
         restoreSourcePrint?.(); restoreSourcePrint = undefined;
+        restoreUiControlsPrint?.(); restoreUiControlsPrint = undefined;
         restoreDiffPrint?.(); restoreDiffPrint = undefined;
         isPrintingActive = false;
         pendingClearDiffDuringPrint = false;
@@ -561,13 +592,55 @@ function isSingleRootHtmlBlock(html: string): boolean {
     const escapedTag = tagName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const closeTagRe = new RegExp(`</${escapedTag}\\s*>\\s*$`, 'i');
     if (!closeTagRe.test(trimmed)) return false;
-    const tagScanRe = new RegExp(`<(\\/?)${escapedTag}(?=[\\s/>])[^>]*>`, 'gi');
+    // W31-07: Use a quote- and comment-aware HTML tag scanner so `>` or `/>` inside attribute
+    // values (e.g. `<div title="use /> here">Notes</div>`) never prematurely ends tag scanning.
     let depth = 0;
-    let m: RegExpExecArray | null;
-    while ((m = tagScanRe.exec(trimmed)) !== null) {
-        if (m[1]) depth--;
-        else if (!/\/\s*>$/.test(m[0])) depth++;
+    const len = trimmed.length;
+    const lowerTag = tagName.toLowerCase();
+    for (let i = 0; i < len;) {
+        if (trimmed[i] !== '<') {
+            i++;
+            continue;
+        }
+        if (trimmed.startsWith('<!--', i)) {
+            const endComment = trimmed.indexOf('-->', i + 4);
+            i = endComment >= 0 ? endComment + 3 : len;
+            continue;
+        }
+        let j = i + 1;
+        const isClosing = j < len && trimmed[j] === '/';
+        if (isClosing) j++;
+        const nameStart = j;
+        while (j < len && /[A-Za-z0-9-]/.test(trimmed[j])) j++;
+        const scannedName = trimmed.slice(nameStart, j).toLowerCase();
+        if (scannedName !== lowerTag || (j < len && !/[\s/>]/.test(trimmed[j]))) {
+            i++;
+            continue;
+        }
+        let quote: '"' | "'" | null = null;
+        let k = j;
+        while (k < len) {
+            const ch = trimmed[k];
+            if (quote) {
+                if (ch === quote) quote = null;
+            } else if (ch === '"' || ch === "'") {
+                quote = ch;
+            } else if (ch === '>') {
+                break;
+            }
+            k++;
+        }
+        if (k >= len) return false;
+        if (isClosing) {
+            depth--;
+        } else {
+            let tail = k - 1;
+            while (tail >= j && /\s/.test(trimmed[tail])) tail--;
+            const selfClosing = tail >= j && trimmed[tail] === '/';
+            if (!selfClosing) depth++;
+        }
         if (depth < 0) return false;
+        i = k + 1;
     }
     return depth === 0;
 }
@@ -1500,8 +1573,14 @@ let lastSearchedDocumentIdentity: string | undefined;
 
 function capturePublishedSurfaceBeforePreCommit(): PublishedSurfaceState {
     // Carry the last fully published surface through chains of superseding pre-commit deferred
-    // renders so cancelling C after B restores A instead of B's transient pending state (W25-04).
-    if (activePendingDeferredRender && !activePendingDeferredRender.committed) {
+    // renders that already superseded the live generation (W25-04), while taking a fresh snapshot
+    // when the predecessor left the live generation running (`supersededLiveRender === false`)
+    // because that live generation may have settled in the meantime (W31-01).
+    if (
+        activePendingDeferredRender
+        && !activePendingDeferredRender.committed
+        && activePendingDeferredRender.supersededLiveRender !== false
+    ) {
         return activePendingDeferredRender.previousSurface;
     }
     return {
@@ -1699,12 +1778,29 @@ async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRen
     const generation = renderGeneration;
     const expectedThemeRev = themeRevision;
     const signal = activeExportAbort.signal;
+    const capturedRender = currentRender;
+    // W31-02: If we captured an unpromoted deferred replacement's promise, race against its own
+    // cancellation signal too so cancelling B rejects this stale waiter immediately without aborting A.
+    const capturedDeferred = (
+        activePendingDeferredRender
+        && !activePendingDeferredRender.committed
+        && activePendingDeferredRender.supersededLiveRender === false
+        && activePendingDeferredRender.renderPromise === capturedRender
+    ) ? activePendingDeferredRender : null;
+    const deferredSignal = capturedDeferred?.abortWait.signal;
     const started = Date.now();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let onAbort: (() => void) | undefined;
+    let onDeferredAbort: (() => void) | undefined;
     let expectedFocusRev: number | null = null;
     const checkCurrent = () => {
-        if (signal.aborted || generation !== renderGeneration || expectedThemeRev !== themeRevision || renderStatus === 'invalidated') {
+        if (
+            signal.aborted
+            || (capturedDeferred && !capturedDeferred.committed && (capturedDeferred.cancelled || deferredSignal?.aborted))
+            || generation !== renderGeneration
+            || expectedThemeRev !== themeRevision
+            || renderStatus === 'invalidated'
+        ) {
             throw new Error('Document changed during export');
         }
         if (expectedFocusRev !== null && (isDiagramFocusOpen() || diagramFocusRevision() !== expectedFocusRev)) {
@@ -1717,15 +1813,23 @@ async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRen
         checkCurrent();
         const themeWork = currentThemeRefreshGen === generation ? currentThemeRefresh : Promise.resolve();
         const abortPromise = new Promise<never>((_, reject) => {
-            if (signal.aborted) {
+            if (signal.aborted || (capturedDeferred && !capturedDeferred.committed && (capturedDeferred.cancelled || deferredSignal?.aborted))) {
                 reject(new Error('Document changed during export'));
                 return;
             }
             onAbort = () => reject(new Error('Document changed during export'));
             signal.addEventListener('abort', onAbort, { once: true });
+            if (deferredSignal) {
+                onDeferredAbort = () => {
+                    if (!capturedDeferred?.committed) {
+                        reject(new Error('Document changed during export'));
+                    }
+                };
+                deferredSignal.addEventListener('abort', onDeferredAbort, { once: true });
+            }
         });
         await Promise.race([
-            Promise.all([currentRender, themeWork]),
+            Promise.all([capturedRender, themeWork]),
             abortPromise,
             new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new ExportTimeoutError('Export rendering timed out')), timeoutMs); }),
         ]);
@@ -1770,6 +1874,7 @@ async function waitForExportReadyInternal(timeoutMs = 15000, requireCompletedRen
     } finally {
         if (timer !== undefined) clearTimeout(timer);
         if (onAbort) signal.removeEventListener('abort', onAbort);
+        if (onDeferredAbort && deferredSignal) deferredSignal.removeEventListener('abort', onDeferredAbort);
     }
 }
 window.waitForExportReady = (timeoutMs = 15000) => waitForExportReadyInternal(timeoutMs, false);
@@ -1778,30 +1883,57 @@ window.waitForRenderComplete = async () => {
     const generation = renderGeneration;
     const signal = activeRenderAbort.signal;
     const capturedRender = currentRender;
+    // W31-02: Also race against an unpromoted replacement's cancellation signal so cancelling B
+    // rejects waiters that captured B immediately without aborting still-running live render A.
+    const capturedDeferred = (
+        activePendingDeferredRender
+        && !activePendingDeferredRender.committed
+        && activePendingDeferredRender.supersededLiveRender === false
+        && activePendingDeferredRender.renderPromise === capturedRender
+    ) ? activePendingDeferredRender : null;
+    const deferredSignal = capturedDeferred?.abortWait.signal;
     // Reject immediately if this generation is already invalidated, and race the captured render
     // against its render-generation abort signal so a hung obsolete engine promise can never strand
     // a completion waiter indefinitely (W20-02). Theme-only updates abort `activeThemeAbort` only.
-    if (renderStatus === 'invalidated' || signal.aborted) {
+    if (
+        renderStatus === 'invalidated'
+        || signal.aborted
+        || (capturedDeferred && !capturedDeferred.committed && (capturedDeferred.cancelled || deferredSignal?.aborted))
+    ) {
         throw new Error('Document changed during export');
     }
     let onAbort: (() => void) | undefined;
+    let onDeferredAbort: (() => void) | undefined;
     try {
         await Promise.race([
             capturedRender,
             new Promise<never>((_, reject) => {
-                if (signal.aborted) {
+                if (signal.aborted || (capturedDeferred && !capturedDeferred.committed && (capturedDeferred.cancelled || deferredSignal?.aborted))) {
                     reject(new Error('Document changed during export'));
                     return;
                 }
                 onAbort = () => reject(new Error('Document changed during export'));
                 signal.addEventListener('abort', onAbort, { once: true });
+                if (deferredSignal) {
+                    onDeferredAbort = () => {
+                        if (!capturedDeferred?.committed) {
+                            reject(new Error('Document changed during export'));
+                        }
+                    };
+                    deferredSignal.addEventListener('abort', onDeferredAbort, { once: true });
+                }
             }),
         ]);
     } finally {
         if (onAbort) signal.removeEventListener('abort', onAbort);
+        if (onDeferredAbort && deferredSignal) deferredSignal.removeEventListener('abort', onDeferredAbort);
     }
     const currentRenderStatus = (): RenderLifecycleStatus => renderStatus;
-    if (generation !== renderGeneration || currentRenderStatus() === 'invalidated') {
+    if (
+        generation !== renderGeneration
+        || currentRenderStatus() === 'invalidated'
+        || (capturedDeferred && !capturedDeferred.committed && (capturedDeferred.cancelled || deferredSignal?.aborted))
+    ) {
         throw new Error('Document changed during export');
     }
     if (currentRenderStatus() === 'failed') {
@@ -1985,7 +2117,7 @@ function showLinkOpenFailureNotice(href: string): void {
     notice.id = 'flux-link-open-failure-notice';
     notice.className = 'link-open-failure-notice';
     notice.setAttribute('role', 'alert');
-    notice.style.cssText = 'position:fixed;left:16px;right:16px;bottom:16px;z-index:2147483000;display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:10px 12px;border-radius:8px;border:1px solid var(--borderColor-default,#d1d9e0);background:var(--bgColor-default,#ffffff);color:var(--fgColor-default,#1f2328);box-shadow:0 6px 24px rgba(0,0,0,0.18);font-size:13px;';
+    notice.style.cssText = 'position:fixed;left:16px;right:16px;bottom:16px;z-index:2147483000;display:flex;flex-wrap:wrap;align-items:center;gap:8px;max-height:calc(100vh - 32px);overflow-y:auto;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid var(--borderColor-default,#d1d9e0);background:var(--bgColor-default,#ffffff);color:var(--fgColor-default,#1f2328);box-shadow:0 6px 24px rgba(0,0,0,0.18);font-size:13px;';
     markRendererOwned(notice, 'ui-control');
 
     const msg = document.createElement('span');
@@ -1994,6 +2126,7 @@ function showLinkOpenFailureNotice(href: string): void {
     notice.appendChild(msg);
 
     const status = document.createElement('span');
+    status.id = 'flux-link-open-failure-status';
     status.className = 'link-open-failure-status';
     status.setAttribute('role', 'status');
     status.setAttribute('aria-live', 'polite');
@@ -2018,16 +2151,22 @@ function showLinkOpenFailureNotice(href: string): void {
             status.textContent = labels.linkCopied;
             return;
         }
-        // Selectable fallback input when clipboard API is unavailable or denied.
+        // Selectable fallback input when clipboard API is unavailable or denied (W31-16).
+        const curLabels = rendererLabels();
         let fallback = notice.querySelector<HTMLInputElement>('.link-open-failure-fallback-url');
         if (!fallback) {
             fallback = document.createElement('input');
             fallback.type = 'text';
             fallback.readOnly = true;
             fallback.className = 'link-open-failure-fallback-url';
+            fallback.setAttribute('aria-label', curLabels.linkManualCopyLabel);
+            fallback.setAttribute('aria-describedby', status.id);
             fallback.style.cssText = 'flex:1 1 200px;min-width:140px;font-family:monospace;font-size:12px;padding:2px 6px;';
             notice.insertBefore(fallback, status);
+        } else {
+            fallback.setAttribute('aria-label', curLabels.linkManualCopyLabel);
         }
+        status.textContent = curLabels.linkManualCopyInstruction;
         fallback.value = href;
         fallback.focus();
         fallback.select();
@@ -2821,10 +2960,12 @@ function initializeShell(
     } else if (!document.documentElement.hasAttribute('data-file-backed')) {
         document.documentElement.setAttribute('data-file-backed', 'true');
     }
-    // Compact Finder panes force #search-container hidden in CSS; clear any prior Find session on entry (W21-18).
+    // Compact Finder panes force #search-container and toolbar chrome hidden in CSS; clear any
+    // prior Find or Help session on entry (W21-18, W31-17).
     if (currentContext === 'finder') {
         searchUI?.hide({ restoreFocus: false });
         searchEngine?.clear();
+        helpOverlay?.hide();
     }
 
     if (options.contentsSide !== undefined && (revs?.startContentsSideRev === undefined || contentsSideRevision === revs.startContentsSideRev)) {
@@ -2951,6 +3092,7 @@ async function renderMarkdownImpl(
             try {
                 restoreMathPrint?.();
                 restoreFrontMatterPrint?.();
+                restoreUiControlsPrint?.();
                 restoreDiffPrint?.();
             } finally {
                 isMutatingForPrint = false;
@@ -3320,6 +3462,9 @@ async function renderMarkdownImpl(
         let previous = following
             ? reusableSnapshot(text, key, prefix, imageSig, options.renderVersion, activeTheme, outputDiv)
             : undefined;
+        // W31-03: Preserve the retained prefix's actual rendered theme at reuse-decision time so a
+        // theme switch arriving during async MathJax still refreshes retained prefix diagrams.
+        const retainedPrefixTheme = previous?.renderedTheme;
         let tailSource = '';
         let environment = parseEnvironment(sourceLineOffset);
         let tokens: ReturnType<typeof parser.parse> = [];
@@ -3622,8 +3767,10 @@ async function renderMarkdownImpl(
                         dup.classList.add('math-error');
                         markRendererOwned(dup, 'error-node');
                         dup.setAttribute('data-math-failure', 'output');
-                        dup.setAttribute('data-math-first', String(source.firstLine));
-                        dup.setAttribute('data-math-last', String(source.lastLine));
+                        if (!unknownLineOffset && source.firstLine > 0 && source.lastLine >= source.firstLine) {
+                            dup.setAttribute('data-math-first', String(source.firstLine));
+                            dup.setAttribute('data-math-last', String(source.lastLine));
+                        }
                     }
                     continue;
                 }
@@ -3653,7 +3800,7 @@ async function renderMarkdownImpl(
                             markRendererOwned(target, 'error-node');
                             target.setAttribute('data-math-failure', failure.code);
                             const failedSource = sourceById.get(item.id);
-                            if (failedSource) {
+                            if (failedSource && !unknownLineOffset && failedSource.firstLine > 0 && failedSource.lastLine >= failedSource.firstLine) {
                                 target.setAttribute('data-math-first', String(failedSource.firstLine));
                                 target.setAttribute('data-math-last', String(failedSource.lastLine));
                             }
@@ -3685,7 +3832,7 @@ async function renderMarkdownImpl(
                             target.classList.add('math-error');
                             markRendererOwned(target, 'error-node');
                             target.setAttribute('data-math-failure', 'unresolved-reference');
-                            if (failedSource) {
+                            if (failedSource && !unknownLineOffset && failedSource.firstLine > 0 && failedSource.lastLine >= failedSource.firstLine) {
                                 target.setAttribute('data-math-first', String(failedSource.firstLine));
                                 target.setAttribute('data-math-last', String(failedSource.lastLine));
                             }
@@ -3694,10 +3841,16 @@ async function renderMarkdownImpl(
                 } catch {
                     if (!isCurrent()) return;
                     logToSwift('Math module/render failed');
-                    for (const target of placeholders.values()) {
+                    // W31-10: Preserve each formula's exact validated source line range on module import failure.
+                    for (const [sourceId, target] of placeholders.entries()) {
                         if (target) {
                             target.classList.add('math-error', 'module-load-error');
                             markRendererOwned(target, 'error-node');
+                            const failedSource = sourceById.get(sourceId);
+                            if (failedSource && !unknownLineOffset && failedSource.firstLine > 0 && failedSource.lastLine >= failedSource.firstLine) {
+                                target.setAttribute('data-math-first', String(failedSource.firstLine));
+                                target.setAttribute('data-math-last', String(failedSource.lastLine));
+                            }
                         }
                     }
                 }
@@ -3992,7 +4145,9 @@ async function renderMarkdownImpl(
                     ),
                 imageSignature: imageSig,
                 renderVersion: options.renderVersion,
-                renderedTheme: activeTheme,
+                renderedTheme: (previous && retainedPrefixTheme !== undefined && retainedPrefixTheme !== activeTheme)
+                    ? retainedPrefixTheme
+                    : activeTheme,
             };
         }
         renderedDocumentIdentity = documentIdentity;
@@ -4229,9 +4384,13 @@ async function renderMarkdownImpl(
             diffAnimator.annotateRenderDOM(outputDiv, pendingDiffs);
         }
 
-        // Reconcile mounted diagrams if `updateTheme()` arrived while async MathJax/Mermaid/Vega were still rendering.
+        // Reconcile mounted diagrams if `updateTheme()` arrived while async MathJax/Mermaid/Vega
+        // were still rendering OR after a Follow prefix reuse decision (W31-03).
+        let prefixThemeMismatch = !!previous
+            && retainedPrefixTheme !== undefined
+            && retainedPrefixTheme !== activeTheme;
         let themeReconcileFailed = false;
-        while (isCurrent() && renderedDiagramThemeRev !== themeRevision) {
+        while (isCurrent() && (renderedDiagramThemeRev !== themeRevision || prefixThemeMismatch)) {
             const targetTheme = activeTheme;
             const reconcileThemeRev = themeRevision;
             abortActiveWork(false);
@@ -4247,10 +4406,12 @@ async function renderMarkdownImpl(
             if (!isCurrent()) return;
             if (outcome === 'committed' && reconcileThemeRev === themeRevision) {
                 renderedDiagramThemeRev = reconcileThemeRev;
+                prefixThemeMismatch = false;
                 if (pendingFollowSnapshot) pendingFollowSnapshot.renderedTheme = targetTheme;
             } else if (outcome === 'failed') {
                 // Exit deterministic failure cleanly without looping; error node blocks export (W5-03).
                 renderedDiagramThemeRev = reconcileThemeRev;
+                prefixThemeMismatch = false;
                 themeReconcileFailed = true;
                 break;
             }
@@ -4776,10 +4937,19 @@ function isMathReferenceAnchor(anchorEl: Element): boolean {
     return anchorEl.classList.contains('math-reference-link') || !!anchorEl.closest('.math-reference-links');
 }
 
+function hasOwnedUiControlAncestor(node: Node | null): boolean {
+    let cur: Element | null = node instanceof Element ? node : node?.parentElement ?? null;
+    while (cur) {
+        if (isRendererOwned(cur, 'ui-control') || isRendererOwned(cur, 'blockquote-placeholder')) return true;
+        cur = cur.parentElement;
+    }
+    return false;
+}
+
 function handleAnchorClick(e: Event): void {
     const target = e.target as HTMLElement | null;
-    // Never intercept renderer-owned feedback, copy, or diagram controls inside or adjacent to links.
-    if (target?.closest('.error-feedback-controls, .block-copy-tools, .selection-copy-tools, .diagram-tools, .mermaid-tools')) return;
+    // Never intercept renderer-owned feedback, copy, or diagram controls inside or adjacent to links (W31-08).
+    if (hasOwnedUiControlAncestor(target)) return;
     const anchorEl = target?.closest('a');
     if (!anchorEl || anchorEl.closest('#toc-container .toc-nav')) return;
     const href = readAnchorHref(anchorEl);
@@ -5042,24 +5212,30 @@ window.toggleSearch = function () {
 };
 
 window.showHelp = function (): boolean {
+    if (currentContext === 'finder' || document.documentElement.getAttribute('data-context') === 'finder') {
+        helpOverlay?.hide();
+        return false;
+    }
     if (!helpOverlay) {
         try { helpOverlay = new HelpOverlay(); } catch { return false; }
     }
     try {
-        helpOverlay.show();
-        return true;
+        return helpOverlay.show();
     } catch {
         return false;
     }
 };
 window.hideHelp = function () { if (helpOverlay) helpOverlay.hide(); };
 window.toggleHelp = function (): boolean {
+    if (currentContext === 'finder' || document.documentElement.getAttribute('data-context') === 'finder') {
+        helpOverlay?.hide();
+        return false;
+    }
     if (!helpOverlay) {
         try { helpOverlay = new HelpOverlay(); } catch { return false; }
     }
     try {
-        helpOverlay.toggle();
-        return true;
+        return helpOverlay.toggle();
     } catch {
         return false;
     }

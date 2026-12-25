@@ -28,7 +28,6 @@
 .mermaid:hover > .diagram-tools, .svg-image-diagram:hover > .diagram-tools, .diagram-tools:focus-within { opacity: 1; pointer-events: auto; }
 @media (hover: none) { .diagram-tools { opacity: 1; pointer-events: auto; } }
 @media print {
-    .diagram-tools { display: none !important; }
     .mermaid-viewport { overflow: visible; }
     .mermaid-viewport > svg { max-width: 100% !important; }
 }

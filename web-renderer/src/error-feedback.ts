@@ -824,6 +824,13 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 hintText = element.getAttribute('data-math-limit-kind') === 'document'
                     ? lbl.mathDocumentLimit
                     : lbl.mathExpressionLimit;
+            } else if (entry.reason === 'moduleUnavailable' || element.classList.contains('module-load-error')) {
+                // W31-09: Explain math module-load failures with a localized title + retry guidance.
+                moduleNoticeTitle = lbl.mathModuleUnavailable;
+                hintText = lbl.mathModuleUnavailableGuidance;
+            } else if (entry.reason === 'mathReference' || element.getAttribute('data-math-failure') === 'unresolved-reference') {
+                // W31-09: Explain unresolved equation/label references alongside the preserved TeX source.
+                hintText = lbl.mathUnresolvedReference;
             }
         } else if (entry.reason === 'moduleUnavailable') {
             // W30-14: Explain module-load failures (Mermaid init, Vega/Vega-Lite, GraphViz) with a

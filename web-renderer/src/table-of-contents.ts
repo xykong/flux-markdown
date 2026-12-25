@@ -323,6 +323,11 @@ export class TableOfContents {
         const nav = this.container.querySelector<HTMLElement>('.toc-nav');
         nav?.classList.toggle('visible', visible);
         if (nav) nav.hidden = !visible;
+        if (wide || !visible) {
+            this.container.style.zIndex = '';
+            const searchContainer = shellElementById('search-container');
+            if (searchContainer) searchContainer.style.zIndex = '';
+        }
         this.button.setAttribute('aria-expanded', String(visible));
         updateReadingControlsLayout();
         if (resizing || oldDocked !== docked) restoreReadingAnchor(readingAnchor);
@@ -340,6 +345,11 @@ export class TableOfContents {
                 const nextOrder = (Number(document.documentElement.dataset.overlayOpenSeq) || 0) + 1;
                 document.documentElement.dataset.overlayOpenSeq = String(nextOrder);
                 this.overlayOpenOrder = nextOrder;
+                // W31-13: Align visual stacking with overlay open/Escape order so Contents opened
+                // after Find stacks above Find and keeps its close button clickable.
+                this.container.style.zIndex = '1003';
+                const searchContainer = shellElementById('search-container');
+                if (searchContainer) searchContainer.style.zIndex = '1002';
             }
             this.overlayVisible = visible;
         }

@@ -35,25 +35,32 @@ export interface SearchMatch {
 }
 
 const SKIP_ANCESTOR_SELECTOR = [
-    '.diagram-tools',
-    '.mermaid-tools',
-    '.block-copy-tools',
-    '.selection-copy-tools',
-    '.diagram-action-error',
-    '.flux-math-source',
     'mjx-assistive-mml',
-    '.error-feedback-controls',
-    '.source-diff-gutter',
-    '.blockquote-placeholder',
     '[hidden]',
 ].join(', ');
 
-function hasSkippedDiffMarkerAncestor(element: Element, root: HTMLElement): boolean {
+function hasSkippedRendererOrDiffAncestor(element: Element, root: HTMLElement): boolean {
     const isSourceMode = root.classList.contains('source-mode');
     let cur: Element | null = element;
     while (cur && cur !== root) {
-        if (isRendererOwned(cur, 'diff-marker') || isRendererOwned(cur, 'ui-control')) return true;
-        if (isSourceMode && (cur.classList.contains('diff-char-removed') || cur.matches('.source-diff-line.diff-exiting'))) {
+        // W31-08: Exclude ONLY renderer-owned UI chrome / diff markers / blockquote placeholders /
+        // math source hosts so authored elements sharing class names like `.mermaid-tools` stay searchable.
+        if (
+            isRendererOwned(cur, 'diff-marker')
+            || isRendererOwned(cur, 'ui-control')
+            || isRendererOwned(cur, 'blockquote-placeholder')
+            || (cur.classList.contains('flux-math-source') && originalMathSource(cur) !== undefined)
+        ) {
+            return true;
+        }
+        if (
+            isSourceMode
+            && (
+                cur.classList.contains('source-diff-gutter')
+                || cur.classList.contains('diff-char-removed')
+                || cur.matches('.source-diff-line.diff-exiting')
+            )
+        ) {
             return true;
         }
         cur = cur.parentElement;
@@ -590,7 +597,7 @@ export class SearchEngine {
             {
                 acceptNode: (node) => {
                     const parent = node.parentElement;
-                    if (!parent || parent.closest(SKIP_ANCESTOR_SELECTOR) || hasSkippedDiffMarkerAncestor(parent, root)) return NodeFilter.FILTER_REJECT;
+                    if (!parent || parent.closest(SKIP_ANCESTOR_SELECTOR) || hasSkippedRendererOrDiffAncestor(parent, root)) return NodeFilter.FILTER_REJECT;
 
                     const tagName = parent.tagName.toLowerCase();
                     if (['script', 'style', 'noscript', 'defs', 'title', 'desc'].includes(tagName)) {
@@ -1044,23 +1051,14 @@ export class SearchEngine {
     }
 }
 
-const RENDERER_OR_OPAQUE_BREAK_SELECTOR = [
-    '.diagram-tools',
-    '.mermaid-tools',
-    '.block-copy-tools',
-    '.selection-copy-tools',
-    '.diagram-action-error',
-    '.flux-math-source',
-    'mjx-assistive-mml',
-    '.error-feedback-controls',
-    '.source-diff-gutter',
-    '.blockquote-placeholder',
-].join(', ');
+const RENDERER_OR_OPAQUE_BREAK_SELECTOR = 'mjx-assistive-mml';
 
 function isNonRenderedSubtree(el: Element): boolean {
     if (
         isRendererOwned(el, 'ui-control')
         || isRendererOwned(el, 'blockquote-placeholder')
+        || (el.classList.contains('flux-math-source') && originalMathSource(el) !== undefined)
+        || (el.classList.contains('source-diff-gutter') && !!el.closest('.source-mode'))
         || el.matches(RENDERER_OR_OPAQUE_BREAK_SELECTOR)
     ) {
         return false;
