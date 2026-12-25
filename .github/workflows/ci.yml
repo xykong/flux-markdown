@@ -30,7 +30,9 @@ jobs:
         run: bash scripts/check-links.sh
 
       - name: Check Mermaid diagrams in docs
-        run: npx --yes @mermaid-lint/cli@0.86.0 README.md README_ES.md README_ZH.md 'docs/**/*.md'
+        uses: jasonworden/mermaid-lint-action@v1
+        with:
+          files: 'README.md README_ES.md README_ZH.md docs/**/*.md'
 
       - name: Test workflow security and Feishu notification payloads
         run: node --test scripts/tests/feishu-notify.test.cjs scripts/tests/feishu-upstream-watch.test.cjs scripts/tests/workflow-security.test.cjs
