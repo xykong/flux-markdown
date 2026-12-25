@@ -34,6 +34,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// so cold-start `report-error` / `follow-up` URLs never hit nil callbacks (H10-02, H10-18).
     func installFeedbackPresenters() {
         ErrorFeedback.materialPresenter = { FeedbackMaterialWindow.show($0) }
+        ErrorFeedback.liveMaterialDraftProvider = { FeedbackMaterialWindow.liveDraft(for: $0) }
         ErrorFeedback.reportPrepared = { incident in
             Task { @MainActor in FeedbackFollowUpController.shared.register(incident) }
         }

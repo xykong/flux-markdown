@@ -672,44 +672,133 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private var imageAnalysisTimeoutWorkItem: DispatchWorkItem?
     private var imageAnalysisOutcomeSettlement: ((QuickLookReloadOutcome) -> Void)?
     private var activeImageAnalysisCancelToken: ReadCancellationToken?
+    private var activeImageAnalysisWaiterID: UUID?
     // Q31-04: Bound physical off-main image analysis workers globally and per document path so
-    // repeated timeouts against a stalled volume cannot accumulate unbounded blocked workers.
+    // repeated timeouts against a stalled volume cannot accumulate unbounded blocked workers,
+    // while allowing healthy overlapping reloads (or retries right after an unblocked scan exits)
+    // to acquire capacity cleanly without spurious ETIMEDOUT notices.
     private final class PhysicalImageAnalysisLimiter: @unchecked Sendable {
         static let shared = PhysicalImageAnalysisLimiter()
+
+        private struct ActiveSlot {
+            let token: UUID
+            let pathKey: String
+            var timedOut: Bool = false
+        }
+
+        private struct Waiter {
+            let id: UUID
+            let pathKey: String
+            let onAcquired: @Sendable (UUID) -> Void
+        }
+
+        enum AcquireResult {
+            case acquired(UUID)
+            case waiting(waiterID: UUID, hasTimedOutBlocker: Bool)
+        }
+
         private let lock = NSLock()
-        private var activeGlobal = 0
+        private var activeSlots: [UUID: ActiveSlot] = [:]
         private var activeByPath: [String: Int] = [:]
+        private var waiters: [Waiter] = []
         var maxGlobalOverrideForTesting: Int?
         var maxPerPathOverrideForTesting: Int?
 
-        func tryAcquire(pathKey: String) -> Bool {
+        func acquireOrWait(
+            pathKey: String,
+            onAcquired: @escaping @Sendable (UUID) -> Void
+        ) -> AcquireResult {
             lock.lock()
             defer { lock.unlock() }
             let maxGlobal = max(1, maxGlobalOverrideForTesting ?? 4)
             let maxPerPath = max(1, maxPerPathOverrideForTesting ?? 1)
             let curPath = activeByPath[pathKey, default: 0]
-            guard activeGlobal < maxGlobal, curPath < maxPerPath else { return false }
-            activeGlobal += 1
-            activeByPath[pathKey] = curPath + 1
-            return true
+            if activeSlots.count < maxGlobal && curPath < maxPerPath {
+                let token = UUID()
+                activeSlots[token] = ActiveSlot(token: token, pathKey: pathKey, timedOut: false)
+                activeByPath[pathKey] = curPath + 1
+                return .acquired(token)
+            }
+            let hasTimedOutBlocker: Bool
+            if curPath >= maxPerPath {
+                hasTimedOutBlocker = activeSlots.values.contains { $0.pathKey == pathKey && $0.timedOut }
+            } else {
+                hasTimedOutBlocker = activeSlots.values.contains { $0.timedOut }
+            }
+            let waiterID = UUID()
+            waiters.append(Waiter(id: waiterID, pathKey: pathKey, onAcquired: onAcquired))
+            return .waiting(waiterID: waiterID, hasTimedOutBlocker: hasTimedOutBlocker)
         }
 
-        func release(pathKey: String) {
+        func markTimedOut(_ token: UUID) {
             lock.lock()
-            defer { lock.unlock() }
-            activeGlobal = max(0, activeGlobal - 1)
-            let rem = activeByPath[pathKey, default: 0] - 1
-            if rem <= 0 {
-                activeByPath.removeValue(forKey: pathKey)
-            } else {
-                activeByPath[pathKey] = rem
+            if var slot = activeSlots[token] {
+                slot.timedOut = true
+                activeSlots[token] = slot
+            }
+            lock.unlock()
+        }
+
+        func cancelWaiter(_ waiterID: UUID) {
+            lock.lock()
+            waiters.removeAll { $0.id == waiterID }
+            lock.unlock()
+        }
+
+        func release(_ token: UUID) {
+            var granted: [(UUID, @Sendable (UUID) -> Void)] = []
+            lock.lock()
+            if let slot = activeSlots.removeValue(forKey: token) {
+                let rem = activeByPath[slot.pathKey, default: 0] - 1
+                if rem <= 0 {
+                    activeByPath.removeValue(forKey: slot.pathKey)
+                } else {
+                    activeByPath[slot.pathKey] = rem
+                }
+                let maxGlobal = max(1, maxGlobalOverrideForTesting ?? 4)
+                let maxPerPath = max(1, maxPerPathOverrideForTesting ?? 1)
+                var idx = 0
+                while idx < waiters.count && activeSlots.count < maxGlobal {
+                    let w = waiters[idx]
+                    let curPath = activeByPath[w.pathKey, default: 0]
+                    if curPath < maxPerPath {
+                        waiters.remove(at: idx)
+                        let newToken = UUID()
+                        activeSlots[newToken] = ActiveSlot(token: newToken, pathKey: w.pathKey, timedOut: false)
+                        activeByPath[w.pathKey] = curPath + 1
+                        granted.append((newToken, w.onAcquired))
+                    } else {
+                        idx += 1
+                    }
+                }
+            }
+            lock.unlock()
+            for (newToken, callback) in granted {
+                callback(newToken)
             }
         }
 
         var activeCount: Int {
             lock.lock()
             defer { lock.unlock() }
-            return activeGlobal
+            return activeSlots.count
+        }
+    }
+
+    private final class ActiveSlotTokenBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var token: UUID?
+
+        func set(_ newToken: UUID?) {
+            lock.lock()
+            token = newToken
+            lock.unlock()
+        }
+
+        func get() -> UUID? {
+            lock.lock()
+            defer { lock.unlock() }
+            return token
         }
     }
     internal static var maxPhysicalImageAnalysesGlobalForTesting: Int? {
@@ -1071,6 +1160,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     private func cancelImageAnalysisTimeout(settlementOutcome: QuickLookReloadOutcome? = .cancelled) {
         imageAnalysisTimeoutWorkItem?.cancel()
         imageAnalysisTimeoutWorkItem = nil
+        if let waiterID = activeImageAnalysisWaiterID {
+            activeImageAnalysisWaiterID = nil
+            PhysicalImageAnalysisLimiter.shared.cancelWaiter(waiterID)
+        }
         activeImageAnalysisCancelToken?.cancel()
         activeImageAnalysisCancelToken = nil
         let settle = imageAnalysisOutcomeSettlement
@@ -5612,150 +5705,197 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         }
 
         // Q31-04: Reserve bounded global & per-path physical image-analysis capacity BEFORE
-        // spawning a detached worker; when previous blocked scans already occupy capacity,
-        // fall back immediately to text-only rendering instead of accumulating detached workers.
+        // spawning a detached worker; when previous scans already occupy capacity, enqueue a
+        // lightweight bounded slot waiter (no extra detached worker spawned) and fall back to
+        // text-only rendering on timeout.
         let needsPhysicalImageScan = capturedURL != nil && capturedURL?.pathExtension.lowercased() != "tsv"
-        var acquiredImageScanSlot = false
-        if needsPhysicalImageScan {
-            acquiredImageScanSlot = PhysicalImageAnalysisLimiter.shared.tryAcquire(pathKey: analysisPathKey)
-            if !acquiredImageScanSlot {
-                os_log("🟡 Physical image analysis capacity occupied; proceeding with text-only fallback.", log: self.logger, type: .default)
+        let activeSlotBox = ActiveSlotTokenBox()
+
+        let makeAnalysisDeadlineWork: (UUID?) -> DispatchWorkItem = { waiterID in
+            DispatchWorkItem { [weak self] in
+                guard let self,
+                      self.documentGeneration == capturedDocGen,
+                      self.webViewEpoch == capturedWebViewEpoch,
+                      self.renderVersion.isCurrent(capturedRenderVersion),
+                      self.currentURL == capturedURL else { return }
+                self.imageAnalysisTimeoutWorkItem = nil
                 self.imageAnalysisOutcomeSettlement = nil
+                if let waiterID {
+                    if self.activeImageAnalysisWaiterID == waiterID {
+                        self.activeImageAnalysisWaiterID = nil
+                    }
+                    PhysicalImageAnalysisLimiter.shared.cancelWaiter(waiterID)
+                }
+                if let runningToken = activeSlotBox.get() {
+                    PhysicalImageAnalysisLimiter.shared.markTimedOut(runningToken)
+                }
+                analysisCancelToken.cancel()
                 if self.activeImageAnalysisCancelToken === analysisCancelToken {
                     self.activeImageAnalysisCancelToken = nil
                 }
+                os_log("🟡 Image analysis timed out (%{public}.1fs); proceeding with text-only render and image notice.", log: self.logger, type: .default, analysisTimeout)
                 submitPreparedRenderOnMain(buildFallbackOptions(), nil, capturedCanonicalPath, true)
+            }
+        }
+
+        let startDetachedAnalysis: @Sendable (UUID?) -> Void = { slotToken in
+            if analysisCancelToken.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion) {
+                if let slotToken {
+                    PhysicalImageAnalysisLimiter.shared.release(slotToken)
+                }
                 return
             }
-        }
-
-        let analysisDeadlineWork = DispatchWorkItem { [weak self] in
-            guard let self,
-                  self.documentGeneration == capturedDocGen,
-                  self.webViewEpoch == capturedWebViewEpoch,
-                  self.renderVersion.isCurrent(capturedRenderVersion),
-                  self.currentURL == capturedURL else { return }
-            self.imageAnalysisTimeoutWorkItem = nil
-            self.imageAnalysisOutcomeSettlement = nil
-            analysisCancelToken.cancel()
-            if self.activeImageAnalysisCancelToken === analysisCancelToken {
-                self.activeImageAnalysisCancelToken = nil
-            }
-            os_log("🟡 Image analysis timed out (%{public}.1fs); proceeding with text-only render and image notice.", log: self.logger, type: .default, analysisTimeout)
-            submitPreparedRenderOnMain(buildFallbackOptions(), nil, capturedCanonicalPath, true)
-        }
-        self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
-        DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: analysisDeadlineWork)
-
-        let reservedSlot = acquiredImageScanSlot
-        Task.detached(priority: .userInitiated) { [weak self] in
-            defer {
-                if reservedSlot {
-                    PhysicalImageAnalysisLimiter.shared.release(pathKey: analysisPathKey)
+            Task.detached(priority: .userInitiated) { [weak self] in
+                defer {
+                    if let slotToken {
+                        PhysicalImageAnalysisLimiter.shared.release(slotToken)
+                    }
                 }
-            }
-            // Capture ONLY immutable inputs across the potentially blocking image scan so a
-            // stalled volume never retains `PreviewViewController` after timeout or dismissal (Q14-05).
-            let isObsolete: () -> Bool = {
-                return analysisCancelToken.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion)
-            }
-            
-            let resolvedCanonicalPath: String?
-            if let capturedCanonicalPath {
-                resolvedCanonicalPath = capturedCanonicalPath
-            } else if let url = capturedURL {
-                resolvedCanonicalPath = metadataLookup?(url).canonicalPath ?? ReadingJourneyStore.path(url)
-            } else {
-                resolvedCanonicalPath = nil
-            }
-            let effectiveReadingOptions: [String: Any]?
-            if let capturedReadingOptions {
-                effectiveReadingOptions = capturedReadingOptions
-            } else if !suppressTailReadingSave, let resolvedCanonicalPath {
-                effectiveReadingOptions = ReadingJourneyBridge.options(canonicalPath: resolvedCanonicalPath)
-            } else {
-                effectiveReadingOptions = nil
-            }
+                // Capture ONLY immutable inputs across the potentially blocking image scan so a
+                // stalled volume never retains `PreviewViewController` after timeout or dismissal (Q14-05).
+                let isObsolete: () -> Bool = {
+                    return analysisCancelToken.isCancelled || !renderVersionCounter.isCurrent(capturedRenderVersion)
+                }
 
-            let contextValue = capturedPreviewMode == .compact ? "finder" : "quicklook"
-            var options: [String: Any] = ["context": contextValue, "renderVersion": capturedRenderVersion]
-            WebRendererHost.applyRenderingPreferences(to: &options, preferences: capturedPreferences)
-            // Keep stable preview document identity separate from rotating feedback generation so
-            // same-file reloads preserve Quick Look text selection protection (S2-09).
-            options["documentId"] = resolvedCanonicalPath.map { ReadingJourneyStore.documentID(canonicalPath: $0) } ?? "quicklook-doc-\(capturedDocGen)"
-            options["followFile"] = capturedFollowCapability
-            options["canOpenInHostApp"] = capturedCanOpenInHostApp
-            if effectiveAppended != nil { options["followAppendBase"] = baseLength }
-            if capturedWindowStart > 0 {
-                if capturedWindowLineUnknown {
-                    // Bounded tail lookback does not know the absolute starting line (Q9-09).
-                    options["sourceLineStartUnknown"] = true
+                let resolvedCanonicalPath: String?
+                if let capturedCanonicalPath {
+                    resolvedCanonicalPath = capturedCanonicalPath
+                } else if let url = capturedURL {
+                    resolvedCanonicalPath = metadataLookup?(url).canonicalPath ?? ReadingJourneyStore.path(url)
                 } else {
-                    options["sourceLineStart"] = capturedWindowLine
+                    resolvedCanonicalPath = nil
                 }
-                // Explicitly indicate a non-zero byte slice even when bounded prefix scan left startLine == 0 (Q8-04).
-                options["windowStartsAfterByteZero"] = true
-            }
-            options["selectionCopy"] = SelectionCopyBridge.enabled(expanded: capturedPreviewMode != .compact, visible: true, fileExtension: capturedURL?.pathExtension)
-            if capturedURL?.pathExtension.lowercased() == "tsv" {
-                options["format"] = "tsv"
-                options["isTruncated"] = capturedTruncated
-            }
-            let imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
-            if let url = capturedURL {
-                if let readingOptions = effectiveReadingOptions {
-                    options.merge(readingOptions) { _, new in new }
+                let effectiveReadingOptions: [String: Any]?
+                if let capturedReadingOptions {
+                    effectiveReadingOptions = capturedReadingOptions
+                } else if !suppressTailReadingSave, let resolvedCanonicalPath {
+                    effectiveReadingOptions = ReadingJourneyBridge.options(canonicalPath: resolvedCanonicalPath)
+                } else {
+                    effectiveReadingOptions = nil
                 }
-                options["filename"] = url.lastPathComponent
-                let isTSV = url.pathExtension.lowercased() == "tsv"
-                if !isTSV {
-                    let analysis: MarkdownImageDataCollector.AnalysisResult
-                    if let customImageAnalysisRunner {
-                        analysis = customImageAnalysisRunner(url, content, isObsolete)
+
+                let contextValue = capturedPreviewMode == .compact ? "finder" : "quicklook"
+                var options: [String: Any] = ["context": contextValue, "renderVersion": capturedRenderVersion]
+                WebRendererHost.applyRenderingPreferences(to: &options, preferences: capturedPreferences)
+                // Keep stable preview document identity separate from rotating feedback generation so
+                // same-file reloads preserve Quick Look text selection protection (S2-09).
+                options["documentId"] = resolvedCanonicalPath.map { ReadingJourneyStore.documentID(canonicalPath: $0) } ?? "quicklook-doc-\(capturedDocGen)"
+                options["followFile"] = capturedFollowCapability
+                options["canOpenInHostApp"] = capturedCanOpenInHostApp
+                if effectiveAppended != nil { options["followAppendBase"] = baseLength }
+                if capturedWindowStart > 0 {
+                    if capturedWindowLineUnknown {
+                        // Bounded tail lookback does not know the absolute starting line (Q9-09).
+                        options["sourceLineStartUnknown"] = true
                     } else {
-                        analysis = MarkdownImageDataCollector.analyze(
-                            from: url,
-                            content: content,
-                            limits: .default,
-                            includeInlinePayload: true,
-                            readableRoots: MarkdownImageDataCollector.quickLookReadableRoots,
-                            stripLeadingFrontMatter: capturedWindowStart == 0 && !capturedWindowLineUnknown,
-                            shouldCancel: isObsolete
-                        )
+                        options["sourceLineStart"] = capturedWindowLine
                     }
-                    imageAnalysis = analysis
-                    // Derive image baseUrl from the collector's canonical directory so parent-relative
-                    // paths (`../img.png`) through symlinked directories match authorized scheme keys (Q15-07).
-                    options["baseUrl"] = analysis.canonicalBaseDirectory.path
-                    if !analysis.inlinePayload.isEmpty {
-                        options["imageAssets"] = analysis.inlinePayload.assets
-                        options["imageAliases"] = analysis.inlinePayload.aliases
+                    // Explicitly indicate a non-zero byte slice even when bounded prefix scan left startLine == 0 (Q8-04).
+                    options["windowStartsAfterByteZero"] = true
+                }
+                options["selectionCopy"] = SelectionCopyBridge.enabled(expanded: capturedPreviewMode != .compact, visible: true, fileExtension: capturedURL?.pathExtension)
+                if capturedURL?.pathExtension.lowercased() == "tsv" {
+                    options["format"] = "tsv"
+                    options["isTruncated"] = capturedTruncated
+                }
+                let imageAnalysis: MarkdownImageDataCollector.AnalysisResult?
+                if let url = capturedURL {
+                    if let readingOptions = effectiveReadingOptions {
+                        options.merge(readingOptions) { _, new in new }
+                    }
+                    options["filename"] = url.lastPathComponent
+                    let isTSV = url.pathExtension.lowercased() == "tsv"
+                    if !isTSV {
+                        let analysis: MarkdownImageDataCollector.AnalysisResult
+                        if let customImageAnalysisRunner {
+                            analysis = customImageAnalysisRunner(url, content, isObsolete)
+                        } else {
+                            analysis = MarkdownImageDataCollector.analyze(
+                                from: url,
+                                content: content,
+                                limits: .default,
+                                includeInlinePayload: true,
+                                readableRoots: MarkdownImageDataCollector.quickLookReadableRoots,
+                                stripLeadingFrontMatter: capturedWindowStart == 0 && !capturedWindowLineUnknown,
+                                shouldCancel: isObsolete
+                            )
+                        }
+                        imageAnalysis = analysis
+                        // Derive image baseUrl from the collector's canonical directory so parent-relative
+                        // paths (`../img.png`) through symlinked directories match authorized scheme keys (Q15-07).
+                        options["baseUrl"] = analysis.canonicalBaseDirectory.path
+                        if !analysis.inlinePayload.isEmpty {
+                            options["imageAssets"] = analysis.inlinePayload.assets
+                            options["imageAliases"] = analysis.inlinePayload.aliases
+                        }
+                    } else {
+                        options["baseUrl"] = url.deletingLastPathComponent().path
+                        imageAnalysis = nil
                     }
                 } else {
-                    options["baseUrl"] = url.deletingLastPathComponent().path
                     imageAnalysis = nil
                 }
-            } else {
-                imageAnalysis = nil
-            }
-            beforeAnalysisComplete?()
-            if isObsolete() {
-                await MainActor.run { [weak self] in
-                    if !didSubmitToWebView {
-                        self?.clearRenderBusy(token: capturedRenderVersion)
-                        settleCompletionOnce(.cancelled)
+                beforeAnalysisComplete?()
+                if isObsolete() {
+                    await MainActor.run { [weak self] in
+                        if !didSubmitToWebView {
+                            self?.clearRenderBusy(token: capturedRenderVersion)
+                            settleCompletionOnce(.cancelled)
+                        }
                     }
+                    return
                 }
-                return
+                if effectiveAppended == nil, let prev = capturedPrevMarkdown, !prev.isEmpty {
+                    options["prevContent"] = prev
+                }
+
+                let preparedOptions = options
+                await MainActor.run {
+                    submitPreparedRenderOnMain(preparedOptions, imageAnalysis, resolvedCanonicalPath, false)
+                }
             }
-            if effectiveAppended == nil, let prev = capturedPrevMarkdown, !prev.isEmpty {
-                options["prevContent"] = prev
+        }
+
+        if needsPhysicalImageScan {
+            let acquireResult = PhysicalImageAnalysisLimiter.shared.acquireOrWait(pathKey: analysisPathKey) { [weak self] grantedToken in
+                DispatchQueue.main.async {
+                    guard let self,
+                          !analysisCancelToken.isCancelled,
+                          self.documentGeneration == capturedDocGen,
+                          self.webViewEpoch == capturedWebViewEpoch,
+                          self.renderVersion.isCurrent(capturedRenderVersion),
+                          self.currentURL == capturedURL else {
+                        PhysicalImageAnalysisLimiter.shared.release(grantedToken)
+                        return
+                    }
+                    self.activeImageAnalysisWaiterID = nil
+                    activeSlotBox.set(grantedToken)
+                    self.imageAnalysisTimeoutWorkItem?.cancel()
+                    let scanDeadline = makeAnalysisDeadlineWork(nil)
+                    self.imageAnalysisTimeoutWorkItem = scanDeadline
+                    DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: scanDeadline)
+                    startDetachedAnalysis(grantedToken)
+                }
             }
-            
-            let preparedOptions = options
-            await MainActor.run {
-                submitPreparedRenderOnMain(preparedOptions, imageAnalysis, resolvedCanonicalPath, false)
+            switch acquireResult {
+            case .acquired(let token):
+                activeSlotBox.set(token)
+                let analysisDeadlineWork = makeAnalysisDeadlineWork(nil)
+                self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
+                DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: analysisDeadlineWork)
+                startDetachedAnalysis(token)
+            case .waiting(let waiterID, let hasTimedOutBlocker):
+                self.activeImageAnalysisWaiterID = waiterID
+                let waitDeadline = hasTimedOutBlocker ? min(analysisTimeout, 0.25) : analysisTimeout
+                let analysisDeadlineWork = makeAnalysisDeadlineWork(waiterID)
+                self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
+                DispatchQueue.main.asyncAfter(deadline: .now() + waitDeadline, execute: analysisDeadlineWork)
             }
+        } else {
+            let analysisDeadlineWork = makeAnalysisDeadlineWork(nil)
+            self.imageAnalysisTimeoutWorkItem = analysisDeadlineWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + analysisTimeout, execute: analysisDeadlineWork)
+            startDetachedAnalysis(nil)
         }
     }
 

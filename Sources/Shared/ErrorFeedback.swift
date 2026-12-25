@@ -360,6 +360,10 @@ enum ErrorFeedback {
         )
     }()
     static var materialPresenter: ((IncidentDraft) -> Void)?
+    /// Q31-02 & H31-01: Resolves a live open materials window's working draft by incident UUID
+    /// so duplicate handoff retries still reuse the open window even when `FeedbackMaterialWindow`
+    /// keeps an isolated working copy of the incoming draft.
+    static var liveMaterialDraftProvider: ((UUID) -> IncidentDraft?)?
     static var reportPrepared: ((ErrorIncident) -> Void)?
     static var showFollowUp: (() -> Void)?
     static var followRepliesEnabled: (() -> Bool)?
@@ -1544,6 +1548,7 @@ enum ErrorFeedback {
                         if let existingEntry = receivedHandoffByOperationID[opID],
                            let existingDraft = drafts[existingEntry.incidentID]
                             ?? windows[existingEntry.incidentID]?.draft
+                            ?? liveMaterialDraftProvider?(existingEntry.incidentID)
                             ?? existingEntry.draft {
                             if request.materialReview == true {
                                 materialPresenter?(existingDraft)

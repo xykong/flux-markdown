@@ -25,6 +25,7 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
+        ErrorFeedback.liveMaterialDraftProvider = nil
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
@@ -49,6 +50,7 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         ErrorFeedback.resetReceivedHandoffDeduplicationForTesting()
         ErrorFeedback.showFollowUp = nil
         ErrorFeedback.materialPresenter = nil
+        ErrorFeedback.liveMaterialDraftProvider = nil
         IncidentReportWindow.defaultMetadataInspectorForTesting = nil
         IncidentReportWindow.defaultMetadataInspectionTimeoutForTesting = nil
         FeedbackAttachmentJob.directoryOverride = nil
@@ -201,6 +203,57 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         XCTAssertTrue(presentedDrafts[1] === liveFirstDraft,
                       "Q31-02: Duplicate operationID must reuse the exact live materials IncidentDraft")
         XCTAssertEqual(presentedDrafts[1].notes, "User unsaved materials edit")
+
+        // Also verify production wiring (`FeedbackMaterialWindow.show` + `liveMaterialDraftProvider`),
+        // where `FeedbackMaterialWindow` isolates its working draft (H31-01) so the weak reference
+        // to the original incoming draft is freed while `retained` keeps the live window alive!
+        let spillDir = isolation.rootDirectory.appendingPathComponent("q02-spill-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: spillDir, withIntermediateDirectories: true)
+        MainActor.assumeIsolated {
+            FeedbackMaterialWindow.spillDirectoryForTesting = spillDir
+            FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
+        }
+        defer {
+            MainActor.assumeIsolated {
+                for w in FeedbackMaterialWindow.allRetainedForTesting { w.close() }
+                FeedbackMaterialWindow.spillDirectoryForTesting = nil
+                FeedbackMaterialWindow.resetRetainedAndPreservedForTesting()
+            }
+        }
+        ErrorFeedback.materialPresenter = { FeedbackMaterialWindow.show($0) }
+        ErrorFeedback.liveMaterialDraftProvider = { FeedbackMaterialWindow.liveDraft(for: $0) }
+        let opIDProd = UUID()
+        let prodIncident = ErrorIncident(kind: .renderer, source: .quicklook)
+        var prodReq = IncidentFeedbackRequest(incident: prodIncident, includeDiagnostics: true, notes: "Q31-02 prod notes")
+        prodReq.materialReview = true
+        prodReq.sample = "prod initial sample"
+        prodReq.operationID = opIDProd
+        let prodHandoff = IncidentFeedbackHandoff(request: prodReq, createdAt: Date())
+
+        let prodTok1 = try prodHandoff.persist(in: handoffDir)
+        XCTAssertTrue(ErrorFeedback.receive(URL(string: "markdownpreview://report-error?handoff=\(prodTok1.uuidString)")!, handoffDirectory: handoffDir))
+        ErrorFeedback.waitForHandoffReceiveQueueForTesting()
+        XCTAssertTrue(waitUntil { MainActor.assumeIsolated { FeedbackMaterialWindow.retainedCountForTesting == 1 } })
+
+        let firstWin: FeedbackMaterialWindow = try MainActor.assumeIsolated {
+            let win = try XCTUnwrap(FeedbackMaterialWindow.allRetainedForTesting.first)
+            win.setSourceTextForTesting("prod unsaved user edit")
+            return win
+        }
+
+        // Deliver a second handoff token with the SAME operationID -> MUST reuse `firstWin` without spawning a second window!
+        let prodTok2 = try prodHandoff.persist(in: handoffDir)
+        XCTAssertTrue(ErrorFeedback.receive(URL(string: "markdownpreview://report-error?handoff=\(prodTok2.uuidString)")!, handoffDirectory: handoffDir))
+        ErrorFeedback.waitForHandoffReceiveQueueForTesting()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        MainActor.assumeIsolated {
+            XCTAssertEqual(FeedbackMaterialWindow.retainedCountForTesting, 1,
+                           "Q31-02 + H31-01: Production materials retry must NOT open a duplicate window")
+            XCTAssertTrue(FeedbackMaterialWindow.allRetainedForTesting.first === firstWin)
+            XCTAssertEqual(firstWin.editorTextForTesting, "prod unsaved user edit",
+                           "Q31-02 + H31-01: Production materials retry must preserve live unsaved edits")
+        }
     }
 
     // MARK: - Q-03 (P2): Rebuilding WebView clears expired activeSearchSizeRecheckToken and coalesce key
@@ -329,6 +382,56 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         // Release blocked scan -> physical slot returns cleanly to 0!
         release.signal()
         XCTAssertTrue(waitUntil(timeout: 3.0) { PreviewViewController.activePhysicalImageAnalysesCountForTesting == 0 })
+
+        // Verify healthy overlapping reload waits for the finishing scan and succeeds without a spurious `.images` timeout!
+        let healthyDoc = isolation.rootDirectory.appendingPathComponent("q04-healthy.md")
+        try "# Healthy Q04\n![img](missing.png)\n".write(to: healthyDoc, atomically: true, encoding: .utf8)
+        let vc2 = makeIsolatedPreviewController()
+        vc2.imageAnalysisTimeoutIntervalForTesting = 1.5
+        vc2.asyncScriptRunnerForTesting = { _, cb in cb(.success(["status": ["status": "completed"]])) }
+        vc2.evalScriptRunnerForTesting = { _, cb in cb(true, nil) }
+        let scan1Entered = DispatchSemaphore(value: 0)
+        let releaseScan1 = DispatchSemaphore(value: 0)
+        defer { releaseScan1.signal() }
+        let hLock = NSLock()
+        var healthyScans = 0
+        vc2.imageAnalysisRunnerForTesting = { url, _, _ in
+            hLock.lock()
+            healthyScans += 1
+            let isFirst = (healthyScans == 1)
+            hLock.unlock()
+            if isFirst {
+                scan1Entered.signal()
+                _ = releaseScan1.wait(timeout: .now() + 5.0)
+            }
+            return MarkdownImageDataCollector.AnalysisResult(
+                authorizedResources: [],
+                inlinePayload: InlineImagePayload(assets: [:], aliases: [:]),
+                unreadableImageCause: nil,
+                canonicalBaseDirectory: url.deletingLastPathComponent(),
+                prefixAliases: []
+            )
+        }
+        let prep2 = expectation(description: "healthy prep")
+        vc2.preparePreviewOfFile(at: healthyDoc) { _ in prep2.fulfill() }
+        wait(for: [prep2], timeout: 5.0)
+        vc2.deliverRendererReadyHandshakeForTesting()
+        XCTAssertEqual(scan1Entered.wait(timeout: .now() + 2.0), .success)
+
+        // Start an overlapping manual reload while healthy Scan #1 is still running (NOT timed out), then let Scan #1 finish!
+        let reload2 = expectation(description: "overlapping healthy reload")
+        vc2.triggerManualReloadForTesting { outcome in
+            XCTAssertEqual(outcome, .succeeded)
+            reload2.fulfill()
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+            releaseScan1.signal()
+        }
+        wait(for: [reload2], timeout: 3.0)
+        hLock.lock(); let totalHealthy = healthyScans; hLock.unlock()
+        XCTAssertEqual(totalHealthy, 2, "Healthy overlapping reload must wait for finishing scan and execute its own scan")
+        XCTAssertFalse(vc2.currentAllNoticesForTesting().contains { $0.failureKind == .images },
+                       "Healthy overlapping reload must NOT emit a spurious ETIMEDOUT image notice")
     }
 
     // MARK: - Q-05 (P2): Saving a diagram from paused Follow preflights fresh size and offers Copy PNG if >32 MiB

@@ -417,6 +417,7 @@ final class Round18HostAppTests: XCTestCase {
         let draft = IncidentDraft(incident)
         draft.includeDiagnostics = true
         let win = FeedbackMaterialWindow(draft)
+        FeedbackMaterialWindow.registerRetainedForTesting(win)
         XCTAssertTrue(waitUntil { win.hasCompletedInitialSpillProbeForTesting && win.hasSpillConflictForTesting })
 
         let writeEntered = expectation(description: "slow combined write entered")
@@ -450,6 +451,7 @@ final class Round18HostAppTests: XCTestCase {
         releaseWrite.signal()
         XCTAssertTrue(waitUntil { !win.isSpillSaveInFlightForTesting && !win.hasSpillConflictForTesting })
         XCTAssertFalse(draft.includeDiagnostics, "Keep Both completion must NEVER reverse newer diagnostics opt-out")
+        XCTAssertFalse(win.draft.includeDiagnostics, "Keep Both completion must NEVER reverse newer diagnostics opt-out on the live materials window")
         XCTAssertTrue(FeedbackMaterialWindow.hasUnresolvedSpillFailures, "Stale disk write after mid-write toggle must remain marked dirty")
         win.window?.close()
     }

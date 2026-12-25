@@ -1039,8 +1039,24 @@ final class Round28HostAppTests: XCTestCase {
         controller.link("https://github.com/xykong/flux-markdown/issues/\(issueNumber)", incident: id)
         XCTAssertTrue(waitUntil { heldFirstManualFetch != nil })
 
-        // 2. Discovery finds and links issue X on the same report.
+        // 2. H31-05 defers automatic discovery while manual verification is in flight; simulate a
+        // concurrent disk merge associating issue X on the same report while the first manual fetch
+        // remains suspended.
         controller.refresh(force: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        XCTAssertNil(controller.state.reports.first(where: { $0.incident == id })?.issue,
+                     "H31-05: Automatic discovery must defer while manual verification is pending")
+        let peerIssue = FeedbackIssue(
+            number: issueNumber,
+            title: "Matched Issue",
+            body: "Incident: \(id.uuidString)\nDetails",
+            author: "reporter",
+            createdAt: Date()
+        )
+        _ = try FeedbackFollowUpState.updateAtomically(at: stateFile) { disk in
+            try disk.associate(incident: id, candidates: [peerIssue], manual: true, bodyAlreadyVerified: true, allowExcluded: false, compact: false)
+        }
+        controller.register(ErrorFeedback.capture(.general, stage: "h28-09-disk-merge"))
         XCTAssertTrue(waitUntil {
             controller.state.reports.first(where: { $0.incident == id })?.issue?.number == issueNumber
         })

@@ -968,9 +968,11 @@ final class Round16HostAppTests: XCTestCase {
         XCTAssertEqual(writeEntered.wait(timeout: .now() + 2.0), .success)
         XCTAssertTrue(win.isSpillSaveInFlightForTesting)
 
-        // Toggle ONLY `Include diagnostics` while spill is in flight!
+        // Toggle ONLY `Include diagnostics` from parent while spill is in flight (synced via
+        // `syncLiveParentDraftIfOpen` since H31-01 isolates the materials window's working draft)!
         draft.includeDiagnostics = false
         draft.diagnosticsEditRevision &+= 1
+        FeedbackMaterialWindow.syncLiveParentDraftIfOpen(draft)
         allowWriteFinish.signal()
 
         XCTAssertTrue(waitUntil(timeout: 3.0) { !win.isSpillSaveInFlightForTesting })

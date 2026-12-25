@@ -3867,6 +3867,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         toggleFailureDiagnostics()
     }
     static var retainedCountForTesting: Int { retained.count }
+    static var allRetainedForTesting: [FeedbackMaterialWindow] { Array(retained.values) }
     static func retainedForTesting(incidentID: UUID) -> FeedbackMaterialWindow? { retained[incidentID] }
     static var preservedStateCountForTesting: Int { preservedStates.count }
     static var preservedTotalBytesForTesting: Int {
@@ -4316,6 +4317,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             return
         }
         Self.storePreservedStateInMemory(state, for: id)
+    }
+
+    static func liveDraft(for id: UUID) -> IncidentDraft? {
+        guard let controller = retained[id], !controller.isClosed else { return nil }
+        return controller.draft
     }
 
     static func show(_ draft: IncidentDraft) {
