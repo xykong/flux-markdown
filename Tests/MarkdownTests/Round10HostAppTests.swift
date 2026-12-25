@@ -1078,6 +1078,13 @@ final class Round10HostAppTests: XCTestCase {
         } catch {
             XCTFail("Expected FeedbackGitHubError.responseTooLarge overflow error, got \(error)")
         }
+        // `dataTask.cancel()` dispatches `URLProtocol.stopLoading()` asynchronously on CFNetwork's
+        // loader queue after the continuation throws `responseTooLarge`; wait briefly for stopLoading.
+        _ = await waitUntil(timeout: 2.0) {
+            R10StreamingURLProtocol.lock.lock()
+            defer { R10StreamingURLProtocol.lock.unlock() }
+            return R10StreamingURLProtocol.cancelledDuringStream
+        }
         R10StreamingURLProtocol.lock.lock()
         let delivered = R10StreamingURLProtocol.deliveredChunkCount
         let cancelled = R10StreamingURLProtocol.cancelledDuringStream

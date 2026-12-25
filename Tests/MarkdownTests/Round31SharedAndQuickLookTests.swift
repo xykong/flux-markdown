@@ -118,6 +118,7 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         let prepExp = expectation(description: "prepare")
         vc.preparePreviewOfFile(at: doc) { _ in prepExp.fulfill() }
         wait(for: [prepExp], timeout: 5.0)
+        vc.webView?.stopLoading()
         vc.deliverRendererReadyHandshakeForTesting()
         XCTAssertTrue(waitUntil { vc.hasCommittedUsableRenderForTesting })
 
@@ -275,6 +276,7 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         let prepExp = expectation(description: "prepare")
         vc.preparePreviewOfFile(at: doc) { _ in prepExp.fulfill() }
         wait(for: [prepExp], timeout: 5.0)
+        vc.webView?.stopLoading()
         vc.deliverRendererReadyHandshakeForTesting()
         XCTAssertTrue(waitUntil { vc.hasCommittedUsableRenderForTesting })
 
@@ -358,6 +360,7 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         let prepExp = expectation(description: "prepare")
         vc.preparePreviewOfFile(at: doc) { _ in prepExp.fulfill() }
         wait(for: [prepExp], timeout: 5.0)
+        vc.webView?.stopLoading()
         vc.deliverRendererReadyHandshakeForTesting()
         XCTAssertEqual(entered.wait(timeout: .now() + 2.0), .success)
         // Wait for text-only fallback render to commit after 80ms timeout.
@@ -415,6 +418,7 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         let prep2 = expectation(description: "healthy prep")
         vc2.preparePreviewOfFile(at: healthyDoc) { _ in prep2.fulfill() }
         wait(for: [prep2], timeout: 5.0)
+        vc2.webView?.stopLoading()
         vc2.deliverRendererReadyHandshakeForTesting()
         XCTAssertEqual(scan1Entered.wait(timeout: .now() + 2.0), .success)
 
@@ -494,6 +498,7 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         let prepExp = expectation(description: "prepare")
         vc.preparePreviewOfFile(at: doc) { _ in prepExp.fulfill() }
         wait(for: [prepExp], timeout: 5.0)
+        vc.webView?.stopLoading()
         vc.deliverRendererReadyHandshakeForTesting()
         XCTAssertTrue(waitUntil { vc.hasCommittedUsableRenderForTesting })
 
@@ -843,6 +848,7 @@ final class Round31SharedAndQuickLookTests: XCTestCase {
         let prepExp = expectation(description: "prepare")
         vc.preparePreviewOfFile(at: doc) { _ in prepExp.fulfill() }
         wait(for: [prepExp], timeout: 5.0)
+        vc.webView?.stopLoading()
         vc.deliverRendererReadyHandshakeForTesting()
         XCTAssertTrue(waitUntil { vc.hasCommittedUsableRenderForTesting })
 
