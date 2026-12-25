@@ -317,6 +317,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         attachmentVerifyCapLock.unlock()
     }
     private var displayedMaterialRevision: UInt64
+    private var displayedDiagnosticsEditRevision: UInt64
+    private var displayedIncludeDiagnostics: Bool
     private var displayedDeleteJobState: DeleteJobBindingState = .none
     private var displayedDeleteJobKey: String? {
         if case .keyed(let key) = displayedDeleteJobState { return key }
@@ -422,6 +424,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         // Quick Look fallback window — keep attachment controls hidden locally while preserving the
         // cached draft's captured document selection for any later explicit host review!
         self.displayedMaterialRevision = draft.materialRevision
+        self.displayedDiagnosticsEditRevision = draft.diagnosticsEditRevision
+        self.displayedIncludeDiagnostics = draft.includeDiagnostics
         self.lastObservedRevocationGeneration = FeedbackAttachmentCoordinator.currentRevocationGeneration(for: draft.incident.id)
         draft.prepareDefaultContent()
         let visibleFrame = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
@@ -912,6 +916,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             return
         }
         displayedMaterialRevision = draft.materialRevision
+        displayedDiagnosticsEditRevision = draft.diagnosticsEditRevision
+        displayedIncludeDiagnostics = draft.includeDiagnostics
         // Populate displayed notes and diagnostic toggles BEFORE `updateStatus` so prefill
         // truncation detection inspects the new draft text rather than stale editor text (Q13-22).
         notes.string = draft.notes
@@ -974,8 +980,15 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         revealFile.isEnabled = false
     }
 
+    private var hasUnsyncedDisplayedControls: Bool {
+        displayedMaterialRevision != draft.materialRevision
+            || displayedDiagnosticsEditRevision != draft.diagnosticsEditRevision
+            || displayedIncludeDiagnostics != draft.includeDiagnostics
+            || (includeDiagnosticsCheckbox.state == .on) != draft.includeDiagnostics
+    }
+
     private func applyQueuedRefreshIfNeeded() {
-        let revisionDrifted = displayedMaterialRevision != draft.materialRevision
+        let revisionDrifted = hasUnsyncedDisplayedControls
         if let pending = pendingRefreshState {
             pendingRefreshState = nil
             refreshFromDraft(
@@ -1801,6 +1814,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         cancelActiveVerify()
         draft.includeDiagnostics = sender.state == .on
         draft.diagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: draft.incident.id)
+        displayedDiagnosticsEditRevision = draft.diagnosticsEditRevision
+        displayedIncludeDiagnostics = draft.includeDiagnostics
         draft.explicitDiagnosticsChoice = true
         draft.requiresDiagnosticsReview = false
         // Invalidate any previously confirmed upload receipt when diagnostics inclusion changes,
@@ -2493,7 +2508,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private func uploadAttachment(_ url: URL, expectedZipSHA256: String, consent: ConsentSnapshot, expectedRevocationGeneration: UInt64? = nil) {
         onUploadStartForTesting?()
         guard uploadTask == nil else { return }
-        guard displayedMaterialRevision == draft.materialRevision else {
+        guard !hasUnsyncedDisplayedControls else {
             refreshFromDraft(invalidateConsent: true, failed: false)
             return
         }
@@ -3042,6 +3057,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let uploadedAttachmentReference: String?
         let uploadedAttachmentFingerprint: String?
         let uploadedAttachmentVisibility: String?
+        // H31-03: Capture notes/diagnostics revisions alongside prior selection so any edit made
+        // while replacement is pending prevents restoring an invalidated public/private receipt!
+        let textEditRevision: UInt64
+        let diagnosticsEditRevision: UInt64
+        let includeDiagnostics: Bool
+        let notes: String
     }
 
     private func capturePriorSelectionSnapshot() -> PriorDocumentSelectionSnapshot {
@@ -3060,7 +3081,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             uploadedAttachment: draft.uploadedAttachment,
             uploadedAttachmentReference: draft.uploadedAttachmentReference,
             uploadedAttachmentFingerprint: draft.uploadedAttachmentFingerprint,
-            uploadedAttachmentVisibility: draft.uploadedAttachmentVisibility
+            uploadedAttachmentVisibility: draft.uploadedAttachmentVisibility,
+            textEditRevision: draft.textEditRevision,
+            diagnosticsEditRevision: draft.diagnosticsEditRevision,
+            includeDiagnostics: draft.includeDiagnostics,
+            notes: notes.string
         )
     }
 
@@ -3205,31 +3230,50 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             updateSubmitAvailability()
             prepareAttachment()
         case .failure(let error):
-            // Q29-23 & Q31-08: Preserve the user's previously captured reproduction material and package
-            // metadata (with consent invalidated so renewed review is required) when the chosen
-            // replacement fails, exceeds the 20 MB package limit, times out, or hits capacity limits.
+            // Q29-23, Q31-08 & H31-03: Preserve the user's previously captured reproduction material
+            // when the chosen replacement fails, exceeds the 20 MB package limit, times out, or hits
+            // capacity limits. If notes or diagnostics changed while replacement was pending, restore
+            // ONLY source/resources and leave the prior upload receipt & ZIP invalidated so a stale
+            // link containing excluded diagnostics can never be copied, saved, or submitted!
             let isTooLarge = (error as? CocoaError)?.code == .fileReadTooLarge
             if priorSelection.materialContext != nil {
+                let editsInvalidatedPriorReceipt = (
+                    draft.diagnosticsEditRevision != priorSelection.diagnosticsEditRevision
+                        || draft.textEditRevision != priorSelection.textEditRevision
+                        || draft.includeDiagnostics != priorSelection.includeDiagnostics
+                        || notes.string != priorSelection.notes
+                )
                 draft.materialContext = priorSelection.materialContext
                 draft.attachmentResources = priorSelection.attachmentResources
                 draft.includeDocument = priorSelection.includeDocument
-                draft.shareAttachment = priorSelection.shareAttachment
-                draft.restoredUpload = priorSelection.restoredUpload
                 draft.restoredSourceDocumentMissing = priorSelection.restoredSourceDocumentMissing
-                draft.attachmentURL = priorSelection.attachmentURL
-                draft.attachmentFingerprint = priorSelection.attachmentFingerprint
-                draft.attachmentZipSHA256 = priorSelection.attachmentZipSHA256
-                draft.attachmentZipVerified = priorSelection.attachmentZipVerified
                 draft.preparedAttachmentJobKey = priorSelection.preparedAttachmentJobKey
-                draft.uploadedAttachment = priorSelection.uploadedAttachment
-                draft.uploadedAttachmentReference = priorSelection.uploadedAttachmentReference
-                draft.uploadedAttachmentFingerprint = priorSelection.uploadedAttachmentFingerprint
-                draft.uploadedAttachmentVisibility = priorSelection.uploadedAttachmentVisibility
+                if editsInvalidatedPriorReceipt {
+                    draft.shareAttachment = false
+                    draft.restoredUpload = false
+                    draft.attachmentURL = nil
+                    draft.attachmentFingerprint = nil
+                    draft.attachmentZipSHA256 = nil
+                    draft.attachmentZipVerified = false
+                    draft.clearUploadedReceipt()
+                } else {
+                    draft.shareAttachment = priorSelection.shareAttachment
+                    draft.restoredUpload = priorSelection.restoredUpload
+                    draft.attachmentURL = priorSelection.attachmentURL
+                    draft.attachmentFingerprint = priorSelection.attachmentFingerprint
+                    draft.attachmentZipSHA256 = priorSelection.attachmentZipSHA256
+                    draft.attachmentZipVerified = priorSelection.attachmentZipVerified
+                    draft.uploadedAttachment = priorSelection.uploadedAttachment
+                    draft.uploadedAttachmentReference = priorSelection.uploadedAttachmentReference
+                    draft.uploadedAttachmentFingerprint = priorSelection.uploadedAttachmentFingerprint
+                    draft.uploadedAttachmentVisibility = priorSelection.uploadedAttachmentVisibility
+                }
                 pendingConsent = nil
                 reviewedPackage = nil
                 draft.materialRevision &+= 1
                 displayedMaterialRevision = draft.materialRevision
                 syncIncludeDocumentTitle()
+                syncManualCopyFallbackIfVisible()
                 includeFile.state = draft.includeDocument ? .on : .off
                 shareFile.state = draft.shareAttachment ? .on : .off
                 shareFile.isEnabled = draft.includeDocument
@@ -3241,7 +3285,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 attachmentInfo.stringValue = keptMsg
                 setActionableStatusError(keptMsg)
                 updateSubmitAvailability()
-                if draft.includeDocument && draft.attachmentURL == nil {
+                if draft.includeDocument && (editsInvalidatedPriorReceipt || draft.attachmentURL == nil) {
                     prepareAttachment()
                 }
             } else {
@@ -3296,7 +3340,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     @objc private func openPage() {
         guard uploadTask == nil, !verifyingReviewedResources, !isReplacingDocument else { return }
-        if displayedMaterialRevision != draft.materialRevision {
+        // H31-01: Refuse submission whenever displayed material OR diagnostics controls do not
+        // match the live draft; refresh controls first so diagnostics can never be sent while
+        // the checkbox appears unchecked.
+        if hasUnsyncedDisplayedControls {
             refreshFromDraft(invalidateConsent: true, failed: false)
             return
         }

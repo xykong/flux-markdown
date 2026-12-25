@@ -165,14 +165,15 @@ struct MarkdownWebView: NSViewRepresentable {
         private let blockCopyBridge = BlockCopyBridge()
         private let diagramExportBridge = DiagramExportBridge()
         let usage = UsageTelemetrySession(source: "app")
-        func showFailure(_ kind: FailureKind, guidance: String? = nil, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, recoveryTitle: String = "Reload", recovery: (() -> Void)? = nil, dismissesOnRecovery: Bool = true, onDismiss: (() -> Void)? = nil, attemptSequence: UInt64 = 0) {
+        func showFailure(_ kind: FailureKind, guidance: String? = nil, error: Error? = nil, reason: IncidentReason? = nil, renderingBlocker: FailureKind? = nil, stage: String? = nil, recoveryTitle: String = "Reload", recovery: (() -> Void)? = nil, dismissesOnRecovery: Bool = true, onDismiss: (() -> Void)? = nil, attemptSequence: UInt64 = 0, noticeGroupKey: String? = nil) {
             guard let view = currentWebView else { return }
             let incident = errorRegistry.nativeFailure(kind, error: error, reason: reason, renderingBlocker: renderingBlocker, stage: stage)
             IncidentNotice.attach(to: view, incident: incident, guidance: guidance, recoveryTitle: recoveryTitle,
                                   recovery: recovery ?? { [weak self] in self?.retryPreview() },
                                   dismissesOnRecovery: dismissesOnRecovery,
                                   onDismiss: onDismiss,
-                                  attemptSequence: attemptSequence)
+                                  attemptSequence: attemptSequence,
+                                  noticeGroupKey: noticeGroupKey)
         }
         private func showOpenFailure(_ error: Error, for url: URL, expectedScope: UUID, expectedOrigin: URL) {
             let present: (ErrorIncident) -> Void = { [weak self] incident in
@@ -1186,11 +1187,14 @@ struct MarkdownWebView: NSViewRepresentable {
                         }
                     }
                 }
+                let positionNoticeGroupKey = "position-jump:\(capturedScope.uuidString)"
                 switch result {
                 case .failure(let error):
                     let nsError = error as NSError
                     os_log("Position navigation failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
-                    // Retain/retry this explicit position handoff on transport error or native timeout (H11-35, H22-17, H23-08).
+                    // Retain/retry this explicit position handoff on transport error or native timeout (H11-35, H22-17, H23-08, H31-07).
+                    // Bind the Try Again action strictly to `seq` so a superseded jump can never navigate
+                    // back to an obsolete target after a newer position request or plain open!
                     self.showFailure(
                         .search,
                         guidance: "Could not jump to the requested position in this document. Try again.",
@@ -1199,25 +1203,37 @@ struct MarkdownWebView: NSViewRepresentable {
                         recovery: { [weak self, weak webView] in
                             guard let self, let webView,
                                   self.currentWebView === webView,
-                                  self.currentFileURL == fileURL else { return }
-                            for n in webView.subviews.compactMap({ $0 as? IncidentNotice }) where !n.isFallbackOverlay && n.failureKind == .search {
+                                  self.currentFileURL == fileURL,
+                                  self.errorRegistry.scope == capturedScope else { return }
+                            for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
+                                where !n.isFallbackOverlay && n.noticeGroupKey == positionNoticeGroupKey {
                                 n.removeFromSuperview()
                             }
+                            guard self.latestPositionNavigationSequence == seq else { return }
                             if !self.isDOMMountedForCurrentURL {
                                 self.retryPreview()
                                 return
                             }
                             self.navigateToExplicitPosition(position, in: webView, for: fileURL, canonicalPath: canonicalPath, pendingID: nil)
                         },
-                        dismissesOnRecovery: false
+                        dismissesOnRecovery: false,
+                        attemptSequence: seq,
+                        noticeGroupKey: positionNoticeGroupKey
                     )
                 case .success(let value):
                     let found = (value as? Bool) == true
                     os_log("Position navigation found target=%{public}d", log: self.logger, type: .info, found ? 1 : 0)
-                    if !found {
+                    if found {
+                        // H31-07: Retire any superseded position-jump notice for this document while
+                        // leaving independent Find failures and feedback fallback overlays intact.
+                        for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
+                            where !n.isFallbackOverlay && n.noticeGroupKey == positionNoticeGroupKey {
+                            n.removeFromSuperview()
+                        }
+                    } else {
                         // Surface missing heading/line target with Find bound to the mounted file
                         // so same-file rerenders keep Find working; retain the notice until Find
-                        // actually confirms opening (`true`) (H11-35, H14-12, H16-13, H23-08).
+                        // actually confirms opening (`true`) or a later position jump succeeds (H11-35, H14-12, H16-13, H23-08, H31-07).
                         self.showFailure(
                             .search,
                             guidance: "The linked heading or line could not be found in this document.",
@@ -1232,7 +1248,9 @@ struct MarkdownWebView: NSViewRepresentable {
                                 }
                                 self.showSearchExplicitly(in: webView)
                             },
-                            dismissesOnRecovery: false
+                            dismissesOnRecovery: false,
+                            attemptSequence: seq,
+                            noticeGroupKey: positionNoticeGroupKey
                         )
                     }
                 }

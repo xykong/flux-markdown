@@ -2915,8 +2915,13 @@ enum QuickLookRegistration {
                     let expectedAll = effective?.all ?? preRegisterBaseline[type] ?? explicitEditors?[type]
                     if let roleHandlersProvider, let expectedRole = effective ?? preRegisterRoles[type] {
                         let liveRole = roleHandlersProvider(type)
-                        let viewerHijacked = expectedRole.viewer.map { !isSelfApp($0) } == true && isSelfApp(liveRole.viewer)
-                        let editorHijacked = expectedRole.editor.map { !isSelfApp($0) } == true && isSelfApp(liveRole.editor)
+                        // H31-06: Match `restoreSingleUTIRoles` and final verification by falling
+                        // back to `expectedAll` whenever an earlier `.viewer` or `.editor` role was
+                        // nil, while preserving any newly chosen third-party handler.
+                        let effectiveExpectedViewer = expectedRole.viewer ?? expectedAll
+                        let effectiveExpectedEditor = expectedRole.editor ?? expectedAll
+                        let viewerHijacked = effectiveExpectedViewer.map { !isSelfApp($0) } == true && isSelfApp(liveRole.viewer)
+                        let editorHijacked = effectiveExpectedEditor.map { !isSelfApp($0) } == true && isSelfApp(liveRole.editor)
                         let hasDistinctPrior = (expectedRole.viewer != nil && expectedRole.editor != nil && !sameApp(expectedRole.viewer, expectedRole.editor))
                         let allHijacked = !hasDistinctPrior && expectedAll.map { !isSelfApp($0) } == true && isSelfApp(liveRole.all ?? currentEditorProvider(type))
                         if viewerHijacked || editorHijacked || allHijacked {

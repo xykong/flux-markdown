@@ -2690,11 +2690,20 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         return false
     }
 
+    /// H31-05: True while an explicit user manual-link request is in flight or deferred for
+    /// `incident` so automatic discovery never silently supersedes the user's chosen Issue.
+    private func hasPendingManualLinkIntent(for incident: UUID) -> Bool {
+        activeLinkAttemptByIncident[incident] != nil
+            || verifyingLinkIncidents.contains(incident)
+            || deferredManualLinksDuringFreeze.contains(where: { $0.incident == incident })
+    }
+
     /// Unified association helper for manual linking, fresh discovery, and resumed discovery so
     /// every path records the exact superseded unlinked conflict into `pendingClearedUnlinkedConflicts`
     /// and never resurrects an obsolete conflict when merging into disk (H12-10).
-    /// Separates `bodyAlreadyVerified` (classified automatic matches) from `allowExcluded`
-    /// (explicit user relinking) so stale automatic discovery never undoes an explicit unlink (Q27-07).
+    /// Separates `bodyAlreadyVerified` (classified automatic matches) from `allowExcluded` / `manual`
+    /// (explicit user relinking) so stale automatic discovery never undoes an explicit unlink or
+    /// bypasses `excludedIssueOverflow` (Q27-07, H31-08).
     @discardableResult
     private func associateIssueForIncident(
         _ incident: UUID,
@@ -2707,7 +2716,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         try state.associate(
             incident: incident,
             candidates: candidates,
-            manual: bodyAlreadyVerified || allowExcluded,
+            manual: allowExcluded,
+            bodyAlreadyVerified: bodyAlreadyVerified,
             allowExcluded: allowExcluded,
             compact: false
         )
@@ -3305,7 +3315,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             @MainActor
             func runDiscoveryPhase() async -> [UUID] {
                 var discoveredIncidents: [UUID] = []
-                let pendingUnlinked = self.state.reports.filter { $0.issue == nil }
+                // H31-08: Exclude reports whose >64 unlink exclusions disabled automatic discovery
+                // so automatic scans never fetch or auto-link overflowed reports (explicit manual
+                // linking remains available via `link(_:incident:)`).
+                let pendingUnlinked = self.state.reports.filter {
+                    $0.issue == nil && !$0.isAutomaticDiscoveryDisabledByExclusionOverflow
+                }
                 skippedOverLimitDiscoveryCount += pendingUnlinked.filter { $0.discoveryProgress?.overLimit == true }.count
                 var resumingReports = pendingUnlinked.filter {
                     if let p = $0.discoveryProgress { return !p.overLimit }
@@ -3372,6 +3387,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     var newlyLinked: [(UUID, Int)] = []
                     if allowAssociateOnComplete {
                         for incident in targetIncidents where !classified.ambiguous.contains(incident) {
+                            // H31-05: Defer automatic association whenever the user has an in-flight
+                            // or deferred manual Link Issue verification for this incident.
+                            guard !self.hasPendingManualLinkIntent(for: incident) else { continue }
                             guard let matches = classified.matches[incident], matches.count == 1 else { continue }
                             if let linkedNum = try? self.associateIssueForIncident(incident, candidates: matches, bodyAlreadyVerified: true, allowExcluded: false) {
                                 newlyLinked.append((incident, linkedNum))
@@ -3729,7 +3747,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 firstIssueUpdatedAt: fresh.items.first?["updated_at"] as? String,
                                 lastPageLastIssueNumber: fresh.lastPageLastRow?["number"] as? Int,
                                 lastPageLastIssueUpdatedAt: fresh.lastPageLastRow?["updated_at"] as? String,
-                                scanGeneration: progress.effectiveScanGeneration + 1,
+                                scanGeneration: FeedbackDiscoveryProgress.checkedNextScanGeneration(after: progress.effectiveScanGeneration),
                                 perPage: effectivePerPage
                             )
                             return (fresh.items, fresh.hasMore, fresh.nextPage, fresh.lastPageLastRow)
@@ -3772,7 +3790,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 } else {
                                     anyHasMorePages = true
                                 }
-                            } else {
+                            } else if !self.hasPendingManualLinkIntent(for: report.incident) {
                                 self.pendingClearedDiscoveryProgress[report.incident] = FeedbackClearedCursorMarker(
                                     sinceISO: effectiveProgress.sinceISO,
                                     observedScanGeneration: effectiveProgress.effectiveScanGeneration
@@ -3880,7 +3898,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                     firstIssueUpdatedAt: resumed.items.first?["updated_at"] as? String,
                                     lastPageLastIssueNumber: resumed.lastPageLastRow?["number"] as? Int,
                                     lastPageLastIssueUpdatedAt: resumed.lastPageLastRow?["updated_at"] as? String,
-                                    scanGeneration: progress.effectiveScanGeneration + 1,
+                                    scanGeneration: FeedbackDiscoveryProgress.checkedNextScanGeneration(after: progress.effectiveScanGeneration),
                                     perPage: effectivePerPage
                                 )
                                 pageResult = (resumed.items, resumed.hasMore, resumed.nextPage, resumed.lastPageLastRow)
@@ -3962,7 +3980,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                             )
                                         )
                                         self.persistRevision &+= 1; acceptedLocalMutations = true; self.hasUnsavedSessionChanges = true; anyHasMorePages = true
-                                    } else {
+                                    } else if !self.hasPendingManualLinkIntent(for: report.incident) {
                                         self.pendingClearedDiscoveryProgress[report.incident] = FeedbackClearedCursorMarker(
                                             sinceISO: effectiveProgress.sinceISO,
                                             observedScanGeneration: effectiveProgress.effectiveScanGeneration
@@ -3996,7 +4014,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 firstIssueUpdatedAt: currentFirstUpd,
                                 lastPageLastIssueNumber: headLastNum,
                                 lastPageLastIssueUpdatedAt: headLastUpd,
-                                scanGeneration: progress.effectiveScanGeneration + 1,
+                                scanGeneration: FeedbackDiscoveryProgress.checkedNextScanGeneration(after: progress.effectiveScanGeneration),
                                 perPage: effectivePerPage
                             )
                             if discoveryMaxPages <= 1 || !headCheck.hasMore {
@@ -4107,7 +4125,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             anyHasMorePages = true
                         }
                         if rateLimited { break }
-                    } else {
+                    } else if !self.hasPendingManualLinkIntent(for: report.incident) {
                         self.pendingClearedDiscoveryProgress[report.incident] = FeedbackClearedCursorMarker(
                             sinceISO: effectiveProgress.sinceISO,
                             observedScanGeneration: effectiveProgress.effectiveScanGeneration
@@ -4252,7 +4270,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                             // back to page 1 of the original `sinceISO` with a bumped scanGeneration so
                             // earlier deletions can never permanently skip a shifted reply (H13-16).
                             startPage = 1
-                            currentScanGen = cursor.effectiveScanGeneration + 1
+                            currentScanGen = FeedbackCommentCursor.checkedNextScanGeneration(after: cursor.effectiveScanGeneration)
                             currentPerPage = cursor.effectivePerPage
                             baseMaxDate = nil
                             baseMaxID = nil
@@ -4393,7 +4411,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                         pageResult = fetched
                                     } else {
                                         // Shift detected at resumed boundary: bump scanGeneration, reset tentative watermark, and rescan from page 1.
-                                        currentScanGen += 1
+                                        currentScanGen = FeedbackCommentCursor.checkedNextScanGeneration(after: currentScanGen)
                                         baseMaxDate = nil
                                         baseMaxID = nil
                                         expectedPrevLastID = nil
@@ -4473,7 +4491,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 guard driftRetries <= maxDriftRetries else {
                                     throw FeedbackGitHubError.pageBoundaryDrifted
                                 }
-                                currentScanGen += 1
+                                currentScanGen = FeedbackCommentCursor.checkedNextScanGeneration(after: currentScanGen)
                                 startPage = 1
                                 baseMaxDate = nil
                                 baseMaxID = nil
@@ -4485,7 +4503,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                 // page 1 of the SAME `sinceISO` (never reusing a page number across page sizes, H12-20).
                                 if let smaller = Self.nextSmallerPerPage(after: currentPerPage) {
                                     currentPerPage = smaller
-                                    currentScanGen += 1
+                                    currentScanGen = FeedbackCommentCursor.checkedNextScanGeneration(after: currentScanGen)
                                     startPage = 1
                                     baseMaxDate = nil
                                     baseMaxID = nil
@@ -4522,7 +4540,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                                     maxScannedDate: baseMaxDate,
                                     maxScannedID: baseMaxID,
                                     lastPageLastCommentID: nil,
-                                    scanGeneration: currentScanGen + 1,
+                                    scanGeneration: FeedbackCommentCursor.checkedNextScanGeneration(after: currentScanGen),
                                     overLimit: true,
                                     perPage: 1
                                 )
@@ -4699,7 +4717,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             // Alternate starting phase across rate-limited runs so neither unlinked discovery nor
             // linked comment polling can starve the other (H14-22).
             let hasDiscoveryWork = self.state.reports.contains { report in
-                guard report.issue == nil else { return false }
+                guard report.issue == nil, !report.isAutomaticDiscoveryDisabledByExclusionOverflow else { return false }
                 if let p = report.discoveryProgress { return !p.overLimit }
                 return true
             }

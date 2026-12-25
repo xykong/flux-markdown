@@ -1729,11 +1729,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
 
         var inMemoryStates: [PreservedMaterialState] = []
         if let open = retained[incidentID] {
-            // H19-05: Treat the live open material editor as authoritative over its own RAM
+            // H19-05 & H31-04: Treat the live open material editor as authoritative over its own RAM
             // backing snapshot (which `init` already hydrated including any retained alternates)
-            // so deleted/redacted text is never reintroduced on export.
+            // using a stable live export revision that rotates ONLY when export inputs actually
+            // change so repeated current-version retries on an unchanged open editor converge cleanly.
             if open.hasUserEditedLocalMaterials {
-                inMemoryStates.append(open.currentPreservedStateSnapshot())
+                inMemoryStates.append(open.stableLiveExportStateSnapshot())
             }
         } else if let preserved = preservedStates[incidentID] ?? spillingEvictedStates[incidentID] {
             inMemoryStates.append(preserved)
@@ -3732,6 +3733,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var packageDigestSHA256: String?
     private var packageSelectionRevision: UInt64 = 0
     private var activeSnapshotID = UUID()
+    /// H31-04: Stable version UUID for live in-memory export snapshots that rotates ONLY when
+    /// export-relevant inputs actually change, preventing repeated current-version retries from
+    /// looping on a fresh random UUID while still requiring review after any genuine edit.
+    private var liveExportVersionSignature: String? = nil
+    private var liveExportVersionID = UUID()
     private var sampleSlot: MaterialSlot
     private var documentSlot: MaterialSlot?
     private var previousDocumentSlot: MaterialSlot?
@@ -3861,6 +3867,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         toggleFailureDiagnostics()
     }
     static var retainedCountForTesting: Int { retained.count }
+    static func retainedForTesting(incidentID: UUID) -> FeedbackMaterialWindow? { retained[incidentID] }
     static var preservedStateCountForTesting: Int { preservedStates.count }
     static var preservedTotalBytesForTesting: Int {
         preservedStates.values.reduce(0) { $0 + $1.approximateByteSize }
@@ -4017,6 +4024,47 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             diagnosticsContentRevision: draft.diagnosticsContentRevision,
             textEditRevision: draft.textEditRevision
         )
+    }
+
+    private func currentLiveExportContentSignature() -> String {
+        func slotSig(_ slot: MaterialSlot?) -> String {
+            guard let slot else { return "<nil>" }
+            let resourcesSig = slot.resources.map { $0.path }.sorted().joined(separator: ",")
+            return Self.textCoverageSignature(
+                "\(slot.text)\u{0}\(slot.displayName ?? "")\u{0}\(slot.provenance)\u{0}\(resourcesSig)"
+            )
+        }
+        let altSigs = retainedAlternates.map { alt -> String in
+            let parts = [
+                slotSig(alt.sampleSlot),
+                slotSig(alt.documentSlot),
+                slotSig(alt.previousDocumentSlot),
+                Self.textCoverageSignature(alt.notes),
+                alt.includeDiagnostics ? "1" : "0",
+                alt.customDiagnostics.map { Self.textCoverageSignature($0) } ?? "<nil>",
+            ]
+            return Self.textCoverageSignature(parts.joined(separator: "\u{0}"))
+        }.sorted().joined(separator: "|")
+        let parts = [
+            slotSig(sampleSlot),
+            slotSig(documentSlot),
+            slotSig(previousDocumentSlot),
+            Self.textCoverageSignature(draft.notes),
+            draft.includeDiagnostics ? "1" : "0",
+            draft.customDiagnostics.map { Self.textCoverageSignature($0) } ?? "<nil>",
+            altSigs,
+        ]
+        return Self.textCoverageSignature(parts.joined(separator: "\u{0}"))
+    }
+
+    private func stableLiveExportStateSnapshot() -> PreservedMaterialState {
+        commitCurrentEditorText()
+        let sig = currentLiveExportContentSignature()
+        if liveExportVersionSignature != sig {
+            liveExportVersionSignature = sig
+            liveExportVersionID = UUID()
+        }
+        return currentPreservedStateSnapshot(version: liveExportVersionID)
     }
 
     private func currentPreservedStateSnapshot(version: UUID = UUID()) -> PreservedMaterialState {
@@ -4300,7 +4348,32 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
-    init(_ draft: IncidentDraft) {
+    /// H31-01: Create an isolated working copy of `incoming` so editing notes or toggling
+    /// `Include diagnostics` inside the materials editor NEVER mutates an already-open
+    /// `IncidentReportWindow`'s shared `IncidentDraft` before explicit handoff.
+    private static func isolatedWorkingDraft(from incoming: IncidentDraft) -> IncidentDraft {
+        let copy = IncidentDraft(incoming.incident)
+        copy.includeDiagnostics = incoming.includeDiagnostics
+        copy.restoreNotes(incoming.notes)
+        copy.customDiagnostics = incoming.customDiagnostics
+        copy.textEditRevision = incoming.textEditRevision
+        copy.diagnosticsEditRevision = incoming.diagnosticsEditRevision
+        copy.diagnosticsContentRevision = incoming.diagnosticsContentRevision
+        copy.explicitDiagnosticsChoice = incoming.explicitDiagnosticsChoice
+        copy.requiresDiagnosticsReview = incoming.requiresDiagnosticsReview
+        copy.materialRevision = incoming.materialRevision
+        copy.explicitMaterialSelection = incoming.explicitMaterialSelection
+        copy.materialContext = incoming.materialContext
+        copy.attachmentResources = incoming.attachmentResources
+        copy.includeDocument = incoming.includeDocument
+        copy.shareAttachment = incoming.shareAttachment
+        copy.handoffMaterialUnavailableNotice = incoming.handoffMaterialUnavailableNotice
+        copy.handoffMaterialUnavailableReason = incoming.handoffMaterialUnavailableReason
+        return copy
+    }
+
+    init(_ incomingDraft: IncidentDraft) {
+        let draft = Self.isolatedWorkingDraft(from: incomingDraft)
         self.draft = draft
         self.handoffRevision = draft.materialRevision
         let id = draft.incident.id

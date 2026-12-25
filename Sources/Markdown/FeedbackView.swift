@@ -30,6 +30,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let header = "Incident: \(incident.id.uuidString)\n"
             return header + notes + (includeDiagnostics ? "\n\n" + diagnostics : "")
         }
+
+        /// H31-02: True when the user explicitly edited the diagnostic text and later disabled
+        /// diagnostic inclusion, so `fullReport` omits those unique edits.
+        var hasExcludedUserEditedDiagnostics: Bool {
+            userEditedDiagnostics
+                && !includeDiagnostics
+                && !diagnostics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
     }
 
     /// Owner-bound Discard Draft failure record so switching/restoring to another draft B
@@ -4811,6 +4819,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             let oldestNotesRev = oldest.notesEditRevision
             let oldestDiagRev = oldest.diagnosticsEditRevision
             let oldestDiagContentRev = oldest.diagnosticsContentRevision
+            let oldestHasExcludedEditedDiagnostics = oldest.hasExcludedUserEditedDiagnostics
             let initialMaterialEditRev = FeedbackMaterialWindow.currentMaterialEditRevision(for: oldestID)
             let activeID = trackingIncident.id
             let activeNotesRev = notesEditRevision
@@ -4951,10 +4960,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 completion(false)
                                 return
                             }
-                            // H22-35: When diagnostics are included and retained alternate versions
-                            // contain distinct edited diagnostic text not covered by the text-only
-                            // supplement, keep the draft and alternates recoverable instead of evicting!
-                            if hadDistinctAlternateDiagnostics {
+                            // H22-35 & H31-02: When retained alternate material versions OR the
+                            // archived draft itself hold user-edited diagnostic text omitted from
+                            // the exported file (e.g. diagnostics excluded after editing), keep the
+                            // oldest draft recoverable instead of silently discarding those edits!
+                            if hadDistinctAlternateDiagnostics || oldestHasExcludedEditedDiagnostics {
                                 self.setManagedStatusKey("Saved text-only copy of the oldest draft. Alternate diagnostic edits were retained until you review or explicitly discard the draft.")
                                 completion(false)
                                 return

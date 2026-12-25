@@ -91,7 +91,18 @@ struct FeedbackDiscoveryProgress: Codable, Equatable {
     var pendingBoundaryLastIssueNumber: Int? = nil
     var pendingBoundaryLastIssueUpdatedAt: String? = nil
 
-    var effectiveScanGeneration: Int { scanGeneration ?? 1 }
+    /// H31-09: Upper bound on persisted scan generations so incrementing on restart can never overflow `Int`.
+    static let maxScanGeneration = Int.max - 1
+
+    static func checkedNextScanGeneration(after current: Int) -> Int {
+        guard current >= 1, current < maxScanGeneration else { return 1 }
+        return current + 1
+    }
+
+    var effectiveScanGeneration: Int {
+        guard let scanGeneration, (1...Self.maxScanGeneration).contains(scanGeneration) else { return 1 }
+        return scanGeneration
+    }
     var effectivePerPage: Int {
         guard let perPage, (1...100).contains(perPage) else { return 100 }
         return perPage
@@ -118,7 +129,18 @@ struct FeedbackCommentCursor: Codable, Equatable {
     var pendingBoundaryCheckPage: Int? = nil
     var pendingBoundaryCheckExpectedID: Int64? = nil
 
-    var effectiveScanGeneration: Int { scanGeneration ?? 1 }
+    /// H31-09: Upper bound on persisted scan generations so incrementing on restart can never overflow `Int`.
+    static let maxScanGeneration = Int.max - 1
+
+    static func checkedNextScanGeneration(after current: Int) -> Int {
+        guard current >= 1, current < maxScanGeneration else { return 1 }
+        return current + 1
+    }
+
+    var effectiveScanGeneration: Int {
+        guard let scanGeneration, (1...Self.maxScanGeneration).contains(scanGeneration) else { return 1 }
+        return scanGeneration
+    }
     var isOverLimit: Bool { overLimit ?? false }
     var effectivePerPage: Int {
         guard let perPage, (1...100).contains(perPage) else { return 100 }
@@ -652,16 +674,19 @@ struct FeedbackFollowUpState: Codable {
     mutating func removeReportForRebase(incident: UUID) {
         reports.removeAll { $0.incident == incident }
     }
-    mutating func associate(incident: UUID, candidates: [FeedbackIssue], manual: Bool = false, allowExcluded: Bool = false, compact: Bool = true) throws {
+    mutating func associate(incident: UUID, candidates: [FeedbackIssue], manual: Bool = false, bodyAlreadyVerified: Bool = false, allowExcluded: Bool = false, compact: Bool = true) throws {
         guard let index = reports.firstIndex(where: { $0.incident == incident }) else { throw FeedbackStateError.association }
         let excluded = reports[index].effectiveExcludedIssueNumbers
+        // H31-08: Separate verified body-marker proof (`bodyAlreadyVerified`) from explicit user
+        // relink authority (`manual` / `allowExcluded`) so automatic discovery never bypasses
+        // `excludedIssueOverflow` after >64 unlinks.
         if !manual && !allowExcluded && reports[index].isAutomaticDiscoveryDisabledByExclusionOverflow {
             throw FeedbackStateError.association
         }
         let matches = candidates.filter { issue in
             guard issue.number > 0 else { return false }
             if !allowExcluded && excluded.contains(issue.number) { return false }
-            return manual || issue.body.components(separatedBy: .newlines).contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "Incident: \(incident.uuidString)" }
+            return manual || bodyAlreadyVerified || issue.body.components(separatedBy: .newlines).contains { $0.trimmingCharacters(in: .whitespacesAndNewlines) == "Incident: \(incident.uuidString)" }
         }
         guard matches.count == 1,
               !reports.contains(where: { $0.incident != incident && $0.issue?.number == matches[0].number }) else { throw FeedbackStateError.association }
@@ -935,7 +960,7 @@ struct FeedbackFollowUpState: Codable {
                             iso.date(from: dp.sinceISO) != nil,
                             (dp.firstIssueNumber == nil || dp.firstIssueNumber! > 0),
                             (dp.lastPageLastIssueNumber == nil || dp.lastPageLastIssueNumber! > 0),
-                            (dp.scanGeneration == nil || dp.scanGeneration! >= 1),
+                            (dp.scanGeneration == nil || (1...FeedbackDiscoveryProgress.maxScanGeneration).contains(dp.scanGeneration!)),
                             (dp.perPage == nil || (1...100).contains(dp.perPage!)),
                             dp.matchedIssues.allSatisfy({ $0.number > 0 }),
                             Set(dp.matchedIssues.map(\.number)).count == dp.matchedIssues.count else {
@@ -948,7 +973,7 @@ struct FeedbackFollowUpState: Codable {
                             !cc.sinceISO.isEmpty,
                             iso.date(from: cc.sinceISO) != nil,
                             (cc.lastPageLastCommentID == nil || cc.lastPageLastCommentID! > 0),
-                            (cc.scanGeneration == nil || cc.scanGeneration! >= 1),
+                            (cc.scanGeneration == nil || (1...FeedbackCommentCursor.maxScanGeneration).contains(cc.scanGeneration!)),
                             (cc.perPage == nil || (1...100).contains(cc.perPage!)) else {
                           return false
                       }
@@ -957,11 +982,30 @@ struct FeedbackFollowUpState: Codable {
               }) else { throw FeedbackStateError.invalidData }
     }
 
+    /// H31-09: Reset unusable overflowing cursor generations (e.g. `scanGeneration == Int.max`)
+    /// during load while preserving the linked report, replies, and watermarks.
+    private mutating func normalizeOverflowingCursorGenerations() {
+        for idx in reports.indices {
+            if let cc = reports[idx].commentCursor,
+               let gen = cc.scanGeneration,
+               gen > FeedbackCommentCursor.maxScanGeneration {
+                reports[idx].commentCursor = nil
+            }
+            if let dp = reports[idx].discoveryProgress,
+               let gen = dp.scanGeneration,
+               gen > FeedbackDiscoveryProgress.maxScanGeneration {
+                reports[idx].discoveryProgress = nil
+            }
+        }
+    }
+
     static func load(from url: URL) throws -> Self {
         let data = try BoundedFileReader.read(url, maxBytes: Self.maxEncodedBytes)
         var state = try JSONDecoder().decode(Self.self, from: data)
-        // Normalize equal primary/conflict pairs on load before enforcing invariants (Q22-45).
+        // Normalize equal primary/conflict pairs and unusable overflowing cursor generations on load
+        // before enforcing storage invariants (Q22-45, H31-09).
         state.normalizeEqualPrimaryAndConflict()
+        state.normalizeOverflowingCursorGenerations()
         try state.validateForStorage()
         return state
     }
