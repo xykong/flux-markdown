@@ -31,9 +31,11 @@ case .defaultMDState:
     let lang = AppearancePreference.readOnlyUILanguage()
     switch QuickLookRegistration.captureValidatedEditorState() {
     case .valid(let state):
-        let data = try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
-        let delivered = CLITerminalIO.writeBounded(data, to: STDOUT_FILENO)
-        exit(delivered ? 0 : 1)
+        let exitCode = try CLITerminalIO.deliverDefaultMDStateResult(
+            state: state,
+            languagePreference: lang
+        )
+        exit(exitCode)
     case .unrepresentable(let invalidTypes):
         let errText = CLIErrorGuidance.formatUnrepresentableEditorState(
             invalidTypes: invalidTypes,
@@ -81,9 +83,13 @@ case .repairQuickLook(let editorStateJSON):
     exit(exitCode)
 
 case .quickLookDiagnostics:
-    let summary = QuickLookRegistration.diagnosticSummary() + "\n"
-    let delivered = CLITerminalIO.writeBounded(Data(summary.utf8), to: STDOUT_FILENO)
-    exit(delivered ? 0 : 1)
+    let lang = AppearancePreference.readOnlyUILanguage()
+    let summary = QuickLookRegistration.diagnosticSummary()
+    let exitCode = CLITerminalIO.deliverQuickLookDiagnosticsResult(
+        summary: summary,
+        languagePreference: lang
+    )
+    exit(exitCode)
 
 case .quickLookSelfTest(let probeToken):
     let lang = AppearancePreference.readOnlyUILanguage()

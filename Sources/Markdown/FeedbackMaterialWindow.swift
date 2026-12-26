@@ -4969,6 +4969,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         invalidatePendingZIP(clearStatusMessage: false)
         updateFiles()
         updateActionAvailability()
+        // H32-02: Synchronize recovered notes/diagnostics back to the parent report window
+        // when this incident is active there and has no newer local edits.
+        GeneralFeedbackDraftStore.shared.adoptRecoveredMaterialMetadataIfUnedited(from: draft)
     }
 
     /// Schedules bounded background revision capture when a timed-out/thawed spill arbiter committed

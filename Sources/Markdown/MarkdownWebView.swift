@@ -699,6 +699,9 @@ struct MarkdownWebView: NSViewRepresentable {
         /// during an A -> B rebind gap (before B's DOM commits) never resolve against B's folder (H13-05).
         private var committedDOMFileURL: URL?
         private var committedDOMCanonicalPath: String?
+        internal var committedDOMCanonicalPathForTesting: String? { committedDOMCanonicalPath }
+        private var inFlightLateCanonicalBind: (generation: String, canonicalPath: String)?
+        internal var lastLateReadingIdentityBindResultForTesting: (generation: String, bound: Bool)?
         private var committedDOMGeneration: String?
         private var isDOMMountedForCurrentURL = false
         private var stagedDOMFileURLByGeneration: [String: URL?] = [:]
@@ -1192,9 +1195,18 @@ struct MarkdownWebView: NSViewRepresentable {
                 case .failure(let error):
                     let nsError = error as NSError
                     os_log("Position navigation failed (domain=%{public}@ code=%ld)", log: self.logger, type: .error, nsError.domain, nsError.code)
-                    // Retain/retry this explicit position handoff on transport error or native timeout (H11-35, H22-17, H23-08, H31-07).
-                    // Bind the Try Again action strictly to `seq` so a superseded jump can never navigate
-                    // back to an obsolete target after a newer position request or plain open!
+                    // Retire any superseded position-jump notice from an earlier scope before
+                    // showing the latest failure so older notices never accumulate (H32-06).
+                    for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
+                        where !n.isFallbackOverlay
+                            && (n.noticeGroupKey?.hasPrefix("position-jump:") == true)
+                            && n.noticeGroupKey != positionNoticeGroupKey {
+                        n.removeFromSuperview()
+                    }
+                    // Retain/retry this explicit position handoff on transport error or native timeout (H11-35, H22-17, H23-08, H31-07, H32-06).
+                    // Bind the Try Again action to the mounted file and `seq` (not the pre-reload scope)
+                    // so reloading the same file keeps Try Again executable while any newer explicit
+                    // position jump still supersedes this attempt cleanly.
                     self.showFailure(
                         .search,
                         guidance: "Could not jump to the requested position in this document. Try again.",
@@ -1203,18 +1215,29 @@ struct MarkdownWebView: NSViewRepresentable {
                         recovery: { [weak self, weak webView] in
                             guard let self, let webView,
                                   self.currentWebView === webView,
-                                  self.currentFileURL == fileURL,
-                                  self.errorRegistry.scope == capturedScope else { return }
+                                  self.currentFileURL == fileURL else { return }
+                            guard self.latestPositionNavigationSequence == seq else {
+                                for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
+                                    where !n.isFallbackOverlay && n.noticeGroupKey == positionNoticeGroupKey {
+                                    n.removeFromSuperview()
+                                }
+                                return
+                            }
                             for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
-                                where !n.isFallbackOverlay && n.noticeGroupKey == positionNoticeGroupKey {
+                                where !n.isFallbackOverlay && (n.noticeGroupKey?.hasPrefix("position-jump:") == true) {
                                 n.removeFromSuperview()
                             }
-                            guard self.latestPositionNavigationSequence == seq else { return }
                             if !self.isDOMMountedForCurrentURL {
                                 self.retryPreview()
                                 return
                             }
-                            self.navigateToExplicitPosition(position, in: webView, for: fileURL, canonicalPath: canonicalPath, pendingID: nil)
+                            self.navigateToExplicitPosition(
+                                position,
+                                in: webView,
+                                for: fileURL,
+                                canonicalPath: self.currentCanonicalFilePath ?? canonicalPath,
+                                pendingID: nil
+                            )
                         },
                         dismissesOnRecovery: false,
                         attemptSequence: seq,
@@ -1224,13 +1247,20 @@ struct MarkdownWebView: NSViewRepresentable {
                     let found = (value as? Bool) == true
                     os_log("Position navigation found target=%{public}d", log: self.logger, type: .info, found ? 1 : 0)
                     if found {
-                        // H31-07: Retire any superseded position-jump notice for this document while
-                        // leaving independent Find failures and feedback fallback overlays intact.
+                        // H31-07, H32-06: Retire any superseded position-jump notice across scopes
+                        // for this document while leaving independent Find failures and feedback
+                        // fallback overlays intact.
                         for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
-                            where !n.isFallbackOverlay && n.noticeGroupKey == positionNoticeGroupKey {
+                            where !n.isFallbackOverlay && (n.noticeGroupKey?.hasPrefix("position-jump:") == true) {
                             n.removeFromSuperview()
                         }
                     } else {
+                        for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
+                            where !n.isFallbackOverlay
+                                && (n.noticeGroupKey?.hasPrefix("position-jump:") == true)
+                                && n.noticeGroupKey != positionNoticeGroupKey {
+                            n.removeFromSuperview()
+                        }
                         // Surface missing heading/line target with Find bound to the mounted file
                         // so same-file rerenders keep Find working; retain the notice until Find
                         // actually confirms opening (`true`) or a later position jump succeeds (H11-35, H14-12, H16-13, H23-08, H31-07).
@@ -3632,6 +3662,15 @@ struct MarkdownWebView: NSViewRepresentable {
                                         || ([.exportHTML, .exportPDF].contains(notice.failureKind) && notice.hasRenderingBlocker)) {
                                 notice.removeFromSuperview()
                             }
+                            // H32-05: When a same-file reload promotes a new incident scope while a
+                            // terminal PDF export failure notice remains visible, keep its frozen
+                            // diagnostics intact and update its primary button to "Export Again".
+                            for notice in webView.subviews.compactMap({ $0 as? IncidentNotice })
+                                where !notice.isFallbackOverlay
+                                    && notice.failureKind == .exportPDF
+                                    && notice.incidentScope != self.errorRegistry.scope {
+                                notice.updateRecoveryTitleKey("Export Again")
+                            }
                             self.starReminder?.rendered()
                             self.usage.rendered()
                             if let fileURL {
@@ -3680,29 +3719,66 @@ struct MarkdownWebView: NSViewRepresentable {
                   committedDOMCanonicalPath == nil || committedDOMCanonicalPath == canonicalPath else {
                 return
             }
-            committedDOMCanonicalPath = canonicalPath
-            stagedDOMCanonicalPathByGeneration[boundGeneration] = canonicalPath
+            if let inFlight = inFlightLateCanonicalBind,
+               inFlight.generation == boundGeneration,
+               inFlight.canonicalPath == canonicalPath {
+                return
+            }
             let docID = ReadingJourneyStore.documentID(canonicalPath: canonicalPath)
             let savedState = ReadingJourneyStore.shared.state(canonicalPath: canonicalPath)
             let savedObj = savedState?.object
             bindReadingIdentityEvaluatorForTesting?(docID, boundGeneration, savedObj)
-            var jsArgs: [String: Any] = [
+            // H32-04: Always pass `saved` (using NSNull() when no saved state exists) so
+            // WKWebView's `callAsyncJavaScript` never throws `ReferenceError: saved is not defined`,
+            // and require a `true` result for the same render generation before considering the
+            // renderer's reading identity bound.
+            inFlightLateCanonicalBind = (boundGeneration, canonicalPath)
+            let jsArgs: [String: Any] = [
                 "docId": docID,
                 "generation": boundGeneration,
+                "saved": savedObj ?? NSNull(),
             ]
-            if let savedObj {
-                jsArgs["saved"] = savedObj
-            }
             webView.callAsyncJavaScript(
                 "return window.bindReadingDocumentIdentity?.(docId, generation, saved) ?? false;",
                 arguments: jsArgs,
                 in: nil,
-                in: .page,
-                completionHandler: nil
-            )
-            ReadingJourneyBridge.restore(webView, canonicalPath: canonicalPath)
-            applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
-            ReadingJourneyBridge.update(webView)
+                in: .page
+            ) { [weak self, weak webView] result in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    if self.inFlightLateCanonicalBind?.generation == boundGeneration
+                        && self.inFlightLateCanonicalBind?.canonicalPath == canonicalPath {
+                        self.inFlightLateCanonicalBind = nil
+                    }
+                    guard let webView,
+                          self.currentWebView === webView,
+                          self.currentFileURL == fileURL,
+                          self.committedDOMFileURL == fileURL,
+                          self.isDOMMountedForCurrentURL,
+                          self.committedDOMGeneration == boundGeneration else {
+                        return
+                    }
+                    let bound: Bool
+                    switch result {
+                    case .success(let value):
+                        bound = (value as? Bool) == true
+                    case .failure(let error):
+                        bound = false
+                        os_log("Late reading identity bind failed: %{public}@", log: self.logger, type: .error, error.localizedDescription)
+                    }
+                    self.lastLateReadingIdentityBindResultForTesting = (boundGeneration, bound)
+                    if bound {
+                        self.committedDOMCanonicalPath = canonicalPath
+                        self.stagedDOMCanonicalPathByGeneration[boundGeneration] = canonicalPath
+                        ReadingJourneyBridge.restore(webView, canonicalPath: canonicalPath)
+                        self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
+                        ReadingJourneyBridge.update(webView)
+                    } else {
+                        self.applyPendingPosition(in: webView, for: fileURL, canonicalPath: canonicalPath)
+                        ReadingJourneyBridge.update(webView)
+                    }
+                }
+            }
         }
 
         private func dispatchNextThemeUpdate(in webView: WKWebView) {
@@ -4641,10 +4717,11 @@ struct MarkdownWebView: NSViewRepresentable {
                     incident: incident,
                     recoveryTitle: "Choose Another Folder",
                     recovery: { [weak coordinator] in
-                        // Re-verify original document & scope at click time so retry NEVER exports B (H9-11).
+                        // H9-11 & H32-05: Re-verify the active document URL at click time so retry
+                        // NEVER exports a different file B, while allowing a reloaded render of the
+                        // same file (with a newer incident scope) to start PDF export in one click.
                         guard let coordinator,
-                              coordinator.currentFileURL == expectedFileURL,
-                              coordinator.errorRegistry.scope == exportScope else {
+                              coordinator.currentFileURL == expectedFileURL else {
                             if let expectedFileURL {
                                 if let reopenOriginalDocument {
                                     reopenOriginalDocument(expectedFileURL)
@@ -4858,8 +4935,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                 recoveryTitle: "Choose Another Folder",
                                 recovery: { [weak self] in
                                     guard let self,
-                                          self.currentFileURL == expectedFileURL,
-                                          self.errorRegistry.scope == exportScope else {
+                                          self.currentFileURL == expectedFileURL else {
                                         if let expectedFileURL {
                                             if let reopenOverride {
                                                 reopenOverride(expectedFileURL)

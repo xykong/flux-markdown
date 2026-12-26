@@ -884,3 +884,5 @@
 "Opens GitHub with this error without system information. You confirm publication there." = "Opens GitHub with this error without system information. You confirm publication there.";
 "This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file.";
 "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F.";
+"Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again." = "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again.";
+"Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again." = "Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again.";

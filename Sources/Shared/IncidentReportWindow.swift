@@ -77,6 +77,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     private let defaultDocumentReplaceTimeout: TimeInterval = 15.0
     private var saveReportAttemptID: UInt64 = 0
     private var statusErrorRevision: UInt64 = 0
+    private var deleteStatusErrorRevision: UInt64? = nil
     private var activeVerifyToken: UUID?
     private var activeVerifyCancel: AttachmentPrepareCancellationToken?
     private var activeVerifyTimeoutWorkItem: DispatchWorkItem?
@@ -1283,14 +1284,18 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
     /// True if the package contents (excluding public-sharing visibility) match a previously prepared ZIP.
     private func matchesPackageInputs(_ a: ConsentSnapshot, _ b: ConsentSnapshot) -> Bool {
+        matchesPackageInputsIgnoringMaterialRevision(a, b) &&
+        a.materialRevision == b.materialRevision
+    }
+
+    private func matchesPackageInputsIgnoringMaterialRevision(_ a: ConsentSnapshot, _ b: ConsentSnapshot) -> Bool {
         a.includeDocument == b.includeDocument &&
         a.includeDiagnostics == b.includeDiagnostics &&
         a.document == b.document &&
         a.mode == b.mode &&
         a.resources == b.resources &&
         (!a.includeDiagnostics || a.notes == b.notes) &&
-        a.customDiagnostics == b.customDiagnostics &&
-        a.materialRevision == b.materialRevision
+        a.customDiagnostics == b.customDiagnostics
     }
 
     private func persistedBlockingMessage() -> String? {
@@ -1713,6 +1718,23 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         statusErrorRevision &+= 1
         status.stringValue = message
         syncStatusBannerAppearance(for: message)
+    }
+
+    /// Marks the current actionable error as originating from an attachment deletion attempt so
+    /// every subsequent terminal deletion success clears that stale warning while preserving any
+    /// unrelated newer failure that advanced `statusErrorRevision` afterward (H32-07).
+    private func setDeleteActionableStatusError(_ message: String) {
+        setActionableStatusError(message)
+        deleteStatusErrorRevision = statusErrorRevision
+    }
+
+    private func clearDeleteStatusErrorIfCurrent() {
+        guard let rev = deleteStatusErrorRevision, rev == statusErrorRevision else {
+            deleteStatusErrorRevision = nil
+            return
+        }
+        deleteStatusErrorRevision = nil
+        updateStatus(failed: nil, rebuildAttachmentIfNeeded: false)
     }
 
     func updateStatus(
@@ -2846,13 +2868,13 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.refreshAttachmentInfoFromPersistedState()
                 switch self.displayedDeleteJobState {
                 case .keyed:
-                    self.setActionableStatusError(ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it."))
+                    self.setDeleteActionableStatusError(ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it."))
                 case .transientReadFailure:
-                    self.setActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
+                    self.setDeleteActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
                 case .corruptJournal:
-                    self.setActionableStatusError(ErrorFeedback.text("Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally."))
+                    self.setDeleteActionableStatusError(ErrorFeedback.text("Local attachment record is damaged and cannot delete remote uploads. Click again to discard locally."))
                 case .none:
-                    self.status.stringValue = ""
+                    self.clearDeleteStatusErrorIfCurrent()
                 }
                 self.updateSubmitAvailability()
             }
@@ -2866,11 +2888,12 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 switch inspection {
                 case .loaded:
                     self.refreshAttachmentInfoFromPersistedState()
-                    self.setActionableStatusError(ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing."))
+                    self.setDeleteActionableStatusError(ErrorFeedback.text("Referenced files changed since review. Review the updated attachment before continuing."))
                 case .absent:
                     self.refreshAttachmentInfoFromPersistedState()
+                    self.clearDeleteStatusErrorIfCurrent()
                 case .transientIOError:
-                    self.setActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
+                    self.setDeleteActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
                 case .corruptJournal:
                     guard self.confirmLocalDiscardOfCorruptJournal() else { return }
                     self.startRevokeTask(incidentID: incidentID, targetKey: nil, discardCorruptOnly: true)
@@ -2919,6 +2942,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Local attachment draft discarded.")
+                    self.clearDeleteStatusErrorIfCurrent()
+                    self.syncManualCopyFallbackIfVisible()
                 case .keyMismatch:
                     // Another process replaced the job with a new key; rebind off-main and require renewed review (H5-09, H9-32, Q11-15).
                     let fresh = await self.inspectMetadataOffMain(incidentID)
@@ -2926,7 +2951,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.cachedMetadataInspection = fresh
                     self.applyDeleteJobBinding(from: fresh, forceRebind: true)
                     self.refreshAttachmentInfoFromPersistedState()
-                    self.status.stringValue = ErrorFeedback.text("Attachment changed since review. Review the updated attachment before deleting.")
+                    self.setDeleteActionableStatusError(ErrorFeedback.text("Attachment changed since review. Review the updated attachment before deleting."))
                 case .notFound:
                     // H30-04: Missing local record proves only local absence — never claim the
                     // local draft was discarded or that a remote upload was removed! Match My Feedback's
@@ -2950,6 +2975,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     } else {
                         self.attachmentInfo.stringValue = missingMsg
                     }
+                    self.deleteStatusErrorRevision = nil
                     self.setActionableStatusError(missingMsg)
                     self.syncManualCopyFallbackIfVisible()
                 case .serverRevoked:
@@ -2961,6 +2987,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("Uploaded attachment deleted.")
+                    self.clearDeleteStatusErrorIfCurrent()
+                    self.syncManualCopyFallbackIfVisible()
                 case .absentOnServerDiscarded:
                     self.draft.uploadedAttachment = nil
                     self.draft.uploadedAttachmentReference = nil
@@ -2970,20 +2998,22 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     self.invalidateInFlightAttachmentWork()
                     self.deleteAttachment.isHidden = true
                     self.attachmentInfo.stringValue = ErrorFeedback.text("No server upload was found; local draft removed.")
+                    self.clearDeleteStatusErrorIfCurrent()
+                    self.syncManualCopyFallbackIfVisible()
                 case .recoveredValid:
                     let fresh = await self.inspectMetadataOffMain(incidentID)
                     guard !self.isClosed else { return }
                     self.cachedMetadataInspection = fresh
                     self.applyDeleteJobBinding(from: fresh, forceRebind: true)
                     self.refreshAttachmentInfoFromPersistedState()
-                    self.setActionableStatusError(ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it."))
+                    self.setDeleteActionableStatusError(ErrorFeedback.text("Attachment record is readable again. Review and click Delete Uploaded Attachment to remove it."))
                 case .pendingConfirmation:
                     let fresh = await self.inspectMetadataOffMain(incidentID)
                     guard !self.isClosed else { return }
                     self.cachedMetadataInspection = fresh
                     self.applyDeleteJobBinding(from: fresh, forceRebind: false)
                     self.deleteAttachment.isHidden = false
-                    self.setActionableStatusError(ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly."))
+                    self.setDeleteActionableStatusError(ErrorFeedback.text("Deletion pending confirmation. Keep this entry and retry Delete shortly."))
                     self.updateSubmitAvailability()
                 }
             } catch FeedbackAttachmentError.transientReadError {
@@ -2992,14 +3022,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 self.cachedMetadataInspection = fresh
                 self.applyDeleteJobBinding(from: fresh, forceRebind: true)
                 self.refreshAttachmentInfoFromPersistedState()
-                self.setActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
+                self.setDeleteActionableStatusError(ErrorFeedback.text("Could not read attachment metadata. Local deletion record was preserved; check permissions and retry."))
             } catch {
                 let fresh = await self.inspectMetadataOffMain(incidentID)
                 guard !self.isClosed else { return }
                 self.cachedMetadataInspection = fresh
                 self.applyDeleteJobBinding(from: fresh, forceRebind: true)
                 self.refreshAttachmentInfoFromPersistedState()
-                self.setActionableStatusError(ErrorFeedback.text("Could not delete attachment. Keep this window and retry."))
+                self.setDeleteActionableStatusError(ErrorFeedback.text("Could not delete attachment. Keep this window and retry."))
             }
         }
     }
@@ -3097,6 +3127,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let diagnosticsEditRevision: UInt64
         let includeDiagnostics: Bool
         let notes: String
+        // H32-01: Preserve prior review record and resource digests across a failed document
+        // replacement so subsequent on-disk resource edits cannot bypass review before upload.
+        let reviewedPackage: ReviewedPackage?
+        let reviewedResourceDigests: [String: String]?
     }
 
     private func capturePriorSelectionSnapshot() -> PriorDocumentSelectionSnapshot {
@@ -3119,7 +3153,9 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             textEditRevision: draft.textEditRevision,
             diagnosticsEditRevision: draft.diagnosticsEditRevision,
             includeDiagnostics: draft.includeDiagnostics,
-            notes: notes.string
+            notes: notes.string,
+            reviewedPackage: reviewedPackage,
+            reviewedResourceDigests: reviewedResourceDigests
         )
     }
 
@@ -3305,6 +3341,14 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 draft.includeDocument = priorSelection.includeDocument
                 draft.restoredSourceDocumentMissing = priorSelection.restoredSourceDocumentMissing
                 draft.preparedAttachmentJobKey = priorSelection.preparedAttachmentJobKey
+                draft.materialRevision &+= 1
+                displayedMaterialRevision = draft.materialRevision
+                pendingConsent = nil
+                // H32-01: Restore prior resource digests so any subsequent rebuild still detects
+                // on-disk resource modifications, and rebind `reviewedPackage` to the new material
+                // revision ONLY when prior inputs and verified ZIP still match; otherwise rebuild
+                // locally without retaining unverified approval.
+                reviewedResourceDigests = priorSelection.reviewedResourceDigests
                 if editsInvalidatedPriorReceipt {
                     draft.shareAttachment = false
                     draft.restoredUpload = false
@@ -3313,22 +3357,46 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                     draft.attachmentZipSHA256 = nil
                     draft.attachmentZipVerified = false
                     draft.clearUploadedReceipt()
+                    reviewedPackage = nil
                 } else {
                     draft.shareAttachment = priorSelection.shareAttachment
                     draft.restoredUpload = priorSelection.restoredUpload
-                    draft.attachmentURL = priorSelection.attachmentURL
-                    draft.attachmentFingerprint = priorSelection.attachmentFingerprint
-                    draft.attachmentZipSHA256 = priorSelection.attachmentZipSHA256
-                    draft.attachmentZipVerified = priorSelection.attachmentZipVerified
                     draft.uploadedAttachment = priorSelection.uploadedAttachment
                     draft.uploadedAttachmentReference = priorSelection.uploadedAttachmentReference
                     draft.uploadedAttachmentFingerprint = priorSelection.uploadedAttachmentFingerprint
                     draft.uploadedAttachmentVisibility = priorSelection.uploadedAttachmentVisibility
+                    let reboundCandidate = currentConsentSnapshot(
+                        fingerprint: priorSelection.attachmentFingerprint,
+                        zipSHA256: priorSelection.attachmentZipSHA256
+                    )
+                    if let priorReviewed = priorSelection.reviewedPackage,
+                       draft.includeDocument,
+                       priorSelection.attachmentURL == priorReviewed.url,
+                       priorSelection.attachmentFingerprint == priorReviewed.fingerprint,
+                       priorSelection.attachmentZipSHA256 == priorReviewed.zipSHA256,
+                       priorSelection.attachmentZipVerified,
+                       matchesPackageInputsIgnoringMaterialRevision(priorReviewed.selection, reboundCandidate) {
+                        draft.attachmentURL = priorSelection.attachmentURL
+                        draft.attachmentFingerprint = priorSelection.attachmentFingerprint
+                        draft.attachmentZipSHA256 = priorSelection.attachmentZipSHA256
+                        draft.attachmentZipVerified = true
+                        reviewedPackage = ReviewedPackage(
+                            url: priorReviewed.url,
+                            fingerprint: priorReviewed.fingerprint,
+                            zipSHA256: priorReviewed.zipSHA256,
+                            selection: currentConsentSnapshot(
+                                fingerprint: priorReviewed.fingerprint,
+                                zipSHA256: priorReviewed.zipSHA256
+                            )
+                        )
+                    } else {
+                        draft.attachmentURL = nil
+                        draft.attachmentFingerprint = nil
+                        draft.attachmentZipSHA256 = nil
+                        draft.attachmentZipVerified = false
+                        reviewedPackage = nil
+                    }
                 }
-                pendingConsent = nil
-                reviewedPackage = nil
-                draft.materialRevision &+= 1
-                displayedMaterialRevision = draft.materialRevision
                 syncIncludeDocumentTitle()
                 syncManualCopyFallbackIfVisible()
                 includeFile.state = draft.includeDocument ? .on : .off

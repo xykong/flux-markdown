@@ -2287,4 +2287,54 @@ enum CLITerminalIO {
     ) -> Bool {
         writeBounded(Data("flux_register_only_ack=\(token)\n".utf8), to: fd, budgetSeconds: budgetSeconds)
     }
+
+    /// Delivers the JSON payload for `--default-md-state` with localized stderr guidance if
+    /// stdout cannot be written (H32-10).
+    @discardableResult
+    static func deliverDefaultMDStateResult(
+        state: [String: String],
+        languagePreference: String?,
+        stdoutFD: Int32 = STDOUT_FILENO,
+        stderrFD: Int32 = STDERR_FILENO,
+        budgetSeconds: TimeInterval = 2.0
+    ) throws -> Int32 {
+        let data = try JSONSerialization.data(withJSONObject: state, options: [.sortedKeys])
+        return deliverMandatoryStdoutResult(
+            operationExitCode: 0,
+            stdout: data,
+            stderr: nil,
+            stdoutDeliveryFailureNotice: CLIErrorGuidance.localized(
+                "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again.",
+                languagePreference: languagePreference
+            ),
+            stdoutFD: stdoutFD,
+            stderrFD: stderrFD,
+            budgetSeconds: budgetSeconds
+        )
+    }
+
+    /// Delivers the text summary for `--quicklook-diagnostics` with localized stderr guidance if
+    /// stdout cannot be written (H32-10).
+    @discardableResult
+    static func deliverQuickLookDiagnosticsResult(
+        summary: String,
+        languagePreference: String?,
+        stdoutFD: Int32 = STDOUT_FILENO,
+        stderrFD: Int32 = STDERR_FILENO,
+        budgetSeconds: TimeInterval = 2.0
+    ) -> Int32 {
+        let payload = summary.hasSuffix("\n") ? summary : (summary + "\n")
+        return deliverMandatoryStdoutResult(
+            operationExitCode: 0,
+            stdout: Data(payload.utf8),
+            stderr: nil,
+            stdoutDeliveryFailureNotice: CLIErrorGuidance.localized(
+                "Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again.",
+                languagePreference: languagePreference
+            ),
+            stdoutFD: stdoutFD,
+            stderrFD: stderrFD,
+            budgetSeconds: budgetSeconds
+        )
+    }
 }

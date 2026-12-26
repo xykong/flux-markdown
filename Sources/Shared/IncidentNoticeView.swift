@@ -108,7 +108,7 @@ final class IncidentNotice: NSView {
     let noticeGroupKey: String?
     private let draft: IncidentDraft
     private var guidanceKey: String?
-    private let recoveryTitleKey: String?
+    private var recoveryTitleKey: String?
     private let recovery: (() -> Void)?
     private let onDismiss: (() -> Void)?
     private let dismissesOnRecovery: Bool
@@ -313,12 +313,21 @@ final class IncidentNotice: NSView {
     }
 
     var guidanceKeyForTesting: String? { guidanceKey }
+    var recoveryTitleKeyForTesting: String? { recoveryTitleKey }
 
     /// Updates the displayed guidance key in place (e.g., when switching Preview -> Source hides
     /// Follow Changes while the truncation incident and primary recovery remain identical) (Q30-10).
     func updateGuidanceKey(_ newKey: String?) {
         guard guidanceKey != newKey else { return }
         guidanceKey = newKey
+        refreshLocalization(applyLayoutDirection: false)
+    }
+
+    /// Updates the primary recovery button title key in place while keeping the frozen incident
+    /// and diagnostics untouched (H32-05).
+    func updateRecoveryTitleKey(_ newKey: String?) {
+        guard recoveryTitleKey != newKey else { return }
+        recoveryTitleKey = newKey
         refreshLocalization(applyLayoutDirection: false)
     }
 

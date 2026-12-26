@@ -495,15 +495,16 @@ final class GeneralFeedbackDraftStore: ObservableObject {
     }
     @Published var diagnostics = "" {
         didSet {
-            // H22-37: Compare exact UTF-8 bytes so NFC/NFD edits advance revision cleanly.
-            if !isRestoringOrResetting && !oldValue.utf8.elementsEqual(diagnostics.utf8) {
-                if !isApplyingGeneratedDiagnostics && hasInitializedDiagnostics {
-                    userEditedDiagnostics = true
-                    userDiagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
-                    diagnosticsContentRevision = userDiagnosticsEditRevision
-                    retireStaleBrowserActionFailureIfNeeded()
-                    notifyOpenMaterialsWindow()
-                }
+            // H22-37, H32-02: Compare exact UTF-8 bytes so NFC/NFD edits advance revision cleanly,
+            // and record every non-programmatic edit even when `hasInitializedDiagnostics` was false
+            // (for example immediately after `restoreRecoveredUnsentDraft` in an already-open window).
+            if !isRestoringOrResetting && !isApplyingGeneratedDiagnostics && !oldValue.utf8.elementsEqual(diagnostics.utf8) {
+                hasInitializedDiagnostics = true
+                userEditedDiagnostics = true
+                userDiagnosticsEditRevision = ErrorFeedback.nextEditRevision(for: trackingIncident.id)
+                diagnosticsContentRevision = userDiagnosticsEditRevision
+                retireStaleBrowserActionFailureIfNeeded()
+                notifyOpenMaterialsWindow()
             }
         }
     }
@@ -2650,8 +2651,16 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         var excluded = Set<UUID>()
         excluded.insert(trackingIncident.id)
         for archived in previousDrafts { excluded.insert(archived.id) }
-        for failed in failedReportSaves { excluded.insert(failed.originIncidentID) }
-        for overflow in overflowFailedReportSaves { excluded.insert(overflow.originIncidentID) }
+        // H32-03: Only exclude a failed report save's incident ID when that row actually owns
+        // material reassembly (`needsMaterialReassembly == true`). A text-only failed save row
+        // cannot restore separately saved reproduction materials on disk, so excluding it would
+        // hide Restore Saved Materials from the user.
+        for failed in failedReportSaves where failed.needsMaterialReassembly {
+            excluded.insert(failed.originIncidentID)
+        }
+        for overflow in overflowFailedReportSaves where overflow.needsMaterialReassembly {
+            excluded.insert(overflow.originIncidentID)
+        }
         excluded.formUnion(FeedbackMaterialWindow.activeWindowIncidentIDs)
         FeedbackMaterialWindow.scanUnclaimedSpillDraftsAsync(excluding: excluded) { [weak self] summaries in
             Task { @MainActor [weak self] in
@@ -2665,13 +2674,59 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         }
     }
 
+    /// Adopts recovered notes/diagnostics metadata loaded from a spilled `FeedbackMaterialWindow`
+    /// back into the parent store when the matching incident is active and has no newer local edits (H32-02).
+    func adoptRecoveredMaterialMetadataIfUnedited(from recoveredDraft: IncidentDraft) {
+        guard !isDiscardingDraft, trackingIncident.id == recoveredDraft.incident.id else { return }
+        let maxRev = max(
+            recoveredDraft.textEditRevision,
+            max(recoveredDraft.diagnosticsEditRevision, recoveredDraft.diagnosticsContentRevision)
+        )
+        ErrorFeedback.rebaseEditRevision(for: recoveredDraft.incident.id, atLeast: maxRev)
+        isRestoringOrResetting = true
+        isApplyingGeneratedDiagnostics = true
+        defer {
+            isApplyingGeneratedDiagnostics = false
+            isRestoringOrResetting = false
+        }
+        if recoveredDraft.textEditRevision > notesEditRevision {
+            notes = recoveredDraft.notes
+            notesEditRevision = recoveredDraft.textEditRevision
+        }
+        if recoveredDraft.diagnosticsEditRevision > diagnosticsEditRevision {
+            includeDiagnostics = recoveredDraft.includeDiagnostics
+            diagnosticsEditRevision = recoveredDraft.diagnosticsEditRevision
+            explicitDiagnosticsChoice = explicitDiagnosticsChoice || recoveredDraft.explicitDiagnosticsChoice
+        }
+        if let recoveredDiag = recoveredDraft.customDiagnostics,
+           recoveredDraft.diagnosticsContentRevision > diagnosticsContentRevision {
+            diagnostics = recoveredDiag
+            hasInitializedDiagnostics = true
+            userEditedDiagnostics = true
+            diagnosticsContentRevision = recoveredDraft.diagnosticsContentRevision
+            userDiagnosticsEditRevision = max(userDiagnosticsEditRevision, recoveredDraft.diagnosticsContentRevision)
+        }
+    }
+
     /// Restores an unclaimed persisted general draft by adopting its original UUID so opening
-    /// Attach Reproduction Materials recovers the saved spill directly (H30-01).
+    /// Attach Reproduction Materials recovers the saved spill directly (H30-01, H32-09).
+    /// Enforces `maxPreviousDraftCount` unless eviction was explicitly approved.
     @discardableResult
-    func restoreRecoveredUnsentDraft(_ incidentID: UUID, openMaterialsWindow: Bool = true) -> Bool {
+    func restoreRecoveredUnsentDraft(
+        _ incidentID: UUID,
+        openMaterialsWindow: Bool = true,
+        allowEvictingOldest: Bool = false,
+        evictingDraftID: UUID? = nil
+    ) -> Bool {
         guard !isDiscardingDraft else { return false }
         guard let idx = recoveredUnsentDrafts.firstIndex(where: { $0.incidentID == incidentID }) else {
             return false
+        }
+        if hasUnsavedEditableContent {
+            let remainingAfterDedup = previousDrafts.filter { $0.id != trackingIncident.id }
+            if remainingAfterDedup.count >= Self.maxPreviousDraftCount && !allowEvictingOldest {
+                return false
+            }
         }
         recoveredUnsentDrafts.remove(at: idx)
         archiveMutationGeneration &+= 1
@@ -2690,7 +2745,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 userEditedDiagnostics: userEditedDiagnostics,
                 archivedAtOrder: outgoingOrder
             )
-            previousDrafts.append(outgoing)
+            previousDrafts.removeAll { $0.id == outgoing.id }
+            previousDrafts.insert(outgoing, at: 0)
+            if allowEvictingOldest && previousDrafts.count > Self.maxPreviousDraftCount {
+                if let evictingDraftID {
+                    previousDrafts.removeAll { $0.id == evictingDraftID }
+                } else if let oldest = previousDrafts.min(by: { $0.archivedAtOrder < $1.archivedAtOrder }) {
+                    previousDrafts.removeAll { $0.id == oldest.id }
+                } else {
+                    previousDrafts.removeLast()
+                }
+            }
         }
         isRestoringOrResetting = true
         isApplyingGeneratedDiagnostics = true
@@ -2720,6 +2785,30 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             FeedbackMaterialWindow.show(matDraft)
         }
         return true
+    }
+
+    /// Restores an unclaimed persisted general draft while honoring the 10-draft archive limit
+    /// using the same save-or-discard eviction flow as `startNewReportWithEvictionCheck` (H32-09).
+    func restoreRecoveredUnsentDraftWithEvictionCheck(
+        _ incidentID: UUID,
+        openMaterialsWindow: Bool = true,
+        completion: ((Bool) -> Void)? = nil
+    ) {
+        executeWithOldestDraftEvictionCheck(
+            guardStillValid: { [weak self] in
+                self?.recoveredUnsentDrafts.contains { $0.incidentID == incidentID } ?? false
+            },
+            statusOnSavedAndCompleted: "Previous draft restored.",
+            commit: { [weak self] allowEvictingOldest, evictingDraftID in
+                self?.restoreRecoveredUnsentDraft(
+                    incidentID,
+                    openMaterialsWindow: openMaterialsWindow,
+                    allowEvictingOldest: allowEvictingOldest,
+                    evictingDraftID: evictingDraftID
+                ) ?? false
+            },
+            completion: { ok in completion?(ok) }
+        )
     }
 
     /// Explicitly discards an unclaimed persisted general draft's spill files on disk and
@@ -3499,12 +3588,23 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             failedReportSaves.insert(overflowFailedReportSaves.removeLast(), at: 0)
         }
         let token = beginRecoveryPersistenceToken()
+        let shouldRescanMaterials = existing?.needsMaterialReassembly == true
         persistFailedSaveIndexAsync(
             priorSpillSucceeded: true,
             retiringSpillURLAfterCommit: retiredURL,
             recoveryToken: token,
             succeededEntryIDs: [id],
-            completion: completion
+            completion: { [weak self] in
+                guard let self, shouldRescanMaterials else {
+                    completion?()
+                    return
+                }
+                // H32-03: Removing a material-reassembling failed save frees its incident ID
+                // from exclusion so any remaining saved spill materials surface immediately.
+                self.reconcileRecoveredUnsentMaterialDraftsOnLaunch {
+                    completion?()
+                }
+            }
         )
     }
 
@@ -4753,9 +4853,40 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             completion(false)
             return
         }
-        guard preserveCurrent, let oldest = oldestEvictableDraftIfStartingNewReport else {
-            startNewReport(preserveCurrent: preserveCurrent, allowEvictingOldest: false)
+        guard preserveCurrent else {
+            startNewReport(preserveCurrent: false, allowEvictingOldest: false)
             completion(true)
+            return
+        }
+        executeWithOldestDraftEvictionCheck(
+            guardStillValid: { true },
+            statusOnSavedAndCompleted: "Oldest draft saved. Started a new report.",
+            commit: { [weak self] allowEvictingOldest, evictingDraftID in
+                guard let self else { return false }
+                self.startNewReport(
+                    preserveCurrent: true,
+                    allowEvictingOldest: allowEvictingOldest,
+                    evictingDraftID: evictingDraftID
+                )
+                return true
+            },
+            completion: completion
+        )
+    }
+
+    private func executeWithOldestDraftEvictionCheck(
+        guardStillValid: @escaping () -> Bool,
+        statusOnSavedAndCompleted: String,
+        commit: @escaping (_ allowEvictingOldest: Bool, _ evictingDraftID: UUID?) -> Bool,
+        completion: @escaping (Bool) -> Void
+    ) {
+        guard !isDiscardingDraft, guardStillValid() else {
+            completion(false)
+            return
+        }
+        guard let oldest = oldestEvictableDraftIfStartingNewReport else {
+            let committed = commit(false, nil)
+            completion(committed)
             return
         }
         let oldestHasMaterials = FeedbackMaterialWindow.hasUserEditedMaterials(for: oldest.id)
@@ -4789,13 +4920,17 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         case .cancel:
             completion(false)
         case .discardOldest:
+            guard !isDiscardingDraft, guardStillValid() else {
+                completion(false)
+                return
+            }
             let evictedID = oldest.id
             let evictedLabel = String(evictedID.uuidString.prefix(8))
-            startNewReport(preserveCurrent: true, allowEvictingOldest: true, evictingDraftID: evictedID)
-            if oldestHasMaterials {
+            let committed = commit(true, evictedID)
+            if committed && oldestHasMaterials {
                 scheduleEvictedMaterialCleanup(for: evictedID, label: evictedLabel)
             }
-            completion(true)
+            completion(committed)
         case .saveAndDiscardOldest:
             let dest: URL?
             if let provider = saveArchivedDraftDestinationProviderForTesting {
@@ -4976,19 +5111,21 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                     && self.diagnosticsEditRevision == activeDiagRev
                                     && self.userDiagnosticsEditRevision == activeUserDiagRev
                             )
-                            if requestStillCurrent && oldestStillUnchangedInArchive {
-                                self.startNewReport(preserveCurrent: true, allowEvictingOldest: true, evictingDraftID: oldestID)
-                                if hadIncludedMaterials {
-                                    self.scheduleEvictedMaterialCleanup(
-                                        for: oldestID,
-                                        label: oldestLabel,
-                                        expectedExportedInventory: exportedInventory,
-                                        evictedDraft: oldest,
-                                        expectedMaterialEditRevision: capturedMaterialEditRev
-                                    )
+                            if requestStillCurrent && oldestStillUnchangedInArchive && guardStillValid() {
+                                let committed = commit(true, oldestID)
+                                if committed {
+                                    if hadIncludedMaterials {
+                                        self.scheduleEvictedMaterialCleanup(
+                                            for: oldestID,
+                                            label: oldestLabel,
+                                            expectedExportedInventory: exportedInventory,
+                                            evictedDraft: oldest,
+                                            expectedMaterialEditRevision: capturedMaterialEditRev
+                                        )
+                                    }
+                                    self.setManagedStatusKey(statusOnSavedAndCompleted)
                                 }
-                                self.setManagedStatusKey("Oldest draft saved. Started a new report.")
-                                completion(true)
+                                completion(committed)
                             } else {
                                 if oldestStillUnchangedInArchive {
                                     self.previousDrafts.removeAll { $0.id == oldestID }
@@ -5342,7 +5479,7 @@ struct FeedbackView: View {
                                         .font(.caption2.monospaced())
                                         .foregroundColor(.secondary)
                                     Button(feedbackText("Restore Saved Materials")) {
-                                        _ = draft.restoreRecoveredUnsentDraft(item.incidentID)
+                                        draft.restoreRecoveredUnsentDraftWithEvictionCheck(item.incidentID)
                                     }
                                     .controlSize(.small)
                                     .disabled(draft.isDiscardingDraft || draft.discardingRecoveredDraftIDs.contains(item.incidentID))
