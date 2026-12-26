@@ -725,13 +725,13 @@ class Round30ScriptsHardeningTests(unittest.TestCase):
               state: 'open',
               state_reason: null,
               labels: [],
-              html_url: 'https://github.com/xykong/flux-markdown/issues/1',
+              html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412',
             }};
             const meta = JSON.stringify([issue.title, issue.state, null, []]);
             const tOlder = '2026-12-20T10:00:00Z';
             const tAck   = '2026-12-20T12:00:00Z';
-            const commentOld = {{ id: 77, updated_at: tOlder, body: 'old rev', html_url: 'https://github.com/xykong/flux-markdown/issues/1#issuecomment-77', user: {{ login: 'alice' }} }};
-            const commentEditedAtT = {{ id: 77, updated_at: tAck, body: 'edited within same second T!', html_url: 'https://github.com/xykong/flux-markdown/issues/1#issuecomment-77', user: {{ login: 'alice' }} }};
+            const commentOld = {{ id: 77, updated_at: tOlder, body: 'old rev', html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-77', user: {{ login: 'alice' }} }};
+            const commentEditedAtT = {{ id: 77, updated_at: tAck, body: 'edited within same second T!', html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-77', user: {{ login: 'alice' }} }};
 
             // Case A: Structured digestless pending resolved as delivered while upstream returns older revision
             {{

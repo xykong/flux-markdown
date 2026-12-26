@@ -20,10 +20,33 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def run_cmd(argv, *, cwd=None, env=None, input_text=None, timeout=30):
+GIT_ENV_STRIP = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+)
+
+
+def clean_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     merged_env = os.environ.copy()
-    if env:
-        merged_env.update(env)
+    for key in GIT_ENV_STRIP:
+        merged_env.pop(key, None)
+    if extra:
+        merged_env.update(extra)
+    return merged_env
+
+
+def run_cmd(argv, *, cwd=None, env=None, input_text=None, timeout=30):
+    merged_env = clean_git_env(env)
     return subprocess.run(
         argv,
         cwd=str(cwd or ROOT),
@@ -35,11 +58,29 @@ def run_cmd(argv, *, cwd=None, env=None, input_text=None, timeout=30):
     )
 
 
+def run_cmd_checked(argv, *, cwd=None, env=None, input_text=None, timeout=30):
+    res = run_cmd(argv, cwd=cwd, env=env, input_text=input_text, timeout=timeout)
+    if res.returncode != 0:
+        raise AssertionError(
+            f"Setup command failed (rc={res.returncode}): {argv}\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}"
+        )
+    return res
+
+
+def assert_repo_isolated(path: Path) -> None:
+    expected_root = path.resolve()
+    top = Path(run_cmd_checked(["git", "rev-parse", "--show-toplevel"], cwd=path).stdout.strip()).resolve()
+    git_dir = Path(run_cmd_checked(["git", "rev-parse", "--absolute-git-dir"], cwd=path).stdout.strip()).resolve()
+    if top != expected_root or (git_dir != expected_root and expected_root not in git_dir.parents):
+        raise AssertionError(f"Git repo not isolated to {expected_root}: top={top}, git_dir={git_dir}")
+
+
 def git_init_repo(path: Path, branch: str = "master") -> None:
-    run_cmd(["git", "init", "-b", branch], cwd=path)
-    run_cmd(["git", "config", "user.name", "Test User"], cwd=path)
-    run_cmd(["git", "config", "user.email", "test@example.com"], cwd=path)
-    run_cmd(["git", "config", "commit.gpgsign", "false"], cwd=path)
+    run_cmd_checked(["git", "init", "-b", branch], cwd=path)
+    assert_repo_isolated(path)
+    run_cmd_checked(["git", "config", "user.name", "Test User"], cwd=path)
+    run_cmd_checked(["git", "config", "user.email", "test@example.com"], cwd=path)
+    run_cmd_checked(["git", "config", "commit.gpgsign", "false"], cwd=path)
 
 
 class Round33ScriptsHardeningTests(unittest.TestCase):
@@ -188,56 +229,53 @@ class Round33ScriptsHardeningTests(unittest.TestCase):
             root = Path(td)
             src_app = root / "src/FluxMarkdown.app"
             (src_app / "Contents/MacOS").mkdir(parents=True)
-            (src_app / "Contents/PlugIns/MarkdownPreview.appex/Contents").mkdir(parents=True)
+            ext_macos = src_app / "Contents/PlugIns/MarkdownPreview.appex/Contents/MacOS"
+            ext_macos.mkdir(parents=True)
             (src_app / "Contents/MacOS/FluxMarkdown").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             os.chmod(src_app / "Contents/MacOS/FluxMarkdown", 0o755)
+            (ext_macos / "MarkdownPreview").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(ext_macos / "MarkdownPreview", 0o755)
             (src_app / "Contents/Info.plist").write_text(
                 '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
                 '<key>CFBundleIdentifier</key><string>com.xykong.Markdown</string>'
+                '<key>CFBundleExecutable</key><string>FluxMarkdown</string>'
                 '<key>CFBundleShortVersionString</key><string>1.70.1000</string>'
                 '<key>CFBundleVersion</key><string>1000</string></dict></plist>\n',
                 encoding="utf-8",
             )
             (src_app / "Contents/PlugIns/MarkdownPreview.appex/Contents/Info.plist").write_text(
                 '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
-                '<key>CFBundleIdentifier</key><string>com.xykong.Markdown.MarkdownPreview</string></dict></plist>\n',
+                '<key>CFBundleIdentifier</key><string>com.xykong.Markdown.QuickLook</string>'
+                '<key>CFBundleExecutable</key><string>MarkdownPreview</string></dict></plist>\n',
                 encoding="utf-8",
             )
+            # Ad-hoc sign the disposable fixture so vendor source verification reaches pluginkit snapshot!
+            run_cmd_checked(["/usr/bin/codesign", "--force", "--sign", "-", str(src_app / "Contents/PlugIns/MarkdownPreview.appex")])
+            run_cmd_checked(["/usr/bin/codesign", "--force", "--sign", "-", str(src_app)])
 
             app_dir = root / "Apps"
             app_dir.mkdir()
-            state_dir = root / "state"
-            state_dir.mkdir()
             stub_bin = root / "bin"
             stub_bin.mkdir()
+            pk_marker = root / "pluginkit-invoked.marker"
 
-            # Stub pluginkit that times out (sleeps longer than 1s command timeout)
+            # Stub pluginkit that records invocation and times out past 0.25s command timeout
             pk_timeout = stub_bin / "pluginkit-timeout"
-            pk_timeout.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+            pk_timeout.write_text(f'#!/bin/sh\necho invoked > "{pk_marker}"\nsleep 5\n', encoding="utf-8")
             os.chmod(pk_timeout, 0o755)
 
-            # Stub codesign that succeeds cleanly
-            cs_ok = stub_bin / "codesign-ok"
-            cs_ok.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            os.chmod(cs_ok, 0o755)
-
             res = run_cmd(
-                ["bash", str(installer), str(src_app)],
+                ["bash", str(installer), "--source", str(src_app), "--appdir", str(app_dir)],
                 env={
-                    "FLUX_INSTALL_APPDIR": str(app_dir),
-                    "FLUX_INSTALL_STATE_DIR": str(state_dir),
-                    "FLUX_INSTALL_PLUGINKIT_BIN": str(pk_timeout),
-                    "FLUX_INSTALL_CODESIGN_BIN": str(cs_ok),
-                    "FLUX_INSTALL_CMD_TIMEOUT_SECONDS": "1",
-                    "FLUX_INSTALL_NONINTERACTIVE": "1",
-                    "FLUX_INSTALL_SKIP_LAUNCH": "1",
+                    "FLUX_PLUGINKIT_BIN": str(pk_timeout),
+                    "FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS": "0.25",
                 },
             )
-            self.assertNotEqual(res.returncode, 0, msg="Timed-out pluginkit snapshot must abort before copying app")
+            self.assertEqual(res.returncode, 124, msg=f"Timed-out pluginkit snapshot must abort with rc=124: {res.stderr}")
+            self.assertTrue(pk_marker.is_file(), "Stub pluginkit must actually have been invoked (not failed at arg parsing!)")
+            self.assertIn("Failed to snapshot Quick Look extension election state", res.stderr)
             self.assertFalse((app_dir / "FluxMarkdown.app").exists(), "App must NOT be copied after inconclusive snapshot")
-            journal_files = list(state_dir.glob("*journal*"))
-            for jf in journal_files:
-                self.assertNotIn("repair_in_progress=true", jf.read_text(encoding="utf-8"))
+            self.assertFalse((app_dir / ".flux-install.txn.json").exists(), "No repair transaction may be written on snapshot timeout")
 
     # ------------------------------------------------------------------
     # B-04 & B-05: release-manifest.py canonical raw version & latest-only archival
@@ -419,17 +457,18 @@ class Round33ScriptsHardeningTests(unittest.TestCase):
             repo.mkdir()
             git_init_repo(repo, branch="master")
             (repo / "a.txt").write_text("v1\n", encoding="utf-8")
-            run_cmd(["git", "add", "a.txt"], cwd=repo)
-            run_cmd(["git", "commit", "-m", "init"], cwd=repo)
-            old_oid = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            run_cmd_checked(["git", "add", "a.txt"], cwd=repo)
+            run_cmd_checked(["git", "commit", "-m", "init"], cwd=repo)
+            old_oid = run_cmd_checked(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
             # Create a second branch at the same commit and a detached new commit OID
-            run_cmd(["git", "checkout", "-b", "other"], cwd=repo)
+            run_cmd_checked(["git", "checkout", "-b", "other"], cwd=repo)
             (repo / "a.txt").write_text("v2\n", encoding="utf-8")
-            run_cmd(["git", "add", "a.txt"], cwd=repo)
-            run_cmd(["git", "commit", "-m", "v2"], cwd=repo)
-            new_oid = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+            run_cmd_checked(["git", "add", "a.txt"], cwd=repo)
+            run_cmd_checked(["git", "commit", "-m", "v2"], cwd=repo)
+            new_oid = run_cmd_checked(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
             # Move HEAD back to `other` pointing at old_oid (so HEAD != refs/heads/master!)
-            run_cmd(["git", "reset", "--hard", old_oid], cwd=repo)
+            assert_repo_isolated(repo)
+            run_cmd_checked(["git", "reset", "--hard", old_oid], cwd=repo)
 
             # B-11: advance_branch_ref_checked MUST fail atomically when HEAD is on `other`,
             # leaving refs/heads/master at old_oid!
@@ -445,12 +484,12 @@ class Round33ScriptsHardeningTests(unittest.TestCase):
                 ]
             )
             self.assertNotEqual(r_cas.returncode, 0)
-            master_after = run_cmd(["git", "rev-parse", "refs/heads/master"], cwd=repo).stdout.strip()
+            master_after = run_cmd_checked(["git", "rev-parse", "refs/heads/master"], cwd=repo).stdout.strip()
             self.assertEqual(master_after, old_oid, "Failed branch precondition MUST leave master untouched!")
 
             # Positive B-11 path: when HEAD IS attached to refs/heads/master, atomic HEAD.lock + master.lock
             # advances refs/heads/master to new_oid and leaves zero lockfiles behind!
-            run_cmd(["git", "checkout", "master"], cwd=repo)
+            run_cmd_checked(["git", "checkout", "master"], cwd=repo)
             r_cas_ok = run_cmd(
                 [
                     "bash",
@@ -463,11 +502,12 @@ class Round33ScriptsHardeningTests(unittest.TestCase):
                 ]
             )
             self.assertEqual(r_cas_ok.returncode, 0, msg=r_cas_ok.stderr)
-            self.assertEqual(run_cmd(["git", "rev-parse", "refs/heads/master"], cwd=repo).stdout.strip(), new_oid)
+            self.assertEqual(run_cmd_checked(["git", "rev-parse", "refs/heads/master"], cwd=repo).stdout.strip(), new_oid)
             self.assertFalse((repo / ".git/HEAD.lock").exists())
             self.assertFalse((repo / ".git/refs/heads/master.lock").exists())
             # Reset master back to old_oid for B-15 test below
-            run_cmd(["git", "reset", "--hard", old_oid], cwd=repo)
+            assert_repo_isolated(repo)
+            run_cmd_checked(["git", "reset", "--hard", old_oid], cwd=repo)
             index_lock = repo / ".git/index.lock"
             index_lock.write_text("held", encoding="utf-8")
 
@@ -514,6 +554,7 @@ class Round33ScriptsHardeningTests(unittest.TestCase):
             results_dir = root / "results"
             results_dir.mkdir()
             calls_log = root / "calls.log"
+            valid_png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
             stub_ok = root / "qlmanage-ok"
             stub_ok.write_text(
                 f"""#!/bin/bash
@@ -524,7 +565,7 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 if [[ -n "$out" ]]; then
-  printf '\\211PNG\\r\\n\\032\\nfake' > "$out/thumb.png"
+  printf '%s' '{valid_png_b64}' | /usr/bin/base64 -d > "$out/thumb.png"
 fi
 exit 0
 """,
@@ -549,14 +590,14 @@ exit 0
             # B-26: Leader exits 0 after writing PNG while leaving a descendant alive -> MUST exit 123 & discard!
             stub_desc = root / "qlmanage-desc"
             stub_desc.write_text(
-                """#!/bin/bash
+                f"""#!/bin/bash
 out=""
 while [[ $# -gt 0 ]]; do
   if [[ "$1" == "-o" ]]; then out="$2"; shift 2; continue; fi
   shift
 done
 if [[ -n "$out" ]]; then
-  printf '\\211PNG\\r\\n\\032\\nfake' > "$out/thumb.png"
+  printf '%s' '{valid_png_b64}' | /usr/bin/base64 -d > "$out/thumb.png"
   sleep 10 </dev/null >/dev/null 2>&1 &
 fi
 exit 0
@@ -589,8 +630,7 @@ exit 0
                 encoding="utf-8",
             )
             os.chmod(stub_hang, 0o755)
-            env = os.environ.copy()
-            env.update(
+            env = clean_git_env(
                 {
                     "FLUX_QLMANAGE_BIN": str(stub_hang),
                     "FLUX_QL_BENCH_RESULTS_DIR": str(root / "results-int"),
@@ -645,18 +685,20 @@ exit 0
             base = Path(td)
             remote = base / "remote.git"
             local = base / "local"
-            run_cmd(["git", "init", "--bare", str(remote)])
+            run_cmd_checked(["git", "init", "--bare", str(remote)])
             local.mkdir()
             git_init_repo(local, branch="master")
-            run_cmd(["git", "remote", "add", "origin", str(remote)], cwd=local)
-            run_cmd(["git", "config", "push.followTags", "true"], cwd=local)
+            run_cmd_checked(["git", "remote", "add", "origin", str(remote)], cwd=local)
+            remote_url = run_cmd_checked(["git", "remote", "get-url", "origin"], cwd=local).stdout.strip()
+            self.assertEqual(Path(remote_url).resolve(), remote.resolve())
+            run_cmd_checked(["git", "config", "push.followTags", "true"], cwd=local)
             (local / "f.txt").write_text("1\n", encoding="utf-8")
-            run_cmd(["git", "add", "f.txt"], cwd=local)
-            run_cmd(["git", "commit", "-m", "c1"], cwd=local)
-            run_cmd(["git", "tag", "-a", "test-unwanted-tag", "-m", "local only"], cwd=local)
+            run_cmd_checked(["git", "add", "f.txt"], cwd=local)
+            run_cmd_checked(["git", "commit", "-m", "c1"], cwd=local)
+            run_cmd_checked(["git", "tag", "-a", "test-unwanted-tag", "-m", "local only"], cwd=local)
             r_push = run_cmd(["git", "push", "--no-follow-tags", "origin", "HEAD:refs/heads/master"], cwd=local)
             self.assertEqual(r_push.returncode, 0, msg=r_push.stderr)
-            tags = run_cmd(["git", "tag"], cwd=remote).stdout.strip().splitlines()
+            tags = run_cmd_checked(["git", "tag"], cwd=remote).stdout.strip().splitlines()
             self.assertEqual(tags, [], f"Extra local annotated tag was pushed: {tags}")
 
         # B-13: Verify --refresh-handoff-base exists and is documented in RELEASE_RUNBOOK.md
@@ -674,13 +716,34 @@ exit 0
             src_app = root / "FluxMarkdown.app"
             (src_app / "Contents/Resources").mkdir(parents=True)
             (src_app / "Contents/MacOS").mkdir(parents=True)
+            (src_app / "Contents/PlugIns/MarkdownPreview.appex/Contents/MacOS").mkdir(parents=True)
+            (src_app / "Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc/Contents/MacOS").mkdir(parents=True)
+            for rel_exe in (
+                "Contents/MacOS/FluxMarkdown",
+                "Contents/PlugIns/MarkdownPreview.appex/Contents/MacOS/MarkdownPreview",
+                "Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc/Contents/MacOS/FluxMarkdownSearchLauncher",
+            ):
+                p = src_app / rel_exe
+                p.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+                os.chmod(p, 0o755)
             (src_app / "Contents/Info.plist").write_text("<plist/>", encoding="utf-8")
-            # B-12: Destination directory inside the source app bundle MUST be rejected BEFORE locking!
+            # Fail loudly if `make` were ever invoked when SKIP_BUILD=true (B34-14).
+            fake_bin = root / "fake-bin"
+            fake_bin.mkdir()
+            make_stub = fake_bin / "make"
+            make_stub.write_text("#!/bin/sh\necho 'UNEXPECTED_MAKE_INVOCATION' >&2\nexit 99\n", encoding="utf-8")
+            os.chmod(make_stub, 0o755)
+            # B-12 & B34-14: Pass SKIP_BUILD=true and valid fixture structure; verify specific overlap error!
             res = run_cmd(
-                ["bash", str(ROOT / "scripts/install.sh"), "Release", "false", "development", str(src_app)],
-                env={"FLUX_INSTALL_APPDIR": str(src_app / "Contents/Resources")},
+                ["bash", str(ROOT / "scripts/install.sh"), "Release", "true", "development", str(src_app)],
+                env={
+                    "FLUX_INSTALL_APPDIR": str(src_app / "Contents/Resources"),
+                    "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                },
             )
             self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("UNEXPECTED_MAKE_INVOCATION", res.stderr)
+            self.assertIn("lies equal to or inside input bundle", res.stderr.lower(), msg=f"Expected explicit overlap rejection, got:\n{res.stderr}")
             self.assertEqual(list((src_app / "Contents/Resources").iterdir()), [], "Must not create lock/stage inside input bundle!")
 
         # B-33: Verify DEFAULT_HANDLER_UNRESOLVED preservation in install.sh
@@ -861,7 +924,7 @@ const goodComment = {
   id: 101,
   updated_at: '2026-01-02T00:00:00Z',
   body: 'hi',
-  html_url: 'https://github.com/org/repo/issues/1#issuecomment-101',
+  html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-101',
   user: { login: 'u' },
 };
 const digest = mod.commentContentDigest(goodComment);
@@ -1170,29 +1233,49 @@ echo "OBSERVED=$observed"
                 '<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">\n'
                 '  <channel>\n'
                 '    <title>FluxMarkdown</title>\n'
+                '    <language>en</language>\n'
                 '  </channel>\n'
                 '</rss>\n'
             )
             appcast.write_text(orig_xml, encoding="utf-8")
             valid_item = (
-                "<item><title>1.70.1000</title>"
-                '<enclosure url="https://example.com/a.dmg" sparkle:version="1000" '
-                'sparkle:shortVersionString="1.70.1000" length="10" type="application/octet-stream" '
-                'sparkle:edSignature="abc"/></item>'
+                "    <item>\n"
+                "      <title>Version 1.70.1000</title>\n"
+                "      <link>https://github.com/xykong/flux-markdown/releases/tag/v1.70.1000</link>\n"
+                "      <pubDate>Sat, 26 Dec 2026 00:00:00 +0000</pubDate>\n"
+                "      <sparkle:version>1000</sparkle:version>\n"
+                "      <sparkle:shortVersionString>1.70.1000</sparkle:shortVersionString>\n"
+                "      <sparkle:minimumSystemVersion>11.0</sparkle:minimumSystemVersion>\n"
+                "      <description><![CDATA[<p>Release 1.70.1000</p>]]></description>\n"
+                '      <enclosure url="https://github.com/xykong/flux-markdown/releases/download/v1.70.1000/FluxMarkdown.dmg" '
+                'length="12345" type="application/octet-stream" '
+                'sparkle:edSignature="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="/>\n'
+                "    </item>"
             )
 
-            # B-32: Stray trailing text, leading log text, and leading XML comment must ALL be rejected
-            # BEFORE replacing appcast.xml!
+            # B34-30: Positive control insertion MUST succeed with the required version argument!
+            control_appcast = root / "appcast-control.xml"
+            control_appcast.write_text(orig_xml, encoding="utf-8")
+            r_ok = run_cmd(
+                [sys.executable, str(ROOT / "scripts/write-appcast-item.py"), str(control_appcast), "1.70.1000"],
+                input_text=valid_item + "\n",
+            )
+            self.assertEqual(r_ok.returncode, 0, msg=f"Control insertion must succeed: {r_ok.stderr}")
+            self.assertIn("1.70.1000", control_appcast.read_text(encoding="utf-8"))
+
+            # B-32 & B34-30: Stray trailing text, leading log text, and leading XML comment must ALL be
+            # rejected by XML fragment validation (not CLI usage error!) BEFORE replacing appcast.xml!
             for bad_input in (
                 valid_item + "\nDone\n",
                 "build log\n" + valid_item + "\n",
                 "<!-- comment -->\n" + valid_item + "\n",
             ):
                 r = run_cmd(
-                    [sys.executable, str(ROOT / "scripts/write-appcast-item.py"), str(appcast)],
+                    [sys.executable, str(ROOT / "scripts/write-appcast-item.py"), str(appcast), "1.70.1000"],
                     input_text=bad_input,
                 )
                 self.assertNotEqual(r.returncode, 0, msg=f"Should reject malformed item input: {bad_input!r}")
+                self.assertNotIn("the following arguments are required", r.stderr)
                 self.assertEqual(appcast.read_text(encoding="utf-8"), orig_xml, "appcast.xml must remain untouched!")
 
             # B-44: Existing named FIFO passed to --output-sha256-file must fail immediately (never stall!)

@@ -57,8 +57,16 @@ esac
             last if $parent eq $cur;
             my $base = $cur;
             $base =~ s{\A.*/}{};
+            if ($base eq "..") {
+                die "Refusing destination --appdir ($dir_raw) containing '..' traversal after nonexistent directory component\n";
+            }
             unshift @tail, $base if length($base);
             $cur = $parent;
+        }
+        for my $seg (@tail) {
+            if ($seg eq "..") {
+                die "Refusing destination --appdir ($dir_raw) containing '..' traversal after nonexistent directory component\n";
+            }
         }
         my $base_real = realpath($cur);
         die "Cannot resolve ancestor of path: $p\n" unless defined($base_real) && length($base_real);
@@ -111,6 +119,57 @@ esac
     }
 ' -- "$source_app" "$app_dir" || exit 2
 mkdir -p "$app_dir"
+# B34-05: Recheck physical (st_dev, st_ino) and containment of $app_dir and $app_dir/FluxMarkdown.app
+# against $source_app AFTER mkdir and again before target replacement/exchange so source can NEVER be overwritten!
+verify_source_distinct_from_destination() {
+    /usr/bin/perl -MCwd=realpath -MFile::Spec -MFile::Basename=dirname -e '
+        my ($src_raw, $dir_raw) = @ARGV;
+        my $src_real = realpath($src_raw);
+        die "Cannot resolve source application path: $src_raw\n" unless defined($src_real) && length($src_real);
+        my @src_st = stat($src_real) or die "Cannot stat source application: $src_real ($!)\n";
+        my $src_id = "$src_st[0]:$src_st[1]";
+
+        my $dir_real = realpath($dir_raw);
+        die "Cannot resolve application directory path: $dir_raw\n" unless defined($dir_real) && length($dir_real);
+        my $tgt_real = File::Spec->catfile($dir_real, "FluxMarkdown.app");
+
+        my $contains_or_eq = sub {
+            my ($outer, $inner) = @_;
+            my $o = ($outer eq "/") ? "/" : $outer;
+            my $i = ($inner eq "/") ? "/" : $inner;
+            return 1 if $i eq $o || $o eq "/" || index($i, "$o/") == 0;
+            my ($ol, $il) = (lc($o), lc($i));
+            return 1 if $il eq $ol || index($il, "$ol/") == 0;
+            return 0;
+        };
+
+        my $probe = $dir_real;
+        while (1) {
+            if (my @pst = stat($probe)) {
+                if ("$pst[0]:$pst[1]" eq $src_id) {
+                    die "Refusing destination --appdir ($dir_raw -> $dir_real) overlapping source bundle ($src_real)\n";
+                }
+            }
+            my $par = dirname($probe);
+            last if $par eq $probe;
+            $probe = $par;
+        }
+        if ($contains_or_eq->($src_real, $dir_real)) {
+            die "Refusing destination --appdir ($dir_raw -> $dir_real) inside source bundle ($src_real)\n";
+        }
+        if ($contains_or_eq->($src_real, $tgt_real) || $contains_or_eq->($tgt_real, $src_real)) {
+            die "Refusing overlapping source ($src_real) and installation target ($tgt_real)\n";
+        }
+        if (-e $tgt_real || -l $tgt_real) {
+            if (my @tst = stat($tgt_real)) {
+                if ("$tst[0]:$tst[1]" eq $src_id) {
+                    die "Refusing installation target ($tgt_real) matching source bundle identity ($src_real)\n";
+                }
+            }
+        }
+    ' -- "$source_app" "$app_dir"
+}
+verify_source_distinct_from_destination || exit 2
 # B30-21: Validate explicit command timeout once against the unified finite decimal range [0.01, 120]
 # and emit non-exponent decimal notation so callers and the Perl supervisor agree strictly.
 if [ -n "${FLUX_QL_ROLLBACK_CMD_TIMEOUT_SECONDS:-}" ]; then
@@ -231,6 +290,7 @@ verify_replaceable_target() {
         printf 'Refusing to replace %s because its directory identity changed during validation (%s -> %s).\n' "$dst" "$pre_id" "${post_id:-absent}" >&2
         return 1
     fi
+    verify_source_distinct_from_destination || return 1
     initial_target_id="$pre_id"
     initial_target_state="present"
     return 0
@@ -621,6 +681,31 @@ parse_ql_election_output() {
     ' -- "$output" "$expected_ext"
 }
 
+# B34-06: Shared destination-aware election classifier used by BOTH initial snapshot and
+# interrupted-install recovery. Converts `unmatched` -> `absent` ONLY when the destination
+# app is truly absent AND every matching extension row carries a valid absolute path.
+classify_ql_election_for_target() {
+    local pk_out="$1"
+    local dst_app="$2"
+    local parsed=""
+    parsed=$(parse_ql_election_output "$pk_out" "$dst_app/Contents/PlugIns/MarkdownPreview.appex")
+    if [ "$parsed" = "unmatched" ] && [ ! -e "$dst_app" ] && [ ! -L "$dst_app" ]; then
+        if /usr/bin/perl -e '
+            my ($out) = @ARGV;
+            my $tid = "com.xykong.Markdown.QuickLook";
+            my @lines = grep { /^\s*(?:[+\-!?]\s*)?\Q$tid\E(?:$|\(|\s)/ } split(/\r?\n/, $out);
+            exit 1 unless @lines;
+            for my $line (@lines) {
+                exit 1 unless $line =~ /(?:^|\s)\/\S/;
+            }
+            exit 0;
+        ' -- "$pk_out"; then
+            parsed="absent"
+        fi
+    fi
+    printf '%s' "$parsed"
+}
+
 snapshot_ql_election() {
     ql_election_snap="$work/ql-election-before.json"
     ql_prior_election="unknown"
@@ -630,7 +715,7 @@ snapshot_ql_election() {
     run_bounded_cmd "$pk_out_file" "$pluginkit_bin" -m -A -D -v -i com.xykong.Markdown.QuickLook || pk_rc=$?
     if [ "$pk_rc" -eq 0 ] && [ -f "$pk_out_file" ]; then
         pk_out=$(cat "$pk_out_file" 2>/dev/null || true)
-        ql_prior_election=$(parse_ql_election_output "$pk_out" "$target/Contents/PlugIns/MarkdownPreview.appex")
+        ql_prior_election=$(classify_ql_election_for_target "$pk_out" "$target")
     fi
     rm -f "$pk_out_file" || true
     # B33-03: Reject unsuccessful or inconclusive election snapshots (timeout=124, unresolved=125,
@@ -646,24 +731,6 @@ snapshot_ql_election() {
             return 124
         fi
         return 1
-    fi
-    # On a fresh install where `$target` does not exist on disk yet, `pluginkit` may validly list
-    # another installed copy (e.g., `/Applications/FluxMarkdown.app`). If EVERY matching extension
-    # row in `pluginkit` output carried a valid absolute path pointing elsewhere, this destination
-    # is genuinely `absent` (never registered) — NOT inconclusive!
-    if [ "$ql_prior_election" = "unmatched" ] && [ ! -e "$target" ] && [ ! -L "$target" ]; then
-        if /usr/bin/perl -e '
-            my ($out) = @ARGV;
-            my $tid = "com.xykong.Markdown.QuickLook";
-            my @lines = grep { /^\s*(?:[+\-!?]\s*)?\Q$tid\E(?:$|\(|\s)/ } split(/\r?\n/, $out);
-            exit 1 unless @lines;
-            for my $line (@lines) {
-                exit 1 unless $line =~ /(?:^|\s)\/\S/;
-            }
-            exit 0;
-        ' -- "$pk_out"; then
-            ql_prior_election="absent"
-        fi
     fi
     case "$ql_prior_election" in
         enabled|disabled|default|absent)
@@ -1651,7 +1718,7 @@ JXA_ELEC
     live_out=$(cat "$live_file" 2>/dev/null || true)
     rm -f "$live_file" || true
     local live_state
-    live_state=$(parse_ql_election_output "$live_out" "$target/Contents/PlugIns/MarkdownPreview.appex")
+    live_state=$(classify_ql_election_for_target "$live_out" "$target")
     if [ "$live_state" = "unmatched" ] || [ "$live_state" = "ambiguous" ]; then
         printf 'Warning: live Quick Look extension election for %s is %s; preserving evidence without blind rollback.\n' "$target" "$live_state" >&2
         return 1
@@ -1680,7 +1747,7 @@ JXA_ELEC
         return 1
     fi
     local verified_state
-    verified_state=$(parse_ql_election_output "$verify_out" "$target/Contents/PlugIns/MarkdownPreview.appex")
+    verified_state=$(classify_ql_election_for_target "$verify_out" "$target")
     if [ "$verified_state" != "$expected_prior" ] && ! { [ "$expected_prior" = "default" ] && [ "$verified_state" = "absent" ]; }; then
         printf 'Warning: Quick Look extension election readback mismatch after rollback (expected %s, got %s).\n' "$expected_prior" "$verified_state" >&2
         return 1
@@ -1850,6 +1917,57 @@ acquire_lock() {
     fi
 
     mkdir -p "$app_dir"
+# B34-05: Recheck physical (st_dev, st_ino) and containment of $app_dir and $app_dir/FluxMarkdown.app
+# against $source_app AFTER mkdir and again before target replacement/exchange so source can NEVER be overwritten!
+verify_source_distinct_from_destination() {
+    /usr/bin/perl -MCwd=realpath -MFile::Spec -MFile::Basename=dirname -e '
+        my ($src_raw, $dir_raw) = @ARGV;
+        my $src_real = realpath($src_raw);
+        die "Cannot resolve source application path: $src_raw\n" unless defined($src_real) && length($src_real);
+        my @src_st = stat($src_real) or die "Cannot stat source application: $src_real ($!)\n";
+        my $src_id = "$src_st[0]:$src_st[1]";
+
+        my $dir_real = realpath($dir_raw);
+        die "Cannot resolve application directory path: $dir_raw\n" unless defined($dir_real) && length($dir_real);
+        my $tgt_real = File::Spec->catfile($dir_real, "FluxMarkdown.app");
+
+        my $contains_or_eq = sub {
+            my ($outer, $inner) = @_;
+            my $o = ($outer eq "/") ? "/" : $outer;
+            my $i = ($inner eq "/") ? "/" : $inner;
+            return 1 if $i eq $o || $o eq "/" || index($i, "$o/") == 0;
+            my ($ol, $il) = (lc($o), lc($i));
+            return 1 if $il eq $ol || index($il, "$ol/") == 0;
+            return 0;
+        };
+
+        my $probe = $dir_real;
+        while (1) {
+            if (my @pst = stat($probe)) {
+                if ("$pst[0]:$pst[1]" eq $src_id) {
+                    die "Refusing destination --appdir ($dir_raw -> $dir_real) overlapping source bundle ($src_real)\n";
+                }
+            }
+            my $par = dirname($probe);
+            last if $par eq $probe;
+            $probe = $par;
+        }
+        if ($contains_or_eq->($src_real, $dir_real)) {
+            die "Refusing destination --appdir ($dir_raw -> $dir_real) inside source bundle ($src_real)\n";
+        }
+        if ($contains_or_eq->($src_real, $tgt_real) || $contains_or_eq->($tgt_real, $src_real)) {
+            die "Refusing overlapping source ($src_real) and installation target ($tgt_real)\n";
+        }
+        if (-e $tgt_real || -l $tgt_real) {
+            if (my @tst = stat($tgt_real)) {
+                if ("$tst[0]:$tst[1]" eq $src_id) {
+                    die "Refusing installation target ($tgt_real) matching source bundle identity ($src_real)\n";
+                }
+            }
+        }
+    ' -- "$source_app" "$app_dir"
+}
+verify_source_distinct_from_destination || exit 2
     if [ -L "$lock_file" ] || [ -d "$lock_file" ]; then
         printf 'Refusing unsafe installer lock path: %s\n' "$lock_file" >&2
         release_lock
@@ -2857,7 +2975,7 @@ JXA_RIP_CMP
                         rm -f "$rip_pk_file" || true
                         if [ "$rip_pk_rc" -eq 0 ]; then
                             local rip_live_elec=""
-                            rip_live_elec=$(parse_ql_election_output "$rip_pk_out" "$target/Contents/PlugIns/MarkdownPreview.appex")
+                            rip_live_elec=$(classify_ql_election_for_target "$rip_pk_out" "$target")
                             if [ "$rip_live_elec" = "$saved_prior_elec" ]; then
                                 rip_elec_ok=true
                             else
@@ -4396,6 +4514,7 @@ if [ "${FLUX_TEST_KILL_AFTER_INSTALL_TXN:-0}" = "1" ]; then
 fi
 
 swap_completed=false
+verify_source_distinct_from_destination || exit 2
 if [ "$initial_target_state" = "present" ]; then
     pre_move_id=$(/usr/bin/stat -f '%d:%i' "$target" 2>/dev/null || true)
     if [ "$pre_move_id" != "$initial_target_id" ]; then

@@ -1123,4 +1123,33 @@ final class Round34HostAppTests: XCTestCase {
             }
         }
     }
+
+    // MARK: - B-28 (P2): Bounded subprocess helper skips posix_spawn when setup exhausts the timeout budget
+
+    func testB34_28_boundedSubprocessSkipsSpawnWhenWriteStdinExhaustsBudget() throws {
+        let dir = isolation.rootDirectory.appendingPathComponent("b34-28", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let sentinelFile = dir.appendingPathComponent("spawned.marker")
+        let probeExe = dir.appendingPathComponent("sentinel.sh")
+        let script = "#!/bin/sh\necho spawned > '\(sentinelFile.path)'\nexit 0\n"
+        try script.write(to: probeExe, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: probeExe.path)
+
+        let res = try runBoundedSubprocess(
+            executable: probeExe.path,
+            arguments: [],
+            stdinData: Data("payload".utf8),
+            timeout: 0.05,
+            temporaryParentDirectory: dir,
+            writeStdin: { data, url in
+                Thread.sleep(forTimeInterval: 0.12)
+                try data.write(to: url)
+            }
+        )
+        XCTAssertTrue(res.timedOut, "B34-28: Exhausting timeout during writeStdin must report timedOut=true")
+        XCTAssertEqual(res.terminationStatus, 124)
+        XCTAssertFalse(res.unresolvedOwnership)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sentinelFile.path),
+                       "B34-28: Child executable must NOT be spawned after setup exhausts the monotonic deadline")
+    }
 }

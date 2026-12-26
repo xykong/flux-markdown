@@ -116,8 +116,36 @@ case "$duration" in ''|*[!0-9]*) exit 2;; esac
 duration=$((10#$duration))
 [ "$duration" -ge 1 ] && [ "$duration" -le 900 ] || exit 2
 [ -f "$app/Contents/Info.plist" ] && [ -d "$parent" ] || { echo 'App or output directory missing.' >&2; exit 2; }
+# B34-09 & B34-25: Physically resolve BOTH --app and --output with `cd -P --`, verify identity
+# matches the requested app, and reject writing diagnostics inside the inspected app bundle!
+app_orig="$app"
+app=$(cd -P -- "$app" && pwd -P) || { echo 'Cannot physically resolve application directory.' >&2; exit 2; }
+parent=$(cd -P -- "$parent" && pwd -P) || { echo 'Cannot physically resolve output directory.' >&2; exit 2; }
+/usr/bin/perl -MFile::Basename=dirname -e '
+  my ($app_orig, $app_real, $out_real) = @ARGV;
+  my @orig_st = stat($app_orig) or die "Cannot stat requested application: $app_orig\n";
+  my @app_st = stat($app_real) or die "Cannot stat resolved application: $app_real\n";
+  if ("$orig_st[0]:$orig_st[1]" ne "$app_st[0]:$app_st[1]") {
+    die "Resolved application ($app_real) does not match requested path ($app_orig).\n";
+  }
+  my $app_id = "$app_st[0]:$app_st[1]";
+  my $probe = $out_real;
+  while (1) {
+    if (my @pst = stat($probe)) {
+      if ("$pst[0]:$pst[1]" eq $app_id) {
+        die "Refusing --output directory inside the inspected application bundle ($out_real). Choose a separate writable folder.\n";
+      }
+    }
+    my ($al, $pl) = (lc($app_real), lc($probe));
+    if ($pl eq $al || index($pl, "$al/") == 0) {
+      die "Refusing --output directory inside the inspected application bundle ($out_real). Choose a separate writable folder.\n";
+    }
+    my $par = dirname($probe);
+    last if $par eq $probe;
+    $probe = $par;
+  }
+' -- "$app_orig" "$app" "$parent" || exit 2
 # Reject a different application rather than inspecting arbitrary bundles.
-app=$(cd "$app" && pwd -P) || exit 2
 bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)
 [ "$bundle_id" = com.xykong.Markdown ] || { echo 'Expected FluxMarkdown bundle identifier.' >&2; exit 2; }
 output=$(/usr/bin/mktemp -d "$parent/flux-update-session.XXXXXX") || exit 1
@@ -876,7 +904,12 @@ run_packaging_step_bounded_out() {
           sleep 0.02;
         }
       }
-      exit 125 if !$reaped || kill(0, -$cpid);
+      if (!$reaped || kill(0, -$cpid)) {
+        if (defined $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE} && length $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE}) {
+          if (open(my $ufh, ">>", $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE})) { print $ufh "$cpid\n"; close($ufh); }
+        }
+        exit 125;
+      }
       exit 124;
     }
     if (kill(0, -$cpid)) {
@@ -898,6 +931,9 @@ run_packaging_step_bounded_out() {
         while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
       }
       if (kill(0, -$cpid)) {
+        if (defined $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE} && length $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE}) {
+          if (open(my $ufh, ">>", $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE})) { print $ufh "$cpid\n"; close($ufh); }
+        }
         exit 125;
       }
     }
@@ -1757,6 +1793,10 @@ NOTE
   local zip_stage_dir="$zip_stage_root/shareable"
   /bin/rm -rf "$zip_stage_root"
   /bin/rm -f "$zip_tmp" "$expected_list" "$members_raw" "$extracted_tmp"
+  local pkg_unresolved=0
+  local pkg_pgid_file="$raw/packaging-unresolved-pgids.txt"
+  /bin/rm -f "$pkg_pgid_file"
+  export FLUX_PKG_UNRESOLVED_PGID_FILE="$pkg_pgid_file"
   if ! /usr/bin/perl -MFile::Copy -e '
     my ($safe_dir, $stage_dir, $out_file) = @ARGV;
     my @required = qw(README.txt checks.txt events.txt session.txt);
@@ -1799,13 +1839,13 @@ NOTE
     pkg_stage="freeze-expected"
   elif ! { pkg_step_rc=0; run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_DITTO_BIN:-/usr/bin/ditto}" --norsrc --noextattr -c -k --keepParent "$zip_stage_dir" "$zip_tmp" || pkg_step_rc=$?; [ "$pkg_step_rc" -eq 0 ]; }; then
     pkg_stage="create-zip"
-    [ "$pkg_step_rc" -eq 125 ] && printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
+    if [ "$pkg_step_rc" -eq 125 ]; then pkg_unresolved=1; printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
   elif ! { pkg_step_rc=0; run_packaging_step_bounded "$pkg_dl_ms" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -tq "$zip_tmp" || pkg_step_rc=$?; [ "$pkg_step_rc" -eq 0 ]; }; then
     pkg_stage="verify-zip"
-    [ "$pkg_step_rc" -eq 125 ] && printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
+    if [ "$pkg_step_rc" -eq 125 ]; then pkg_unresolved=1; printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
   elif ! { pkg_step_rc=0; run_packaging_step_bounded_out "$pkg_dl_ms" "$members_raw" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -Z1 "$zip_tmp" || pkg_step_rc=$?; [ "$pkg_step_rc" -eq 0 ]; }; then
     pkg_stage="list-zip"
-    [ "$pkg_step_rc" -eq 125 ] && printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
+    if [ "$pkg_step_rc" -eq 125 ]; then pkg_unresolved=1; printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
   elif ! /usr/bin/perl -e '
     my ($exp_file, $raw_file) = @ARGV;
     open(my $efh, "<", $exp_file) or exit 1;
@@ -1842,14 +1882,14 @@ NOTE
       run_packaging_step_bounded_out "$pkg_dl_ms" "$extracted_tmp" "${FLUX_UNZIP_BIN:-/usr/bin/unzip}" -p "$zip_tmp" "shareable/$rel_entry" || pkg_step_rc=$?
       if [ "$pkg_step_rc" -ne 0 ]; then
         pkg_stage="extract-zip-member"
-        [ "$pkg_step_rc" -eq 125 ] && printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
+        if [ "$pkg_step_rc" -eq 125 ]; then pkg_unresolved=1; printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
         break
       fi
       pkg_step_rc=0
       run_packaging_step_bounded "$pkg_dl_ms" /usr/bin/cmp -s "$extracted_tmp" "$zip_stage_dir/$rel_entry" || pkg_step_rc=$?
       if [ "$pkg_step_rc" -ne 0 ]; then
         pkg_stage="verify-zip-bytes"
-        [ "$pkg_step_rc" -eq 125 ] && printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
+        if [ "$pkg_step_rc" -eq 125 ]; then pkg_unresolved=1; printf 'packagingUnresolvedOwner=true stage=%s\n' "$pkg_stage" >> "$raw/checks.txt"; fi
         break
       fi
     done < "$expected_list"
@@ -1862,15 +1902,51 @@ NOTE
       fi
     fi
   fi
-  /bin/rm -rf "$zip_stage_root"
-  /bin/rm -f "$expected_list" "$members_raw" "$extracted_tmp"
+  unset FLUX_PKG_UNRESOLVED_PGID_FILE
+  local pkg_cleanup_safe=1
+  if [ "$pkg_unresolved" -eq 1 ]; then
+    # B34-10: Confirm recorded packaging process group(s) actually exited in a bounded follow-up
+    # before deleting staging files, comparison files, or temporary ZIP!
+    if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
+      my ($pf) = @ARGV;
+      open(my $fh, "<", $pf) or exit 1;
+      my @pgids = grep { /^\d+$/ && $_ > 0 } map { s/^\s+|\s+$//gr } <$fh>;
+      close($fh);
+      exit 1 unless @pgids;
+      my $dl = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+      while (1) {
+        my $any = 0;
+        for my $pg (@pgids) {
+          $! = 0;
+          if (kill(0, -$pg) > 0 || $! == POSIX::EPERM) { $any = 1; last; }
+        }
+        exit 0 unless $any;
+        exit 1 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
+        sleep 0.02;
+      }
+    ' -- "$pkg_pgid_file"; then
+      pkg_cleanup_safe=0
+    fi
+  fi
+  if [ "$pkg_cleanup_safe" -eq 1 ]; then
+    /bin/rm -rf "$zip_stage_root"
+    /bin/rm -f "$expected_list" "$members_raw" "$extracted_tmp" "$pkg_pgid_file"
+  fi
   # B15-20: Drain any lingering captures AFTER packaging too, recording outside frozen shareable/.
   drain_unresolved_captures "$raw/packaging-survivors.txt" ""
   if [ -z "$pkg_stage" ]; then
     printf '\nFinished. Attach only: %s/shareable.zip\nPrivate raw evidence: %s/raw (do not attach by default)\n' "$output" "$output"
   else
     packaging_failed=1
-    /bin/rm -f "$zip_tmp" "$output/shareable.zip"
+    /bin/rm -f "$output/shareable.zip"
+    if [ "$pkg_cleanup_safe" -eq 1 ]; then
+      /bin/rm -f "$zip_tmp"
+    else
+      printf 'packagingPreservedStage=%s\npackagingPreservedTempZip=%s\npackagingPreservedList=%s\npackagingPreservedMembers=%s\npackagingPreservedExtracted=%s\n' \
+        "$zip_stage_root" "$zip_tmp" "$expected_list" "$members_raw" "$extracted_tmp" >> "$raw/checks.txt"
+      printf 'Packaging worker ownership remains unresolved at stage %s; withheld shareable.zip and preserved private working files (%s, %s, %s, %s, %s).\n' \
+        "$pkg_stage" "$zip_stage_root" "$zip_tmp" "$expected_list" "$members_raw" "$extracted_tmp" >&2
+    fi
     printf 'packagingFailedStage=%s\n' "$pkg_stage" >> "$raw/checks.txt"
     echo "Packaging failed at stage '$pkg_stage'; safe files remain at $safe" >&2
   fi

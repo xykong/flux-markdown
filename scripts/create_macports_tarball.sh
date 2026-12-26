@@ -572,16 +572,25 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
             shutil.copyfile(staged_tarball, alt_path)
             return alt_path
 
+        def _no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            out: dict[str, object] = {}
+            for k, v in pairs:
+                if k in out:
+                    raise ValueError(f"duplicate JSON key {k!r}")
+                out[k] = v
+            return out
+
         def validate_all_frozen_manifests(stage_label: str) -> None:
-            # B9-09, B15-17, B18-15, B19-24: Validate EVERY applicable frozen manifest (both
-            # versioned `release-manifest-v<version>.json` AND shared `release-manifest.json`
-            # when matching this version) BEFORE returning 0 on identical-bytes match!
+            # B9-09, B15-17, B18-15, B19-24, B34-08: Validate EVERY applicable frozen manifest (both
+            # versioned `release-manifest-v<version>.json` AND shared `release-manifest.json`),
+            # rejecting duplicate JSON keys, unclassifiable/non-canonical latest manifest versions,
+            # or cross-version tarball bindings BEFORE skipping any manifest as unrelated!
             matched: list[tuple[Path, str]] = []
             for mf_path, is_versioned_file in ((versioned_mf_path, True), (latest_mf_path, False)):
                 if not mf_path.is_file():
                     continue
                 try:
-                    mf = json.loads(mf_path.read_text(encoding="utf-8"))
+                    mf = json.loads(mf_path.read_text(encoding="utf-8"), object_pairs_hook=_no_dup_pairs)
                     if not isinstance(mf, dict):
                         raise ValueError("manifest root is not a JSON object")
                 except Exception as exc:
@@ -599,7 +608,20 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
                             f"refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
                         )
                 else:
+                    if not isinstance(mf_ver, str) or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", mf_ver):
+                        alt_path = stage_rebuilt_copy()
+                        sys.exit(
+                            f"❌ Latest release manifest {mf_path} declares unclassifiable version {mf_ver!r} ({stage_label}); "
+                            f"refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
+                        )
                     if mf_ver != version:
+                        sha_map_other = mf.get("sha256")
+                        if isinstance(sha_map_other, dict) and tarball_rel_key in sha_map_other:
+                            alt_path = stage_rebuilt_copy()
+                            sys.exit(
+                                f"❌ Latest release manifest {mf_path} declares version {mf_ver!r} but binds target tarball {tarball_rel_key}; "
+                                f"refusing to overwrite {final_tarball}. Rebuilt copy staged separately at {alt_path}."
+                            )
                         continue
                 sha_map = mf.get("sha256")
                 frozen_sha = sha_map.get(tarball_rel_key) if isinstance(sha_map, dict) else None
@@ -1111,6 +1133,7 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
             )
             if (
                 (displaced_pf_stat.st_dev, displaced_pf_stat.st_ino) != (pre_write_stat.st_dev, pre_write_stat.st_ino)
+                or (displaced_pf_stat.st_mode & 0o7777) != (pre_write_stat.st_mode & 0o7777)
                 or displaced_pf_bytes != pre_write_worktree_bytes
                 or idx_after.returncode != 0
                 or idx_after.stdout.strip()

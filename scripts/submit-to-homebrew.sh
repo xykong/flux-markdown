@@ -79,8 +79,15 @@ cleanup() {
     if [ "$KEEP_WORK_ON_EXIT" -eq 0 ] && [ "$detach_ok" = true ] && [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -ne 1 ] && [ -d "$WORK_DIR" ]; then
         rm -rf "$WORK_DIR"
     elif [ -d "$WORK_DIR" ]; then
-        echo "📝 Retained temporary Homebrew submission directory: $WORK_DIR" >&2
-        echo "   Cleanup: rm -rf $(printf '%q' "$WORK_DIR")" >&2
+        if [ "${FLUX_HDIUTIL_UNRESOLVED_GROUP:-0}" -eq 1 ] || [ "$detach_ok" != true ]; then
+            echo "⚠️  Retained temporary Homebrew submission directory because hdiutil ownership is unresolved: $WORK_DIR" >&2
+            [ -n "${DMG_FILE:-}" ] && echo "   Backing image (preserve until detached): $DMG_FILE" >&2
+            [ -n "${MOUNT_DIR:-}" ] && echo "   Mount directory (confirm detached): $MOUNT_DIR" >&2
+            echo "   Recovery: confirm no hdiutil process remains active and verify detachment via 'hdiutil info' before removing the retained paths." >&2
+        else
+            echo "📝 Retained temporary Homebrew submission directory: $WORK_DIR" >&2
+            echo "   Cleanup: rm -rf $(printf '%q' "$WORK_DIR")" >&2
+        fi
     fi
     if [ "$detach_ok" != true ] && [ "$code" -eq 0 ]; then
         exit 125

@@ -50,18 +50,27 @@ const req = createRequire(path.join(root, 'web-renderer', 'package.json'));
 const MarkdownIt = req('markdown-it');
 const md = new MarkdownIt('commonmark', { html: true, linkify: false });
 
-// B31-46: Record exact source string + byte/character offset on every inline token at tokenize
-// time so multiline image alt text is never double-counted and multiline inline code spans (whose
-// newlines markdown-it normalizes to spaces) never under-count source lines!
+// B31-46 & B34-37: Record exact source string + offset on every inline token at tokenize time,
+// installing the `state.push` wrapper AT MOST ONCE per state and restoring it in `finally` so
+// thousands of sibling links in one flat paragraph never build recursive wrapper stacks!
 const origInlineTokenize = md.inline.tokenize.bind(md.inline);
 md.inline.tokenize = function tokenizeWithSourceOffsets(state) {
-  const origPush = state.push.bind(state);
-  state.push = function pushWithSourceOffset(type, tag, nesting) {
-    const tok = origPush(type, tag, nesting);
+  if (state.push && state.push._fluxSourceOffsetWrapped) {
+    return origInlineTokenize(state);
+  }
+  const origPush = state.push;
+  const wrappedPush = function pushWithSourceOffset(type, tag, nesting) {
+    const tok = origPush.call(this, type, tag, nesting);
     tok.meta = Object.assign({}, tok.meta, { src: state.src, srcPos: state.pos });
     return tok;
   };
-  return origInlineTokenize(state);
+  wrappedPush._fluxSourceOffsetWrapped = true;
+  state.push = wrappedPush;
+  try {
+    return origInlineTokenize(state);
+  } finally {
+    state.push = origPush;
+  }
 };
 
 function countNewlinesBefore(str, pos) {

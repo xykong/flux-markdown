@@ -1537,35 +1537,14 @@ def advance_branch_ref_checked(
     )
     ref_format = fmt_res.stdout.strip() if fmt_res.returncode == 0 else "files"
     if ref_format != "files":
-        # Non-files backend (e.g. reftable): best-effort verify + CAS + post-verify.
-        res = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(repo_dir),
-                "update-ref",
-                "--no-deref",
-                "-m",
-                f"commit: {commit_msg}",
-                expected_branch_ref,
-                new_commit,
-                old_head,
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
+        # B34-04: Refuse before the first write on ref backends that cannot atomically guard
+        # symbolic HEAD together with the target branch ref update (e.g. reftable), so a
+        # concurrent branch switch can never leave the release branch moved after failure.
+        raise RuntimeError(
+            f"Refusing atomic branch ref update on unsupported Git ref backend {ref_format!r}: "
+            f"cannot atomically guard HEAD=={expected_branch_ref} together with branch CAS; "
+            f"convert checkout to the 'files' ref format before running release commits."
         )
-        if res.returncode != 0:
-            detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
-            raise RuntimeError(f"Branch ref update failed: {detail}")
-        post_ok, post_reason = verify_head_branch_target(
-            repo_dir, expected_branch_ref, expected_oid=new_commit, env=env
-        )
-        if not post_ok:
-            raise RuntimeError(
-                f"Branch changed right after advancing {expected_branch_ref} to {new_commit[:12]}: {post_reason}"
-            )
-        return
 
     repo_root_p = Path(repo_dir)
 
@@ -1582,33 +1561,70 @@ def advance_branch_ref_checked(
     timeout_s = parse_git_index_lock_timeout()
     deadline = time.monotonic() + timeout_s
 
-    def _acquire_excl_lock(lock_p: Path, label: str) -> tuple[int, tuple[int, int]]:
+    # B34-03: Install catchable termination signal handlers BEFORE acquiring the first Git ref
+    # lock, deferring signals around O_EXCL lock creation until owner identity is recorded, so
+    # SIGTERM/SIGHUP/SIGINT during lock wait ALWAYS unwinds through `finally` and removes only
+    # owned lockfiles (verified by st_dev/st_ino).
+    _ref_pending_sig: list[int] = []
+    _ref_defer_depth = [0]
+    _prev_sig_handlers: dict[int, object] = {}
+
+    class _RefLockInterrupted(BaseException):
+        def __init__(self, signum: int) -> None:
+            super().__init__(f"Interrupted by signal {signum}")
+            self.signum = signum
+
+    def _on_ref_signal(signum: int, _frame: object) -> None:
+        if not _ref_pending_sig:
+            _ref_pending_sig.append(signum)
+        if _ref_defer_depth[0] == 0:
+            raise _RefLockInterrupted(signum)
+
+    def _check_ref_signal() -> None:
+        if _ref_pending_sig:
+            raise _RefLockInterrupted(_ref_pending_sig[0])
+
+    for _sig_name in ("SIGTERM", "SIGHUP", "SIGINT"):
+        _sig = getattr(signal, _sig_name, None)
+        if _sig is not None:
+            try:
+                _prev_sig_handlers[_sig] = signal.getsignal(_sig)
+                signal.signal(_sig, _on_ref_signal)
+            except (ValueError, OSError):
+                pass
+
+    def _acquire_excl_lock(lock_p: Path, label: str, slot: list[tuple[int | None, tuple[int, int] | None]]) -> tuple[int, tuple[int, int]]:
         lock_p.parent.mkdir(parents=True, exist_ok=True)
         while True:
+            _check_ref_signal()
+            _ref_defer_depth[0] += 1
             try:
-                lfd = os.open(str(lock_p), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            except FileExistsError:
-                rem = deadline - time.monotonic()
-                if rem <= 0:
+                try:
+                    lfd = os.open(str(lock_p), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                except FileExistsError:
+                    lfd = None
+                if lfd is not None:
+                    st = os.fstat(lfd)
+                    ident = (st.st_dev, st.st_ino)
+                    slot[0] = (lfd, ident)
+            finally:
+                _ref_defer_depth[0] -= 1
+            if slot[0][0] is not None:
+                lfd, ident = slot[0][0], slot[0][1]
+                assert lfd is not None and ident is not None
+                _check_ref_signal()
+                if timeout_s > 0 and time.monotonic() > deadline:
                     raise RuntimeError(
                         f"Timed out waiting for Git {label} lock {lock_p} after {timeout_s:g}s"
                     )
-                time.sleep(min(0.05, rem))
-                continue
-            st = os.fstat(lfd)
-            ident = (st.st_dev, st.st_ino)
-            if timeout_s > 0 and time.monotonic() > deadline:
-                os.close(lfd)
-                try:
-                    cur_st = os.lstat(lock_p)
-                    if (cur_st.st_dev, cur_st.st_ino) == ident:
-                        os.unlink(lock_p)
-                except OSError:
-                    pass
+                return lfd, ident
+            _check_ref_signal()
+            rem = deadline - time.monotonic()
+            if rem <= 0:
                 raise RuntimeError(
                     f"Timed out waiting for Git {label} lock {lock_p} after {timeout_s:g}s"
                 )
-            return lfd, ident
+            time.sleep(min(0.05, rem))
 
     def _unlink_owned_lock(lock_p: Path, expected_id: tuple[int, int] | None) -> None:
         if expected_id is None:
@@ -1620,81 +1636,101 @@ def advance_branch_ref_checked(
         except OSError:
             pass
 
-    head_fd: int | None = None
-    head_id: tuple[int, int] | None = None
-    ref_fd: int | None = None
-    ref_id: tuple[int, int] | None = None
+    head_slot: list[tuple[int | None, tuple[int, int] | None]] = [(None, None)]
+    ref_slot: list[tuple[int | None, tuple[int, int] | None]] = [(None, None)]
     ref_committed = False
     try:
-        head_fd, head_id = _acquire_excl_lock(head_lock, "HEAD")
         try:
-            head_raw = head_path.read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise RuntimeError(f"Could not read {head_path} under HEAD.lock: {exc}") from exc
-        if head_raw != f"ref: {expected_branch_ref}":
-            raise RuntimeError(
-                f"Atomic HEAD precondition failed under HEAD.lock: HEAD is {head_raw!r}, "
-                f"expected 'ref: {expected_branch_ref}'; leaving {expected_branch_ref} untouched"
-            )
+            _acquire_excl_lock(head_lock, "HEAD", head_slot)
+            _check_ref_signal()
+            try:
+                head_raw = head_path.read_text(encoding="utf-8").strip()
+            except OSError as exc:
+                raise RuntimeError(f"Could not read {head_path} under HEAD.lock: {exc}") from exc
+            if head_raw != f"ref: {expected_branch_ref}":
+                raise RuntimeError(
+                    f"Atomic HEAD precondition failed under HEAD.lock: HEAD is {head_raw!r}, "
+                    f"expected 'ref: {expected_branch_ref}'; leaving {expected_branch_ref} untouched"
+                )
 
-        ref_fd, ref_id = _acquire_excl_lock(ref_lock, expected_branch_ref)
-        cur_ref_res = subprocess.run(
-            ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"{expected_branch_ref}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-        cur_oid = cur_ref_res.stdout.strip() if cur_ref_res.returncode == 0 else ""
-        if cur_oid != old_head:
-            raise RuntimeError(
-                f"Atomic ref CAS mismatch for {expected_branch_ref}: live OID {cur_oid!r} != expected {old_head!r}"
+            ref_fd, _ = _acquire_excl_lock(ref_lock, expected_branch_ref, ref_slot)
+            _check_ref_signal()
+            cur_ref_res = subprocess.run(
+                ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"{expected_branch_ref}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                env=env,
             )
-        write_all_checked(ref_fd, f"{new_commit}\n".encode("ascii"))
-        os.close(ref_fd)
-        ref_fd = None
-        os.replace(ref_lock, ref_path)
-        ref_committed = True
-        try:
-            dfd = os.open(str(ref_path.parent), os.O_RDONLY)
+            cur_oid = cur_ref_res.stdout.strip() if cur_ref_res.returncode == 0 else ""
+            if cur_oid != old_head:
+                raise RuntimeError(
+                    f"Atomic ref CAS mismatch for {expected_branch_ref}: live OID {cur_oid!r} != expected {old_head!r}"
+                )
+            _ref_defer_depth[0] += 1
             try:
-                os.fsync(dfd)
-            finally:
-                os.close(dfd)
-        except OSError:
-            pass
-
-        # Best-effort Git reflog update matching Git's format while still holding HEAD.lock.
-        ident_res = subprocess.run(
-            ["git", "-C", str(repo_dir), "var", "GIT_COMMITTER_IDENT"],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
-        ident_str = ident_res.stdout.strip() if ident_res.returncode == 0 and ident_res.stdout.strip() else f"FluxMarkdown <noreply@local> {int(time.time())} +0000"
-        safe_msg = re.sub(r"[\r\n]+", " ", f"commit: {commit_msg}").strip()
-        reflog_line = f"{old_head} {new_commit} {ident_str}\t{safe_msg}\n".encode("utf-8")
-        for log_rel in (f"logs/{expected_branch_ref}", "logs/HEAD"):
-            try:
-                lp = _git_path(log_rel)
-                if lp.is_file() and not lp.is_symlink():
-                    with open(lp, "ab") as lfh:
-                        lfh.write(reflog_line)
-            except OSError:
-                pass
-    finally:
-        if ref_fd is not None:
-            try:
+                write_all_checked(ref_fd, f"{new_commit}\n".encode("ascii"))
                 os.close(ref_fd)
-            except OSError:
-                pass
-        if not ref_committed:
-            _unlink_owned_lock(ref_lock, ref_id)
-        if head_fd is not None:
+                ref_slot[0] = (None, ref_slot[0][1])
+                os.replace(ref_lock, ref_path)
+                ref_committed = True
+            finally:
+                _ref_defer_depth[0] -= 1
             try:
-                os.close(head_fd)
+                dfd = os.open(str(ref_path.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
             except OSError:
                 pass
-        _unlink_owned_lock(head_lock, head_id)
+
+            # Best-effort Git reflog update matching Git's format while still holding HEAD.lock.
+            ident_res = subprocess.run(
+                ["git", "-C", str(repo_dir), "var", "GIT_COMMITTER_IDENT"],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            ident_str = ident_res.stdout.strip() if ident_res.returncode == 0 and ident_res.stdout.strip() else f"FluxMarkdown <noreply@local> {int(time.time())} +0000"
+            safe_msg = re.sub(r"[\r\n]+", " ", f"commit: {commit_msg}").strip()
+            reflog_line = f"{old_head} {new_commit} {ident_str}\t{safe_msg}\n".encode("utf-8")
+            for log_rel in (f"logs/{expected_branch_ref}", "logs/HEAD"):
+                try:
+                    lp = _git_path(log_rel)
+                    if lp.is_file() and not lp.is_symlink():
+                        with open(lp, "ab") as lfh:
+                            lfh.write(reflog_line)
+                except OSError:
+                    pass
+        finally:
+            _ref_defer_depth[0] += 1
+            try:
+                cur_ref_fd, cur_ref_id = ref_slot[0]
+                if cur_ref_fd is not None:
+                    try:
+                        os.close(cur_ref_fd)
+                    except OSError:
+                        pass
+                if not ref_committed:
+                    _unlink_owned_lock(ref_lock, cur_ref_id)
+                cur_head_fd, cur_head_id = head_slot[0]
+                if cur_head_fd is not None:
+                    try:
+                        os.close(cur_head_fd)
+                    except OSError:
+                        pass
+                _unlink_owned_lock(head_lock, cur_head_id)
+            finally:
+                _ref_defer_depth[0] -= 1
+                for _sig, _prev in _prev_sig_handlers.items():
+                    try:
+                        signal.signal(_sig, _prev)
+                    except (ValueError, OSError):
+                        pass
+    except _RefLockInterrupted as exc:
+        raise SystemExit(128 + exc.signum)
+    if _ref_pending_sig:
+        raise SystemExit(128 + _ref_pending_sig[0])
 
     post_ok, post_reason = verify_head_branch_target(
         repo_dir, expected_branch_ref, expected_oid=new_commit, env=env

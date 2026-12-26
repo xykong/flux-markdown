@@ -773,10 +773,10 @@ test('B14-06: initialize_baseline=true combined with resolve_pending=retry on st
     title: 'Hosting request',
     state: 'open',
     labels: [{ name: 'hosting-request' }],
-    html_url: 'https://github.com/xykong/flux-markdown/issues/5412',
+    html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412',
   };
-  const c1 = { id: 1, user: { login: 'u1' }, body: 'first', updated_at: '2026-04-12T01:00:00Z', html_url: 'https://github.com/xykong/flux-markdown/issues/5412#issuecomment-1' };
-  const c2 = { id: 2, user: { login: 'u2' }, body: 'second', updated_at: '2026-04-12T02:00:00Z', html_url: 'https://github.com/xykong/flux-markdown/issues/5412#issuecomment-2' };
+  const c1 = { id: 1, user: { login: 'u1' }, body: 'first', updated_at: '2026-04-12T01:00:00Z', html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-1' };
+  const c2 = { id: 2, user: { login: 'u2' }, body: 'second', updated_at: '2026-04-12T02:00:00Z', html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-2' };
   const sent = [];
 
   // Stale generation 2 restored with comment 1 pending, while authoritative floor is 5 (both c1 and c2 already delivered).

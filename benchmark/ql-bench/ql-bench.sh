@@ -431,15 +431,81 @@ try:
         detail = (err or b"").decode("utf-8", "replace").strip()
         sys.stderr.write(f"ERROR: qlmanage -t failed (rc={proc.returncode}) for {filepath}: {detail}\n")
         raise SystemExit(1)
-    pngs = []
+    # B34-39: Decode candidate PNG thumbnails outside the timed interval, verifying signature,
+    # IHDR positive dimensions, chunk CRCs, decompressible IDAT scanline payload, and IEND!
+    def validate_png_thumbnail(png_path: Path) -> tuple[bool, str]:
+        import struct, zlib
+        raw = png_path.read_bytes()
+        if len(raw) < 33 or raw[:8] != b"\x89PNG\r\n\x1a\n":
+            return (False, "missing or truncated PNG signature")
+        pos = 8
+        width = height = 0
+        bit_depth = color_type = interlace = 0
+        saw_ihdr = False
+        saw_iend = False
+        idat_parts = []
+        valid_depths = {0: {1, 2, 4, 8, 16}, 2: {8, 16}, 3: {1, 2, 4, 8}, 4: {8, 16}, 6: {8, 16}}
+        channels_by_type = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
+        while pos + 12 <= len(raw):
+            length, ctype = struct.unpack(">I4s", raw[pos:pos + 8])
+            pos += 8
+            if pos + length + 4 > len(raw):
+                return (False, f"truncated chunk {ctype!r}")
+            cdata = raw[pos:pos + length]
+            pos += length
+            expected_crc, = struct.unpack(">I", raw[pos:pos + 4])
+            pos += 4
+            actual_crc = zlib.crc32(ctype + cdata) & 0xFFFFFFFF
+            if actual_crc != expected_crc:
+                return (False, f"CRC mismatch in chunk {ctype!r}")
+            if not saw_ihdr:
+                if ctype != b"IHDR" or length != 13:
+                    return (False, "first chunk is not a valid 13-byte IHDR")
+                width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", cdata)
+                if width <= 0 or height <= 0:
+                    return (False, f"non-positive dimensions {width}x{height}")
+                if color_type not in valid_depths or bit_depth not in valid_depths[color_type]:
+                    return (False, f"invalid PNG color_type={color_type}/bit_depth={bit_depth}")
+                if comp != 0 or flt != 0 or interlace not in (0, 1):
+                    return (False, f"invalid PNG header flags comp={comp}/flt={flt}/interlace={interlace}")
+                saw_ihdr = True
+            elif ctype == b"IDAT":
+                idat_parts.append(cdata)
+            elif ctype == b"IEND":
+                if length != 0:
+                    return (False, "non-empty IEND chunk")
+                saw_iend = True
+                break
+        if not saw_ihdr or not saw_iend or not idat_parts:
+            return (False, "incomplete PNG stream (missing IHDR, IDAT, or IEND)")
+        try:
+            pixels = zlib.decompress(b"".join(idat_parts))
+        except zlib.error as exc:
+            return (False, f"corrupt IDAT stream ({exc})")
+        if interlace == 0:
+            row_bytes = (width * channels_by_type[color_type] * bit_depth + 7) // 8
+            expected_len = height * (1 + row_bytes)
+            if len(pixels) != expected_len:
+                return (False, f"decoded pixel buffer length {len(pixels)} != expected {expected_len}")
+        elif len(pixels) == 0:
+            return (False, "empty interlaced pixel buffer")
+        return (True, f"{width}x{height}")
+
+    valid_pngs = []
+    invalid_reasons = []
     for entry in sorted(sample_dir.iterdir()):
         if not entry.name.lower().endswith(".png"):
             continue
         st = os.lstat(entry)
         if stat.S_ISREG(st.st_mode) and st.st_size > 0:
-            pngs.append(entry)
-    if not pngs:
-        sys.stderr.write(f"ERROR: qlmanage -t exited 0 without producing a nonempty PNG thumbnail for {filepath}\n")
+            ok_png, info = validate_png_thumbnail(entry)
+            if ok_png:
+                valid_pngs.append(entry)
+            else:
+                invalid_reasons.append(f"{entry.name}: {info}")
+    if not valid_pngs:
+        reason_detail = "; ".join(invalid_reasons) if invalid_reasons else "no nonempty .png file"
+        sys.stderr.write(f"ERROR: qlmanage -t exited 0 without producing a valid decodable PNG thumbnail for {filepath} ({reason_detail})\n")
         raise SystemExit(1)
     with open(ms_out_file, "w", encoding="utf-8") as outf:
         outf.write(f"{elapsed_ms:.3f}\n")
@@ -613,11 +679,11 @@ FIXTURE_FILES=()
 if [[ -z "${FIXTURE_FILTER}" ]]; then
     while IFS= read -r f; do
         [[ -n "$f" ]] && FIXTURE_FILES+=("$f")
-    done < <(find "$FIXTURES_DIR" \( -name "*.md" -o -name "*.tsv" \) | sort)
+    done < <(find "$FIXTURES_DIR" -type f \( -name "*.md" -o -name "*.tsv" \) | sort)
 else
     while IFS= read -r f; do
         [[ -n "$f" ]] && FIXTURE_FILES+=("$f")
-    done < <(find "$FIXTURES_DIR" -name "*${FIXTURE_FILTER}*" | sort)
+    done < <(find "$FIXTURES_DIR" -type f \( -name "*.md" -o -name "*.tsv" \) -name "*${FIXTURE_FILTER}*" | sort)
 fi
 
 if [[ ${#FIXTURE_FILES[@]} -eq 0 ]]; then

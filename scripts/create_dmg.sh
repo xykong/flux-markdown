@@ -387,12 +387,22 @@ print(sha)
 PY_LOAD_APP_RECEIPT
     )
 fi
+if [ -n "$APP_PATH" ] && [ -n "$PINNED_OID" ] && [ -z "$EXPECTED_APP_TREE_SHA256" ]; then
+    echo "❌ Refusing pinned --commit ${PINNED_OID:0:12} DMG packaging with external RELEASE_APP_PATH without a verified app receipt (set RELEASE_APP_RECEIPT or provide an adjacent .remote-app-receipt.json)." >&2
+    exit 1
+fi
 
 verify_app_bundle_tree_digest() {
     local bundle_path="$1"
     local expected_digest="$2"
     local stage_label="$3"
-    [ -n "$expected_digest" ] || return 0
+    if [ -z "$expected_digest" ]; then
+        if [ -n "${PINNED_OID:-}" ] && [ -n "${RELEASE_APP_PATH:-}" ]; then
+            echo "❌ Refusing to accept ${stage_label} without a verified app bundle tree digest under pinned --commit packaging." >&2
+            return 1
+        fi
+        return 0
+    fi
     python3 - "$bundle_path" "$expected_digest" "$stage_label" <<'PY_VERIFY_APP_TREE'
 import hashlib, os, sys
 from pathlib import Path

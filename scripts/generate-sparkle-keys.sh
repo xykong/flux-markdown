@@ -83,9 +83,44 @@ fi
 mkdir -p "$KEYS_DIR"
 chmod 700 "$KEYS_DIR"
 exec 8<>"$LOCK_FILE"
-if ! /usr/bin/python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)' ; then
+SPARKLE_LOCK_TIMEOUT="${FLUX_SPARKLE_LOCK_TIMEOUT:-30}"
+SPARKLE_LOCK_RC=0
+/usr/bin/python3 - "$SPARKLE_LOCK_TIMEOUT" "$LOCK_FILE" <<'PY_SPARKLE_LOCK' || SPARKLE_LOCK_RC=$?
+import errno, fcntl, math, sys, time
+raw_t, lock_path = sys.argv[1], sys.argv[2]
+try:
+    timeout = float(raw_t)
+except ValueError:
+    sys.stderr.write(f"❌ Invalid FLUX_SPARKLE_LOCK_TIMEOUT={raw_t!r}; expected finite number in [0, 86400].\n")
+    raise SystemExit(2)
+if not math.isfinite(timeout) or timeout < 0 or timeout > 86400:
+    sys.stderr.write(f"❌ Out-of-range FLUX_SPARKLE_LOCK_TIMEOUT={raw_t!r}; expected finite number in [0, 86400].\n")
+    raise SystemExit(2)
+deadline = time.monotonic() + timeout
+while True:
+    try:
+        fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if timeout > 0 and time.monotonic() > deadline:
+            fcntl.flock(8, fcntl.LOCK_UN)
+            raise SystemExit(124)
+        raise SystemExit(0)
+    except OSError as exc:
+        if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+            sys.stderr.write(f"❌ Failed to acquire Sparkle key directory lock {lock_path}: {exc}\n")
+            raise SystemExit(1)
+        if timeout == 0:
+            raise SystemExit(124)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise SystemExit(124)
+        time.sleep(min(0.05, rem))
+PY_SPARKLE_LOCK
+if [ "$SPARKLE_LOCK_RC" -eq 124 ]; then
+    echo "❌ Timed out after ${SPARKLE_LOCK_TIMEOUT}s waiting for Sparkle key directory lock: $LOCK_FILE (another key maintenance process is active; leaving its state untouched)." >&2
+    exit 124
+elif [ "$SPARKLE_LOCK_RC" -ne 0 ]; then
     echo "❌ Failed to acquire Sparkle key directory lock: $LOCK_FILE" >&2
-    exit 1
+    exit "$SPARKLE_LOCK_RC"
 fi
 LOCK_ACQUIRED=1
 

@@ -75,10 +75,10 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 
-if [ "$RESUME_MANUAL" -eq 1 ] && [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
-    # B24-19: Allow --resume-manual <VERSION> to complete an earlier version's preserved handoff
-    # from any working directory AND even after $REPO_ROOT/.version has advanced to a newer release,
-    # validating against that version's frozen manifest and handoff record!
+if { [ "$RESUME_MANUAL" -eq 1 ] || [ "$REFRESH_HANDOFF_BASE" -eq 1 ]; } && [ "$VERSION_ARG_PROVIDED" -eq 1 ]; then
+    # B24-19 & B34-20: Allow --resume-manual <VERSION> and --refresh-handoff-base <VERSION>
+    # to operate on an earlier version's preserved handoff from any working directory AND even
+    # after $REPO_ROOT/.version has advanced to a newer release!
     if [ -z "$REQUESTED_VERSION" ] || ! [[ "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         echo "❌ Error: Invalid requested version format: '$REQUESTED_VERSION'" >&2
         exit 5
@@ -237,7 +237,7 @@ PY_HB_MF
 eval "$MANIFEST_DMG_META"
 validate_git_index_lock_timeout
 
-if [ "$RESUME_MANUAL" -ne 1 ]; then
+if [ "$RESUME_MANUAL" -ne 1 ] && [ "$REFRESH_HANDOFF_BASE" -ne 1 ]; then
 if [ ! -f "$DMG_PATH" ]; then
     echo "❌ Error: DMG not found at $DMG_PATH" >&2
     echo "Please build the DMG first with: make dmg" >&2
@@ -585,23 +585,23 @@ print(f"PENDING_MANUAL_SHA256={shlex.quote(hashlib.sha256(p_raw).hexdigest())}")
 PY_READ_REFRESH
     )
     eval "$REFRESH_EXPORTS"
-    if ! git rev-parse --verify "${EXPECTED_BASE_OID}^{commit}" >/dev/null 2>&1; then
+    if ! git -C "$TAP_DIR" rev-parse --verify "${EXPECTED_BASE_OID}^{commit}" >/dev/null 2>&1; then
         echo "❌ Recorded base commit ${EXPECTED_BASE_OID} is not present in local homebrew-tap history." >&2
         exit 4
     fi
-    git fetch origin master
-    REMOTE_MASTER_NOW=$(git rev-parse --verify FETCH_HEAD)
+    git -C "$TAP_DIR" fetch origin master
+    REMOTE_MASTER_NOW=$(git -C "$TAP_DIR" rev-parse --verify FETCH_HEAD)
     if [ "$REMOTE_MASTER_NOW" = "$EXPECTED_BASE_OID" ]; then
         echo "ℹ️  Pending manual handoff base ${EXPECTED_BASE_OID:0:12} already matches origin/master."
         exit 0
     fi
-    if ! git merge-base --is-ancestor "$EXPECTED_BASE_OID" "$REMOTE_MASTER_NOW"; then
+    if ! git -C "$TAP_DIR" merge-base --is-ancestor "$EXPECTED_BASE_OID" "$REMOTE_MASTER_NOW"; then
         echo "❌ Remote origin/master (${REMOTE_MASTER_NOW}) is NOT a fast-forward descendant of recorded base (${EXPECTED_BASE_OID}); refusing handoff refresh." >&2
         exit 4
     fi
     for rel_cask in "$CASK_REL" "$OFFICIAL_REL"; do
-        old_entry=$(git ls-tree "$EXPECTED_BASE_OID" -- "$rel_cask" | head -n 1 || true)
-        new_entry=$(git ls-tree "$REMOTE_MASTER_NOW" -- "$rel_cask" | head -n 1 || true)
+        old_entry=$(git -C "$TAP_DIR" ls-tree "$EXPECTED_BASE_OID" -- "$rel_cask" | head -n 1 || true)
+        new_entry=$(git -C "$TAP_DIR" ls-tree "$REMOTE_MASTER_NOW" -- "$rel_cask" | head -n 1 || true)
         if [ "$old_entry" != "$new_entry" ]; then
             echo "❌ Remote origin/master (${REMOTE_MASTER_NOW}) modified $rel_cask relative to recorded base (${EXPECTED_BASE_OID}); refusing handoff refresh." >&2
             exit 4
@@ -854,10 +854,43 @@ while time.monotonic() < dl and not p.exists():
     time.sleep(0.02)
 PY_WAIT_FIN_REL
         fi
-        if [ -f "$ARTIFACTS_DIR/publication-checkpoint-v${VERSION}.json" ] && [ -x "$SCRIPT_DIR/publish-release.sh" ]; then
+        local cp_file="$ARTIFACTS_DIR/publication-checkpoint-v${VERSION}.json"
+        local fin_script="$SCRIPT_DIR/publish-release.sh"
+        local require_formal_finalize=0
+        if [ -n "$bound_mf_sha" ] || [ -e "$cp_file" ] || [ -L "$cp_file" ]; then
+            require_formal_finalize=1
+        fi
+        if [ "$require_formal_finalize" -eq 1 ]; then
+            if [ -L "$cp_file" ] || [ ! -f "$cp_file" ] || [ ! -r "$cp_file" ]; then
+                echo "❌ Homebrew remote verification succeeded (receipt saved at $receipt_file), but required publication checkpoint $cp_file is missing or unreadable; retaining pending handoff $PENDING_MANUAL_FILE." >&2
+                printf '   Recovery: HOMEBREW_TAP_DIR=%s bash %s --finalize-homebrew %s\n' "$(printf '%q' "$TAP_DIR")" "$(printf '%q' "$fin_script")" "$(printf '%q' "$VERSION")" >&2
+                return 1
+            fi
+            if [ ! -x "$fin_script" ]; then
+                echo "❌ Homebrew remote verification succeeded (receipt saved at $receipt_file), but publisher finalizer $fin_script is not executable; retaining pending handoff $PENDING_MANUAL_FILE." >&2
+                printf '   Recovery: chmod +x %s && HOMEBREW_TAP_DIR=%s %s --finalize-homebrew %s\n' "$(printf '%q' "$fin_script")" "$(printf '%q' "$TAP_DIR")" "$(printf '%q' "$fin_script")" "$(printf '%q' "$VERSION")" >&2
+                return 1
+            fi
             if ! HOMEBREW_TAP_DIR="$TAP_DIR" "$SCRIPT_DIR/publish-release.sh" --finalize-homebrew "$VERSION"; then
-                echo "⚠️  Homebrew remote verification succeeded, but finalizing publication checkpoint failed. Run:" >&2
-                printf '   HOMEBREW_TAP_DIR=%s %s --finalize-homebrew %s\n' "$(printf '%q' "$TAP_DIR")" "$(printf '%q' "$SCRIPT_DIR/publish-release.sh")" "$(printf '%q' "$VERSION")" >&2
+                echo "⚠️  Homebrew remote verification succeeded, but finalizing publication checkpoint failed; retaining pending handoff $PENDING_MANUAL_FILE. Run:" >&2
+                printf '   HOMEBREW_TAP_DIR=%s %s --finalize-homebrew %s\n' "$(printf '%q' "$TAP_DIR")" "$(printf '%q' "$fin_script")" "$(printf '%q' "$VERSION")" >&2
+                return 1
+            fi
+            if ! python3 - "$cp_file" "$VERSION" "$bound_mf_sha" <<'PY_VERIFY_CP_DONE'
+import json, sys
+from pathlib import Path
+cp, ver, mf_sha = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+if cp.is_symlink() or not cp.is_file():
+    raise SystemExit(1)
+data = json.loads(cp.read_text(encoding="utf-8"))
+if not isinstance(data, dict) or data.get("version") != ver or data.get("homebrew") != "complete":
+    raise SystemExit(1)
+if mf_sha and data.get("manifest_sha256") != mf_sha:
+    raise SystemExit(1)
+PY_VERIFY_CP_DONE
+            then
+                echo "❌ Publisher finalizer returned zero, but $cp_file readback does not confirm homebrew=complete for v$VERSION; retaining pending handoff $PENDING_MANUAL_FILE." >&2
+                printf '   Recovery: HOMEBREW_TAP_DIR=%s %s --finalize-homebrew %s\n' "$(printf '%q' "$TAP_DIR")" "$(printf '%q' "$fin_script")" "$(printf '%q' "$VERSION")" >&2
                 return 1
             fi
         fi
@@ -2318,7 +2351,7 @@ if [ "$REMOTE_TAP_SHA" != "$RENDERED_TAP_SHA256" ] || [ "$REMOTE_OFF_SHA" != "$R
         if git merge-base --is-ancestor "$REMOTE_MASTER_NOW" "$LOCAL_HEAD_OID" 2>/dev/null; then
             verify_outgoing_tap_commits_allowed "$REMOTE_MASTER_NOW" "$LOCAL_HEAD_OID" 0 || exit $?
             QUOTED_TAP_DIR=$(printf '%q' "$(pwd)")
-            echo "⚠️  Local homebrew-tap commit ${LOCAL_HEAD_OID} matches v$VERSION but has not been pushed to origin/master yet. Run: cd ${QUOTED_TAP_DIR} && git push origin ${LOCAL_HEAD_OID}:refs/heads/master" >&2
+            echo "⚠️  Local homebrew-tap commit ${LOCAL_HEAD_OID} matches v$VERSION but has not been pushed to origin/master yet. Run: cd ${QUOTED_TAP_DIR} && git push --no-follow-tags origin ${LOCAL_HEAD_OID}:refs/heads/master" >&2
             exit 3
         fi
     fi

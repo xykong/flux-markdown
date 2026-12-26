@@ -926,8 +926,8 @@ class Round25ScriptsHardeningTests(unittest.TestCase):
         js_check = textwrap.dedent(f"""\
             const assert = require('node:assert/strict');
             const w = require({json.dumps(str(ROOT / 'scripts/feishu-upstream-watch.cjs'))});
-            const issue = {{ title: 'Req', state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/x/y/issues/1' }};
-            const c12 = {{ id: 12, updated_at: '2026-12-22T02:00:00Z', user: {{ login: 'u' }}, body: 'v2', html_url: 'https://github.com/x/y/issues/1#issuecomment-12' }};
+            const issue = {{ title: 'Req', state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412' }};
+            const c12 = {{ id: 12, updated_at: '2026-12-22T02:00:00Z', user: {{ login: 'u' }}, body: 'v2', html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-12' }};
             const c12v3 = {{ ...c12, body: 'v3' }};
             const meta = JSON.stringify([issue.title, issue.state, issue.state_reason, []]);
 

@@ -39,6 +39,7 @@ run_bounded_group() {
     FLUX_WEBKIT_SUPERVISOR_DONE_MARKER="$done_marker" \
     FLUX_WEBKIT_PROBE_DIR="$PROBE_DIR" \
     /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -MFcntl=:flock -e '
+        use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
         my ($budget, @cmd) = @ARGV;
         my $unresolved_marker = $ENV{FLUX_WEBKIT_UNRESOLVED_MARKER} // "";
         my $done_marker = $ENV{FLUX_WEBKIT_SUPERVISOR_DONE_MARKER} // "";
@@ -72,23 +73,91 @@ run_bounded_group() {
         POSIX::setpgid($cpid, $cpid);
 
         my $read_lstart = sub {
-            my ($p) = @_;
-            open(my $ps, "-|", "/bin/ps", "-o", "lstart=", "-p", "$p") or return undef;
-            my $out = do { local $/; <$ps> };
-            close($ps);
-            return undef unless defined($out);
+            my ($p, $cap_dl) = @_;
+            return undef if $sig_hit || clock_gettime(CLOCK_MONOTONIC) >= $cap_dl;
+            pipe(my $pr, my $pw) or return undef;
+            my $ps_pid = fork();
+            if (!defined $ps_pid) { close($pr); close($pw); return undef; }
+            if ($ps_pid == 0) {
+                close($pr);
+                POSIX::setpgid(0, 0);
+                $SIG{TERM} = "DEFAULT"; $SIG{INT} = "DEFAULT"; $SIG{HUP} = "DEFAULT";
+                open(STDOUT, ">&", $pw) or exit 127;
+                open(STDERR, ">", "/dev/null");
+                close($pw);
+                exec "/bin/ps", "-o", "lstart=", "-p", "$p";
+                exit 127;
+            }
+            close($pw);
+            POSIX::setpgid($ps_pid, $ps_pid);
+            my $flags = fcntl($pr, F_GETFL, 0);
+            fcntl($pr, F_SETFL, $flags | O_NONBLOCK) if defined $flags;
+            my ($out, $ps_reaped, $aborted) = ("", 0, 0);
+            while (1) {
+                my $buf = "";
+                while (1) {
+                    my $nr = sysread($pr, $buf, 4096);
+                    last if !defined($nr) || $nr == 0;
+                    $out .= $buf if length($out) < 4096;
+                }
+                my $w = waitpid($ps_pid, WNOHANG);
+                if ($w == $ps_pid || $w < 0) { $ps_reaped = 1; last; }
+                if ($sig_hit || clock_gettime(CLOCK_MONOTONIC) >= $cap_dl) { $aborted = 1; last; }
+                my $rem = $cap_dl - clock_gettime(CLOCK_MONOTONIC);
+                last if $rem <= 0;
+                sleep($rem < 0.02 ? $rem : 0.02);
+            }
+            if (!$ps_reaped) {
+                kill("KILL", -$ps_pid); kill("KILL", $ps_pid);
+                my $kd = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+                while (clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                    my $w = waitpid($ps_pid, WNOHANG);
+                    if ($w == $ps_pid || $w < 0) { $ps_reaped = 1; last; }
+                    sleep 0.02;
+                }
+            } else {
+                my $buf = "";
+                while (my $nr = sysread($pr, $buf, 4096)) { $out .= $buf if length($out) < 4096; }
+            }
+            close($pr);
+            return undef if $aborted || $sig_hit || clock_gettime(CLOCK_MONOTONIC) >= $cap_dl;
             $out =~ s/\s+/ /g; $out =~ s/^ //; $out =~ s/ $//;
             return length($out) ? $out : undef;
+        };
+        my $flock_bounded = sub {
+            my ($fh, $cap_dl, $honor_sig) = @_;
+            while (1) {
+                return 0 if ($honor_sig && $sig_hit) || clock_gettime(CLOCK_MONOTONIC) >= $cap_dl;
+                if (flock($fh, LOCK_EX | LOCK_NB)) {
+                    if (($honor_sig && $sig_hit) || clock_gettime(CLOCK_MONOTONIC) >= $cap_dl) {
+                        flock($fh, LOCK_UN);
+                        return 0;
+                    }
+                    return 1;
+                }
+                my $rem = $cap_dl - clock_gettime(CLOCK_MONOTONIC);
+                return 0 if $rem <= 0;
+                sleep($rem < 0.02 ? $rem : 0.02);
+            }
         };
         my $registered_line = "";
         my $register_extra_pgid = sub {
             return 1 unless length($extra_pgid_file);
-            my $ls = $read_lstart->($cpid);
+            return 0 if $sig_hit || clock_gettime(CLOCK_MONOTONIC) >= $dl;
+            my $ls = $read_lstart->($cpid, $dl);
             return 0 unless defined($ls) && length($ls);
             $registered_line = "$cpid|$ls";
             return 0 if -l $extra_pgid_file;
             open(my $efh, ">>", $extra_pgid_file) or return 0;
-            flock($efh, LOCK_EX) or do { close($efh); return 0; };
+            if (!$flock_bounded->($efh, $dl, 1)) {
+                close($efh);
+                return 0;
+            }
+            if ($sig_hit || clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+                flock($efh, LOCK_UN);
+                close($efh);
+                return 0;
+            }
             my $pok = print $efh "$registered_line\n";
             $efh->flush();
             my $sok = defined($efh->sync());
@@ -100,7 +169,8 @@ run_bounded_group() {
             return unless length($extra_pgid_file) && length($registered_line);
             return if -l $extra_pgid_file || !-f $extra_pgid_file;
             if (open(my $efh, "+<", $extra_pgid_file)) {
-                if (flock($efh, LOCK_EX)) {
+                my $unreg_dl = clock_gettime(CLOCK_MONOTONIC) + 2.0;
+                if ($flock_bounded->($efh, $unreg_dl, 0)) {
                     my @kept;
                     while (my $ln = <$efh>) {
                         chomp $ln;
@@ -136,8 +206,15 @@ run_bounded_group() {
             }
             return $ok;
         };
-
-        if (!$register_extra_pgid->()) {
+        my $write_unresolved = sub {
+            my ($reason) = @_;
+            if (length($unresolved_marker) && open(my $mf, ">", $unresolved_marker)) {
+                print $mf "pgid=$cpid reason=$reason probe_dir=$probe_dir\n";
+                close($mf);
+            }
+        };
+        my $abort_before_gate = sub {
+            my ($reason, $exit_code) = @_;
             close($gate_w);
             kill("KILL", -$cpid); kill("KILL", $cpid);
             my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.5;
@@ -148,9 +225,32 @@ run_bounded_group() {
                 last if $rr && !$group_alive->();
                 sleep 0.02;
             }
-            $write_done_marker->() if $rr && !$group_alive->();
-            warn "FAIL renderer-webkit outer supervisor: failed to register child pgid=$cpid with outer stage supervisor\n";
+            if ($rr && !$group_alive->()) {
+                $unregister_extra_pgid->();
+                $write_done_marker->();
+                warn "FAIL renderer-webkit outer supervisor: aborted before opening child gate ($reason)\n";
+                exit $exit_code;
+            }
+            $write_unresolved->($reason);
+            warn "FAIL renderer-webkit outer supervisor: child pgid=$cpid unresolved during pre-gate abort ($reason)\n";
             exit 125;
+        };
+
+        if (!$register_extra_pgid->()) {
+            if ($sig_hit) {
+                $abort_before_gate->("signal-$sig_hit-during-register", 128 + $sig_hit);
+            } elsif (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+                $abort_before_gate->("deadline-during-register", 124);
+            } else {
+                $abort_before_gate->("register-failed", 125);
+            }
+        }
+        # B34-11: Recheck deadline and cancellation immediately BEFORE opening the child execution gate!
+        if ($sig_hit) {
+            $abort_before_gate->("signal-$sig_hit-before-gate", 128 + $sig_hit);
+        }
+        if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+            $abort_before_gate->("deadline-before-gate", 124);
         }
         my $nw = POSIX::write(fileno($gate_w), "G", 1);
         close($gate_w);

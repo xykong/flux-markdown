@@ -7,8 +7,15 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
+
+
+class _TerminatedBySignal(BaseException):
+    def __init__(self, signum: int):
+        super().__init__(f"terminated by signal {signum}")
+        self.signum = signum
 
 ROOT = Path(__file__).resolve().parents[2]
 SIZE = 2 * 1024 * 1024
@@ -64,49 +71,81 @@ def _quiesce_group(proc: subprocess.Popen, natural_grace_s: float = 0.05) -> str
 
 
 def run_probe_bounded(argv, env, timeout_s: float):
-    """Run one WebKit probe in its own process group under an outer monotonic deadline (B33-27)."""
+    """Run one WebKit probe in its own process group under an outer monotonic deadline (B33-27, B34-13)."""
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise ValueError(f"timeout_s must be positive and finite (got {timeout_s!r})")
     deadline = time.monotonic() + timeout_s
-    proc = subprocess.Popen(
-        argv,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-        start_new_session=True,
-    )
+    interrupted_sig = 0
+    in_cleanup = False
+    prev_handlers = {}
+
+    def _on_term_sig(signum, _frame):
+        nonlocal interrupted_sig
+        if interrupted_sig == 0:
+            interrupted_sig = signum
+        if not in_cleanup:
+            raise _TerminatedBySignal(signum)
+
+    for _sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        cur = signal.getsignal(_sig)
+        if cur != signal.SIG_IGN:
+            prev_handlers[_sig] = cur
+            signal.signal(_sig, _on_term_sig)
+
+    proc = None
     stdout = ""
     stderr = ""
     timed_out = False
-    outcome = "unresolved"
+    outcome = "natural"
     try:
+        proc = subprocess.Popen(
+            argv,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+            start_new_session=True,
+        )
+        outcome = "unresolved"
         rem = max(0.0, deadline - time.monotonic())
         try:
             stdout, stderr = proc.communicate(timeout=rem)
         except subprocess.TimeoutExpired:
             timed_out = True
+        except _TerminatedBySignal as exc:
+            if interrupted_sig == 0:
+                interrupted_sig = exc.signum
+        except KeyboardInterrupt:
+            if interrupted_sig == 0:
+                interrupted_sig = signal.SIGINT
     finally:
-        nat_grace = 0.0 if timed_out else min(0.05, max(0.0, deadline - time.monotonic()))
-        outcome = _quiesce_group(proc, natural_grace_s=nat_grace)
-        if outcome != "unresolved" and timed_out:
-            try:
-                out2, err2 = proc.communicate(timeout=0.1)
-                if out2:
-                    stdout += out2
-                if err2:
-                    stderr += err2
-            except Exception:
-                pass
-    if not timed_out and time.monotonic() > deadline:
+        in_cleanup = True
+        try:
+            if proc is not None:
+                nat_grace = 0.0 if (timed_out or interrupted_sig) else min(0.05, max(0.0, deadline - time.monotonic()))
+                outcome = _quiesce_group(proc, natural_grace_s=nat_grace)
+                if outcome != "unresolved" and (timed_out or interrupted_sig):
+                    try:
+                        out2, err2 = proc.communicate(timeout=0.1)
+                        if out2:
+                            stdout += out2
+                        if err2:
+                            stderr += err2
+                    except Exception:
+                        pass
+        finally:
+            for _sig, _prev in prev_handlers.items():
+                signal.signal(_sig, _prev)
+    if not timed_out and not interrupted_sig and time.monotonic() > deadline:
         timed_out = True
     return {
-        "returncode": proc.returncode,
+        "returncode": proc.returncode if proc is not None else None,
         "stdout": stdout,
         "stderr": stderr,
         "timed_out": timed_out,
+        "interrupted_sig": interrupted_sig,
         "cleanup": outcome,
-        "pgid": proc.pid,
+        "pgid": proc.pid if proc is not None else None,
     }
 
 
@@ -158,13 +197,39 @@ def main():
             cli.error(f"no built index.html in {directory}")
     folder = tempfile.mkdtemp(prefix="flux-quicklook-load-")
     preserve_folder = False
+    outer_prev_handlers = {}
+    outer_sig = 0
+
+    def _on_outer_sig(signum, _frame):
+        nonlocal outer_sig
+        if outer_sig == 0:
+            outer_sig = signum
+        raise _TerminatedBySignal(signum)
+
+    for _sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        cur = signal.getsignal(_sig)
+        if cur != signal.SIG_IGN:
+            outer_prev_handlers[_sig] = cur
+            signal.signal(_sig, _on_outer_sig)
+
     try:
         directory = Path(folder)
         executable = directory / "probe"
-        subprocess.run(["swiftc", ROOT / "Tests/Support/TestWindowPolicy.swift",
-                        ROOT / "Sources/Shared/RendererBundleSchemeHandler.swift",
-                        ROOT / "benchmark/support/webkit-probe/main.swift", "-o", executable],
-                       check=True, timeout=180)
+        compile_res = run_probe_bounded(
+            ["swiftc", str(ROOT / "Tests/Support/TestWindowPolicy.swift"),
+             str(ROOT / "Sources/Shared/RendererBundleSchemeHandler.swift"),
+             str(ROOT / "benchmark/support/webkit-probe/main.swift"), "-o", str(executable)],
+            env=os.environ.copy(),
+            timeout_s=180.0,
+        )
+        if compile_res["cleanup"] == "unresolved":
+            preserve_folder = True
+            sys.stderr.write(f"swiftc process group pgid={compile_res['pgid']} remained unresolved; preserving {folder}\n")
+            sys.exit(125)
+        if compile_res["interrupted_sig"]:
+            sys.exit(128 + compile_res["interrupted_sig"])
+        if compile_res["timed_out"] or compile_res["returncode"]:
+            raise RuntimeError(f"swiftc failed (rc={compile_res['returncode']}): {compile_res['stderr'].strip()}")
         script = directory / "measure.js"
         script.write_text(f"const mode = {json.dumps(args.mode)};\n" +
                           Path(__file__).with_name("measure.js").read_text())
@@ -179,16 +244,19 @@ def main():
             offset = run % len(args.renderer)
             for label, dist in args.renderer[offset:] + args.renderer[:offset]:
                 res = run_probe_bounded(
-                    [executable, "flux-renderer://bundle/index.html",
-                     Path(dist).resolve(), script, source, f"{args.timeout:g}"],
+                    [str(executable), "flux-renderer://bundle/index.html",
+                     str(Path(dist).resolve()), str(script), str(source), f"{args.timeout:g}"],
                     env=env,
                     timeout_s=args.timeout,
                 )
                 if res["cleanup"] == "unresolved":
                     preserve_folder = True
-                    raise RuntimeError(
-                        f"{label}, repetition {run + 1}: probe process group pgid={res['pgid']} remained unresolved; preserving {folder}"
+                    sys.stderr.write(
+                        f"{label}, repetition {run + 1}: probe process group pgid={res['pgid']} remained unresolved; preserving {folder}\n"
                     )
+                    sys.exit(125)
+                if res["interrupted_sig"]:
+                    sys.exit(128 + res["interrupted_sig"])
                 if res["timed_out"]:
                     raise RuntimeError(
                         f"{label}, repetition {run + 1}: probe timed out after {args.timeout:g}s: {res['stderr'].strip()}"
@@ -202,7 +270,11 @@ def main():
                 row = json.loads(res["stdout"])
                 rows.append(dict(label=label, run=run + 1, **row))
         print(json.dumps(dict(fixture=args.case, mode=args.mode, samples=rows), indent=2))
+    except _TerminatedBySignal as exc:
+        sys.exit(128 + exc.signum)
     finally:
+        for _sig, _prev in outer_prev_handlers.items():
+            signal.signal(_sig, _prev)
         if not preserve_folder:
             shutil.rmtree(folder, ignore_errors=True)
 

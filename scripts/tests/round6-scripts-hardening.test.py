@@ -186,10 +186,10 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
     def test_p3_01_feishu_upstream_watch_rejects_invalid_date_and_normalizes_utc_instant(self):
         script = """
         const watch = require('./scripts/feishu-upstream-watch.cjs');
-        const issue = { title: 't', state: 'open', state_reason: null, labels: [], html_url: 'https://example.test/i/1' };
+        const issue = { title: 't', state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412' };
         const meta = JSON.stringify(['t', 'open', null, []]);
-        const comments = [{ id: 5, updated_at: '2026-12-22T00:00:00Z', html_url: 'https://example.test/i/1#issuecomment-5', body: 'hi', user: { login: 'u' } }];
-        const state1 = { version: 1, metadata: meta, comments: {}, pending: 'https://example.test/i/1#issuecomment-5' };
+        const comments = [{ id: 5, updated_at: '2026-12-22T00:00:00Z', html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-5', body: 'hi', user: { login: 'u' } }];
+        const state1 = { version: 1, metadata: meta, comments: {}, pending: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-5' };
         const res1 = watch.prepareNextDelivery(state1, issue, comments, () => {}, {
           resolvePending: 'delivered',
           expectedPendingGeneration: '0',
@@ -198,7 +198,7 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
         });
         if (res1.status !== 'pending-resolved' || res1.persisted !== true) throw new Error('Expected pending-resolved (persisted=true) for equivalent +08:00 instant, got ' + JSON.stringify(res1));
 
-        const state2 = { version: 1, metadata: meta, comments: {}, pending: 'https://example.test/i/1#issuecomment-5' };
+        const state2 = { version: 1, metadata: meta, comments: {}, pending: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-5' };
         let threwBadDate = false;
         try {
           watch.prepareNextDelivery(state2, issue, comments, () => {}, {

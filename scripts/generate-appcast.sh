@@ -406,7 +406,8 @@ elif [ "$REQUIRE_TAG_CHANGELOG" = "1" ]; then
     git -C "$PROJECT_ROOT" show "refs/tags/v$FULL_VERSION:CHANGELOG.md" > "$CHANGELOG_INPUT"
 fi
 
-# Render the complete version section with the existing Markdown parser BEFORE checking existing appcast equality.
+# Render the user-facing version section with the shared Markdown extractor/parser (filtering internal
+# categories consistently with GitHub Release Notes) BEFORE checking existing appcast equality.
 CHANGELOG_HTML=$(node "$SCRIPT_DIR/render-release-notes.cjs" "$CHANGELOG_INPUT" "$FULL_VERSION")
 
 # B19-12, B20-02, B22-29, B22-30: Read appcast.xml ONCE into raw_bytes under the shared appcast lock,

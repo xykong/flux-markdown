@@ -1680,6 +1680,13 @@ except Exception as exc:
 if not isinstance(journal, dict):
     sys.stderr.write("⚠️  Quick Look election rollback journal root is not a JSON object; preserving evidence.\n")
     raise SystemExit(1)
+if "retired" in journal:
+    if journal.get("retired") is True:
+        sys.stderr.write("ℹ️  Quick Look election rollback journal already retired; preserving live user election.\n")
+        raise SystemExit(0)
+    if journal.get("retired") is not False:
+        sys.stderr.write(f"⚠️  Quick Look election rollback journal has invalid retired field ({journal.get('retired')!r}); preserving evidence.\n")
+        raise SystemExit(1)
 if "qlBaseCommitSeq" in journal or "qlBaseCommitEpoch" in journal:
     m_seq = journal.get("qlBaseCommitSeq")
     m_epoch = journal.get("qlBaseCommitEpoch")
@@ -1762,6 +1769,29 @@ def query_state() -> tuple[int, str]:
         return (0, "ambiguous")
     return (0, next(iter(states)))
 
+def persist_retired_marker() -> None:
+    import tempfile as _tf
+    mp = Path(marker_path)
+    updated = dict(journal)
+    updated["retired"] = True
+    payload = json.dumps(updated, sort_keys=True)
+    fd, tmp_p = _tf.mkstemp(prefix=".ql-elec-ret-", suffix=".tmp", dir=str(mp.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_p, mp)
+    except BaseException:
+        try:
+            os.unlink(tmp_p)
+        except OSError:
+            pass
+        raise
+    readback = json.loads(mp.read_text(encoding="utf-8"))
+    if not isinstance(readback, dict) or readback.get("retired") is not True:
+        raise RuntimeError("retired readback verification failed")
+
 rc_live, live = query_state()
 if rc_live != 0:
     sys.stderr.write(f"⚠️  Could not read live Quick Look extension election during rollback (rc={rc_live}).\n")
@@ -1770,6 +1800,11 @@ if live in ("unmatched", "ambiguous"):
     sys.stderr.write(f"⚠️  Live Quick Look extension election for {expected_ext} is {live}; refusing blind rollback and preserving evidence.\n")
     raise SystemExit(1)
 if matches_prior(live) or live != "enabled":
+    try:
+        persist_retired_marker()
+    except Exception as exc:
+        sys.stderr.write(f"⚠️  Quick Look election already restored, but failed to persist retired marker {marker_path} ({exc}); preserving evidence.\n")
+        raise SystemExit(1)
     raise SystemExit(0)
 
 rc_undo, _, _ = run_bounded([pluginkit_bin, "-e", undo_flag, "-i", target_id])
@@ -1781,6 +1816,12 @@ rc_ver, verified = query_state()
 if rc_ver != 0 or not matches_prior(verified):
     sys.stderr.write(f"⚠️  Quick Look extension election rollback verification failed (rc={rc_ver}, expected {prior}, got {verified}).\n")
     raise SystemExit(rc_ver if rc_ver != 0 else 1)
+
+try:
+    persist_retired_marker()
+except Exception as exc:
+    sys.stderr.write(f"⚠️  Quick Look election rollback verified ({verified}), but failed to persist retired state in {marker_path} ({exc}); preserving evidence.\n")
+    raise SystemExit(1)
 PY
     if [ "$rc" -eq 125 ]; then
         UNRESOLVED_CHILD_OWNERSHIP=true

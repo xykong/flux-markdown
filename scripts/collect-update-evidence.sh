@@ -35,6 +35,33 @@ if [ ! -d "$output_parent" ]; then
   echo 'Output parent must be an existing directory.' >&2
   exit 2
 fi
+app_path_orig="$app_path"
+app_path=$(cd -P -- "$app_path" && pwd -P) || { echo 'Cannot physically resolve application directory.' >&2; exit 2; }
+output_parent=$(cd -P -- "$output_parent" && pwd -P) || { echo 'Cannot physically resolve output directory.' >&2; exit 2; }
+/usr/bin/perl -MFile::Basename=dirname -e '
+  my ($app_orig, $app_real, $out_real) = @ARGV;
+  my @orig_st = stat($app_orig) or die "Cannot stat application path: $app_orig\n";
+  my @app_st = stat($app_real) or die "Cannot stat resolved application path: $app_real\n";
+  if ("$orig_st[0]:$orig_st[1]" ne "$app_st[0]:$app_st[1]") {
+    die "Resolved application path ($app_real) does not match requested application ($app_orig).\n";
+  }
+  my $app_id = "$app_st[0]:$app_st[1]";
+  my $probe = $out_real;
+  while (1) {
+    if (my @pst = stat($probe)) {
+      if ("$pst[0]:$pst[1]" eq $app_id) {
+        die "Refusing output directory inside the inspected application bundle ($out_real). Choose a separate writable folder.\n";
+      }
+    }
+    my ($al, $pl) = (lc($app_real), lc($probe));
+    if ($pl eq $al || index($pl, "$al/") == 0) {
+      die "Refusing output directory inside the inspected application bundle ($out_real). Choose a separate writable folder.\n";
+    }
+    my $par = dirname($probe);
+    last if $par eq $probe;
+    $probe = $par;
+  }
+' -- "$app_path_orig" "$app_path" "$output_parent" || exit 2
 output_dir=$(mktemp -d "$output_parent/flux-update-evidence.XXXXXX")
 # B17-07: Bound every diagnostic probe with an independent monotonic deadline and output byte cap
 # under a child process-group supervisor, recording timeout and truncation separately so a hung or

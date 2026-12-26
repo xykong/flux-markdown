@@ -1152,7 +1152,7 @@ class Round32ScriptsHardeningTests(unittest.TestCase):
               state: 'open',
               state_reason: null,
               labels: [],
-              html_url: 'https://github.com/org/repo/issues/1',
+              html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412',
             };
             const state = {};
             let saved = null;
@@ -1161,7 +1161,7 @@ class Round32ScriptsHardeningTests(unittest.TestCase):
             const initRes = mod.prepareNextDelivery(
               state,
               issue,
-              [{ id: 23, updated_at: '2026-12-20T00:00:00Z', body: 'newer', html_url: 'https://github.com/org/repo/issues/1#issuecomment-23', user: { login: 'alice' } }],
+              [{ id: 23, updated_at: '2026-12-20T00:00:00Z', body: 'newer', html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-23', user: { login: 'alice' } }],
               save,
               { allowBaselineInit: true }
             );
@@ -1170,7 +1170,7 @@ class Round32ScriptsHardeningTests(unittest.TestCase):
             const reg = mod.prepareNextDelivery(
               state,
               issue,
-              [{ id: 23, updated_at: '2026-12-19T00:00:00Z', body: 'older', html_url: 'https://github.com/org/repo/issues/1#issuecomment-23', user: { login: 'alice' } }],
+              [{ id: 23, updated_at: '2026-12-19T00:00:00Z', body: 'older', html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-23', user: { login: 'alice' } }],
               save,
               { allowBaselineInit: false }
             );

@@ -1152,7 +1152,7 @@ class Round26ScriptsHardeningTests(unittest.TestCase):
         js = textwrap.dedent("""\
             const assert = require('node:assert/strict');
             const w = require('./scripts/feishu-upstream-watch.cjs');
-            const issue = { number: 5412, title: 'T', state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/o/r/issues/5412' };
+            const issue = { number: 5412, title: 'T', state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412' };
             const cA = { id: 10, body: 'Msg A', updated_at: '2026-12-22T01:00:00Z', user: { login: 'u' }, html_url: issue.html_url + '#issuecomment-10' };
             const cB = { id: 10, body: 'Msg B', updated_at: '2026-12-22T02:00:00Z', user: { login: 'u' }, html_url: issue.html_url + '#issuecomment-10' };
 

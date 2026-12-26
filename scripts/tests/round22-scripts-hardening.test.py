@@ -1195,8 +1195,8 @@ const assert = require('node:assert/strict');
 const watch = require({json.dumps(str(ROOT / 'scripts/feishu-upstream-watch.cjs'))});
 
 (async () => {{
-  const issue = {{ title: 'T', state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/o/r/issues/5412' }};
-  const c1 = {{ id: 101, updated_at: '2026-12-23T10:00:00Z', body: 'first body', user: {{ login: 'alice' }}, html_url: 'https://github.com/o/r/issues/5412#issuecomment-101' }};
+  const issue = {{ title: 'T', state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412' }};
+  const c1 = {{ id: 101, updated_at: '2026-12-23T10:00:00Z', body: 'first body', user: {{ login: 'alice' }}, html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-101' }};
   const c1EditedSameTs = {{ ...c1, body: 'edited body same second' }};
 
   // Array-shaped comments MUST fail BEFORE preparing or sending!

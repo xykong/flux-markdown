@@ -10,8 +10,75 @@ const truncateCodePoints = (value, limit) => {
   if (!Number.isFinite(limit) || limit < 0 || s.length <= limit) return s;
   return Array.from(s).slice(0, limit).join('');
 };
+const UPSTREAM_TARGET = Object.freeze({
+  owner: 'jenkins-infra',
+  repo: 'repository-permissions-updater',
+  issue_number: 5412,
+});
+
+function extractCanonicalLabelNames(rawLabels) {
+  if (!Array.isArray(rawLabels)) {
+    throw new Error(`Malformed upstream issue labels: expected array (got ${typeof rawLabels}).`);
+  }
+  const names = [];
+  for (const entry of rawLabels) {
+    if (typeof entry === 'string') {
+      if (!entry.trim()) {
+        throw new Error(`Malformed upstream issue label string: ${JSON.stringify(entry)}`);
+      }
+      names.push(entry);
+    } else if (entry && typeof entry === 'object' && !Array.isArray(entry) && typeof entry.name === 'string') {
+      if (!entry.name.trim()) {
+        throw new Error(`Malformed upstream issue label name: ${JSON.stringify(entry.name)}`);
+      }
+      names.push(entry.name);
+    } else {
+      throw new Error(`Malformed upstream issue label entry: ${JSON.stringify(entry)}`);
+    }
+  }
+  return names;
+}
+
+function isValidUpstreamTargetUrl(rawUrl, target = UPSTREAM_TARGET, expectedCommentId = null) {
+  if (typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /\s/.test(trimmed)) return false;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'github.com') return false;
+  if (parsed.port || parsed.username || parsed.password || parsed.search) return false;
+  const pathMatch = parsed.pathname.match(/^\/([^/]+)\/([^/]+)\/(issues|pull)\/([1-9]\d*)$/);
+  if (!pathMatch) return false;
+  const [, owner, repo, , num] = pathMatch;
+  if (owner.toLowerCase() !== String(target.owner).toLowerCase()) return false;
+  if (repo.toLowerCase() !== String(target.repo).toLowerCase()) return false;
+  if (num !== String(target.issue_number)) return false;
+  if (expectedCommentId === null) {
+    return parsed.hash === '';
+  }
+  const hashMatch = parsed.hash.match(/^#issuecomment-([1-9]\d*)$/);
+  return Boolean(hashMatch && hashMatch[1] === String(expectedCommentId));
+}
+
 const clean = value => String(value || '').replace(/</g, '＜').replace(/>/g, '＞');
-const metadata = issue => JSON.stringify([issue.title, issue.state, issue.state_reason, issue.labels.map(l => l.name).sort()]);
+const metadata = issue => {
+  if (!issue || typeof issue !== 'object' || Array.isArray(issue)) {
+    throw new Error('Malformed upstream issue snapshot: expected object.');
+  }
+  if (typeof issue.title !== 'string' || typeof issue.state !== 'string' || !issue.state.trim()) {
+    throw new Error('Malformed upstream issue snapshot: title and non-empty state must be strings.');
+  }
+  const stateReason = issue.state_reason === undefined ? null : issue.state_reason;
+  if (stateReason !== null && typeof stateReason !== 'string') {
+    throw new Error(`Malformed upstream issue snapshot: state_reason must be string or null (got ${typeof stateReason}).`);
+  }
+  const labels = extractCanonicalLabelNames(issue.labels).sort();
+  return parseCanonicalMetadataCursor(JSON.stringify([issue.title, issue.state, stateReason, labels]));
+};
 const ISO8601_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2}):(\d{2}))$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
@@ -123,7 +190,7 @@ function validateRestoredCursorState(state, { requireEstablished = false } = {})
  * Collapses exact duplicates, selects the newer revision when pagination spans an edit, and
  * rejects conflicting equal-timestamp versions for the same ID so reconcile never alternates!
  */
-function canonicalizeCommentsSnapshot(rawComments) {
+function canonicalizeCommentsSnapshot(rawComments, target = UPSTREAM_TARGET) {
   if (!Array.isArray(rawComments)) {
     throw new Error(`Malformed upstream comments snapshot: expected array (got ${typeof rawComments}).`);
   }
@@ -137,15 +204,13 @@ function canonicalizeCommentsSnapshot(rawComments) {
     if (!/^[1-9]\d*$/.test(cid)) {
       throw new Error(`Malformed upstream comment ID: ${JSON.stringify(c.id)}`);
     }
-    // B33-24: Require a valid canonical comment html_url ending in `#issuecomment-<id>` BEFORE
-    // accepting the snapshot so an undeliverable comment can never advance generation or wedge
-    // remote pending state!
+    // B33-24 & B34-35: Require a canonical GitHub comment html_url pointing to the exact tracked
+    // repository, issue/PR number, AND `#issuecomment-<id>` BEFORE accepting the snapshot!
     const rawUrl = typeof c.html_url === 'string' ? c.html_url.trim() : '';
-    const urlMatch = rawUrl.match(/^https:\/\/[^\s#]+#issuecomment-([1-9]\d*)$/);
-    if (!urlMatch || urlMatch[1] !== cid) {
+    if (!isValidUpstreamTargetUrl(rawUrl, target, cid)) {
       throw new Error(
-        `Malformed upstream comment #${cid} html_url (${JSON.stringify(c.html_url)}); ` +
-        `refusing undeliverable snapshot without replacing cursor.`
+        `Malformed or mismatched upstream comment #${cid} html_url (${JSON.stringify(c.html_url)}); ` +
+        `expected https://github.com/${target.owner}/${target.repo}/(issues|pull)/${target.issue_number}#issuecomment-${cid}.`
       );
     }
     normalizeIsoTimestamp(c.updated_at, `upstream comment #${cid}.updated_at`);
@@ -332,7 +397,7 @@ function parseCanonicalCursorTransition(pending) {
   const eventKind = typeof pending.eventKind === 'string' ? pending.eventKind.trim() : '';
   if (hasMetaKey) {
     if (eventKind && eventKind !== 'issue_updated') return null;
-    if (/#issuecomment-/.test(target)) return null;
+    if (!isValidUpstreamTargetUrl(target, UPSTREAM_TARGET, null)) return null;
     if (typeof ns.metadata !== 'string' || !ns.metadata.trim()) return null;
     try {
       const canonicalMeta = parseCanonicalMetadataCursor(ns.metadata);
@@ -347,9 +412,8 @@ function parseCanonicalCursorTransition(pending) {
     : '';
   // Reject non-canonical IDs including leading zeros (e.g. "042") or "0".
   if (!/^[1-9]\d*$/.test(rawCommentId)) return null;
-  // Require stored URL anchor to carry the exact matching canonical comment ID.
-  const urlMatch = target.match(/#issuecomment-([1-9]\d*)$/);
-  if (!urlMatch || urlMatch[1] !== rawCommentId) return null;
+  // B34-35: Require stored URL host, repository, issue/PR number, AND `#issuecomment-<id>` to match tracked target!
+  if (!isValidUpstreamTargetUrl(target, UPSTREAM_TARGET, rawCommentId)) return null;
   if (typeof ns.updatedAt !== 'string' || !ns.updatedAt.trim()) return null;
   let contentSha256 = null;
   if (ns.contentSha256 !== undefined && ns.contentSha256 !== null) {
@@ -1011,18 +1075,21 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   }
 
   if (explicitResetBaseline || needsReconcileBaseline) {
-    // B32-30: Construct a fresh baseline state clearing ALL cursor-derived fields (including
-    // `pending`, `unverifiedCommentTimestamps`, AND `inconsistentObservations`) so removed
-    // comments never retain obsolete discrepancy records after a baseline reset!
-    const nextGen = advanceGeneration(state, effectiveFloor);
-    for (const k of Object.keys(state)) delete state[k];
-    Object.assign(state, {
+    // B32-30 & B34-34: Build and strictly validate the candidate baseline cursor BEFORE mutating
+    // generation or replacing `state`, preserving the last good state untouched on any failure!
+    const nextMeta = metadata(issue);
+    const curGen = Number.isInteger(state.generation) && state.generation >= 0 ? state.generation : 0;
+    const baseGen = Math.max(curGen, Number.isInteger(effectiveFloor) && effectiveFloor >= 0 ? effectiveFloor : 0);
+    const candidateState = {
       version: 1,
-      generation: nextGen,
-      metadata: metadata(issue),
+      generation: baseGen + 1,
+      metadata: nextMeta,
       comments: Object.fromEntries(comments.map(c => [String(c.id), c.updated_at])),
       commentDigests: Object.fromEntries(comments.map(c => [String(c.id), commentContentDigest(c)])),
-    });
+    };
+    validateRestoredCursorState(candidateState, { requireEstablished: true });
+    for (const k of Object.keys(state)) delete state[k];
+    Object.assign(state, candidateState);
     save();
     return { status: 'baseline-initialized', hasPending: false, generation: state.generation };
   }
@@ -1050,15 +1117,19 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     if (!allowBaselineInit) {
       throw new Error('Upstream watch state missing (possible cache eviction); refusing silent baseline reset. Re-run with initialize_baseline=true after manual verification.');
     }
-    const nextGen = advanceGeneration(state, effectiveFloor);
-    for (const k of Object.keys(state)) delete state[k];
-    Object.assign(state, {
+    const nextMeta = metadata(issue);
+    const curGen = Number.isInteger(state.generation) && state.generation >= 0 ? state.generation : 0;
+    const baseGen = Math.max(curGen, Number.isInteger(effectiveFloor) && effectiveFloor >= 0 ? effectiveFloor : 0);
+    const candidateState = {
       version: 1,
-      generation: nextGen,
-      metadata: metadata(issue),
+      generation: baseGen + 1,
+      metadata: nextMeta,
       comments: Object.fromEntries(comments.map(c => [String(c.id), c.updated_at])),
       commentDigests: Object.fromEntries(comments.map(c => [String(c.id), commentContentDigest(c)])),
-    });
+    };
+    validateRestoredCursorState(candidateState, { requireEstablished: true });
+    for (const k of Object.keys(state)) delete state[k];
+    Object.assign(state, candidateState);
     save();
     return { status: 'baseline-initialized', hasPending: false, generation: state.generation };
   }
@@ -1083,12 +1154,12 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       ? `\n原因：${issue.state_reason}`
       : '';
     const bodyOnly = clean(
-      `Parameter Foundry 上游申请有更新\n${issue.title}\n状态：${issue.state}${reasonLine}\n标签：${issue.labels.map(l => l.name).join(', ')}`
+      `Parameter Foundry 上游申请有更新\n${issue.title}\n状态：${issue.state}${reasonLine}\n标签：${extractCanonicalLabelNames(issue.labels).join(', ')}`
     );
     const issueUrl = typeof issue.html_url === 'string' ? issue.html_url.trim() : '';
-    if (!/^https:\/\/github\.com\/[^\s]+$/.test(issueUrl)) {
+    if (!isValidUpstreamTargetUrl(issueUrl, UPSTREAM_TARGET, null)) {
       throw new Error(
-        `Malformed upstream issue html_url (${JSON.stringify(issue.html_url)}); refusing undeliverable pending metadata transition.`
+        `Malformed or mismatched upstream issue html_url (${JSON.stringify(issue.html_url)}); refusing undeliverable pending metadata transition.`
       );
     }
     const candidatePending = {

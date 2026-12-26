@@ -96,7 +96,7 @@ function parseActiveScriptTags(html, htmlPath) {
     if (lt < 0) break;
     i = lt;
 
-    // HTML5 comment: <!-- ... --> plus abrupt-closing forms <!--> and <!---> (B33-38).
+    // HTML5 comment: <!-- ... --> / <!-- ... --!> plus abrupt-closing forms <!--> and <!---> (B33-38, B34-38).
     if (html.startsWith('<!--', i)) {
       if (html.startsWith('<!-->', i)) {
         i += 5;
@@ -106,9 +106,14 @@ function parseActiveScriptTags(html, htmlPath) {
         i += 6;
         continue;
       }
-      const endComment = html.indexOf('-->', i + 4);
-      if (endComment < 0) break;
-      i = endComment + 3;
+      const endStd = html.indexOf('-->', i + 4);
+      const endBang = html.indexOf('--!>', i + 4);
+      if (endStd < 0 && endBang < 0) break;
+      if (endBang >= 0 && (endStd < 0 || endBang < endStd)) {
+        i = endBang + 4;
+      } else {
+        i = endStd + 3;
+      }
       continue;
     }
 

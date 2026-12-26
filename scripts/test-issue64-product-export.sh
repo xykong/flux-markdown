@@ -92,13 +92,21 @@ fi
 SNAPSHOT_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-issue64-candidate.XXXXXX")
 FROZEN_APP="$SNAPSHOT_DIR/FluxMarkdown.app"
 UNRESOLVED_GROUP_MARKER="$SNAPSHOT_DIR/.unresolved-group.json"
+UNRESOLVED_GROUP_DETECTED=0
+STEP_IN_FLIGHT=0
 cleanup() {
     local code=$?
-    # B30-27: Preserve candidate snapshot and evidence when a child process group remained
-    # unresolved after TERM/KILL deadlines; clean normally for completed or drained runs.
+    # B30-27 & B34-12: Require affirmative quiescence before removing SNAPSHOT_DIR!
+    # Preserve candidate snapshot whenever the unresolved marker exists OR the shell observed
+    # unresolved ownership (exit 125 / in-flight abort), even when the temp volume is full!
     if [ -f "$UNRESOLVED_GROUP_MARKER" ]; then
         printf '⚠️  Preserving candidate snapshot %s and evidence %s because a child process group remained unresolved (marker: %s, exit=%s).\n' \
             "$SNAPSHOT_DIR" "$ISSUE64_EXPORT" "$UNRESOLVED_GROUP_MARKER" "$code" >&2
+        return
+    fi
+    if [ "${UNRESOLVED_GROUP_DETECTED:-0}" -eq 1 ] || [ "${STEP_IN_FLIGHT:-0}" -eq 1 ]; then
+        printf '⚠️  Preserving candidate snapshot %s and evidence %s because child process-group quiescence was not confirmed (unresolved=%s, in_flight=%s, exit=%s).\n' \
+            "$SNAPSHOT_DIR" "$ISSUE64_EXPORT" "${UNRESOLVED_GROUP_DETECTED:-0}" "${STEP_IN_FLIGHT:-0}" "$code" >&2
         return
     fi
     rm -rf "$SNAPSHOT_DIR"
@@ -125,10 +133,12 @@ PY_TO
 run_supervised_step() {
     local stage="$1" timeout_sec="$2" out_file="$3" err_file="$4"
     shift 4
-    FLUX_ISSUE64_UNRESOLVED_MARKER="$UNRESOLVED_GROUP_MARKER" \
-    FLUX_ISSUE64_SNAPSHOT_DIR="$SNAPSHOT_DIR" \
-    FLUX_ISSUE64_EXPORT_DIR="$ISSUE64_EXPORT" \
-    python3 - "$stage" "$timeout_sec" "$out_file" "$err_file" "$@" <<'PY_SUP'
+    STEP_IN_FLIGHT=1
+    local step_rc=0
+    if FLUX_ISSUE64_UNRESOLVED_MARKER="$UNRESOLVED_GROUP_MARKER" \
+        FLUX_ISSUE64_SNAPSHOT_DIR="$SNAPSHOT_DIR" \
+        FLUX_ISSUE64_EXPORT_DIR="$ISSUE64_EXPORT" \
+        python3 - "$stage" "$timeout_sec" "$out_file" "$err_file" "$@" <<'PY_SUP'
 import errno, json, os, signal, subprocess, sys, time
 
 stage, timeout_raw, out_path, err_path = sys.argv[1:5]
@@ -138,9 +148,9 @@ snapshot_dir = os.environ.get("FLUX_ISSUE64_SNAPSHOT_DIR", "")
 export_dir = os.environ.get("FLUX_ISSUE64_EXPORT_DIR", "")
 timeout = float(timeout_raw)
 
-def _record_unresolved_group(pgid_val: int, reason: str) -> None:
+def _record_unresolved_group(pgid_val: int, reason: str) -> bool:
     if not unresolved_marker_path:
-        return
+        return False
     try:
         payload = json.dumps({
             "status": "unresolved-child-group",
@@ -154,8 +164,13 @@ def _record_unresolved_group(pgid_val: int, reason: str) -> None:
             mf.write(payload)
             mf.flush()
             os.fsync(mf.fileno())
-    except OSError:
-        pass
+        return True
+    except OSError as exc:
+        sys.stderr.write(
+            f"⚠️  Could not write unresolved-group marker {unresolved_marker_path} ({exc}); "
+            f"retaining candidate snapshot {snapshot_dir} and export {export_dir} (pgid={pgid_val}).\n"
+        )
+        return False
 
 same_stream = (out_path == err_path)
 if same_stream:
@@ -264,12 +279,20 @@ try:
         sys.stderr.write(msg)
         raise SystemExit(124 if quiesced else 125)
 
-    # Leader exited normally: confirm entire process group is quiescent (B15-28)!
+    # Leader exited normally: confirm entire process group is quiescent (B15-28 & B34-27)!
     if _group_alive(pgid):
-        # Allow a tiny natural teardown grace; if any descendant remains alive past grace, kill group and fail!
+        # Allow a tiny natural teardown grace; abort grace immediately on interruption signal!
         gd = time.monotonic() + 0.25
-        while time.monotonic() < gd and _group_alive(pgid):
+        while time.monotonic() < gd and _group_alive(pgid) and not interrupted_sig:
             time.sleep(0.02)
+        if interrupted_sig:
+            quiesced = _quiesce_group(proc, pgid, allow_grace=False)
+            if not quiesced:
+                _record_unresolved_group(pgid, f"interrupted-during-drain(sig={interrupted_sig})")
+                msg = f"\n[issue64-unresolved-group] stage={stage} pgid={pgid} survived interruption during drain (preserved={snapshot_dir})\n"
+                err_fh.write(msg.encode("utf-8")); err_fh.flush(); sys.stderr.write(msg)
+                raise SystemExit(125)
+            raise SystemExit(128 + interrupted_sig)
         if _group_alive(pgid):
             quiesced = _quiesce_group(proc, pgid, allow_grace=False)
             if not quiesced:
@@ -282,6 +305,9 @@ try:
             err_fh.flush()
             sys.stderr.write(msg)
             raise SystemExit(125)
+    # B34-27: Never return leader success if an interruption signal arrived before completion!
+    if interrupted_sig:
+        raise SystemExit(128 + interrupted_sig)
     # B24-35 & B26-29: Final monotonic deadline check before accepting completion, and normalize
     # negative Python signal return codes to `128 + signal` so the enclosing stage supervisor
     # classifies child signals as `interrupted` rather than `241` / ordinary failure!
@@ -297,15 +323,30 @@ try:
     if final_rc < 0:
         raise SystemExit(128 + (-final_rc))
     raise SystemExit(final_rc)
-except BaseException:
+except BaseException as exc:
     if proc is not None and pgid is not None and (proc.poll() is None or _group_alive(pgid)):
-        _quiesce_group(proc, pgid, allow_grace=False)
+        quiesced = _quiesce_group(proc, pgid, allow_grace=False)
+        if not quiesced:
+            _record_unresolved_group(pgid, f"exception({type(exc).__name__})")
+            if not isinstance(exc, SystemExit) or exc.code != 125:
+                raise SystemExit(125)
     raise
 finally:
     out_fh.close()
     if not same_stream:
         err_fh.close()
 PY_SUP
+    then
+        step_rc=0
+    else
+        step_rc=$?
+    fi
+    if [ "$step_rc" -eq 125 ] || [ "$step_rc" -eq 137 ] || [ -f "$UNRESOLVED_GROUP_MARKER" ]; then
+        UNRESOLVED_GROUP_DETECTED=1
+    else
+        STEP_IN_FLIGHT=0
+    fi
+    return "$step_rc"
 }
 
 # B14-28 & B15-29: Capture starting runner checkout commit AND exact SHA-256 of raw `git status --porcelain -z`

@@ -680,7 +680,7 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
                 commentDigests: {{ '10': 'a'.repeat(64) }},
                 pending: {{
                   eventKind: 'comment_edited',
-                  url: 'https://github.com/o/r/issues/1#issuecomment-10',
+                  url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-10',
                   text: 'stale edit',
                   nextState: {{ commentId: '10', updatedAt: '2026-01-01T00:00:00Z', contentSha256: 'b'.repeat(64) }},
                 }},
@@ -692,11 +692,11 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
               assert.strictEqual(s1.comments['10'], '2026-01-02T00:00:00Z');
 
               const s2 = makeStaleState();
-              assert.throws(() => w.prepareNextDelivery(s2, {{ state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/o/r/issues/1', title: 'T' }}, [], () => {{}}, {{ resolvePending: 'retry' }}));
+              assert.throws(() => w.prepareNextDelivery(s2, {{ state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412', title: 'T' }}, [], () => {{}}, {{ resolvePending: 'retry' }}));
               assert.strictEqual(s2.comments['10'], '2026-01-02T00:00:00Z');
 
               const s3 = makeStaleState();
-              assert.throws(() => w.prepareNextDelivery(s3, {{ state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/o/r/issues/1', title: 'T' }}, [], () => {{}}, {{ resolvePending: 'delivered' }}));
+              assert.throws(() => w.prepareNextDelivery(s3, {{ state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412', title: 'T' }}, [], () => {{}}, {{ resolvePending: 'delivered' }}));
               assert.strictEqual(s3.comments['10'], '2026-01-02T00:00:00Z');
 
               // B24-23: Regressed timestamp still renews expiring generation artifact AND clearance bumps generation!
@@ -707,11 +707,11 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
                 latestCreatedAt: '2026-01-10T00:00:00Z',
                 latestExpiresAt: '2026-04-11T00:00:00Z', // 10 days left -> due!
               }};
-              const issue = {{ state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/o/r/issues/1', title: 'T' }};
+              const issue = {{ state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412', title: 'T' }};
               const s4 = {{}};
-              w.prepareNextDelivery(s4, issue, [{{ id: 10, body: 'v2', updated_at: '2026-01-02T00:00:00Z', user: {{ login: 'u' }}, html_url: 'https://github.com/o/r/issues/1#issuecomment-10' }}], () => {{}}, {{ allowBaselineInit: true }});
+              w.prepareNextDelivery(s4, issue, [{{ id: 10, body: 'v2', updated_at: '2026-01-02T00:00:00Z', user: {{ login: 'u' }}, html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-10' }}], () => {{}}, {{ allowBaselineInit: true }});
               s4.generation = 7;
-              const resReg = w.prepareNextDelivery(s4, issue, [{{ id: 10, body: 'v1', updated_at: '2026-01-01T00:00:00Z', user: {{ login: 'u' }}, html_url: 'https://github.com/o/r/issues/1#issuecomment-10' }}], () => {{}}, {{ authoritativeGeneration: auth, nowMs }});
+              const resReg = w.prepareNextDelivery(s4, issue, [{{ id: 10, body: 'v1', updated_at: '2026-01-01T00:00:00Z', user: {{ login: 'u' }}, html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-10' }}], () => {{}}, {{ authoritativeGeneration: auth, nowMs }});
               assert.strictEqual(resReg.status, 'inconsistent-regression');
               assert.strictEqual(resReg.persisted, true);
               assert.strictEqual(resReg.renewed, true);
@@ -720,7 +720,7 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
               assert.ok(s4.inconsistentObservations && s4.inconsistentObservations['10']);
 
               // Next run: upstream recovers to Jan 2 -> inconsistency cleared and generation bumped!
-              const resClear = w.prepareNextDelivery(s4, issue, [{{ id: 10, body: 'v2', updated_at: '2026-01-02T00:00:00Z', user: {{ login: 'u' }}, html_url: 'https://github.com/o/r/issues/1#issuecomment-10' }}], () => {{}}, {{ authoritativeGeneration: {{ known: true, maxGeneration: 8, latestCreatedAt: '2026-04-01T00:00:00Z', latestExpiresAt: '2026-06-30T00:00:00Z' }}, nowMs }});
+              const resClear = w.prepareNextDelivery(s4, issue, [{{ id: 10, body: 'v2', updated_at: '2026-01-02T00:00:00Z', user: {{ login: 'u' }}, html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-10' }}], () => {{}}, {{ authoritativeGeneration: {{ known: true, maxGeneration: 8, latestCreatedAt: '2026-04-01T00:00:00Z', latestExpiresAt: '2026-06-30T00:00:00Z' }}, nowMs }});
               assert.strictEqual(resClear.status, 'inconsistency-cleared');
               assert.strictEqual(resClear.persisted, true);
               assert.strictEqual(resClear.generation, 9);

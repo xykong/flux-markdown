@@ -705,7 +705,7 @@ class EntryAssetParser:
             if i + 1 >= n:
                 break
 
-            # Comments: <!-- ... --> (including HTML5 abrupt closing <!--> and <!--->)
+            # Comments: HTML5 <!-- ... --> / <!-- ... --!> plus abrupt-closing <!--> and <!---> (B34-38)
             if html.startswith('<!--', i):
                 if html.startswith('<!-->', i):
                     i += 5
@@ -713,10 +713,14 @@ class EntryAssetParser:
                 if html.startswith('<!--->', i):
                     i += 6
                     continue
-                end_c = html.find('-->', i + 4)
-                if end_c < 0:
+                end_std = html.find('-->', i + 4)
+                end_bang = html.find('--!>', i + 4)
+                if end_std < 0 and end_bang < 0:
                     break
-                i = end_c + 3
+                if end_bang >= 0 and (end_std < 0 or end_bang < end_std):
+                    i = end_bang + 4
+                else:
+                    i = end_std + 3
                 continue
 
             # Declarations / bogus comments / processing instructions: <!...> or <?...>

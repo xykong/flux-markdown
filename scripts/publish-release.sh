@@ -379,9 +379,18 @@ atomic_write_status() {
     local target="$1"
     local line="$2"
     local tmp
-    tmp=$(mktemp "$(dirname "$target")/.status.XXXXXX")
-    printf '%s\n' "$line" > "$tmp"
-    mv "$tmp" "$target"
+    # B34-15: Check mktemp, payload write, and rename explicitly; remove only our owned temp file
+    # on write/rename failure so an empty or partial file never replaces the last readable status.
+    tmp=$(mktemp "$(dirname "$target")/.status.XXXXXX") || return 1
+    if ! printf '%s\n' "$line" > "$tmp"; then
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    if ! mv "$tmp" "$target"; then
+        rm -f "$tmp" 2>/dev/null || true
+        return 1
+    fi
+    return 0
 }
 
 load_existing_checkpoint() {
@@ -447,8 +456,8 @@ PY_CP_VERIFY_MF
     ) || return 1
     # Monotonically merge verified channel results per manifest so a retry never downgrades
     # a previously completed channel back to pending (B11-10, B22-32).
-    local merged_exports
-    merged_exports=$(python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$live_mf_sha" "$GITHUB_CHANNEL_STATUS" "$SPARKLE_CHANNEL_STATUS" "$HOMEBREW_CHANNEL_STATUS" <<'PY_CP_SAVE'
+    local merged_exports=""
+    if ! merged_exports=$(python3 - "$CHECKPOINT_FILE" "$NEW_FULL_VERSION" "$live_mf_sha" "$GITHUB_CHANNEL_STATUS" "$SPARKLE_CHANNEL_STATUS" "$HOMEBREW_CHANNEL_STATUS" <<'PY_CP_SAVE'
 import json, os, shlex, sys, tempfile
 from pathlib import Path
 
@@ -497,18 +506,30 @@ except BaseException:
     except OSError:
         pass
     raise
-print(f"DURABLE_GITHUB_STATUS={shlex.quote(merged_gh)}")
-print(f"DURABLE_SPARKLE_STATUS={shlex.quote(merged_sp)}")
-print(f"DURABLE_HOMEBREW_STATUS={shlex.quote(merged_hb)}")
+print(f"CONFIRMED_DURABLE_GITHUB={shlex.quote(merged_gh)}")
+print(f"CONFIRMED_DURABLE_SPARKLE={shlex.quote(merged_sp)}")
+print(f"CONFIRMED_DURABLE_HOMEBREW={shlex.quote(merged_hb)}")
 PY_CP_SAVE
-    )
-    eval "$merged_exports"
+    ); then
+        return 1
+    fi
+    # B34-02: Validate all three confirmed checkpoint outputs explicitly before updating durable state
+    # (Bash disables errexit inside functions called on the left of `||`).
+    local CONFIRMED_DURABLE_GITHUB=""
+    local CONFIRMED_DURABLE_SPARKLE=""
+    local CONFIRMED_DURABLE_HOMEBREW=""
+    [ -n "$merged_exports" ] || return 1
+    eval "$merged_exports" || return 1
+    [ -n "$CONFIRMED_DURABLE_GITHUB" ] && [ -n "$CONFIRMED_DURABLE_SPARKLE" ] && [ -n "$CONFIRMED_DURABLE_HOMEBREW" ] || return 1
+    DURABLE_GITHUB_STATUS="$CONFIRMED_DURABLE_GITHUB"
+    DURABLE_SPARKLE_STATUS="$CONFIRMED_DURABLE_SPARKLE"
+    DURABLE_HOMEBREW_STATUS="$CONFIRMED_DURABLE_HOMEBREW"
 }
 
 record() {
-    # Persist durable verified channel checkpoints FIRST, then derive status files from the
+    # Persist durable verified channel checkpoints FIRST, then derive BOTH status files from the
     # confirmed durable channel values so shared status never claims completion when manifest
-    # recheck or checkpoint persistence failed (B7-08, B9-11, B10-08, B11-10, B33-14).
+    # recheck or checkpoint persistence failed (B7-08, B9-11, B10-08, B11-10, B33-14, B34-02).
     local line="$1"
     local is_verified_channel="${2:-0}"
     if [ "$LOCK_HELD" -ne 1 ] && [ "$CHECKOUT_LOCK_HELD" -ne 1 ]; then
@@ -523,7 +544,7 @@ record() {
         if [ -n "$VERSIONED_STATE_FILE" ] && [ "$LOCK_HELD" -eq 1 ]; then
             atomic_write_status "$VERSIONED_STATE_FILE" "$confirmed_line" || return 1
         fi
-        atomic_write_status "$STATE_FILE" "$line" || return 1
+        atomic_write_status "$STATE_FILE" "$confirmed_line" || return 1
     else
         atomic_write_status "$STATE_FILE" "$line" || return 1
         if [ -n "$VERSIONED_STATE_FILE" ] && [ "$LOCK_HELD" -eq 1 ] && [ "$HAS_DURABLE_COMPLETE_CHECKPOINT" -ne 1 ]; then

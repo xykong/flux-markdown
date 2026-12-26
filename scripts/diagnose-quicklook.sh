@@ -405,6 +405,7 @@ my $deadline = $now->() + $timeout;
 my $reaped = 0;
 my $status = 0;
 my $timed_out = 0;
+my $forced_cleanup = 0;
 while (1) {
     if ($interrupted_sig || getppid() != $orig_ppid) { last; }
     my $w = waitpid($pid, WNOHANG);
@@ -426,11 +427,15 @@ if (!$reaped || $group_alive->()) {
     $SIG{INT} = "IGNORE";
     $SIG{TERM} = "IGNORE";
     if ($reaped && !$interrupted_sig && !$timed_out) {
-        # Leader exited normally while a same-group worker lingers: give brief grace then stop group.
-        my $g = $now->() + 0.2;
+        # B34-26: Cap natural descendant drain strictly to the remaining deadline budget and
+        # recheck the deadline immediately after drain; never treat forced cleanup as success!
+        my $rem = $deadline - $now->();
+        my $g = $now->() + ($rem > 0 ? ($rem < 0.2 ? $rem : 0.2) : 0);
         while ($now->() < $g && $group_alive->()) { sleep 0.02; }
+        if ($now->() > $deadline) { $timed_out = 1; }
     }
     if (!$reaped || $group_alive->()) {
+        $forced_cleanup = 1 if ($reaped && !$interrupted_sig && !$timed_out);
         kill "TERM", -$pid;
         kill "TERM", $pid if !$reaped;
         my $td = $now->() + 0.5;
@@ -458,13 +463,17 @@ if (!$reaped || $group_alive->()) {
             }
         }
     }
-    # B22-46: Prioritize unresolved ownership (exit 125) over ordinary timeout (124) and interruption!
+    # B22-46 & B34-26: Prioritize unresolved ownership (125) > signal (128+sig) > timeout (124) > forced cleanup (123)!
     if (!$reaped || $group_alive->()) { exit 125; }
     if ($interrupted_sig) { exit(128 + $interrupted_sig); }
+    if ($now->() > $deadline) { $timed_out = 1; }
     if ($timed_out) { exit 124; }
+    if ($forced_cleanup) { exit 123; }
 }
 exit(128 + $interrupted_sig) if $interrupted_sig;
+if ($now->() > $deadline) { $timed_out = 1; }
 exit 124 if $timed_out;
+exit 123 if $forced_cleanup;
 if (($status & 127) != 0) {
     exit(128 + ($status & 127));
 }
@@ -626,6 +635,8 @@ if [ "$app_sig_rc" -eq 0 ]; then
     printf '%s\n' 'app_signature_verification=passed'
 elif [ "$app_sig_rc" -eq 124 ]; then
     printf '%s\n' 'app_signature_verification=timeout'
+elif [ "$app_sig_rc" -eq 123 ]; then
+    printf '%s\n' 'app_signature_verification=inconclusive-forced-cleanup'
 else
     printf '%s\n' 'app_signature_verification=failed'
 fi
@@ -633,6 +644,8 @@ if [ "$ext_sig_rc" -eq 0 ]; then
     printf '%s\n' 'extension_signature_verification=passed'
 elif [ "$ext_sig_rc" -eq 124 ]; then
     printf '%s\n' 'extension_signature_verification=timeout'
+elif [ "$ext_sig_rc" -eq 123 ]; then
+    printf '%s\n' 'extension_signature_verification=inconclusive-forced-cleanup'
 else
     printf '%s\n' 'extension_signature_verification=failed'
 fi
@@ -640,6 +653,8 @@ if [ "$spctl_rc" -eq 0 ]; then
     printf '%s\n' 'gatekeeper_assessment=accepted'
 elif [ "$spctl_rc" -eq 124 ]; then
     printf '%s\n' 'gatekeeper_assessment=timeout'
+elif [ "$spctl_rc" -eq 123 ]; then
+    printf '%s\n' 'gatekeeper_assessment=inconclusive-forced-cleanup'
 else
     printf '%s\n' 'gatekeeper_assessment=rejected-or-unavailable'
 fi

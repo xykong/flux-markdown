@@ -46,11 +46,15 @@ HTTP 429/5xx 最多尝试三次，每次请求有超时。网络超时或不明�
 首次运行仅建立基线，不补发历史。手动运行可选择发送连接测试。
 通知带原始链接，并保留 `flux-markdown` 路由标识以兼容现有机器人关键词。
 
-游标通过 Actions cache 保存，串行运行防止并发重复。缓存被清理或超过保留期时，
-下次重新建立基线，这段空窗中的事件无法保证补发。投递前写入 pending；
-失败或响应不明确时保留 pending，后续运行停止发送，避免盲目重复。
-恢复时先在群里核对 pending 链接：确认收到后手动清除 pending 并推进对应游标，
-确认未收到才清除 pending 后重试；通过下载/修订游标并上传新 cache 进行处理。
+游标通过 Actions cache 保存，并结合不可驱逐的 generation artifact 校验代数，串行运行防止并发重复。
+缓存被清理、驱逐或超过保留期时，定时运行（`initialize_baseline=false`）不会自动重建基线，
+而是直接失败以避免静默漏报或重复发送；恢复前需先人工核对上游申请与群内历史消息，再手动触发
+工作流并设置 `initialize_baseline=true` 重建经确认的基线（空窗期事件需人工确认）。
+投递前写入 pending；失败或响应不明确时保留 pending，后续定时运行停止发送，避免盲目重复。
+恢复时先在群里核对 pending 链接，并从失败运行日志确认该条记录的精确 `generation` 与 `pending_id`：
+确认收到后通过手动触发工作流设置 `resolve_pending=delivered`（连同精确的 `pending_generation`
+与 `pending_id`）核销并推进游标；确认未收到则使用 `resolve_pending=retry`（或 `reprepare`）
+配合精确的 `pending_generation` 与 `pending_id` 重试，不要手动编辑或重传 cache 文件。
 工作流失败会在 Actions 显示，需订阅 GitHub Actions 失败通知。
 
 本地验证：`node --test scripts/tests/feishu-upstream-watch.test.cjs scripts/tests/feishu-notify.test.cjs scripts/tests/workflow-security.test.cjs`。

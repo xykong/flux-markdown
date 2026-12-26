@@ -59,31 +59,59 @@ try:
     if not isinstance(saved, dict):
         sys.stderr.write(f'❌ State file {state_path} is not a JSON object.\n')
         raise SystemExit(1)
+    if not all(isinstance(saved.get(k), str) and saved.get(k) for k in ('version', 'commit', 'repo')):
+        sys.stderr.write(f'❌ State file {state_path} is missing required version/commit/repo fields; preserving untouched.\n')
+        raise SystemExit(1)
     def _extract(obj):
         return {
             k: obj[k]
             for k in ('version', 'ref', 'commit', 'repo', 'dispatch_state', 'dispatch_token', 'dispatch_started_at', 'run_id', 'run_url')
             if k in obj
         }
+    def _id_key(r, v, c):
+        return f'{r}|{v}|{c}'
     records = {}
     raw_map = saved.get('by_identity')
     if raw_map is not None:
         if not isinstance(raw_map, dict) or not raw_map:
-            sys.stderr.write(f'❌ State file {state_path} has invalid by_identity map.\n')
+            sys.stderr.write(f'❌ State file {state_path} has invalid by_identity map; preserving untouched.\n')
             raise SystemExit(1)
         for mk, entry in raw_map.items():
             if not isinstance(mk, str) or not isinstance(entry, dict):
-                sys.stderr.write(f'❌ Malformed by_identity entry {mk!r}.\n')
+                sys.stderr.write(f'❌ Malformed by_identity entry {mk!r}; preserving untouched.\n')
+                raise SystemExit(1)
+            if not all(isinstance(entry.get(k), str) and entry.get(k) for k in ('version', 'commit', 'repo')):
+                sys.stderr.write(f'❌ by_identity entry {mk!r} missing required version/commit/repo fields; preserving untouched.\n')
+                raise SystemExit(1)
+            exp_mk = _id_key(entry['repo'], entry['version'], entry['commit'])
+            if mk != exp_mk:
+                sys.stderr.write(f'❌ by_identity key {mk!r} disagrees with entry identity {exp_mk!r}; preserving untouched.\n')
                 raise SystemExit(1)
             records[mk] = _extract(entry)
-    top_key = f"{str(saved.get('repo', '')).lower()}|{saved.get('version', '')}|{saved.get('commit', '')}"
-    if top_key not in records and saved.get('repo') and saved.get('version') and saved.get('commit'):
-        records[top_key] = _extract(saved)
+    top_key = _id_key(saved['repo'], saved['version'], saved['commit'])
+    top_flat = _extract(saved)
+    if raw_map is not None:
+        if top_key not in records:
+            sys.stderr.write(f'❌ Top-level state projection {top_key!r} is absent from by_identity; preserving untouched.\n')
+            raise SystemExit(1)
+        if records[top_key] != top_flat:
+            sys.stderr.write(f'❌ Top-level state projection for {top_key!r} disagrees with by_identity entry; preserving untouched.\n')
+            raise SystemExit(1)
+    else:
+        records[top_key] = top_flat
 
-    target = records.get(key)
-    if target is None:
+    matched_keys = [
+        mk for mk, entry in records.items()
+        if entry['repo'].lower() == repo.lower() and entry['version'] == version and entry['commit'] == commit
+    ]
+    if len(matched_keys) > 1:
+        sys.stderr.write(f'❌ Ambiguous duplicate identity entries for ({repo}, v{version}, {commit[:12]}) in {state_path}; preserving untouched.\n')
+        raise SystemExit(1)
+    if not matched_keys:
         sys.stderr.write(f'❌ No entry for identity ({repo}, v{version}, {commit[:12]}) in {state_path}.\n')
         raise SystemExit(1)
+    matched_key = matched_keys[0]
+    target = records[matched_key]
     if target.get('dispatch_state') != 'dispatching' or target.get('dispatch_token') != token or target.get('run_id'):
         sys.stderr.write(
             f'❌ Entry for {commit[:12]} is not an unresolved pending dispatch matching token {token!r} '
@@ -91,7 +119,7 @@ try:
         )
         raise SystemExit(1)
 
-    records.pop(key)
+    records.pop(matched_key)
     if not records:
         state_path.unlink(missing_ok=True)
     else:
@@ -714,8 +742,14 @@ def _load_partitioned_state(path: Path) -> dict[str, dict]:
                     raise ValueError(f'by_identity key {map_key!r} disagrees with entry identity {expected_key!r}')
                 records[map_key] = _extract_flat_record(entry)
         top_key = _identity_key(saved['repo'], saved['version'], saved['commit'])
-        if top_key not in records:
-            records[top_key] = _extract_flat_record(saved)
+        top_flat = _extract_flat_record(saved)
+        if raw_map is not None:
+            if top_key not in records:
+                raise ValueError(f'top-level projection {top_key!r} missing from by_identity')
+            if records[top_key] != top_flat:
+                raise ValueError(f'top-level projection {top_key!r} disagrees with by_identity entry')
+        else:
+            records[top_key] = top_flat
         return records
     except Exception as exc:
         sys.stderr.write(
@@ -1403,6 +1437,7 @@ def _run_remote_build() -> None:
             r'publication-checkpoint-v.*\.json',
             r'publication-status-v.*\.txt',
             r'prep-v.*\.json',
+            r'prep-intent-v.*\.json',
             r'remote-build-run-v.*\.json',
             r'homebrew-.*-v.*\.json',
             r'\.remote-release-.*',

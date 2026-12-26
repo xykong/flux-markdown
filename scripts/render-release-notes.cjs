@@ -13,18 +13,42 @@ const INTERNAL_CATEGORIES = new Set([
     '测试', 'test', 'tests', 'ci', 'refactor', 'chore', 'infra',
 ]);
 const PLACEHOLDERS = new Set(['_无待发布的变更_', '_No unreleased changes_', '无待发布的变更']);
-// B33-18: Reject standalone collective credit / thank-you headings (English & Chinese).
+// B33-18 & B34-32: Reject standalone collective credit / thank-you headings (English & Chinese),
+// including decorated trailing emoji/punctuation and collective phrases such as
+// `### 致谢 🙏` or `### Thanks to our contributors`.
 // Attribution MUST live inline in the corresponding feature/fix item (AGENTS.md / RELEASE_PROCESS.md).
-const FORBIDDEN_CREDIT_HEADING_RE = /^(?:acknowledg(?:e)?ments?|thanks?|thank\s+you|contributors?|credits?|致谢|感谢|鸣谢|贡献者)$/i;
+const FORBIDDEN_CREDIT_HEADING_RE = /^(?:(?:special\s+)?acknowledg(?:e)?ments?|community\s+acknowledg(?:e)?ments?|(?:special\s+|many\s+)?thanks?(?:\s+to\s+(?:our\s+|all\s+)?(?:contributors?|reporters?|community|everyone|the\s+community))?|thank\s+you(?:\s+to\s+(?:our\s+|all\s+)?(?:contributors?|reporters?|community|everyone))?|contributors?|community\s+contributors?|release\s+contributors?|credits?|community\s+credits?|特别?(?:致谢|感谢|鸣谢)|致谢(?:名单|列表)?|感谢(?:名单|所有贡献者|各位贡献者|社区贡献者|贡献者)?|鸣谢(?:名单)?|贡献者(?:名单|列表)?)$/i;
 
 function isForbiddenCreditHeadingText(rawHeadingText) {
     const cleaned = String(rawHeadingText || '')
         .replace(/^#+\s*/, '')
         .replace(/[*_`~]/g, '')
-        .replace(/[:：\s!！.。]+$/g, '')
         .replace(/^[^A-Za-z0-9\u4e00-\u9fff]+/g, '')
+        .replace(/[^A-Za-z0-9\u4e00-\u9fff]+$/g, '')
+        .replace(/\s+/g, ' ')
         .trim();
     return Boolean(cleaned && FORBIDDEN_CREDIT_HEADING_RE.test(cleaned));
+}
+
+function isStandaloneCreditOnlyItemText(plainText) {
+    let s = String(plainText || '');
+    // Remove @handles, #issue refs, URLs, and pure punctuation/delimiters.
+    s = s
+        .replace(/https?:\/\/\S+/gi, ' ')
+        .replace(/@[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\b/g, ' ')
+        .replace(/#[1-9]\d*\b/g, ' ')
+        .replace(/[()[\]{}<>《》【】（）「」『』,，.。;；:：!！?？/\\|·•\-–—_'"`~*+]/g, ' ');
+    // Strip standard English & Chinese attribution-only phrasing (phrases that describe only credit,
+    // not any product feature, fix, or behavior change).
+    s = s
+        .replace(/\b(?:special|many|big|huge)?\s*(?:thanks?|thank\s+you|acknowledg(?:e)?ments?|credits?|shout[- ]?out)\b/gi, ' ')
+        .replace(/\b(?:reported|contributed|authored|suggested|submitted|filed|raised|identified|discovered|found|verified|tested|spotted|flagged|helped)\b/gi, ' ')
+        .replace(/\b(?:reporting|contributing|contribution|feedback|testing|verifying|identifying|suggesting|raising|filing|helping)\b/gi, ' ')
+        .replace(/\b(?:contributors?|reporters?|community|everyone|all|our|the|to|for|by|via|from|with|in|on|of|and|or|this|issue|issues|pr|prs|pull\s+requests?|bug|bugs|report|reports)\b/gi, ' ')
+        .replace(/(?:特别|衷心|非常)?(?:感谢|致谢|鸣谢)|各位|所有|社区|贡献者|反馈者|提交者|报告者|问题反馈|反馈|提交|报告|提供|发现|协助|测试|复现|验证|排查|建议|贡献|的|和|与|及|在|中|了|等/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return s.length === 0;
 }
 
 const mdAst = new MarkdownIt({ html: true, typographer: false });
@@ -772,11 +796,14 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
     // `[#42](.../issues/45)` never pass parity!
     const rawHtmlAnchorSnippets = [];
     const proseHandleAudits = [];
+    const creditOnlyItems = [];
+    const listItemStack = [];
 
-    function walkInline(inlineTok) {
+    function walkInline(inlineTok, targetScope) {
         if (!inlineTok || !Array.isArray(inlineTok.children)) return;
         let activeHref = null;
         let activeText = '';
+        let plainText = '';
         const itemLinks = [];
         const itemProseHandles = [];
         const itemIssueRefs = [];
@@ -798,6 +825,7 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
                 activeText = '';
             } else if (c.type === 'text' || c.type === 'code_inline') {
                 if (activeHref !== null) activeText += c.content;
+                plainText += ' ' + c.content;
                 const found = c.content.match(/@[A-Za-z0-9][A-Za-z0-9-]*/g) || [];
                 for (const h of found) handles.add(h);
                 if (c.type === 'text') {
@@ -826,13 +854,24 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
                 }
             }
         }
-        if (itemProseHandles.length > 0) {
+        const renderedHtml = mdSafe.renderer.renderInline(inlineTok.children, mdSafe.options, {});
+        if (targetScope) {
+            targetScope.renderedParts.push(renderedHtml);
+            targetScope.plainParts.push(plainText);
+            targetScope.handles.push(...itemProseHandles);
+            targetScope.issueRefs.push(...itemIssueRefs);
+            targetScope.links.push(...itemLinks);
+        } else if (itemProseHandles.length > 0) {
             proseHandleAudits.push({
-                renderedHtml: mdSafe.renderer.renderInline(inlineTok.children, mdSafe.options, {}),
+                renderedHtml,
+                plainText: plainText.trim(),
                 handles: itemProseHandles,
                 issueRefs: itemIssueRefs,
                 links: itemLinks,
             });
+            if (isStandaloneCreditOnlyItemText(plainText)) {
+                creditOnlyItems.push(plainText.trim());
+            }
         }
     }
 
@@ -866,7 +905,40 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
     let insideHeading = false;
     for (let i = 0; i < tokens.length; i++) {
         const t = tokens[i];
-        if (t.type === 'heading_open') {
+        if (t.type === 'list_item_open') {
+            // B34-31: Accumulate links, handles, and issue references across ALL paragraphs of
+            // one enclosing list item while preserving nested list-item boundaries!
+            listItemStack.push({
+                renderedParts: [],
+                plainParts: [],
+                handles: [],
+                issueRefs: [],
+                links: [],
+                hasNestedContent: false,
+            });
+            blocks.push(JSON.stringify([t.type, t.level, t.tag || '']));
+        } else if (t.type === 'list_item_close') {
+            const scope = listItemStack.pop();
+            if (scope) {
+                const combinedPlain = scope.plainParts.join(' ').trim();
+                if (scope.handles.length > 0) {
+                    proseHandleAudits.push({
+                        renderedHtml: scope.renderedParts.join('\n'),
+                        plainText: combinedPlain,
+                        handles: scope.handles,
+                        issueRefs: scope.issueRefs,
+                        links: scope.links,
+                    });
+                    if (!scope.hasNestedContent && isStandaloneCreditOnlyItemText(combinedPlain)) {
+                        creditOnlyItems.push(combinedPlain);
+                    }
+                }
+                if (listItemStack.length > 0 && combinedPlain) {
+                    listItemStack[listItemStack.length - 1].hasNestedContent = true;
+                }
+            }
+            blocks.push(JSON.stringify([t.type, t.level, t.tag || '']));
+        } else if (t.type === 'heading_open') {
             insideHeading = true;
             blocks.push(JSON.stringify([t.type, t.level, t.tag]));
         } else if (t.type === 'heading_close') {
@@ -876,7 +948,10 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
             if (insideHeading && isForbiddenCreditHeadingText(t.content)) {
                 forbiddenCreditHeadings.push(t.content.trim());
             }
-            walkInline(t);
+            const enclosingScope = (!insideHeading && listItemStack.length > 0)
+                ? listItemStack[listItemStack.length - 1]
+                : null;
+            walkInline(t, enclosingScope);
             const normalized = renderInlinePreservingCodeWhitespace(t.children || []);
             items.push(normalized);
             blocks.push(JSON.stringify(['inline', t.level, normalized]));
@@ -918,6 +993,7 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
         links,
         handles: [...handles].sort(),
         forbiddenCreditHeadings,
+        creditOnlyItems,
         rawHtmlAnchorSnippets,
         proseHandleAudits,
         html: mdSafe.render(markdownText),
@@ -925,12 +1001,31 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
 }
 
 function validateClickableCreditAnchors(semantics, sparkleHtml, version) {
-    // B33-18: Reject standalone Acknowledgments / 致谢 headings during parity verification too!
+    // B33-18 & B34-32: Reject standalone Acknowledgments / 致谢 headings AND credit-only bullets!
     if (semantics.forbiddenCreditHeadings && semantics.forbiddenCreditHeadings.length > 0) {
         throw new Error(
             `Forbidden standalone attribution heading '${semantics.forbiddenCreditHeadings[0]}' in release notes for v${version}; ` +
             'put reporter/contributor credits directly inside the corresponding feature or fix item.'
         );
+    }
+    if (semantics.creditOnlyItems && semantics.creditOnlyItems.length > 0) {
+        throw new Error(
+            `Standalone credit-only item (${JSON.stringify(semantics.creditOnlyItems[0])}) has no associated feature or fix description in v${version}; ` +
+            'put reporter/contributor credits directly inside the corresponding change item.'
+        );
+    }
+    // B34-31: Verify ALL numbered GitHub issue/PR links across the entire release note (not just
+    // single-paragraph credited items) so a mismatched `[#42](.../issues/43)` can never slip through!
+    for (const link of (semantics.links || [])) {
+        const urlNum = parseGitHubIssueOrPRNumber(link.href);
+        if (urlNum) {
+            const labelRefs = [...String(link.text || '').matchAll(/#([1-9]\d*)\b/g)].map(m => m[1]);
+            if (labelRefs.some(n => n !== urlNum)) {
+                throw new Error(
+                    `Issue/PR link label ${JSON.stringify(link.text)} disagrees with destination #${urlNum} (${link.href}) in v${version}.`
+                );
+            }
+        }
     }
     // B32-11 & B33-19: Reject raw HTML anchor tags in prose (which mdSafe escapes to literal `&lt;a ...&gt;`),
     // require every prose `@handle` credit to render as a clickable GitHub profile anchor, AND verify

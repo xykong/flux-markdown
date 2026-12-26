@@ -314,14 +314,42 @@ duration=$((10#$duration))
 [ "$duration" -ge 1 ] && [ "$duration" -le 300 ] || { echo 'Duration must be 1–300 seconds.' >&2;exit 2; }
 case "$observed" in not-reported|rendered|plain-text|blank|error|not-checked) :;; *) echo 'Invalid observed outcome; use --help.' >&2;exit 2;; esac
 [ -d "$app" ] && [ -d "$parent" ] || { echo 'Choose an existing app and output folder with --app / --output.' >&2;exit 2; }
-app=$(cd "$app" && pwd -P) || exit 2
+# B34-09 & B34-25: Physically resolve BOTH --app and --output using `cd -P --`, verify identity
+# matches the requested app, and refuse writing diagnostic sessions inside the inspected app bundle!
+app_orig="$app"
+app=$(cd -P -- "$app" && pwd -P) || { echo 'Cannot physically resolve application directory.' >&2; exit 2; }
+parent=$(cd -P -- "$parent" && pwd -P) || { echo 'Cannot physically resolve output directory.' >&2; exit 2; }
+/usr/bin/perl -MFile::Basename=dirname -e '
+  my ($app_orig, $app_real, $out_real) = @ARGV;
+  my @orig_st = stat($app_orig) or die "Cannot stat requested application: $app_orig\n";
+  my @app_st = stat($app_real) or die "Cannot stat resolved application: $app_real\n";
+  if ("$orig_st[0]:$orig_st[1]" ne "$app_st[0]:$app_st[1]") {
+    die "Resolved application ($app_real) does not match requested path ($app_orig).\n";
+  }
+  my $app_id = "$app_st[0]:$app_st[1]";
+  my $probe = $out_real;
+  while (1) {
+    if (my @pst = stat($probe)) {
+      if ("$pst[0]:$pst[1]" eq $app_id) {
+        die "Refusing --output directory inside the inspected application bundle ($out_real). Choose a separate writable folder.\n";
+      }
+    }
+    my ($al, $pl) = (lc($app_real), lc($probe));
+    if ($pl eq $al || index($pl, "$al/") == 0) {
+      die "Refusing --output directory inside the inspected application bundle ($out_real). Choose a separate writable folder.\n";
+    }
+    my $par = dirname($probe);
+    last if $par eq $probe;
+    $probe = $par;
+  }
+' -- "$app_orig" "$app" "$parent" || exit 2
 bundle=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist" 2>/dev/null)
 [ "$bundle" = com.xykong.Markdown ] || { echo 'Choose the FluxMarkdown application with --app.' >&2;exit 2; }
 exe="$app/Contents/MacOS/FluxMarkdown"
 ext="$app/Contents/PlugIns/MarkdownPreview.appex/Contents/MacOS/MarkdownPreview"
 [ -x "$exe" ] && [ -x "$ext" ] || { echo 'Application is incomplete; install the current DMG before this diagnostic.' >&2;exit 2; }
 output=$(/usr/bin/mktemp -d "$parent/flux-quicklook-session.XXXXXX") || { echo 'Cannot create session folder; choose another --output directory.' >&2;exit 1; }
-output=$(cd "$output" && pwd -P)
+output=$(cd -P -- "$output" && pwd -P) || { echo 'Cannot physically resolve created session folder.' >&2; exit 1; }
 raw="$output/raw";safe="$output/shareable"
 mkdir "$raw" "$safe" || exit 1
 self_token=$(/usr/bin/uuidgen);finder_token=$(/usr/bin/uuidgen);finder_nonce=$(/usr/bin/uuidgen)
@@ -1144,7 +1172,12 @@ run_packaging_step_bounded(){
      sleep 0.02;
     }
    }
-   exit 125 if !$reaped || kill(0, -$cpid);
+   if (!$reaped || kill(0, -$cpid)) {
+    if (defined $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE} && length $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE}) {
+     if (open(my $ufh, ">>", $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE})) { print $ufh "$cpid\n"; close($ufh); }
+    }
+    exit 125;
+   }
    exit 124;
   }
   if (kill(0, -$cpid)) {
@@ -1166,6 +1199,9 @@ run_packaging_step_bounded(){
     while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $kd) { sleep 0.02; }
    }
    if (kill(0, -$cpid)) {
+    if (defined $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE} && length $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE}) {
+     if (open(my $ufh, ">>", $ENV{FLUX_PKG_UNRESOLVED_PGID_FILE})) { print $ufh "$cpid\n"; close($ufh); }
+    }
     exit 125;
    }
   }
@@ -1353,26 +1389,61 @@ Raw logs, paths, document content and credentials are excluded. Raw evidence rem
 No report has been sent. GitHub requires sign-in and a final user submission. Keep this folder if upload fails and retry attaching the same ZIP.
 TXT
  local zip_tmp="$output/shareable.zip.tmp"
+ local pkg_pgid_file="$raw/packaging-unresolved-pgids.txt"
  local pkg_budget_ms="${FLUX_PACKAGING_TIMEOUT_MS:-12000}"
  local pkg_dl_ms=$(( $(mono_now_ms) + pkg_budget_ms ))
- /bin/rm -f "$zip_tmp"
- # B9-55, B15-20, B15-26, B25-32: Supervise BOTH zip creation and full verification under ONE shared
- # absolute monotonic deadline, rechecking immediately before promoting shareable.zip!
- local zip_create_rc=0 zip_verify_rc=0
+ /bin/rm -f "$zip_tmp" "$pkg_pgid_file"
+ export FLUX_PKG_UNRESOLVED_PGID_FILE="$pkg_pgid_file"
+ # B9-55, B15-20, B15-26, B25-32, B34-10: Supervise BOTH zip creation and full verification under ONE shared
+ # absolute monotonic deadline, preserving temp archive/work files whenever worker ownership is unresolved!
+ local zip_create_rc=0 zip_verify_rc=0 zip_unresolved=0
  run_packaging_step_bounded "$pkg_dl_ms" "" "${FLUX_ZIP_BIN:-/usr/bin/zip}" -q -X -j "$zip_tmp" "$safe/report.json" "$safe/collection-health.txt" "$safe/README.txt" || zip_create_rc=$?
  if [ "$zip_create_rc" -eq 125 ]; then
+  zip_unresolved=1
   printf 'archive-unresolved-owner=yes stage=zip-create\n' >> "$raw/archive-health.txt"
  fi
  if [ "$zip_create_rc" -eq 0 ]; then
   verify_shareable_zip "$zip_tmp" "$pkg_dl_ms" || zip_verify_rc=$?
+  [ "$zip_verify_rc" -eq 125 ] && zip_unresolved=1
  fi
+ unset FLUX_PKG_UNRESOLVED_PGID_FILE
  if [ "$zip_create_rc" -eq 0 ] && [ "$zip_verify_rc" -eq 0 ] && [ "$(mono_now_ms)" -le "$pkg_dl_ms" ] && /bin/mv -f "$zip_tmp" "$output/shareable.zip";then
+  /bin/rm -f "$pkg_pgid_file"
   drain_unresolved_captures "$raw/archive-health.txt"
   printf '\nPrepared, not sent: %s/shareable.zip\nInspect %s/shareable before attaching it. Do not upload raw/.\n' "$output" "$output"
  else
   drain_unresolved_captures "$raw/archive-health.txt"
   archive_failed=1
-  /bin/rm -f "$zip_tmp" "$output/shareable.zip"
+  /bin/rm -f "$output/shareable.zip"
+  local zip_cleanup_safe=1
+  if [ "$zip_unresolved" -eq 1 ]; then
+   if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
+     my ($pf) = @ARGV;
+     open(my $fh, "<", $pf) or exit 1;
+     my @pgids = grep { /^\d+$/ && $_ > 0 } map { s/^\s+|\s+$//gr } <$fh>;
+     close($fh);
+     exit 1 unless @pgids;
+     my $dl = clock_gettime(CLOCK_MONOTONIC) + 0.5;
+     while (1) {
+       my $any = 0;
+       for my $pg (@pgids) {
+         $! = 0;
+         if (kill(0, -$pg) > 0 || $! == POSIX::EPERM) { $any = 1; last; }
+       }
+       exit 0 unless $any;
+       exit 1 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
+       sleep 0.02;
+     }
+   ' -- "$pkg_pgid_file"; then
+    zip_cleanup_safe=0
+   fi
+  fi
+  if [ "$zip_cleanup_safe" -eq 1 ]; then
+   /bin/rm -f "$zip_tmp" "$pkg_pgid_file"
+  else
+   printf 'archive-preserved-temp-zip=%s\narchive-preserved-pgids=%s\n' "$zip_tmp" "$pkg_pgid_file" >> "$raw/archive-health.txt"
+   printf '\nZIP packaging worker ownership remains unresolved; withheld shareable.zip and preserved %s (see %s).\n' "$zip_tmp" "$raw/archive-health.txt" >&2
+  fi
   printf '\nZIP creation failed. Share the inspected files in %s instead; the report is preserved.\n' "$safe" >&2
  fi
 }

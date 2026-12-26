@@ -54,7 +54,9 @@ issue/PR 作者；历史版本可使用维护者明确写出的发布确认作�
 
 生成器使用 `scripts/render-release-notes.cjs` 中的已锁定 markdown-it，
 完整内容经标准输入传入 `scripts/write-appcast-item.py`。禁止把文案插入
-Perl/Shell 可执行代码。GitHub 说明会过滤部分内部条目，Sparkle 使用完整目标版本；
+Perl/Shell 可执行代码。GitHub Release 说明与 Sparkle HTML 共用
+`extractUserFacingFromSection` 过滤内部条目（例如保留用户可见变更
+`- 修复了预览空白问题`，排除 `- 内部：重构构建脚本` 或 `- Internal: ...`）；
 必须逐条检查用户变更和署名，而非假设自动同步成功。
 
 ## 3. 发布阶段与完成条件

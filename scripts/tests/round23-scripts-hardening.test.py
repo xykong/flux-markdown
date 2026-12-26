@@ -867,8 +867,8 @@ const fs = require('node:fs');
 const watch = require({json.dumps(str(ROOT / 'scripts/feishu-upstream-watch.cjs'))});
 
 (async () => {{
-  const issue = {{ title: 'T', state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/o/r/issues/5412' }};
-  const cT2 = {{ id: 101, updated_at: '2026-12-23T12:00:00Z', body: 'body at t2', user: {{ login: 'alice' }}, html_url: 'https://github.com/o/r/issues/5412#issuecomment-101' }};
+  const issue = {{ title: 'T', state: 'open', state_reason: null, labels: [], html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412' }};
+  const cT2 = {{ id: 101, updated_at: '2026-12-23T12:00:00Z', body: 'body at t2', user: {{ login: 'alice' }}, html_url: 'https://github.com/jenkins-infra/repository-permissions-updater/issues/5412#issuecomment-101' }};
   const cT1 = {{ ...cT2, updated_at: '2026-12-23T11:00:00Z', body: 'older body at t1' }};
   const cT2Edited = {{ ...cT2, body: 'real same-timestamp edit at t2' }};
 

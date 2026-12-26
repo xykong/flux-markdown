@@ -514,6 +514,22 @@ func runBoundedSubprocess(
         for ptr in envPointers { if let ptr { free(ptr) } }
     }
 
+    // B34-28: Recheck monotonic deadline immediately before `posix_spawn` so slow setup (such as
+    // a delayed `writeStdin` or slow temp volume) never spawns a child with zero remaining budget.
+    if DispatchTime.now().uptimeNanoseconds >= mainDeadline {
+        return BoundedSubprocessResult(
+            terminationStatus: 124,
+            timedOut: true,
+            stdout: Data(),
+            stderr: Data(),
+            killedSurvivingDescendants: false,
+            unresolvedOwnership: false,
+            preservedEvidenceDirectory: nil,
+            leaderReaped: true,
+            statusUnavailable: false
+        )
+    }
+
     var childPid: pid_t = 0
     let spawnRc = posix_spawn(&childPid, executable, &fileActions, &spawnAttr, &argvPointers, &envPointers)
     guard spawnRc == 0, childPid > 0 else {
