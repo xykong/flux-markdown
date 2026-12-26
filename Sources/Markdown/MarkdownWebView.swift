@@ -683,6 +683,12 @@ struct MarkdownWebView: NSViewRepresentable {
                 defer { lock.unlock() }
                 return activeCount
             }
+
+            var hasAvailableCapacity: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return activeCount < maxConcurrent
+            }
         }
 
         private let analysisWorkerLimiter = BoundedHostIOLimiter(maxConcurrent: 2)
@@ -3678,7 +3684,10 @@ struct MarkdownWebView: NSViewRepresentable {
                     resolvedCanonicalPath = cachedCanonicalPathOnMain
                 } else if viewMode == .source {
                     resolvedCanonicalPath = nil
-                    if let url = fileURL, let self {
+                    // H27-13 & H34-07: Only start an optional background canonical lookup for
+                    // View Source when storage analysis workers are NOT saturated, and coalesce
+                    // per path so switching to View Source never spawns a 3rd blocked resolver!
+                    if let url = fileURL, let self, self.analysisWorkerLimiter.hasAvailableCapacity {
                         _ = self.requestCoalescedCanonicalPathLookup(for: url, resolver: canonicalPathResolver) { [weak self] resolved in
                             Task { @MainActor [weak self] in
                                 guard let self,

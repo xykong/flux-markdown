@@ -280,6 +280,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var beforeImageAnalysisCompleteForTesting: (() -> Void)?
     /// Test-injectable handshake timeout override for deterministic stall tests (S5-04).
     internal var handshakeTimeoutIntervalForTesting: TimeInterval?
+    /// Test-only flag suppressing real WebKit `rendererReady` handshakes so handshake-timeout
+    /// tests stay deterministic even when the shared WKProcessPool is already warm.
+    internal var suppressRendererReadyForTesting = false
     /// Test-injectable post-handshake render timeout override for deterministic stall tests (S2-04).
     internal var renderTimeoutIntervalForTesting: TimeInterval?
     private final class RenderSubmissionOwner {
@@ -6634,7 +6637,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             os_log("🟢 JS Log: %{private}@", log: logger, type: .debug, body)
             
             if body == "rendererReady" {
-                if syntheticWebViewLoadedForTesting || (didReceiveHandshakeForCurrentLoad && isWebViewLoaded) {
+                if suppressRendererReadyForTesting || syntheticWebViewLoadedForTesting || (didReceiveHandshakeForCurrentLoad && isWebViewLoaded) {
                     return
                 }
                 os_log("🟢 Renderer Handshake Received!", log: logger, type: .default)

@@ -3169,21 +3169,41 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             FeedbackMaterialWindow.show(matDraft)
         }
         // H34-02: Hydrate persisted parent notes/diagnostics directly from the private recovery
-        // spill even when the reproduction materials window is not opened (or before it finishes
-        // probing), so restored general drafts always recover their problem description cleanly.
-        if !openMaterialsWindow || FeedbackPanelStyle.isRunningUnderXCTest {
+        // spill when no materials window (or test window hook) is taking over hydration, while
+        // strictly preserving any manual edits made after clicking Restore!
+        if !openMaterialsWindow || (FeedbackPanelStyle.isRunningUnderXCTest && openMaterialsWindowHandlerForTesting == nil) {
+            let restoreBaselineNotesRev = notesEditRevision
+            let restoreBaselineDiagToggleRev = diagnosticsEditRevision
+            let restoreBaselineUserDiagRev = userDiagnosticsEditRevision
             FeedbackMaterialWindow.readRecoveredDraftStateAsync(for: incidentID) { [weak self] recoveredState in
                 Task { @MainActor [weak self] in
                     guard let self, let recoveredState, self.trackingIncident.id == incidentID else { return }
                     let recoveredDraft = IncidentDraft(self.trackingIncident)
-                    recoveredDraft.restoreNotes(recoveredState.notes)
-                    recoveredDraft.textEditRevision = recoveredState.textEditRevision
-                    recoveredDraft.includeDiagnostics = recoveredState.includeDiagnostics
-                    recoveredDraft.diagnosticsEditRevision = recoveredState.diagnosticsEditRevision
-                    recoveredDraft.diagnosticsContentRevision = recoveredState.diagnosticsContentRevision
-                    recoveredDraft.explicitDiagnosticsChoice = recoveredState.explicitDiagnosticsChoice
-                    recoveredDraft.userEditedDiagnostics = recoveredState.userEditedDiagnostics
-                    recoveredDraft.customDiagnostics = recoveredState.customDiagnostics
+                    if self.notesEditRevision == restoreBaselineNotesRev {
+                        recoveredDraft.restoreNotes(recoveredState.notes)
+                        recoveredDraft.textEditRevision = recoveredState.textEditRevision
+                    } else {
+                        recoveredDraft.restoreNotes(self.notes)
+                        recoveredDraft.textEditRevision = self.notesEditRevision
+                    }
+                    if self.diagnosticsEditRevision == restoreBaselineDiagToggleRev {
+                        recoveredDraft.includeDiagnostics = recoveredState.includeDiagnostics
+                        recoveredDraft.diagnosticsEditRevision = recoveredState.diagnosticsEditRevision
+                        recoveredDraft.explicitDiagnosticsChoice = recoveredState.explicitDiagnosticsChoice
+                    } else {
+                        recoveredDraft.includeDiagnostics = self.includeDiagnostics
+                        recoveredDraft.diagnosticsEditRevision = self.diagnosticsEditRevision
+                        recoveredDraft.explicitDiagnosticsChoice = self.explicitDiagnosticsChoice
+                    }
+                    if self.userDiagnosticsEditRevision == restoreBaselineUserDiagRev {
+                        recoveredDraft.diagnosticsContentRevision = recoveredState.diagnosticsContentRevision
+                        recoveredDraft.userEditedDiagnostics = recoveredState.userEditedDiagnostics
+                        recoveredDraft.customDiagnostics = recoveredState.customDiagnostics
+                    } else {
+                        recoveredDraft.diagnosticsContentRevision = max(self.diagnosticsContentRevision, recoveredState.diagnosticsContentRevision)
+                        recoveredDraft.userEditedDiagnostics = self.userEditedDiagnostics
+                        recoveredDraft.customDiagnostics = self.userEditedDiagnostics ? self.diagnostics : nil
+                    }
                     self.adoptRecoveredMaterialMetadataIfUnedited(from: recoveredDraft)
                 }
             }

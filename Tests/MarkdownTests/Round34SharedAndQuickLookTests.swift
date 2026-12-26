@@ -562,6 +562,7 @@ final class Round34SharedAndQuickLookTests: XCTestCase {
         // 1. Handshake timeout records phase=.timeout, ETIMEDOUT, stage="load-renderer".
         let file = try makeTempMarkdown("# Timeout Test\n", name: "timeout.md")
         let hsController = makeIsolatedController()
+        hsController.suppressRendererReadyForTesting = true
         hsController.handshakeTimeoutIntervalForTesting = 0.06
         let prepExp = expectation(description: "hs-prepare")
         hsController.preparePreviewOfFile(at: file) { _ in prepExp.fulfill() }
