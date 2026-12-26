@@ -100,7 +100,7 @@ interface Window {
     __fluxContext?: string;
     __fluxLang?: string;
     webkit?: {
-        messageHandlers: WebkitMessageHandlers;
+        messageHandlers?: WebkitMessageHandlers;
     };
     navigateDocumentPosition: (position: import('./position-navigation').DocumentPosition) => boolean;
     waitForRenderComplete: () => Promise<void>;

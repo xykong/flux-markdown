@@ -1,4 +1,5 @@
 import { diagramForHost } from './diagram-zoom-controls';
+import { markRendererOwned } from './renderer-owned';
 import { workflowButton, workflowLabels } from './reading-workflow-ui';
 import { captureReadingState, restoreReadingState, saveReadingState, type ReadingState } from './reading-state';
 import { clearPendingDiagramZoom } from './reading-zoom';
@@ -87,6 +88,7 @@ export function openDiagramFocus(host: HTMLElement): boolean {
     const dialog=document.createElement('section');dialog.id='diagram-focus';dialog.setAttribute('role','dialog');dialog.setAttribute('aria-modal','true');
     const s=workflowLabels();dialog.setAttribute('aria-label',s.focus);
     const toolbar=document.createElement('div');toolbar.className='focus-toolbar';
+    markRendererOwned(toolbar, 'ui-control');
     const stage=document.createElement('div');stage.className='focus-stage';stage.tabIndex=0;stage.setAttribute('aria-label',s.diagram);
     const fit=()=>{
         const current = diagramForHost(host);

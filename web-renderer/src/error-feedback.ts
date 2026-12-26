@@ -480,13 +480,15 @@ export function createStandaloneIncidentFeedbackControls(options: {
         ...effectiveRange,
     });
 
+    const getErrorFeedbackBridge = () => window.webkit?.messageHandlers?.errorFeedback;
+
     const post = (action: 'record' | 'report' | 'inspect'): void => {
         if (disposed) return;
         if (!eventGeneration || !id || generation !== eventGeneration || renderCommitPending) {
             if (action !== 'record') fallback.show(action);
             return;
         }
-        const bridge = window.webkit?.messageHandlers.errorFeedback;
+        const bridge = getErrorFeedbackBridge();
         if (!bridge) {
             if (action !== 'record') fallback.show(action);
             return;
@@ -788,7 +790,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 return titles[language] || titles.en;
             }
             const provenance = element.getAttribute('data-image-provenance');
-            if (provenance === 'local' || provenance === 'embedded' || element.getAttribute('data-invalid-image-source') === 'true') {
+            if (provenance === 'local' || provenance === 'embedded' || provenance === 'unknown' || element.getAttribute('data-invalid-image-source') === 'true') {
                 const ctx = document.documentElement.getAttribute('data-context');
                 if (ctx === 'quicklook' || ctx === 'finder') {
                     return quickLookRecoveryTitle(language);
@@ -1060,7 +1062,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
         const post = (action: 'record' | 'report' | 'inspect' | 'recover'): void => {
             if (generation !== eventGeneration || renderCommitPending || !root.contains(element)) return;
-            const bridge = window.webkit?.messageHandlers.errorFeedback;
+            const bridge = window.webkit?.messageHandlers?.errorFeedback;
             if (!bridge) {
                 if (action !== 'record') fallback.show(action);
                 return;

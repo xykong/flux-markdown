@@ -488,7 +488,7 @@ export async function renderTypstBlock(
             // Fallback to transpilation ONLY when WASM runtime/module fails to load.
             // Never let a throwing logger bridge abort the fallback (W10-23).
             try {
-                window.webkit?.messageHandlers.logger?.postMessage('Typst native fallback');
+                window.webkit?.messageHandlers?.logger?.postMessage('Typst native fallback');
             } catch { /* ignore */ }
         }
     }

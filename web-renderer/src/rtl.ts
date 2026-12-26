@@ -403,11 +403,10 @@ export function extractVisibleProseFromTokens(tokens: ReadonlyArray<{ type: stri
  */
 export function extractVisibleProseFromElement(root: Element): string {
     const parts: string[] = [];
-    // Exclude generated diagram/Typst hosts and generated GitHub alert titles ONLY when
-    // registered in renderer-owned WeakSets so authored `<div class="markdown-alert-title">`
-    // or `<div class="mermaid|vega-diagram|graphviz-diagram|typst-math-block">` prose matches
-    // `extractVisibleProseFromTokens` across Follow appends (W25-15, W26-11, W28-11).
-    const skipSelector = 'pre, code, script, style, noscript, template, svg, math, .flux-math, .flux-math-source, .yaml-frontmatter, .front-matter-card, .diagram-tools, .mermaid-tools, .block-copy-tools, .selection-copy-tools, .error-feedback-controls, .diagram-action-error, .blockquote-placeholder, [data-flux-owned]';
+    // Exclude generated diagram/Typst hosts, generated GitHub alert titles, and renderer chrome
+    // ONLY via renderer-owned WeakSet markers (not unowned class names like `.mermaid-tools`) so
+    // authored prose matches `extractVisibleProseFromTokens` across Follow appends (W25-15, W26-11, W28-11, W32-09).
+    const skipSelector = 'pre, code, script, style, noscript, template, svg, math, .flux-math, .flux-math-source, .yaml-frontmatter, .front-matter-card, [data-flux-owned]';
     const isExcludedAncestor = (el: Element | null): boolean => {
         let cur: Element | null = el;
         while (cur && cur !== root) {

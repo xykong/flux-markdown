@@ -59,8 +59,8 @@ describe('Codex Round 1 Web Renderer Regressions (W01-W47)', () => {
     test('W01 & W11: failed <picture> image keeps <img> inside <picture> and controls outside <a>', async () => {
         const linkClicked = jest.fn();
         const errorFeedback = jest.fn();
-        window.webkit!.messageHandlers.linkClicked = { postMessage: linkClicked };
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: errorFeedback };
+        window.webkit!.messageHandlers!.linkClicked = { postMessage: linkClicked };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: errorFeedback };
 
         const stop = installErrorFeedback(document.body);
         setFeedbackGeneration('gen-pic-link');
@@ -123,7 +123,7 @@ describe('Codex Round 1 Web Renderer Regressions (W01-W47)', () => {
 
     test('W05: anchor clicks never log raw hrefs to Swift logger', async () => {
         const logger = jest.fn();
-        window.webkit!.messageHandlers.logger = { postMessage: logger };
+        window.webkit!.messageHandlers!.logger = { postMessage: logger };
         await window.renderMarkdown('[secret](https://example.com/?token=SUPER_SECRET_TOKEN)', { context: 'app' });
         logger.mockClear();
         const anchor = document.querySelector<HTMLAnchorElement>('#markdown-preview a')!;
@@ -134,7 +134,7 @@ describe('Codex Round 1 Web Renderer Regressions (W01-W47)', () => {
 
     test('W06: pending feedback generation prevents old errors from recording under next document', async () => {
         const errorFeedback = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: errorFeedback };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: errorFeedback };
         const stop = installErrorFeedback(document.body);
         const preview = document.getElementById('markdown-preview')!;
 

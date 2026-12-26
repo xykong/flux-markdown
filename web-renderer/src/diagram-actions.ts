@@ -593,7 +593,7 @@ export function requestDiagramAction(host: Element, action: string): void {
     if (action === 'copy') {
         latestCopyClickSeq = clickSeq;
     }
-    const bridge = window.webkit?.messageHandlers.diagramAction;
+    const bridge = window.webkit?.messageHandlers?.diagramAction;
     if (!bridge) {
         showWorkflowStatus(workflowLabels().actionUnavailable);
         showHostDiagramActionFailure(host, action);

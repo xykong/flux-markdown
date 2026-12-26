@@ -170,7 +170,7 @@ describe('Round 16 web-renderer regressions (W16-01..W16-19)', () => {
 
     test('W16-07: Inline footnote math feedback reports exact line number even when identical literal code precedes it', async () => {
         const records: Array<Record<string, unknown>> = [];
-        window.webkit!.messageHandlers.errorFeedback = {
+        window.webkit!.messageHandlers!.errorFeedback = {
             postMessage: msg => {
                 const payload = msg as Record<string, unknown>;
                 if (payload.action === 'record') records.push(payload);
@@ -187,7 +187,7 @@ describe('Round 16 web-renderer regressions (W16-01..W16-19)', () => {
 
     test('W16-08: Distinct SVG image hosts retain containing paragraph line ranges (incl. in Focus) and allow >1M offsets', async () => {
         const posts: Array<Record<string, unknown>> = [];
-        window.webkit!.messageHandlers.errorFeedback = {
+        window.webkit!.messageHandlers!.errorFeedback = {
             postMessage: msg => posts.push(msg as Record<string, unknown>),
         };
         const svgData = 'data:image/svg+xml;base64,' + Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20"><rect width="40" height="20"/></svg>').toString('base64');
@@ -440,7 +440,7 @@ describe('Round 16 web-renderer regressions (W16-01..W16-19)', () => {
         expect(host1.querySelector('.diagram-action-error')).not.toBeNull();
         // Pending Save SVG on host2 (handler never replies).
         let posted = 0;
-        window.webkit!.messageHandlers.diagramAction = { postMessage: () => { posted++; } };
+        window.webkit!.messageHandlers!.diagramAction = { postMessage: () => { posted++; } };
         requestDiagramAction(host2, 'svg');
         expect(posted).toBe(1);
 

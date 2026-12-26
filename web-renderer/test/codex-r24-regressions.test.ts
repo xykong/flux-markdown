@@ -132,10 +132,10 @@ describe('Round 24 Codex audit regressions (W24-01..W24-23)', () => {
         const preview = document.getElementById('markdown-preview')!;
         const domCommitted: string[] = [];
         const selectionCopies: Array<{ id: string; generation: string; text: string }> = [];
-        window.webkit!.messageHandlers.domCommitted = {
+        window.webkit!.messageHandlers!.domCommitted = {
             postMessage: payload => domCommitted.push(payload.generation),
         };
-        window.webkit!.messageHandlers.selectionCopy = {
+        window.webkit!.messageHandlers!.selectionCopy = {
             postMessage: req => {
                 selectionCopies.push(req);
                 window.blockCopyResult(req.id, req.generation, true);
@@ -219,7 +219,7 @@ describe('Round 24 Codex audit regressions (W24-01..W24-23)', () => {
         });
         const host = preview.querySelector<HTMLElement>('.mermaid')!;
         const posted: Array<{ id: string; generation: string; action: string; svg: string }> = [];
-        window.webkit!.messageHandlers.diagramAction = {
+        window.webkit!.messageHandlers!.diagramAction = {
             postMessage: msg => posted.push(msg as { id: string; generation: string; action: string; svg: string }),
         };
 
@@ -505,7 +505,7 @@ describe('Round 24 Codex audit regressions (W24-01..W24-23)', () => {
 
             const posted: Array<{ id: string; generation: string; action: string }> = [];
             let lastAcceptedId = 0;
-            window.webkit!.messageHandlers.diagramAction = {
+            window.webkit!.messageHandlers!.diagramAction = {
                 postMessage: msg => {
                     const req = msg as { id: string; generation: string; action: string };
                     const numeric = Number(req.id);
@@ -549,7 +549,7 @@ describe('Round 24 Codex audit regressions (W24-01..W24-23)', () => {
         const host = preview.querySelector<HTMLElement>('.mermaid')!;
         const svgEl = host.querySelector('svg')!;
         const posted = jest.fn();
-        window.webkit!.messageHandlers.diagramAction = { postMessage: posted };
+        window.webkit!.messageHandlers!.diagramAction = { postMessage: posted };
 
         // Make serialized SVG exceed 8 MiB.
         const huge = document.createElementNS('http://www.w3.org/2000/svg', 'desc');
@@ -619,7 +619,7 @@ describe('Round 24 Codex audit regressions (W24-01..W24-23)', () => {
     test('W24-14: malformed image srcset records reason=invalidInput (not resourceUnavailable) so app routes to editor instead of folder chooser', async () => {
         const preview = document.getElementById('markdown-preview')!;
         const events: Array<{ action: string; kind: string; reason?: string }> = [];
-        window.webkit!.messageHandlers.errorFeedback = {
+        window.webkit!.messageHandlers!.errorFeedback = {
             postMessage: ev => events.push(ev),
         };
 
@@ -681,7 +681,7 @@ describe('Round 24 Codex audit regressions (W24-01..W24-23)', () => {
     });
 
     test('W24-16: reopening Help moves an existing link-open failure notice inside Help before shielding siblings so Shift+Tab reaches Dismiss', async () => {
-        delete window.webkit!.messageHandlers.linkClicked;
+        delete window.webkit!.messageHandlers!.linkClicked;
         await window.renderMarkdown('Hello [world](https://example.com)\n', {
             context: 'app',
             documentGeneration: 'w24-16-gen',
@@ -751,7 +751,7 @@ describe('Round 24 Codex audit regressions (W24-01..W24-23)', () => {
     test('W24-19: selecting an empty-alt image disables Copy as Plain Text with explanation while keeping Copy as Markdown enabled', async () => {
         const preview = document.getElementById('markdown-preview')!;
         const copies: Array<{ text: string }> = [];
-        window.webkit!.messageHandlers.selectionCopy = {
+        window.webkit!.messageHandlers!.selectionCopy = {
             postMessage: req => {
                 copies.push(req);
                 window.blockCopyResult(req.id, req.generation, true);

@@ -114,7 +114,7 @@ describe('Codex Round 6 Web Renderer Regressions (W6-01..W6-28)', () => {
         expect(direct.items[1].html).toContain('mjx-container');
 
         await import('../src/index');
-        const feedback = window.webkit!.messageHandlers.errorFeedback!.postMessage as jest.Mock;
+        const feedback = window.webkit!.messageHandlers!.errorFeedback!.postMessage as jest.Mock;
         for (const [label, doc] of [
             ['inline-unclosed', 'Line 1\n\n$x^{$ and $y^2$'],
             ['display-unclosed', 'Line 1\n\n$$\n\\frac{1}{2\n$$'],
@@ -526,7 +526,7 @@ describe('Codex Round 6 Web Renderer Regressions (W6-01..W6-28)', () => {
 
     test('W6-15: switching to a different document while Follow is active never sends mixed documentId to readingJourney', async () => {
         await import('../src/index');
-        const journey = window.webkit!.messageHandlers.readingJourney!.postMessage as jest.Mock;
+        const journey = window.webkit!.messageHandlers!.readingJourney!.postMessage as jest.Mock;
 
         await window.renderMarkdown('# First', {
             context: 'quicklook',
@@ -661,7 +661,7 @@ describe('Codex Round 6 Web Renderer Regressions (W6-01..W6-28)', () => {
     test('W6-22: cross-container body Select All works for Quick Look selection copy and Follow selection protection', async () => {
         await import('../src/index');
         const { documentSelection } = await import('../src/follow-file');
-        const selectionCopy = window.webkit!.messageHandlers.selectionCopy!.postMessage as jest.Mock;
+        const selectionCopy = window.webkit!.messageHandlers!.selectionCopy!.postMessage as jest.Mock;
 
         await window.renderMarkdown('This is **bold**.', {
             context: 'quicklook',

@@ -284,7 +284,7 @@ describe('Round 7 Codex Web Renderer Regressions (W7-01..W7-22)', () => {
 
     test('W7-10: formula error feedback reports accurate line numbers inside GitHub alerts and multiline inline footnotes', async () => {
         const postMessage = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage };
 
         // 1. Alert with front matter: line 6 has $\unknownCmd$
         const alertDoc = '---\ntitle: Test\n---\n\n> [!WARNING]\n> $\\unknownAlertCmd$';

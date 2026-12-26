@@ -10,12 +10,14 @@
  */
 
 /* ── Hide overlay UI ────────────────────────────────────── */
-[data-context="finder"] #reading-controls,
-[data-context="finder"] #toc-container,
-[data-context="finder"] #search-container,
-[data-context="finder"] #collapse-btn-container,
-[data-context="finder"] #link-status-bar,
-[data-context="finder"] #help-toast {
+/* W32-08: Scope Finder overlay suppression to actual shell element positions so
+ * authored document sections reusing IDs like #toc-container stay visible. */
+html[data-context="finder"] > body > #reading-controls,
+html[data-context="finder"] > body > #reading-layout > #toc-container,
+html[data-context="finder"] > body > #search-container,
+html[data-context="finder"] > body > #reading-controls > #reading-toolbar > #collapse-btn-container,
+html[data-context="finder"] > body > #link-status-bar,
+html[data-context="finder"] > body > #help-toast {
     display: none !important;
 }
 

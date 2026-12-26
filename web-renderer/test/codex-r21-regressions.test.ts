@@ -779,7 +779,7 @@ describe('Round 21 Codex audit regressions (W21-01..W21-19)', () => {
     test('W21-18: Finder context rejects showSearch and clears prior open Find state on transition', async () => {
         // Verify production CSS really hides #search-container in Finder.
         const finderCss = fs.readFileSync(path.resolve(__dirname, '../src/styles/finder-pane.css'), 'utf8');
-        expect(finderCss).toMatch(/\[data-context="finder"\]\s+#search-container[\s\S]*display:\s*none\s*!important/);
+        expect(finderCss).toMatch(/html\[data-context="finder"\]\s*>\s*body\s*>\s*#search-container[\s\S]*display:\s*none\s*!important/);
 
         await window.renderMarkdown('# One', { context: 'finder' });
         expect(window.showSearch()).toBe(false);

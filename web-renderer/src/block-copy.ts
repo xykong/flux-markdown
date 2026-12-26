@@ -292,7 +292,7 @@ export function nativeCopy(request: CopyRequest, channel: 'blockCopy' | 'selecti
         const timeout = setTimeout(() => finish(false), 5000);
         pending.set(request.id, { generation: request.generation, finish });
         try {
-            const bridge = window.webkit?.messageHandlers[channel];
+            const bridge = window.webkit?.messageHandlers?.[channel];
             if (!bridge) finish(false);
             else bridge.postMessage(request);
         } catch { finish(false); }
@@ -401,7 +401,15 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
         // Failed formula regions expose one feedback entry. A hover-copy toolbar
         // at the same upper-right anchor otherwise draws a second button over it.
         if (math !== undefined && block.classList.contains('math-error')) return;
-        if (block.tagName === 'PRE' && (!block.querySelector('code') || block.querySelector('.typst-placeholder, .language-vega, .language-vega-lite, .language-dot, .language-graphviz'))) return;
+        // W32-14: Use the same sole-code-child diagram predicate as diagram engines so mixed
+        // `<pre>` blocks containing sibling text around a `.language-dot`/`.language-vega` child
+        // still receive a Copy button (only skip renderer-owned diagram/Typst hosts).
+        if (block.tagName === 'PRE') {
+            if (!block.querySelector('code')) return;
+            const sole = soleCodeChild(block);
+            if (sole && sole.matches('.language-vega, .language-vega-lite, .language-dot, .language-graphviz')) return;
+            if (Array.from(block.querySelectorAll('.typst-placeholder')).some(el => isRendererOwned(el, 'typst-placeholder'))) return;
+        }
         const inlineMath = math !== undefined && block.tagName === 'SPAN';
         const tools = document.createElement(inlineMath ? 'span' : 'div'); tools.className = 'block-copy-tools';
         markRendererOwned(tools, 'ui-control');

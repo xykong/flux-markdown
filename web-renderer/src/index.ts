@@ -37,6 +37,7 @@ import {
     getReadingNavigationRevision,
     markCommittedViewportNavigation,
     markExplicitReadingNavigation,
+    recordProgrammaticJumpScroll,
     type ReadingState,
     refreshPreCommitReadingAnchor,
     restoreReadingState,
@@ -157,7 +158,7 @@ import { SearchUI } from './search-ui';
 import { HelpOverlay } from './help-overlay';
 import { BlockquoteCollapse, revealCollapsedAncestors } from './blockquote-collapse';
 import { detectRtlContent, extractVisibleProseFromElement, extractVisibleProseFromTokens } from './rtl';
-import { DiffAnimator, buildPrintableSourceHTML, clearOwnedDiffMarks, pruneDisconnectedDiffMarks } from './diff-animator';
+import { DiffAnimator, buildPrintableSourceHTML, clearOwnedDiffMarks, pruneDisconnectedDiffMarks, suspendStaticDiffTintForPrint } from './diff-animator';
 import { computeLineDiff } from './diff-engine';
 import { currentRendererLanguage, rendererLabels } from './renderer-strings';
 import { hljs, resolveLanguage, applyCodeTheme, addLineNumbersToCodeBlocks } from './code-highlight';
@@ -265,29 +266,27 @@ function discardStalePrintRestores(): void {
     pendingClearDiffDuringPrint = false;
 }
 
-window.addEventListener('beforeprint', () => {
-    isMutatingForPrint = true;
-    try {
-    // W29-18: Apply a queued clearDiffMarks() from a prior active print on the same document
-    // before staging a second print so repeated beforeprint events never drop the clear request.
-    const applyPendingClearFromPriorPrint = pendingClearDiffDuringPrint
+function restoreActivePrintMutations(): void {
+    // W29-18 & W32-03: Use the exact same ordered restoration for BOTH repeated `beforeprint`
+    // and `afterprint` (restoring math, front-matter, source subtree, then UI controls & diff
+    // markers/static tints, applying any queued `clearDiffMarks()`, then search/focus/selection).
+    const applyPendingClear = pendingClearDiffDuringPrint
         && isPrintingActive
         && publishedSurfaceId === activePrintSurfaceId
         && feedbackEpoch === activePrintEpoch;
-    restoreMathPrint?.();
-    restoreFrontMatterPrint?.();
-    restoreSourcePrint?.();
-    restoreDiffPrint?.();
-    restoreSearchPrint?.();
-    restoreFocusPrint?.();
-    restoreSelectionPrint?.();
-    discardStalePrintRestores();
-    if (applyPendingClearFromPriorPrint) {
-        const liveRoot = shellElementById('markdown-preview');
-        if (liveRoot) {
-            clearOwnedDiffMarks(liveRoot);
-            const focusedHost = focusedDiagramHostForRoot(liveRoot);
-            if (focusedHost && !liveRoot.contains(focusedHost)) {
+    restoreMathPrint?.(); restoreMathPrint = undefined;
+    restoreFrontMatterPrint?.(); restoreFrontMatterPrint = undefined;
+    restoreSourcePrint?.(); restoreSourcePrint = undefined;
+    restoreUiControlsPrint?.(); restoreUiControlsPrint = undefined;
+    restoreDiffPrint?.(); restoreDiffPrint = undefined;
+    isPrintingActive = false;
+    pendingClearDiffDuringPrint = false;
+    if (applyPendingClear) {
+        const root = shellElementById('markdown-preview');
+        if (root) {
+            clearOwnedDiffMarks(root);
+            const focusedHost = focusedDiagramHostForRoot(root);
+            if (focusedHost && !root.contains(focusedHost)) {
                 clearOwnedDiffMarks(focusedHost);
                 if (focusedHost.parentElement?.classList.contains('error-feedback-region') && isRendererOwned(focusedHost.parentElement, 'ui-wrapper')) {
                     clearOwnedDiffMarks(focusedHost.parentElement);
@@ -295,6 +294,18 @@ window.addEventListener('beforeprint', () => {
             }
         }
     }
+    restoreSearchPrint?.(); restoreSearchPrint = undefined;
+    restoreFocusPrint?.(); restoreFocusPrint = undefined;
+    restoreSelectionPrint?.(); restoreSelectionPrint = undefined;
+    userChangedSelectionDuringPrint = false;
+    postBeforePrintSelection = null;
+}
+
+window.addEventListener('beforeprint', () => {
+    isMutatingForPrint = true;
+    try {
+    restoreActivePrintMutations();
+    discardStalePrintRestores();
 
     const root = shellElementById('markdown-preview');
     if (!root) return;
@@ -359,8 +370,9 @@ window.addEventListener('beforeprint', () => {
         }
     }
 
-    // Temporarily detach ONLY renderer-owned diff deleted markers during print so author-authored
-    // elements carrying `.render-diff-deleted-marker` remain visible in print (W8-09).
+    // Temporarily detach ONLY renderer-owned diff deleted markers AND suspend inline
+    // `.diff-static-tint` backgrounds (>40 block preview diffs) during print so author-authored
+    // backgrounds and elements remain visible while edit tint never prints (W8-09, W32-07).
     const detachedDiffMarkers: Array<{ marker: Element; placeholder: Comment }> = [];
     root.querySelectorAll('.render-diff-deleted-marker').forEach(marker => {
         if (isRendererOwned(marker, 'diff-marker') && marker.parentNode) {
@@ -370,18 +382,20 @@ window.addEventListener('beforeprint', () => {
             detachedDiffMarkers.push({ marker, placeholder });
         }
     });
-    if (detachedDiffMarkers.length > 0) {
-        restoreDiffPrint = () => {
-            if (!isSamePrintDoc()) return;
-            for (const { marker, placeholder } of detachedDiffMarkers) {
-                if (pendingClearDiffDuringPrint) {
-                    placeholder.remove();
-                } else if (placeholder.isConnected) {
-                    placeholder.replaceWith(marker);
-                }
+    const restoreStaticDiffTint = suspendStaticDiffTintForPrint(root);
+    restoreDiffPrint = () => {
+        if (!isSamePrintDoc()) return;
+        for (const { marker, placeholder } of detachedDiffMarkers) {
+            if (pendingClearDiffDuringPrint) {
+                placeholder.remove();
+            } else if (placeholder.isConnected) {
+                placeholder.replaceWith(marker);
             }
-        };
-    }
+        }
+        if (!pendingClearDiffDuringPrint) {
+            restoreStaticDiffTint();
+        }
+    };
 
     // W31-08: Temporarily detach ONLY renderer-owned UI controls and collapsed-blockquote
     // placeholders during print so authored elements sharing class names like `.mermaid-tools`
@@ -510,35 +524,7 @@ window.addEventListener('beforeprint', () => {
 window.addEventListener('afterprint', () => {
     isMutatingForPrint = true;
     try {
-        const applyPendingClear = pendingClearDiffDuringPrint
-            && isPrintingActive
-            && publishedSurfaceId === activePrintSurfaceId
-            && feedbackEpoch === activePrintEpoch;
-        restoreMathPrint?.(); restoreMathPrint = undefined;
-        restoreFrontMatterPrint?.(); restoreFrontMatterPrint = undefined;
-        restoreSourcePrint?.(); restoreSourcePrint = undefined;
-        restoreUiControlsPrint?.(); restoreUiControlsPrint = undefined;
-        restoreDiffPrint?.(); restoreDiffPrint = undefined;
-        isPrintingActive = false;
-        pendingClearDiffDuringPrint = false;
-        if (applyPendingClear) {
-            const root = shellElementById('markdown-preview');
-            if (root) {
-                clearOwnedDiffMarks(root);
-                const focusedHost = focusedDiagramHostForRoot(root);
-                if (focusedHost && !root.contains(focusedHost)) {
-                    clearOwnedDiffMarks(focusedHost);
-                    if (focusedHost.parentElement?.classList.contains('error-feedback-region') && isRendererOwned(focusedHost.parentElement, 'ui-wrapper')) {
-                        clearOwnedDiffMarks(focusedHost.parentElement);
-                    }
-                }
-            }
-        }
-        restoreSearchPrint?.(); restoreSearchPrint = undefined;
-        restoreFocusPrint?.(); restoreFocusPrint = undefined;
-        restoreSelectionPrint?.(); restoreSelectionPrint = undefined;
-        userChangedSelectionDuringPrint = false;
-        postBeforePrintSelection = null;
+        restoreActivePrintMutations();
     } finally {
         isMutatingForPrint = false;
     }
@@ -546,8 +532,9 @@ window.addEventListener('afterprint', () => {
 
 function logToSwift(message: string): void {
     try {
-        if (window.webkit?.messageHandlers.logger) {
-            window.webkit.messageHandlers.logger.postMessage(message);
+        const logger = window.webkit?.messageHandlers?.logger;
+        if (logger) {
+            logger.postMessage(message);
         } else {
             console.log('Swift logger not found: ' + message);
         }
@@ -1112,6 +1099,7 @@ let committedThemeRevision = 0;
 let activeTheme: 'dark' | 'default' = 'default';
 let currentThemeRefresh: Promise<void> = Promise.resolve();
 let currentThemeRefreshGen = 0;
+let currentThemeRefreshOwnerRender: Promise<RenderResult> | null = null;
 let diagramThemeRefreshOptions: DiagramThemeRefreshOptions = {};
 let activeRenderAbort = new AbortController();
 let activeThemeAbort = new AbortController();
@@ -1666,6 +1654,7 @@ function restorePublishedSurface(
             const refreshOptions = diagramThemeRefreshOptions;
             const targetTheme = activeTheme;
             const isCurrent = () => restoredGen === renderGeneration && myThemeRev === themeRevision;
+            currentThemeRefreshOwnerRender = null;
             currentThemeRefresh = refreshThemeDependentDiagrams(
                 outputDiv,
                 targetTheme,
@@ -1692,6 +1681,7 @@ function restorePublishedSurface(
         } else {
             committedThemeRevision = themeRevision;
             lastCommittedTheme = activeTheme;
+            currentThemeRefreshOwnerRender = null;
             currentThemeRefresh = Promise.resolve();
             currentThemeRefreshGen = restoredGen;
             if (followSnapshot) followSnapshot.renderedTheme = activeTheme;
@@ -1714,6 +1704,7 @@ function restorePublishedSurface(
             completedRenderGeneration = previousSurface.completedGeneration;
         }
         currentRender = Promise.resolve();
+        currentThemeRefreshOwnerRender = null;
         currentThemeRefresh = Promise.resolve();
         currentThemeRefreshGen = restoredGen;
     }
@@ -1753,6 +1744,22 @@ window.cancelPendingRender = (generation?: string): { cancelled: boolean; commit
             clearStagedFeedbackGeneration(pending.targetFeedbackGen || undefined);
             if (pending.previousActiveRender && (!pending.renderPromise || currentRender === pending.renderPromise)) {
                 currentRender = pending.previousActiveRender;
+            }
+            // W32-01: If `updateTheme` chained `currentThemeRefresh` onto the cancelled unpromoted
+            // replacement B under surviving render A's generation, reconnect it to A so export
+            // readiness never remains stuck waiting on cancelled B.
+            if (
+                currentThemeRefreshGen === renderGeneration
+                && pending.renderPromise
+                && currentThemeRefreshOwnerRender === pending.renderPromise
+            ) {
+                if (pending.previousActiveRender) {
+                    currentThemeRefreshOwnerRender = pending.previousActiveRender;
+                    currentThemeRefresh = pending.previousActiveRender.then(() => {});
+                } else {
+                    currentThemeRefreshOwnerRender = null;
+                    currentThemeRefresh = Promise.resolve();
+                }
             }
             return { cancelled: true, committed: false };
         }
@@ -2274,6 +2281,7 @@ window.invalidateRender = () => {
     pendingProgressiveNextBatch = 0;
     ++renderGeneration;
     abortActiveWork(true);
+    currentThemeRefreshOwnerRender = null;
     currentThemeRefresh = Promise.resolve();
     currentThemeRefreshGen = renderGeneration;
     ++themeRevision;
@@ -2318,6 +2326,12 @@ window.resetDocumentSurface = () => {
     setActiveSourceSnapshot(null);
     setActiveFrontMatterSnapshot(null);
     lastFrontMatterTruncated = false;
+    lastTsvLimited = false;
+    lastTsvTruncated = false;
+    setViewModeAttribute('preview');
+    delete document.documentElement.dataset.documentFormat;
+    document.documentElement.removeAttribute('data-line-numbers-relative');
+    clearProgressiveAnchorState();
     lastCommittedFeedbackGeneration = '';
     beginPendingFeedbackGeneration('');
     readingStatus?.clear();
@@ -2342,8 +2356,10 @@ window.resetDocumentSurface = () => {
     pendingProgressiveNextBatch = 0;
     ++renderGeneration;
     abortActiveWork(true);
+    currentThemeRefreshOwnerRender = null;
     currentThemeRefresh = Promise.resolve();
     currentThemeRefreshGen = renderGeneration;
+    currentThemeRefreshOwnerRender = null;
     ++feedbackEpoch;
     ++themeRevision;
     abortStaleExportWaits();
@@ -2386,7 +2402,7 @@ function publishCommittedFeedbackGeneration(targetGen?: string, capturedPendingR
             if (typeof renderVersion === 'number' && Number.isFinite(renderVersion)) {
                 payload.renderVersion = renderVersion;
             }
-            window.webkit?.messageHandlers.domCommitted?.postMessage(payload);
+            window.webkit?.messageHandlers?.domCommitted?.postMessage(payload);
         } catch {
             // Ignore bridge errors in headless/test environments.
         }
@@ -2427,6 +2443,7 @@ function attachRenderedImageLifecycle(
         canChooseImageFolder: boolean;
         attributeChanged: boolean;
         hasPicture: boolean;
+        unambiguousPictureLocalOrigin?: string;
     }
 ): void {
     const {
@@ -2441,6 +2458,7 @@ function attachRenderedImageLifecycle(
         canChooseImageFolder,
         attributeChanged,
         hasPicture,
+        unambiguousPictureLocalOrigin,
     } = meta;
 
     const resolveFailingOriginal = (): string | undefined => {
@@ -2461,6 +2479,7 @@ function attachRenderedImageLifecycle(
         if (presetAbsoluteLocal || presetLocalProvenance) return presetOriginalPath || originalSrc || '/local';
         if (originalSrc) return originalSrc;
         if (originalSrcset) return imgOwnCandidates.find(c => isLocalImageOrigin(c)) ?? imgOwnCandidates[0];
+        if (hasPicture && unambiguousPictureLocalOrigin) return unambiguousPictureLocalOrigin;
         return undefined;
     };
 
@@ -2480,6 +2499,11 @@ function attachRenderedImageLifecycle(
             // Mark literal embedded data-URI payloads so broken embedded images expose a
             // source-oriented primary recovery action without offering folder access (W12-09).
             img.dataset.imageProvenance = 'embedded';
+        } else if (hasPicture) {
+            // W32-11: When a `<picture>` fails with empty `currentSrc` and mixed/conditional sources,
+            // do not offer folder access for an unrelated candidate, but still expose context-appropriate
+            // document recovery (`Open in Editor` / `Open in FluxMarkdown`).
+            img.dataset.imageProvenance = 'unknown';
         } else {
             delete img.dataset.imageProvenance;
         }
@@ -2572,6 +2596,7 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
     // Map normalized candidate URLs back to their author-written source strings per <picture>/<img>
     // so failure recovery checks the actual failing `currentSrc` rather than an unused candidate.
     const pictureCandidateOrigins = new WeakMap<Element, Map<string, string>>();
+    const pictureSourcesMeta = new WeakMap<Element, Array<{ conditional: boolean; candidates: string[] }>>();
 
     const registerCandidateOrigin = (map: Map<string, string>, rawUrl: string, resolvedUrl: string) => {
         map.set(resolvedUrl, rawUrl);
@@ -2591,7 +2616,23 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         const picture = sourceEl.closest('picture');
         const map = picture ? (pictureCandidateOrigins.get(picture) ?? new Map<string, string>()) : null;
         if (picture && map) pictureCandidateOrigins.set(picture, map);
-        const rewrittenParts = parseSrcset(srcset).map(({ url, descriptor }) => {
+        const parsed = parseSrcset(srcset);
+        if (picture) {
+            const list = pictureSourcesMeta.get(picture) ?? [];
+            const conditional = Boolean(sourceEl.getAttribute('media')?.trim() || sourceEl.getAttribute('type')?.trim());
+            list.push({ conditional, candidates: parsed.map(c => c.url) });
+            pictureSourcesMeta.set(picture, list);
+        }
+        if (parsed.some(c => relativeImageSource(c.url))) {
+            sourceEl.setAttribute(
+                'data-original-image-srcset',
+                parsed.map(({ url, descriptor }) => {
+                    const safeUrl = relativeImageSource(url) ?? (isLocalFileURL(url) || isAbsoluteLocalImageSource(url) ? 'about:invalid' : url);
+                    return descriptor ? `${safeUrl} ${descriptor}` : safeUrl;
+                }).join(', ')
+            );
+        }
+        const rewrittenParts = parsed.map(({ url, descriptor }) => {
             const resolved = resolveImageSource(url, options);
             if (map) registerCandidateOrigin(map, url, resolved);
             return descriptor ? `${resolved} ${descriptor}` : resolved;
@@ -2646,7 +2687,17 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
 
         let attributeChanged = false;
         if (originalSrcset) {
-            const rewrittenParts = parseSrcset(originalSrcset).map(({ url, descriptor }) => {
+            const parsedSrcset = parseSrcset(originalSrcset);
+            if (parsedSrcset.some(c => relativeImageSource(c.url))) {
+                img.setAttribute(
+                    'data-original-image-srcset',
+                    parsedSrcset.map(({ url, descriptor }) => {
+                        const safeUrl = relativeImageSource(url) ?? (isLocalFileURL(url) || isAbsoluteLocalImageSource(url) ? 'about:invalid' : url);
+                        return descriptor ? `${safeUrl} ${descriptor}` : safeUrl;
+                    }).join(', ')
+                );
+            }
+            const rewrittenParts = parsedSrcset.map(({ url, descriptor }) => {
                 const resolved = resolveImageSource(url, options);
                 registerCandidateOrigin(candidateOriginMap, url, resolved);
                 return descriptor ? `${resolved} ${descriptor}` : resolved;
@@ -2684,6 +2735,13 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         if (originalSrc) imgOwnCandidates.push(originalSrc);
         if (originalSrcset) imgOwnCandidates.push(...parseSrcset(originalSrcset).map(c => c.url));
         const imgOwnHasLocal = presetAbsoluteLocal || presetLocalProvenance || imgOwnCandidates.some(c => isLocalImageOrigin(c));
+        let unambiguousPictureLocalOrigin: string | undefined;
+        if (picture && !originalSrc && !originalSrcset) {
+            const sources = pictureSourcesMeta.get(picture) ?? [];
+            if (sources.length > 0 && !sources[0].conditional && sources[0].candidates.length > 0 && sources[0].candidates.every(c => isLocalImageOrigin(c))) {
+                unambiguousPictureLocalOrigin = sources[0].candidates[0];
+            }
+        }
 
         attachRenderedImageLifecycle(img, {
             originalSrc,
@@ -2697,6 +2755,7 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
             canChooseImageFolder,
             attributeChanged,
             hasPicture: Boolean(picture),
+            unambiguousPictureLocalOrigin,
         });
     });
 
@@ -3173,6 +3232,7 @@ async function renderMarkdownImpl(
         preservedReading = beginReadingRender(options.documentId, { preserveScroll: followingAtStart, localIdentity: documentIdentity });
         callId = ++renderGeneration;
         promotedToLiveGeneration = true;
+        currentThemeRefreshOwnerRender = null;
         currentThemeRefresh = Promise.resolve();
         currentThemeRefreshGen = callId;
         startThemeRev = ++themeRevision;
@@ -3273,6 +3333,7 @@ async function renderMarkdownImpl(
             deferredEntry.supersededLiveRender = true;
             deferredEntry.restoreReading = true;
         }
+        currentThemeRefreshOwnerRender = null;
         currentThemeRefresh = Promise.resolve();
         currentThemeRefreshGen = callId;
         const resolvedCommitTheme = themeRevision === startThemeRev ? requestedTheme : activeTheme;
@@ -4745,6 +4806,7 @@ window.renderSource = function (text: string, theme: string, prevContent?: strin
     }
     const callId = ++renderGeneration;
     abortActiveWork(true);
+    currentThemeRefreshOwnerRender = null;
     currentThemeRefresh = Promise.resolve();
     currentThemeRefreshGen = callId;
     const startThemeRev = ++themeRevision;
@@ -4832,8 +4894,10 @@ window.updateTheme = function (theme: string) {
         if (renderStatus === 'pending') {
             // Let the active render's reconciliation loop refresh newly mounted diagrams in order
             // and re-run search once at commit rather than racing a redundant Find refresh (W12-02).
+            currentThemeRefreshOwnerRender = currentRender;
             currentThemeRefresh = currentRender.then(() => {});
         } else {
+            currentThemeRefreshOwnerRender = null;
             const focusedHost = focusedDiagramHostForRoot(outputDiv);
             const hasThemeDiagrams = !!outputDiv.querySelector('.mermaid, .vega-diagram')
                 || !!(focusedHost && (focusedHost.matches('.mermaid, .vega-diagram') || focusedHost.querySelector('.mermaid, .vega-diagram')));
@@ -4918,6 +4982,7 @@ window.updateTheme = function (theme: string) {
     } else {
         committedThemeRevision = myThemeRev;
         lastCommittedTheme = activeTheme;
+        currentThemeRefreshOwnerRender = null;
         currentThemeRefresh = Promise.resolve();
         currentThemeRefreshGen = renderGeneration;
     }
@@ -5021,7 +5086,7 @@ function handleAnchorClick(e: Event): void {
     e.preventDefault();
     e.stopPropagation();
 
-    const linkBridge = window.webkit?.messageHandlers.linkClicked;
+    const linkBridge = window.webkit?.messageHandlers?.linkClicked;
     if (!linkBridge) {
         showLinkOpenFailureNotice(href);
         return;
@@ -5286,7 +5351,10 @@ window.navigateDocumentPosition = function (position: DocumentPosition): boolean
     if (hasLayout && typeof target.getClientRects === 'function' && target.getClientRects().length === 0) {
         return false;
     }
+    const requestedTop = Math.max(0, Math.round(target.getBoundingClientRect().top + window.scrollY));
+    const requestedLeft = window.scrollX;
     target.scrollIntoView({ behavior: 'auto', block: 'start' });
+    recordProgrammaticJumpScroll(requestedTop, requestedLeft);
     markExplicitReadingNavigation();
     recordEarlyJumpRevealTarget(target);
     return true;
@@ -5385,6 +5453,7 @@ const windowBridgeExports: Pick<
                 renderStatus = 'invalidated';
                 committedDomGeneration = 0;
                 pendingProgressiveDirection = 'none';
+                currentThemeRefreshOwnerRender = null;
                 currentThemeRefresh = Promise.resolve();
                 currentThemeRefreshGen = renderGeneration;
                 abortStaleExportWaits();

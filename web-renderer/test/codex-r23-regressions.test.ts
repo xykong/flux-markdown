@@ -274,7 +274,7 @@ describe('Round 23 Codex audit regressions (W23-01..W23-25)', () => {
 
         const origFetch = (globalThis as { fetch?: unknown }).fetch;
         const posted: Array<Record<string, unknown>> = [];
-        window.webkit!.messageHandlers.diagramAction = { postMessage: (msg) => posted.push(msg) };
+        window.webkit!.messageHandlers!.diagramAction = { postMessage: (msg) => posted.push(msg) };
 
         try {
             // Simulate failed KaTeX font preload during render.
@@ -705,7 +705,7 @@ describe('Round 23 Codex audit regressions (W23-01..W23-25)', () => {
     test('W23-11: omitting inherited Quick Look context preserves selection copy in Preview and Source, absent in Finder and TSV', async () => {
         const preview = document.getElementById('markdown-preview')!;
         const posted: Array<Record<string, unknown>> = [];
-        window.webkit!.messageHandlers.selectionCopy = { postMessage: msg => posted.push(msg) };
+        window.webkit!.messageHandlers!.selectionCopy = { postMessage: msg => posted.push(msg) };
 
         // Establish Quick Look context.
         await window.renderMarkdown('Initial QL text', {
@@ -796,7 +796,7 @@ describe('Round 23 Codex audit regressions (W23-01..W23-25)', () => {
     test('W23-13: Block Copy excludes display:none code children and hidden table rows/row-groups', async () => {
         const preview = document.getElementById('markdown-preview')!;
         const copied: string[] = [];
-        window.webkit!.messageHandlers.blockCopy = {
+        window.webkit!.messageHandlers!.blockCopy = {
             postMessage: (req: { id: string; generation: string; text: string }) => {
                 copied.push(req.text);
                 window.blockCopyResult(req.id, req.generation, true);
@@ -923,7 +923,7 @@ describe('Round 23 Codex audit regressions (W23-01..W23-25)', () => {
         });
         const host = preview.querySelector<HTMLElement>('.mermaid')!;
         const posted: Array<{ id: string; generation: string; action: string }> = [];
-        window.webkit!.messageHandlers.diagramAction = {
+        window.webkit!.messageHandlers!.diagramAction = {
             postMessage: (msg) => posted.push(msg as { id: string; generation: string; action: string }),
         };
 
@@ -1149,7 +1149,7 @@ describe('Round 23 Codex audit regressions (W23-01..W23-25)', () => {
     test('W23-23: delayed image error inside authored #toc-container lookalike gets feedback while real shell churn is ignored', async () => {
         const preview = document.getElementById('markdown-preview')!;
         const feedbackPosts: Array<Record<string, unknown>> = [];
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: msg => feedbackPosts.push(msg) };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: msg => feedbackPosts.push(msg) };
 
         await window.renderMarkdown(
             '<div id="toc-container"><img id="inside-lookalike" src="missing.png" alt="Figure"></div>\n\n' +
@@ -1223,7 +1223,7 @@ describe('Round 23 Codex audit regressions (W23-01..W23-25)', () => {
     test('W23-25: reading history captures return origin BEFORE expanding collapsed ancestors above the viewport', async () => {
         const preview = document.getElementById('markdown-preview')!;
         const journeyPosts: Array<Record<string, unknown>> = [];
-        window.webkit!.messageHandlers.readingJourney = { postMessage: msg => journeyPosts.push(msg) };
+        window.webkit!.messageHandlers!.readingJourney = { postMessage: msg => journeyPosts.push(msg) };
 
         await window.renderMarkdown(
             '> ## Inside Quote\n>\n> Tall quoted content.\n\n<p id="origin-para">Origin paragraph below quote</p>\n',

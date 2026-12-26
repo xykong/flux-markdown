@@ -76,7 +76,7 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
         const selectionCopyPost = jest.fn((msg: { id: string; generation: string; text: string }) => {
             copyPosts.push(msg);
         });
-        window.webkit!.messageHandlers.selectionCopy = { postMessage: selectionCopyPost };
+        window.webkit!.messageHandlers!.selectionCopy = { postMessage: selectionCopyPost };
 
         const longDoc = 'FirstBatchToken\n\n' + Array.from({ length: 120 }, (_, i) => `Paragraph ${i} ${'x'.repeat(500)}`).join('\n\n');
         const renderPromise = window.renderMarkdown(longDoc, {
@@ -479,9 +479,9 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
 
     test('W10-19 & W10-20: throwing readingJourney and readingToolsLayout bridges do not fail rendering or link clicks', async () => {
         const linkClicked = jest.fn();
-        window.webkit!.messageHandlers.readingJourney = { postMessage: () => { throw new Error('journey boom'); } };
-        window.webkit!.messageHandlers.readingToolsLayout = { postMessage: () => { throw new Error('layout boom'); } };
-        window.webkit!.messageHandlers.linkClicked = { postMessage: linkClicked };
+        window.webkit!.messageHandlers!.readingJourney = { postMessage: () => { throw new Error('journey boom'); } };
+        window.webkit!.messageHandlers!.readingToolsLayout = { postMessage: () => { throw new Error('layout boom'); } };
+        window.webkit!.messageHandlers!.linkClicked = { postMessage: linkClicked };
 
         await window.renderMarkdown('# Stable Heading\n\n[Visit](https://example.com)', {
             context: 'app',
@@ -499,7 +499,7 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
         await window.renderMarkdown('```mermaid\ngraph TD\nA-->B\n```', { context: 'app' });
         const host = document.querySelector<HTMLElement>('#markdown-preview .mermaid')!;
         const failingBridge = jest.fn(() => { throw new Error('bridge dead'); });
-        window.webkit!.messageHandlers.diagramAction = { postMessage: failingBridge };
+        window.webkit!.messageHandlers!.diagramAction = { postMessage: failingBridge };
 
         expect(() => requestDiagramAction(host, 'copy')).not.toThrow();
         expect(failingBridge).toHaveBeenCalledTimes(1);
@@ -507,7 +507,7 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
     });
 
     test('W10-23: throwing logger bridge does not abort Typst MathJax fallback', async () => {
-        window.webkit!.messageHandlers.logger = { postMessage: () => { throw new Error('logger dead'); } };
+        window.webkit!.messageHandlers!.logger = { postMessage: () => { throw new Error('logger dead'); } };
         jest.doMock('../src/typst-native', () => ({
             renderTypstViaNative: jest.fn().mockRejectedValue(new Error('wasm unavailable')),
         }));
@@ -524,8 +524,8 @@ describe('Round 10 web-renderer regressions (W10-01..W10-32)', () => {
         });
         const preview = document.getElementById('markdown-preview')!;
         const feedbackPost = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: feedbackPost };
-        delete window.webkit!.messageHandlers.linkClicked;
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: feedbackPost };
+        delete window.webkit!.messageHandlers!.linkClicked;
 
         preview.querySelector<HTMLAnchorElement>('a')!.click();
         const notice = document.getElementById('flux-link-open-failure-notice');

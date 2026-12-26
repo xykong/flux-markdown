@@ -162,7 +162,7 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
 
     test('R03 & R18: SVG image readiness waits for pending local-md loads, restores lazy attrs on early error, and exposes outer SVG feedback + folder recovery', async () => {
         const feedback = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: feedback };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: feedback };
 
         await window.renderMarkdown(
             '<img src="https://example.invalid/ok.png" loading="lazy">\n\n<svg width="64" height="64"><image href="icon.png" width="64" height="64"/></svg>',
@@ -238,8 +238,8 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
     test('R05: Quick Look selection copy negative acknowledgment and oversized error emit feedback under production requireOwned scanner', async () => {
         const copy = jest.fn();
         const feedback = jest.fn();
-        window.webkit!.messageHandlers.selectionCopy = { postMessage: copy };
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: feedback };
+        window.webkit!.messageHandlers!.selectionCopy = { postMessage: copy };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: feedback };
 
         const previousRects = Object.getOwnPropertyDescriptor(Range.prototype, 'getClientRects');
         Object.defineProperty(Range.prototype, 'getClientRects', {
@@ -352,7 +352,7 @@ describe('Codex Round 3 Web Renderer Regressions (R01-R25)', () => {
 
     test('R07: preannouncing feedback generation B invalidates in-flight render A so A cannot record errors under B', async () => {
         const feedback = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: feedback };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: feedback };
 
         window.setFeedbackGeneration('gen-A');
         // Render A starts without documentGeneration (app preannounce path) containing invalid math.

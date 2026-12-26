@@ -142,9 +142,17 @@ function selectionTargetsForRoot(root: HTMLElement): HTMLElement[] {
 export function documentSelection(root: HTMLElement): boolean {
     const selection = window.getSelection();
     if (!selection || !selection.rangeCount || selection.isCollapsed) return false;
+    // W32-04: Match selection-copy's ownership-aware UI control exclusion so authored elements
+    // sharing renderer class names (e.g. `<p class="mermaid-tools">`) remain selection-protected
+    // while genuine renderer toolbars and native form controls stay excluded.
     const isControl = (node: Node | null): boolean => {
-        const element = node instanceof Element ? node : node?.parentElement;
-        return !!element?.closest('button,input,textarea,select,[contenteditable="true"],.selection-copy-tools,.block-copy-tools,.error-feedback-controls,.diagram-tools,.mermaid-tools,.focus-toolbar');
+        let cur: Element | null = node instanceof Element ? node : node?.parentElement ?? null;
+        while (cur) {
+            if (cur.matches('button,input,textarea,select,[contenteditable="true"]')) return true;
+            if ((isRendererOwned(cur, 'ui-control') && !cur.classList.contains('source-diff-gutter')) || isRendererOwned(cur, 'blockquote-placeholder')) return true;
+            cur = cur.parentElement;
+        }
+        return false;
     };
     if (isControl(selection.anchorNode) || isControl(selection.focusNode)) return false;
     const range = selection.getRangeAt(0);
@@ -263,12 +271,20 @@ export function detectUnresolvedPrefixContext(
             opaqueTokenRanges.push([Math.max(0, start), Math.min(restartLine, end)]);
         }
     }
-    const isCoveredByOpaqueToken = (lineIdx: number): boolean => {
+    // W32-12: Sort and merge opaque ranges once so prefix scanning advances a monotonic cursor
+    // in O(N log N + lines) instead of rescanning all fence intervals on every line.
+    const mergedOpaqueRanges: Array<[number, number]> = [];
+    if (opaqueTokenRanges.length > 0) {
+        opaqueTokenRanges.sort((a, b) => (a[0] - b[0]) || (a[1] - b[1]));
         for (const [start, end] of opaqueTokenRanges) {
-            if (lineIdx >= start && lineIdx < end) return true;
+            const last = mergedOpaqueRanges[mergedOpaqueRanges.length - 1];
+            if (last && start <= last[1]) {
+                if (end > last[1]) last[1] = end;
+            } else {
+                mergedOpaqueRanges.push([start, end]);
+            }
         }
-        return false;
-    };
+    }
 
     let inFence = false;
     let fenceChar = '';
@@ -276,11 +292,18 @@ export function detectUnresolvedPrefixContext(
     let inHtmlComment = false;
     let openDisplayMath: string | null = null;
     let hasLetterSequence = false;
+    let opaqueCursor = 0;
 
     for (let lineIdx = 0; lineIdx < prefixLines.length; lineIdx++) {
         const rawLine = prefixLines[lineIdx];
         if (tokens) {
-            if (isCoveredByOpaqueToken(lineIdx)) continue;
+            while (opaqueCursor < mergedOpaqueRanges.length && mergedOpaqueRanges[opaqueCursor][1] <= lineIdx) {
+                opaqueCursor++;
+            }
+            if (opaqueCursor < mergedOpaqueRanges.length && lineIdx >= mergedOpaqueRanges[opaqueCursor][0]) {
+                lineIdx = mergedOpaqueRanges[opaqueCursor][1] - 1;
+                continue;
+            }
         } else {
             if (inHtmlComment) {
                 if (rawLine.includes('-->')) {

@@ -76,20 +76,48 @@
 .error-feedback-fallback-summary {
     width: 100%; box-sizing: border-box; resize: vertical;
     font: 11px/15px ui-monospace, SFMono-Regular, Menlo, monospace;
-    padding: 4px 6px; border: 1px solid rgba(189, 36, 36, 0.35); border-radius: 4px;
-    background: rgba(255, 255, 255, 0.7); color: inherit;
+    padding: 4px 6px; border: 1px solid rgba(189, 36, 36, 0.45); border-radius: 4px;
+    background: rgba(255, 255, 255, 0.92); color: #8c1414;
+}
+.error-feedback-fallback-summary:focus {
+    outline: 2px solid #0969da;
+    outline-offset: 1px;
 }
 @media (prefers-color-scheme: dark) {
     :root:not([data-theme="default"]) .error-feedback-controls > button,
     :root:not([data-theme="default"]) .error-feedback-hint,
     :root:not([data-theme="default"]) .error-feedback-fallback,
     :root:not([data-theme="default"]) .diagram-action-error { color: #ff7777; }
+    :root:not([data-theme="default"]) .error-feedback-fallback-summary {
+        background: #161b22;
+        color: #f0f6fc;
+        border-color: rgba(255, 119, 119, 0.55);
+    }
+    :root:not([data-theme="default"]) .error-feedback-fallback-summary:focus {
+        outline-color: #58a6ff;
+    }
 }
 [data-theme="dark"] .error-feedback-controls > button,
 [data-theme="dark"] .error-feedback-hint,
 [data-theme="dark"] .error-feedback-fallback,
 [data-theme="dark"] .diagram-action-error { color: #ff7777; }
+[data-theme="dark"] .error-feedback-fallback-summary {
+    background: #161b22;
+    color: #f0f6fc;
+    border-color: rgba(255, 119, 119, 0.55);
+}
+[data-theme="dark"] .error-feedback-fallback-summary:focus {
+    outline-color: #58a6ff;
+}
 [data-theme="default"] .error-feedback-controls > button,
 [data-theme="default"] .error-feedback-hint,
 [data-theme="default"] .error-feedback-fallback,
 [data-theme="default"] .diagram-action-error { color: #bd2424; }
+[data-theme="default"] .error-feedback-fallback-summary {
+    background: rgba(255, 255, 255, 0.92);
+    color: #8c1414;
+    border-color: rgba(189, 36, 36, 0.45);
+}
+[data-theme="default"] .error-feedback-fallback-summary:focus {
+    outline-color: #0969da;
+}

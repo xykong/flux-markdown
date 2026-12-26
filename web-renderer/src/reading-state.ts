@@ -439,6 +439,26 @@ export function markExplicitReadingNavigation(): void {
     ++readingNavigationRevision;
 }
 
+/**
+ * Records the expected scroll position produced by a programmatic jump (`navigateDocumentPosition`)
+ * so its resulting browser scroll event is consumed without advancing `readingNavigationRevision`
+ * a second time while still counting any subsequent genuine user scroll (W32-02).
+ */
+export function recordProgrammaticJumpScroll(requestedTop: number, requestedLeft: number): void {
+    expectedProgrammaticScroll = {
+        epoch: readingEpoch,
+        docId: documentId,
+        top: window.scrollY,
+        left: window.scrollX,
+        requestedTop,
+        requestedLeft,
+    };
+    if (renderDomCommitted) {
+        committedScrollY = window.scrollY;
+        committedScrollX = window.scrollX;
+    }
+}
+
 export function getReadingNavigationRevision(): number {
     return readingNavigationRevision;
 }
@@ -477,7 +497,7 @@ export function refreshPreCommitReadingAnchor(preserved?: ReadingState): Reading
 }
 
 function post(action: string, extra: Record<string,unknown>={}): boolean {
-    const bridge=window.webkit?.messageHandlers.readingJourney;
+    const bridge=window.webkit?.messageHandlers?.readingJourney;
     if(!bridge || !committedDocumentId || !isHistorySurfaceCommitted())return false;
     const payload: Record<string, unknown> = { action, generation: feedbackGeneration(), documentId: committedDocumentId, ...extra };
     if (payload.state && typeof payload.state === 'object') {
@@ -494,7 +514,7 @@ function post(action: string, extra: Record<string,unknown>={}): boolean {
         return true;
     } catch {
         try {
-            window.webkit?.messageHandlers.logger?.postMessage(`JS Warning: readingJourney bridge error (${action})`);
+            window.webkit?.messageHandlers?.logger?.postMessage(`JS Warning: readingJourney bridge error (${action})`);
         } catch { /* ignore */ }
         return false;
     }
@@ -514,7 +534,12 @@ window.addEventListener('scroll',()=>{
                 || (Math.abs(window.scrollY - expected.requestedTop) <= 0.5 && Math.abs(window.scrollX - expected.requestedLeft) <= 0.5)
             );
         expectedProgrammaticScroll = null;
-        if (!matchesProgrammatic) {
+        if (matchesProgrammatic) {
+            if (renderDomCommitted) {
+                committedScrollY = window.scrollY;
+                committedScrollX = window.scrollX;
+            }
+        } else {
             clearScheduledScrollFrames();
             const helpOpen = !!document.querySelector('body > div#help-overlay[role="dialog"].help-overlay-visible');
             const focusOpen = !!document.querySelector('body > section#diagram-focus[role="dialog"]');

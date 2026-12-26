@@ -84,7 +84,7 @@ describe('Codex Round 12 Web Renderer Regressions (W12-01..W12-16)', () => {
 
         // Start a selection-copy request whose native receipt is still pending.
         const copyPost = jest.fn();
-        window.webkit!.messageHandlers.selectionCopy = { postMessage: copyPost };
+        window.webkit!.messageHandlers!.selectionCopy = { postMessage: copyPost };
         window.copyQuickLookSelection?.('plain');
         expect(copyPost).toHaveBeenCalledTimes(1);
         const copyReq = copyPost.mock.calls[0][0];
@@ -387,7 +387,7 @@ describe('Codex Round 12 Web Renderer Regressions (W12-01..W12-16)', () => {
         });
         const calls: any[] = [];
         let bridgeShouldFail = true;
-        window.webkit!.messageHandlers.errorFeedback = {
+        window.webkit!.messageHandlers!.errorFeedback = {
             postMessage: (msg: any) => {
                 if (bridgeShouldFail && msg.action !== 'record') {
                     throw new Error('native bridge offline');
@@ -395,7 +395,7 @@ describe('Codex Round 12 Web Renderer Regressions (W12-01..W12-16)', () => {
                 calls.push(msg);
             },
         };
-        window.webkit!.messageHandlers.linkClicked = { postMessage: () => { throw new Error('cannot open'); } };
+        window.webkit!.messageHandlers!.linkClicked = { postMessage: () => { throw new Error('cannot open'); } };
 
         document.querySelector<HTMLAnchorElement>('#markdown-preview a')!.click();
         expect(calls).toHaveLength(1);
@@ -438,7 +438,7 @@ describe('Codex Round 12 Web Renderer Regressions (W12-01..W12-16)', () => {
 
     test('W12-09: broken literal data-URI images and SVG data children expose source-oriented primary recovery without folder access', async () => {
         const feedbackPost = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: feedbackPost };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: feedbackPost };
 
         // 1. App context: literal data URI image + inlined local file with provenance
         await window.renderMarkdown(
@@ -537,7 +537,7 @@ describe('Codex Round 12 Web Renderer Regressions (W12-01..W12-16)', () => {
         expect(partitioned.limitKinds['expr-1']).toBe('expression');
 
         const feedbackPost = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: feedbackPost };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: feedbackPost };
 
         for (const lang of ALL_LOCALES) {
             await window.renderMarkdown(`$${bigPayload}$`, {

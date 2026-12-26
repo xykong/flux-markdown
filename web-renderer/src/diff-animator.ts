@@ -71,6 +71,32 @@ export function getDiffStyledElementCountForTesting(): number {
   return diffStyledElements.size;
 }
 
+/**
+ * W32-07: Temporarily restore the pre-diff inline background on tracked `.diff-static-tint`
+ * elements during printing so large (>40 block) preview diffs never print with green edit tint,
+ * while preserving author-authored inline backgrounds and restoring live tint on afterprint.
+ */
+export function suspendStaticDiffTintForPrint(container: HTMLElement): () => void {
+  const suspended: Array<{ el: DiffStyledElement; liveBg: string }> = [];
+  for (const el of Array.from(diffStyledElements)) {
+    if (!el.isConnected || !container.contains(el)) continue;
+    if (!el.classList.contains('diff-static-tint')) continue;
+    const saved = diffStyledOriginals.get(el);
+    if (!saved) continue;
+    const liveBg = el.style.backgroundColor;
+    if (!liveBg || liveBg === saved.prevBackground) continue;
+    el.style.backgroundColor = saved.prevBackground;
+    if (!el.style.cssText.trim()) el.removeAttribute('style');
+    suspended.push({ el, liveBg });
+  }
+  return () => {
+    for (const { el, liveBg } of suspended) {
+      if (!el.isConnected || !diffStyledElements.has(el) || !el.classList.contains('diff-static-tint')) continue;
+      el.style.backgroundColor = liveBg;
+    }
+  };
+}
+
 export function pruneDisconnectedDiffMarks(container?: HTMLElement): void {
   for (const el of Array.from(diffStyledElements)) {
     if (!el.isConnected || (container && !container.contains(el))) {

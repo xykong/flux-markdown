@@ -108,7 +108,7 @@ describe('Codex Round 4 Web Renderer Regressions (W01-W30)', () => {
 
     test('W01: headings matching shell IDs get prefixed safe IDs, shell CSS is scoped, and reading-state saves keep working', async () => {
         const journey = jest.fn();
-        window.webkit!.messageHandlers.readingJourney = { postMessage: journey };
+        window.webkit!.messageHandlers!.readingJourney = { postMessage: journey };
 
         for (const showLineNumbers of [false, true]) {
             journey.mockClear();
@@ -662,7 +662,7 @@ describe('Codex Round 4 Web Renderer Regressions (W01-W30)', () => {
 
     test('W22: outer SVG reconciles Choose Image Folder button dynamically across multiple nested image failures without re-recording', async () => {
         const feedback = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: feedback };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: feedback };
         await window.renderMarkdown(
             '<svg id="multi"><image id="remote" href="https://example.invalid/a.png"/><image id="local" href="pic.png"/></svg>',
             { context: 'app', baseUrl: '/docs', canChooseImageFolder: true, documentGeneration: 'gen-w22' }
@@ -757,7 +757,7 @@ describe('Codex Round 4 Web Renderer Regressions (W01-W30)', () => {
 
     test('W27: late cancellation of an older diagram copy does not overwrite newer Copied HUD status', () => {
         const diagramBridge = jest.fn();
-        window.webkit!.messageHandlers.diagramAction = { postMessage: diagramBridge };
+        window.webkit!.messageHandlers!.diagramAction = { postMessage: diagramBridge };
         setFeedbackGeneration('gen-w27');
 
         const makeHost = () => {

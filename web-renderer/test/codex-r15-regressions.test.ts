@@ -330,7 +330,7 @@ describe('Codex Round 15 Web Renderer Regressions (W15-01..W15-24)', () => {
         const pendingReceipts: Array<{ id: string; generation: string; text: string }> = [];
         const blockCopyPosts: Array<{ id: string; generation: string; text: string }> = [];
         let autoAck = true;
-        window.webkit!.messageHandlers.blockCopy = {
+        window.webkit!.messageHandlers!.blockCopy = {
             postMessage: req => {
                 blockCopyPosts.push(req);
                 if (autoAck) {
@@ -572,7 +572,7 @@ describe('Codex Round 15 Web Renderer Regressions (W15-01..W15-24)', () => {
 
     test('W15-14: Distinct diagram action failures allocate distinct incident IDs with matching ranges and honor sourceLineStartUnknown', async () => {
         const events: Array<{ action: string; id: string; kind: string; lineStart?: number; lineEnd?: number }> = [];
-        window.webkit!.messageHandlers.errorFeedback = {
+        window.webkit!.messageHandlers!.errorFeedback = {
             postMessage: ev => events.push(ev),
         };
         await window.renderMarkdown('Intro\n\n```mermaid\ngraph LR\n  A --> B\n```\n\n```mermaid\ngraph LR\n  C --> D\n```', {
@@ -713,7 +713,7 @@ describe('Codex Round 15 Web Renderer Regressions (W15-01..W15-24)', () => {
     test('W15-18: First-open initialZoom does not scroll a fresh long document away from the top', async () => {
         const scrollBySpy = jest.spyOn(window, 'scrollBy');
         const journeySaves: Array<{ action?: string; state?: { index: number; zoom: number } }> = [];
-        window.webkit!.messageHandlers.readingJourney = {
+        window.webkit!.messageHandlers!.readingJourney = {
             postMessage: m => journeySaves.push(m as { action?: string; state?: { index: number; zoom: number } }),
         };
         const origRect = Element.prototype.getBoundingClientRect;

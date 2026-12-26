@@ -502,7 +502,7 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
 
     test('W25 & R20: clicking a math copy button inside a link does not trigger linkClicked navigation', async () => {
         const linkClicked = jest.fn();
-        window.webkit!.messageHandlers.linkClicked = { postMessage: linkClicked };
+        window.webkit!.messageHandlers!.linkClicked = { postMessage: linkClicked };
         await window.renderMarkdown('[Cost $x$](https://example.invalid)', {
             context: 'app',
             showCopyButtons: true,
@@ -551,7 +551,7 @@ describe('Codex Round 2 Web Renderer Regressions (W01-W38)', () => {
 
     test('W35 & S2-33: authored .math-error does not emit feedback incident, while owned errors accept Follow lines > 1,000,000', async () => {
         const errorFeedback = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: errorFeedback };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: errorFeedback };
         await window.renderMarkdown('<div class="math-error">Authored doc example</div>', {
             context: 'app',
             documentGeneration: 'gen-w35',

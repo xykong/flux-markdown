@@ -730,16 +730,24 @@ function buildCleanPreviewCloneDom(
 
     // Preserve safe relative originals before stripping internal preview metadata attributes.
     const relativeOriginals = new WeakMap<Element, string>();
+    const relativeSrcsetOriginals = new WeakMap<Element, Array<{ url: string; descriptor: string }>>();
     clone.querySelectorAll('[data-original-image-source]').forEach(el => {
         const origAttr = el.getAttribute('data-original-image-source');
         const rel = relativeImageSource(origAttr);
         if (rel) relativeOriginals.set(el, rel);
     });
+    clone.querySelectorAll('[data-original-image-srcset]').forEach(el => {
+        const raw = el.getAttribute('data-original-image-srcset');
+        if (!raw) return;
+        const parsed = parseSrcset(raw);
+        if (parsed.length > 0) relativeSrcsetOriginals.set(el, parsed);
+    });
 
     // Strip internal preview metadata and any raw diagram source attributes so machine paths
     // or unpublished Vega data / Mermaid comments never leak into exported HTML.
-    clone.querySelectorAll('[data-original-image-source], [data-choose-image-folder], [data-vega-source], [data-mermaid-source], [data-typst-source], [data-typst-lang], [data-flux-collapsed], [data-footnote-label], [data-footnote-inline]').forEach(el => {
+    clone.querySelectorAll('[data-original-image-source], [data-original-image-srcset], [data-choose-image-folder], [data-vega-source], [data-mermaid-source], [data-typst-source], [data-typst-lang], [data-flux-collapsed], [data-footnote-label], [data-footnote-inline]').forEach(el => {
         el.removeAttribute('data-original-image-source');
+        el.removeAttribute('data-original-image-srcset');
         el.removeAttribute('data-choose-image-folder');
         el.removeAttribute('data-vega-source');
         el.removeAttribute('data-mermaid-source');
@@ -972,16 +980,49 @@ function buildCleanPreviewCloneDom(
             }
         });
     } else {
-        // Standalone synchronous JS export without native inliner: never leak local-md:// or file:// machine paths.
+        // Standalone synchronous JS export without native inliner: never leak local-md:// or file:// machine paths,
+        // while preserving safe relative candidate originals and their descriptors (W32-10).
+        let strippedSoleLocalSrcsetImg = false;
         clone.querySelectorAll<HTMLSourceElement | HTMLImageElement>('source[srcset], img[srcset]').forEach(el => {
             const rawSrcset = el.getAttribute('srcset');
             if (!rawSrcset) return;
-            const kept = parseSrcset(rawSrcset)
-                .filter(({ url }) => !isLocalExportURL(url))
-                .map(({ url, descriptor }) => (descriptor ? `${url} ${descriptor}` : url));
-            if (kept.length > 0) el.setAttribute('srcset', kept.join(', '));
-            else el.removeAttribute('srcset');
+            const origCandidates = relativeSrcsetOriginals.get(el);
+            const currentCandidates = parseSrcset(rawSrcset);
+            const kept: string[] = [];
+            let droppedLocalWithoutSafeRelative = false;
+            currentCandidates.forEach(({ url, descriptor }, idx) => {
+                if (!isLocalExportURL(url)) {
+                    kept.push(descriptor ? `${url} ${descriptor}` : url);
+                    return;
+                }
+                const orig = origCandidates && origCandidates.length === currentCandidates.length
+                    ? origCandidates[idx]
+                    : undefined;
+                const safeRel = orig ? relativeImageSource(orig.url) : undefined;
+                if (safeRel) {
+                    const effectiveDesc = orig?.descriptor || descriptor;
+                    kept.push(effectiveDesc ? `${safeRel} ${effectiveDesc}` : safeRel);
+                } else {
+                    droppedLocalWithoutSafeRelative = true;
+                }
+            });
+            if (kept.length > 0) {
+                el.setAttribute('srcset', kept.join(', '));
+            } else {
+                el.removeAttribute('srcset');
+                if (
+                    droppedLocalWithoutSafeRelative
+                    && el.tagName === 'IMG'
+                    && !(el.getAttribute('src') || '').trim()
+                    && !el.closest('picture')
+                ) {
+                    strippedSoleLocalSrcsetImg = true;
+                }
+            }
         });
+        if (strippedSoleLocalSrcsetImg) {
+            throw new Error('Cannot export local responsive image with synchronous exportHTML(); use exportHTMLPackage() instead.');
+        }
         clone.querySelectorAll<HTMLImageElement>('img').forEach(img => {
             const attr = img.getAttribute('src');
             if (!attr || attr.startsWith('data:')) return;

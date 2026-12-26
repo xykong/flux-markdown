@@ -734,6 +734,65 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             return false;
         };
 
+        // W32-05: Strip matched inline code spans and paired Markdown emphasis spans from prose
+        // between a currency amount and a link so `*` / `_` emphasis delimiters never disable
+        // currency link-destination protection while preserving real math operators like `$5 * x$`.
+        const stripFormattingFromCurrencyPrefix = (raw: string): string => {
+            let out = '';
+            let i = 0;
+            while (i < raw.length) {
+                const ch = raw[i];
+                if (ch === '\\' && i + 1 < raw.length) {
+                    out += raw[i + 1];
+                    i += 2;
+                    continue;
+                }
+                if (ch === '`') {
+                    let ticks = 1;
+                    while (i + ticks < raw.length && raw[i + ticks] === '`') ticks++;
+                    const closeIdx = raw.indexOf('`'.repeat(ticks), i + ticks);
+                    if (closeIdx >= 0) {
+                        out += ' ';
+                        i = closeIdx + ticks;
+                        continue;
+                    }
+                }
+                if (ch === '*' || ch === '_') {
+                    let run = 1;
+                    while (i + run < raw.length && raw[i + run] === ch && run < 3) run++;
+                    const prev = i > 0 ? raw[i - 1] : '';
+                    const next = i + run < raw.length ? raw[i + run] : '';
+                    const isIntrawordUnderscore = ch === '_' && /\w/.test(prev) && /\w/.test(next);
+                    if (next && !/\s/.test(next) && !isIntrawordUnderscore) {
+                        const delim = ch.repeat(run);
+                        let search = i + run;
+                        let matchedClose = -1;
+                        while (search < raw.length) {
+                            const idx = raw.indexOf(delim, search);
+                            if (idx < 0) break;
+                            const beforeClose = raw[idx - 1];
+                            const afterClose = raw[idx + run] || '';
+                            const validEnd = beforeClose && !/\s/.test(beforeClose)
+                                && !(ch === '_' && /\w/.test(beforeClose) && /\w/.test(afterClose));
+                            if (validEnd && idx > i + run) {
+                                matchedClose = idx;
+                                break;
+                            }
+                            search = idx + 1;
+                        }
+                        if (matchedClose >= 0) {
+                            out += stripFormattingFromCurrencyPrefix(raw.slice(i + run, matchedClose));
+                            i = matchedClose + run;
+                            continue;
+                        }
+                    }
+                }
+                out += ch;
+                i++;
+            }
+            return out;
+        };
+
         // W31-04: When a `$` opens a currency-like amount followed by prose (no math operators),
         // do not let a `$` inside a complete Markdown link/image destination or title (e.g.
         // `Cost $5; see [docs](rates/$USD.md).`) close the price and destroy the link.
@@ -754,8 +813,9 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 const isImg = ch === '!' && p + 1 < candidateClose && state.src[p + 1] === '[';
                 if (ch === '[' || isImg) {
                     const labelOpen = isImg ? p + 1 : p;
-                    // Check text before this link for explicit math operators (`+`, `=`, `^`, `_`, `\`, `*`).
-                    const prefixBeforeLink = state.src.slice(scanStart, p);
+                    // Check text before this link (excluding paired emphasis/code spans) for
+                    // explicit math operators (`+`, `=`, `^`, `_`, `\`, `*`) (W32-05).
+                    const prefixBeforeLink = stripFormattingFromCurrencyPrefix(state.src.slice(scanStart, p));
                     if (/[\\^_=+*]/.test(prefixBeforeLink)) return false;
                     let bDepth = 1;
                     let q = labelOpen + 1;
@@ -998,24 +1058,38 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             }
             return active.startsWith(open);
         };
-        const hasPairedDisplayBlockFrom = (openLine: number, requireImmediateBody = false): boolean => {
+        const hasPairedDisplayBlockFrom = (openLine: number, depth = 0): boolean => {
             let sawBody = false;
+            let sawBlank = false;
+            let sawBlankSinceBody = false;
             for (let probe = openLine + 1; probe < end; probe++) {
                 if (state.sCount[probe] < state.blkIndent && state.src.slice(state.bMarks[probe], state.eMarks[probe]).trim()) {
                     return false;
                 }
                 const probeLine = state.src.slice(state.bMarks[probe] + state.tShift[probe], state.eMarks[probe]).trim();
                 if (!probeLine) {
-                    // Permit leading blank lines inside an independently paired `$$\n\nx+1\n$$`
-                    // block after a quote/list while still rejecting blank lines after body prose (W25-09).
-                    if (requireImmediateBody && sawBody) return false;
+                    sawBlank = true;
+                    if (sawBody) sawBlankSinceBody = true;
                     continue;
                 }
+                if (startsIndependentFencedBlock(probe, probeLine, sawBlank)) return false;
                 if (startsNewIndependentOpener(probeLine)) return false;
                 const probeClose = firstUnescapedCloserIndex(probeLine);
                 if (probeClose >= 0) {
                     if (!sawBody && probeLine === close) return false;
-                    return probeClose === probeLine.length - close.length;
+                    if (probeClose !== probeLine.length - close.length) return false;
+                    // W32-06: Allow internal blank lines inside a genuine multiline `$$` pair
+                    // (e.g. `$$\na + b\n\nc + d\n$$`), while ensuring a closing `$$` followed by
+                    // blank-separated prose and an independent later `$$...$$` pair is not mistaken
+                    // for an opener (depth-bounded single lookahead).
+                    if (depth === 0 && open === '$$' && probeLine === '$$' && sawBlank && hasPairedDisplayBlockFrom(probe, 1)) {
+                        return false;
+                    }
+                    return true;
+                }
+                if (sawBlankSinceBody) {
+                    // Preserve multiline display blocks containing internal blank lines.
+                    sawBlankSinceBody = false;
                 }
                 sawBody = true;
             }
@@ -1092,10 +1166,8 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                     if (
                         open === '$$'
                         && candidate === '$$'
-                        && (
-                            ((crossedMarkdownHeading || crossedMarkdownTable) && hasPairedDisplayBlockFrom(last, false))
-                            || (crossedMarkdownQuoteOrList && hasPairedDisplayBlockFrom(last, true))
-                        )
+                        && (crossedMarkdownHeading || crossedMarkdownTable || crossedMarkdownQuoteOrList)
+                        && hasPairedDisplayBlockFrom(last)
                     ) {
                         return false;
                     }

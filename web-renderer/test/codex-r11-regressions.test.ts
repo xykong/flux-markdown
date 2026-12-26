@@ -87,8 +87,8 @@ describe('Round 11 web-renderer regressions (W11-01..W11-21)', () => {
             documentGeneration: 'gen-w11-02',
         });
         const feedbackPost = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: feedbackPost };
-        window.webkit!.messageHandlers.linkClicked = { postMessage: () => { throw new Error('bridge dead'); } };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: feedbackPost };
+        window.webkit!.messageHandlers!.linkClicked = { postMessage: () => { throw new Error('bridge dead'); } };
 
         document.querySelector<HTMLAnchorElement>('#markdown-preview a')!.click();
         expect(feedbackPost).toHaveBeenCalledTimes(1);
@@ -104,7 +104,7 @@ describe('Round 11 web-renderer regressions (W11-01..W11-21)', () => {
         expect(feedbackPost.mock.calls[1][0]).toMatchObject({ action: 'inspect', kind: 'link', id: rec.id, generation: 'gen-w11-02' });
 
         // Throwing feedback bridge displays an actionable fallback with retry + selectable safe summary (no Help menu instruction, W12-08).
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: () => { throw new Error('feedback down'); } };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: () => { throw new Error('feedback down'); } };
         notice.querySelector<HTMLButtonElement>('.link-open-failure-report')!.click();
         const fallback = notice.querySelector('.error-feedback-fallback')!;
         expect(fallback).not.toBeNull();
@@ -118,7 +118,7 @@ describe('Round 11 web-renderer regressions (W11-01..W11-21)', () => {
 
     test('W11-03: app same-document reload retains generation A feedback until DOM commit, while switching files invalidates immediately', async () => {
         const feedbackPost = jest.fn();
-        window.webkit!.messageHandlers.errorFeedback = { postMessage: feedbackPost };
+        window.webkit!.messageHandlers!.errorFeedback = { postMessage: feedbackPost };
 
         // Render doc A with a Mermaid syntax error so generation A has live feedback controls.
         const m = mermaidMock.default ?? mermaidMock;
@@ -366,7 +366,7 @@ describe('Round 11 web-renderer regressions (W11-01..W11-21)', () => {
             .mockResolvedValueOnce({ svg: '<svg id="ql-light-2" viewBox="0 0 100 40"><text>Light2Label</text></svg>' });
 
         const copyPosts: Array<{ id: string; generation: string; text: string }> = [];
-        window.webkit!.messageHandlers.selectionCopy = { postMessage: (msg: { id: string; generation: string; text: string }) => copyPosts.push(msg) };
+        window.webkit!.messageHandlers!.selectionCopy = { postMessage: (msg: { id: string; generation: string; text: string }) => copyPosts.push(msg) };
 
         await window.renderMarkdown('```mermaid\ngraph TD\nA[DiagramLabel]\n```', {
             context: 'quicklook',

@@ -121,7 +121,7 @@ export function updateReadingControlsLayout(): void {
     const rightInset = shared && root.dataset.tocSide !== 'left' && directory && !directory.hidden
         ? directory.getBoundingClientRect().width + 20 + scrollbar : 0;
     root.style.setProperty('--reading-native-reserve', `${Math.round(Math.max(0, nativeBase + (rightInset ? rightInset + 14 : 12) - scrollbar))}px`);
-    const handler = window.webkit?.messageHandlers.readingToolsLayout;
+    const handler = window.webkit?.messageHandlers?.readingToolsLayout;
     const key = `${rightInset}:${window.innerWidth}:${window.devicePixelRatio}`;
     if (handler && sentLayout.get(controls) !== key) {
         try {
@@ -129,7 +129,7 @@ export function updateReadingControlsLayout(): void {
             sentLayout.set(controls, key);
         } catch {
             try {
-                window.webkit?.messageHandlers.logger?.postMessage('JS Warning: readingToolsLayout bridge error');
+                window.webkit?.messageHandlers?.logger?.postMessage('JS Warning: readingToolsLayout bridge error');
             } catch { /* ignore */ }
         }
     }
