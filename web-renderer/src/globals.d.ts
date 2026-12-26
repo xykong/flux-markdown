@@ -143,7 +143,8 @@ interface Window {
     isSearchBlockedByOverlay: () => boolean;
     waitForSearchAvailable: (timeoutMs?: number) => Promise<boolean>;
     hideSearch: () => void;
-    toggleSearch: () => void;
+    toggleSearch: () => boolean;
+    getReadingZoom?: () => number;
     showHelp: () => boolean;
     hideHelp: () => void;
     toggleHelp: () => boolean;

@@ -5383,12 +5383,15 @@ window.showSearch = function (): boolean {
     return true;
 };
 window.hideSearch = function () { if (searchUI) searchUI.hide(); };
-window.toggleSearch = function () {
+window.toggleSearch = function (): boolean {
     if (searchUI?.isSearchVisible()) {
         searchUI.hide();
-        return;
+        return false;
     }
-    window.showSearch();
+    return window.showSearch();
+};
+window.getReadingZoom = function (): number {
+    return getCurrentReadingZoom();
 };
 
 window.showHelp = function (): boolean {

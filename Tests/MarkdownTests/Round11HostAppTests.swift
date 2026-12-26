@@ -1506,7 +1506,7 @@ final class Round11HostAppTests: XCTestCase {
             XCTAssertFalse(msg.isEmpty)
             let output = CLIErrorGuidance.formatInvalidInvocation(message: msg, mode: mode, languagePreference: "zh-Hans")
             XCTAssertTrue(output.contains("https://github.com/xykong/flux-markdown/issues/new"))
-            XCTAssertTrue(output.contains("Stage: repair-validate-arguments"))
+            XCTAssertTrue(output.contains("Stage: self-test-validate-arguments"))
         } else {
             XCTFail("Expected .invalid with mode --quicklook-self-test, got \(p1)")
         }

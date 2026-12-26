@@ -170,7 +170,7 @@ struct ErrorIncident: Codable {
         "launchservices-spotlight-scan", "repair-warning",
         "repair-warn-cache-editor", "repair-warn-cache-spotlight",
         "repair-warn-editor-spotlight", "repair-warn-cache-editor-spotlight",
-        "repair-validate-arguments", "cli-validate-arguments", "repair-failed",
+        "repair-validate-arguments", "self-test-validate-arguments", "diagnostics-validate-arguments", "default-state-validate-arguments", "register-validate-arguments", "cli-validate-arguments", "repair-failed",
         "self-test-setup", "self-test-log-unavailable", "self-test-unconfirmed",
         "handoff-expired",
         "follow-up-load", "follow-up-save", "follow-up-sync",

@@ -682,9 +682,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     /// Dedicated serial persistence worker owning ONLY follow-up history reads and writes so
     /// slow attachment scans or hydrations can never delay history saves or quit (H7-12, H8-20, H22-58).
     private let persistenceQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.Persistence", qos: .utility)
-    /// Dedicated background I/O worker for attachment directory scanning & hydration, isolated from
-    /// follow-up history persistence so blocked attachment I/O never stalls history writes or quit (H22-58).
+    /// Dedicated background I/O worker for attachment directory scanning, isolated from both
+    /// follow-up history persistence and attachment review reads so blocked reviews or scans
+    /// never stall each other or history writes/quit (H22-58, H34-12).
     private let attachmentIOQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.AttachmentIO", qos: .utility)
+    /// Dedicated bounded concurrent queue for attachment review reads & ZIP verification, isolated
+    /// from `attachmentIOQueue` so a stalled review never blocks attachment list refreshes (H34-12).
+    private let attachmentReviewQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.AttachmentReview", qos: .utility, attributes: .concurrent)
     /// Dedicated off-main decoding queue so pure-CPU JSON parsing never head-of-line blocks behind disk `flock` persistence writes.
     private let decodingQueue = DispatchQueue(label: "com.xykong.Markdown.FeedbackFollowUp.Decoding", qos: .utility, attributes: .concurrent)
     private struct AttachmentJobTarget: Hashable {
@@ -703,14 +707,83 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     private var hasPendingCoalescedAttachmentScan = false
     private var attachmentJobsReloadCompletions: [() -> Void] = []
     /// Target-scoped review & delete arbitration so deleting unrelated job B never cancels review
-    /// of job A, repeated Delete clicks coalesce per key, and confirmed deletions stay terminal (H22-53, H22-54, H22-55).
+    /// of job A, repeated Review/Delete clicks coalesce per key, and confirmed deletions stay terminal (H22-53, H22-54, H22-55, H34-12).
+    private final class AttachmentReviewSharedState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var activeTokenByTarget: [AttachmentJobTarget: UInt64] = [:]
+        private var invalidationVersionByTarget: [AttachmentJobTarget: UInt64] = [:]
+        private var activePhysicalReadCount = 0
+
+        var activePhysicalReads: Int {
+            lock.lock(); defer { lock.unlock() }
+            return activePhysicalReadCount
+        }
+
+        func tryAcquirePhysicalSlot(maxConcurrent: Int) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard activePhysicalReadCount < maxConcurrent else { return false }
+            activePhysicalReadCount += 1
+            return true
+        }
+
+        func releasePhysicalSlot() {
+            lock.lock()
+            activePhysicalReadCount = max(0, activePhysicalReadCount - 1)
+            lock.unlock()
+        }
+
+        func setActiveToken(_ token: UInt64?, invalidationVersion: UInt64? = nil, for target: AttachmentJobTarget) {
+            lock.lock()
+            if let token {
+                activeTokenByTarget[target] = token
+            } else {
+                activeTokenByTarget.removeValue(forKey: target)
+            }
+            if let invalidationVersion {
+                invalidationVersionByTarget[target] = invalidationVersion
+            }
+            lock.unlock()
+        }
+
+        func clearActiveTokenIfMatching(_ expectedToken: UInt64, for target: AttachmentJobTarget) {
+            lock.lock()
+            if activeTokenByTarget[target] == expectedToken {
+                activeTokenByTarget.removeValue(forKey: target)
+            }
+            lock.unlock()
+        }
+
+        func setInvalidationVersion(_ version: UInt64, for target: AttachmentJobTarget) {
+            lock.lock()
+            invalidationVersionByTarget[target] = version
+            lock.unlock()
+        }
+
+        func isCurrent(target: AttachmentJobTarget, token: UInt64, invalidationVersion: UInt64) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return activeTokenByTarget[target] == token
+                && (invalidationVersionByTarget[target] ?? 0) == invalidationVersion
+        }
+    }
+
     private var reviewSequence: UInt64 = 0
     private var activeReviewTokenByTarget: [AttachmentJobTarget: UInt64] = [:]
     private var invalidatedReviewVersionByTarget: [AttachmentJobTarget: UInt64] = [:]
+    private var activeReviewWatchdogByTarget: [AttachmentJobTarget: DispatchWorkItem] = [:]
+    private var pendingReviewCompletionsByTarget: [AttachmentJobTarget: [(AttachmentReviewOutcome) -> Void]] = [:]
+    private let reviewSharedState = AttachmentReviewSharedState()
+    private let defaultMaxConcurrentAttachmentReviewReads = 2
+    private let defaultAttachmentReviewTimeout: TimeInterval = 10.0
+    internal var attachmentReviewTimeoutForTesting: TimeInterval?
+    internal var maxConcurrentAttachmentReviewReadsForTesting: Int?
+    internal var activePhysicalReviewReadCountForTesting: Int {
+        reviewSharedState.activePhysicalReads
+    }
     private var deletedAttachmentKeys: [UUID: Set<String>] = [:]
     private var confirmedDeletedTargets: Set<AttachmentJobTarget> = []
     private var deleteSequenceByTarget: [AttachmentJobTarget: UInt64] = [:]
     @Published private(set) var deletingAttachmentKeys: Set<String> = []
+    @Published private(set) var reviewingAttachmentKeys: Set<String> = []
     private var window: NSWindow?
     private var languageCancellable: AnyCancellable?
     private var jobsObserver: NSObjectProtocol?
@@ -794,6 +867,25 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
 
     func isDeletingAttachment(_ job: FeedbackAttachmentJob) -> Bool {
         deletingAttachmentKeys.contains(Self.attachmentDeletingKey(incidentID: job.incident.id, key: job.key))
+    }
+
+    func isReviewingAttachment(_ job: FeedbackAttachmentJob) -> Bool {
+        reviewingAttachmentKeys.contains(Self.attachmentDeletingKey(incidentID: job.incident.id, key: job.key))
+    }
+
+    private func settleActiveReview(
+        for target: AttachmentJobTarget,
+        expectedToken: UInt64,
+        outcome: AttachmentReviewOutcome
+    ) {
+        guard activeReviewTokenByTarget[target] == expectedToken else { return }
+        activeReviewWatchdogByTarget.removeValue(forKey: target)?.cancel()
+        activeReviewTokenByTarget.removeValue(forKey: target)
+        reviewSharedState.clearActiveTokenIfMatching(expectedToken, for: target)
+        let keyString = Self.attachmentDeletingKey(incidentID: target.incidentID, key: target.key)
+        reviewingAttachmentKeys.remove(keyString)
+        let callbacks = pendingReviewCompletionsByTarget.removeValue(forKey: target) ?? []
+        for cb in callbacks { cb(outcome) }
     }
 
     /// Tracks which reply/attempt currently owns the shared `issue-<number>` notification
@@ -1861,11 +1953,26 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         recordSuppressedDirectRegistration(incident)
         pendingRelinkedIssues.removeValue(forKey: incident)
         state.untrack(incident: incident)
+        updateDockBadge()
         pruneObsoleteReplyRecovery(priorUnread: priorUnread)
         if let priorIssueNumber {
             retireIssueNotificationIfNoUnread(issueNumber: priorIssueNumber)
         }
-        reconcileRateLimitBannerTarget()
+        if state.reports.isEmpty {
+            // H34-15: When Stop Tracking removes the last report, retire stale reply-sync failures
+            // and status (whose "Check Now" button cannot recover on an empty history) and cancel
+            // any obsolete in-flight sync so late offline results cannot reappear.
+            syncGeneration &+= 1
+            activeRefreshTask?.cancel()
+            activeRefreshTask = nil
+            syncing = false
+            pendingForcedRefresh = false
+            pendingFollowUpRefreshAfterCurrentSync = false
+            clearFailure(for: .replySync)
+            clearStatus(for: .replySync)
+        } else {
+            reconcileRateLimitBannerTarget()
+        }
         pruneFailedNotificationAttempts()
         bumpIncidentMutationRevision(incident)
         persistRevision &+= 1
@@ -1907,6 +2014,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             completion?(false)
             return
         }
+        // H34-13: Recompute the Dock badge immediately when committing the in-memory unlink so
+        // an unwritable history file never leaves a stale unread count in the Dock.
+        updateDockBadge()
         // H28-09: Invalidate any in-flight or deferred manual link verification for this incident
         // so a late response from an earlier manual link cannot override this explicit unlink!
         invalidatePendingManualLink(for: incident)
@@ -1939,6 +2049,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             let priorIssueNumber = state.reports.first(where: { $0.incident == incident })?.issue?.number
             let priorUnread = state.unread
             guard let resolution = try state.resolveIssueConflict(incident: incident, adoptConflicting: adoptConflicting) else { return }
+            updateDockBadge()
             let afterIssueNumber = state.reports.first(where: { $0.incident == incident })?.issue?.number
             if afterIssueNumber != priorIssueNumber {
                 retireIssueOpenRecovery(for: incident, keepingIssueNumber: afterIssueNumber)
@@ -2513,7 +2624,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.hasUnsavedSessionChanges = true
                         self.persistAsync(onSuccessStatusKey: onSuccessStatusKey)
                     }
-                    NSApp?.dockTile.badgeLabel = self.unreadCount > 0 ? String(self.unreadCount) : nil
+                    self.updateDockBadge()
                     completion?(true)
                     self.onPersistWriteCompletedForTesting?(true)
                 }
@@ -2932,20 +3043,84 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             completion?(.superseded)
             return
         }
+        // H34-12: Coalesce duplicate Review clicks on the same `(incidentID, expectedKey)` while
+        // an attempt is already in flight instead of queuing redundant file reads.
+        if activeReviewTokenByTarget[target] != nil {
+            if let completion {
+                pendingReviewCompletionsByTarget[target, default: []].append(completion)
+            }
+            return
+        }
+        let maxPhysicalReads = max(1, maxConcurrentAttachmentReviewReadsForTesting ?? defaultMaxConcurrentAttachmentReviewReads)
+        guard reviewSharedState.tryAcquirePhysicalSlot(maxConcurrent: maxPhysicalReads) else {
+            let busyError = NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))
+            let key = "Could not read this attachment for review. Retry or refresh the attachment list."
+            setStatusKey(key, for: .attachmentReview(incidentID, expectedKey))
+            recordFailure(
+                key: .attachmentReview(incidentID, expectedKey),
+                stage: "attachment-review",
+                error: busyError,
+                messageKey: key,
+                recoveryTitle: "Retry Review"
+            )
+            completion?(.readFailed)
+            return
+        }
         reviewSequence &+= 1
         let capturedReviewSeq = reviewSequence
-        activeReviewTokenByTarget[target] = capturedReviewSeq
         let capturedTargetInvalidation = invalidatedReviewVersionByTarget[target] ?? 0
+        activeReviewTokenByTarget[target] = capturedReviewSeq
+        reviewingAttachmentKeys.insert(deletingKey)
+        if let completion {
+            pendingReviewCompletionsByTarget[target, default: []].append(completion)
+        }
+        let sharedState = reviewSharedState
+        sharedState.setActiveToken(capturedReviewSeq, invalidationVersion: capturedTargetInvalidation, for: target)
+
+        let timeoutSeconds = max(0.05, attachmentReviewTimeoutForTesting ?? defaultAttachmentReviewTimeout)
+        let watchdog = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.activeReviewTokenByTarget[target] == capturedReviewSeq,
+                      (self.invalidatedReviewVersionByTarget[target] ?? 0) == capturedTargetInvalidation else {
+                    return
+                }
+                let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                let key = "Could not read this attachment for review. Retry or refresh the attachment list."
+                self.setStatusKey(key, for: .attachmentReview(incidentID, expectedKey))
+                self.recordFailure(
+                    key: .attachmentReview(incidentID, expectedKey),
+                    stage: "attachment-review",
+                    error: timeoutErr,
+                    messageKey: key,
+                    recoveryTitle: "Retry Review"
+                )
+                self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .readFailed)
+            }
+        }
+        activeReviewWatchdogByTarget[target] = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: watchdog)
+
         let hydrator = attachmentDraftHydrator
         let loader = attachmentMetadataLoaderForTesting ?? { try FeedbackAttachmentJob.loadMetadataIfPresent($0) }
-        attachmentIOQueue.async { [weak self] in
+        attachmentReviewQueue.async { [weak self] in
+            defer { sharedState.releasePhysicalSlot() }
+            guard sharedState.isCurrent(target: target, token: capturedReviewSeq, invalidationVersion: capturedTargetInvalidation) else {
+                return
+            }
             let metaResult = Result { try loader(incidentID) }
+            guard sharedState.isCurrent(target: target, token: capturedReviewSeq, invalidationVersion: capturedTargetInvalidation) else {
+                return
+            }
             let hydratedDraft: IncidentDraft?
             var postMetaReadError: Error? = nil
             var changedDuringHydration = false
             if case .success(let liveMeta?) = metaResult, liveMeta.key == expectedKey {
                 // Hydrate the freshly loaded `liveMeta` (not the possibly stale list row `job`) (H10-42).
                 let candidateDraft = hydrator(liveMeta)
+                guard sharedState.isCurrent(target: target, token: capturedReviewSeq, invalidationVersion: capturedTargetInvalidation) else {
+                    return
+                }
                 let postMetaResult = Result { try loader(incidentID) }
                 switch postMetaResult {
                 case .failure(let err):
@@ -2970,13 +3145,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 hydratedDraft = nil
             }
             Task { @MainActor [weak self] in
-                guard let self else {
-                    completion?(.superseded)
-                    return
-                }
+                guard let self else { return }
                 guard self.activeReviewTokenByTarget[target] == capturedReviewSeq,
                       (self.invalidatedReviewVersionByTarget[target] ?? 0) == capturedTargetInvalidation else {
-                    completion?(.superseded)
                     return
                 }
                 if let readError = postMetaReadError {
@@ -2989,7 +3160,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         messageKey: key,
                         recoveryTitle: "Retry Review"
                     )
-                    completion?(.readFailed)
+                    self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .readFailed)
                     return
                 }
                 switch metaResult {
@@ -3003,7 +3174,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         messageKey: key,
                         recoveryTitle: "Retry Review"
                     )
-                    completion?(.readFailed)
+                    self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .readFailed)
                 case .success(let liveMeta):
                     guard !changedDuringHydration,
                           let liveMeta,
@@ -3012,7 +3183,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.clearFailure(for: .attachmentReview(incidentID, expectedKey))
                         self.setStatusKey("Attachment changed since review. Refreshing attachment list.")
                         self.reloadAttachmentJobs()
-                        completion?(.changedOrRemoved)
+                        self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .changedOrRemoved)
                         return
                     }
                     if let listed = self.attachmentJobs.first(where: { $0.incident.id == incidentID }),
@@ -3020,24 +3191,24 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         self.clearFailure(for: .attachmentReview(incidentID, expectedKey))
                         self.setStatusKey("Attachment changed since review. Refreshing attachment list.")
                         self.reloadAttachmentJobs()
-                        completion?(.changedOrRemoved)
+                        self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .changedOrRemoved)
                         return
                     }
                     guard let draft = hydratedDraft else {
-                        completion?(.changedOrRemoved)
+                        self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .changedOrRemoved)
                         return
                     }
                     // H24-24: Recheck active/completed deletion immediately before presentation.
                     guard !self.deletingAttachmentKeys.contains(deletingKey),
                           !self.confirmedDeletedTargets.contains(target) else {
-                        completion?(.superseded)
+                        self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .superseded)
                         return
                     }
                     let reviewOpKey = FollowUpOperationKey.attachmentReview(incidentID, expectedKey)
                     self.clearFailure(for: reviewOpKey)
                     self.clearStatus(for: reviewOpKey)
                     self.showReviewedDraftHandler(draft)
-                    completion?(.opened)
+                    self.settleActiveReview(for: target, expectedToken: capturedReviewSeq, outcome: .opened)
                 }
             }
         }
@@ -3071,9 +3242,15 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         deleteSequenceByTarget[target, default: 0] &+= 1
         let capturedDeleteSeq = deleteSequenceByTarget[target]!
         let opKey = FollowUpOperationKey.attachmentDelete(incidentID, expectedKey)
-        // H22-54: Invalidate ONLY reviews targeting this exact `(incidentID, expectedKey)`, never
-        // an unrelated job A's review!
+        // H22-54, H34-12: Invalidate ONLY reviews targeting this exact `(incidentID, expectedKey)`,
+        // never an unrelated job A's review, syncing the thread-safe invalidation version and
+        // settling any active review for this target as `.superseded` immediately.
         invalidatedReviewVersionByTarget[target, default: 0] &+= 1
+        let updatedInv = invalidatedReviewVersionByTarget[target]!
+        reviewSharedState.setInvalidationVersion(updatedInv, for: target)
+        if let activeToken = activeReviewTokenByTarget[target] {
+            settleActiveReview(for: target, expectedToken: activeToken, outcome: .superseded)
+        }
         let revoker = revokeAttachmentProviderForTesting
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -5829,7 +6006,7 @@ private struct FeedbackFollowUpView: View {
                                 }
                                 Spacer()
                                 Button(ErrorFeedback.text("Review…")) { controller.reviewAttachmentJobWithOutcome(job) }
-                                    .disabled(controller.attachmentRootUnavailable || controller.isDeletingAttachment(job))
+                                    .disabled(controller.attachmentRootUnavailable || controller.isDeletingAttachment(job) || controller.isReviewingAttachment(job))
                                 Button(ErrorFeedback.text("Delete")) { controller.deleteAttachmentJob(job) }
                                     .disabled(controller.attachmentRootUnavailable || controller.isDeletingAttachment(job))
                             }

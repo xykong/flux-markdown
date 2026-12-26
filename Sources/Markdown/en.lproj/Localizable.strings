@@ -904,3 +904,6 @@
 "Could not read the selected document in time. Try again or choose another file." = "Could not read the selected document in time. Try again or choose another file.";
 "Could not read the selected document. Choose another file or continue without an attachment." = "Could not read the selected document. Choose another file or continue without an attachment.";
 "Image analysis did not finish in time. Reload to check images again." = "Image analysis did not finish in time. Reload to check images again.";
+"Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample." = "Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample.";
+"Check the command syntax and retry `FluxMarkdown --quicklook-self-test` with a valid UUID after `--probe-token` or without the option." = "Check the command syntax and retry `FluxMarkdown --quicklook-self-test` with a valid UUID after `--probe-token` or without the option.";
+"Check the command syntax and retry `FluxMarkdown --repair-quicklook`." = "Check the command syntax and retry `FluxMarkdown --repair-quicklook`.";

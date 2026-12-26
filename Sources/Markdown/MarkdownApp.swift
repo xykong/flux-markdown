@@ -204,7 +204,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private static func isRequestedURLArrivalCurrent(_ sequence: UInt64, for requestedPath: String) -> Bool {
+    static func isRequestedURLArrivalCurrent(_ sequence: UInt64, for requestedPath: String) -> Bool {
         openRequestSequenceLock.withLock {
             sequence >= (latestArrivalSequenceByRequestedPath[requestedPath] ?? 0)
         }
@@ -348,13 +348,23 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             onSuperseded?()
                             return
                         }
-                        if alreadyOpen, let window = document?.windowControllers.first?.window {
+                        let targetWindow = document?.windowControllers.first?.window
+                        if alreadyOpen, let window = targetWindow {
                             WindowAccessor.applyPendingSearchPlacement(to: window, for: resolvedURL, canonicalPath: canonicalPath, store: placementStore)
+                        }
+                        var userInfo: [AnyHashable: Any] = [
+                            "canonicalPath": canonicalPath,
+                            "arrivalSequence": arrivalSeq
+                        ]
+                        // H34-05: Route position/Find notifications to the selected destination window
+                        // so a second open window of the same file does not scroll or steal Find focus.
+                        if let targetWindowNumber = targetWindow?.windowNumber {
+                            userInfo["targetWindowNumber"] = targetWindowNumber
                         }
                         NotificationCenter.default.post(
                             name: DocumentPositionStore.notification,
                             object: resolvedURL,
-                            userInfo: ["canonicalPath": canonicalPath, "arrivalSequence": arrivalSeq]
+                            userInfo: userInfo
                         )
                     }
                 }
@@ -507,13 +517,18 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             if Self.terminationNeedsFlushOverrideForTesting != nil { return false }
             return ErrorFeedback.store.hasPendingClear
         }()
-        // Defer quit while a materials window is actively spilling a large draft to disk, has an
-        // unacknowledged failed spill batch pending recovery, OR has an open oversized/dirty
-        // restored materials editor needing durable persistence (H16-16, H17-04, H20-03).
+        // Defer quit while a materials window is actively spilling a draft to disk, has an
+        // unacknowledged failed spill batch pending recovery, has an open/preserved materials
+        // editor with unsaved user edits, OR has unsaved active/archived general report drafts
+        // that must be durably preserved before exit or Restart Now (H16-16, H17-04, H20-03, H34-02).
         let capturedMaterialSpillBatchID: UInt64? = {
             if Self.terminationNeedsFlushOverrideForTesting != nil { return nil }
-            return FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination()
-                ?? FeedbackMaterialWindow.capturePendingSpillSaveBatchID()
+            let openBatch = FeedbackMaterialWindow.beginSpillSavesForOpenWindowsOnTermination()
+            let generalBatch = MainActor.assumeIsolated {
+                GeneralFeedbackDraftStore.shared.persistUnsavedDraftsOnTermination()
+            }
+            let closedBatch = FeedbackMaterialWindow.persistClosedPreservedMaterialsOnTermination()
+            return closedBatch ?? generalBatch ?? openBatch ?? FeedbackMaterialWindow.capturePendingSpillSaveBatchID()
         }()
         let needsMaterialSpillFlush: Bool = {
             if let explicit = Self.terminationNeedsMaterialSpillFlushOverrideForTesting { return explicit }

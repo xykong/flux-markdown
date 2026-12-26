@@ -196,6 +196,8 @@ final class CLIExporter: NSObject {
     private let stateLock = NSLock()
     private var finished = false
     private var deadlineTimer: DispatchSourceTimer?
+    private var exportDeadlineMonotonic: TimeInterval?
+    private var activeFormattingSignalAbort: ((Int32) -> Void)?
     private var activePrintArbiter: PDFPublicationArbiter?
     private var cancelActivePrint: ((@escaping () -> Void) -> Void)?
     private var loadedRenderingPreferences: WebRendererHost.RenderingPreferences?
@@ -381,13 +383,12 @@ final class CLIExporter: NSObject {
         deadlineTimer = nil
         let commitTimer = commitWatchdogTimer
         commitWatchdogTimer = nil
-        let signals = signalSources
-        signalSources = []
         let cancelPrint = cancelActivePrint
         cancelActivePrint = nil
         activePrintArbiter = nil
         let cachedLanguage = loadedRenderingPreferences?.uiLanguage ?? "unknown"
         let cachedTimeoutStrings = precomputedTimeoutStrings
+        let capturedDeadlineMonotonic = exportDeadlineMonotonic
         let graceSeconds = timeoutCleanupGraceSecondsForTesting ?? min(0.5, max(0.05, timeoutSeconds / 4.0))
         let outputGrace = terminalOutputGraceSecondsForTesting ?? min(2.0, max(0.25, timeoutSeconds / 4.0))
         stateLock.unlock()
@@ -399,7 +400,75 @@ final class CLIExporter: NSObject {
 
         timer?.cancel()
         commitTimer?.cancel()
-        for src in signals { src.cancel() }
+
+        // Capture completeness warning upfront so both rich and fast-fallback paths share it.
+        let (completenessWarning, completenessStatus): (String?, CLIErrorGuidance.TSVCompletenessStatus?) = {
+            stateLock.lock()
+            let w = pendingCompletenessWarning
+            let s = pendingCompletenessStatus
+            pendingCompletenessWarning = nil
+            pendingCompletenessStatus = nil
+            stateLock.unlock()
+            return (w, s)
+        }()
+
+        func composeAndEmit(
+            exitCode finalExitCode: Int32,
+            formattedMessage: String?,
+            formattedReport: String?,
+            writeBudget: TimeInterval
+        ) {
+            stateLock.lock()
+            activeFormattingSignalAbort = nil
+            let signalsToCancel = signalSources
+            signalSources = []
+            stateLock.unlock()
+            for src in signalsToCancel { src.cancel() }
+
+            let finalReportText: String?
+            if let completenessWarning {
+                if let formattedReport {
+                    finalReportText = completenessWarning + formattedReport
+                } else {
+                    finalReportText = completenessWarning
+                }
+            } else {
+                finalReportText = formattedReport
+            }
+            // H23-13, H24-36, H25-24: Place a concise completeness marker at the VERY BEGINNING of the
+            // first stdout record selected directly from `TSVCompletenessStatus` (independent of UI
+            // locale) when a limited/unknown TSV PDF succeeds, AND require BOTH stdout and stderr delivery.
+            let finalMessage: String?
+            let requireCompletenessDelivery: Bool
+            if finalExitCode == 0, effectiveToStdout, let completenessWarning {
+                let marker: String
+                switch completenessStatus {
+                case .unknown:
+                    marker = "[COMPLETENESS UNKNOWN] "
+                case .limited, .complete, .none:
+                    marker = "[LIMITED PREVIEW] "
+                }
+                if let formattedMessage {
+                    let prefix = formattedMessage.hasSuffix("\n") ? formattedMessage : (formattedMessage + "\n")
+                    finalMessage = marker + prefix + completenessWarning
+                } else {
+                    finalMessage = marker + completenessWarning
+                }
+                requireCompletenessDelivery = true
+            } else {
+                finalMessage = formattedMessage
+                requireCompletenessDelivery = false
+            }
+            emitTerminalOutputAndExit(
+                exitCode: finalExitCode,
+                message: finalMessage,
+                messageToStdout: effectiveToStdout,
+                report: finalReportText,
+                requireCompletenessDelivery: requireCompletenessDelivery,
+                budgetSeconds: writeBudget
+            )
+        }
+
         if shouldRunCancelCleanup, let cancelPrint {
             // Bound pre-commit cleanup on EVERY failure path (timeout, signal, WebContent crash,
             // navigation error) and wait for the ACTUAL staging-PDF removal completion within the
@@ -419,84 +488,157 @@ final class CLIExporter: NSObject {
             }
             _ = done.wait(timeout: .now() + graceSeconds)
         }
-        if effectiveMessage == nil, let causeKey = effectiveCauseKey {
-            if fromTimeout && causeKey == CLIErrorGuidance.pdfExportTimedOutCauseKey,
-               let precomputedHeadline = cachedTimeoutStrings?.pdfTimeoutHeadline {
-                effectiveMessage = precomputedHeadline + "\n"
-            } else {
-                effectiveMessage = CLIErrorGuidance.formatLocalizedErrorLine(
-                    causeKey: causeKey,
-                    args: effectiveCauseArgs,
+
+        // H34-04: Prebuild a minimal in-memory fallback message & report BEFORE any potentially
+        // blocking localization or `DiagnosticEnvironment.current` persistent-domain read. Keep a
+        // dedicated final-exit watchdog and live SIGINT/SIGTERM abort armed across formatting so a
+        // stalled preferences service can never cause the CLI to outlive its configured deadline.
+        let needsRichFormatting = !fromTimeout
+            && ((effectiveMessage == nil && effectiveCauseKey != nil)
+                || (effectiveExitCode != 0 && effectiveReportKind != nil && effectiveStage != nil))
+
+        if !needsRichFormatting {
+            var fastMsg = effectiveMessage
+            if fastMsg == nil, let causeKey = effectiveCauseKey {
+                if fromTimeout && causeKey == CLIErrorGuidance.pdfExportTimedOutCauseKey,
+                   let precomputedHeadline = cachedTimeoutStrings?.pdfTimeoutHeadline {
+                    fastMsg = precomputedHeadline + "\n"
+                } else {
+                    fastMsg = CLIErrorGuidance.formatLocalizedErrorLine(
+                        causeKey: causeKey,
+                        args: effectiveCauseArgs,
+                        languagePreference: cachedLanguage,
+                        fastInMemory: true
+                    ) + "\n"
+                }
+            }
+            var fastReport: String? = nil
+            if effectiveExitCode != 0, let effectiveReportKind, let effectiveStage {
+                fastReport = CLIErrorGuidance.summary(
+                    kind: effectiveReportKind,
+                    stage: effectiveStage,
+                    error: effectiveError,
+                    reason: effectiveReason,
+                    renderingBlocker: effectiveRenderingBlocker,
                     languagePreference: cachedLanguage,
-                    fastInMemory: fromTimeout
+                    fastInMemory: true,
+                    precomputedTimeoutStrings: (fromTimeout && effectiveStage == .timeout) ? cachedTimeoutStrings : nil
                 ) + "\n"
             }
+            composeAndEmit(exitCode: effectiveExitCode, formattedMessage: fastMsg, formattedReport: fastReport, writeBudget: outputGrace)
+            return
         }
-        var reportText: String? = nil
-        if effectiveExitCode != 0, let effectiveReportKind, let effectiveStage {
-            reportText = CLIErrorGuidance.summary(
+
+        let fallbackMessage: String? = {
+            if let existing = effectiveMessage { return existing }
+            guard let causeKey = effectiveCauseKey else { return nil }
+            return CLIErrorGuidance.formatLocalizedErrorLine(
+                causeKey: causeKey,
+                args: effectiveCauseArgs,
+                languagePreference: cachedLanguage,
+                fastInMemory: true
+            ) + "\n"
+        }()
+        let fallbackReport: String? = {
+            guard effectiveExitCode != 0, let effectiveReportKind, let effectiveStage else { return nil }
+            return CLIErrorGuidance.summary(
                 kind: effectiveReportKind,
                 stage: effectiveStage,
                 error: effectiveError,
                 reason: effectiveReason,
                 renderingBlocker: effectiveRenderingBlocker,
                 languagePreference: cachedLanguage,
-                fastInMemory: fromTimeout,
-                precomputedTimeoutStrings: (fromTimeout && effectiveStage == .timeout) ? cachedTimeoutStrings : nil
+                fastInMemory: true
             ) + "\n"
-        }
-        let (completenessWarning, completenessStatus): (String?, CLIErrorGuidance.TSVCompletenessStatus?) = {
-            stateLock.lock()
-            let w = pendingCompletenessWarning
-            let s = pendingCompletenessStatus
-            pendingCompletenessWarning = nil
-            pendingCompletenessStatus = nil
-            stateLock.unlock()
-            return (w, s)
         }()
-        let finalReportText: String?
-        if let completenessWarning {
-            if let reportText {
-                finalReportText = completenessWarning + reportText
-            } else {
-                finalReportText = completenessWarning
-            }
-        } else {
-            finalReportText = reportText
-        }
-        // H23-13, H24-36, H25-24: Place a concise completeness marker at the VERY BEGINNING of the
-        // first stdout record selected directly from `TSVCompletenessStatus` (independent of UI
-        // locale) when a limited/unknown TSV PDF succeeds, AND require BOTH stdout and stderr delivery.
-        let finalMessage: String?
-        let requireCompletenessDelivery: Bool
-        if effectiveExitCode == 0, effectiveToStdout, let completenessWarning {
-            let marker: String
-            switch completenessStatus {
-            case .unknown:
-                marker = "[COMPLETENESS UNKNOWN] "
-            case .limited, .complete, .none:
-                marker = "[LIMITED PREVIEW] "
-            }
-            if let effectiveMessage {
-                let prefix = effectiveMessage.hasSuffix("\n") ? effectiveMessage : (effectiveMessage + "\n")
-                finalMessage = marker + prefix + completenessWarning
-            } else {
-                finalMessage = marker + completenessWarning
-            }
-            requireCompletenessDelivery = true
-        } else {
-            finalMessage = effectiveMessage
-            requireCompletenessDelivery = false
-        }
-        emitTerminalOutputAndExit(
-            exitCode: effectiveExitCode,
-            message: finalMessage,
-            messageToStdout: effectiveToStdout,
-            report: finalReportText,
-            requireCompletenessDelivery: requireCompletenessDelivery,
-            budgetSeconds: outputGrace
+
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let remainingUntilDeadline = capturedDeadlineMonotonic.map { max(0.05, $0 - nowUptime) } ?? max(0.05, timeoutSeconds)
+        let formattingBudget = max(
+            0.05,
+            formattingGraceSecondsForTesting ?? min(remainingUntilDeadline * 0.65, max(0.05, timeoutSeconds * 0.65))
         )
+        let effectiveWriteBudget = max(0.05, min(outputGrace, remainingUntilDeadline))
+
+        let formatGateLock = NSLock()
+        var formatSettled = false
+        let formatDoneSem = DispatchSemaphore(value: 0)
+        var formatWatchdog: DispatchSourceTimer?
+
+        let settleFormattingOnce: (Int32, String?, String?) -> Void = { chosenExitCode, chosenMessage, chosenReport in
+            formatGateLock.lock()
+            guard !formatSettled else {
+                formatGateLock.unlock()
+                return
+            }
+            formatSettled = true
+            let wd = formatWatchdog
+            formatWatchdog = nil
+            formatGateLock.unlock()
+            wd?.cancel()
+            composeAndEmit(
+                exitCode: chosenExitCode,
+                formattedMessage: chosenMessage,
+                formattedReport: chosenReport,
+                writeBudget: effectiveWriteBudget
+            )
+            formatDoneSem.signal()
+        }
+
+        let watchdog = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
+        watchdog.schedule(deadline: .now() + formattingBudget)
+        watchdog.setEventHandler {
+            settleFormattingOnce(effectiveExitCode, fallbackMessage, fallbackReport)
+        }
+        formatGateLock.lock()
+        formatWatchdog = watchdog
+        formatGateLock.unlock()
+
+        stateLock.lock()
+        activeFormattingSignalAbort = { signalExitCode in
+            settleFormattingOnce(signalExitCode, fallbackMessage, fallbackReport)
+        }
+        stateLock.unlock()
+        watchdog.resume()
+
+        let capturedEffectiveMessage = effectiveMessage
+        let capturedCauseKey = effectiveCauseKey
+        let capturedCauseArgs = effectiveCauseArgs
+        let capturedExitCode = effectiveExitCode
+        let capturedReportKind = effectiveReportKind
+        let capturedStage = effectiveStage
+        let capturedError = effectiveError
+        let capturedReason = effectiveReason
+        let capturedBlocker = effectiveRenderingBlocker
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            var richMessage = capturedEffectiveMessage
+            if richMessage == nil, let causeKey = capturedCauseKey {
+                richMessage = CLIErrorGuidance.formatLocalizedErrorLine(
+                    causeKey: causeKey,
+                    args: capturedCauseArgs,
+                    languagePreference: cachedLanguage,
+                    fastInMemory: false
+                ) + "\n"
+            }
+            var richReport: String? = nil
+            if capturedExitCode != 0, let capturedReportKind, let capturedStage {
+                richReport = CLIErrorGuidance.summary(
+                    kind: capturedReportKind,
+                    stage: capturedStage,
+                    error: capturedError,
+                    reason: capturedReason,
+                    renderingBlocker: capturedBlocker,
+                    languagePreference: cachedLanguage,
+                    fastInMemory: false
+                ) + "\n"
+            }
+            settleFormattingOnce(capturedExitCode, richMessage, richReport)
+        }
+        _ = formatDoneSem.wait(timeout: .now() + formattingBudget + effectiveWriteBudget + 0.5)
     }
+
+    var formattingGraceSecondsForTesting: TimeInterval?
 
     var terminalOutputGraceSecondsForTesting: TimeInterval?
     var terminalOutputWriterForTesting: ((String, Bool) -> Void)?
@@ -750,11 +892,19 @@ final class CLIExporter: NSObject {
             let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
             let exitCode: Int32 = (sig == SIGINT) ? 130 : 143
             source.setEventHandler { [weak self] in
-                self?.finishOnce(
-                    exitCode: exitCode,
-                    message: nil,
-                    fromTimeout: true
-                )
+                guard let self else { return }
+                self.stateLock.lock()
+                let formattingAbort = self.activeFormattingSignalAbort
+                self.stateLock.unlock()
+                if let formattingAbort {
+                    formattingAbort(exitCode)
+                } else {
+                    self.finishOnce(
+                        exitCode: exitCode,
+                        message: nil,
+                        fromTimeout: true
+                    )
+                }
             }
             installed.append(source)
         }
@@ -771,6 +921,7 @@ final class CLIExporter: NSObject {
         }
         let queue = DispatchQueue.global(qos: .userInitiated)
         let timer = DispatchSource.makeTimerSource(queue: queue)
+        exportDeadlineMonotonic = ProcessInfo.processInfo.systemUptime + timeoutSeconds
         timer.schedule(deadline: .now() + timeoutSeconds)
         timer.setEventHandler { [weak self] in
             self?.finishOnce(
@@ -1572,6 +1723,10 @@ enum CLIErrorGuidance {
         return localized(key, languagePreference: languagePreference, fastInMemory: fastInMemory)
     }
 
+    /// Test hook overriding `DiagnosticEnvironment.current(languagePreference:)` on non-fastInMemory
+    /// paths so tests can simulate a stalled preferences domain during CLI error formatting (H34-04).
+    internal static var diagnosticEnvironmentProviderForTesting: ((String?) -> [String: String])?
+
     static func summary(
         kind: FailureKind,
         stage: CLIExportStage,
@@ -1585,7 +1740,7 @@ enum CLIErrorGuidance {
     ) -> String {
         let env = fastInMemory
             ? DiagnosticEnvironment.fastInMemorySnapshot(languagePreference: languagePreference ?? "unknown")
-            : DiagnosticEnvironment.current(languagePreference: languagePreference)
+            : (diagnosticEnvironmentProviderForTesting?(languagePreference) ?? DiagnosticEnvironment.current(languagePreference: languagePreference))
         var incident = ErrorIncident(
             kind: kind,
             source: .cli,
@@ -1656,24 +1811,35 @@ enum CLIErrorGuidance {
                     || mode == "--quicklook-diagnostics"
                     || mode == "--default-md-state"
                     || mode == "--register-only" {
+            // H34-16: Distinguish each rejected Quick Look CLI mode with its own validation stage
+            // and mode-specific retry command so self-test argument errors never mislabel the stage
+            // as repair or suggest running `--repair-quicklook`.
+            let validationStage: String
+            let nextStepKey: String
+            switch mode {
+            case "--quicklook-self-test":
+                validationStage = "self-test-validate-arguments"
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --quicklook-self-test` with a valid UUID after `--probe-token` or without the option."
+            case "--quicklook-diagnostics":
+                validationStage = "diagnostics-validate-arguments"
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --quicklook-diagnostics` with no extra arguments."
+            case "--default-md-state":
+                validationStage = "default-state-validate-arguments"
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --default-md-state` with no extra arguments."
+            case "--register-only":
+                validationStage = "register-validate-arguments"
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --register-only` with no extra arguments."
+            default:
+                validationStage = "repair-validate-arguments"
+                nextStepKey = "Check the command syntax and retry `FluxMarkdown --repair-quicklook`."
+            }
             var incident = ErrorIncident(
                 kind: .quickLook,
                 source: .cli,
                 environment: DiagnosticEnvironment.current(languagePreference: languagePreference),
-                stage: "repair-validate-arguments"
+                stage: validationStage
             )
             incident.reason = .invalidInput
-            let nextStepKey: String
-            switch mode {
-            case "--quicklook-diagnostics":
-                nextStepKey = "Check the command syntax and retry `FluxMarkdown --quicklook-diagnostics` with no extra arguments."
-            case "--default-md-state":
-                nextStepKey = "Check the command syntax and retry `FluxMarkdown --default-md-state` with no extra arguments."
-            case "--register-only":
-                nextStepKey = "Check the command syntax and retry `FluxMarkdown --register-only` with no extra arguments."
-            default:
-                nextStepKey = "Check the command syntax and retry `FluxMarkdown --repair-quicklook` or `FluxMarkdown --quicklook-self-test`."
-            }
             let nextStep = localized(
                 nextStepKey,
                 languagePreference: languagePreference
@@ -1682,7 +1848,7 @@ enum CLIErrorGuidance {
             let reportLabel = localized("Report this problem (review before publishing):", languagePreference: languagePreference)
             let summaryLabel = localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference)
             lines.append("""
-            Stage: repair-validate-arguments
+            Stage: \(validationStage)
             \(nextLabel) \(nextStep)
             \(reportLabel) \(incident.feedbackURL().absoluteString)
             \(summaryLabel)

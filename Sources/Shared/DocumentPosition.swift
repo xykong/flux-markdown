@@ -74,6 +74,7 @@ final class DocumentPositionStore {
         return globalArrivalSequence
     }
     private var requests: [String: (UUID, DocumentPosition)] = [:]
+    private var claimsByPath: [String: (requestID: UUID, claimantID: UUID)] = [:]
     private var standardizedToCanonical: [String: String] = [:]
     private var order: [String] = []
     /// Per-canonical-document arrival high-water marks retained across consumption/discard so a
@@ -168,6 +169,7 @@ final class DocumentPositionStore {
         }
         let id = UUID()
         requests[path] = (id, position)
+        claimsByPath.removeValue(forKey: path)
         if std != path {
             standardizedToCanonical[std] = path
         } else {
@@ -179,6 +181,7 @@ final class DocumentPositionStore {
         while order.count > 100 {
             let evicted = order.removeFirst()
             requests.removeValue(forKey: evicted)
+            claimsByPath.removeValue(forKey: evicted)
             standardizedToCanonical = standardizedToCanonical.filter { $0.value != evicted }
         }
         pruneHighWaterHistoryLocked()
@@ -201,6 +204,7 @@ final class DocumentPositionStore {
         highWaterOrder.removeAll { $0 == canonicalPath }
         highWaterOrder.append(canonicalPath)
         requests.removeValue(forKey: canonicalPath)
+        claimsByPath.removeValue(forKey: canonicalPath)
         order.removeAll { $0 == canonicalPath }
         // Q29-14: Retire ALL alias mappings targeting the invalidated canonical path (and any stale
         // alias for the arriving spelling) so a retargeted symlink can never consume a later request for A.
@@ -228,11 +232,65 @@ final class DocumentPositionStore {
         guard let entry = requests[path] else { return nil }
         return (id: entry.0, position: entry.1)
     }
+    /// Atomically claims a pending request for `claimantID` before evaluating JavaScript so two
+    /// windows viewing the same canonical file never both execute navigation or Find for the same
+    /// request (H34-05). Returns `true` if unclaimed or already claimed by `claimantID`.
+    @discardableResult
+    func claim(
+        for url: URL,
+        id: UUID,
+        claimantID: UUID,
+        canonicalPath: String? = nil,
+        allowBlockingResolve: Bool = true
+    ) -> Bool {
+        guard hasPendingRequests else { return false }
+        guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return false }
+        lock.lock(); defer { lock.unlock() }
+        guard requests[path]?.0 == id else { return false }
+        if let existing = claimsByPath[path], existing.requestID == id {
+            return existing.claimantID == claimantID
+        }
+        claimsByPath[path] = (requestID: id, claimantID: claimantID)
+        return true
+    }
+
+    /// Returns `true` when `id` is actively claimed by a different coordinator/window (H34-05).
+    func isClaimedByOther(
+        for url: URL,
+        id: UUID,
+        claimantID: UUID,
+        canonicalPath: String? = nil,
+        allowBlockingResolve: Bool = true
+    ) -> Bool {
+        guard hasPendingRequests else { return false }
+        guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return false }
+        lock.lock(); defer { lock.unlock() }
+        guard let existing = claimsByPath[path], existing.requestID == id else { return false }
+        return existing.claimantID != claimantID
+    }
+
+    /// Releases a previously held claim if the claimant disappears before completing execution (H34-05).
+    func releaseClaim(
+        for url: URL,
+        id: UUID,
+        claimantID: UUID,
+        canonicalPath: String? = nil,
+        allowBlockingResolve: Bool = true
+    ) {
+        guard hasPendingRequests else { return }
+        guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return }
+        lock.lock(); defer { lock.unlock() }
+        if let existing = claimsByPath[path], existing.requestID == id, existing.claimantID == claimantID {
+            claimsByPath.removeValue(forKey: path)
+        }
+    }
+
     func consume(for url: URL, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) -> DocumentPosition? {
         guard hasPendingRequests else { return nil }
         guard let path = resolveKey(url, canonicalPath: canonicalPath, allowBlockingResolve: allowBlockingResolve) else { return nil }
         lock.lock(); defer { lock.unlock() }
         order.removeAll { $0 == path }
+        claimsByPath.removeValue(forKey: path)
         standardizedToCanonical = standardizedToCanonical.filter { $0.value != path }
         let removed = requests.removeValue(forKey: path)?.1
         pruneHighWaterHistoryLocked()
@@ -244,6 +302,7 @@ final class DocumentPositionStore {
         lock.lock(); defer { lock.unlock() }
         guard requests[path]?.0 == id else { return }
         requests.removeValue(forKey: path)
+        claimsByPath.removeValue(forKey: path)
         order.removeAll { $0 == path }
         standardizedToCanonical = standardizedToCanonical.filter { $0.value != path }
         pruneHighWaterHistoryLocked()

@@ -298,7 +298,7 @@ final class ReadingJourneyBridge {
         case "save":
             if allowSave, let state=body["state"].flatMap(ReadingSnapshot.init(body:)){
                 store.save(state,for:url,canonicalPath:canonicalPath)
-                (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom))
+                (webView as? NativeMagnifyingWebView)?.adoptReadingZoom(CGFloat(state.zoom), fromUserInteraction: true)
             }
         case "jump":if allowNavigation,let before=body["before"].flatMap(ReadingSnapshot.init(body:)),let after=body["after"].flatMap(ReadingSnapshot.init(body:)){store.jump(in:url,from:before,to:after,canonicalPath:canonicalPath)}
         case "navigate":if allowNavigation,let direction=body["direction"] as? Int,[-1,1].contains(direction),let state=body["state"].flatMap(ReadingSnapshot.init(body:)){store.navigate(direction,from:url,state:state,canonicalPath:canonicalPath)}

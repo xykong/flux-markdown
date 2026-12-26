@@ -904,3 +904,6 @@
 "Could not read the selected document in time. Try again or choose another file." = "Impossible de lire le document sélectionné à temps. Réessayez ou choisissez un autre fichier.";
 "Could not read the selected document. Choose another file or continue without an attachment." = "Impossible de lire le document sélectionné. Choisissez un autre fichier ou continuez sans pièce jointe.";
 "Image analysis did not finish in time. Reload to check images again." = "L’analyse des images ne s’est pas terminée à temps. Rechargez pour vérifier les images à nouveau.";
+"Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample." = "La préparation du fichier ZIP a expiré lors de la lecture des ressources sélectionnées. Réessayez, retirez des ressources ou collez un extrait plus court.";
+"Check the command syntax and retry `FluxMarkdown --quicklook-self-test` with a valid UUID after `--probe-token` or without the option." = "Vérifiez la syntaxe de la commande et réessayez `FluxMarkdown --quicklook-self-test` avec un UUID valide après `--probe-token` ou sans cette option.";
+"Check the command syntax and retry `FluxMarkdown --repair-quicklook`." = "Vérifiez la syntaxe de la commande et réessayez `FluxMarkdown --repair-quicklook`.";

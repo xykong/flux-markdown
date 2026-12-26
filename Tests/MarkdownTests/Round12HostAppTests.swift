@@ -1204,6 +1204,10 @@ final class Round12HostAppTests: XCTestCase {
 
     func testH12_29_DiagnosticCLIModesEmitLocalizedGuidanceAcrossAllSixLocales() {
         let locales = ["ar", "de", "en", "es", "fr", "zh-Hans"]
+        let expectedStages: [String: String] = [
+            "--quicklook-diagnostics": "diagnostics-validate-arguments",
+            "--default-md-state": "default-state-validate-arguments"
+        ]
         for modeFlag in ["--quicklook-diagnostics", "--default-md-state"] {
             let parsed = CLIArgumentRouter.parse(["FluxMarkdown", modeFlag, "secret-extra-arg"])
             guard case .invalid(let msg, let mode) = parsed else {
@@ -1211,9 +1215,10 @@ final class Round12HostAppTests: XCTestCase {
                 continue
             }
             XCTAssertEqual(mode, modeFlag)
+            let expectedStage = expectedStages[modeFlag]!
             for loc in locales {
                 let output = CLIErrorGuidance.formatInvalidInvocation(message: msg, mode: mode, languagePreference: loc)
-                XCTAssertTrue(output.contains("Stage: repair-validate-arguments"), "Missing stage for \(modeFlag) in \(loc)")
+                XCTAssertTrue(output.contains("Stage: \(expectedStage)"), "Missing stage for \(modeFlag) in \(loc)")
                 XCTAssertTrue(output.contains("https://github.com/xykong/flux-markdown/issues/new"), "Missing report URL for \(modeFlag) in \(loc)")
                 XCTAssertTrue(output.contains(modeFlag), "Usage guidance should name \(modeFlag) in \(loc)")
                 XCTAssertFalse(output.contains("secret-extra-arg"), "Must not echo raw extra argument in \(loc)")

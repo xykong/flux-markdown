@@ -1694,9 +1694,26 @@ enum QuickLookRegistration {
         var allReconciled = true
         var ledgerMutated = false
 
-        // 1. Interrupted after `lsregister -f` before editor restore completed (H15-02, H15-11, H17-29, H19-17, H21-12, H22-25):
-        //    use strict CFBoolean validation so numeric 0/1 never passes as Bool.
-        if let rawEditorsRestored = json["editorsRestored"], strictBool(rawEditorsRestored) == nil {
+        // 1. Interrupted after `lsregister -f` before editor restore completed (H15-02, H15-11, H17-29, H19-17, H21-12, H22-25, H34-14):
+        //    use strict CFBoolean validation so numeric 0/1 never passes as Bool. Also treat a
+        //    legacy record that carries an editor baseline (`preEditors` or `preEditorRoles`) with
+        //    NO usable `editorsRestored` flag as unresolved rather than discarding it as committed.
+        let hasPresentPreRolesForFlagCheck = json["preEditorRoles"] != nil && !(json["preEditorRoles"] is NSNull)
+        let hasPresentPreEditorsForFlagCheck = json["preEditors"] != nil && !(json["preEditors"] is NSNull)
+        let hasNonEmptyOrMalformedEditorBaseline: Bool = {
+            if hasPresentPreRolesForFlagCheck {
+                guard let dict = json["preEditorRoles"] as? [String: [String: String]] else { return true }
+                if !dict.isEmpty { return true }
+            }
+            if hasPresentPreEditorsForFlagCheck {
+                guard let dict = json["preEditors"] as? [String: String] else { return true }
+                if !dict.isEmpty { return true }
+            }
+            return false
+        }()
+        if let rawEditorsRestored = json["editorsRestored"], !(rawEditorsRestored is NSNull), strictBool(rawEditorsRestored) == nil {
+            allReconciled = false
+        } else if strictBool(json["editorsRestored"]) == nil && hasNonEmptyOrMalformedEditorBaseline {
             allReconciled = false
         } else if strictBool(json["editorsRestored"]) == false {
             var editorsAllOK = true

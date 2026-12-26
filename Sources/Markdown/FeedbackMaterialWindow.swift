@@ -88,11 +88,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         var customDiagnostics: String?
         var notes: String
         var textEditRevision: UInt64
+        /// True when `notes` was automatically copied from the parent general report when displacing
+        /// a document slot (rather than independently preserved via Keep Both conflict resolution) (H34-01).
+        var notesCopiedFromParent: Bool = false
 
         enum CodingKeys: String, CodingKey {
             case id, sampleSlot, documentSlot, previousDocumentSlot, activeModeIndex, includeDiagnostics
             case diagnosticsEditRevision, diagnosticsContentRevision, explicitDiagnosticsChoice, userEditedDiagnostics
-            case customDiagnostics, notes, textEditRevision
+            case customDiagnostics, notes, textEditRevision, notesCopiedFromParent
         }
 
         init(
@@ -108,7 +111,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             userEditedDiagnostics: Bool = false,
             customDiagnostics: String?,
             notes: String,
-            textEditRevision: UInt64
+            textEditRevision: UInt64,
+            notesCopiedFromParent: Bool = false
         ) {
             self.id = id
             self.sampleSlot = sampleSlot
@@ -123,6 +127,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             self.customDiagnostics = customDiagnostics
             self.notes = notes
             self.textEditRevision = textEditRevision
+            self.notesCopiedFromParent = notesCopiedFromParent
         }
 
         init(from decoder: Decoder) throws {
@@ -140,6 +145,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             customDiagnostics = try c.decodeIfPresent(String.self, forKey: .customDiagnostics)
             notes = try c.decode(String.self, forKey: .notes)
             textEditRevision = try c.decode(UInt64.self, forKey: .textEditRevision)
+            notesCopiedFromParent = try c.decodeIfPresent(Bool.self, forKey: .notesCopiedFromParent) ?? false
         }
 
         var approximateByteSize: Int {
@@ -179,7 +185,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
     }
 
-    private struct PreservedMaterialState: Codable {
+    internal struct PreservedMaterialState: Codable {
         var stateVersion: UUID? = nil
         var activeSnapshotID: UUID? = nil
         var sampleSlot: MaterialSlot
@@ -1295,6 +1301,186 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         finishTrackedSpillSave(ctx.cleanupToken, incidentID: incidentID, durableForLatestRevision: false)
     }
 
+    /// Returns true when an open (unclosed) materials window currently owns `id` (H34-02).
+    static func hasOpenRetainedWindow(for id: UUID) -> Bool {
+        retained[id].map { !$0.isClosed } ?? false
+    }
+
+    /// Returns true when a closed in-memory preserved state exists for `id` (H34-02).
+    static func hasClosedPreservedState(for id: UUID) -> Bool {
+        preservedStates[id] != nil
+    }
+
+    /// Builds a coherent `PreservedMaterialState` for an unsaved general report draft on
+    /// termination, merging any closed in-memory reproduction materials for `incidentID` (H34-02).
+    static func mergedStateForGeneralDraftTermination(
+        incidentID: UUID,
+        notes: String,
+        notesEditRevision: UInt64,
+        includeDiagnostics: Bool,
+        diagnosticsEditRevision: UInt64,
+        diagnosticsContentRevision: UInt64,
+        explicitDiagnosticsChoice: Bool,
+        userEditedDiagnostics: Bool,
+        customDiagnostics: String?
+    ) -> PreservedMaterialState {
+        if var existing = preservedStates[incidentID] {
+            if notesEditRevision >= existing.textEditRevision {
+                existing.notes = notes
+                existing.textEditRevision = notesEditRevision
+            }
+            if diagnosticsEditRevision >= existing.diagnosticsEditRevision {
+                existing.includeDiagnostics = includeDiagnostics
+                existing.diagnosticsEditRevision = diagnosticsEditRevision
+                existing.explicitDiagnosticsChoice = existing.explicitDiagnosticsChoice || explicitDiagnosticsChoice
+            }
+            if diagnosticsContentRevision >= existing.diagnosticsContentRevision {
+                existing.userEditedDiagnostics = userEditedDiagnostics
+                existing.customDiagnostics = customDiagnostics
+                existing.diagnosticsContentRevision = diagnosticsContentRevision
+            }
+            existing.stateVersion = UUID()
+            return existing
+        }
+        return PreservedMaterialState(
+            stateVersion: UUID(),
+            activeSnapshotID: UUID(),
+            sampleSlot: MaterialSlot(text: "", originalURL: nil, provenance: "user-edited-fallback-sample", displayName: nil, resources: []),
+            documentSlot: nil,
+            previousDocumentSlot: nil,
+            activeModeIndex: 0,
+            includeDiagnostics: includeDiagnostics,
+            diagnosticsEditRevision: diagnosticsEditRevision,
+            diagnosticsContentRevision: diagnosticsContentRevision,
+            explicitDiagnosticsChoice: explicitDiagnosticsChoice,
+            userEditedDiagnostics: userEditedDiagnostics,
+            customDiagnostics: customDiagnostics,
+            notes: notes,
+            textEditRevision: notesEditRevision
+        )
+    }
+
+    /// Durably writes an unsaved in-memory state (general draft or closed short sample) to the
+    /// private spill directory via the tracked termination spill worker (H34-02).
+    @discardableResult
+    static func persistUnsavedStateOnTermination(for id: UUID, state: PreservedMaterialState) -> Bool {
+        guard !hasOpenRetainedWindow(for: id) else { return false }
+        if activeSpillSaveTokens.values.contains(where: { $0.incidentID == id && !$0.isCleanupOnly }) {
+            return true
+        }
+        let dir = Self.spillDirectory
+        let maxEntry = Self.maxSpillEntryBytes
+        let maxTotal = Self.maxSpillTotalBytes
+        let reader = Self.spillFileReaderForTesting
+        let writer = Self.spillFileWriterForTesting
+        let remover = Self.spillFileRemoverForTesting
+        let enumerator = Self.spillDirectoryEnumeratorForTesting
+        let protectedForID = Self.protectedFilenames(for: id)
+        let requireExclusive = Self.hasUncertainInventory(for: id)
+        let redundancy = Self.captureQuotaRedundancySnapshot(
+            writingIncidentID: id,
+            protectedIncidentFilenames: protectedForID
+        )
+        let pendingCleanupDebt = Self.pendingSiblingCleanupFilenames(for: id)
+        let arbiter = Self.beginSpillCommitArbiter(for: id)
+        let saveToken = Self.beginTrackedSpillSave(for: id)
+        let workerID = Self.enqueueSpillWork { _ in
+            defer { Self.finishSpillCommitArbiter(arbiter) }
+            let outcome = Self.writeSpillStateOnWorker(
+                state,
+                for: id,
+                protectedIncidentFilenames: protectedForID,
+                allowedRetirableFilenames: [],
+                pendingCleanupDebtNames: pendingCleanupDebt,
+                requireExclusiveFreshDestination: requireExclusive,
+                commitArbiter: arbiter,
+                useExclusiveVersionedFilename: true,
+                dir: dir,
+                maxEntryBytes: maxEntry,
+                maxTotalBytes: maxTotal,
+                redundancy: redundancy,
+                reader: reader,
+                writer: writer,
+                remover: remover,
+                enumerator: enumerator
+            )
+            var wrote = false
+            var failedRetirements: [PendingSiblingCleanupItem] = []
+            var unexpectedSiblings: [String] = []
+            if case .succeeded(_, _, _, let failed, let unexpected) = outcome {
+                wrote = true
+                failedRetirements = failed
+                unexpectedSiblings = unexpected
+            }
+            DispatchQueue.main.async {
+                if wrote {
+                    Self.incidentsWithSpillFiles.insert(id)
+                    if !unexpectedSiblings.isEmpty {
+                        var rec = Self.spillProtectionByIncident[id] ?? SpillProtectionRecord()
+                        rec.protectedFilenames.formUnion(unexpectedSiblings)
+                        Self.spillProtectionByIncident[id] = rec
+                    }
+                    Self.recordPendingSiblingCleanupItems(failedRetirements, for: id)
+                    Self.recordSpillSummary(
+                        Self.spillSummary(for: state),
+                        for: id,
+                        mergeWithExisting: !protectedForID.isEmpty || !unexpectedSiblings.isEmpty
+                    )
+                }
+                Self.finishTrackedSpillSave(saveToken, incidentID: id, durableForLatestRevision: wrote)
+            }
+        }
+        Self.attachWorkerID(workerID, to: arbiter)
+        return true
+    }
+
+    /// Persists any remaining closed in-memory `preservedStates` entries containing unsaved user
+    /// content that are not already open or actively being persisted on termination (H34-02).
+    @discardableResult
+    static func persistClosedPreservedMaterialsOnTermination() -> UInt64? {
+        var startedAny = false
+        for (id, state) in preservedStates {
+            guard !hasOpenRetainedWindow(for: id),
+                  !incidentsWithSpillFiles.contains(id) else { continue }
+            let hasContent = !state.sampleSlot.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || (state.documentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)
+                || (state.previousDocumentSlot.map { !$0.text.isEmpty || !$0.resources.isEmpty } ?? false)
+                || !state.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || state.userEditedDiagnostics
+                || !state.allAlternates.isEmpty
+            guard hasContent else { continue }
+            if persistUnsavedStateOnTermination(for: id, state: state) {
+                startedAny = true
+            }
+        }
+        return startedAny ? capturePendingSpillSaveBatchID() : nil
+    }
+
+    /// Loads the newest readable spilled `PreservedMaterialState` for `incidentID` off-main so
+    /// restoring a recovered general draft recovers notes/diagnostics even before a materials window opens (H34-02).
+    static func readRecoveredDraftStateAsync(
+        for incidentID: UUID,
+        completion: @escaping (PreservedMaterialState?) -> Void
+    ) {
+        let dir = Self.spillDirectory
+        let maxTotal = Self.maxSpillTotalBytes
+        let reader = Self.spillFileReaderForTesting
+        let enumerator = Self.spillDirectoryEnumeratorForTesting
+        DispatchQueue.global(qos: .userInitiated).async {
+            let urls = (try? Self.listIncidentSpillURLsOnWorker(for: incidentID, in: dir, enumerator: enumerator)) ?? []
+            var recovered: PreservedMaterialState? = nil
+            for url in urls {
+                if case .restored(let state, _, _) = Self.loadSpillStateOnWorker(at: url, maxTotalBytes: maxTotal, reader: reader) {
+                    recovered = state
+                    break
+                }
+            }
+            DispatchQueue.main.async {
+                completion(recovered)
+            }
+        }
+    }
+
     /// Starts tracked asynchronous spill saves for any open materials windows whose in-memory
     /// content exceeds the RAM preservation budget or has dirty edits newer than its adopted
     /// backing spill file on disk — AND registers bounded termination wait tokens for any open
@@ -1706,15 +1892,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 let nameSuffix = slot.displayName.map { " (\($0))" } ?? ""
                 sections.append("### \(heading)\(nameSuffix)\n\n\(slot.text)")
             }
-            func appendUniqueNotes(_ heading: String, _ rawNotes: String, noteEditRevision: UInt64, isAlternateSnapshot: Bool) {
-                // H33-07: Suppress superseded older copies of the parent note from the primary saved
-                // material state (including after a deliberate clear or redaction in the parent) so
-                // archived export never reinserts removed private notes from a closed material editor.
-                // Retained alternate versions explicitly preserved via Keep Both (isAlternateSnapshot)
-                // remain included when parent notes are present (H20-04), and are suppressed only if
-                // parent notes were cleared.
+            func appendUniqueNotes(
+                _ heading: String,
+                _ rawNotes: String,
+                noteEditRevision: UInt64,
+                isAlternateSnapshot: Bool,
+                isAutoCopiedParentNotes: Bool
+            ) {
+                // H33-07 & H34-01: Suppress superseded older copies of the parent note from the
+                // primary saved material state AND from automatically archived displaced-document
+                // alternates (`isAutoCopiedParentNotes == true`) so partial redaction or clearing
+                // of parent notes never reinserts removed text on export. Only independently
+                // retained Keep Both conflict alternates (`isAlternateSnapshot && !isAutoCopiedParentNotes`)
+                // remain included when parent notes still have content (H20-04).
                 if let parentNotesEditRevision, noteEditRevision < parentNotesEditRevision {
-                    if !isAlternateSnapshot || !parentNotesHasContent {
+                    if !isAlternateSnapshot || isAutoCopiedParentNotes || !parentNotesHasContent {
                         return
                     }
                 }
@@ -1727,7 +1919,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 appendSlot("\(prefix)Failed fragment", st.sampleSlot)
                 appendSlot("\(prefix)Complete document", st.documentSlot)
                 appendSlot("\(prefix)Previous document", st.previousDocumentSlot)
-                appendUniqueNotes("\(prefix)Notes", st.notes, noteEditRevision: st.textEditRevision, isAlternateSnapshot: false)
+                appendUniqueNotes("\(prefix)Notes", st.notes, noteEditRevision: st.textEditRevision, isAlternateSnapshot: false, isAutoCopiedParentNotes: true)
                 checkAlternateDiagnostics(
                     includeDiag: st.includeDiagnostics,
                     userEditedDiag: st.userEditedDiagnostics,
@@ -1739,7 +1931,13 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     appendSlot("\(altPrefix)Failed fragment", alt.sampleSlot)
                     appendSlot("\(altPrefix)Complete document", alt.documentSlot)
                     appendSlot("\(altPrefix)Previous document", alt.previousDocumentSlot)
-                    appendUniqueNotes("\(altPrefix)Notes", alt.notes, noteEditRevision: alt.textEditRevision, isAlternateSnapshot: true)
+                    appendUniqueNotes(
+                        "\(altPrefix)Notes",
+                        alt.notes,
+                        noteEditRevision: alt.textEditRevision,
+                        isAlternateSnapshot: true,
+                        isAutoCopiedParentNotes: alt.notesCopiedFromParent
+                    )
                     checkAlternateDiagnostics(
                         includeDiag: alt.includeDiagnostics,
                         userEditedDiag: alt.userEditedDiagnostics,
@@ -3982,6 +4180,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private var documentSlot: MaterialSlot?
     private var previousDocumentSlot: MaterialSlot?
     private var retainedAlternates: [RetainedConflictSnapshot] = []
+    /// Tracks whether the active snapshot's notes were automatically synced from the parent report (H34-01).
+    private var activeNotesCopiedFromParent: Bool = true
+    /// Bounded physical worker cap & deadline watchdog for `saveZIP()` resource reads (H34-10).
+    private static let zipPrepareCapLock = NSLock()
+    private static var activePhysicalZIPPrepareCount = 0
+    private static let defaultMaxConcurrentZIPPrepares = 2
+    internal static var maxConcurrentZIPPreparesForTesting: Int?
+    internal static var activePhysicalZIPPrepareCountForTesting: Int {
+        zipPrepareCapLock.lock(); defer { zipPrepareCapLock.unlock() }
+        return activePhysicalZIPPrepareCount
+    }
+    private var activePrepareZIPWatchdog: DispatchWorkItem?
+    internal var prepareZIPTimeoutForTesting: TimeInterval?
+    internal var zipPreparerForTesting: ((String, String, String, UUID, URL?, [URL], String, FeedbackDocumentFormat, FeedbackPreviewWindowScope, Int, Bool, @escaping () -> Bool) throws -> FeedbackReproduction.Package)?
+    internal func triggerSaveZIPForTesting() { saveZIP() }
     private var alternateSnapshot: RetainedConflictSnapshot? { retainedAlternates.first }
     private var activeModeIndex = 0
     private var hasUserEditedLocalMaterials = false
@@ -5661,6 +5874,10 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         guard !retainedAlternates.isEmpty else { return }
         cancelPendingCloseLeavingWindowOpen()
         commitCurrentEditorText()
+        // H34-11: Reuse the mode-change cancellation logic BEFORE swapping slots so an in-flight
+        // document read or resource validation (and its watchdog) from the previous draft cannot
+        // keep Save/Open disabled or fire its timeout/error onto the replacement draft.
+        cancelActiveDocumentAndResourceOperations()
         let current = RetainedConflictSnapshot(
             id: activeSnapshotID,
             sampleSlot: sampleSlot,
@@ -5674,7 +5891,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             userEditedDiagnostics: draft.userEditedDiagnostics,
             customDiagnostics: draft.customDiagnostics,
             notes: draft.notes,
-            textEditRevision: draft.textEditRevision
+            textEditRevision: draft.textEditRevision,
+            notesCopiedFromParent: activeNotesCopiedFromParent
         )
         // Rotate through ALL retained conflict snapshots in order and restore ALL revision,
         // user-edit, and consent metadata fields atomically using `restoreNotes` so later sync
@@ -5682,6 +5900,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let next = retainedAlternates.removeFirst()
         retainedAlternates.append(current)
         activeSnapshotID = next.id
+        activeNotesCopiedFromParent = next.notesCopiedFromParent
         sampleSlot = next.sampleSlot
         documentSlot = next.documentSlot
         previousDocumentSlot = next.previousDocumentSlot
@@ -6861,6 +7080,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     private func invalidatePendingZIP(clearStatusMessage: Bool = true, cancelConfirmedWrite: Bool = true) {
         let hadActiveOrPreparedZIP = (prepareZIPArbiter != nil) || (zipCommitArbiter != nil) || (packageURL != nil)
         zipOperationRevision &+= 1
+        activePrepareZIPWatchdog?.cancel()
+        activePrepareZIPWatchdog = nil
         if let prep = prepareZIPArbiter {
             prep.tryCancelBeforeCommit()
             prepareZIPArbiter = nil
@@ -7017,6 +7238,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             if !Self.utf8Equal(draft.notes, incoming.notes) || draft.textEditRevision != incoming.textEditRevision {
                 draft.notes = incoming.notes
                 draft.textEditRevision = max(draft.textEditRevision, incoming.textEditRevision)
+                activeNotesCopiedFromParent = true
                 provisionalNotesRevision = nil
                 stateChanged = true
             }
@@ -7107,21 +7329,27 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         changeMaterialMode()
     }
 
-    @objc private func changeMaterialMode() {
-        cancelPendingCloseLeavingWindowOpen()
-        commitCurrentEditorText()
-        resourceSelectionRevision &+= 1
-        // Switching active mode detaches any obsolete slow-volume resource validation (H10-47).
+    /// Cancels any active document-choose or resource-validation operation and its watchdog,
+    /// clearing busy flags so mode changes, previous-document restores, and saved-draft switches
+    /// never carry stale waits or timeouts onto the newly selected draft (H10-47, H34-11).
+    private func cancelActiveDocumentAndResourceOperations() {
         validatingResourceSelectionRevision = nil
         activeResourceValidationWatchdog?.cancel()
         activeResourceValidationWatchdog = nil
-        if isChoosingDocument {
+        if isChoosingDocument || activeDocumentChooseWatchdog != nil {
             isChoosingDocument = false
             activeDocumentChooseToken &+= 1
             activeDocumentChooseWatchdog?.cancel()
             activeDocumentChooseWatchdog = nil
             clearBusyDocumentStatus()
         }
+    }
+
+    @objc private func changeMaterialMode() {
+        cancelPendingCloseLeavingWindowOpen()
+        commitCurrentEditorText()
+        resourceSelectionRevision &+= 1
+        cancelActiveDocumentAndResourceOperations()
         invalidatePendingZIP()
         if mode.indexOfSelectedItem == 1 {
             if let doc = documentSlot {
@@ -7155,14 +7383,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         // Commit any unsaved edits in the currently active sample/editor before restoring the prior document (H5-07).
         commitCurrentEditorText()
         resourceSelectionRevision &+= 1
-        validatingResourceSelectionRevision = nil
-        activeResourceValidationWatchdog?.cancel()
-        activeResourceValidationWatchdog = nil
-        isChoosingDocument = false
-        activeDocumentChooseToken &+= 1
-        activeDocumentChooseWatchdog?.cancel()
-        activeDocumentChooseWatchdog = nil
-        clearBusyDocumentStatus()
+        cancelActiveDocumentAndResourceOperations()
         // Swap instead of discarding `documentSlot` so a newly pasted fallback draft stays recoverable (H10-46).
         let displacedDocument = documentSlot
         documentSlot = previous
@@ -7213,7 +7434,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         userEditedDiagnostics: draft.userEditedDiagnostics,
                         customDiagnostics: draft.customDiagnostics,
                         notes: draft.notes,
-                        textEditRevision: draft.textEditRevision
+                        textEditRevision: draft.textEditRevision,
+                        notesCopiedFromParent: true
                     )
                     if !retainedAlternates.contains(where: { $0.documentSlot.map { $0.matchesExactBytes(of: displacedPrevious) } ?? false }) {
                         retainedAlternates.append(archivedSnapshot)
@@ -7252,7 +7474,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         userEditedDiagnostics: draft.userEditedDiagnostics,
                         customDiagnostics: draft.customDiagnostics,
                         notes: draft.notes,
-                        textEditRevision: draft.textEditRevision
+                        textEditRevision: draft.textEditRevision,
+                        notesCopiedFromParent: true
                     )
                     if !retainedAlternates.contains(where: { $0.documentSlot.map { $0.matchesExactBytes(of: displacedPrevious) } ?? false }) {
                         retainedAlternates.append(archivedSnapshot)
@@ -7919,17 +8142,74 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let diagReport = includeDiag ? draft.report : ""
         let incidentID = draft.incident.id
         let capturedSelectionRev = resourceSelectionRevision
+        let maxPhysicalPrepares = max(1, Self.maxConcurrentZIPPreparesForTesting ?? Self.defaultMaxConcurrentZIPPrepares)
+        let acquiredPhysicalSlot: Bool = {
+            Self.zipPrepareCapLock.lock()
+            defer { Self.zipPrepareCapLock.unlock() }
+            guard Self.activePhysicalZIPPrepareCount < maxPhysicalPrepares else { return false }
+            Self.activePhysicalZIPPrepareCount += 1
+            return true
+        }()
+        guard acquiredPhysicalSlot else {
+            let busyErr = NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))
+            setStatus(.key("Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample.", tone: .error))
+            recordOperationFailure(ErrorFeedback.capture(.fileRead, error: busyErr, reason: .operationFailed, stage: "material-package"))
+            updateActionAvailability()
+            return
+        }
         zipOperationRevision &+= 1
         let capturedOpRev = zipOperationRevision
+        activePrepareZIPWatchdog?.cancel()
+        activePrepareZIPWatchdog = nil
         prepareZIPArbiter?.tryCancelBeforeCommit()
         let arbiter = ZIPCommitArbiter()
         prepareZIPArbiter = arbiter
         updateActionAvailability()
         setStatus(.key("Preparing ZIP…"))
+        // H34-10: Apply a bounded operation deadline BEFORE dispatching resource reads so a
+        // stalled volume never leaves Save disabled indefinitely on "Preparing ZIP…".
+        let prepareTimeout = max(0.05, prepareZIPTimeoutForTesting ?? Self.busyOperationTimeout)
+        let prepareWatchdog = DispatchWorkItem { [weak self] in
+            guard let self,
+                  !self.isClosed,
+                  self.prepareZIPArbiter === arbiter,
+                  self.zipOperationRevision == capturedOpRev else { return }
+            self.activePrepareZIPWatchdog = nil
+            arbiter.tryCancelBeforeCommit()
+            self.prepareZIPArbiter = nil
+            self.setStatus(.key("Preparing the ZIP timed out while reading selected resources. Retry, remove resources, or paste a smaller sample.", tone: .error))
+            let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+            self.recordOperationFailure(ErrorFeedback.capture(.fileRead, error: timeoutErr, reason: .operationFailed, stage: "material-package"))
+            self.updateActionAvailability()
+        }
+        activePrepareZIPWatchdog = prepareWatchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + prepareTimeout, execute: prepareWatchdog)
         let origin = resolvedOriginMetadata(for: slot)
+        let customPreparer = zipPreparerForTesting
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer {
+                Self.zipPrepareCapLock.lock()
+                Self.activePhysicalZIPPrepareCount = max(0, Self.activePhysicalZIPPrepareCount - 1)
+                Self.zipPrepareCapLock.unlock()
+            }
             let prepared = Result {
-                try FeedbackReproduction.prepare(
+                if let customPreparer {
+                    return try customPreparer(
+                        slot.text,
+                        modeName,
+                        diagReport,
+                        incidentID,
+                        slot.originalURL,
+                        slot.resources,
+                        slot.provenance + "-reviewable-editable-copy",
+                        origin.sourceFormat,
+                        origin.windowScope,
+                        origin.startLineOffset,
+                        origin.startLineUnknown,
+                        { arbiter.isCancelled }
+                    )
+                }
+                return try FeedbackReproduction.prepare(
                     source: slot.text,
                     mode: modeName,
                     diagnostics: diagReport,
@@ -7946,7 +8226,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             }
             DispatchQueue.main.async {
                 guard let self else { return }
-                if self.prepareZIPArbiter === arbiter { self.prepareZIPArbiter = nil }
+                if self.prepareZIPArbiter === arbiter {
+                    self.activePrepareZIPWatchdog?.cancel()
+                    self.activePrepareZIPWatchdog = nil
+                    self.prepareZIPArbiter = nil
+                }
                 guard !self.isClosed,
                       !self.isChoosingDocument,
                       self.zipOperationRevision == capturedOpRev,
@@ -8729,6 +9013,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         guard !isClosed, !isSpillSaveInFlight, hasCompletedInitialSpillProbe, !isSpillRestoreInFlight else {
             return false
         }
+        // H34-02: Sync any live parent general-report notes/diagnostics before saving on quit or
+        // Restart Now so fresh short samples (<24 MiB) and parent edits survive relaunch together.
+        _ = syncFromLiveParent()
         commitCurrentEditorText()
         let state = currentPreservedStateSnapshot()
         let id = draft.incident.id
@@ -8755,7 +9042,11 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         let isDirtyRestoredSpill = (adoptedBackingSpillOnDisk != nil)
             || (pendingMissingBackingFilename != nil)
             || (hasDirtyOriginFromProtectedDiskSpill && backingToVerify == nil)
-        guard backingToVerify != nil || isOversized || isDirtyRestoredSpill else {
+        let hasFreshUserEditedContent = hasUserEditedLocalMaterials
+            || !state.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || state.userEditedDiagnostics
+            || !state.allAlternates.isEmpty
+        guard backingToVerify != nil || isOversized || isDirtyRestoredSpill || hasFreshUserEditedContent else {
             return false
         }
 
@@ -9561,6 +9852,8 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         activeDocumentChooseWatchdog = nil
         activeResourceValidationWatchdog?.cancel()
         activeResourceValidationWatchdog = nil
+        activePrepareZIPWatchdog?.cancel()
+        activePrepareZIPWatchdog = nil
         activeSpillSaveWatchdog?.cancel()
         activeSpillSaveWatchdog = nil
         let disposition = pendingCloseDisposition

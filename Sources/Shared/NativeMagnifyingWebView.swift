@@ -27,12 +27,20 @@ class NativeMagnifyingWebView: WKWebView {
     private var pinchSample = 0
     private var lastPinchDelta: CGFloat = 0
     private var syncingPinchResult = false
+    /// Monotonic counter incremented on every user-initiated or host-commanded zoom interaction
+    /// so a slow render completing later never overwrites a newer zoom with its captured snapshot (H34-06).
+    private(set) var userZoomRevision: UInt64 = 0
+
+    func recordUserZoomInteraction() {
+        userZoomRevision &+= 1
+    }
 
     /// The reading column owns zoom; application chrome stays at 100%.
     var readingZoom: CGFloat = 1.0 {
         didSet {
             if syncingPinchResult { return }
             pinchSample += 1
+            userZoomRevision &+= 1
             let value = min(3, max(0.5, readingZoom))
             guard readingZoom.isFinite else { readingZoom = oldValue; return }
             if value != readingZoom { readingZoom = value }
@@ -43,6 +51,7 @@ class NativeMagnifyingWebView: WKWebView {
 
     func stepReadingZoom(_ delta: CGFloat? = nil, completion: ((Bool) -> Void)? = nil) {
         pinchSample += 1
+        userZoomRevision &+= 1
         let sample = pinchSample
         let argument = delta.map { String(Double($0)) } ?? "null"
         evaluateJavaScript("window.stepReadingZoom?.(\(argument))") { [weak self] value, error in
@@ -54,18 +63,30 @@ class NativeMagnifyingWebView: WKWebView {
                 completion?(false)
                 return
             }
-            self.adoptReadingZoom(CGFloat(level.doubleValue))
+            self.adoptReadingZoom(CGFloat(level.doubleValue), fromUserInteraction: true)
             self.resolvedAppearancePreferences.zoomLevel = self.readingZoom
             completion?(true)
         }
     }
 
-    func adoptReadingZoom(_ value: CGFloat) {
+    func adoptReadingZoom(_ value: CGFloat, fromUserInteraction: Bool = false) {
         guard value.isFinite else { return }
         pinchSample += 1
+        if fromUserInteraction {
+            userZoomRevision &+= 1
+        }
         syncingPinchResult=true
         readingZoom=min(3,max(0.5,value))
         syncingPinchResult=false
+    }
+
+    /// Adopts a saved snapshot zoom from a completed render ONLY when no user zoom interaction
+    /// occurred since that render started (H34-06).
+    @discardableResult
+    func adoptRenderSnapshotZoom(_ value: CGFloat, capturedUserZoomRevision: UInt64) -> Bool {
+        guard userZoomRevision == capturedUserZoomRevision, value.isFinite else { return false }
+        adoptReadingZoom(value, fromUserInteraction: false)
+        return true
     }
 
     override init(frame: CGRect, configuration: WKWebViewConfiguration) {
@@ -205,9 +226,11 @@ class NativeMagnifyingWebView: WKWebView {
         let location = convert(event.locationInWindow, from: nil)
         let y = isFlipped ? location.y : bounds.height - location.y
         pinchSample += 1
+        userZoomRevision &+= 1
         let sample = pinchSample
         evaluateJavaScript("window.resetZoomAt?.({x: \(location.x), y: \(y)})") { [weak self] result, _ in
             guard let self, self.pinchSample == sample, let level = result as? NSNumber else { return }
+            self.userZoomRevision &+= 1
             self.syncingPinchResult = true
             self.readingZoom = CGFloat(level.doubleValue)
             self.syncingPinchResult = false
@@ -259,11 +282,13 @@ class NativeMagnifyingWebView: WKWebView {
     private func applyPinch(delta: CGFloat) {
         guard let point = gestureAnchor, delta.isFinite else { return }
         pinchSample += 1
+        userZoomRevision &+= 1
         let sample = pinchSample
         let finished = finishingGesture
         let script = "window.requestPinchZoom?.(\(magnificationBase), \(delta), {x: \(point.x), y: \(point.y), gesture: \(readingGestureID), finished: \(finished)})"
         evaluateJavaScript(script) { [weak self] result, _ in
             guard let self, self.pinchSample == sample, let level = result as? NSNumber else { return }
+            self.userZoomRevision &+= 1
             self.syncingPinchResult = true
             self.readingZoom = min(3, max(0.5, CGFloat(level.doubleValue)))
             self.syncingPinchResult = false

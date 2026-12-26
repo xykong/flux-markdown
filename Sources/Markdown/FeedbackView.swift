@@ -3168,6 +3168,26 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         } else if openMaterialsWindow && !FeedbackPanelStyle.isRunningUnderXCTest {
             FeedbackMaterialWindow.show(matDraft)
         }
+        // H34-02: Hydrate persisted parent notes/diagnostics directly from the private recovery
+        // spill even when the reproduction materials window is not opened (or before it finishes
+        // probing), so restored general drafts always recover their problem description cleanly.
+        if !openMaterialsWindow || FeedbackPanelStyle.isRunningUnderXCTest {
+            FeedbackMaterialWindow.readRecoveredDraftStateAsync(for: incidentID) { [weak self] recoveredState in
+                Task { @MainActor [weak self] in
+                    guard let self, let recoveredState, self.trackingIncident.id == incidentID else { return }
+                    let recoveredDraft = IncidentDraft(self.trackingIncident)
+                    recoveredDraft.restoreNotes(recoveredState.notes)
+                    recoveredDraft.textEditRevision = recoveredState.textEditRevision
+                    recoveredDraft.includeDiagnostics = recoveredState.includeDiagnostics
+                    recoveredDraft.diagnosticsEditRevision = recoveredState.diagnosticsEditRevision
+                    recoveredDraft.diagnosticsContentRevision = recoveredState.diagnosticsContentRevision
+                    recoveredDraft.explicitDiagnosticsChoice = recoveredState.explicitDiagnosticsChoice
+                    recoveredDraft.userEditedDiagnostics = recoveredState.userEditedDiagnostics
+                    recoveredDraft.customDiagnostics = recoveredState.customDiagnostics
+                    self.adoptRecoveredMaterialMetadataIfUnedited(from: recoveredDraft)
+                }
+            }
+        }
         return true
     }
 
@@ -4439,6 +4459,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
         let capturedGen = entry.storageGeneration
         latestFailedSaveRetryReqByID[id, default: 0] &+= 1
         let capturedRetryReq = latestFailedSaveRetryReqByID[id]!
+        beginFailedSaveRetryTracking(for: id)
+        let finishRetry: (Bool) -> Void = { [weak self] ok in
+            self?.endFailedSaveRetryTracking(for: id)
+            completion?(ok)
+        }
         let beforeHook = Self.beforeReportWriteHookForTesting
         let replaceConfirmProvider = replaceConfirmationProviderForTesting
         // Capture destination expectation AT confirmation so independent files created or changed
@@ -4449,7 +4474,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
             DestinationPublicationQueue.shared.enqueueConfirmedWriteWithExpectation(ticket: ticket, to: url) { [weak self] isSuperseded, expectation, selfPubRev, releaseQueue in
                 if isSuperseded() {
                     releaseQueue(.superseded, nil)
-                    Task { @MainActor in completion?(false) }
+                    Task { @MainActor in finishRetry(false) }
                     return
                 }
                 let resolvedExp: DestinationExpectation
@@ -4466,22 +4491,24 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     case .failure(let resolveError):
                         if (resolveError as? CocoaError)?.code == .userCancelled {
                             releaseQueue(.cancelled, nil)
-                            Task { @MainActor in completion?(false) }
+                            Task { @MainActor in finishRetry(false) }
                             return
                         }
                         releaseQueue(.failed, nil)
                         Task { @MainActor [weak self] in
-                            guard let self else { completion?(false); return }
-                            self.mutateFailedReportSave(id) { item in
-                                item.lastRetryErrorKey = "Could not save the report. You can copy it instead."
+                            guard let self else { finishRetry(false); return }
+                            if self.latestFailedSaveRetryReqByID[id] == capturedRetryReq {
+                                self.mutateFailedReportSave(id) { item in
+                                    item.lastRetryErrorKey = "Could not save the report. You can copy it instead."
+                                }
                             }
-                            completion?(false)
+                            finishRetry(false)
                         }
                         return
                     }
                     if isSuperseded() {
                         releaseQueue(.superseded, nil)
-                        Task { @MainActor in completion?(false) }
+                        Task { @MainActor in finishRetry(false) }
                         return
                     }
                 } else {
@@ -4518,7 +4545,11 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 }
                 releaseQueue(ok ? .succeeded : .failed, savedRev)
                 Task { @MainActor [weak self] in
-                    guard let self else { completion?(false); return }
+                    guard let self else { finishRetry(false); return }
+                    // H34-03: Only the latest retry request for `id` may retire the recovery row
+                    // or update its status; an earlier slow write to A must never remove the row
+                    // and silently cancel a newer confirmed Save Elsewhere to B.
+                    let isLatestRetry = (self.latestFailedSaveRetryReqByID[id] == capturedRetryReq)
                     let matchesActiveDraft = (
                         !liveEntry.isArchivedOldestDraft
                             && self.trackingIncident.id == liveEntry.originIncidentID
@@ -4527,42 +4558,44 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             && self.diagnosticsContentRevision == liveEntry.originDiagnosticsContentRevision
                             && self.latestSaveRequestID == liveEntry.originSaveRequestID
                     )
-                    if ok {
-                        if preserveRowAfterSuccess {
-                            let msgKey = "Saved the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later."
-                            self.mutateFailedReportSave(id) { item in
-                                item.lastRetryErrorKey = msgKey
+                    if isLatestRetry {
+                        if ok {
+                            if preserveRowAfterSuccess {
+                                let msgKey = "Saved the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later."
+                                self.mutateFailedReportSave(id) { item in
+                                    item.lastRetryErrorKey = msgKey
+                                }
+                                self.setManagedStatusKey(msgKey)
+                            } else {
+                                self.removeFailedReportSaveAndBackfill(id)
+                                if matchesActiveDraft {
+                                    self.setManagedStatusKey("Report saved.")
+                                }
                             }
-                            self.setManagedStatusKey(msgKey)
                         } else {
-                            self.removeFailedReportSaveAndBackfill(id)
-                            if matchesActiveDraft {
-                                self.setManagedStatusKey("Report saved.")
+                            self.mutateFailedReportSave(id) { item in
+                                item.lastRetryErrorKey = "Could not save the report. You can copy it instead."
                             }
-                        }
-                    } else {
-                        self.mutateFailedReportSave(id) { item in
-                            item.lastRetryErrorKey = "Could not save the report. You can copy it instead."
-                        }
-                        if matchesActiveDraft {
-                            self.setManagedStatusKey("Could not save the report. You can copy it instead.")
+                            if matchesActiveDraft {
+                                self.setManagedStatusKey("Could not save the report. You can copy it instead.")
+                            }
                         }
                     }
-                    completion?(ok)
+                    finishRetry(ok)
                 }
             }
         }
         loadSnapshotPayloadAsync(for: entry) { [weak self] baseSnapshot in
             guard let self else {
                 DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .cancelled)
-                completion?(false)
+                finishRetry(false)
                 return
             }
             guard self.latestFailedSaveRetryReqByID[id] == capturedRetryReq,
                   let liveEntry = self.findFailedReportSave(id),
                   liveEntry.storageGeneration == capturedGen else {
                 DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .cancelled)
-                completion?(false)
+                finishRetry(false)
                 return
             }
             guard let baseSnapshot else {
@@ -4571,7 +4604,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                 self.mutateFailedReportSave(id) { item in
                     item.lastRetryErrorKey = "Could not read the saved report snapshot from local storage."
                 }
-                completion?(false)
+                finishRetry(false)
                 return
             }
             if liveEntry.needsMaterialReassembly && reportOnly {
@@ -4595,7 +4628,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                             item.frozenReportExportReviewed = true
                             item.lastRetryErrorKey = "The original draft is no longer available. Only the frozen report snapshot remains; select the action again to save that frozen snapshot."
                         }
-                        completion?(false)
+                        finishRetry(false)
                         return
                     } else {
                         // H30-02: Save ONLY the stored frozen snapshot bytes directly!
@@ -4616,14 +4649,14 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                     Task { @MainActor [weak self] in
                         guard let self else {
                             DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .cancelled)
-                            completion?(false)
+                            finishRetry(false)
                             return
                         }
                         guard self.latestFailedSaveRetryReqByID[id] == capturedRetryReq,
                               let currentEntry = self.findFailedReportSave(id),
                               currentEntry.storageGeneration == capturedGen else {
                             DestinationPublicationQueue.shared.cancelTicket(ticket, outcome: .cancelled)
-                            completion?(false)
+                            finishRetry(false)
                             return
                         }
                         if let expectedParent = capturedLiveParent {
@@ -4635,7 +4668,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 self.mutateFailedReportSave(id) { item in
                                     item.lastRetryErrorKey = "The draft changed while preparing the current version. Try again to save the latest text."
                                 }
-                                completion?(false)
+                                finishRetry(false)
                                 return
                             }
                         }
@@ -4673,7 +4706,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                     let token = self.beginRecoveryPersistenceToken()
                                     self.persistFailedSaveIndexAsync(recoveryToken: token)
                                 }
-                                completion?(false)
+                                finishRetry(false)
                                 return
                             }
                             if allowChangedMaterials && materialEditedDuringScan {
@@ -4681,7 +4714,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 self.mutateFailedReportSave(id) { item in
                                     item.lastRetryErrorKey = "The draft changed while preparing the current version. Try again to save the latest text."
                                 }
-                                completion?(false)
+                                finishRetry(false)
                                 return
                             }
                             // H30-02: Bind approval to the exact material version seen at the warning.
@@ -4693,7 +4726,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                     item.lastReviewedMaterialVersionDigest = supplement.persistentMaterialVersionDigest
                                     item.lastRetryErrorKey = "The draft changed while preparing the current version. Try again to save the latest text."
                                 }
-                                completion?(false)
+                                finishRetry(false)
                                 return
                             }
                             let effectiveBase = capturedLiveParent?.baseBody ?? baseSnapshot
@@ -4708,7 +4741,7 @@ final class GeneralFeedbackDraftStore: ObservableObject {
                                 let token = self.beginRecoveryPersistenceToken()
                                 self.persistFailedSaveIndexAsync(recoveryToken: token)
                             }
-                            completion?(false)
+                            finishRetry(false)
                         }
                     }
                 }
@@ -4720,6 +4753,71 @@ final class GeneralFeedbackDraftStore: ObservableObject {
 
     var hasUserEditedDiagnostics: Bool {
         userEditedDiagnostics
+    }
+
+    /// Tracks per-row in-flight failed-report retry counts so UI buttons stay disabled while a
+    /// save retry is actively running through publication (H34-03).
+    @Published private(set) var inFlightFailedSaveRetryIDs: Set<UUID> = []
+    private var inFlightFailedSaveRetryCountByID: [UUID: Int] = [:]
+
+    private func beginFailedSaveRetryTracking(for id: UUID) {
+        inFlightFailedSaveRetryCountByID[id, default: 0] += 1
+        inFlightFailedSaveRetryIDs.insert(id)
+    }
+
+    private func endFailedSaveRetryTracking(for id: UUID) {
+        let remaining = max(0, (inFlightFailedSaveRetryCountByID[id] ?? 1) - 1)
+        if remaining == 0 {
+            inFlightFailedSaveRetryCountByID.removeValue(forKey: id)
+            inFlightFailedSaveRetryIDs.remove(id)
+        } else {
+            inFlightFailedSaveRetryCountByID[id] = remaining
+        }
+    }
+
+    /// Durably persists unsaved active and archived general report drafts (merging any closed
+    /// in-memory materials) into the private recovery store before app quit or Restart Now (H34-02).
+    @discardableResult
+    func persistUnsavedDraftsOnTermination() -> UInt64? {
+        var persistedAny = false
+        if hasUnsavedEditableContent,
+           !FeedbackMaterialWindow.hasOpenRetainedWindow(for: trackingIncident.id) {
+            let state = FeedbackMaterialWindow.mergedStateForGeneralDraftTermination(
+                incidentID: trackingIncident.id,
+                notes: notes,
+                notesEditRevision: notesEditRevision,
+                includeDiagnostics: includeDiagnostics,
+                diagnosticsEditRevision: diagnosticsEditRevision,
+                diagnosticsContentRevision: diagnosticsContentRevision,
+                explicitDiagnosticsChoice: explicitDiagnosticsChoice,
+                userEditedDiagnostics: userEditedDiagnostics,
+                customDiagnostics: userEditedDiagnostics ? diagnostics : nil
+            )
+            if FeedbackMaterialWindow.persistUnsavedStateOnTermination(for: trackingIncident.id, state: state) {
+                persistedAny = true
+            }
+        }
+        for archived in previousDrafts {
+            let hasContent = !archived.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || archived.userEditedDiagnostics
+                || FeedbackMaterialWindow.hasClosedPreservedState(for: archived.id)
+            guard hasContent, !FeedbackMaterialWindow.hasOpenRetainedWindow(for: archived.id) else { continue }
+            let state = FeedbackMaterialWindow.mergedStateForGeneralDraftTermination(
+                incidentID: archived.id,
+                notes: archived.notes,
+                notesEditRevision: archived.notesEditRevision,
+                includeDiagnostics: archived.includeDiagnostics,
+                diagnosticsEditRevision: archived.diagnosticsEditRevision,
+                diagnosticsContentRevision: archived.diagnosticsContentRevision,
+                explicitDiagnosticsChoice: archived.explicitDiagnosticsChoice,
+                userEditedDiagnostics: archived.userEditedDiagnostics,
+                customDiagnostics: archived.userEditedDiagnostics ? archived.diagnostics : nil
+            )
+            if FeedbackMaterialWindow.persistUnsavedStateOnTermination(for: archived.id, state: state) {
+                persistedAny = true
+            }
+        }
+        return persistedAny ? FeedbackMaterialWindow.capturePendingSpillSaveBatchID() : nil
     }
 
     var hasUnsavedEditableContent: Bool {
@@ -6474,6 +6572,7 @@ struct FeedbackView: View {
                                         allowChangedMaterials: failedSave.materialsDriftDetected
                                     )
                                 }
+                                .disabled(draft.inFlightFailedSaveRetryIDs.contains(failedSave.id))
                                 Button(failedSave.materialsDriftDetected
                                        ? feedbackText("Copy Current Version")
                                        : feedbackText("Copy This Snapshot")) {
