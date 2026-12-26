@@ -1177,7 +1177,7 @@ final class IncidentNotice: NSView {
                         openFolder: openFolder,
                         onFolderOpenFailure: { failedURL in
                             guard let v = weakView, Self.documentToken(for: v) == capturedToken else { return }
-                            let copyInc = ErrorFeedback.capture(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder")
+                            let copyInc = ErrorFeedback.capture(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder", useCachedPreferences: true)
                             Self.attachCopyLinkFailure(
                                 to: v,
                                 incident: copyInc,
@@ -1190,7 +1190,7 @@ final class IncidentNotice: NSView {
                         },
                         onCopyFailure: { failedURL in
                             guard let v = weakView, Self.documentToken(for: v) == capturedToken else { return }
-                            let copyInc = ErrorFeedback.capture(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder")
+                            let copyInc = ErrorFeedback.capture(.fileRead, reason: .resourceUnavailable, stage: "reveal-finder", useCachedPreferences: true)
                             Self.attachCopyLinkFailure(
                                 to: v,
                                 incident: copyInc,
@@ -1202,7 +1202,7 @@ final class IncidentNotice: NSView {
                             )
                         }
                     ) else { return }
-                    let revealIncident = ErrorFeedback.capture(.fileRead, error: failure.error, reason: failure.reason, stage: "reveal-finder")
+                    let revealIncident = ErrorFeedback.capture(.fileRead, error: failure.error, reason: failure.reason, stage: "reveal-finder", useCachedPreferences: true)
                     let action: () -> Void
                     if failure.recoveryTitle == "Copy Document Path", let copyWriter {
                         action = {
@@ -1330,14 +1330,15 @@ enum SafePasteboard {
         onReport: ((ErrorIncident) -> Void)? = nil
     ) -> Bool {
         if writer(text) { return true }
-        // Q30-19: Capture one contextual copy incident on the first rejected pasteboard write and
-        // keep "Report This Problem" reachable on both the initial and follow-up fallback alerts.
-        let incident = ErrorFeedback.capture(.copy, stage: "copy-link")
+        // Q30-19 & Q33-14: Capture one contextual copy incident and draft before the FIRST fallback
+        // alert, and reuse `IncidentFeedbackControls.makeFallbackAccessory(address:draft:)` on both
+        // attempts so disclosure, diagnostics opt-out, and optional review apply consistently.
+        let incident = ErrorFeedback.capture(.copy, stage: "copy-link", useCachedPreferences: Thread.isMainThread)
+        let draft = IncidentDraft(incident)
         let triggerReport: () -> Void = {
             if let onReport {
                 onReport(incident)
             } else {
-                let draft = IncidentDraft(incident)
                 draft.prepareDefaultContent()
                 ErrorFeedback.report(draft, onDeliveryFailure: { failedDraft, unconfirmed in
                     ErrorFeedback.showDraft(failedDraft, failed: true, unconfirmed: unconfirmed)
@@ -1348,25 +1349,18 @@ enum SafePasteboard {
         }
         let alert = NSAlert()
         alert.messageText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
-        let field = NSTextField(wrappingLabelWithString: text)
-        field.isSelectable = true
-        field.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        field.frame = NSRect(x: 0, y: 0, width: 420, height: 42)
-        alert.accessoryView = field
+        alert.accessoryView = IncidentFeedbackControls.makeFallbackAccessory(address: text, draft: draft)
         alert.addButton(withTitle: ErrorFeedback.text("Try Again"))
         alert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
         alert.addButton(withTitle: ErrorFeedback.text("Close"))
         let firstResponse = presentAlert(alert)
         if firstResponse == .alertFirstButtonReturn {
             if writer(text) { return true }
-            // Keep the selectable URL and the SAME captured incident visible on a second failure.
+            // Keep the selectable URL and the SAME captured draft (including any diagnostics toggle
+            // or review edits from attempt 1) visible on a second failure.
             let finalAlert = NSAlert()
             finalAlert.messageText = ErrorFeedback.text("Could not copy the link. Select it below to copy manually.")
-            let finalField = NSTextField(wrappingLabelWithString: text)
-            finalField.isSelectable = true
-            finalField.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-            finalField.frame = NSRect(x: 0, y: 0, width: 420, height: 42)
-            finalAlert.accessoryView = finalField
+            finalAlert.accessoryView = IncidentFeedbackControls.makeFallbackAccessory(address: text, draft: draft)
             finalAlert.addButton(withTitle: ErrorFeedback.text("Report This Problem"))
             finalAlert.addButton(withTitle: ErrorFeedback.text("Close"))
             if presentAlert(finalAlert) == .alertFirstButtonReturn {

@@ -309,10 +309,29 @@ struct FeedbackFollowUpState: Codable {
             if let existingIdx = merged.reports.firstIndex(where: { $0.incident == sessionReport.incident }) {
                 var mergedExcluded = merged.reports[existingIdx].effectiveExcludedIssueNumbers
                     .union(sessionReport.effectiveExcludedIssueNumbers)
+                // Q33-16: Preserve `excludedIssueOverflow` from BOTH disk and local state across
+                // recovery merges, and apply the same 64-entry bounded exclusion policy after
+                // honoring explicit relinks so dropped exclusions always retain overflow protection.
+                var mergedOverflow = merged.reports[existingIdx].isAutomaticDiscoveryDisabledByExclusionOverflow
+                    || sessionReport.isAutomaticDiscoveryDisabledByExclusionOverflow
                 if let relinkedNum = relinkedIssues[sessionReport.incident] {
                     mergedExcluded.remove(relinkedNum)
                 }
+                if mergedExcluded.count > 64 {
+                    var trimmed = Set(mergedExcluded.sorted().suffix(64))
+                    if let justUnlinked = unlinkedIssues[sessionReport.incident],
+                       mergedExcluded.contains(justUnlinked),
+                       !trimmed.contains(justUnlinked) {
+                        if let minKept = trimmed.min() {
+                            trimmed.remove(minKept)
+                        }
+                        trimmed.insert(justUnlinked)
+                    }
+                    mergedExcluded = trimmed
+                    mergedOverflow = true
+                }
                 merged.reports[existingIdx].excludedIssueNumbers = mergedExcluded.isEmpty ? nil : mergedExcluded
+                merged.reports[existingIdx].excludedIssueOverflow = mergedOverflow ? true : nil
                 let diskIssue = merged.reports[existingIdx].issue
                 let sessionIssue = sessionReport.issue
                 if diskIssue == nil, let sessionIssue {
@@ -320,14 +339,15 @@ struct FeedbackFollowUpState: Codable {
                     // the loaded baseline. If the local association is unchanged (not explicitly
                     // relinked in this session), preserve the disk unlink instead of restoring stale
                     // Issue ownership, replies, read markers, and cursors.
+                    let isExplicitRelink = relinkedIssues[sessionReport.incident] == sessionIssue.number
                     let isUnchangedLoadedPrimary = loadedPrimariesFromDisk[sessionReport.incident] == sessionIssue.number
-                        && relinkedIssues[sessionReport.incident] != sessionIssue.number
+                        && !isExplicitRelink
                     if isUnchangedLoadedPrimary {
                         continue
                     }
-                    // Q27-07: Never adopt an excluded issue unless this session explicitly authorized
-                    // relinking it (which already removed it from `mergedExcluded` above).
-                    if mergedExcluded.contains(sessionIssue.number) {
+                    // Q27-07 & Q33-16: Never adopt an excluded issue (or any unverified automatic
+                    // association when overflow is set) unless this session explicitly authorized relinking it.
+                    if mergedExcluded.contains(sessionIssue.number) || (mergedOverflow && !isExplicitRelink) {
                         continue
                     }
                     if !merged.reports.contains(where: { $0.incident != sessionReport.incident && $0.issue?.number == sessionIssue.number }) {

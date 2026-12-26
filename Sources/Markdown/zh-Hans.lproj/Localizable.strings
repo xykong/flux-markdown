@@ -886,3 +886,4 @@
 "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "无法检查此文件大小以用于搜索。请重新加载预览，或双击文件后按 ⌘F。";
 "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again." = "无法将默认 Markdown 编辑器状态写入标准输出。请将输出重定向到可写目标后重试。";
 "Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again." = "无法将快速查看诊断信息写入标准输出。请将输出重定向到可写目标后重试。";
+"The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "附件包超过了 20 MB 限制。请精简说明、取消包含诊断信息，或取消勾选附件以继续。";

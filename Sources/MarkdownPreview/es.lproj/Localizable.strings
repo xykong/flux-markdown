@@ -412,3 +412,4 @@
 "Opens GitHub with this error without system information. You confirm publication there." = "Abre GitHub con este error sin la información del sistema. Allí confirmas la publicación.";
 "This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "No se pudo transferir esta captura de documento desde Vista Rápida. Copia el informe o abre FluxMarkdown directamente para adjuntar el archivo.";
 "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "No se pudo comprobar el tamaño de este archivo para buscar. Recarga la vista previa o haz doble clic en el archivo y pulsa ⌘F.";
+"The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "El paquete adjunto supera el límite de 20 MB. Acorta las notas, excluye los diagnósticos o desmarca el archivo adjunto para continuar.";

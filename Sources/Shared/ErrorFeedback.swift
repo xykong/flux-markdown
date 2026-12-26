@@ -1087,11 +1087,13 @@ enum ErrorFeedback {
             let deliver = {
                 pendingTrackingRetries.remove(incidentID)
                 if outcome == .confirmed {
-                    windows[incidentID]?.updateStatus(failed: false, trackingPending: false)
+                    // Q33-11: Use tracking-only `failed: nil` so a late reply-tracking result
+                    // never clears an active newer `.hostFollowUp` ("Open My Feedback") failure.
+                    windows[incidentID]?.updateStatus(failed: nil, trackingPending: false)
                     onConfirmed?(draft)
                 } else {
                     if let window = windows[incidentID] {
-                        window.updateStatus(failed: false, trackingPending: true)
+                        window.updateStatus(failed: nil, trackingPending: true)
                     } else {
                         onTrackingPending?(draft)
                     }
@@ -1273,6 +1275,11 @@ enum ErrorFeedback {
         }
         store.record(effectivePayload?.incident ?? draft.incident)
         if isQuickLookProcess {
+            // Q33-10: Initialize default summary notes consistently BEFORE deriving the first
+            // Quick Look operation key so continuing into "Attach Reproduction Materials" (which
+            // also calls `prepareDefaultContent()`) cannot mutate `notes` mid-retry and split an
+            // unconfirmed GitHub retry onto a second operation UUID.
+            draft.prepareDefaultContent()
             // Preserve complete user notes through Quick Look handoff whenever within the
             // 8,000-byte notes and 16,384-byte envelope limits; apply URL prefill shortening
             // only when building the browser URL in the host app or broker (Q13-05, Q14-06, Q14-17).

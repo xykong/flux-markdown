@@ -17,7 +17,7 @@ enum GitHubStar {
 
     static func showRepository() {
         guard !openRepository() else { return }
-        ErrorFeedback.present(ErrorFeedback.capture(.browser), recoveryTitle: "Copy Link", recovery: {
+        ErrorFeedback.present(ErrorFeedback.capture(.browser, useCachedPreferences: Thread.isMainThread), recoveryTitle: "Copy Link", recovery: {
             SafePasteboard.copyLinkWithAlertFallback(repository.absoluteString)
         })
         return

@@ -2140,10 +2140,12 @@ enum PreviewFileReader {
         beforeFinalTailSeekForTesting: (() -> Void)? = nil
     ) throws -> Snapshot {
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
-        let (file, revision, openFileRevision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
+        let (file, initialRevision, initialOpenFileRevision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
         defer { try? file.close() }
+        var revision = initialRevision
+        var openFileRevision = initialOpenFileRevision
         onRevisionOpened?(revision)
-        let size = revision.size
+        var size = revision.size
         let cut = size > UInt64(window) ? size - UInt64(window) : 0
         var headerSample = Data()
         var detectedEncoding: String.Encoding? = nil
@@ -2391,13 +2393,13 @@ enum PreviewFileReader {
                 beforeFinalTailSeekForTesting?()
             }
             if shouldCancel?() == true { throw CocoaError(.userCancelled) }
-            let expectedTailBytes = size >= chosen.byte ? (size - chosen.byte) : 0
+            var expectedTailBytes = size >= chosen.byte ? (size - chosen.byte) : 0
             let prefixLen = prefixVerifyBytes.count
             let readStart = chosen.byte - UInt64(prefixLen)
             try file.seek(toOffset: readStart)
             let combinedData = try readUpToExact(file, count: prefixLen + Int(expectedTailBytes), shouldCancel: shouldCancel)
             var scanRewriteDetected = false
-            let data: Data
+            var data: Data
             if prefixLen > 0 {
                 if combinedData.count < prefixLen {
                     scanRewriteDetected = true
@@ -2414,6 +2416,50 @@ enum PreviewFileReader {
             if !tailOverlapVerifyBytes.isEmpty {
                 if data.count < tailOverlapVerifyBytes.count || data.prefix(tailOverlapVerifyBytes.count) != tailOverlapVerifyBytes {
                     scanRewriteDetected = true
+                }
+            }
+            // Q33-04: When `cut == 0` on an ordinary (non-append-only) file, there is no scanned
+            // prefix or overlap to confirm bytes `0..<size` were not rewritten in place during
+            // concurrent growth. Re-read against the new size within a bounded retry budget while
+            // it still fits in `window`; route unverifiable growth or window overflow through the
+            // overwrite path so a torn prefix is never returned as a complete small file.
+            if !scanRewriteDetected && cut == 0 && !revision.isAppendOnly {
+                var remainingSmallGrowthRetries = 2
+                while !scanRewriteDetected {
+                    var postGrowStat = stat()
+                    guard Darwin.fstat(file.fileDescriptor, &postGrowStat) == 0 else {
+                        scanRewriteDetected = true
+                        break
+                    }
+                    let postGrowRev = BoundedFileReader.FileRevisionSnapshot(postGrowStat)
+                    let pathGrowRev = BoundedFileReader.revision(at: url, rejectSymlink: rejectSymlink)
+                    let identityChanged = postGrowRev.identity != openFileRevision.identity
+                        || pathGrowRev == nil
+                        || pathGrowRev!.identity != openFileRevision.identity
+                    if identityChanged {
+                        scanRewriteDetected = true
+                        break
+                    }
+                    let grew = postGrowRev.size > openFileRevision.size
+                        || (pathGrowRev?.size ?? 0) > openFileRevision.size
+                    guard grew else { break }
+                    let targetSize = max(postGrowRev.size, pathGrowRev?.size ?? 0)
+                    guard remainingSmallGrowthRetries > 0, targetSize <= UInt64(window) else {
+                        scanRewriteDetected = true
+                        break
+                    }
+                    remainingSmallGrowthRetries -= 1
+                    if shouldCancel?() == true { throw CocoaError(.userCancelled) }
+                    openFileRevision = postGrowRev
+                    revision = try PreviewFileRevision(postGrowStat)
+                    size = postGrowRev.size
+                    expectedTailBytes = size
+                    try file.seek(toOffset: 0)
+                    data = try readUpToExact(file, count: Int(expectedTailBytes), shouldCancel: shouldCancel)
+                    if UInt64(data.count) < expectedTailBytes {
+                        scanRewriteDetected = true
+                        break
+                    }
                 }
             }
             // If the file grew during the scan-to-tail window on a non-append-only inode, verify

@@ -881,3 +881,4 @@
 "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "تعذّر التحقق من حجم هذا الملف للبحث. أعد تحميل المعاينة أو انقر نقرًا مزدوجًا على الملف ثم اضغط ⌘F.";
 "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again." = "تعذّرت كتابة حالة محرر Markdown الافتراضي إلى stdout. أعد توجيه المخرجات إلى وجهة قابلة للكتابة ثم أعد المحاولة.";
 "Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again." = "تعذّرت كتابة تشخيصات المعاينة السريعة إلى stdout. أعد توجيه المخرجات إلى وجهة قابلة للكتابة ثم أعد المحاولة.";
+"The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "تتجاوز حزمة المرفق حد 20 ميجابايت. اختصر الملاحظات أو استبعد التشخيصات أو ألغِ تحديد المرفق للمتابعة.";

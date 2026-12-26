@@ -3379,6 +3379,30 @@ enum MarkdownImageDataCollector {
     static var statSecureNoFollowForTesting: ((URL, [String]) throws -> (identity: FileIdentity, size: UInt64, stat: stat, rootIdentity: FileIdentity))?
     static var isMissingFileForTesting: ((URL) -> Bool)?
 
+    /// Fast pure-in-memory check (zero filesystem I/O) indicating whether `content` could reference
+    /// any local image resource. Keeps prose-only documents from waiting on blocked physical image
+    /// analysis slots or surfacing false missing-image warnings on analysis timeout (Q33-08).
+    static func hasLocalImageCandidate(
+        in content: String,
+        sourceFormat: FeedbackDocumentFormat = .markdown,
+        stripLeadingFrontMatter: Bool = true
+    ) -> Bool {
+        guard sourceFormat == .markdown, !content.isEmpty else { return false }
+        let hasMarkupHint = content.contains("![")
+            || content.range(of: "<img", options: .caseInsensitive) != nil
+            || content.range(of: "<image", options: .caseInsensitive) != nil
+            || content.range(of: "<source", options: .caseInsensitive) != nil
+            || content.range(of: "<picture", options: .caseInsensitive) != nil
+        guard hasMarkupHint else { return false }
+        if content.utf8.count > 512 * 1024 {
+            return true
+        }
+        return !extractDocumentImageDestinations(
+            in: content,
+            stripLeadingFrontMatter: stripLeadingFrontMatter
+        ).isEmpty
+    }
+
     private static func resolveAndBudget(
         matches: [(location: Int, path: String)],
         canonicalBaseDirectory: URL,

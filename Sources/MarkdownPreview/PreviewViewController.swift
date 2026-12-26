@@ -1090,6 +1090,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     localSchemeHandler?.invalidateResources()
                     activeImageResourceGeneration = 0
                     failedImageResourceGeneration = nil
+                    incompleteImageAnalysisGeneration = nil
                     pendingStagedFailedImageResourceGeneration = nil
                     dismissedImageFailureGeneration = nil
                     unreadableImageCause = nil
@@ -1301,8 +1302,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     }
 
     private func removeOpenDocumentHandoffNotices() {
+        // Q33-06: Restrict reading-handoff cleanup strictly to `.fileRead` handoff/preflight notices
+        // so a successful reading retry never strips an unrelated `.diagramExport` Copy PNG notice.
         for notice in view.subviews.compactMap({ $0 as? IncidentNotice })
             where !notice.isFallbackOverlay
+                && notice.failureKind == .fileRead
                 && (notice.incidentForTesting.stage == "open-document" || notice.incidentForTesting.stage == "preflight-size") {
             notice.removeFromSuperview()
         }
@@ -1468,7 +1472,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             mountedNotice = IncidentNotice.attach(to: view, incident: incident, recoveryTitle: "Follow Changes", recovery: { [weak self] in
                 guard let self, self.followEligible else { return }
                 mountedNotice?.removeFromSuperview()
-                self.toggleFollow()
+                self.startOrResumeFollowingFromRecovery()
             }, dismissesOnRecovery: false, onDismiss: onDismiss)
         case .revealInFinder:
             weak var mountedNotice: IncidentNotice?
@@ -1800,22 +1804,30 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// Bounded metadata-only size preflight for diagram Save PNG/SVG actions in Quick Look so a
     /// paused Follow preview whose file grew past 32 MiB offers local Copy PNG instead of launching
     /// a document the host app will reject (Q31-05), AND a paused file that later shrinks back
-    /// under 32 MiB updates the observed size and re-enables host saving (Q32-03).
+    /// under 32 MiB updates the observed size and re-enables host saving (Q32-03), while honoring
+    /// shared pre-delivery epochs so an older probe can never overwrite a newer oversized result (Q33-01).
     private func preflightDiagramOpenForReading(
         url: URL,
         capturedDocGen: Int,
         generation: String,
+        recheckDepth: Int = 0,
         completion: @escaping (DiagramOpenPreflightOutcome) -> Void
     ) {
+        if isObservedBeyondAppLimit && !(followState.enabled && (followState.paused || followState.linesWaiting)) {
+            completion(.oversized)
+            return
+        }
         let pathKey = url.standardizedFileURL.path
         let rejectSymlink = !currentURLOriginallySymlink
         let revLookup = readingLimitRecheckForTesting
         let timeoutSeconds = fileReadTimeoutIntervalForTesting ?? fileReadTimeoutInterval
+        let capturedReadEpoch = previewReadEpoch
+        let capturedSizeEpoch = previewSizeObservationEpoch
         readingLimitRecheckTokenCounter &+= 1
         let recheckToken = readingLimitRecheckTokenCounter
         let ownerKey = "diagram-export:\(recheckToken)"
         var settled = false
-        let finish: (Result<UInt64, Error>, UInt64?) -> Void = { [weak self] result, _ in
+        let finish: (Result<UInt64, Error>, UInt64?) -> Void = { [weak self] result, preDeliverySizeEpoch in
             guard !settled else { return }
             settled = true
             guard let self,
@@ -1823,6 +1835,27 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                   self.currentURL == url,
                   self.errorRegistry.scope.uuidString == generation else {
                 completion(.failed(CocoaError(.userCancelled)))
+                return
+            }
+            let observedEpochForCheck = preDeliverySizeEpoch ?? self.previewSizeObservationEpoch
+            // Q33-01: Never overwrite a newer size observation or read epoch with an older diagram
+            // probe result; if newer evidence already exceeds 32 MiB, return `.oversized` immediately.
+            if observedEpochForCheck != capturedSizeEpoch && self.isObservedBeyondAppLimit {
+                completion(.oversized)
+                return
+            }
+            if observedEpochForCheck != capturedSizeEpoch || self.previewReadEpoch != capturedReadEpoch {
+                if recheckDepth < 2 {
+                    self.preflightDiagramOpenForReading(
+                        url: url,
+                        capturedDocGen: capturedDocGen,
+                        generation: generation,
+                        recheckDepth: recheckDepth + 1,
+                        completion: completion
+                    )
+                } else {
+                    completion(.failed(NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN))))
+                }
                 return
             }
             switch result {
@@ -1888,6 +1921,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     /// Resource generation whose image read failed so switching Source <-> Preview with fresh
     /// resources clears stale warnings cleanly while preserving new failures in the active generation (Q18-10).
     private var failedImageResourceGeneration: Int?
+    /// Resource generation whose background image analysis timed out before completion, tracked
+    /// separately from confirmed image load failures so prose-only documents never report missing images (Q33-08).
+    private var incompleteImageAnalysisGeneration: Int?
     /// Image read failure latched on a staged next-render generation before DOM commit (Q29-05).
     private var pendingStagedFailedImageResourceGeneration: Int?
     /// Monotonic token, in-flight coalescing key, and bounded fallback tracker for live `window.setFontSize` updates (Q29-12).
@@ -2318,6 +2354,21 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         guard followEligible, followState.buttonLook == .paused else { return }
         startFollowing()
     }
+    /// Q33-07: Dedicated idempotent start-or-resume recovery action for Follow notices so clicking
+    /// "Follow Changes" while a restart is already active is harmless instead of toggling Follow off.
+    private func startOrResumeFollowingFromRecovery() {
+        guard followEligible else { updateFollowButton(); return }
+        pendingResume?.cancel()
+        pendingResume = nil
+        if !followState.enabled {
+            startFollowing()
+        } else if followState.buttonLook == .paused {
+            resumeFollowing()
+        } else {
+            removeFollowStatusNotices()
+            updateFollowButton()
+        }
+    }
     /// A paused Follow keeps the view still, but still tells the reader that lines arrived.
     /// Allows at most ONE logical paused probe at a time, bounds it with a deadline, and caps
     /// physical metadata workers so a stalled volume never suppresses later waiting-line updates
@@ -2384,6 +2435,9 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         pendingResume = nil
         followSuspendedByStatusProbeFailure = false
         pendingFollowStatusNoticeResolution = true
+        // Q33-07: Retire any stale suspended `follow-status` notice/button immediately as restart
+        // begins; if the restarted session fails, a fresh recovery notice is mounted.
+        removeFollowStatusNotices()
         retireFollowPollingState()
         followState.start()
         // A selection holds Follow updates; turning Follow on is a request to see the end now.
@@ -3503,6 +3557,10 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // before refreshing the view and WebKit so a cold read completing after timeout updates theme
         // while still preserving any session-local `sessionThemeOverride`.
         _ = appearancePreferences.applyCachedSnapshot(snapshot)
+        // Q33-09: Keep `errorRegistry`'s live appearance override aligned with the accepted
+        // effective appearance mode (preserving any local toolbar toggle and leaving existing
+        // already-recorded incidents completely immutable).
+        errorRegistry.updateCurrentPreferredAppearanceMode(effectiveAppearanceMode.rawValue)
         LocalizationManager.apply(languageCode: AppearancePreference.validatedUILanguage(snapshot["uiLanguage"] as? String))
         if isViewLoaded {
             applySelectedAppearanceToView()
@@ -4267,9 +4325,12 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                             token: recheckToken
                         )
                     }
-                case .failure:
+                case .failure(let error):
+                    // Q33-05: Report paused-Follow size-check failure/timeout via
+                    // `showSearchSizeCheckFailure(error)` while preserving latest known size state,
+                    // reserving launch outcomes strictly for actually dispatched host requests.
                     self.activeSearchLaunchKey = nil
-                    self.showSearchLaunchOutcome(.failed)
+                    self.showSearchSizeCheckFailure(error)
                 }
             }
             dispatchBoundedSearchSizeProbe(
@@ -4668,6 +4729,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         activeReadingOpenKey = nil
         activeSearchLaunchKey = nil
         failedImageResourceGeneration = nil
+        incompleteImageAnalysisGeneration = nil
         lastPresentedReloadFailureSignature = nil
         suppressedAutoReloadFailureSignature = nil
         activeSearchSizeRecheckToken = nil
@@ -5188,6 +5250,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
         // Strict Markdown self-test fixture verification applies ONLY to nonce-bearing Markdown
         // self-test probes; ordinary `.tsv` / non-nonce diagnostic probes still log stages and reveal normally (Q10-09).
         let requiresSelfTestFixtureVerification = probeNonce != nil && capturedURL?.pathExtension.lowercased() == "md"
+        // Q33-08: Fast pure-in-memory check for local image candidates so prose-only documents
+        // neither stall behind occupied physical image slots nor report missing images on timeout.
+        let documentHasLocalImageCandidates = (capturedURL != nil) && MarkdownImageDataCollector.hasLocalImageCandidate(
+            in: content,
+            sourceFormat: FeedbackDocumentFormat.infer(from: capturedURL),
+            stripLeadingFrontMatter: capturedWindowStart == 0 && !capturedWindowLineUnknown
+        )
         var didSubmitToWebView = false
 
         let submitPreparedRenderOnMain: @MainActor (
@@ -5610,18 +5679,32 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                     }
                     self.removeResolvedRenderNotices()
                     if resourceAnalysisTimedOut {
-                        // Text rendering succeeded despite the resource-only analysis deadline:
-                        // surface a scoped `.images` recovery notice while keeping the document readable (Q22-28).
-                        self.previewHasUnreadableImages = true
-                        self.unreadableImageCause = nil
-                        self.updateTruncationNotice(self.displayedPreviewIsTruncated, presentIncident: false)
-                        let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
-                        self.showFailure(.images, error: timeoutErr, forGeneration: feedbackGeneration, settingsOverrides: frozenOverrides)
-                    } else if !self.previewHasUnreadableImages {
-                        // Clean render commit: retire stale image notices if no new read failures occurred,
-                        // and rebind any still-mounted limit recovery notice to the committed render (S2-08, Q22-23).
-                        self.removeImageNotices()
-                        self.updateTruncationNotice(self.displayedPreviewIsTruncated, presentIncident: false)
+                        // Q33-08: Track unfinished image analysis separately from confirmed image
+                        // load failures. Only mark missing images when the document actually
+                        // contains local image candidates, and route presentation through
+                        // `showsImageWarning` so Follow keeps its tail uncovered just like scheme failures.
+                        self.incompleteImageAnalysisGeneration = self.activeImageResourceGeneration
+                        if documentHasLocalImageCandidates {
+                            self.previewHasUnreadableImages = true
+                            self.unreadableImageCause = nil
+                            self.updateTruncationNotice(self.displayedPreviewIsTruncated, presentIncident: false)
+                            if self.showsImageWarning {
+                                let timeoutErr = NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))
+                                self.showFailure(.images, error: timeoutErr, forGeneration: feedbackGeneration, settingsOverrides: frozenOverrides)
+                            }
+                        } else {
+                            self.updateTruncationNotice(self.displayedPreviewIsTruncated, presentIncident: false)
+                        }
+                    } else {
+                        if self.incompleteImageAnalysisGeneration == self.activeImageResourceGeneration {
+                            self.incompleteImageAnalysisGeneration = nil
+                        }
+                        if !self.previewHasUnreadableImages {
+                            // Clean render commit: retire stale image notices if no new read failures occurred,
+                            // and rebind any still-mounted limit recovery notice to the committed render (S2-08, Q22-23).
+                            self.removeImageNotices()
+                            self.updateTruncationNotice(self.displayedPreviewIsTruncated, presentIncident: false)
+                        }
                     }
                     self.refreshLimitRecovery()
                     // The renderer cleared its waiting notice for the newly displayed content.
@@ -5736,11 +5819,13 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
             return fallbackOptions
         }
 
-        // Q31-04: Reserve bounded global & per-path physical image-analysis capacity BEFORE
-        // spawning a detached worker; when previous scans already occupy capacity, enqueue a
-        // lightweight bounded slot waiter (no extra detached worker spawned) and fall back to
-        // text-only rendering on timeout.
-        let needsPhysicalImageScan = capturedURL != nil && capturedURL?.pathExtension.lowercased() != "tsv"
+        // Q31-04 & Q33-08: Reserve bounded global & per-path physical image-analysis capacity ONLY
+        // when the document actually has local image candidates (or an explicit custom test scan),
+        // so prose-only documents never stall behind previous timed-out image scans or claim
+        // missing images on timeout.
+        let needsPhysicalImageScan = capturedURL != nil
+            && capturedURL?.pathExtension.lowercased() != "tsv"
+            && (documentHasLocalImageCandidates || customImageAnalysisRunner != nil)
         let activeSlotBox = ActiveSlotTokenBox()
 
         let makeAnalysisDeadlineWork: (UUID?) -> DispatchWorkItem = { waiterID in
@@ -6910,7 +6995,7 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
                 guard let self else { return }
                 mountedNotice?.removeFromSuperview()
                 if self.followEligible {
-                    self.toggleFollow()
+                    self.startOrResumeFollowingFromRecovery()
                 } else {
                     self.reloadFileManually()
                 }
@@ -8072,5 +8157,11 @@ public class PreviewViewController: NSViewController, QLPreviewingController, WK
     internal var stagedCommittedSnapshotInfoForTesting: (generation: String, renderVersion: Int, imageResourceGeneration: Int?)? {
         guard let staged = stagedCommittedSnapshot else { return nil }
         return (staged.generation, staged.renderVersion, staged.imageResourceGeneration)
+    }
+
+    internal var incompleteImageAnalysisGenerationForTesting: Int? { incompleteImageAnalysisGeneration }
+    internal var errorRegistryForTesting: RendererErrorRegistry { errorRegistry }
+    internal func triggerReconcileRefreshedPreferencesForTesting(_ prefs: [String: Any], revision: UInt64) {
+        reconcileRefreshedPreferences(prefs, revision: revision, forDocGen: documentGeneration)
     }
 }

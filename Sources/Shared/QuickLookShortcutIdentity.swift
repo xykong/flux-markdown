@@ -250,10 +250,20 @@ enum QuickLookShortcutProbeScanner {
                 atDepthCap: depth >= maxDepth
             )
             let info = inspectNode(nodeID, budget)
-            // Q31-16: Record any AX read error on this node BEFORE exiting on deadline expiration
-            // so `axErrorCount` accurately reflects the failed read that exhausted the budget.
+            // Q31-16 & Q33-15: Record AX read errors AND child truncation/enumeration flags from
+            // the completed inspection BEFORE exiting on deadline expiration so `truncatedByNodeCap`
+            // and `truncatedByDepthCap` are never dropped when both limits fire together.
             if info.axErrorOccurred {
                 axErrorCount += 1
+            }
+            if info.childrenTruncatedByDepthCap {
+                truncatedByDepthCap = true
+            }
+            if info.childrenTruncatedByNodeCap {
+                truncatedByNodeCap = true
+            }
+            if info.childrenEnumerationFailed {
+                childrenEnumerationFailed = true
             }
             if isDeadlineExceeded() {
                 truncatedByDeadline = true
@@ -290,15 +300,6 @@ enum QuickLookShortcutProbeScanner {
                 }
             }
 
-            if info.childrenTruncatedByDepthCap {
-                truncatedByDepthCap = true
-            }
-            if info.childrenTruncatedByNodeCap {
-                truncatedByNodeCap = true
-            }
-            if info.childrenEnumerationFailed {
-                childrenEnumerationFailed = true
-            }
             if !info.children.isEmpty {
                 if depth >= maxDepth {
                     truncatedByDepthCap = true

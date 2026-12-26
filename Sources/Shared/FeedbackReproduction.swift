@@ -194,7 +194,9 @@ enum FeedbackReproduction {
         guard total <= inputLimit else { throw CocoaError(.fileReadTooLarge) }
         let refs = references(source, sourceFormat: resolvedFormat, windowScope: windowScope, startLineUnknown: startLineUnknown, shouldCancel: shouldCancel)
         if shouldCancel?() == true { throw CancellationError() }
-        let rawBase = originalURL?.deletingLastPathComponent().standardizedFileURL
+        // Q33-02: Only touch the filesystem for symlink/base-directory resolution when linked
+        // resources are actually requested.
+        let rawBase = resources.isEmpty ? nil : originalURL?.deletingLastPathComponent().standardizedFileURL
         let canonicalBase = rawBase?.resolvingSymlinksInPath().standardizedFileURL
         var included = Set<String>()
         var includedNormalized = Set<String>(reservedRootNamesLowercased)
@@ -265,6 +267,9 @@ enum FeedbackReproduction {
         case indeterminate
     }
 
+    /// Test seam observing whether `fitsWithinPackageBudgetDetailed` runs on the main thread (Q33-02).
+    static var onBudgetCheckThreadForTesting: ((Bool) -> Void)?
+
     static func fitsWithinPackageBudgetDetailed(
         source: String,
         mode: String,
@@ -279,6 +284,7 @@ enum FeedbackReproduction {
         startLineUnknown: Bool = false,
         limit: Int = FeedbackReproduction.inputLimit
     ) -> PackageBudgetOutcome {
+        onBudgetCheckThreadForTesting?(Thread.isMainThread)
         guard ["sample", "document"].contains(mode) else { return .indeterminate }
         guard resources.count <= 96 else { return .exceedsLimit }
         let resolvedFormat = sourceFormat ?? FeedbackDocumentFormat.infer(from: originalURL)
@@ -293,7 +299,7 @@ enum FeedbackReproduction {
             ["name": "diagnostics.txt", "bytes": diagBytes],
         ]
         let refs = references(source, sourceFormat: resolvedFormat, windowScope: windowScope, startLineUnknown: startLineUnknown)
-        let rawBase = originalURL?.deletingLastPathComponent().standardizedFileURL
+        let rawBase = resources.isEmpty ? nil : originalURL?.deletingLastPathComponent().standardizedFileURL
         let canonicalBase = rawBase?.resolvingSymlinksInPath().standardizedFileURL
         var included = Set<String>()
         var includedNormalized = Set<String>(reservedRootNamesLowercased)

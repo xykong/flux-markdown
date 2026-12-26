@@ -86,6 +86,39 @@ final class DocumentWindowPlacementStore {
     ) -> UUID {
         setIfNewer(placement, for: url, canonicalPath: canonicalPath, arrivalSequence: nil) ?? UUID()
     }
+    /// Maintains a strict 1-to-1 invariant between `highWaterByPath` and `highWaterOrder`,
+    /// retaining all currently pending placements while capping non-pending recent history at 256
+    /// entries so consumed, discarded, or capacity-evicted paths never leak outside eviction order (Q33-17).
+    private func pruneHighWaterHistoryLocked() {
+        var nonPendingCount = 0
+        for path in highWaterOrder where items[path] == nil {
+            nonPendingCount += 1
+        }
+        guard nonPendingCount > 256 else { return }
+        var toEvict = nonPendingCount - 256
+        var idx = 0
+        while toEvict > 0 && idx < highWaterOrder.count {
+            let candidate = highWaterOrder[idx]
+            if items[candidate] == nil {
+                highWaterOrder.remove(at: idx)
+                highWaterByPath.removeValue(forKey: candidate)
+                toEvict -= 1
+            } else {
+                idx += 1
+            }
+        }
+    }
+
+    internal var highWaterCountForTesting: Int {
+        lock.lock(); defer { lock.unlock() }
+        return highWaterByPath.count
+    }
+
+    internal var highWaterOrderCountForTesting: Int {
+        lock.lock(); defer { lock.unlock() }
+        return highWaterOrder.count
+    }
+
     @discardableResult func setIfNewer(
         _ placement: SearchWindowPlacement,
         for url: URL,
@@ -109,12 +142,6 @@ final class DocumentWindowPlacementStore {
             highWaterByPath[path] = arrivalSequence
             highWaterOrder.removeAll { $0 == path }
             highWaterOrder.append(path)
-            while highWaterOrder.count > 256 {
-                let evicted = highWaterOrder.removeFirst()
-                if items[evicted] == nil {
-                    highWaterByPath.removeValue(forKey: evicted)
-                }
-            }
         }
         let id = UUID()
         // Share the global arrival sequence clock with URL receipt and manual window interaction
@@ -136,6 +163,7 @@ final class DocumentWindowPlacementStore {
             items.removeValue(forKey: evicted)
             standardizedToCanonical = standardizedToCanonical.filter { $0.value != evicted }
         }
+        pruneHighWaterHistoryLocked()
         return id
     }
 
@@ -155,12 +183,6 @@ final class DocumentWindowPlacementStore {
         highWaterByPath[canonicalPath] = arrivalSequence
         highWaterOrder.removeAll { $0 == canonicalPath }
         highWaterOrder.append(canonicalPath)
-        while highWaterOrder.count > 256 {
-            let evicted = highWaterOrder.removeFirst()
-            if items[evicted] == nil {
-                highWaterByPath.removeValue(forKey: evicted)
-            }
-        }
         nextSequence = max(nextSequence, arrivalSequence)
         items.removeValue(forKey: canonicalPath)
         order.removeAll { $0 == canonicalPath }
@@ -168,6 +190,7 @@ final class DocumentWindowPlacementStore {
         // alias for the arriving spelling) so a retargeted symlink can never consume a later placement for A.
         standardizedToCanonical = standardizedToCanonical.filter { $0.value != canonicalPath }
         standardizedToCanonical.removeValue(forKey: std)
+        pruneHighWaterHistoryLocked()
         return true
     }
 
@@ -201,7 +224,9 @@ final class DocumentWindowPlacementStore {
         lock.lock(); defer { lock.unlock() }
         order.removeAll { $0 == path }
         standardizedToCanonical = standardizedToCanonical.filter { $0.value != path }
-        return items.removeValue(forKey: path)?.placement
+        let removed = items.removeValue(forKey: path)?.placement
+        pruneHighWaterHistoryLocked()
+        return removed
     }
     func discard(for url: URL, id: UUID, canonicalPath: String? = nil, allowBlockingResolve: Bool = true) {
         guard hasPendingPlacements else { return }
@@ -211,6 +236,7 @@ final class DocumentWindowPlacementStore {
         items.removeValue(forKey: path)
         order.removeAll { $0 == path }
         standardizedToCanonical = standardizedToCanonical.filter { $0.value != path }
+        pruneHighWaterHistoryLocked()
     }
 
     /// Discards a pending placement strictly by its stable request ID without performing any
@@ -222,5 +248,6 @@ final class DocumentWindowPlacementStore {
         items.removeValue(forKey: matchedPath)
         order.removeAll { $0 == matchedPath }
         standardizedToCanonical = standardizedToCanonical.filter { $0.value != matchedPath }
+        pruneHighWaterHistoryLocked()
     }
 }

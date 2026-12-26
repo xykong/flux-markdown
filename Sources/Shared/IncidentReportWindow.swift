@@ -373,6 +373,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var attachmentInfoTextForTesting: String { attachmentInfo.stringValue }
     var statusTextForTesting: String { status.stringValue }
     var isSubmitEnabledForTesting: Bool { submit.isEnabled }
+    var submitAccessibilityHelpForTesting: String? { submit.accessibilityHelp() }
     var isRevealEnabledForTesting: Bool { revealFile.isEnabled }
     var isTechnicalHiddenForTesting: Bool { technical.isHidden }
     var includeDiagnosticsStateForTesting: Bool { includeDiagnosticsCheckbox.state == .on }
@@ -1780,6 +1781,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         let isTrackingPending = replyTrackingPending
         let hasSizeValidationError = quickLookPayloadSizeValidationAction != nil
         let truncated = isPrefilledFeedbackURLTruncated()
+        // Q33-13: Always derive submit button accessibility help from the CURRENT diagnostics
+        // toggle on every status update (including truncated-prefill and warning branches) so
+        // VoiceOver never announces stale inclusion state after toggling diagnostics.
+        let liveDisclosure = ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: draft.includeDiagnostics)
+        submit.setAccessibilityHelp(liveDisclosure)
         // Keep Copy Report (and Save Report in host mode) reachable whenever browser launch failed,
         // host handoff failed/unconfirmed, local payload validation failed, OR prefill truncates (H6-21, H7-16, Q20-08, Q25-07, Q26-10, Q29-20).
         let wasHidden = failureActions.isHidden
@@ -1827,11 +1833,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         : "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text."
                 )
             } else {
-                // Q32-08 & H32-08: Reflect live `draft.includeDiagnostics` in both visible disclosure
-                // and submit button accessibility help so opting out never claims system info is sent.
-                let liveDisclosure = ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: draft.includeDiagnostics)
+                // Q32-08 & H32-08: Reflect live `draft.includeDiagnostics` in visible disclosure.
                 status.stringValue = liveDisclosure
-                submit.setAccessibilityHelp(liveDisclosure)
             }
         }
         syncStatusBannerAppearance(for: status.stringValue)
@@ -2324,17 +2327,58 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                        self.matchesPackageInputs(snapshotConsent, boundLiveConsent) {
                         self.uploadAttachment(finalURL, expectedZipSHA256: finalSHA, consent: boundLiveConsent, expectedRevocationGeneration: capturedRevGen)
                     }
-                case .failed:
+                case .failed(let prepareError):
                     self.draft.attachmentURL = nil
                     self.draft.attachmentFingerprint = nil
                     self.draft.attachmentZipSHA256 = nil
                     self.draft.attachmentZipVerified = false
                     self.reviewedPackage = nil
-                    self.attachmentInfo.stringValue = ErrorFeedback.text("Current document unavailable. Choose a document or uncheck its attachment to continue.")
+                    // Q33-12: Map package-size, disk-space, linked-resource, local-write, and
+                    // missing-source failures separately while preserving the selected document.
+                    let failureMessage = Self.attachmentPrepareFailureMessage(
+                        for: prepareError,
+                        hasCapturedDocument: self.draft.materialContext?.document != nil && !self.draft.restoredSourceDocumentMissing,
+                        hasLinkedResources: !self.draft.attachmentResources.isEmpty
+                    )
+                    self.attachmentInfo.stringValue = failureMessage
                     self.revealFile.isEnabled = false
+                    self.updateSubmitAvailability()
                 }
             }
         }
+    }
+
+    /// Maps attachment preparation errors distinctly by failure stage so size overflow, disk space,
+    /// linked-resource errors, and local ZIP write errors never misreport an available captured
+    /// document as "Current document unavailable" (Q33-12).
+    private static func attachmentPrepareFailureMessage(
+        for error: Error,
+        hasCapturedDocument: Bool,
+        hasLinkedResources: Bool
+    ) -> String {
+        if !hasCapturedDocument {
+            return ErrorFeedback.text("Current document unavailable. Choose a document or uncheck its attachment to continue.")
+        }
+        let nsError = error as NSError
+        let isSizeOverflow = (error as? CocoaError)?.code == .fileReadTooLarge
+            || (error as? FeedbackAttachmentError) == .tooLarge
+            || (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadTooLargeError)
+        if isSizeOverflow {
+            return ErrorFeedback.text("The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue.")
+        }
+        let isOutOfSpace = (error as? CocoaError)?.code == .fileWriteOutOfSpace
+            || (nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOSPC))
+            || (nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileWriteOutOfSpaceError)
+        if isOutOfSpace {
+            return ErrorFeedback.text("Not enough local disk space to prepare the attachment. Free up space and retry, or uncheck the attachment to continue.")
+        }
+        let isReadResourceError = (error as? CocoaError)?.code == .fileReadNoPermission
+            || (error as? CocoaError)?.code == .fileReadNoSuchFile
+            || (nsError.domain == NSPOSIXErrorDomain && [Int(ENOENT), Int(EACCES), Int(EPERM), Int(ELOOP), Int(ENOTDIR)].contains(nsError.code))
+        if hasLinkedResources && isReadResourceError {
+            return ErrorFeedback.text("A selected linked resource file could not be read. Reselect or remove unavailable resources, or uncheck the attachment to continue.")
+        }
+        return ErrorFeedback.text("Could not prepare the attachment locally. Retry, or uncheck the attachment to continue.")
     }
 
     /// Verifies that the reviewed immutable ZIP still hashes to its captured digest AND that no
@@ -3186,7 +3230,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         submit.isEnabled = false
         attachmentInfo.stringValue = ErrorFeedback.text("Preparing current document…")
 
-        let timeoutSeconds = documentReplaceTimeoutForTesting ?? defaultDocumentReplaceTimeout
+        let timeoutSeconds = max(0.05, documentReplaceTimeoutForTesting ?? defaultDocumentReplaceTimeout)
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
         let timeoutWorkItem = DispatchWorkItem { [weak self] in
             guard let self,
                   !self.isClosed,
@@ -3203,55 +3248,111 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             )
         }
         activeDocumentReplaceTimeoutWorkItem = timeoutWorkItem
-        DispatchQueue.main.asyncAfter(deadline: .now() + max(0.05, timeoutSeconds), execute: timeoutWorkItem)
-
-        Self.documentReplaceCapLock.lock()
-        let acquiredPhysicalSlot: Bool
-        if Self.activeDocumentReplacePhysicalReads < Self.maxConcurrentDocumentReplaceReads {
-            Self.activeDocumentReplacePhysicalReads += 1
-            acquiredPhysicalSlot = true
-        } else {
-            acquiredPhysicalSlot = false
-        }
-        Self.documentReplaceCapLock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutWorkItem)
 
         let reader = documentReaderForTesting ?? { try FeedbackReproduction.document($0) }
         let capturedIncidentID = draft.incident.id
-        // Q32-02: Sync live editor notes and budget against the exact `draft.report` text (plus
-        // inferred document format) that `prepareDocumentAttachment()` actually packages into the ZIP!
+        // Q32-02 & Q33-02: Sync live editor notes and keep ALL scanning, path resolution, and
+        // manifest budget checks strictly on the bounded replacement worker. If live notes or
+        // diagnostics change while the worker runs, recheck off-main under the SAME deadline
+        // instead of blocking the main thread.
         draft.notes = notes.string
-        let capturedReportForBudget = draft.includeDiagnostics ? draft.report : ""
+        let initialReportForBudget = draft.includeDiagnostics ? draft.report : ""
         let capturedFormat = FeedbackDocumentFormat.infer(from: url)
-        let deliver: (Result<FeedbackReproduction.Snapshot, Error>) -> Void = { [weak self] result in
-            DispatchQueue.main.async {
-                guard let self else { return }
-                let ownedToken = (self.activeDocumentReplaceToken == token)
-                if ownedToken {
-                    self.activeDocumentReplaceTimeoutWorkItem?.cancel()
-                    self.activeDocumentReplaceTimeoutWorkItem = nil
-                    self.activeDocumentReplaceToken = nil
+
+        func tryAcquirePhysicalSlot() -> Bool {
+            Self.documentReplaceCapLock.lock()
+            defer { Self.documentReplaceCapLock.unlock() }
+            if Self.activeDocumentReplacePhysicalReads < Self.maxConcurrentDocumentReplaceReads {
+                Self.activeDocumentReplacePhysicalReads += 1
+                return true
+            }
+            return false
+        }
+
+        func releasePhysicalSlot() {
+            Self.documentReplaceCapLock.lock()
+            Self.activeDocumentReplacePhysicalReads = max(0, Self.activeDocumentReplacePhysicalReads - 1)
+            Self.documentReplaceCapLock.unlock()
+        }
+
+        func finalizeOnMain(_ result: Result<FeedbackReproduction.Snapshot, Error>) {
+            self.activeDocumentReplaceTimeoutWorkItem?.cancel()
+            self.activeDocumentReplaceTimeoutWorkItem = nil
+            self.activeDocumentReplaceToken = nil
+            self.includeFile.isEnabled = true
+            self.commitChosenDocumentResult(result, url: url, priorSelection: priorSelection)
+        }
+
+        var handleWorkerResultOnMain: ((Result<FeedbackReproduction.Snapshot, Error>, String) -> Void)!
+        func runBudgetRecheckOffMain(snapshot: FeedbackReproduction.Snapshot, reportForBudget: String) {
+            guard tryAcquirePhysicalSlot() else {
+                finalizeOnMain(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))))
+                return
+            }
+            Self.documentReplaceQueue.async {
+                let recheckResult = Result<FeedbackReproduction.Snapshot, Error> {
+                    let budgetOutcome = FeedbackReproduction.fitsWithinPackageBudgetDetailed(
+                        source: snapshot.source,
+                        mode: "document",
+                        diagnostics: reportForBudget,
+                        incident: capturedIncidentID,
+                        originalURL: url,
+                        resources: [],
+                        provenance: "selected-at-report-time",
+                        sourceFormat: capturedFormat
+                    )
+                    if budgetOutcome == .exceedsLimit {
+                        throw CocoaError(.fileReadTooLarge)
+                    }
+                    return snapshot
                 }
-                guard !self.isClosed,
-                      self.uploadTask == nil,
-                      ownedToken,
-                      self.draft.materialRevision == expectedMaterialRevision else { return }
-                self.includeFile.isEnabled = true
-                self.commitChosenDocumentResult(result, url: url, priorSelection: priorSelection)
+                releasePhysicalSlot()
+                DispatchQueue.main.async {
+                    handleWorkerResultOnMain(recheckResult, reportForBudget)
+                }
             }
         }
-        guard acquiredPhysicalSlot else {
-            deliver(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))))
+
+        handleWorkerResultOnMain = { [weak self] result, checkedReportForBudget in
+            guard let self else { return }
+            guard !self.isClosed,
+                  self.uploadTask == nil,
+                  self.activeDocumentReplaceToken == token,
+                  self.draft.materialRevision == expectedMaterialRevision else { return }
+            switch result {
+            case .failure(let error):
+                finalizeOnMain(.failure(error))
+            case .success(let snapshot):
+                self.draft.notes = self.notes.string
+                let liveReportForBudget = self.draft.includeDiagnostics ? self.draft.report : ""
+                if liveReportForBudget == checkedReportForBudget {
+                    finalizeOnMain(.success(snapshot))
+                } else if Date() >= deadline {
+                    finalizeOnMain(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(ETIMEDOUT))))
+                } else {
+                    // Keep the replacement token and original deadline armed while rechecking
+                    // against the updated notes/diagnostics off the main thread (Q33-02).
+                    runBudgetRecheckOffMain(snapshot: snapshot, reportForBudget: liveReportForBudget)
+                }
+            }
+        }
+
+        guard tryAcquirePhysicalSlot() else {
+            DispatchQueue.main.async {
+                handleWorkerResultOnMain(.failure(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY))), initialReportForBudget)
+            }
             return
         }
         Self.documentReplaceQueue.async {
             let result = Result<FeedbackReproduction.Snapshot, Error> {
                 let snapshot = try reader(url)
-                // Q31-08 & Q32-02: Verify the full package budget (document + exact serialized
-                // report bytes + format-matched manifest.json) off-main BEFORE committing!
+                // Q31-08, Q32-02 & Q33-02: Verify the full package budget (document + exact
+                // serialized report bytes + format-matched manifest.json) strictly off-main!
                 let budgetOutcome = FeedbackReproduction.fitsWithinPackageBudgetDetailed(
                     source: snapshot.source,
                     mode: "document",
-                    diagnostics: capturedReportForBudget,
+                    diagnostics: initialReportForBudget,
                     incident: capturedIncidentID,
                     originalURL: url,
                     resources: [],
@@ -3263,10 +3364,10 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                 }
                 return snapshot
             }
-            Self.documentReplaceCapLock.lock()
-            Self.activeDocumentReplacePhysicalReads = max(0, Self.activeDocumentReplacePhysicalReads - 1)
-            Self.documentReplaceCapLock.unlock()
-            deliver(result)
+            releasePhysicalSlot()
+            DispatchQueue.main.async {
+                handleWorkerResultOnMain(result, initialReportForBudget)
+            }
         }
     }
 
@@ -3277,25 +3378,6 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     ) {
         switch result {
         case .success(let snapshot):
-            // Q32-02: Re-verify final in-memory package budget against CURRENT live notes and
-            // diagnostics right before adopting the replacement so mid-read edits that push the
-            // package past 20 MiB still keep `priorSelection` intact!
-            draft.notes = notes.string
-            let liveReportForBudget = draft.includeDiagnostics ? draft.report : ""
-            let finalBudget = FeedbackReproduction.fitsWithinPackageBudgetDetailed(
-                source: snapshot.source,
-                mode: "document",
-                diagnostics: liveReportForBudget,
-                incident: draft.incident.id,
-                originalURL: url,
-                resources: [],
-                provenance: "selected-at-report-time",
-                sourceFormat: FeedbackDocumentFormat.infer(from: url)
-            )
-            if finalBudget == .exceedsLimit {
-                commitChosenDocumentResult(.failure(CocoaError(.fileReadTooLarge)), url: url, priorSelection: priorSelection)
-                return
-            }
             // Mark user-chosen replacement files with selected-at-report-time provenance (H5-24) and
             // reset public sharing & prior upload links so replacements always start private (H6-15).
             draft.materialContext = .selectedAtReportTime(document: snapshot.source, url: url)

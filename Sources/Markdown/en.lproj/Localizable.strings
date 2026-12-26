@@ -886,3 +886,4 @@
 "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F.";
 "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again." = "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again.";
 "Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again." = "Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again.";
+"The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue.";

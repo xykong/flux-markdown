@@ -206,7 +206,7 @@ enum DocumentFinderReveal {
         pasteboard: NSPasteboard,
         onCopyFailure: ((URL) -> Void)?
     ) {
-        let incident = ErrorFeedback.capture(.link, error: error, reason: .resourceUnavailable)
+        let incident = ErrorFeedback.capture(.link, error: error, reason: .resourceUnavailable, useCachedPreferences: Thread.isMainThread)
         ErrorFeedback.present(
             incident,
             guidance: finderGuidanceKey,
@@ -229,7 +229,7 @@ enum DocumentFinderReveal {
     internal static func presentSelectablePathFallback(for originalURL: URL) {
         // Capture a safe clipboard-copy failure incident (path stays strictly local in the
         // selectable field and is NEVER included in diagnostics or the feedback report, H14-24).
-        let incident = ErrorFeedback.capture(.copy, reason: .operationFailed, stage: "finder-copy-path")
+        let incident = ErrorFeedback.capture(.copy, reason: .operationFailed, stage: "finder-copy-path", useCachedPreferences: Thread.isMainThread)
         let draft = IncidentDraft(incident)
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -258,7 +258,7 @@ enum DocumentFinderReveal {
         }
         revealAsync(url, activateFileViewer: activate, completion: { outcome in
             guard let presentation = failurePresentation(for: outcome, originalURL: url) else { return }
-            let incident = ErrorFeedback.capture(.link, error: presentation.error, reason: presentation.reason)
+            let incident = ErrorFeedback.capture(.link, error: presentation.error, reason: presentation.reason, useCachedPreferences: Thread.isMainThread)
             ErrorFeedback.present(
                 incident,
                 guidance: presentation.guidance,
