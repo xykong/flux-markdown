@@ -315,7 +315,11 @@ final class Round3HostAppTests: XCTestCase {
         )
         XCTAssertFalse(ok)
         XCTAssertEqual(helperAlerts.count, 2, "Second clipboard failure must show final selectable-URL alert instead of closing silently")
-        XCTAssertTrue((helperAlerts.last?.accessoryView as? NSTextField)?.isSelectable == true)
+        let helperLastAccessory = helperAlerts.last?.accessoryView
+        let helperURLField = (helperLastAccessory as? NSTextField)
+            ?? helperLastAccessory?.subviews.compactMap({ $0 as? NSTextField }).first
+        XCTAssertTrue(helperURLField?.isSelectable == true)
+        XCTAssertEqual(helperURLField?.stringValue, "https://example.com/release")
 
         // 2. AppUpdaterController.showUpdaterError
         var updaterAlerts: [NSAlert] = []

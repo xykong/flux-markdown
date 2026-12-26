@@ -2137,7 +2137,8 @@ enum PreviewFileReader {
         maxPrefixScanBytes: UInt64 = defaultMaxPrefixScanBytes,
         shouldCancel: (() -> Bool)? = nil,
         onRevisionOpened: ((PreviewFileRevision) -> Void)? = nil,
-        beforeFinalTailSeekForTesting: (() -> Void)? = nil
+        beforeFinalTailSeekForTesting: (() -> Void)? = nil,
+        beforePostReadStabilityCheckForTesting: (() -> Void)? = nil
     ) throws -> Snapshot {
         if shouldCancel?() == true { throw CocoaError(.userCancelled) }
         let (file, initialRevision, initialOpenFileRevision) = try openRegularFile(url, rejectSymlink: rejectSymlink)
@@ -2511,6 +2512,7 @@ enum PreviewFileReader {
                     }
                 }
             }
+            beforePostReadStabilityCheckForTesting?()
             let tailStability = evaluateTailReadStability(
                 file: file,
                 url: url,

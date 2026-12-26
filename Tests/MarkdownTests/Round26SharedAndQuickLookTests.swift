@@ -851,11 +851,12 @@ final class Round26SharedAndQuickLookTests: XCTestCase {
         let initialBody = "```mermaid\ngraph TD\n```\n"
         try initialBody.write(to: docURL, atomically: true, encoding: .utf8)
 
-        // 1. Append to file between opening size sample and final seek via beforeFinalTailSeekForTesting.
+        // 1. Append to file right after the verified small-file read completes (before final post-read
+        //    fstat stability check) so `observedPostReadSize > displayedEndByte` on a zero-origin capture.
         let grownSnap = try PreviewFileReader.readTail(
             docURL,
             window: 2 * 1024 * 1024,
-            beforeFinalTailSeekForTesting: {
+            beforePostReadStabilityCheckForTesting: {
                 if let handle = try? FileHandle(forWritingTo: docURL) {
                     _ = try? handle.seekToEnd()
                     try? handle.write(contentsOf: Data("\nAppended after open\n".utf8))

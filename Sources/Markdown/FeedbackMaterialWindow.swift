@@ -1707,17 +1707,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 sections.append("### \(heading)\(nameSuffix)\n\n\(slot.text)")
             }
             func appendUniqueNotes(_ heading: String, _ rawNotes: String, noteEditRevision: UInt64, isAlternateSnapshot: Bool) {
-                // H33-07: Suppress superseded older copies of the parent note (including after a
-                // deliberate clear or redaction in the parent) so archived export never reinserts
-                // removed private notes from a closed material editor!
+                // H33-07: Suppress superseded older copies of the parent note from the primary saved
+                // material state (including after a deliberate clear or redaction in the parent) so
+                // archived export never reinserts removed private notes from a closed material editor.
+                // Retained alternate versions explicitly preserved via Keep Both (isAlternateSnapshot)
+                // remain included when parent notes are present (H20-04), and are suppressed only if
+                // parent notes were cleared.
                 if let parentNotesEditRevision, noteEditRevision < parentNotesEditRevision {
                     if !isAlternateSnapshot || !parentNotesHasContent {
                         return
                     }
-                    if !rawNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        hasDistinctAlternateDiag = true
-                    }
-                    return
                 }
                 guard !rawNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       seenNotes.insert(Self.textCoverageSignature(rawNotes)).inserted else { return }
