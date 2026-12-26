@@ -389,7 +389,7 @@ class Round29ScriptsHardeningTests(unittest.TestCase):
                     (out_d / 'SHA256SUMS').write_text('{zip_sha}  FluxMarkdown.app.zip\\n', encoding='utf-8')
                     sys.exit(0)
                 if args[:1] == ['api'] and 'artifacts' in ' '.join(args):
-                    print(json.dumps({{'total_count': 1, 'artifacts': [{{'name': 'release-app', 'expired': False}}]}}))
+                    print(json.dumps({{'total_count': 1, 'artifacts': [{{'id': 1001, 'name': 'release-app', 'expired': False}}]}}))
                     sys.exit(0)
                 if args[:1] == ['api'] and '--jq' in args and '.full_name' in args:
                     print('xykong/flux-markdown')

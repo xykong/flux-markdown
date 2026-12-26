@@ -1166,7 +1166,7 @@ set -euo pipefail
 MODE=$(cat "{mode_f}")
 if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown" ]; then echo "xykong/flux-markdown"; exit 0; fi
 if [ "$1" = "api" ] && [[ "$2" == repos/xykong/flux-markdown/releases* ]]; then echo "[]"; exit 0; fi
-if [ "$1" = "api" ] && [[ "$*" == *"/artifacts"* ]]; then echo '[{{"artifacts":[{{"name":"release-app","expired":false}}]}}]'; exit 0; fi
+if [ "$1" = "api" ] && [[ "$*" == *"/artifacts"* ]]; then echo '[{{"total_count":1,"artifacts":[{{"id":1001,"name":"release-app","expired":false}}]}}]'; exit 0; fi
 if [ "$1" = "api" ] && [[ "$2" == repos/xykong/flux-markdown/actions/workflows/release-build.yml/runs* ]]; then
   if [[ "$2" == *"page=1"* ]]; then
     if [ "$MODE" = "cross-page-ambiguous" ]; then

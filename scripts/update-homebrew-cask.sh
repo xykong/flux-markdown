@@ -26,6 +26,20 @@ VERSION_ARG_PROVIDED=0
 REQUESTED_VERSION=""
 SCRIPT_ABS_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
 
+# B32-04: Validate GIT_INDEX_FILE separately for the tap checkout (and producing checkout when
+# inside git) BEFORE any inspection, manual recovery, or ref updates!
+if [ -n "${GIT_INDEX_FILE:-}" ]; then
+    if git -C "$REPO_ROOT" rev-parse --git-dir >/dev/null 2>&1; then
+        require_default_git_index_for_repo "$REPO_ROOT" "Homebrew cask update (source checkout)"
+    fi
+    if [ -d "$TAP_DIR" ] && git -C "$TAP_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+        require_default_git_index_for_repo "$TAP_DIR" "Homebrew cask update (tap repository)"
+    else
+        echo "❌ Error: Custom GIT_INDEX_FILE=${GIT_INDEX_FILE} is not supported during Homebrew cask updates; unset GIT_INDEX_FILE and retry." >&2
+        exit 1
+    fi
+fi
+
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --allow-dirty)

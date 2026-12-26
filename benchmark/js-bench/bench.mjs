@@ -72,17 +72,35 @@ const getArg = (name, defaultVal) => {
   const idx = args.indexOf(name);
   return idx >= 0 ? args[idx + 1] : defaultVal;
 };
-const WARMUP_RUNS = parseInt(getArg('--warmup', '3'));
-const BENCH_RUNS = parseInt(getArg('--iterations', '10'));
+function parseStrictIntArg(name, raw, minVal) {
+  const s = String(raw ?? '').trim();
+  if (!/^\d+$/.test(s)) {
+    throw new Error(`Invalid ${name}: expected integer >= ${minVal}, got ${JSON.stringify(raw)}`);
+  }
+  const n = Number.parseInt(s, 10);
+  if (!Number.isSafeInteger(n) || n < minVal) {
+    throw new Error(`Invalid ${name}: expected integer >= ${minVal}, got ${JSON.stringify(raw)}`);
+  }
+  return n;
+}
+
+const WARMUP_RUNS = parseStrictIntArg('--warmup', getArg('--warmup', '3'), 0);
+const BENCH_RUNS = parseStrictIntArg('--iterations', getArg('--iterations', '10'), 1);
+const COLD_WARMUP_RUNS = parseStrictIntArg('--cold-warmup', getArg('--cold-warmup', '3'), 0);
+const COLD_BENCH_RUNS = parseStrictIntArg('--cold-iterations', getArg('--cold-iterations', String(BENCH_RUNS)), 1);
 const FIXTURE_FILTER = getArg('--fixture', null); // e.g. "03-medium-code"
 
 // ─── Statistics helpers ──────────────────────────────────────────────────────
 function stats(samples) {
-  if (samples.length === 0) return { n: 0, mean: 0, median: 0, p95: 0, p99: 0, min: 0, max: 0, stddev: 0, cv: 0 };
+  // B32-27: Never report unmeasured empty sample sets as 0 ms, and compute exact singleton
+  // variance (`stddev=0, cv=0`) when n === 1 instead of dividing by (n - 1) -> NaN/null!
+  if (!Array.isArray(samples) || samples.length === 0) {
+    throw new Error('Cannot compute benchmark statistics from an empty sample set');
+  }
   const sorted = [...samples].sort((a, b) => a - b);
   const n = sorted.length;
   const mean = sorted.reduce((a, b) => a + b, 0) / n;
-  const variance = sorted.reduce((s, x) => s + (x - mean) ** 2, 0) / (n - 1);
+  const variance = n > 1 ? sorted.reduce((s, x) => s + (x - mean) ** 2, 0) / (n - 1) : 0;
   const stddev = Math.sqrt(variance);
   const pct = (p) => sorted[Math.min(Math.ceil((p / 100) * n) - 1, n - 1)];
   return {
@@ -222,9 +240,9 @@ async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureName) {
   const warmSamples = [];
   const allRuns = [];
 
-  // ── COLD runs (new page per iteration) ──────────────────────────────────
-  console.log(`     Cold runs (${WARMUP_RUNS + 3} iterations, first 3 discarded as browser warmup)...`);
-  const coldTotal = WARMUP_RUNS + 3; // 3 extra browser-level warmup
+  // ── COLD runs (new page per iteration; B32-27: decouple cold sample count from warmup!) ──
+  console.log(`     Cold runs (${COLD_WARMUP_RUNS} browser warmup + ${COLD_BENCH_RUNS} measured)...`);
+  const coldTotal = COLD_WARMUP_RUNS + COLD_BENCH_RUNS;
   for (let i = 0; i < coldTotal; i++) {
     const page = await browser.newPage();
     await page.goto(baseUrl);
@@ -234,12 +252,12 @@ async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureName) {
     const result = await measureOnPage(page, content, fixtureName);
     await page.close();
 
-    if (i >= 3) { // discard first 3 (browser-level warmup, not WKWebView cold)
+    if (i >= COLD_WARMUP_RUNS) {
       coldSamples.push(result.t_js_total_ms);
-      allRuns.push({ run_type: 'cold', iteration: i - 3, ...result });
+      allRuns.push({ run_type: 'cold', iteration: i - COLD_WARMUP_RUNS, ...result });
     }
 
-    const tag = i < 3 ? '(warmup)' : `cold-${i - 3}`;
+    const tag = i < COLD_WARMUP_RUNS ? `(warmup-${i})` : `cold-${i - COLD_WARMUP_RUNS}`;
     process.stdout.write(`     [${tag}] ${result.t_js_total_ms.toFixed(1)}ms\n`);
   }
 
@@ -358,6 +376,8 @@ async function main() {
       timestamp: new Date().toISOString(),
       warmup_runs: WARMUP_RUNS,
       bench_runs: BENCH_RUNS,
+      cold_warmup_runs: COLD_WARMUP_RUNS,
+      cold_bench_runs: COLD_BENCH_RUNS,
       renderer_path: INDEX_HTML,
       node_version: process.version,
       platform: process.platform,

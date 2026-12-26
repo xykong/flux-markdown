@@ -547,15 +547,49 @@ def main(argv=None) -> int:
             verify_post_tag_history(tag_commit, derived_pf, prep_only=True)
             resolved_write_pf = derived_pf
 
-        # B22-13: Acquire an exclusive writer lock BEFORE inspecting versioned or latest records
-        # and publishing, so concurrent direct writes and latest-only frozen records can never
-        # silently overwrite earlier evidence!
-        import fcntl
+        # B22-13 & B32-15: Acquire an exclusive writer lock under a bounded monotonic deadline
+        # BEFORE inspecting versioned or latest records and publishing!
+        import errno, fcntl, math, time as _time
+        def _acquire_manifest_lock_bounded(lp: Path) -> int:
+            raw_to = os.environ.get('FLUX_RELEASE_LOCK_TIMEOUT', '60').strip()
+            try:
+                to_val = float(raw_to)
+            except ValueError:
+                sys.exit(f'Invalid FLUX_RELEASE_LOCK_TIMEOUT: {raw_to!r}')
+            if not math.isfinite(to_val) or to_val < 0 or to_val > 86400:
+                sys.exit(f'FLUX_RELEASE_LOCK_TIMEOUT must be finite in [0, 86400], got {raw_to!r}')
+            dl = _time.monotonic() + to_val
+            fd = os.open(str(lp), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                first_probe = True
+                while True:
+                    if not first_probe and _time.monotonic() >= dl:
+                        raise TimeoutError(f'Timed out after {to_val}s waiting for release manifest lock {lp}')
+                    first_probe = False
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        if to_val > 0 and _time.monotonic() > dl:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                            raise TimeoutError(f'Timed out after {to_val}s waiting for release manifest lock {lp}')
+                        return fd
+                    except OSError as lock_err:
+                        if lock_err.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                            raise
+                    rem = dl - _time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError(f'Timed out after {to_val}s waiting for release manifest lock {lp}')
+                    _time.sleep(min(0.05, rem))
+            except BaseException:
+                os.close(fd)
+                raise
+
         versioned_record.parent.mkdir(parents=True, exist_ok=True)
         lock_path = versioned_record.parent / '.release-manifest.lock'
-        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
         try:
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            lock_fd = _acquire_manifest_lock_bounded(lock_path)
+        except TimeoutError as exc:
+            sys.exit(f'❌ {exc}')
+        try:
             # Formal manifest creation MUST bind to a verified prep-v<version>.json record (B7-05)
             # and refuses non-identical overwrite of EITHER an existing versioned manifest OR a
             # latest-only manifest for the same version (B7-01, B22-13).
@@ -583,17 +617,24 @@ def main(argv=None) -> int:
                         'refusing to overwrite frozen release evidence'
                     )
             def _check_other_unpublished_latest_record() -> None:
-                """B31-18: Under the manifest lock, refuse replacing a latest-only `release-manifest.json`
-                belonging to a DIFFERENT unpublished version unless its exact bytes are already durably
-                archived at `release-manifest-v<other>.json` or independently verified complete."""
+                """B31-18 & B32-14: Under the manifest lock, require a valid canonical version in
+                `release-manifest.json` before testing same-version equality; preserve any
+                unclassifiable/malformed latest-only record AND refuse replacing another unpublished
+                version unless archived or independently verified complete."""
                 if not latest_record.is_file():
                     return
                 raw_b = latest_record.read_bytes()
                 parsed_l = loads_unique_json(raw_b.decode('utf-8'), context=str(latest_record))
                 if not isinstance(parsed_l, dict):
                     sys.exit(f'Existing {latest_record} is not a valid manifest object; refusing to overwrite')
-                other_ver = str(parsed_l.get('version') or '').strip()
-                if not other_ver or other_ver == version:
+                raw_other_ver = parsed_l.get('version')
+                other_ver = raw_other_ver.strip() if isinstance(raw_other_ver, str) else ''
+                if not re.fullmatch(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', other_ver):
+                    sys.exit(
+                        f'Existing latest-only {latest_record} has missing or non-canonical version '
+                        f'({raw_other_ver!r}); preserving unclassifiable record and refusing to overwrite'
+                    )
+                if other_ver == version:
                     return
                 other_versioned = versioned_record.parent / f'release-manifest-v{other_ver}.json'
                 if other_versioned.is_file() and not other_versioned.is_symlink():
@@ -794,14 +835,39 @@ def main(argv=None) -> int:
                         # latest alias inside `.release-manifest.lock`, requiring the alias to still
                         # match the exact raw bytes originally classified for repair so a newer
                         # release's alias written while waiting for the lock is NEVER overwritten!
-                        import fcntl
+                        import errno as _errno_r, fcntl, math as _math_r, time as _time_r
                         lock_path = versioned_record.parent / '.release-manifest.lock'
+                        raw_to = os.environ.get('FLUX_RELEASE_LOCK_TIMEOUT', '60').strip()
+                        try:
+                            to_val = float(raw_to)
+                        except ValueError:
+                            sys.exit(f'Invalid FLUX_RELEASE_LOCK_TIMEOUT: {raw_to!r}')
+                        if not _math_r.isfinite(to_val) or to_val < 0 or to_val > 86400:
+                            sys.exit(f'FLUX_RELEASE_LOCK_TIMEOUT must be finite in [0, 86400], got {raw_to!r}')
+                        dl = _time_r.monotonic() + to_val
                         lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
                         try:
                             ready_hook = os.environ.get('FLUX_TEST_MANIFEST_REPAIR_READY_FILE', '').strip()
                             if ready_hook:
                                 Path(ready_hook).write_text('ready\n', encoding='utf-8')
-                            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+                            first_probe = True
+                            while True:
+                                if not first_probe and _time_r.monotonic() >= dl:
+                                    sys.exit(f'❌ Timed out after {to_val}s waiting for release manifest lock {lock_path} during alias repair')
+                                first_probe = False
+                                try:
+                                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                    if to_val > 0 and _time_r.monotonic() > dl:
+                                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                                        sys.exit(f'❌ Timed out after {to_val}s waiting for release manifest lock {lock_path} during alias repair')
+                                    break
+                                except OSError as lock_err:
+                                    if lock_err.errno not in (_errno_r.EWOULDBLOCK, _errno_r.EAGAIN):
+                                        raise
+                                rem = dl - _time_r.monotonic()
+                                if rem <= 0:
+                                    sys.exit(f'❌ Timed out after {to_val}s waiting for release manifest lock {lock_path} during alias repair')
+                                _time_r.sleep(min(0.05, rem))
                             if versioned_record.is_symlink() or not versioned_record.is_file():
                                 sys.exit(f'Frozen manifest {versioned_record} disappeared or became invalid during alias repair')
                             locked_versioned_bytes = versioned_record.read_bytes()

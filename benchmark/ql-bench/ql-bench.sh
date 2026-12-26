@@ -42,30 +42,84 @@ parse_args() {
 
 parse_args "$@"
 
+if ! [[ "$WARMUP_RUNS" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: --warmup must be a non-negative integer (got '$WARMUP_RUNS')" >&2
+    exit 1
+fi
+if ! [[ "$BENCH_RUNS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: --iterations must be a positive integer >= 1 (got '$BENCH_RUNS')" >&2
+    exit 1
+fi
+
 # ─── Dependencies ─────────────────────────────────────────────────────────────
 command -v "$QLMANAGE_BIN" &>/dev/null || { echo "ERROR: qlmanage not found ($QLMANAGE_BIN)" >&2; exit 1; }
 command -v python3         &>/dev/null || { echo "ERROR: python3 not found" >&2; exit 1; }
 command -v bc              &>/dev/null || { echo "ERROR: bc not found" >&2; exit 1; }
 
-# B31-35: Create an exclusive private temporary directory via mktemp -d and install the cleanup
-# trap ONLY after creation succeeds so PID recycling can never touch or delete an unowned directory!
+# B31-35 & B32-26: Create an exclusive private temporary directory via mktemp -d, install the
+# cleanup trap ONLY after creation succeeds, and preserve TEMP_DIR if any qlmanage child group
+# remained unresolved so cleanup never deletes a live worker's sample directory!
 mkdir -p "$RESULTS_DIR"
 TEMP_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/ql-bench.XXXXXX")
+UNRESOLVED_QL_GROUP_MARKER="$TEMP_DIR/.unresolved-ql-group"
 cleanup_temp_dir() {
+    if [[ -n "${UNRESOLVED_QL_GROUP_MARKER:-}" && -f "$UNRESOLVED_QL_GROUP_MARKER" ]]; then
+        echo "⚠️  Preserving $TEMP_DIR because a qlmanage worker group remained unresolved." >&2
+        return
+    fi
     if [[ -n "${TEMP_DIR:-}" && -d "$TEMP_DIR" && ! -L "$TEMP_DIR" ]]; then
         rm -rf "$TEMP_DIR"
     fi
 }
 trap cleanup_temp_dir EXIT
 
-# ─── Reset QuickLook cache (B31-34: require both resets to succeed boundedly) ──
+# ─── Reset QuickLook cache (B31-34, B32-26: track leader exit & group quiescence independently) ──
 reset_ql_cache() {
-    python3 - "$QLMANAGE_BIN" "$QL_SAMPLE_TIMEOUT" "$QL_RESET_SLEEP" <<'PYEOF'
-import os, signal, subprocess, sys, time
+    python3 - "$QLMANAGE_BIN" "$QL_SAMPLE_TIMEOUT" "$QL_RESET_SLEEP" "$UNRESOLVED_QL_GROUP_MARKER" <<'PYEOF'
+import errno, os, signal, subprocess, sys, time
 
 ql_bin = sys.argv[1]
 timeout_s = float(sys.argv[2])
 sleep_s = float(sys.argv[3])
+unresolved_marker = sys.argv[4]
+
+def pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+def quiesce_group(proc: subprocess.Popen) -> bool:
+    """Escalate TERM -> KILL on the whole process group while polling BOTH leader reap AND group
+    liveness independently so an exited leader never skips KILL for a surviving child (B32-26)."""
+    pgid = proc.pid
+    def _done() -> bool:
+        return proc.poll() is not None and not pgid_alive(pgid)
+    if _done():
+        return True
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+    td = time.monotonic() + 1.5
+    while time.monotonic() < td:
+        if _done():
+            return True
+        time.sleep(0.02)
+    if not _done():
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        kd = time.monotonic() + 2.0
+        while time.monotonic() < kd:
+            if _done():
+                return True
+            time.sleep(0.02)
+    return _done()
 
 def run_bounded(argv: list[str], label: str) -> None:
     proc = subprocess.Popen(
@@ -74,21 +128,21 @@ def run_bounded(argv: list[str], label: str) -> None:
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    timed_out = False
+    err = b""
     try:
         _, err = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
+        timed_out = True
+    quiesced = quiesce_group(proc)
+    if not quiesced:
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            with open(unresolved_marker, "w", encoding="utf-8") as mf:
+                mf.write(f"pgid={proc.pid}\nlabel={label}\n")
         except OSError:
             pass
-        try:
-            proc.wait(timeout=1.5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            proc.wait(timeout=2.0)
+        raise SystemExit(125)
+    if timed_out:
         raise SystemExit(f"ERROR: QuickLook cache reset ({label}) timed out after {timeout_s}s")
     if proc.returncode != 0:
         detail = (err or b"").decode("utf-8", "replace").strip()
@@ -101,17 +155,55 @@ if sleep_s > 0:
 PYEOF
 }
 
-# ─── Measure qlmanage -t for one file, requiring rc=0 and a fresh nonempty PNG (B31-34) ──
+# ─── Measure qlmanage -t for one file, requiring rc=0, fresh PNG & confirmed group quiescence (B31-34, B32-26) ──
 measure_one() {
     local filepath="$1"
     local out_dir="$2"
-    python3 - "$QLMANAGE_BIN" "$THUMBNAIL_SIZE" "$out_dir" "$filepath" "$QL_SAMPLE_TIMEOUT" <<'PYEOF'
+    python3 - "$QLMANAGE_BIN" "$THUMBNAIL_SIZE" "$out_dir" "$filepath" "$QL_SAMPLE_TIMEOUT" "$UNRESOLVED_QL_GROUP_MARKER" <<'PYEOF'
 import os, signal, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
-ql_bin, size, out_dir, filepath, timeout_raw = sys.argv[1:6]
+ql_bin, size, out_dir, filepath, timeout_raw, unresolved_marker = sys.argv[1:7]
 timeout_s = float(timeout_raw)
 sample_dir = Path(tempfile.mkdtemp(prefix="sample-", dir=out_dir))
+group_quiesced = False
+
+def pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+def quiesce_group(proc: subprocess.Popen) -> bool:
+    pgid = proc.pid
+    def _done() -> bool:
+        return proc.poll() is not None and not pgid_alive(pgid)
+    if _done():
+        return True
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+    td = time.monotonic() + 1.5
+    while time.monotonic() < td:
+        if _done():
+            return True
+        time.sleep(0.02)
+    if not _done():
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        kd = time.monotonic() + 2.0
+        while time.monotonic() < kd:
+            if _done():
+                return True
+            time.sleep(0.02)
+    return _done()
+
 try:
     t0 = time.monotonic_ns()
     proc = subprocess.Popen(
@@ -120,21 +212,22 @@ try:
         stderr=subprocess.PIPE,
         start_new_session=True,
     )
+    timed_out = False
+    err = b""
     try:
         _, err = proc.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired:
+        timed_out = True
+    group_quiesced = quiesce_group(proc)
+    if not group_quiesced:
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            with open(unresolved_marker, "w", encoding="utf-8") as mf:
+                mf.write(f"pgid={proc.pid}\nsample_dir={sample_dir}\n")
         except OSError:
             pass
-        try:
-            proc.wait(timeout=1.5)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-            proc.wait(timeout=2.0)
+        sys.stderr.write(f"ERROR: qlmanage -t worker group pgid={proc.pid} did not quiesce; preserving {sample_dir}\n")
+        raise SystemExit(125)
+    if timed_out:
         raise SystemExit(f"ERROR: qlmanage -t timed out after {timeout_s}s for {filepath}")
     elapsed_ms = (time.monotonic_ns() - t0) / 1_000_000.0
     if proc.returncode != 0:
@@ -151,15 +244,16 @@ try:
         raise SystemExit(f"ERROR: qlmanage -t exited 0 without producing a nonempty PNG thumbnail for {filepath}")
     print(f"{elapsed_ms:.3f}")
 finally:
-    for entry in list(sample_dir.iterdir()):
+    if group_quiesced:
+        for entry in list(sample_dir.iterdir()):
+            try:
+                entry.unlink()
+            except OSError:
+                pass
         try:
-            entry.unlink()
+            sample_dir.rmdir()
         except OSError:
             pass
-    try:
-        sample_dir.rmdir()
-    except OSError:
-        pass
 PYEOF
 }
 
@@ -205,6 +299,7 @@ log() { echo "$*" >&2; }
 
 benchmark_fixture() {
     local filepath="$1"
+    local row_out_file="$2"
     local fixture_name
     fixture_name=$(basename "$filepath")
     local size_kb
@@ -222,9 +317,13 @@ benchmark_fixture() {
     local cold_warmup=3
     log "     Cold runs ($cold_warmup warmup + $BENCH_RUNS measured)..."
     for ((i=0; i < cold_warmup + BENCH_RUNS; i++)); do
-        reset_ql_cache
-        local ms
-        ms=$(measure_one "$filepath" "$cold_out")
+        reset_ql_cache || return $?
+        local ms=""
+        ms=$(measure_one "$filepath" "$cold_out") || return $?
+        if [[ -z "$ms" ]]; then
+            log "ERROR: Empty cold timing for $fixture_name"
+            return 1
+        fi
         rm -f "$cold_out"/*.png 2>/dev/null || true
 
         if ((i < cold_warmup)); then
@@ -242,30 +341,41 @@ benchmark_fixture() {
     mkdir -p "$warm_out"
 
     for ((i=0; i < WARMUP_RUNS; i++)); do
-        local ms
-        ms=$(measure_one "$filepath" "$warm_out")
+        local ms=""
+        ms=$(measure_one "$filepath" "$warm_out") || return $?
+        if [[ -z "$ms" ]]; then
+            log "ERROR: Empty warm warmup timing for $fixture_name"
+            return 1
+        fi
         rm -f "$warm_out"/*.png 2>/dev/null || true
         log "     [warmup-${i}] ${ms}ms"
     done
 
     for ((i=0; i < BENCH_RUNS; i++)); do
-        local ms
-        ms=$(measure_one "$filepath" "$warm_out")
+        local ms=""
+        ms=$(measure_one "$filepath" "$warm_out") || return $?
+        if [[ -z "$ms" ]]; then
+            log "ERROR: Empty warm timing for $fixture_name"
+            return 1
+        fi
         rm -f "$warm_out"/*.png 2>/dev/null || true
         log "     [warm-${i}] ${ms}ms"
         warm_samples+=("$ms")
     done
 
-    local cold_csv
+    if (( ${#cold_samples[@]} != BENCH_RUNS || ${#warm_samples[@]} != BENCH_RUNS )); then
+        log "ERROR: Sample count mismatch for $fixture_name (cold=${#cold_samples[@]}, warm=${#warm_samples[@]}, expected=$BENCH_RUNS)"
+        return 1
+    fi
+
+    local cold_csv warm_csv cold_stats warm_stats
     cold_csv=$(IFS=','; echo "${cold_samples[*]}")
-    local warm_csv
     warm_csv=$(IFS=','; echo "${warm_samples[*]}")
 
-    local cold_stats warm_stats
-    cold_stats=$(compute_stats_json "$cold_csv")
-    warm_stats=$(compute_stats_json "$warm_csv")
+    cold_stats=$(compute_stats_json "$cold_csv") || return $?
+    warm_stats=$(compute_stats_json "$warm_csv") || return $?
 
-    echo "$fixture_name|$size_kb|$cold_stats|$warm_stats"
+    printf '%s|%s|%s|%s\n' "$fixture_name" "$size_kb" "$cold_stats" "$warm_stats" > "$row_out_file"
 }
 
 # ─── Main ─────────────────────────────────────────────────────────────────────
@@ -298,9 +408,15 @@ echo "  Fixtures: $(basename -a "${FIXTURE_FILES[@]}" | tr '\n' ' ')"
 echo ""
 
 declare -a fixture_results=()
+fixture_idx=0
 
 for filepath in "${FIXTURE_FILES[@]}"; do
-    row=$(benchmark_fixture "$filepath")
+    fixture_idx=$((fixture_idx + 1))
+    row_file="$TEMP_DIR/row-${fixture_idx}.txt"
+    # B32-25: Call benchmark_fixture OUTSIDE command substitution so `set -e` and explicit return
+    # codes from reset_ql_cache / measure_one propagate immediately!
+    benchmark_fixture "$filepath" "$row_file"
+    row=$(cat "$row_file")
     fixture_results+=("$row")
 done
 
@@ -326,13 +442,14 @@ TIMESTAMP=$(date +"%Y-%m-%d_%H-%M-%S")
 OUT_FILE="$RESULTS_DIR/ql-bench-${TIMESTAMP}.json"
 LATEST_FILE="$RESULTS_DIR/ql-bench-latest.json"
 
-python3 - "$OUT_FILE" "$LATEST_FILE" "${fixture_results[@]}" <<'PYEOF'
+python3 - "$OUT_FILE" "$LATEST_FILE" "$BENCH_RUNS" "${fixture_results[@]}" <<'PYEOF'
 import datetime, json, os, sys, tempfile
 from pathlib import Path
 
 out_file = Path(sys.argv[1])
 latest_file = Path(sys.argv[2])
-rows = sys.argv[3:]
+expected_runs = int(sys.argv[3])
+rows = sys.argv[4:]
 results = []
 for row in rows:
     parts = row.split('|', 3)
@@ -343,6 +460,11 @@ for row in rows:
     warm = json.loads(warm_json)
     if not cold or not warm:
         raise SystemExit(f"ERROR: missing stats for fixture {fname}")
+    if cold.get('n') != expected_runs or warm.get('n') != expected_runs:
+        raise SystemExit(
+            f"ERROR: incomplete sample counts for {fname} "
+            f"(cold.n={cold.get('n')}, warm.n={warm.get('n')}, expected={expected_runs})"
+        )
     results.append({
         'fixture': fname,
         'size_kb': int(size_kb),

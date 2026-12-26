@@ -329,6 +329,10 @@ class Round14ScriptsHardeningTests(unittest.TestCase):
             (repo / 'scripts/build-release-remotely.sh').write_text(
                 f'#!/bin/bash\n'
                 f'echo "ran" >> "{builder_runs}"\n'
+                f'if [ -n "${{FLUX_REMOTE_APP_RECEIPT_OUT:-}}" ]; then\n'
+                f'  mkdir -p "$(dirname "$FLUX_REMOTE_APP_RECEIPT_OUT")"\n'
+                f'  printf \'{{"app_path":"/tmp/dummy.app","app_tree_sha256":"%064d","commit":"%s","run_id":"1","version":"1.2.3"}}\\n\' 0 "$2" > "$FLUX_REMOTE_APP_RECEIPT_OUT"\n'
+                f'fi\n'
                 f'echo "/tmp/dummy.app"\n'
                 f'exit 0\n',
                 encoding='utf-8',

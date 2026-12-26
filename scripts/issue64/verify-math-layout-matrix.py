@@ -279,12 +279,26 @@ def main(argv: list[str] | None = None) -> int:
         validate_distinct_io_paths(files, output_path, bundle_output_path)
     except ValueError as exc:
         sys.exit(str(exc))
+    def _reject_duplicate_json_pairs(pairs: list[tuple[str, object]]) -> dict:
+        obj: dict = {}
+        for k, v in pairs:
+            if k in obj:
+                raise ValueError(f"Duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+
     cases: list[dict] = []
     for fp in files:
-        data = json.loads(
-            fp.read_text(encoding="utf-8"),
-            parse_constant=_reject_nonfinite_json_constant,
-        )
+        # B32-22: Reject duplicate keys AND non-finite numeric constants at first read so
+        # contradictory layout evidence can never be silently collapsed before bundling!
+        try:
+            data = json.loads(
+                fp.read_text(encoding="utf-8"),
+                object_pairs_hook=_reject_duplicate_json_pairs,
+                parse_constant=_reject_nonfinite_json_constant,
+            )
+        except Exception as exc:
+            sys.exit(f"Invalid JSON in {fp}: {exc}")
         if isinstance(data, dict) and isinstance(data.get("cases"), list):
             cases.extend(data["cases"])
         elif isinstance(data, list):

@@ -51,6 +51,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/release-repo-guard.sh
 source "$SCRIPT_DIR/release-repo-guard.sh"
 
+# B32-04: Reject non-default GIT_INDEX_FILE upfront BEFORE any inspection, recovery, or ref updates!
+require_default_git_index_for_repo "$PWD" "release publication"
+
 # B24-18, B25-05, B25-19, B26-01, B26-19: Guarded checkpoint finalization for manual Homebrew tap completion (--resume-manual).
 # Enforces canonical xykong/homebrew-tap policy, verifies live canonical remote readback BEFORE
 # advancing the formal publication checkpoint, holds both checkout + version release locks, and
@@ -78,6 +81,8 @@ if [ "$PUBLISH_MODE" = "finalize-homebrew" ]; then
         echo "❌ Error: Canonical homebrew-tap checkout required for formal finalization (not found at $FINALIZE_TAP_DIR)." >&2
         exit 1
     fi
+    require_default_git_index_for_repo "$REPO_ROOT" "Homebrew checkpoint finalization"
+    require_default_git_index_for_repo "$FINALIZE_TAP_DIR" "Homebrew checkpoint finalization (tap)"
     verify_origin_matches_target_repo "$CANONICAL_HOMEBREW_TAP_REPO" "$FINALIZE_TAP_DIR"
     acquire_checkout_release_lock ""
     acquire_release_operation_lock "xykong/flux-markdown" "$FINALIZE_HOMEBREW_VERSION"
@@ -1859,11 +1864,13 @@ fi
 record "github=complete sparkle=complete homebrew=pending (v$NEW_FULL_VERSION)" 1
 
 STAGE=homebrew
-# Pin canonical tap identity and reject local-origin bypasses; pass frozen private DMG snapshot & SHA-256 (B7-04, B10-04, B11-15, B22-25).
-HOMEBREW_TAP_REPO="$CANONICAL_HOMEBREW_TAP_REPO" \
-FLUX_ALLOW_LOCAL_TAP_ORIGIN=0 \
-FLUX_DMG_PATH="$PRIVATE_DMG_SNAPSHOT" \
-FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" \
+# Pin canonical tap identity and reject local-origin bypasses; pass frozen private DMG snapshot & SHA-256
+# and prevent any checkout GIT_INDEX_FILE from reaching the tap repository (B7-04, B10-04, B11-15, B22-25, B32-04).
+env -u GIT_INDEX_FILE \
+    HOMEBREW_TAP_REPO="$CANONICAL_HOMEBREW_TAP_REPO" \
+    FLUX_ALLOW_LOCAL_TAP_ORIGIN=0 \
+    FLUX_DMG_PATH="$PRIVATE_DMG_SNAPSHOT" \
+    FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" \
     ./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
 HOMEBREW_CHANNEL_STATUS="complete"
 COMPLETED=1

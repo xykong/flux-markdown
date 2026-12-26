@@ -439,8 +439,12 @@ run_supervised_stage_rc() {
         if ($timed_out) {
             exit(124);
         }
-        if ($forced_cleanup || !$reaped_status_valid) {
+        # B32-28: Keep distinct exit 123 for confirmed-drained forced cleanup vs 125 for unresolved/lost status!
+        if (!$reaped_status_valid) {
             exit(125);
+        }
+        if ($forced_cleanup) {
+            exit(123);
         }
         if (WIFEXITED($status)) {
             exit(WEXITSTATUS($status));
@@ -454,6 +458,9 @@ run_supervised_stage_rc() {
     if [ "$rc" -eq 124 ]; then
         _write_incomplete_stage_record "$run_dir" "$stage_name" "timed-out" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
         printf 'Issue 64 stage %s timed out after %ss\n' "$stage_name" "$timeout_sec" >&2
+    elif [ "$rc" -eq 123 ]; then
+        _write_incomplete_stage_record "$run_dir" "$stage_name" "forced-cleanup" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
+        printf 'Issue 64 stage %s required forced cleanup of surviving descendants (drained cleanly)\n' "$stage_name" >&2
     elif [ "$rc" -eq 125 ]; then
         _write_incomplete_stage_record "$run_dir" "$stage_name" "unresolved-group" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
         printf 'Issue 64 stage %s left unresolved process group or lost wait status\n' "$stage_name" >&2
@@ -474,9 +481,9 @@ run_supervised_stage() {
     local rc=0
     run_supervised_stage_rc "$stage_name" "$timeout_sec" "$stdout_path" "$stderr_path" "$run_dir" "$@" || rc=$?
     if [ "$rc" -ne 0 ]; then
-        # B25-44: Preserve `timed-out` (124), `unresolved-group` (125), `interrupted` (>128), and
-        # `invalid-timeout` (already recorded by run_supervised_stage_rc) without overwriting them as `failed`!
-        if [ "$rc" -ne 124 ] && [ "$rc" -ne 125 ] && [ "$rc" -le 128 ] && [ ! -f "$run_dir/incomplete-stage.json" ]; then
+        # B25-44 & B32-28: Preserve `forced-cleanup` (123), `timed-out` (124), `unresolved-group` (125),
+        # `interrupted` (>128), and `invalid-timeout` without overwriting them as `failed`!
+        if [ "$rc" -ne 123 ] && [ "$rc" -ne 124 ] && [ "$rc" -ne 125 ] && [ "$rc" -le 128 ] && [ ! -f "$run_dir/incomplete-stage.json" ]; then
             _write_incomplete_stage_record "$run_dir" "$stage_name" "failed" "$rc" "$timeout_sec" "$stdout_path" "$stderr_path"
         fi
         return "$rc"

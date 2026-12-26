@@ -1000,11 +1000,14 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   }
 
   if (explicitResetBaseline || needsReconcileBaseline) {
-    delete state.pending;
-    delete state.unverifiedCommentTimestamps;
+    // B32-30: Construct a fresh baseline state clearing ALL cursor-derived fields (including
+    // `pending`, `unverifiedCommentTimestamps`, AND `inconsistentObservations`) so removed
+    // comments never retain obsolete discrepancy records after a baseline reset!
+    const nextGen = advanceGeneration(state, effectiveFloor);
+    for (const k of Object.keys(state)) delete state[k];
     Object.assign(state, {
       version: 1,
-      generation: advanceGeneration(state, effectiveFloor),
+      generation: nextGen,
       metadata: metadata(issue),
       comments: Object.fromEntries(comments.map(c => [String(c.id), c.updated_at])),
       commentDigests: Object.fromEntries(comments.map(c => [String(c.id), commentContentDigest(c)])),
@@ -1036,10 +1039,11 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     if (!allowBaselineInit) {
       throw new Error('Upstream watch state missing (possible cache eviction); refusing silent baseline reset. Re-run with initialize_baseline=true after manual verification.');
     }
-    delete state.pending;
+    const nextGen = advanceGeneration(state, effectiveFloor);
+    for (const k of Object.keys(state)) delete state[k];
     Object.assign(state, {
       version: 1,
-      generation: advanceGeneration(state, effectiveFloor),
+      generation: nextGen,
       metadata: metadata(issue),
       comments: Object.fromEntries(comments.map(c => [String(c.id), c.updated_at])),
       commentDigests: Object.fromEntries(comments.map(c => [String(c.id), commentContentDigest(c)])),

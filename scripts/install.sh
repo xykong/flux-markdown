@@ -310,6 +310,39 @@ if (!$write_atomic_owner->()) {
     $bounded_kill_reap->();
     exit 125;
 }
+if (defined $ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_DELAY_MS} && $ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_DELAY_MS} =~ /^\d+$/ && $ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_DELAY_MS} > 0) {
+    sleep($ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_DELAY_MS} / 1000.0);
+}
+if (defined $ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_SIGNAL} && $ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_SIGNAL} =~ /^(1|2|15)$/) {
+    $interrupted_sig ||= ($ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_SIGNAL} + 0);
+}
+# B32-18: Recheck signal, parent liveness, and shared monotonic deadline BEFORE opening the gate!
+if ($interrupted_sig || getppid() != $orig_ppid || $now->() >= $deadline) {
+    my $pre_sig = $interrupted_sig;
+    my $pre_orphan = (getppid() != $orig_ppid) ? 1 : 0;
+    my $pre_expired = (!$pre_sig && !$pre_orphan && $now->() >= $deadline) ? 1 : 0;
+    close($gate_w);
+    $SIG{HUP} = "IGNORE";
+    $SIG{INT} = "IGNORE";
+    $SIG{TERM} = "IGNORE";
+    my $reap_dl = $now->() + 1.0;
+    my $pre_reaped = 0;
+    while ($now->() < $reap_dl) {
+        my $w = waitpid($pid, WNOHANG);
+        if ($w == $pid || $w < 0) { $pre_reaped = 1; }
+        last if $pre_reaped && !$group_alive->();
+        sleep 0.01;
+    }
+    if (!$pre_reaped || $group_alive->()) {
+        $bounded_kill_reap->();
+        exit 125 if $group_alive->();
+    } else {
+        $retire_owner->();
+    }
+    exit(128 + $pre_sig) if $pre_sig;
+    exit(124) if $pre_expired;
+    exit(143);
+}
 my $nw = POSIX::write(fileno($gate_w), "G", 1);
 close($gate_w);
 if (!defined($nw) || $nw != 1) {
@@ -1758,13 +1791,15 @@ PY
 check_unresolved_owner_marker() {
     local marker_path="$1"
     local shared_deadline="${2:-}"
+    local zero_budget="${3:-0}"
     if [ -e "$marker_path" ] || [ -L "$marker_path" ]; then
         if [ -L "$marker_path" ] || [ ! -f "$marker_path" ]; then
             echo "❌ Invalid installer ownership marker $marker_path; resolve manually before retrying." >&2
             return 1
         fi
         if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
-            my ($path, $timeout, $abs_dl) = @ARGV;
+            my ($path, $timeout, $abs_dl, $is_zero) = @ARGV;
+            $is_zero = (defined($is_zero) && $is_zero eq "1") ? 1 : 0;
             open(my $fh, "<", $path) or do {
                 warn "Unreadable installer ownership marker $path ($!); refusing overlapping install.\n";
                 exit 2;
@@ -1782,26 +1817,29 @@ check_unresolved_owner_marker() {
                 $dl = $abs_dl + 0;
             } else {
                 die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0 && $timeout <= 86400;
+                $is_zero = 1 if ($timeout + 0) == 0;
                 $dl = clock_gettime(CLOCK_MONOTONIC) + $timeout;
             }
-            my $first_probe = 1;
             while (1) {
-                if (!$first_probe && clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+                if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) >= $dl) {
                     exit 1;
                 }
-                $first_probe = 0;
                 $! = 0;
                 my $alive = kill(0, -$pgid) > 0 || $! == POSIX::EPERM;
                 if (!$alive) {
+                    if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) > $dl) {
+                        exit 1;
+                    }
                     unlink($path) or do { warn "Could not remove retired ownership marker $path: $!\n"; exit 2; };
                     exit 0;
                 }
+                exit 1 if $is_zero;
                 my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
                 exit 1 if $rem <= 0;
                 my $sl = $rem < 0.05 ? $rem : 0.05;
                 sleep($sl);
             }
-        ' -- "$marker_path" "$LOCK_TIMEOUT" "$shared_deadline"; then
+        ' -- "$marker_path" "$LOCK_TIMEOUT" "$shared_deadline" "$zero_budget"; then
             echo "❌ A previous installer helper ownership marker ($marker_path) is active or invalid; refusing overlapping install." >&2
             return 1
         fi
@@ -1811,20 +1849,23 @@ check_unresolved_owner_marker() {
 
 # OS-managed exclusive flock(2): ALWAYS acquire shared per-user Quick Look lock (FD 8) BEFORE
 # destination-directory lock (FD 9) so different APP_DIR installs serialize Quick Look mutations (B11-30, B14-11).
-# B22-10: Validate finite LOCK_TIMEOUT in [0, 86400] and share ONE monotonic acquisition deadline across
-# both locks and both unresolved-owner marker checks, rejecting post-deadline admission!
+# B22-10 & B32-17: Validate finite LOCK_TIMEOUT in [0, 86400] and share ONE monotonic acquisition deadline across
+# both locks and both unresolved-owner marker checks, checking BEFORE and AFTER every probe while keeping
+# a dedicated nonblocking one-shot mode for LOCK_TIMEOUT == 0!
 acquire_install_lock() {
-    local acq_deadline=""
-    if ! acq_deadline=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
+    local acq_meta="" acq_deadline="" acq_zero_budget="0"
+    if ! acq_meta=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
         my $t = shift @ARGV;
         if (!defined($t) || $t !~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ || ($t + 0) < 0 || ($t + 0) > 86400) {
             warn "Invalid FLUX_INSTALL_LOCK_TIMEOUT: expected finite number in [0, 86400], got " . ($t // "<undef>") . "\n";
             exit 1;
         }
-        printf "%.9f\n", clock_gettime(CLOCK_MONOTONIC) + ($t + 0);
+        my $val = $t + 0;
+        printf "%.9f %d\n", clock_gettime(CLOCK_MONOTONIC) + $val, ($val == 0 ? 1 : 0);
     ' -- "$LOCK_TIMEOUT"); then
         return 1
     fi
+    read -r acq_deadline acq_zero_budget <<<"$acq_meta"
     local ql_lock_dir
     ql_lock_dir=$(/usr/bin/dirname "$QL_USER_LOCK_FILE")
     if [ -L "$ql_lock_dir" ]; then
@@ -1842,19 +1883,24 @@ acquire_install_lock() {
     fi
     exec 8<>"$QL_USER_LOCK_FILE"
     if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
-        my $deadline = shift @ARGV;
+        my ($deadline, $is_zero) = @ARGV;
         die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
         $deadline += 0;
+        $is_zero = (defined($is_zero) && $is_zero eq "1") ? 1 : 0;
         my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
         open(my $fh, "+<&=", 8) or die "fdopen 8 failed: $!\n";
         my $marked = 0;
-        my $first_probe = 1;
         while (1) {
-            if (!$first_probe && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
+            if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
                 exit 11;
             }
-            $first_probe = 0;
-            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            if (flock($fh, LOCK_EX | LOCK_NB)) {
+                if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+                    flock($fh, LOCK_UN);
+                    exit 11;
+                }
+                exit 0;
+            }
             if (!$marked && length($contention_file)) {
                 if (open(my $cf, ">", $contention_file)) {
                     print $cf "contended\n";
@@ -1862,20 +1908,25 @@ acquire_install_lock() {
                 }
                 $marked = 1;
             }
+            exit 11 if $is_zero;
             my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
             exit 11 if $rem <= 0;
             my $sl = $rem < 0.05 ? $rem : 0.05;
             sleep($sl);
         }
-    ' "$acq_deadline"; then
+    ' "$acq_deadline" "$acq_zero_budget"; then
         { exec 8>&-; } 2>/dev/null || true
         echo "❌ Timed out waiting for shared per-user Quick Look installer lock: $QL_USER_LOCK_FILE" >&2
         return 1
     fi
     QL_USER_LOCK_ACQUIRED=true
-    if ! check_unresolved_owner_marker "$QL_USER_UNRESOLVED_FILE" "$acq_deadline"; then
+    if ! check_unresolved_owner_marker "$QL_USER_UNRESOLVED_FILE" "$acq_deadline" "$acq_zero_budget"; then
         release_install_lock
         return 1
+    fi
+
+    if [ -n "${FLUX_TEST_DELAY_BETWEEN_LOCKS_MS:-}" ] && [[ "$FLUX_TEST_DELAY_BETWEEN_LOCKS_MS" =~ ^[0-9]+$ ]] && [ "$FLUX_TEST_DELAY_BETWEEN_LOCKS_MS" -gt 0 ]; then
+        /usr/bin/perl -MTime::HiRes=sleep -e 'sleep($ARGV[0] / 1000.0)' -- "$FLUX_TEST_DELAY_BETWEEN_LOCKS_MS"
     fi
 
     mkdir -p "$APP_DIR"
@@ -1886,19 +1937,24 @@ acquire_install_lock() {
     fi
     exec 9<>"$LOCK_FILE"
     if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
-        my $deadline = shift @ARGV;
+        my ($deadline, $is_zero) = @ARGV;
         die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
         $deadline += 0;
+        $is_zero = (defined($is_zero) && $is_zero eq "1") ? 1 : 0;
         my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
         open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
         my $marked = 0;
-        my $first_probe = 1;
         while (1) {
-            if (!$first_probe && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
+            if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
                 exit 11;
             }
-            $first_probe = 0;
-            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            if (flock($fh, LOCK_EX | LOCK_NB)) {
+                if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+                    flock($fh, LOCK_UN);
+                    exit 11;
+                }
+                exit 0;
+            }
             if (!$marked && length($contention_file)) {
                 if (open(my $cf, ">", $contention_file)) {
                     print $cf "contended\n";
@@ -1906,19 +1962,20 @@ acquire_install_lock() {
                 }
                 $marked = 1;
             }
+            exit 11 if $is_zero;
             my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
             exit 11 if $rem <= 0;
             my $sl = $rem < 0.05 ? $rem : 0.05;
             sleep($sl);
         }
-    ' "$acq_deadline"; then
+    ' "$acq_deadline" "$acq_zero_budget"; then
         { exec 9>&-; } 2>/dev/null || true
         echo "❌ Timed out waiting for concurrent installer lock: $LOCK_FILE" >&2
         release_install_lock
         return 1
     fi
     LOCK_ACQUIRED=true
-    if ! check_unresolved_owner_marker "$LOCK_UNRESOLVED_FILE" "$acq_deadline"; then
+    if ! check_unresolved_owner_marker "$LOCK_UNRESOLVED_FILE" "$acq_deadline" "$acq_zero_budget"; then
         release_install_lock
         return 1
     fi
@@ -2283,7 +2340,24 @@ if not stage_dir and staged_path:
     cand_sd = os.path.dirname(staged_path)
     if os.path.basename(cand_sd).startswith(".flux-dev-install.") and os.path.dirname(cand_sd) == os.path.dirname(target_app):
         stage_dir = cand_sd
-owner_uid_str = str(rec.get("user_uid") or "")
+# B32-08: Normalize both string AND non-negative integer UIDs (without dropping 0!), reject
+# malformed values, require valid user_uid on v2 journals, and use disk owner fallback ONLY on v1!
+def _normalize_journal_uid(record_obj: dict) -> str:
+    if "user_uid" in record_obj:
+        raw_u = record_obj["user_uid"]
+        if type(raw_u) is int and raw_u >= 0:
+            return str(raw_u)
+        if isinstance(raw_u, str) and raw_u.isdigit():
+            return raw_u
+        sys.exit(f"❌ Malformed user_uid ({raw_u!r}) in interrupted transaction {txn_path}; preserving record untouched.")
+    if eff_schema >= 2:
+        sys.exit(f"❌ Missing required user_uid in v{eff_schema} transaction {txn_path}; preserving record untouched.")
+    try:
+        return str(os.lstat(txn_path).st_uid)
+    except OSError as exc:
+        sys.exit(f"❌ Could not determine disk owner of legacy journal {txn_path} ({exc}); preserving untouched.")
+
+owner_uid_str = _normalize_journal_uid(rec)
 
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
 libc.renameatx_np.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
@@ -2724,7 +2798,14 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
             sys.exit(f"❌ Failed to unlink terminal rollback journal {txn_path} ({exc}); next run will retire it cleanly.")
         print("TXN_HAS_POST_STEPS=false")
         return
+    effective_uid = _normalize_journal_uid(record)
+    if effective_uid != str(os.getuid()):
+        sys.exit(
+            f"❌ Interrupted rollback journal belongs to uid={effective_uid} (current uid={os.getuid()}); "
+            f"refusing user-scoped recovery and retaining {txn_path} untouched."
+        )
     record = dict(record)
+    record["user_uid"] = effective_uid
     record["phase"] = "rollback"
     record["bundle_pending"] = False
     record["reregister_pending"] = bool(record.get("reregister_pending", False))
@@ -2741,7 +2822,7 @@ def emit_post_steps(record: dict, *, cleanup_stage_if_done: bool = False) -> Non
     print(f"TXN_QL_PREFS_SNAP={shlex.quote(str(record.get('ql_prefs_snapshot') or ''))}")
     print(f"TXN_QL_PREFS_MARKER={shlex.quote(str(record.get('ql_prefs_write_marker') or ''))}")
     print(f"TXN_QL_ELEC_MARKER={shlex.quote(str(record.get('ql_election_write_marker') or ''))}")
-    print(f"TXN_OWNER_UID={shlex.quote(str(record.get('user_uid') or ''))}")
+    print(f"TXN_OWNER_UID={shlex.quote(effective_uid)}")
     print(f"TXN_ROLLBACK_SLOT={shlex.quote(str(record.get('rollback_slot') or ''))}")
     print(f"TXN_BACKUP_PATH={shlex.quote(str(record.get('backup') or bak))}")
     print(f"TXN_BACKUP_ID={shlex.quote(bak_id)}")
@@ -3057,10 +3138,9 @@ PY_TXN_REC
         fi
     fi
 
-    # B22-07: Check journal owner UID BEFORE ALL user-scoped post-steps (including re-registration!)
-    # so another user's session NEVER executes or clears A's pending re-registration or QL recovery!
-    if [ -n "$TXN_OWNER_UID" ] && [ "$TXN_OWNER_UID" != "$cur_uid" ]; then
-        echo "❌ Interrupted rollback journal belongs to uid=$TXN_OWNER_UID (current uid=$cur_uid); refusing user-scoped recovery and retaining $TXN_FILE." >&2
+    # B22-07 & B32-08: Require a valid matching owner UID BEFORE ALL user-scoped post-steps!
+    if ! [[ "$TXN_OWNER_UID" =~ ^[0-9]+$ ]] || [ "$TXN_OWNER_UID" != "$cur_uid" ]; then
+        echo "❌ Interrupted rollback journal belongs to uid=${TXN_OWNER_UID:-unknown} (current uid=$cur_uid); refusing user-scoped recovery and retaining $TXN_FILE." >&2
         return 1
     fi
 

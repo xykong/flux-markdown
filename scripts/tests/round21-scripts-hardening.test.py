@@ -813,7 +813,7 @@ class Round21ScriptsHardeningTests(unittest.TestCase):
                 f'    print(json.dumps({{"databaseId": int(rid), "status": "completed", "conclusion": "success", "headSha": sha, "url": f"https://github.com/xykong/flux-markdown/actions/runs/{{rid}}"}}))\n'
                 f'    sys.exit(0)\n'
                 f'if args[:1] == ["api"] and any("/artifacts" in a for a in args):\n'
-                f'    print(json.dumps([{{"artifacts": [{{"name": "release-app", "expired": False}}]}}]))\n'
+                f'    print(json.dumps([{{"total_count": 1, "artifacts": [{{"id": 1001, "name": "release-app", "expired": False}}]}}]))\n'
                 f'    sys.exit(0)\n'
                 f'if args[:2] == ["run", "download"]:\n'
                 f'    rid = args[2]\n'

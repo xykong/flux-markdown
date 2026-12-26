@@ -428,10 +428,43 @@ if Path(wai_path).is_file():
     _wai_spec.loader.exec_module(_wai)
 
 _appcast_p = Path(path)
-_lock_path = _appcast_p.parent / f'.{_appcast_p.name}.lock'
-_lock_path.parent.mkdir(parents=True, exist_ok=True)
-_lock_fd = os.open(str(_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
-fcntl.flock(_lock_fd, fcntl.LOCK_EX)
+if _wai is not None and hasattr(_wai, 'acquire_appcast_lock_fd'):
+    _lock_fd, _lock_path = _wai.acquire_appcast_lock_fd(_appcast_p)
+else:
+    import errno as _errno_ga, math as _math_ga, time as _time_ga
+    _raw_to = os.environ.get('FLUX_RELEASE_LOCK_TIMEOUT', '60').strip()
+    try:
+        _to_val = float(_raw_to)
+    except ValueError:
+        sys.exit(f'❌ Invalid FLUX_RELEASE_LOCK_TIMEOUT: {_raw_to!r}')
+    if not _math_ga.isfinite(_to_val) or _to_val < 0 or _to_val > 86400:
+        sys.exit(f'❌ FLUX_RELEASE_LOCK_TIMEOUT must be finite in [0, 86400], got {_raw_to!r}')
+    _dl = _time_ga.monotonic() + _to_val
+    _lock_path = _appcast_p.parent / f'.{_appcast_p.name}.lock'
+    _lock_path.parent.mkdir(parents=True, exist_ok=True)
+    _lock_fd = os.open(str(_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    _first = True
+    while True:
+        if not _first and _time_ga.monotonic() >= _dl:
+            os.close(_lock_fd)
+            sys.exit(f'❌ Timed out after {_to_val}s waiting for appcast lock {_lock_path}')
+        _first = False
+        try:
+            fcntl.flock(_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _to_val > 0 and _time_ga.monotonic() > _dl:
+                fcntl.flock(_lock_fd, fcntl.LOCK_UN)
+                os.close(_lock_fd)
+                sys.exit(f'❌ Timed out after {_to_val}s waiting for appcast lock {_lock_path}')
+            break
+        except OSError as _le:
+            if _le.errno not in (_errno_ga.EWOULDBLOCK, _errno_ga.EAGAIN):
+                os.close(_lock_fd)
+                raise
+        _rem = _dl - _time_ga.monotonic()
+        if _rem <= 0:
+            os.close(_lock_fd)
+            sys.exit(f'❌ Timed out after {_to_val}s waiting for appcast lock {_lock_path}')
+        _time_ga.sleep(min(0.05, _rem))
 def _release_appcast_lock():
     try:
         fcntl.flock(_lock_fd, fcntl.LOCK_UN)

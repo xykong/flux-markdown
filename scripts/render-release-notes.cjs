@@ -717,17 +717,41 @@ function stripAllowedArtworkPrefix(markdownText) {
     return suffixes[suffixes.length - 1];
 }
 
+function extractHtmlAnchors(htmlText) {
+    const anchors = [];
+    const re = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')[^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while ((m = re.exec(htmlText)) !== null) {
+        const rawHref = m[1] !== undefined ? m[1] : m[2];
+        const innerText = decodeHtmlEntities(String(m[3] || '').replace(/<[^>]+>/g, '')).trim();
+        anchors.push({ href: decodeHtmlEntities(rawHref), text: innerText });
+    }
+    return anchors;
+}
+
+function normalizeGitHubProfileUsername(href) {
+    const m = String(href || '').trim().match(/^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/?$/i);
+    return m ? m[1].toLowerCase() : null;
+}
+
 function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
     const tokens = Array.isArray(preParsedTokens) ? preParsedTokens : mdSafe.parse(markdownText, {});
     const items = [];
     const blocks = [];
     const links = [];
     const handles = new Set();
+    // B32-11: Track raw HTML anchor markup in prose AND per-inline handle-to-profile-anchor bindings
+    // so non-clickable credits (`<a href="...">@user</a>` or bare `@user`) never pass parity!
+    const rawHtmlAnchorSnippets = [];
+    const proseHandleAudits = [];
 
     function walkInline(inlineTok) {
         if (!inlineTok || !Array.isArray(inlineTok.children)) return;
         let activeHref = null;
         let activeText = '';
+        const itemLinks = [];
+        const itemProseHandles = [];
+        const handleRe = /(?:^|[^A-Za-z0-9._%+-])(@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})))\b/g;
         for (const c of inlineTok.children) {
             if (c.type === 'link_open') {
                 activeHref = c.attrGet('href') || '';
@@ -736,7 +760,9 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
                 if (activeHref !== null) {
                     // Store structured { text, href } pairs so `|` in link text or `&` in query
                     // parameters never corrupt link verification (B9-14).
-                    links.push({ text: activeText.trim(), href: activeHref });
+                    const pair = { text: activeText.trim(), href: activeHref };
+                    links.push(pair);
+                    itemLinks.push(pair);
                 }
                 activeHref = null;
                 activeText = '';
@@ -744,7 +770,29 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
                 if (activeHref !== null) activeText += c.content;
                 const found = c.content.match(/@[A-Za-z0-9][A-Za-z0-9-]*/g) || [];
                 for (const h of found) handles.add(h);
+                if (c.type === 'text') {
+                    const rawAnchorMatch = c.content.match(/<\s*a\b[^>]*>/i);
+                    if (rawAnchorMatch) {
+                        rawHtmlAnchorSnippets.push(rawAnchorMatch[0]);
+                    }
+                    handleRe.lastIndex = 0;
+                    let hm;
+                    while ((hm = handleRe.exec(c.content)) !== null) {
+                        itemProseHandles.push({
+                            handle: hm[1],
+                            username: hm[2].toLowerCase(),
+                            linkedHref: activeHref,
+                        });
+                    }
+                }
             }
+        }
+        if (itemProseHandles.length > 0) {
+            proseHandleAudits.push({
+                renderedHtml: mdSafe.renderer.renderInline(inlineTok.children, mdSafe.options, {}),
+                handles: itemProseHandles,
+                links: itemLinks,
+            });
         }
     }
 
@@ -826,8 +874,53 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
         contentUnits,
         links,
         handles: [...handles].sort(),
+        rawHtmlAnchorSnippets,
+        proseHandleAudits,
         html: mdSafe.render(markdownText),
     };
+}
+
+function validateClickableCreditAnchors(semantics, sparkleHtml, version) {
+    // B32-11: Reject raw HTML anchor tags in prose (which mdSafe escapes to literal `&lt;a ...&gt;`)
+    // AND require every prose `@handle` credit to render as a clickable GitHub profile anchor
+    // alongside any linked issue/PR URL in the same change item!
+    if (semantics.rawHtmlAnchorSnippets.length > 0) {
+        throw new Error(
+            `Unsupported raw HTML anchor markup (${semantics.rawHtmlAnchorSnippets[0]}) in release notes for v${version}; ` +
+            'use Markdown link syntax [@user](https://github.com/user) so Sparkle renders a clickable link.'
+        );
+    }
+    const allAnchors = extractHtmlAnchors(sparkleHtml);
+    for (const audit of semantics.proseHandleAudits) {
+        const itemAnchors = extractHtmlAnchors(audit.renderedHtml);
+        for (const entry of audit.handles) {
+            const linkedUser = normalizeGitHubProfileUsername(entry.linkedHref);
+            if (!linkedUser || linkedUser !== entry.username) {
+                throw new Error(
+                    `Attribution handle ${entry.handle} in v${version} is not a clickable Markdown GitHub profile link; ` +
+                    `use [${entry.handle}](https://github.com/${entry.handle.slice(1)}).`
+                );
+            }
+            const hasClickableItemProfile = itemAnchors.some(
+                a => normalizeGitHubProfileUsername(a.href) === entry.username && a.text.toLowerCase().includes(entry.handle.toLowerCase())
+            );
+            const hasClickableSparkleProfile = allAnchors.some(
+                a => normalizeGitHubProfileUsername(a.href) === entry.username && a.text.toLowerCase().includes(entry.handle.toLowerCase())
+            );
+            if (!hasClickableItemProfile || !hasClickableSparkleProfile) {
+                throw new Error(
+                    `Attribution handle ${entry.handle} in v${version} did not render as a clickable GitHub profile anchor in Sparkle HTML.`
+                );
+            }
+        }
+        for (const link of audit.links) {
+            if (link.href && !itemAnchors.some(a => a.href === link.href)) {
+                throw new Error(
+                    `Link destination ${link.href} missing from rendered change item in Sparkle HTML for v${version}.`
+                );
+            }
+        }
+    }
 }
 
 function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
@@ -870,6 +963,8 @@ function verifyReleaseNotesParity(notesMarkdown, stagedChangelog, version) {
         );
     }
     const sparkleHtml = renderReleaseNotes(stagedChangelog, version);
+    validateClickableCreditAnchors(fromGitHub, sparkleHtml, version);
+    validateClickableCreditAnchors(fromSparkle, sparkleHtml, version);
     const renderedHrefs = extractHtmlLinkHrefs(sparkleHtml);
     for (const entry of fromOriginalSection.links) {
         if (entry.href && !renderedHrefs.has(entry.href)) {

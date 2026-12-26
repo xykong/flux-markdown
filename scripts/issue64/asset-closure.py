@@ -657,8 +657,11 @@ _HTML5_ASCII_WS = frozenset('\t\n\f\r ')
 class EntryAssetParser:
     """Deterministic HTML5 entry scanner consistent across Python 3.9 through 3.14+ (B25-35, B29-17, B30-12, B31-11, B31-25)."""
     _RESOURCE_ATTRS = frozenset({'type', 'src', 'href', 'rel', 'media', 'disabled', 'nomodule'})
+    # B32-10: In scripting-enabled HTML5 parsing, <noscript> is a RAWTEXT element (just like
+    # <style>/<textarea>/<xmp>/<iframe>/<noembed>/<noframes>), so `</template>` inside `<noscript>`
+    # is raw text and MUST NEVER close an enclosing `<template>`!
     _RAWTEXT_AND_RCDATA_ELEMENTS = frozenset(
-        {'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes'}
+        {'script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript'}
     )
     _RAWTEXT_END_PATTERNS = {
         tag: re.compile(rf'</{tag}(?:[\t\n\f\r /][^>]*)?>', re.IGNORECASE)
@@ -741,7 +744,7 @@ class EntryAssetParser:
                 gt = html.find('>', j)
                 if gt < 0:
                     break
-                if close_name in ('template', 'noscript') and inert_stack:
+                if close_name == 'template' and inert_stack:
                     for idx in range(len(inert_stack) - 1, -1, -1):
                         if inert_stack[idx] == close_name:
                             del inert_stack[idx:]
@@ -818,7 +821,7 @@ class EntryAssetParser:
             if tag_l == 'plaintext':
                 break
 
-            if tag_l in ('template', 'noscript'):
+            if tag_l == 'template':
                 inert_stack.append(tag_l)
                 i = j
                 continue

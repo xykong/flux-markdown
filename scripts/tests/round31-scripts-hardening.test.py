@@ -663,12 +663,12 @@ class Round31ScriptsHardeningTests(unittest.TestCase):
 
             # WebKit supervisor: 0.12s budget, child sleeps 0.22s (inside old 0.25s grace) -> MUST exit 124!
             wk_src = (ROOT / 'scripts/test-renderer-webkit.sh').read_text(encoding='utf-8')
-            wk_perl_start = wk_src.index("/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '")
+            wk_perl_start = wk_src.index("/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -MFcntl=:flock -e '")
             wk_perl_body = wk_src.index("'\n", wk_perl_start) + 2
             wk_perl_end = wk_src.index("\n    ' -- \"$budget_sec\"", wk_perl_body)
             wk_perl = wk_src[wk_perl_body:wk_perl_end]
             r_wk = subprocess.run(
-                ['/usr/bin/perl', '-MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep', '-MPOSIX=:sys_wait_h', '-e', wk_perl, '--', '0.12', '/bin/sh', '-c', '/bin/sleep 0.22 & exit 0'],
+                ['/usr/bin/perl', '-MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep', '-MPOSIX=:sys_wait_h', '-MFcntl=:flock', '-e', wk_perl, '--', '0.12', '/bin/sh', '-c', '/bin/sleep 0.22 & exit 0'],
                 env={**os.environ, 'FLUX_WEBKIT_UNRESOLVED_MARKER': str(tmp / 'wk.marker'), 'FLUX_WEBKIT_PROBE_DIR': str(tmp)},
                 capture_output=True, text=True, timeout=10,
             )
@@ -1081,11 +1081,12 @@ class Round31ScriptsHardeningTests(unittest.TestCase):
             self.assertNotEqual(r_mode.returncode, 0, f'B-29: remote 100755 cask mode must fail completion! stdout={r_mode.stdout} stderr={r_mode.stderr}')
             self.assertIn('100644', r_mode.stdout + r_mode.stderr)
 
-        # 3. B-38: submit-to-homebrew.sh existing-PR path validates single commit, sole parent, zero merges, and 100644 mode!
+        # 3. B-38 & B32-16: submit-to-homebrew.sh uses unified validator for single commit, sole parent, zero merges, and 100644 mode!
         sub_src = (ROOT / 'scripts/submit-to-homebrew.sh').read_text(encoding='utf-8')
         self.assertIn('PR_MERGE_BASE', sub_src)
-        self.assertIn('PR_COMMIT_COUNT', sub_src)
-        self.assertIn('PR_CASK_MODE', sub_src)
+        self.assertIn('validate_homebrew_cask_commit', sub_src)
+        self.assertIn('commit_count=$(git rev-list --count', sub_src)
+        self.assertIn('cask_mode=$(git ls-tree', sub_src)
 
     # MARK: - B-14: verify-release-entitlements.sh rejects signed thin embedded Sparkle.framework in universal host
     def test_b31_14_verify_release_entitlements_rejects_thin_sparkle_framework(self):

@@ -478,10 +478,24 @@ def compute_rmd160(payload: bytes) -> str:
     sys.exit(f"❌ Failed to calculate rmd160 digest: {err_text or f'rc={proc.returncode}'}")
 
 
-# B30-06: Open the export lock file WITHOUT truncating (O_CREAT|O_RDWR|O_NOFOLLOW), verify regular
-# file type before & after flock, and confirm the locked fd still corresponds to `lock_path`!
+# B30-06 & B32-15: Open the export lock file WITHOUT truncating (O_CREAT|O_RDWR|O_NOFOLLOW),
+# verify regular file type before & after flock, and bound BOTH lock contention AND path-replacement
+# identity retries under ONE shared monotonic deadline (`FLUX_RELEASE_LOCK_TIMEOUT`)!
 def _acquire_export_lock(path_obj: Path) -> int:
+    import errno as _errno_mp, math as _math_mp, time as _time_mp
+    raw_to = os.environ.get("FLUX_RELEASE_LOCK_TIMEOUT", "60").strip()
+    try:
+        timeout = float(raw_to)
+    except ValueError:
+        sys.exit(f"❌ Invalid FLUX_RELEASE_LOCK_TIMEOUT: {raw_to!r}")
+    if not _math_mp.isfinite(timeout) or timeout < 0 or timeout > 86400:
+        sys.exit(f"❌ FLUX_RELEASE_LOCK_TIMEOUT must be finite in [0, 86400], got {raw_to!r}")
+    deadline = _time_mp.monotonic() + timeout
+    first_probe = True
     while True:
+        if not first_probe and _time_mp.monotonic() >= deadline:
+            sys.exit(f"❌ Timed out after {timeout}s waiting for MacPorts export lock {path_obj}")
+        first_probe = False
         if os.path.islink(path_obj) or os.path.isdir(path_obj):
             sys.exit(f"❌ Refusing unsafe MacPorts export lock path (symlink or directory): {path_obj}")
         open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
@@ -490,14 +504,38 @@ def _acquire_export_lock(path_obj: Path) -> int:
             fst = os.fstat(lfd)
             if not stat.S_ISREG(fst.st_mode):
                 raise OSError(f"MacPorts export lock {path_obj} is not a regular file")
-            fcntl.flock(lfd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as lock_err:
+                if lock_err.errno in (_errno_mp.EWOULDBLOCK, _errno_mp.EAGAIN):
+                    os.close(lfd)
+                    rem = deadline - _time_mp.monotonic()
+                    if rem <= 0:
+                        sys.exit(f"❌ Timed out after {timeout}s waiting for MacPorts export lock {path_obj}")
+                    _time_mp.sleep(min(0.05, rem))
+                    continue
+                raise
+            if timeout > 0 and _time_mp.monotonic() > deadline:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
+                os.close(lfd)
+                sys.exit(f"❌ Timed out after {timeout}s waiting for MacPorts export lock {path_obj}")
             try:
                 pst = os.lstat(path_obj)
             except FileNotFoundError:
+                fcntl.flock(lfd, fcntl.LOCK_UN)
                 os.close(lfd)
+                rem = deadline - _time_mp.monotonic()
+                if rem <= 0:
+                    sys.exit(f"❌ Timed out after {timeout}s stabilizing MacPorts export lock {path_obj}")
+                _time_mp.sleep(min(0.02, rem))
                 continue
             if not stat.S_ISREG(pst.st_mode) or (pst.st_dev, pst.st_ino) != (fst.st_dev, fst.st_ino):
+                fcntl.flock(lfd, fcntl.LOCK_UN)
                 os.close(lfd)
+                rem = deadline - _time_mp.monotonic()
+                if rem <= 0:
+                    sys.exit(f"❌ Timed out after {timeout}s stabilizing MacPorts export lock {path_obj}")
+                _time_mp.sleep(min(0.02, rem))
                 continue
             return lfd
         except BaseException:

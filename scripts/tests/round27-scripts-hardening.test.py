@@ -738,7 +738,7 @@ class Round27ScriptsHardeningTests(unittest.TestCase):
                 'args = sys.argv[1:]\n'
                 'if args[:2] == ["auth", "status"]: sys.exit(0)\n'
                 'if args[:1] == ["api"]:\n'
-                '    if any("artifacts" in a for a in args): print(\'{"artifacts":[{"name":"release-app","expired":false}]}\')\n'
+                '    if any("artifacts" in a for a in args): print(\'{"total_count":1,"artifacts":[{"id":1001,"name":"release-app","expired":false}]}\')\n'
                 '    else: print("xykong/flux-markdown")\n'
                 '    sys.exit(0)\n'
                 'if args[:2] == ["repo", "view"]: print("xykong/flux-markdown"); sys.exit(0)\n'

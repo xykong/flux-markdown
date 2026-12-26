@@ -127,8 +127,13 @@ final class HomebrewTapTests: XCTestCase {
             "GITHUB_REPOSITORY",
         ]
         func sanitizedEnvironment(extra: [String: String] = [:]) -> [String: String] {
+            // B32-24: Strip inherited FLUX_TEST_* fault-injection switches and FLUX_* operator
+            // overrides alongside GIT_* so outer test/operator shells cannot alter fixture execution.
             var env = ProcessInfo.processInfo.environment.filter { key, _ in
-                !key.hasPrefix("GIT_") && !strippedReleaseOverrides.contains(key)
+                !key.hasPrefix("GIT_")
+                    && !key.hasPrefix("FLUX_TEST_")
+                    && !key.hasPrefix("FLUX_")
+                    && !strippedReleaseOverrides.contains(key)
             }
             env["GIT_CONFIG_GLOBAL"] = "/dev/null"
             env["GIT_CONFIG_NOSYSTEM"] = "1"
@@ -629,6 +634,21 @@ final class HomebrewTapTests: XCTestCase {
         XCTAssertEqual(outcomeAlive.terminationStatus, 124)
         XCTAssertTrue(termSent, "Descendant still alive at mainDeadline must be terminated immediately")
         XCTAssertFalse(outcomeAlive.unresolvedOwnership)
+    }
+
+    func testHomebrewTapFixtureStripsInheritedFaultInjectionSwitches() throws {
+        // B32-24: Ensure inherited FLUX_TEST_* fault switches (such as
+        // FLUX_TEST_HOMEBREW_SIGNAL_AFTER_SECOND_SWAP=1) cannot disrupt the disposable tap fixture!
+        let prior = getenv("FLUX_TEST_HOMEBREW_SIGNAL_AFTER_SECOND_SWAP").map { String(cString: $0) }
+        setenv("FLUX_TEST_HOMEBREW_SIGNAL_AFTER_SECOND_SWAP", "1", 1)
+        defer {
+            if let prior {
+                setenv("FLUX_TEST_HOMEBREW_SIGNAL_AFTER_SECOND_SWAP", prior, 1)
+            } else {
+                unsetenv("FLUX_TEST_HOMEBREW_SIGNAL_AFTER_SECOND_SWAP")
+            }
+        }
+        try testOfficialCaskDraftIsGeneratedOutsideTapCasksDirectoryInIsolatedTempTap()
     }
 
     func testLiveAdjacentHomebrewTapLayoutWhenExplicitlyEnabled() throws {

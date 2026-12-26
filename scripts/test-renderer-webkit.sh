@@ -27,36 +27,144 @@ trap cleanup EXIT
 # monotonic deadline so a wedged rule-store callback or blocked main queue always fails boundedly
 # and drains its owned group before removing PROBE_DIR!
 OUTER_TIMEOUT="${FLUX_WEBKIT_OUTER_TIMEOUT_SECONDS:-300}"
+RUN_BOUNDED_SEQ=0
 run_bounded_group() {
     local budget_sec="$1"
     shift
+    RUN_BOUNDED_SEQ=$((RUN_BOUNDED_SEQ + 1))
+    local done_marker="$PROBE_DIR/.supervisor-done-$$-${RUN_BOUNDED_SEQ}"
+    rm -f "$done_marker"
     local rc=0
     FLUX_WEBKIT_UNRESOLVED_MARKER="$UNRESOLVED_GROUP_MARKER" \
+    FLUX_WEBKIT_SUPERVISOR_DONE_MARKER="$done_marker" \
     FLUX_WEBKIT_PROBE_DIR="$PROBE_DIR" \
-    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
+    /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -MFcntl=:flock -e '
         my ($budget, @cmd) = @ARGV;
         my $unresolved_marker = $ENV{FLUX_WEBKIT_UNRESOLVED_MARKER} // "";
+        my $done_marker = $ENV{FLUX_WEBKIT_SUPERVISOR_DONE_MARKER} // "";
         my $probe_dir = $ENV{FLUX_WEBKIT_PROBE_DIR} // "";
+        my $extra_pgid_file = $ENV{FLUX_STAGE_CHILD_PGIDS_FILE} // "";
         die "Invalid timeout: $budget\n" unless defined $budget && $budget =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $budget > 0 && $budget <= 900;
         my $sig_hit = 0;
         $SIG{TERM} = sub { $sig_hit ||= 15; };
         $SIG{INT}  = sub { $sig_hit ||= 2; };
         $SIG{HUP}  = sub { $sig_hit ||= 1; };
         my $dl = clock_gettime(CLOCK_MONOTONIC) + $budget;
+
+        # B32-23: Gate nested child execution on recording `pgid|lstart` with the outer stage
+        # supervisor (`FLUX_STAGE_CHILD_PGIDS_FILE`) so SIGKILLing this inner supervisor can never
+        # orphan the compiler or probe without the outer supervisor knowing its exact group identity!
+        pipe(my $gate_r, my $gate_w) or die "pipe failed: $!\n";
         my $cpid = fork();
         die "fork failed: $!\n" unless defined $cpid;
         if ($cpid == 0) {
+            close($gate_w);
             POSIX::setpgid(0, 0);
             $SIG{TERM} = "DEFAULT"; $SIG{INT} = "DEFAULT"; $SIG{HUP} = "DEFAULT";
+            my $gbuf = "";
+            my $nr = POSIX::read(fileno($gate_r), $gbuf, 1);
+            close($gate_r);
+            exit(126) if !defined($nr) || $nr != 1 || $gbuf ne "G";
             exec { $cmd[0] } @cmd;
             exit 127;
         }
+        close($gate_r);
         POSIX::setpgid($cpid, $cpid);
-        my ($reaped, $st, $timed_out, $forced_cleanup) = (0, 0, 0, 0);
+
+        my $read_lstart = sub {
+            my ($p) = @_;
+            open(my $ps, "-|", "/bin/ps", "-o", "lstart=", "-p", "$p") or return undef;
+            my $out = do { local $/; <$ps> };
+            close($ps);
+            return undef unless defined($out);
+            $out =~ s/\s+/ /g; $out =~ s/^ //; $out =~ s/ $//;
+            return length($out) ? $out : undef;
+        };
+        my $registered_line = "";
+        my $register_extra_pgid = sub {
+            return 1 unless length($extra_pgid_file);
+            my $ls = $read_lstart->($cpid);
+            return 0 unless defined($ls) && length($ls);
+            $registered_line = "$cpid|$ls";
+            return 0 if -l $extra_pgid_file;
+            open(my $efh, ">>", $extra_pgid_file) or return 0;
+            flock($efh, LOCK_EX) or do { close($efh); return 0; };
+            my $pok = print $efh "$registered_line\n";
+            $efh->flush();
+            my $sok = defined($efh->sync());
+            flock($efh, LOCK_UN);
+            my $cok = close($efh);
+            return ($pok && $sok && $cok) ? 1 : 0;
+        };
+        my $unregister_extra_pgid = sub {
+            return unless length($extra_pgid_file) && length($registered_line);
+            return if -l $extra_pgid_file || !-f $extra_pgid_file;
+            if (open(my $efh, "+<", $extra_pgid_file)) {
+                if (flock($efh, LOCK_EX)) {
+                    my @kept;
+                    while (my $ln = <$efh>) {
+                        chomp $ln;
+                        next if $ln eq $registered_line;
+                        push @kept, $ln if length($ln);
+                    }
+                    seek($efh, 0, 0);
+                    truncate($efh, 0);
+                    for my $k (@kept) { print $efh "$k\n"; }
+                    $efh->flush();
+                    $efh->sync();
+                    flock($efh, LOCK_UN);
+                }
+                close($efh);
+            }
+        };
+
         my $group_alive = sub {
             $! = 0;
             return kill(0, -$cpid) > 0 || $! == POSIX::EPERM;
         };
+        my $write_done_marker = sub {
+            return unless length($done_marker);
+            if (open(my $df, ">", $done_marker)) {
+                print $df "quiesced\n";
+                close($df);
+            }
+        };
+
+        if (!$register_extra_pgid->()) {
+            close($gate_w);
+            kill("KILL", -$cpid); kill("KILL", $cpid);
+            my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.5;
+            my $rr = 0;
+            while (clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                my $w = waitpid($cpid, WNOHANG);
+                $rr = 1 if ($w == $cpid || $w < 0);
+                last if $rr && !$group_alive->();
+                sleep 0.02;
+            }
+            $write_done_marker->() if $rr && !$group_alive->();
+            warn "FAIL renderer-webkit outer supervisor: failed to register child pgid=$cpid with outer stage supervisor\n";
+            exit 125;
+        }
+        my $nw = POSIX::write(fileno($gate_w), "G", 1);
+        close($gate_w);
+        if (!defined($nw) || $nw != 1) {
+            kill("KILL", -$cpid); kill("KILL", $cpid);
+            my $kd = clock_gettime(CLOCK_MONOTONIC) + 1.5;
+            my $rr = 0;
+            while (clock_gettime(CLOCK_MONOTONIC) < $kd) {
+                my $w = waitpid($cpid, WNOHANG);
+                $rr = 1 if ($w == $cpid || $w < 0);
+                last if $rr && !$group_alive->();
+                sleep 0.02;
+            }
+            if ($rr && !$group_alive->()) {
+                $unregister_extra_pgid->();
+                $write_done_marker->();
+            }
+            exit 125;
+        }
+
+        my ($reaped, $st, $timed_out, $forced_cleanup) = (0, 0, 0, 0);
         while (!$reaped) {
             my $wp = waitpid($cpid, WNOHANG);
             if ($wp == $cpid) {
@@ -130,13 +238,15 @@ run_bounded_group() {
                 exit 125;
             }
         }
+        # Confirmed quiescent: unregister extra PGID and record clean completion marker!
+        $unregister_extra_pgid->();
+        $write_done_marker->();
         exit(128 + $sig_hit) if $sig_hit;
         if ($timed_out) {
             warn "FAIL renderer-webkit outer deadline exceeded (${budget}s)\n";
             exit 124;
         }
-        # B23-39 & B31-41: Treat forced TERM/KILL escalation on surviving descendants as failure,
-        # using internal exit 123 so the shell distinguishes drained forced cleanup from unresolved 125!
+        # B23-39, B31-41 & B32-28: Preserve distinct exit 123 for confirmed-drained forced cleanup!
         if ($forced_cleanup) {
             warn "FAIL renderer-webkit outer supervisor: surviving descendant processes required forced cleanup\n";
             exit 123;
@@ -145,10 +255,17 @@ run_bounded_group() {
     ' -- "$budget_sec" "$@" || rc=$?
     if [ "$rc" -eq 125 ]; then
         UNRESOLVED_GROUP_DETECTED=1
-        return 125
-    elif [ "$rc" -eq 123 ]; then
+        rm -f "$done_marker"
         return 125
     fi
+    # B32-23: If the inner Perl supervisor died (e.g. SIGKILL -> 137) without writing its
+    # confirmed quiescence marker, treat child group ownership as unresolved and preserve PROBE_DIR!
+    if [ ! -f "$done_marker" ]; then
+        UNRESOLVED_GROUP_DETECTED=1
+        return "$rc"
+    fi
+    rm -f "$done_marker"
+    # B32-28: Return 123 directly (distinct from unresolved 125!) for confirmed-drained forced cleanup!
     return "$rc"
 }
 

@@ -25,14 +25,55 @@ _RFC2822_ENGLISH_RE = re.compile(
 )
 
 
-@contextlib.contextmanager
-def _appcast_lock(path: Path):
-    """Serialize all mutating appcast.xml reads/computations/replacements via shared flock (B19-12)."""
+def _parse_lock_timeout() -> float:
+    import math
+    raw = os.environ.get('FLUX_RELEASE_LOCK_TIMEOUT', '60').strip()
+    try:
+        val = float(raw)
+    except ValueError:
+        sys.exit(f'❌ Invalid FLUX_RELEASE_LOCK_TIMEOUT: {raw!r}')
+    if not math.isfinite(val) or val < 0 or val > 86400:
+        sys.exit(f'❌ FLUX_RELEASE_LOCK_TIMEOUT must be finite in [0, 86400], got {raw!r}')
+    return val
+
+
+def acquire_appcast_lock_fd(path: Path) -> tuple[int, Path]:
+    """B19-12 & B32-15: Acquire `.appcast.xml.lock` under a bounded monotonic deadline so a
+    paused standalone writer can never pin release locks indefinitely."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.parent / f'.{path.name}.lock'
+    timeout = _parse_lock_timeout()
+    deadline = time.monotonic() + timeout
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        first_probe = True
+        while True:
+            if not first_probe and time.monotonic() >= deadline:
+                sys.exit(f'❌ Timed out after {timeout}s waiting for appcast lock {lock_path}')
+            first_probe = False
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if timeout > 0 and time.monotonic() > deadline:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    sys.exit(f'❌ Timed out after {timeout}s waiting for appcast lock {lock_path}')
+                return fd, lock_path
+            except OSError as exc:
+                if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                    raise
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                sys.exit(f'❌ Timed out after {timeout}s waiting for appcast lock {lock_path}')
+            time.sleep(min(0.05, rem))
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+@contextlib.contextmanager
+def _appcast_lock(path: Path):
+    """Serialize all mutating appcast.xml reads/computations/replacements via bounded flock (B19-12, B32-15)."""
+    fd, _ = acquire_appcast_lock_fd(path)
+    try:
         yield
     finally:
         try:

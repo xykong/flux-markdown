@@ -1048,13 +1048,18 @@ jobs:
               pattern.lastIndex = 0;
               for (const match of paragraph.matchAll(pattern)) {
                 const rawPrefix = paragraph.slice(Math.max(0, match.index - 320), match.index);
-                // B15-35: Tokenize supported full GitHub issue URLs into `#<num>` BEFORE scanning
-                // for sentence/clause punctuation `.` so the dot in `github.com` never truncates
-                // coordinated negations like `Does not fix https://github.com/.../issues/20 or resolve #30`!
-                const tokenizedPrefix = rawPrefix.replace(
-                  /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
-                  '#$1'
-                );
+                // B15-35 & B32-19: Tokenize supported full GitHub issue URLs into `#<num>` and mask
+                // bounded balanced parenthetical qualifiers (`(on Intel)`, `(on macOS 11.0)`, etc.)
+                // that do NOT contain an issue reference BEFORE scanning for sentence/clause
+                // punctuation `.` so neither arbitrary qualifiers nor dots in versions like `11.0`
+                // sever a negation from its verb while keeping affirmative contrast clauses intact!
+                const tokenizedPrefix = rawPrefix
+                  .replace(
+                    /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
+                    '#$1'
+                  )
+                  .replace(/\([^()]{1,80}\)/g, m => (/#\d+\b/.test(m) ? m : ' '))
+                  .replace(/[ \t]{2,}/g, ' ');
                 // Restrict negation check to the current sentence/clause (splitting on `.`, `;`, `!`, `?`).
                 // Comma-separated medial items (`does not fix #10, resolve #11, or close #12`) inherit
                 // negation ONLY when the same sentence continues into an explicit `, or/nor <verb> #<num>`
@@ -1069,10 +1074,13 @@ jobs:
                 );
                 const prefix = clauseSep >= 0 ? tokenizedPrefix.slice(clauseSep + 1) : tokenizedPrefix;
                 const rawSuffix = paragraph.slice(match.index + match[0].length, match.index + match[0].length + 240);
-                const tokenizedSuffix = rawSuffix.replace(
-                  /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
-                  '#$1'
-                );
+                const tokenizedSuffix = rawSuffix
+                  .replace(
+                    /https:\/\/github\.com\/xykong\/flux-markdown\/issues\/(\d+)\b/gi,
+                    '#$1'
+                  )
+                  .replace(/\([^()]{1,80}\)/g, m => (/#\d+\b/.test(m) ? m : ' '))
+                  .replace(/[ \t]{2,}/g, ' ');
                 const suffixEnd = tokenizedSuffix.search(/[.;!?]/);
                 const sentenceSuffix = suffixEnd >= 0 ? tokenizedSuffix.slice(0, suffixEnd) : tokenizedSuffix;
                 // B21-18: Handle affirmative paired additive clauses (`not only fixes #12 but also resolves #13`)

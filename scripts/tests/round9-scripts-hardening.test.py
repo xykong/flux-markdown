@@ -370,7 +370,7 @@ class Round9ScriptsHardeningTests(unittest.TestCase):
             good_out_ch = tmp / 'CHANGELOG-good-out.md'
             good_ch.write_text(
                 '# Changelog\n\n## [Unreleased]\n\n### Fixed\n'
-                '- Fix parsing ([Details | Ref](https://example.org/a?x=1&y=2), thanks @alice).\n',
+                '- Fix parsing ([Details | Ref](https://example.org/a?x=1&y=2), thanks [@alice](https://github.com/alice)).\n',
                 encoding='utf-8',
             )
             notes_md = tmp / 'notes.md'

@@ -99,12 +99,12 @@ function collectTargets(text) {
         if (typeof src === 'string' && src.trim()) {
           targets.push({ href: src.trim(), line: curLine });
         }
+        // B32-29: Markdown renders image children only as plain `alt="..."` text, never as live
+        // HTML anchors; stop descending into alt text while preserving line offsets for siblings!
+        continue;
       }
       if (child.children && child.children.length > 0) {
-        // Nested children inside an image alt have their own `child.content` source starting at `curLine`.
-        const nextBase = child.type === 'image' ? curLine : baseLine;
-        const nextSrc = child.type === 'image' ? (typeof child.content === 'string' ? child.content : outerSrc) : outerSrc;
-        walkInlineChildren(child.children, nextBase, nextSrc);
+        walkInlineChildren(child.children, baseLine, outerSrc);
       }
     }
   }
@@ -126,6 +126,7 @@ function collectTargets(text) {
         if (typeof src === 'string' && src.trim()) {
           targets.push({ href: src.trim(), line: tokLine });
         }
+        continue;
       }
       if (tok.children && tok.children.length > 0) {
         walk(tok.children, tokLine);

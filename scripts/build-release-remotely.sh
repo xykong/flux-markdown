@@ -354,17 +354,25 @@ def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
         return 'transient-error', None, f'Incomplete or invalid JSON from gh run view for run {run_id}: {exc}'
     if not isinstance(info, dict):
         return 'transient-error', None, f'Unexpected non-object JSON from gh run view for run {run_id}'
-    # B22-17: Require exact databaseId match, known terminal conclusion enums, non-empty artifact
-    # page vector, strictly typed artifact items, and matching total_count before retiring a run!
+    # B22-17 & B32-06: Require exact databaseId match, valid 40-hex headSha string, known string
+    # status/conclusion enums, consistent total_count on every artifact page, and distinct artifact
+    # IDs matching total_count before concluding an existing run should be retired!
     db_id = info.get('databaseId')
     if type(db_id) is not int or str(db_id) != str(run_id):
         return 'transient-error', None, f'Mismatched or missing databaseId ({db_id!r}) from gh run view for run {run_id}'
-    head_sha = str(info.get('headSha') or '').strip()
-    status = str(info.get('status') or '').strip().lower()
-    conclusion = str(info.get('conclusion') or '').strip().lower()
-    if not head_sha or not status:
-        return 'transient-error', None, f'Incomplete run metadata from gh run view for run {run_id}'
-    if head_sha != expected_commit:
+    raw_head_sha = info.get('headSha')
+    raw_status = info.get('status')
+    raw_conclusion = info.get('conclusion')
+    if not isinstance(raw_head_sha, str) or not isinstance(raw_status, str):
+        return 'transient-error', None, f'Non-string run metadata (headSha={raw_head_sha!r}, status={raw_status!r}) from gh run view for run {run_id}'
+    head_sha = raw_head_sha.strip().lower()
+    status = raw_status.strip().lower()
+    if raw_conclusion is not None and not isinstance(raw_conclusion, str):
+        return 'transient-error', None, f'Non-string conclusion ({raw_conclusion!r}) from gh run view for run {run_id}'
+    conclusion = (raw_conclusion or '').strip().lower()
+    if not re.fullmatch(r'[0-9a-f]{40}', head_sha) or not status:
+        return 'transient-error', None, f'Incomplete or malformed run metadata (headSha={raw_head_sha!r}, status={raw_status!r}) from gh run view for run {run_id}'
+    if head_sha != expected_commit.lower():
         return 'terminal-retire', None, f'Saved run {run_id} headSha ({head_sha[:12]}) differs from expected ({expected_commit[:12]})'
     if status in ('queued', 'in_progress', 'waiting', 'pending', 'requested'):
         return 'rejoin', info, ''
@@ -380,7 +388,8 @@ def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
             if conclusion in known_terminal_non_success:
                 return 'terminal-retire', None, f'Saved run {run_id} completed with conclusion={conclusion}'
             return 'transient-error', None, f'Unrecognized completed conclusion {conclusion!r} for run {run_id}; preserving resumable state'
-        # B17-14 & B22-17: Verify complete, non-empty, typed artifact inventory & consistent total_count!
+        # B17-14, B22-17 & B32-06: Verify complete, non-empty, typed artifact inventory with
+        # explicit consistent total_count on EVERY page AND distinct artifact IDs == total_count!
         art_rc, art_out, art_err = run_bounded(['gh', 'api', '--paginate', '--slurp', f'repos/{target_repo}/actions/runs/{run_id}/artifacts'])
         if art_rc == 124:
             return 'timeout', None, f'Timed out checking release-app artifact availability for run {run_id}'
@@ -395,26 +404,38 @@ def inspect_existing_run(run_id: str) -> tuple[str, dict | None, str]:
         pages = art_parsed if isinstance(art_parsed, list) else ([art_parsed] if isinstance(art_parsed, dict) else None)
         if not pages or not all(isinstance(p, dict) and isinstance(p.get('artifacts'), list) for p in pages):
             return 'transient-error', None, f'Empty or malformed artifact inventory schema for run {run_id}'
-        artifacts: list[dict] = []
+        distinct_artifacts: dict[int, dict] = {}
         reported_totals: set[int] = set()
         for page in pages:
-            if 'total_count' in page:
-                tc = page['total_count']
-                if type(tc) is not int or tc < 0:
-                    return 'transient-error', None, f'Invalid artifact total_count ({tc!r}) for run {run_id}'
-                reported_totals.add(tc)
+            if 'total_count' not in page:
+                return 'transient-error', None, f'Artifact page missing total_count for run {run_id}'
+            tc = page['total_count']
+            if type(tc) is not int or tc < 0:
+                return 'transient-error', None, f'Invalid artifact total_count ({tc!r}) for run {run_id}'
+            reported_totals.add(tc)
             for item in page['artifacts']:
-                if not isinstance(item, dict) or not isinstance(item.get('name'), str) or type(item.get('expired')) is not bool:
+                if (
+                    not isinstance(item, dict)
+                    or type(item.get('id')) is not int
+                    or item['id'] <= 0
+                    or not isinstance(item.get('name'), str)
+                    or type(item.get('expired')) is not bool
+                ):
                     return 'transient-error', None, f'Malformed artifact item in inventory for run {run_id}: {item!r}'
-                artifacts.append(item)
-        if len(reported_totals) > 1:
-            return 'transient-error', None, f'Inconsistent artifact total_count across pages ({sorted(reported_totals)}) for run {run_id}'
-        if len(reported_totals) == 1 and len(artifacts) != next(iter(reported_totals)):
+                aid = item['id']
+                prev_item = distinct_artifacts.get(aid)
+                if prev_item is not None and (prev_item['name'] != item['name'] or prev_item['expired'] != item['expired']):
+                    return 'transient-error', None, f'Contradictory duplicate artifact id={aid} across pages for run {run_id}'
+                distinct_artifacts[aid] = item
+        if len(reported_totals) != 1:
+            return 'transient-error', None, f'Missing or inconsistent artifact total_count across pages ({sorted(reported_totals)}) for run {run_id}'
+        expected_total = next(iter(reported_totals))
+        if len(distinct_artifacts) != expected_total:
             return 'transient-error', None, (
-                f'Incomplete artifact inventory for run {run_id}: expected total_count={next(iter(reported_totals))}, '
-                f'got {len(artifacts)}'
+                f'Incomplete artifact inventory for run {run_id}: expected total_count={expected_total}, '
+                f'got {len(distinct_artifacts)} distinct artifact(s)'
             )
-        has_live_artifact = any(a['name'] == 'release-app' and a['expired'] is False for a in artifacts)
+        has_live_artifact = any(a['name'] == 'release-app' and a['expired'] is False for a in distinct_artifacts.values())
         if has_live_artifact:
             return 'rejoin', info, ''
         return 'terminal-retire', None, f'Saved run {run_id} no longer has an unexpired release-app artifact'
@@ -650,6 +671,46 @@ def _bundle_tree_inventory_sha_or_none(dir_path: Path) -> str | None:
                                 break
                             fh.update(chunk)
                     h.update(f'F:{fst.st_mode & 0o7777:o}:{fst.st_size}:'.encode('ascii') + fh.digest() + b'\0')
+                else:
+                    return None
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _app_bundle_tree_digest_or_none(app_path: Path) -> str | None:
+    """B32-05: Compute a filesystem/mount-portable deterministic tree inventory digest of the
+    verified `.app` bundle (paths, types, symlink targets, executable bit, sizes, file SHA-256)
+    so create_dmg.sh can verify BOTH the private staged copy AND the mounted DMG app against it."""
+    def _raise_walk_error(exc: OSError) -> None:
+        raise exc
+    try:
+        if app_path.is_symlink() or not app_path.is_dir():
+            return None
+        h = hashlib.sha256()
+        for cur_dir, dirnames, filenames in os.walk(app_path, topdown=True, followlinks=False, onerror=_raise_walk_error):
+            dirnames.sort()
+            filenames.sort()
+            cur_p = Path(cur_dir)
+            for name in dirnames + filenames:
+                fp = cur_p / name
+                rel = fp.relative_to(app_path).as_posix()
+                fst = os.lstat(fp)
+                h.update(rel.encode('utf-8', 'surrogateescape') + b'\0')
+                if os.path.islink(fp):
+                    h.update(b'L' + os.readlink(fp).encode('utf-8', 'surrogateescape') + b'\0')
+                elif os.path.isdir(fp):
+                    h.update(b'D\0')
+                elif os.path.isfile(fp):
+                    ex = 'x' if (fst.st_mode & 0o111) else '-'
+                    fh = hashlib.sha256()
+                    with open(fp, 'rb') as fobj:
+                        while True:
+                            chunk = fobj.read(65536)
+                            if not chunk:
+                                break
+                            fh.update(chunk)
+                    h.update(f'F:{ex}:{fst.st_size}:'.encode('ascii') + fh.digest() + b'\0')
                 else:
                     return None
         return h.hexdigest()
@@ -1322,11 +1383,13 @@ def _run_remote_build() -> None:
         extracted_dev_ino = _dir_identity_or_none(extract_dir) or ''
         extracted_plist_sha = _bundle_plist_sha_or_none(extract_dir) or ''
         extracted_tree_sha = _bundle_tree_inventory_sha_or_none(extract_dir) or ''
+        extracted_app_tree_sha = _app_bundle_tree_digest_or_none(staged_app_path) or ''
         if (
             not initial_extract_dev_ino
             or extracted_dev_ino != initial_extract_dev_ino
             or not extracted_plist_sha
             or not extracted_tree_sha
+            or not extracted_app_tree_sha
         ):
             sys.stderr.write(
                 f'❌ Extracted directory {extract_dir} changed identity or could not be inventoried '
@@ -1735,7 +1798,46 @@ def _run_remote_build() -> None:
             sig_hit = _deferred_sig
             _deferred_sig = None
             raise _InterruptedSignal(sig_hit)
-        print(str(output_dir / 'FluxMarkdown.app'))
+        # B32-05: Verify the promoted app tree matches the exact verified pre-promotion bundle
+        # digest and emit a durable receipt binding run_id, repo, commit, version, and app_tree_sha256!
+        promoted_app = output_dir / 'FluxMarkdown.app'
+        promoted_app_tree_sha = _app_bundle_tree_digest_or_none(promoted_app) or ''
+        if promoted_app_tree_sha != extracted_app_tree_sha:
+            sys.stderr.write(
+                f'❌ Promoted app bundle at {promoted_app} tree digest ({promoted_app_tree_sha[:12]}) '
+                f'disagrees with verified extraction ({extracted_app_tree_sha[:12]}); refusing to emit receipt.\n'
+            )
+            raise SystemExit(1)
+        receipt_obj = {
+            'source': 'remote',
+            'run_id': str(run_id),
+            'repo': target_repo,
+            'ref': ref,
+            'commit': expected_commit,
+            'version': expected_version,
+            'app_path': str(promoted_app.resolve()),
+            'app_tree_sha256': extracted_app_tree_sha,
+        }
+        receipt_targets = [output_dir / '.remote-app-receipt.json']
+        custom_receipt_out = os.environ.get('FLUX_REMOTE_APP_RECEIPT_OUT', '').strip()
+        if custom_receipt_out:
+            receipt_targets.append(Path(custom_receipt_out))
+        for rt in receipt_targets:
+            rt.parent.mkdir(parents=True, exist_ok=True)
+            rfd, rtmp = tempfile.mkstemp(prefix=f'.{rt.name}.', suffix='.tmp', dir=str(rt.parent))
+            try:
+                with os.fdopen(rfd, 'w', encoding='utf-8') as rfh:
+                    rfh.write(json.dumps(receipt_obj, indent=2, sort_keys=True) + '\n')
+                    rfh.flush()
+                    os.fsync(rfh.fileno())
+                os.replace(rtmp, rt)
+            except BaseException:
+                try:
+                    os.unlink(rtmp)
+                except OSError:
+                    pass
+                raise
+        print(str(promoted_app))
     finally:
         if _unresolved_pgids:
             # B31-20: Subprocess group(s) did not confirm quiescence! Preserve working directories

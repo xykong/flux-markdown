@@ -381,45 +381,184 @@ def _reconcile_clean_tree_preswap_intent() -> bool:
     if not _ps_notes.is_file() or hashlib.sha256(_ps_notes.read_bytes()).hexdigest() != _ps_notes_sha:
         sys.exit(f'❌ Missing or modified staged release notes {_ps_notes} for pre-swap resume.')
 
-    import shutil as _sh_ps, stat as _st_ps, tempfile as _tf_ps
-    for _dst_s, _src_p in ((version_file, _ps_stage_ver), (changelog_file, _ps_stage_cl)):
-        _dst_p = Path(_dst_s)
-        _mode = _st_ps.S_IMODE(_dst_p.stat().st_mode)
-        _sfd, _stmp = _tf_ps.mkstemp(prefix=f'.{_dst_p.name}.resume.', dir=str(_dst_p.parent))
+    # B32-03: Inspect live release_notes_tmp.md BEFORE either source exchange. Recreate ONLY if
+    # absent; preserve any user-modified bytes untouched and report the conflict!
+    live_notes_p = Path('release_notes_tmp.md')
+    if os.path.lexists(live_notes_p):
+        if live_notes_p.is_symlink() or not live_notes_p.is_file():
+            sys.exit(
+                f'❌ Live {live_notes_p} is not a regular file during pre-swap resume; '
+                f'preserving files and {_ps_path} untouched.'
+            )
+        live_notes_sha = hashlib.sha256(live_notes_p.read_bytes()).hexdigest()
+        if live_notes_sha != _ps_notes_sha:
+            sys.exit(
+                f'❌ Live {live_notes_p} ({live_notes_sha[:12]}) was modified since pre-swap intent '
+                f'{_ps_path} ({_ps_notes_sha[:12]}); preserving edited notes and working tree untouched.'
+            )
+    else:
+        import tempfile as _tf_notes
+        _nfd, _ntmp = _tf_notes.mkstemp(prefix='.release_notes_tmp.', dir='.')
         try:
-            os.fchmod(_sfd, _mode)
+            with os.fdopen(_nfd, 'wb') as _nfh:
+                _nfh.write(_ps_notes.read_bytes())
+                _nfh.flush()
+                os.fsync(_nfh.fileno())
+            os.replace(_ntmp, live_notes_p)
+        except BaseException:
+            try:
+                os.unlink(_ntmp)
+            except OSError:
+                pass
+            raise
+
+    # B32-01 & B32-02: Reuse the exact Darwin RENAME_SWAP exchange protocol on resume, persisting
+    # the active swap paths BEFORE either exchange, verifying each displaced original's hash AND
+    # POSIX mode, reversing safely on any concurrent edit without losing bytes, and persisting each
+    # `*_displaced_verified=True` flag durably BEFORE unlinking the displaced copy!
+    import ctypes as _ct_ps, stat as _st_ps, tempfile as _tf_ps
+    ver_p = Path(version_file)
+    cl_p = Path(changelog_file)
+    ver_mode = _st_ps.S_IMODE(ver_p.stat().st_mode)
+    cl_mode = _st_ps.S_IMODE(cl_p.stat().st_mode)
+    new_ver_bytes = _ps_stage_ver.read_bytes()
+    new_cl_bytes = _ps_stage_cl.read_bytes()
+
+    def _persist_ps_intent(data: dict) -> None:
+        _ifd, _itmp = _tf_ps.mkstemp(prefix=f'.{_ps_path.name}.', suffix='.tmp', dir=str(_ps_path.parent))
+        try:
+            with os.fdopen(_ifd, 'w', encoding='utf-8') as _ifh:
+                _ifh.write(json.dumps(data, indent=2, sort_keys=True) + '\n')
+                _ifh.flush()
+                os.fsync(_ifh.fileno())
+            os.replace(_itmp, _ps_path)
+        except BaseException:
+            try:
+                os.unlink(_itmp)
+            except OSError:
+                pass
+            raise
+
+    def _prepare_swap_file(existing_verified: Path | None, target_p: Path, payload: bytes, mode: int, prefix: str) -> str:
+        if existing_verified is not None and existing_verified.parent.resolve() == target_p.parent.resolve():
+            try:
+                os.chmod(existing_verified, mode)
+                return str(existing_verified)
+            except OSError:
+                pass
+        _sfd, _stmp = _tf_ps.mkstemp(prefix=prefix, dir=str(target_p.parent))
+        try:
+            os.fchmod(_sfd, mode)
             with os.fdopen(_sfd, 'wb') as _sfh:
-                _sfh.write(_src_p.read_bytes())
+                _sfh.write(payload)
                 _sfh.flush()
                 os.fsync(_sfh.fileno())
-            os.replace(_stmp, _dst_p)
+            return _stmp
         except BaseException:
             try:
                 os.unlink(_stmp)
             except OSError:
                 pass
             raise
-    _sh_ps.copy2(_ps_notes, Path('release_notes_tmp.md'))
-    if _verified_ver_swap is not None:
-        _verified_ver_swap.unlink(missing_ok=True)
-    if _verified_cl_swap is not None:
-        _verified_cl_swap.unlink(missing_ok=True)
+
+    ver_swap_s = _prepare_swap_file(_verified_ver_swap, ver_p, new_ver_bytes, ver_mode, '.version.swap.')
+    cl_swap_s = _prepare_swap_file(_verified_cl_swap, cl_p, new_cl_bytes, cl_mode, '.CHANGELOG.swap.')
+
     _ps_upd = dict(_ps)
-    _ps_upd['version_displaced_verified'] = True
-    _ps_upd['changelog_displaced_verified'] = True
-    _ifd, _itmp = _tf_ps.mkstemp(prefix=f'.{_ps_path.name}.', suffix='.tmp', dir=str(_ps_path.parent))
-    try:
-        with os.fdopen(_ifd, 'w', encoding='utf-8') as _ifh:
-            _ifh.write(json.dumps(_ps_upd, indent=2, sort_keys=True) + '\n')
-            _ifh.flush()
-            os.fsync(_ifh.fileno())
-        os.replace(_itmp, _ps_path)
-    except BaseException:
+    _ps_upd['version_swap_path'] = ver_swap_s
+    _ps_upd['changelog_swap_path'] = cl_swap_s
+    _ps_upd['version_displaced_verified'] = False
+    _ps_upd['changelog_displaced_verified'] = False
+    _persist_ps_intent(_ps_upd)
+    if _verified_ver_swap is not None and str(_verified_ver_swap) != ver_swap_s:
+        _verified_ver_swap.unlink(missing_ok=True)
+    if _verified_cl_swap is not None and str(_verified_cl_swap) != cl_swap_s:
+        _verified_cl_swap.unlink(missing_ok=True)
+
+    _libc_ps = _ct_ps.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    _libc_ps.renameatx_np.argtypes = [_ct_ps.c_int, _ct_ps.c_char_p, _ct_ps.c_int, _ct_ps.c_char_p, _ct_ps.c_uint]
+    _libc_ps.renameatx_np.restype = _ct_ps.c_int
+    _RENAME_SWAP_PS = 0x00000002
+
+    def _swap_ps(a: str, b: str) -> bool:
+        return _libc_ps.renameatx_np(-2, os.fsencode(a), -2, os.fsencode(b), _RENAME_SWAP_PS) == 0
+
+    def _safe_reverse_swap(swap_s: str, dst_p: Path, expected_new_bytes: bytes, label: str) -> bool:
+        """Swap back and unlink `swap_s` ONLY if displaced bytes match our generated bytes."""
+        if not _swap_ps(swap_s, str(dst_p)):
+            sys.stderr.write(f'⚠️  Could not restore displaced {label}; preserved untouched at {swap_s}\n')
+            return False
         try:
-            os.unlink(_itmp)
-        except OSError:
-            pass
-        raise
+            if Path(swap_s).read_bytes() != expected_new_bytes:
+                sys.stderr.write(f'⚠️  Concurrent edit displaced during {label} rollback; preserved untouched at {swap_s}\n')
+                return False
+        except OSError as _rerr:
+            sys.stderr.write(f'⚠️  Could not verify displaced {label} rollback temp ({_rerr}); preserved untouched at {swap_s}\n')
+            return False
+        Path(swap_s).unlink(missing_ok=True)
+        return True
+
+    ver_swapped = False
+    cl_swapped = False
+    try:
+        if not _swap_ps(ver_swap_s, str(ver_p)):
+            raise OSError('RENAME_SWAP failed for .version during pre-swap resume')
+        ver_swapped = True
+        if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_VERSION_SWAP') == '1':
+            os._exit(137)
+        disp_ver_st = os.lstat(ver_swap_s)
+        disp_ver_sha = hashlib.sha256(Path(ver_swap_s).read_bytes()).hexdigest()
+        if disp_ver_sha != _ps_base_ver_sha or _st_ps.S_IMODE(disp_ver_st.st_mode) != ver_mode:
+            raise ValueError('concurrent edit or mode change detected on .version during pre-swap resume')
+        _ps_upd['version_displaced_verified'] = True
+        _persist_ps_intent(_ps_upd)
+        if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_VERSION_VERIFIED') == '1':
+            os._exit(137)
+        Path(ver_swap_s).unlink(missing_ok=True)
+        if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_VERSION_UNLINK') == '1':
+            os._exit(137)
+
+        if os.environ.get('FLUX_TEST_RESUME_EDIT_CHANGELOG_BEFORE_SWAP'):
+            Path(changelog_file).write_text(
+                os.environ['FLUX_TEST_RESUME_EDIT_CHANGELOG_BEFORE_SWAP'],
+                encoding='utf-8',
+            )
+        if not _swap_ps(cl_swap_s, str(cl_p)):
+            raise OSError('RENAME_SWAP failed for CHANGELOG.md during pre-swap resume')
+        cl_swapped = True
+        if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_CHANGELOG_SWAP') == '1':
+            os._exit(137)
+        disp_cl_st = os.lstat(cl_swap_s)
+        disp_cl_sha = hashlib.sha256(Path(cl_swap_s).read_bytes()).hexdigest()
+        if disp_cl_sha != _ps_base_cl_sha or _st_ps.S_IMODE(disp_cl_st.st_mode) != cl_mode:
+            raise ValueError('concurrent edit or mode change detected on CHANGELOG.md during pre-swap resume')
+        _ps_upd['changelog_displaced_verified'] = True
+        _persist_ps_intent(_ps_upd)
+        if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_CHANGELOG_VERIFIED') == '1':
+            os._exit(137)
+        Path(cl_swap_s).unlink(missing_ok=True)
+        if os.environ.get('FLUX_TEST_RESUME_KILL_AFTER_CHANGELOG_UNLINK') == '1':
+            os._exit(137)
+    except BaseException as _ps_exc:
+        if cl_swapped:
+            _safe_reverse_swap(cl_swap_s, cl_p, new_cl_bytes, 'CHANGELOG.md')
+        else:
+            if os.path.lexists(cl_swap_s):
+                try:
+                    if Path(cl_swap_s).read_bytes() == new_cl_bytes:
+                        Path(cl_swap_s).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if ver_swapped and not _ps_upd.get('version_displaced_verified'):
+            _safe_reverse_swap(ver_swap_s, ver_p, new_ver_bytes, '.version')
+        elif not ver_swapped and os.path.lexists(ver_swap_s):
+            try:
+                if Path(ver_swap_s).read_bytes() == new_ver_bytes:
+                    Path(ver_swap_s).unlink(missing_ok=True)
+            except OSError:
+                pass
+        sys.exit(f'❌ Pre-swap resume aborted safely: {_ps_exc}')
+
     cur_ver = _ps_ver
     dirty_paths = {version_file, changelog_file}
     sys.stderr.write(f'ℹ️  Resumed clean-tree pre-swap intent {_ps_path} for v{cur_ver}.\n')
@@ -1599,11 +1738,13 @@ PY
 # without a verified completion checkpoint for those exact manifest bytes.
 guard_unpublished_manifests() {
     local new_ver="$1"
-    python3 - "$new_ver" <<'PY_UNPUB_GUARD'
+    local allow_same_version_prep="${2:-false}"
+    python3 - "$new_ver" "$allow_same_version_prep" <<'PY_UNPUB_GUARD'
 import hashlib, json, os, re, sys
 from pathlib import Path
 
 new_ver = sys.argv[1]
+allow_same_version_prep = (sys.argv[2].strip().lower() == "true")
 art_dir = Path("build/artifacts")
 if not art_dir.is_dir():
     raise SystemExit(0)
@@ -1688,16 +1829,16 @@ for mf in candidates:
         f"Publish v{other_ver} with scripts/publish-release.sh or explicitly archive/remove its manifest first."
     )
 
-# B22-14: Also guard unfinished preparation records (prep-v*.json and prep-intent-v*.json) that have
-# not yet produced a published release checkpoint so a failed post-tag build cannot be silently
-# superseded by a new version bump overwriting release_notes_tmp.md and .version!
+# B22-14 & B32-12: Guard unfinished preparation records (prep-v*.json and prep-intent-v*.json)
+# that have not yet produced a published release checkpoint. Only an explicit --resume invocation
+# may continue an exact-version preparation record; a fresh bump MUST stop before notes generation!
 for pattern in ("prep-v*.json", "prep-intent-v*.json"):
     for pf in sorted(art_dir.glob(pattern)):
         m = re.fullmatch(r"prep(?:-intent)?-v(\d+\.\d+\.\d+)\.json", pf.name)
         if not m:
             continue
         other_ver = m.group(1)
-        if other_ver == new_ver:
+        if other_ver == new_ver and allow_same_version_prep:
             continue
         if pf.is_symlink() or not pf.is_file():
             sys.exit(f"❌ Refusing preparation for v{new_ver}: invalid preparation record {pf}.")
@@ -1714,6 +1855,12 @@ for pattern in ("prep-v*.json", "prep-intent-v*.json"):
                 and cp.get("sparkle") == "complete"
             ):
                 continue
+        if other_ver == new_ver:
+            sys.exit(
+                f"❌ Refusing fresh preparation for v{new_ver}: unfinished preparation record {pf} "
+                f"already exists for v{new_ver}. Resume it with 'scripts/release.sh --resume' or "
+                f"inspect and archive {pf} explicitly before starting over."
+            )
         if os.environ.get("FLUX_ALLOW_LEGACY_UNBOUND_STATUS") == "1":
             status_file = art_dir / f"publication-status-v{other_ver}.txt"
             status_text = status_file.read_text(encoding="utf-8", errors="replace") if status_file.is_file() else ""
@@ -1748,7 +1895,7 @@ if $RESUME; then
 
     # Prevent overwriting frozen evidence for EITHER this exact version OR an earlier unpublished version
     # (including latest-only release-manifest.json) BEFORE moving notes, DMG, or tarball inputs (B13-15).
-    guard_unpublished_manifests "$NEW_FULL_VERSION"
+    guard_unpublished_manifests "$NEW_FULL_VERSION" true
 
     VERSIONED_MANIFEST="build/artifacts/release-manifest-v${NEW_FULL_VERSION}.json"
     PREP_FILE="build/artifacts/prep-v${NEW_FULL_VERSION}.json"
@@ -1885,7 +2032,7 @@ else
 
     # Prevent overwriting frozen evidence for EITHER this exact version OR an earlier unpublished version
     # (including latest-only release-manifest.json) BEFORE moving notes, DMG, or tarball inputs (B13-15).
-    guard_unpublished_manifests "$NEW_FULL_VERSION"
+    guard_unpublished_manifests "$NEW_FULL_VERSION" false
     # Ensure monotonic Sparkle build number against previous .version and existing appcast.xml.
     if [ "$build" -le "$prev_build" ]; then
         echo "❌ Error: Computed build ($build) is not greater than previous build ($prev_build)." >&2
@@ -2556,9 +2703,29 @@ if [ -z "$REMOTE_TAG_OID" ] || [ "$REMOTE_TAG_OID" != "$TAG_OBJECT_OID" ] || [ -
 fi
 
 echo "🔨 Building project and DMG from exact commit ${TAG_COMMIT:0:12} ($TAG)..."
+APP_RECEIPT_PATH="build/artifacts/.release-app-receipt-v${NEW_FULL_VERSION}.json"
+rm -f "$APP_RECEIPT_PATH"
 if [ "${RELEASE_REMOTE_BUILD:-0}" = 1 ]; then
-    RELEASE_APP_PATH=$(./scripts/build-release-remotely.sh "refs/tags/$TAG" "$TAG_COMMIT")
+    RELEASE_APP_PATH=$(FLUX_REMOTE_APP_RECEIPT_OUT="$APP_RECEIPT_PATH" ./scripts/build-release-remotely.sh "refs/tags/$TAG" "$TAG_COMMIT")
     export RELEASE_APP_PATH
+    python3 - "$APP_RECEIPT_PATH" "$RELEASE_APP_PATH" "$TAG_COMMIT" "$NEW_FULL_VERSION" <<'PY_CHECK_REMOTE_RECEIPT'
+import json, os, re, sys
+from pathlib import Path
+rp, app_p, exp_commit, exp_ver = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+if rp.is_symlink() or not rp.is_file():
+    sys.exit(f"❌ Missing verified remote app receipt {rp}; refusing DMG packaging.")
+rec = json.loads(rp.read_text(encoding="utf-8"))
+if not isinstance(rec, dict):
+    sys.exit(f"❌ Malformed remote app receipt {rp}.")
+if rec.get("commit") != exp_commit or rec.get("version") != exp_ver:
+    sys.exit(f"❌ Remote app receipt {rp} commit/version mismatch (got commit={rec.get('commit')!r}, version={rec.get('version')!r}).")
+if not re.fullmatch(r"[0-9]+", str(rec.get("run_id") or "")):
+    sys.exit(f"❌ Remote app receipt {rp} missing valid run_id ({rec.get('run_id')!r}).")
+if not re.fullmatch(r"[0-9a-f]{64}", str(rec.get("app_tree_sha256") or "")):
+    sys.exit(f"❌ Remote app receipt {rp} missing valid app_tree_sha256.")
+if os.path.realpath(str(rec.get("app_path") or "")) != os.path.realpath(app_p):
+    sys.exit(f"❌ Remote app receipt {rp} path ({rec.get('app_path')!r}) disagrees with returned app ({app_p!r}).")
+PY_CHECK_REMOTE_RECEIPT
 else
     # Never inherit an unverified ambient RELEASE_APP_PATH or build from a working tree containing untracked files.
     unset RELEASE_APP_PATH
@@ -2591,6 +2758,58 @@ else
         "$RELEASE_APP_PATH" \
         --extension-bundle "$RELEASE_APP_PATH/Contents/PlugIns/MarkdownPreview.appex" \
         --renderer-dir "$LOCAL_RENDERER_REF"
+    python3 - "$RELEASE_APP_PATH" "$APP_RECEIPT_PATH" "$TAG_COMMIT" "$NEW_FULL_VERSION" <<'PY_WRITE_LOCAL_RECEIPT'
+import hashlib, json, os, sys, tempfile
+from pathlib import Path
+app_p, out_p, commit, ver = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+def _app_tree_digest(root: Path) -> str:
+    if root.is_symlink() or not root.is_dir():
+        raise SystemExit(f"❌ Invalid app bundle directory: {root}")
+    h = hashlib.sha256()
+    def _onerr(exc: OSError) -> None:
+        raise exc
+    for cur_dir, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_onerr):
+        dirnames.sort(); filenames.sort()
+        cur_p = Path(cur_dir)
+        for name in dirnames + filenames:
+            fp = cur_p / name
+            rel = fp.relative_to(root).as_posix()
+            st = os.lstat(fp)
+            h.update(rel.encode("utf-8", "surrogateescape") + b"\0")
+            if os.path.islink(fp):
+                h.update(b"L" + os.readlink(fp).encode("utf-8", "surrogateescape") + b"\0")
+            elif os.path.isdir(fp):
+                h.update(b"D\0")
+            elif os.path.isfile(fp):
+                ex = "x" if (st.st_mode & 0o111) else "-"
+                fh = hashlib.sha256()
+                with open(fp, "rb") as fobj:
+                    for chunk in iter(lambda: fobj.read(65536), b""):
+                        fh.update(chunk)
+                h.update(f"F:{ex}:{st.st_size}:".encode("ascii") + fh.digest() + b"\0")
+            else:
+                raise SystemExit(f"❌ Unsupported special file in app bundle: {fp}")
+    return h.hexdigest()
+out_p.parent.mkdir(parents=True, exist_ok=True)
+rec = {
+    "source": "local",
+    "commit": commit,
+    "version": ver,
+    "app_path": str(app_p.resolve()),
+    "app_tree_sha256": _app_tree_digest(app_p),
+}
+fd, tmp = tempfile.mkstemp(prefix=f".{out_p.name}.", suffix=".tmp", dir=str(out_p.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, indent=2, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, out_p)
+except BaseException:
+    try: os.unlink(tmp)
+    except OSError: pass
+    raise
+PY_WRITE_LOCAL_RECEIPT
     export RELEASE_APP_PATH
 fi
 
@@ -2600,10 +2819,10 @@ VERSIONED_ARTIFACT_DIR="build/artifacts/v${NEW_FULL_VERSION}"
 mkdir -p "$VERSIONED_ARTIFACT_DIR"
 VERSIONED_DMG_PATH="${VERSIONED_ARTIFACT_DIR}/FluxMarkdown.dmg"
 DMG_DIGEST_FILE="build/artifacts/.dmg-verified-v${NEW_FULL_VERSION}.json"
-# B29-01: Preserve any committed $DMG_DIGEST_FILE through create_dmg.sh intent reconciliation
-# (retired only after release-manifest.py write below) so resuming after a post-commit intent
-# unlink failure reuses the verified DMG+receipt pair cleanly instead of demanding a retired backup.
-RELEASE_HOLDING_LOCK=1 RELEASE_PACKAGE_COMMIT="$TAG_COMMIT" RELEASE_APP_COMMIT="$TAG_COMMIT" RELEASE_DMG_OUTPUT="$VERSIONED_DMG_PATH" FLUX_DMG_DIGEST_OUT="$DMG_DIGEST_FILE" ./scripts/create_dmg.sh
+# B29-01 & B32-05: Preserve any committed $DMG_DIGEST_FILE through create_dmg.sh intent reconciliation
+# and pass verified RELEASE_APP_RECEIPT so create_dmg.sh verifies the exact app tree digest on BOTH
+# the private staged copy AND the mounted DMG before accepting the DMG digest!
+RELEASE_HOLDING_LOCK=1 RELEASE_PACKAGE_COMMIT="$TAG_COMMIT" RELEASE_APP_COMMIT="$TAG_COMMIT" RELEASE_APP_RECEIPT="$APP_RECEIPT_PATH" RELEASE_DMG_OUTPUT="$VERSIONED_DMG_PATH" FLUX_DMG_DIGEST_OUT="$DMG_DIGEST_FILE" ./scripts/create_dmg.sh
 
 if [ ! -f "$VERSIONED_DMG_PATH" ]; then
     echo "❌ Error: Versioned DMG not found at $VERSIONED_DMG_PATH" >&2

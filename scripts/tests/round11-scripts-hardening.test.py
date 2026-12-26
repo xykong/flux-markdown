@@ -1156,9 +1156,10 @@ class Round11ScriptsHardeningTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0, 'Failing brew audit on reused fork branch MUST prevent PR creation')
             self.assertIn('audit --cask --new --online Casks/f/flux-markdown.rb', audit_log.read_text(encoding='utf-8'))
             self.assertFalse(pr_log.exists(), 'PR must NOT be created when audit fails on reused branch')
-            # Verify B11-17 pre-push committed blob check is present in submit-to-homebrew.sh
+            # Verify B11-17 & B32-16 unified pre-push committed blob check is present in submit-to-homebrew.sh
             submit_src = (ROOT / 'scripts/submit-to-homebrew.sh').read_text(encoding='utf-8')
-            self.assertIn('git show "${COMMIT_OID}:Casks/f/flux-markdown.rb"', submit_src)
+            self.assertIn('git show "${head_oid}:Casks/f/flux-markdown.rb"', submit_src)
+            self.assertIn('validate_homebrew_cask_commit "$UPSTREAM_MASTER_OID" "$COMMIT_OID"', submit_src)
 
     # MARK: - B11-19 & B11-20: delete_release.sh protects recreated release reusing tag & reconciles unresolved journals
 

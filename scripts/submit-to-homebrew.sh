@@ -481,6 +481,33 @@ if problems:
 PY_VERIFY_LIVE_PR
 }
 
+# B31-38 & B32-16: Single unified validator checking parent, commit count, merges, path, 100644 mode,
+# and byte-for-byte cask equality across open PRs, reused fork branches, AND fresh submissions!
+validate_homebrew_cask_commit() {
+    local base_oid="$1"
+    local head_oid="$2"
+    local label="$3"
+    local tmp_cask="$4"
+    local commit_count parents merges diff_files cask_mode
+    commit_count=$(git rev-list --count "${base_oid}..${head_oid}")
+    parents=$(git rev-list --parents -n 1 "$head_oid")
+    merges=$(git rev-list --merges "${base_oid}..${head_oid}")
+    diff_files=$(git diff --name-only "${base_oid}..${head_oid}")
+    cask_mode=$(git ls-tree "${head_oid}" -- Casks/f/flux-markdown.rb | awk '{print $1}')
+    if [ "$commit_count" != "1" ] || [ "$parents" != "${head_oid} ${base_oid}" ] || [ -n "$merges" ] || [ "$diff_files" != "Casks/f/flux-markdown.rb" ] || [ "$cask_mode" != "100644" ]; then
+        echo "❌ ${label} (${head_oid}) has unexpected commits/parents/files/mode (commits=$commit_count, mode='$cask_mode', files='$diff_files'); aborting." >&2
+        exit 1
+    fi
+    if ! git show "${head_oid}:Casks/f/flux-markdown.rb" > "$tmp_cask" 2>/dev/null; then
+        echo "❌ ${label} (${head_oid}) is missing Casks/f/flux-markdown.rb; aborting." >&2
+        exit 1
+    fi
+    if ! cmp -s "$FROZEN_CASK" "$tmp_cask"; then
+        echo "❌ ${label} (${head_oid}) differs from the freshly verified frozen cask; aborting." >&2
+        exit 1
+    fi
+}
+
 if [ -n "$EXISTING_PR_META" ]; then
     IFS=$'\t' read -r EXISTING_PR_URL EXISTING_PR_NUM EXISTING_PR_BASE EXISTING_PR_HEAD_OID <<< "$EXISTING_PR_META"
     if [ "$EXISTING_PR_BASE" != "master" ] || ! [[ "$EXISTING_PR_HEAD_OID" =~ ^[0-9a-f]{40}$ ]]; then
@@ -503,26 +530,9 @@ if [ -n "$EXISTING_PR_META" ]; then
         echo "❌ Open Homebrew PR $EXISTING_PR_URL ($EXISTING_PR_HEAD_OID) shares no history with upstream/master." >&2
         exit 1
     fi
-    # B31-38: Enforce the exact same single-commit, sole-parent, zero-merge, single-file, and
-    # 100644 mode validation on open PRs (against PR merge base) as on reused fork branches!
-    PR_COMMIT_COUNT=$(git rev-list --count "${PR_MERGE_BASE}..${EXISTING_PR_HEAD_OID}")
-    PR_PARENTS=$(git rev-list --parents -n 1 "$EXISTING_PR_HEAD_OID")
-    PR_MERGES=$(git rev-list --merges "${PR_MERGE_BASE}..${EXISTING_PR_HEAD_OID}")
-    PR_DIFF_FILES=$(git diff --name-only "${PR_MERGE_BASE}..${EXISTING_PR_HEAD_OID}")
-    PR_CASK_MODE=$(git ls-tree "${EXISTING_PR_HEAD_OID}" -- Casks/f/flux-markdown.rb | awk '{print $1}')
-    if [ "$PR_COMMIT_COUNT" != "1" ] || [ "$PR_PARENTS" != "${EXISTING_PR_HEAD_OID} ${PR_MERGE_BASE}" ] || [ -n "$PR_MERGES" ] || [ "$PR_DIFF_FILES" != "Casks/f/flux-markdown.rb" ] || [ "$PR_CASK_MODE" != "100644" ]; then
-        echo "❌ Open Homebrew PR $EXISTING_PR_URL ($EXISTING_PR_HEAD_OID) has unexpected commits/parents/files/mode (commits=$PR_COMMIT_COUNT, mode='$PR_CASK_MODE', files='$PR_DIFF_FILES'); inspect manually." >&2
-        exit 1
-    fi
-    PR_CASK_TMP="$WORK_DIR/open-pr-cask.rb"
-    if ! git show "${EXISTING_PR_HEAD_OID}:Casks/f/flux-markdown.rb" > "$PR_CASK_TMP" 2>/dev/null; then
-        echo "❌ Open Homebrew PR $EXISTING_PR_URL ($EXISTING_PR_HEAD_OID) is missing Casks/f/flux-markdown.rb." >&2
-        exit 1
-    fi
-    if ! cmp -s "$FROZEN_CASK" "$PR_CASK_TMP"; then
-        echo "❌ Open Homebrew PR $EXISTING_PR_URL (head $EXISTING_PR_HEAD_OID) differs from the freshly verified frozen cask; update or close that PR manually." >&2
-        exit 1
-    fi
+    # B31-38 & B32-16: Enforce ONE unified commit/parent/merge/path/mode/bytes validator across
+    # open PRs, reused fork branches, AND fresh submissions!
+    validate_homebrew_cask_commit "$PR_MERGE_BASE" "$EXISTING_PR_HEAD_OID" "Open Homebrew PR $EXISTING_PR_URL" "$WORK_DIR/open-pr-cask.rb"
     # B21-17: Re-read live PR state by number right before announcing reuse so a concurrent push
     # to the open PR while its earlier snapshot was verified is caught!
     verify_live_homebrew_pr_readback "$EXISTING_PR_NUM" "$EXISTING_PR_HEAD_OID" "$EXISTING_PR_URL"
@@ -549,23 +559,7 @@ if [ -n "$LS_REMOTE_BRANCH_OUT" ]; then
         echo "❌ Existing fork branch origin/$BRANCH ($REMOTE_BRANCH_OID) is not based on upstream/master; inspect or delete it manually before retrying." >&2
         exit 1
     fi
-    # B12-20: Enforce the exact same single-commit, sole-parent, and single-file diff invariants on
-    # reused fork branches as on fresh branches so multi-commit change+revert history can never slip into a PR!
-    REMOTE_COMMIT_COUNT=$(git rev-list --count "${UPSTREAM_MASTER_OID}..${REMOTE_BRANCH_OID}")
-    REMOTE_PARENTS=$(git rev-list --parents -n 1 "$REMOTE_BRANCH_OID")
-    REMOTE_MERGES=$(git rev-list --merges "${UPSTREAM_MASTER_OID}..${REMOTE_BRANCH_OID}")
-    REMOTE_DIFF_FILES=$(git diff --name-only "${UPSTREAM_MASTER_OID}..${REMOTE_BRANCH_OID}")
-    REMOTE_CASK_MODE=$(git ls-tree "${REMOTE_BRANCH_OID}" -- Casks/f/flux-markdown.rb | awk '{print $1}')
-    if [ "$REMOTE_COMMIT_COUNT" != "1" ] || [ "$REMOTE_PARENTS" != "${REMOTE_BRANCH_OID} ${UPSTREAM_MASTER_OID}" ] || [ -n "$REMOTE_MERGES" ] || [ "$REMOTE_DIFF_FILES" != "Casks/f/flux-markdown.rb" ] || [ "$REMOTE_CASK_MODE" != "100644" ]; then
-        echo "❌ Existing fork branch origin/$BRANCH has divergent commits/parents/files/mode (commits=$REMOTE_COMMIT_COUNT, mode='$REMOTE_CASK_MODE', files='$REMOTE_DIFF_FILES'); inspect or delete it manually before retrying." >&2
-        exit 1
-    fi
-    REMOTE_CASK_TMP="$WORK_DIR/remote-branch-cask.rb"
-    git show "${REMOTE_BRANCH_OID}:Casks/f/flux-markdown.rb" > "$REMOTE_CASK_TMP"
-    if ! cmp -s "$FROZEN_CASK" "$REMOTE_CASK_TMP"; then
-        echo "❌ Existing fork branch origin/$BRANCH contains different Casks/f/flux-markdown.rb bytes than the verified frozen cask; inspect or delete it manually before retrying." >&2
-        exit 1
-    fi
+    validate_homebrew_cask_commit "$UPSTREAM_MASTER_OID" "$REMOTE_BRANCH_OID" "Existing fork branch origin/$BRANCH" "$WORK_DIR/remote-branch-cask.rb"
     git checkout -B "$BRANCH" "$REMOTE_BRANCH_OID"
     # Verify checked-out bytes and run style + online audit even on a resumed fork branch so the
     # PR checklist never claims an unrun audit (B11-18).
@@ -587,6 +581,8 @@ if [ "$REUSE_REMOTE_BRANCH" -eq 0 ]; then
 
     mkdir -p Casks/f
     cp "$FROZEN_CASK" "Casks/f/flux-markdown.rb"
+    # B32-16: Always normalize the new cask to 0644 so executable drafts can never produce 100755!
+    chmod 0644 "Casks/f/flux-markdown.rb"
 
     echo ""
     echo "📄 Cask to be submitted:"
@@ -611,20 +607,9 @@ if [ "$REUSE_REMOTE_BRANCH" -eq 0 ]; then
     git commit --only -m "Add flux-markdown" -- Casks/f/flux-markdown.rb
 
     COMMIT_OID=$(git rev-parse --verify HEAD)
-    COMMIT_COUNT=$(git rev-list --count "upstream/master..${COMMIT_OID}")
-    DIFF_FILES=$(git diff --name-only "upstream/master..${COMMIT_OID}")
-    if [ "$COMMIT_COUNT" != "1" ] || [ "$DIFF_FILES" != "Casks/f/flux-markdown.rb" ]; then
-        echo "❌ Error: Submission branch diff against upstream/master is unexpected (commits=$COMMIT_COUNT, files='$DIFF_FILES'); aborting push." >&2
-        exit 1
-    fi
-    # B11-17: Verify committed Git blob matches verified frozen cask BEFORE pushing so commit hooks
-    # or clean filters cannot alter the submitted cask after style/audit checks.
-    COMMITTED_CASK_TMP="$WORK_DIR/committed-branch-cask.rb"
-    git show "${COMMIT_OID}:Casks/f/flux-markdown.rb" > "$COMMITTED_CASK_TMP"
-    if ! cmp -s "$FROZEN_CASK" "$COMMITTED_CASK_TMP"; then
-        echo "❌ Error: Committed blob at ${COMMIT_OID}:Casks/f/flux-markdown.rb differs from verified frozen cask; aborting push." >&2
-        exit 1
-    fi
+    # B11-17 & B32-16: Apply the exact same unified parent/commit/merge/path/100644-mode/bytes
+    # validator on fresh submissions BEFORE pushing!
+    validate_homebrew_cask_commit "$UPSTREAM_MASTER_OID" "$COMMIT_OID" "Submission branch" "$WORK_DIR/committed-branch-cask.rb"
 
     # B20-13: Make fresh fork branch creation conditional on an absent ref so a branch appearing
     # after lookup is rejected atomically instead of fast-forwarding an unverified branch!

@@ -700,25 +700,46 @@ def expected_math_case_source(case_id: str, resource_url: str) -> str:
     return f'<math xmlns="http://www.w3.org/1998/Math/MathML">{body}</math>'
 
 
+def _reject_duplicate_json_pairs(pairs: list[tuple[str, object]]) -> dict:
+    obj: dict = {}
+    for k, v in pairs:
+        if k in obj:
+            raise ValueError(f'Duplicate JSON key {k!r} in probe output')
+        obj[k] = v
+    return obj
+
+
+def _reject_nonfinite_json_constant(token: str) -> None:
+    raise ValueError(f'Non-finite JSON constant {token!r} is not allowed in probe output')
+
+
 def validate_probe_outputs(
     control_raw: str,
     math_raw: str,
     *,
     resource_url: str | None = None,
 ) -> tuple[dict, dict]:
-    """B24-32, B25-47, B26-26: Strictly validate BOTH control-result.json and math-result.json
-    payloads, requiring the exact 3 distinct MathML case IDs (`mglyph`, `svg-image`, `html-image`),
-    all invariant flags, AND exact per-case preserved MathML source verification when `resource_url`
-    (or `observedSource`) is present!"""
+    """B24-32, B25-47, B26-26 & B32-22: Strictly validate BOTH control-result.json and
+    math-result.json payloads (rejecting duplicate JSON keys and non-finite numeric constants at
+    first read!), requiring the exact 3 distinct MathML case IDs (`mglyph`, `svg-image`,
+    `html-image`), all invariant flags, AND exact per-case preserved MathML source verification."""
     try:
-        control_obj = json.loads(control_raw)
+        control_obj = json.loads(
+            control_raw,
+            object_pairs_hook=_reject_duplicate_json_pairs,
+            parse_constant=_reject_nonfinite_json_constant,
+        )
     except Exception as exc:
         raise ValueError(f'Control probe output is not valid JSON: {exc}') from exc
     if not isinstance(control_obj, dict) or control_obj.get('loaded') is not True:
         raise ValueError(f'Control probe did not confirm loaded=true: {control_obj!r}')
 
     try:
-        math_obj = json.loads(math_raw)
+        math_obj = json.loads(
+            math_raw,
+            object_pairs_hook=_reject_duplicate_json_pairs,
+            parse_constant=_reject_nonfinite_json_constant,
+        )
     except Exception as exc:
         raise ValueError(f'Math resource probe output is not valid JSON: {exc}') from exc
     if not isinstance(math_obj, dict):

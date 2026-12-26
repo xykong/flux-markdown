@@ -486,6 +486,7 @@ class Round26ScriptsHardeningTests(unittest.TestCase):
                             'ql_prefs_marker': '',
                             'ql_election_marker': '',
                             'owner_uid': str(os.getuid()),
+                            'user_uid': str(os.getuid()),
                             'initial_target_state': 'present',
                             'stage_dir': str(stage_dir),
                             'stage_dir_id': stage_dir_id,

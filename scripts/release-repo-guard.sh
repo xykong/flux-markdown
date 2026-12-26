@@ -1096,6 +1096,8 @@ release_release_operation_lock() {
 IFS= read -r -d '' FLUX_GIT_INDEX_SYNC_PY <<'PY_GIT_INDEX_SYNC' || true
 from __future__ import annotations
 
+import errno
+import json
 import math
 import os
 from pathlib import Path
@@ -1185,6 +1187,60 @@ def resolve_git_index_path(repo_dir: str | Path, *, env: dict[str, str] | None =
     return p if p.is_absolute() else (repo / p).resolve()
 
 
+def validate_default_git_index(repo_dir: str | Path, *, env: dict[str, str] | None = None, context: str = "release operation") -> Path:
+    """B32-04: Validate that `GIT_INDEX_FILE`, if set in `env`, resolves to the repository's own
+    default Git index (`<git-dir>/index`). Rejects alternate/copied index overrides so recovery
+    journals are never retired while the real checkout index stays stale."""
+    repo = Path(repo_dir)
+    effective_env = dict(env) if env is not None else dict(os.environ)
+    clean_env = dict(effective_env)
+    clean_env.pop("GIT_INDEX_FILE", None)
+    default_idx = resolve_git_index_path(repo, env=clean_env).resolve()
+    raw_custom = effective_env.get("GIT_INDEX_FILE", "")
+    if raw_custom.strip():
+        effective_idx = resolve_git_index_path(repo, env=effective_env).resolve()
+        if effective_idx != default_idx:
+            raise ValueError(
+                f"Custom GIT_INDEX_FILE={raw_custom!r} is not supported for {context} in {repo} "
+                f"(expected default index {default_idx}); unset GIT_INDEX_FILE and retry."
+            )
+    return default_idx
+
+
+def _record_displaced_index_cleanup(lock_path: Path, displaced_identity: tuple[int, int], reason: str, marker_hint: str | Path | None) -> Path | None:
+    """B32-13: Persist a cleanup record when a displaced old Git index cannot be unlinked from
+    `index.lock` after a Darwin RENAME_SWAP."""
+    rec_path = lock_path.parent / f".{lock_path.name}.displaced-cleanup.json"
+    payload = json.dumps(
+        {
+            "lock_path": str(lock_path),
+            "displaced_dev": displaced_identity[0],
+            "displaced_ino": displaced_identity[1],
+            "reason": reason,
+            "marker_hint": str(marker_hint) if marker_hint else None,
+        },
+        indent=2,
+        sort_keys=True,
+    ) + "\n"
+    try:
+        fd, tmp = tempfile.mkstemp(prefix=f".{rec_path.name}.", suffix=".tmp", dir=str(rec_path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, rec_path)
+            return rec_path
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+    except OSError:
+        return None
+
+
 def _publish_owned_lock_over_index(
     lock_fd: int,
     lock_identity: tuple[int, int],
@@ -1259,13 +1315,36 @@ def _publish_owned_lock_over_index(
                     )
                     return False
                 # Verified: `index_path` now holds our exact `lock_identity`! Remove displaced old index
-                # ONLY if `lock_path` still holds `orig_idx_id`.
+                # ONLY if `lock_path` still holds `orig_idx_id`. Handle missing path separately from
+                # read/unlink errors so a surviving displaced index at `index.lock` NEVER retires the
+                # sync journal silently (B32-13)!
                 try:
                     disp_st = os.lstat(lock_path)
-                    if (disp_st.st_dev, disp_st.st_ino) == orig_idx_id:
+                except FileNotFoundError:
+                    return True
+                except OSError as stat_err:
+                    rec_p = _record_displaced_index_cleanup(lock_path, orig_idx_id, f"lstat failed: {stat_err}", marker_hint)
+                    sys.stderr.write(
+                        f"❌ Published new Git index, but could not inspect displaced old index at {lock_path} "
+                        f"(expected displaced identity={orig_idx_id}: {stat_err}); "
+                        f"cleanup record={rec_p}{hint}.\n"
+                    )
+                    return False
+                if (disp_st.st_dev, disp_st.st_ino) == orig_idx_id:
+                    try:
+                        if os.environ.get("FLUX_TEST_FAIL_DISPLACED_INDEX_LOCK_UNLINK") == "1":
+                            raise OSError(errno.EIO, "Injected displaced index.lock unlink failure")
                         os.unlink(lock_path)
-                except OSError:
-                    pass
+                    except FileNotFoundError:
+                        return True
+                    except OSError as unlink_err:
+                        rec_p = _record_displaced_index_cleanup(lock_path, orig_idx_id, f"unlink failed: {unlink_err}", marker_hint)
+                        sys.stderr.write(
+                            f"❌ Published new Git index, but failed to remove displaced old index at {lock_path} "
+                            f"(displaced identity={orig_idx_id}: {unlink_err}); remove {lock_path} only after "
+                            f"confirming its dev:ino matches {orig_idx_id} (cleanup record={rec_p}){hint}.\n"
+                        )
+                        return False
                 return True
         except OSError:
             pass
@@ -1392,9 +1471,12 @@ def verify_live_index_reconciled(
     entries_map: dict[str, dict[str, str]],
     *,
     env: dict[str, str] | None = None,
+    allow_nondefault_index: bool = False,
 ) -> tuple[bool, list[str]]:
     """Return `(True, [])` iff NO tracked path in `entries_map` remains stuck at its stale
     `(orig_idx_mode, orig_idx_oid)` stage-0 entry when `new` differs from `orig`."""
+    if not allow_nondefault_index:
+        validate_default_git_index(repo_dir, env=env, context="Git index reconciliation check")
     stale: list[str] = []
     for rel in sorted(entries_map.keys()):
         spec = entries_map[rel]
@@ -1431,6 +1513,7 @@ def sync_git_index_entries_atomically(
     expected_branch_ref: str | None = None,
     expected_head_oid: str | None = None,
     env: dict[str, str] | None = None,
+    allow_nondefault_index: bool = False,
 ) -> tuple[bool, list[str]]:
     """Acquire Git's real `index.lock` exclusively (`O_CREAT | O_EXCL`) with catchable termination
     signals deferred across lock ownership, copy `.git/index` into a private scratch index, update
@@ -1439,11 +1522,13 @@ def sync_git_index_entries_atomically(
     and atomically `os.replace` `index.lock` over `index`. On interruption or error, verify
     `(st_dev, st_ino)` before unlinking `index.lock` so a foreign lock is never deleted."""
     validated_timeout = parse_git_index_lock_timeout(lock_timeout)
+    base_env = (env.copy() if env is not None else os.environ.copy())
+    repo_path = Path(repo_dir)
+    if not allow_nondefault_index:
+        validate_default_git_index(repo_path, env=base_env, context="atomic Git index synchronization")
     if not entries_map:
         return True, []
 
-    base_env = (env.copy() if env is not None else os.environ.copy())
-    repo_path = Path(repo_dir)
     git_dir = resolve_git_dir(repo_path, env=base_env)
     index_path = resolve_git_index_path(repo_path, env=base_env)
     lock_path = Path(f"{index_path}.lock")
@@ -1699,4 +1784,22 @@ try:
 except ValueError as exc:
     sys.exit(f"❌ {exc}")
 PY_VAL_IDX_TO
+}
+
+# B32-04: Enforce that GIT_INDEX_FILE (if set) resolves to the target repository's own default
+# `<git-dir>/index` before any inspection, recovery, or ref update.
+require_default_git_index_for_repo() {
+    local repo_dir="${1:-.}"
+    local context="${2:-release operation}"
+    if [ -n "${GIT_INDEX_FILE:-}" ]; then
+        python3 - "$repo_dir" "$context" <<'PY_REQ_DEF_IDX'
+import os, sys
+ns = {}
+exec(os.environ["FLUX_GIT_INDEX_SYNC_PY"], ns)
+try:
+    ns["validate_default_git_index"](sys.argv[1], context=sys.argv[2])
+except ValueError as exc:
+    sys.exit(f"❌ Error: {exc}")
+PY_REQ_DEF_IDX
+    fi
 }

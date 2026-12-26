@@ -175,6 +175,7 @@ capture() {
     }
     close($r);
     my $unresolved_group = 0;
+    my $forced_group_cleanup = 0;
     {
       local @SIG{qw(HUP INT TERM)} = ("IGNORE", "IGNORE", "IGNORE");
       my $group_alive = sub {
@@ -182,7 +183,17 @@ capture() {
         my $r = kill(0, -$cpid);
         return ($r > 0 || $! == POSIX::EPERM) ? 1 : 0;
       };
+      if ($reaped && !$got_sig && !$timed_out && !$truncated && $group_alive->()) {
+        my $nat_dl = clock_gettime(CLOCK_MONOTONIC) + 0.05;
+        while ($group_alive->() && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) {
+          sleep 0.01;
+        }
+      }
       if (!$reaped || $group_alive->()) {
+        # B32-21: Record forced process-group termination independently from unresolved ownership
+        # and leader exit status so a leader exiting 0 with a lingering descendant is never logged
+        # as a clean exit!
+        $forced_group_cleanup = 1 if !$got_sig;
         kill("TERM", -$cpid); kill("TERM", $cpid);
         my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
         while ((!$reaped || $group_alive->()) && clock_gettime(CLOCK_MONOTONIC) < $td) {
@@ -229,7 +240,7 @@ capture() {
     if (!open($mf, ">", $meta_file)) {
       exit 98;
     }
-    if (!(printf $mf "%d %s %s %s %s\n", $exit_code, ($timed_out ? "true" : "false"), ($truncated ? "true" : "false"), ($io_err ? "true" : "false"), ($unresolved_group ? "true" : "false"))) {
+    if (!(printf $mf "%d %s %s %s %s %s\n", $exit_code, ($timed_out ? "true" : "false"), ($truncated ? "true" : "false"), ($io_err ? "true" : "false"), ($unresolved_group ? "true" : "false"), ($forced_group_cleanup ? "true" : "false"))) {
       close($mf);
       unlink($meta_file);
       exit 98;
@@ -266,26 +277,31 @@ capture() {
   if [ "$perl_rc" -ge 128 ] && [ "$perl_rc" -le 159 ]; then
     exit "$perl_rc"
   fi
-  local meta_parsed=false unresolved_group=false
+  local meta_parsed=false unresolved_group=false forced_cleanup=false
   if [ -f "$meta_file" ]; then
-    local raw_st="" raw_to="" raw_tr="" raw_io="" raw_ug=""
-    if read -r raw_st raw_to raw_tr raw_io raw_ug < "$meta_file"; then
-      if [[ "$raw_st" =~ ^[0-9]+$ ]] && [[ "$raw_to" =~ ^(true|false)$ ]] && [[ "$raw_tr" =~ ^(true|false)$ ]] && [[ "$raw_io" =~ ^(true|false)$ ]] && [[ "$raw_ug" =~ ^(true|false)$ ]]; then
+    local raw_st="" raw_to="" raw_tr="" raw_io="" raw_ug="" raw_fc=""
+    if read -r raw_st raw_to raw_tr raw_io raw_ug raw_fc < "$meta_file"; then
+      if [[ "$raw_st" =~ ^[0-9]+$ ]] && [[ "$raw_to" =~ ^(true|false)$ ]] && [[ "$raw_tr" =~ ^(true|false)$ ]] && [[ "$raw_io" =~ ^(true|false)$ ]] && [[ "$raw_ug" =~ ^(true|false)$ ]] && [[ "$raw_fc" =~ ^(true|false)$ ]]; then
         status="$raw_st"
         timed_out="$raw_to"
         truncated="$raw_tr"
         io_err="$raw_io"
         unresolved_group="$raw_ug"
+        forced_cleanup="$raw_fc"
         meta_parsed=true
       fi
     fi
     rm -f "$meta_file" || true
   fi
+  local fc_suffix=""
+  if [ "$forced_cleanup" = true ]; then
+    fc_suffix=" forcedCleanup=true"
+  fi
   if [ "$unresolved_group" = true ] || [ "$perl_rc" -eq 125 ]; then
     collector_error=true
     COLLECTOR_HAD_ERROR=1
     status=125
-    printf '%s exit=%s timedOut=%s truncated=%s unresolvedGroup=true collectorError=true\n' "$label" "$status" "$timed_out" "$truncated" >> "$output_dir/checks.txt"
+    printf '%s exit=%s timedOut=%s truncated=%s%s unresolvedGroup=true collectorError=true\n' "$label" "$status" "$timed_out" "$truncated" "$fc_suffix" >> "$output_dir/checks.txt"
   elif [ "$perl_rc" -ne 0 ] || [ "$meta_parsed" != true ] || [ "$io_err" = true ]; then
     collector_error=true
     COLLECTOR_HAD_ERROR=1
@@ -296,7 +312,11 @@ capture() {
       status="${perl_rc:-97}"
       [ "$status" -eq 0 ] && status=97
     fi
-    printf '%s exit=%s timedOut=%s truncated=%s collectorError=true\n' "$label" "$status" "$timed_out" "$truncated" >> "$output_dir/checks.txt"
+    printf '%s exit=%s timedOut=%s truncated=%s%s collectorError=true\n' "$label" "$status" "$timed_out" "$truncated" "$fc_suffix" >> "$output_dir/checks.txt"
+  elif [ "$forced_cleanup" = true ] && [ "$timed_out" = false ] && [ "$truncated" = false ]; then
+    # B32-21: Surviving same-group child had to be terminated after leader exit; flag probe as incomplete!
+    COLLECTOR_HAD_ERROR=1
+    printf '%s exit=%s timedOut=%s truncated=%s forcedCleanup=true incomplete=true\n' "$label" "$status" "$timed_out" "$truncated" >> "$output_dir/checks.txt"
   else
     printf '%s exit=%s timedOut=%s truncated=%s\n' "$label" "$status" "$timed_out" "$truncated" >> "$output_dir/checks.txt"
   fi

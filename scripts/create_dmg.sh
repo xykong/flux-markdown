@@ -353,6 +353,84 @@ if [ -n "$APP_PATH" ] && [ -n "$PINNED_OID" ]; then
         exit 1
     fi
 fi
+# B32-05: Load verified app receipt (explicit RELEASE_APP_RECEIPT or adjacent .remote-app-receipt.json
+# emitted by build-release-remotely.sh) so the private staged copy AND mounted DMG app are verified
+# against the exact pre-verified app bundle tree digest!
+EXPECTED_APP_TREE_SHA256=""
+APP_RECEIPT_FILE="${RELEASE_APP_RECEIPT:-}"
+if [ -z "$APP_RECEIPT_FILE" ] && [ -n "$APP_PATH" ]; then
+    CANDIDATE_ADJ_RECEIPT="$(dirname "$APP_PATH")/.remote-app-receipt.json"
+    if [ -f "$CANDIDATE_ADJ_RECEIPT" ] && [ ! -L "$CANDIDATE_ADJ_RECEIPT" ]; then
+        APP_RECEIPT_FILE="$CANDIDATE_ADJ_RECEIPT"
+    fi
+fi
+if [ -n "$APP_RECEIPT_FILE" ]; then
+    EXPECTED_APP_TREE_SHA256=$(python3 - "$APP_RECEIPT_FILE" "$APP_PATH" "${PINNED_OID:-}" "$EXPECTED_VERSION" <<'PY_LOAD_APP_RECEIPT'
+import json, os, re, sys
+from pathlib import Path
+rp, app_p, pinned_oid, exp_ver = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+if rp.is_symlink() or not rp.is_file():
+    sys.exit(f"❌ Missing or invalid RELEASE_APP_RECEIPT: {rp}")
+rec = json.loads(rp.read_text(encoding="utf-8"))
+if not isinstance(rec, dict):
+    sys.exit(f"❌ Malformed RELEASE_APP_RECEIPT: {rp}")
+if pinned_oid and rec.get("commit") != pinned_oid:
+    sys.exit(f"❌ RELEASE_APP_RECEIPT commit ({rec.get('commit')!r}) disagrees with pinned commit ({pinned_oid!r}).")
+if rec.get("version") != exp_ver:
+    sys.exit(f"❌ RELEASE_APP_RECEIPT version ({rec.get('version')!r}) disagrees with expected ({exp_ver!r}).")
+if app_p and os.path.realpath(str(rec.get("app_path") or "")) != os.path.realpath(app_p):
+    sys.exit(f"❌ RELEASE_APP_RECEIPT app_path ({rec.get('app_path')!r}) disagrees with RELEASE_APP_PATH ({app_p!r}).")
+sha = str(rec.get("app_tree_sha256") or "").strip().lower()
+if not re.fullmatch(r"[0-9a-f]{64}", sha):
+    sys.exit(f"❌ RELEASE_APP_RECEIPT has invalid app_tree_sha256: {sha!r}")
+print(sha)
+PY_LOAD_APP_RECEIPT
+    )
+fi
+
+verify_app_bundle_tree_digest() {
+    local bundle_path="$1"
+    local expected_digest="$2"
+    local stage_label="$3"
+    [ -n "$expected_digest" ] || return 0
+    python3 - "$bundle_path" "$expected_digest" "$stage_label" <<'PY_VERIFY_APP_TREE'
+import hashlib, os, sys
+from pathlib import Path
+root, expected, label = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+if root.is_symlink() or not root.is_dir():
+    sys.exit(f"❌ Invalid app bundle directory at {label}: {root}")
+h = hashlib.sha256()
+def _onerr(exc: OSError) -> None:
+    raise exc
+for cur_dir, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_onerr):
+    dirnames.sort(); filenames.sort()
+    cur_p = Path(cur_dir)
+    for name in dirnames + filenames:
+        fp = cur_p / name
+        rel = fp.relative_to(root).as_posix()
+        st = os.lstat(fp)
+        h.update(rel.encode("utf-8", "surrogateescape") + b"\0")
+        if os.path.islink(fp):
+            h.update(b"L" + os.readlink(fp).encode("utf-8", "surrogateescape") + b"\0")
+        elif os.path.isdir(fp):
+            h.update(b"D\0")
+        elif os.path.isfile(fp):
+            ex = "x" if (st.st_mode & 0o111) else "-"
+            fh = hashlib.sha256()
+            with open(fp, "rb") as fobj:
+                for chunk in iter(lambda: fobj.read(65536), b""):
+                    fh.update(chunk)
+            h.update(f"F:{ex}:{st.st_size}:".encode("ascii") + fh.digest() + b"\0")
+        else:
+            sys.exit(f"❌ Unsupported special file in {label} app bundle: {fp}")
+got = h.hexdigest()
+if got != expected:
+    sys.exit(
+        f"❌ {label} app bundle tree digest ({got[:12]}) disagrees with verified app receipt "
+        f"({expected[:12]}); refusing to package or accept substituted build."
+    )
+PY_VERIFY_APP_TREE
+}
 if [ -z "$APP_PATH" ]; then
     HOST_ARCH="$(uname -m)"
     TMP_BUILD_DIR=$(mktemp -d "${TMPDIR:-/tmp}/flux-dmg-build.XXXXXX")
@@ -398,6 +476,8 @@ mkdir -p "$DMG_OUTPUT_DIR"
 TMP_DIR=$(mktemp -d)
 echo "📂 Preparing DMG content in $TMP_DIR..."
 cp -R "$APP_PATH" "$TMP_DIR/"
+# B32-05: Verify private staged app copy immediately after copy (eliminating TOCTOU swap window!).
+verify_app_bundle_tree_digest "$TMP_DIR/$APP_BUNDLE" "$EXPECTED_APP_TREE_SHA256" "private staged DMG copy"
 mkdir -p "$TMP_DIR/.background"
 BG_TIFF_PATH="assets/dmg/background.tiff"
 if [ -n "$PACKAGE_COMMIT" ]; then
@@ -463,6 +543,8 @@ if [ "$ATTACH_RC" -ne 0 ]; then
     exit "$ATTACH_RC"
 fi
 ./scripts/verify-release-entitlements.sh --expected-version "$EXPECTED_VERSION" "$VERIFY_MOUNT/$APP_BUNDLE"
+# B32-05: Verify the mounted DMG app bundle matches the verified app receipt tree digest!
+verify_app_bundle_tree_digest "$VERIFY_MOUNT/$APP_BUNDLE" "$EXPECTED_APP_TREE_SHA256" "mounted DMG app"
 
 if [ -n "$PACKAGE_COMMIT" ]; then
     echo "🔐 Verifying packaged installer bytes against pinned commit ${PINNED_OID:0:12}..."

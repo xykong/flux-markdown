@@ -704,7 +704,7 @@ class Round18ScriptsHardeningTests(unittest.TestCase):
                 f'MODE=$(cat "{mode_f}")\n'
                 'if [ "$1" = "api" ] && [ "$2" = "repos/xykong/flux-markdown" ]; then echo "xykong/flux-markdown"; exit 0; fi\n'
                 'if [ "$1" = "api" ] && [[ "$2" == repos/xykong/flux-markdown/releases* ]]; then echo "[]"; exit 0; fi\n'
-                'if [ "$1" = "api" ] && [[ "$*" == *"/artifacts"* ]]; then echo \'[{"artifacts":[{"name":"release-app","expired":false}]}]\'; exit 0; fi\n'
+                'if [ "$1" = "api" ] && [[ "$*" == *"/artifacts"* ]]; then echo \'[{"total_count":1,"artifacts":[{"id":1001,"name":"release-app","expired":false}]}]\'; exit 0; fi\n'
                 'if [ "$1" = "workflow" ] && [ "$2" = "run" ]; then\n'
                 f'  c=$(cat "{dispatch_count_f}" 2>/dev/null || echo 0)\n'
                 f'  echo $((c + 1)) > "{dispatch_count_f}"\n'

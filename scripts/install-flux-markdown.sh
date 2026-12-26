@@ -38,8 +38,78 @@ app_dir="${app_dir_sentinel%x}"
 case "$app_dir" in
     *$'\n'*|*$'\r'*) printf '%s\n' 'Normalized application directory path contains unsupported newline characters.' >&2; exit 2 ;;
 esac
-# Keep $source_app strictly read-only: quarantine removal happens ONLY on the private
-# staged copy after acquiring the installer lock (B8-11).
+# Keep $source_app strictly read-only: BEFORE creating directories or locks, resolve existing
+# ancestors, compare filesystem identities, and reject any containment of the staging parent
+# inside the source bundle OR any overlap between the source bundle and final target (B8-11, B32-07).
+/usr/bin/perl -MCwd=realpath -MFile::Spec -MFile::Basename=dirname -e '
+    my ($src_raw, $dir_raw) = @ARGV;
+    my $src_real = realpath($src_raw);
+    die "Cannot resolve source application path: $src_raw\n" unless defined($src_real) && length($src_real);
+    my @src_st = stat($src_real) or die "Cannot stat source application: $src_real ($!)\n";
+    my $src_id = "$src_st[0]:$src_st[1]";
+
+    my $resolve_with_ancestors = sub {
+        my ($p) = @_;
+        my @tail = ();
+        my $cur = File::Spec->canonpath($p);
+        while (!-e $cur && !-l $cur) {
+            my $parent = dirname($cur);
+            last if $parent eq $cur;
+            my $base = $cur;
+            $base =~ s{\A.*/}{};
+            unshift @tail, $base if length($base);
+            $cur = $parent;
+        }
+        my $base_real = realpath($cur);
+        die "Cannot resolve ancestor of path: $p\n" unless defined($base_real) && length($base_real);
+        return @tail ? File::Spec->canonpath(File::Spec->catfile($base_real, @tail)) : $base_real;
+    };
+
+    my $dir_real = $resolve_with_ancestors->($dir_raw);
+    my $tgt_real = $resolve_with_ancestors->(File::Spec->catfile($dir_real, "FluxMarkdown.app"));
+
+    my $contains_or_eq = sub {
+        my ($outer, $inner) = @_;
+        my $o = ($outer eq "/") ? "/" : $outer;
+        my $i = ($inner eq "/") ? "/" : $inner;
+        return 1 if $i eq $o;
+        return 1 if $o eq "/" || index($i, "$o/") == 0;
+        # Also catch macOS case-insensitive APFS spelling aliases!
+        my $ol = lc($o);
+        my $il = lc($i);
+        return 1 if $il eq $ol || index($il, "$ol/") == 0;
+        return 0;
+    };
+
+    # Walk existing ancestors of $dir_real and compare (dev, ino) with $src_real.
+    my $probe = $dir_real;
+    while (1) {
+        if (-e $probe) {
+            if (my @pst = stat($probe)) {
+                if ("$pst[0]:$pst[1]" eq $src_id) {
+                    die "Refusing destination --appdir inside source bundle ($dir_raw -> $dir_real overlaps $src_real)\n";
+                }
+            }
+        }
+        my $par = dirname($probe);
+        last if $par eq $probe;
+        $probe = $par;
+    }
+
+    if ($contains_or_eq->($src_real, $dir_real)) {
+        die "Refusing destination --appdir ($dir_raw -> $dir_real) inside source bundle ($src_real)\n";
+    }
+    if ($contains_or_eq->($src_real, $tgt_real) || $contains_or_eq->($tgt_real, $src_real)) {
+        die "Refusing overlapping source ($src_real) and installation target ($tgt_real)\n";
+    }
+    if (-e $tgt_real || -l $tgt_real) {
+        if (my @tst = stat($tgt_real)) {
+            if ("$tst[0]:$tst[1]" eq $src_id) {
+                die "Refusing target ($tgt_real) that resolves to the source application ($src_real)\n";
+            }
+        }
+    }
+' -- "$source_app" "$app_dir" || exit 2
 mkdir -p "$app_dir"
 # B30-21: Validate explicit command timeout once against the unified finite decimal range [0.01, 120]
 # and emit non-exponent decimal notation so callers and the Perl supervisor agree strictly.
@@ -327,6 +397,39 @@ if (!$write_all_owners->()) {
     close($gate_w);
     $bounded_kill_reap->();
     exit 125;
+}
+if (defined $ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_DELAY_MS} && $ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_DELAY_MS} =~ /^\d+$/ && $ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_DELAY_MS} > 0) {
+    sleep($ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_DELAY_MS} / 1000.0);
+}
+if (defined $ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_SIGNAL} && $ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_SIGNAL} =~ /^(1|2|15)$/) {
+    $interrupted_sig ||= ($ENV{FLUX_TEST_SUPERVISOR_PRE_GATE_SIGNAL} + 0);
+}
+# B32-18: Recheck signal, parent liveness, and shared monotonic deadline BEFORE opening the gate!
+if ($interrupted_sig || getppid() != $orig_ppid || $now->() >= $deadline) {
+    my $pre_sig = $interrupted_sig;
+    my $pre_orphan = (getppid() != $orig_ppid) ? 1 : 0;
+    my $pre_expired = (!$pre_sig && !$pre_orphan && $now->() >= $deadline) ? 1 : 0;
+    close($gate_w);
+    $SIG{HUP} = "IGNORE";
+    $SIG{INT} = "IGNORE";
+    $SIG{TERM} = "IGNORE";
+    my $reap_dl = $now->() + 1.0;
+    my $pre_reaped = 0;
+    while ($now->() < $reap_dl) {
+        my $w = waitpid($pid, WNOHANG);
+        if ($w == $pid || $w < 0) { $pre_reaped = 1; }
+        last if $pre_reaped && !$group_alive->();
+        sleep 0.01;
+    }
+    if (!$pre_reaped || $group_alive->()) {
+        $bounded_kill_reap->();
+        exit 125 if $group_alive->();
+    } else {
+        $retire_owner->();
+    }
+    exit(128 + $pre_sig) if $pre_sig;
+    exit(124) if $pre_expired;
+    exit(143);
 }
 my $nw = POSIX::write(fileno($gate_w), "G", 1);
 close($gate_w);
@@ -1320,6 +1423,7 @@ cleanup_verified_vendor_stage_dir() {
         my %known = map { $_ => 1 } (
             "FluxMarkdown.app",
             "ql-domain-before.plist",
+            "ql-domain-before.meta.json",
             "ql-domain-after.plist",
             "ql-domain-after.err",
             "ql-domain-verify.plist",
@@ -1570,13 +1674,15 @@ JXA_ELEC
 check_unresolved_owner_marker() {
     local marker_path="$1"
     local shared_deadline="${2:-}"
+    local zero_budget="${3:-0}"
     if [ -e "$marker_path" ] || [ -L "$marker_path" ]; then
         if [ -L "$marker_path" ] || [ ! -f "$marker_path" ]; then
             printf 'Invalid installer ownership marker %s; resolve manually before retrying.\n' "$marker_path" >&2
             return 1
         fi
         if ! /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:errno_h -e '
-            my ($path, $timeout, $abs_dl) = @ARGV;
+            my ($path, $timeout, $abs_dl, $is_zero) = @ARGV;
+            $is_zero = (defined($is_zero) && $is_zero eq "1") ? 1 : 0;
             open(my $fh, "<", $path) or do {
                 warn "Unreadable installer ownership marker $path ($!); refusing overlapping install.\n";
                 exit 2;
@@ -1594,26 +1700,29 @@ check_unresolved_owner_marker() {
                 $dl = $abs_dl + 0;
             } else {
                 die "invalid lock timeout\n" unless defined $timeout && $timeout =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $timeout >= 0 && $timeout <= 86400;
+                $is_zero = 1 if ($timeout + 0) == 0;
                 $dl = clock_gettime(CLOCK_MONOTONIC) + $timeout;
             }
-            my $first_probe = 1;
             while (1) {
-                if (!$first_probe && clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+                if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) >= $dl) {
                     exit 1;
                 }
-                $first_probe = 0;
                 $! = 0;
                 my $alive = kill(0, -$pgid) > 0 || $! == POSIX::EPERM;
                 if (!$alive) {
+                    if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) > $dl) {
+                        exit 1;
+                    }
                     unlink($path) or do { warn "Could not remove retired ownership marker $path: $!\n"; exit 2; };
                     exit 0;
                 }
+                exit 1 if $is_zero;
                 my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
                 exit 1 if $rem <= 0;
                 my $sl = $rem < 0.05 ? $rem : 0.05;
                 sleep($sl);
             }
-        ' -- "$marker_path" "$lock_timeout" "$shared_deadline"; then
+        ' -- "$marker_path" "$lock_timeout" "$shared_deadline" "$zero_budget"; then
             printf 'Previous installer helper ownership marker (%s) is active or invalid; refusing overlapping install.\n' "$marker_path" >&2
             return 1
         fi
@@ -1623,20 +1732,23 @@ check_unresolved_owner_marker() {
 
 # OS-managed exclusive flock(2): ALWAYS acquire shared per-user Quick Look lock (FD 8) BEFORE
 # destination-directory lock (FD 9) so different APP_DIR installs serialize Quick Look mutations (B11-30, B14-11).
-# B22-10: Validate finite lock_timeout in [0, 86400] and enforce ONE shared monotonic deadline across
-# both locks and both unresolved-owner marker checks, rejecting post-deadline admission!
+# B22-10 & B32-17: Validate finite lock_timeout in [0, 86400] and enforce ONE shared monotonic deadline across
+# both locks and both unresolved-owner marker checks, checking BEFORE and AFTER every probe while keeping
+# a dedicated nonblocking one-shot mode for lock_timeout == 0!
 acquire_lock() {
-    local acq_deadline=""
-    if ! acq_deadline=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
+    local acq_meta="" acq_deadline="" acq_zero_budget="0"
+    if ! acq_meta=$(/usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
         my $t = shift @ARGV;
         if (!defined($t) || $t !~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ || ($t + 0) < 0 || ($t + 0) > 86400) {
             warn "Invalid FLUX_INSTALL_LOCK_TIMEOUT: expected finite number in [0, 86400], got " . ($t // "<undef>") . "\n";
             exit 1;
         }
-        printf "%.9f\n", clock_gettime(CLOCK_MONOTONIC) + ($t + 0);
+        my $val = $t + 0;
+        printf "%.9f %d\n", clock_gettime(CLOCK_MONOTONIC) + $val, ($val == 0 ? 1 : 0);
     ' -- "$lock_timeout"); then
         return 1
     fi
+    read -r acq_deadline acq_zero_budget <<<"$acq_meta"
     local ql_lock_dir
     ql_lock_dir=$(/usr/bin/dirname "$ql_user_lock_file")
     if [ -L "$ql_lock_dir" ]; then
@@ -1654,19 +1766,24 @@ acquire_lock() {
     fi
     exec 8<>"$ql_user_lock_file"
     if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
-        my $deadline = shift @ARGV;
+        my ($deadline, $is_zero) = @ARGV;
         die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
         $deadline += 0;
+        $is_zero = (defined($is_zero) && $is_zero eq "1") ? 1 : 0;
         my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
         open(my $fh, "+<&=", 8) or die "fdopen 8 failed: $!\n";
         my $marked = 0;
-        my $first_probe = 1;
         while (1) {
-            if (!$first_probe && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
+            if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
                 exit 11;
             }
-            $first_probe = 0;
-            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            if (flock($fh, LOCK_EX | LOCK_NB)) {
+                if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+                    flock($fh, LOCK_UN);
+                    exit 11;
+                }
+                exit 0;
+            }
             if (!$marked && length($contention_file)) {
                 if (open(my $cf, ">", $contention_file)) {
                     print $cf "contended\n";
@@ -1674,20 +1791,25 @@ acquire_lock() {
                 }
                 $marked = 1;
             }
+            exit 11 if $is_zero;
             my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
             exit 11 if $rem <= 0;
             my $sl = $rem < 0.05 ? $rem : 0.05;
             sleep($sl);
         }
-    ' "$acq_deadline"; then
+    ' "$acq_deadline" "$acq_zero_budget"; then
         { exec 8>&-; } 2>/dev/null || true
         printf 'Timed out waiting for shared per-user Quick Look installer lock: %s\n' "$ql_user_lock_file" >&2
         return 1
     fi
     ql_user_lock_acquired=true
-    if ! check_unresolved_owner_marker "$ql_user_unresolved_file" "$acq_deadline"; then
+    if ! check_unresolved_owner_marker "$ql_user_unresolved_file" "$acq_deadline" "$acq_zero_budget"; then
         release_lock
         return 1
+    fi
+
+    if [ -n "${FLUX_TEST_DELAY_BETWEEN_LOCKS_MS:-}" ] && [[ "$FLUX_TEST_DELAY_BETWEEN_LOCKS_MS" =~ ^[0-9]+$ ]] && [ "$FLUX_TEST_DELAY_BETWEEN_LOCKS_MS" -gt 0 ]; then
+        /usr/bin/perl -MTime::HiRes=sleep -e 'sleep($ARGV[0] / 1000.0)' -- "$FLUX_TEST_DELAY_BETWEEN_LOCKS_MS"
     fi
 
     mkdir -p "$app_dir"
@@ -1698,19 +1820,24 @@ acquire_lock() {
     fi
     exec 9<>"$lock_file"
     if ! /usr/bin/perl -MFcntl=:flock -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
-        my $deadline = shift @ARGV;
+        my ($deadline, $is_zero) = @ARGV;
         die "invalid lock deadline\n" unless defined $deadline && $deadline =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/;
         $deadline += 0;
+        $is_zero = (defined($is_zero) && $is_zero eq "1") ? 1 : 0;
         my $contention_file = $ENV{FLUX_LOCK_CONTENTION_FILE} // "";
         open(my $fh, "+<&=", 9) or die "fdopen 9 failed: $!\n";
         my $marked = 0;
-        my $first_probe = 1;
         while (1) {
-            if (!$first_probe && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
+            if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) >= $deadline) {
                 exit 11;
             }
-            $first_probe = 0;
-            exit 0 if flock($fh, LOCK_EX | LOCK_NB);
+            if (flock($fh, LOCK_EX | LOCK_NB)) {
+                if (!$is_zero && clock_gettime(CLOCK_MONOTONIC) > $deadline) {
+                    flock($fh, LOCK_UN);
+                    exit 11;
+                }
+                exit 0;
+            }
             if (!$marked && length($contention_file)) {
                 if (open(my $cf, ">", $contention_file)) {
                     print $cf "contended\n";
@@ -1718,19 +1845,20 @@ acquire_lock() {
                 }
                 $marked = 1;
             }
+            exit 11 if $is_zero;
             my $rem = $deadline - clock_gettime(CLOCK_MONOTONIC);
             exit 11 if $rem <= 0;
             my $sl = $rem < 0.05 ? $rem : 0.05;
             sleep($sl);
         }
-    ' "$acq_deadline"; then
+    ' "$acq_deadline" "$acq_zero_budget"; then
         { exec 9>&-; } 2>/dev/null || true
         printf 'Timed out waiting for concurrent FluxMarkdown installer lock: %s\n' "$lock_file" >&2
         release_lock
         return 1
     fi
     lock_acquired=true
-    if ! check_unresolved_owner_marker "$lock_unresolved_file" "$acq_deadline"; then
+    if ! check_unresolved_owner_marker "$lock_unresolved_file" "$acq_deadline" "$acq_zero_budget"; then
         release_lock
         return 1
     fi
@@ -2033,7 +2161,21 @@ function run(argv) {
     var qlRegIntent = hasOwn.call(j, 'ql_registration_intent') ? (j.ql_registration_intent ? 'true' : 'false') : 'unknown';
     var qlWork = (typeof j.ql_work_dir === 'string') ? j.ql_work_dir : '';
     var qlLedger = (typeof j.ql_change_ledger === 'string') ? j.ql_change_ledger : '';
-    var uid = (typeof j.user_uid === 'string') ? j.user_uid : '';
+    // B32-08: Normalize both string AND non-negative integer UIDs (preserving 0!), reject malformed
+    // owner values, and require an explicit valid user_uid on v2 journals!
+    var uid = '';
+    var hasUidField = hasOwn.call(j, 'user_uid');
+    if (hasUidField) {
+        if (typeof j.user_uid === 'number' && isFinite(j.user_uid) && Math.floor(j.user_uid) === j.user_uid && j.user_uid >= 0) {
+            uid = String(j.user_uid);
+        } else if (typeof j.user_uid === 'string' && /^\d+$/.test(j.user_uid)) {
+            uid = j.user_uid;
+        } else {
+            return 'CORRUPT';
+        }
+    } else if (schemaVer >= 2) {
+        return 'CORRUPT';
+    }
     var stageDir = (typeof j.stage_dir === 'string' && j.stage_dir.length > 0) ? j.stage_dir : qlWork;
     var stageDirId = (typeof j.stage_dir_id === 'string') ? j.stage_dir_id : '';
     // B27-04: Percent-encode every journal field into pure single-line ASCII separated by `|`
@@ -2448,16 +2590,20 @@ JXA_TXN_RB_FB
         fi
     fi
 
-    # B22-03 & B23-08: After confirmed quiescence (enforced by acquire_lock), if repair_in_progress
-    # was recorded and the ledger is now present, validate owner UID first, discover pending flags
-    # ONCE, and immediately persist repair_in_progress=false so subsequent retries NEVER reopen an
-    # already completed election or preference step!
+    # B22-03, B23-08 & B32-08: Verify effective journal owner UID (requiring exact match with
+    # current user, using disk-owner fallback ONLY on legacy v1 journals where rec_uid was omitted)
+    # BEFORE mutating the journal or running ANY user-scoped operation!
+    local effective_rec_uid="$rec_uid"
+    if [ -z "$effective_rec_uid" ]; then
+        effective_rec_uid=$(/usr/bin/stat -f '%u' "$txn_file" 2>/dev/null || true)
+    fi
     if [ "$rec_repair_in_prog" = "true" ]; then
         if [ -n "$rec_ql_ledger" ] && [ -f "$rec_ql_ledger" ]; then
-            if [ -n "$rec_uid" ] && [ "$rec_uid" != "$cur_uid" ]; then
-                printf 'Interrupted rollback journal belongs to uid=%s (current uid=%s); refusing ledger discovery and retaining %s.\n' "$rec_uid" "$cur_uid" "$txn_file" >&2
+            if ! [[ "$effective_rec_uid" =~ ^[0-9]+$ ]] || [ "$effective_rec_uid" != "$cur_uid" ]; then
+                printf 'Interrupted rollback journal belongs to uid=%s (current uid=%s); refusing ledger discovery and retaining %s.\n' "${effective_rec_uid:-unknown}" "$cur_uid" "$txn_file" >&2
                 return 1
             fi
+            rec_uid="$effective_rec_uid"
             rec_prefs_p="true"
             rec_elec_p="true"
             if [ "$rec_init_state" = "present" ] && [ -d "$target/Contents/PlugIns/MarkdownPreview.appex" ]; then
@@ -2518,6 +2664,15 @@ JXA_TXN_RB_FB
         return 0
     fi
 
+    # B22-07 & B32-08: Verify owner UID strictly BEFORE rewriting the rollback journal or running
+    # ANY user-scoped post-steps (including re-registration!) so another user's session NEVER mutates
+    # or clears A's pending recovery journal!
+    if ! [[ "$effective_rec_uid" =~ ^[0-9]+$ ]] || [ "$effective_rec_uid" != "$cur_uid" ]; then
+        printf 'Interrupted rollback journal belongs to uid=%s (current uid=%s); refusing user-scoped recovery and retaining %s.\n' "${effective_rec_uid:-unknown}" "$cur_uid" "$txn_file" >&2
+        return 1
+    fi
+    rec_uid="$effective_rec_uid"
+
     # B16-03 & B18-01: Persist bundle_pending=false and complete pending re-registration and Quick Look
     # preference/election rollback before starting any new installation snapshot! Verify rollback slot
     # identity matches rec_staged_id before removal!
@@ -2538,16 +2693,9 @@ JXA_TXN_RB_FB
         fi
     fi
 
-    # B22-07: Check journal owner UID BEFORE ALL user-scoped post-steps (including re-registration!)
-    # so another user's session NEVER runs or clears A's pending user-scoped recovery bits!
-    if [ -n "$rec_uid" ] && [ "$rec_uid" != "$cur_uid" ]; then
-        printf 'Interrupted rollback journal belongs to uid=%s (current uid=%s); refusing user-scoped recovery and retaining %s.\n' "$rec_uid" "$cur_uid" "$txn_file" >&2
-        return 1
-    fi
-
-    # B22-03 & B23-10: If repair_in_progress was still active after quiescence WITHOUT a change ledger,
-    # explicitly verify BOTH live Quick Look preferences AND live Quick Look extension election against
-    # pre-repair snapshots before clearing repair_in_progress!
+    # B22-03, B23-10 & B32-09: If repair_in_progress was still active after quiescence WITHOUT a
+    # change ledger, require explicit persisted snapshot metadata + digest (ql-domain-before.meta.json)
+    # and verify BOTH live Quick Look preferences AND live extension election before clearing!
     if [ "$rec_repair_in_prog" = "true" ] && { [ -z "$rec_ql_ledger" ] || [ ! -f "$rec_ql_ledger" ]; }; then
         local rip_sup_rc=0
         ql_rollback_superseded_by_later_commit "$rec_ql_base_seq" "$rec_ql_base_epoch" || rip_sup_rc=$?
@@ -2560,11 +2708,55 @@ JXA_TXN_RB_FB
             local rip_elec_ok=false
             local rip_live_plist="$rec_ql_work/ql-domain-after.plist"
             local rip_live_err="$rec_ql_work/ql-domain-after.err"
+            local rip_snap_meta="$rec_ql_work/ql-domain-before.meta.json"
+            local rip_snap_state="unknown"
+            local rip_snap_sha=""
+            if [ -f "$rip_snap_meta" ] && [ ! -L "$rip_snap_meta" ]; then
+                local meta_parsed=""
+                meta_parsed=$(/usr/bin/perl -MJSON::PP -e '
+                    my ($p) = @ARGV;
+                    open(my $fh, "<:raw", $p) or exit 1;
+                    my $raw = do { local $/; <$fh> };
+                    close($fh);
+                    my $obj = eval { JSON::PP->new->utf8->decode($raw) };
+                    exit 1 unless ref($obj) eq "HASH";
+                    my $st = $obj->{state};
+                    exit 1 unless defined($st) && !ref($st) && ($st eq "present" || $st eq "absent");
+                    my $sha = "";
+                    if ($st eq "present") {
+                        $sha = $obj->{plist_sha256};
+                        exit 1 unless defined($sha) && !ref($sha) && $sha =~ /\A[0-9a-f]{64}\z/;
+                    }
+                    print "$st $sha\n";
+                ' -- "$rip_snap_meta" 2>/dev/null || echo "corrupt ")
+                read -r rip_snap_state rip_snap_sha <<<"$meta_parsed"
+            elif [ -f "$rec_ql_work/ql-domain-before.plist" ] && [ ! -L "$rec_ql_work/ql-domain-before.plist" ]; then
+                # Legacy journal created before ql-domain-before.meta.json existed: allow comparison
+                # ONLY when ql-domain-before.plist is actually present on disk! Never treat missing
+                # plist as evidence of prior absence (B32-09).
+                rip_snap_state="present_legacy"
+            fi
+
             local rip_exp_rc=0
             run_bounded_cmd "$rip_live_err" "$defaults_bin" export "$ql_domain" "$rip_live_plist" || rip_exp_rc=$?
             local rip_check_rc=0
-            if [ "$rip_exp_rc" -eq 0 ] && [ -f "$rec_ql_work/ql-domain-before.plist" ]; then
-                /usr/bin/osascript -l JavaScript - "$rec_ql_work/ql-domain-before.plist" "$rip_live_plist" <<'JXA_RIP_CMP' >/dev/null 2>&1 || rip_check_rc=$?
+            if [ "$rip_snap_state" = "present" ] || [ "$rip_snap_state" = "present_legacy" ]; then
+                local plist_digest_ok=true
+                if [ ! -f "$rec_ql_work/ql-domain-before.plist" ] || [ -L "$rec_ql_work/ql-domain-before.plist" ]; then
+                    plist_digest_ok=false
+                elif [ "$rip_snap_state" = "present" ]; then
+                    local actual_snap_sha=""
+                    actual_snap_sha=$(/usr/bin/perl -MDigest::SHA=sha256_hex -e '
+                        open(my $fh, "<:raw", $ARGV[0]) or exit 1;
+                        local $/; my $d = <$fh>; close($fh);
+                        print sha256_hex($d);
+                    ' -- "$rec_ql_work/ql-domain-before.plist" 2>/dev/null || true)
+                    if [ "$actual_snap_sha" != "$rip_snap_sha" ]; then
+                        plist_digest_ok=false
+                    fi
+                fi
+                if [ "$plist_digest_ok" = true ] && [ "$rip_exp_rc" -eq 0 ]; then
+                    /usr/bin/osascript -l JavaScript - "$rec_ql_work/ql-domain-before.plist" "$rip_live_plist" <<'JXA_RIP_CMP' >/dev/null 2>&1 || rip_check_rc=$?
 ObjC.import('Foundation');
 function run(argv) {
     var a = $.NSDictionary.dictionaryWithContentsOfFile(argv[0]);
@@ -2576,17 +2768,30 @@ function run(argv) {
     if (JSON.stringify(ua.userHasOrdered === undefined ? null : ua.userHasOrdered) !== JSON.stringify(ub.userHasOrdered === undefined ? null : ub.userHasOrdered)) throw Error('flag-diff');
 }
 JXA_RIP_CMP
-                if [ "$rip_check_rc" -eq 0 ]; then
+                    if [ "$rip_check_rc" -eq 0 ]; then
+                        rip_prefs_ok=true
+                    else
+                        all_post_ok=false
+                        printf 'Previous repair helper exited without writing change ledger %s while Quick Look preferences differ from pre-repair snapshot; retaining %s and %s for manual resolution.\n' "${rec_ql_ledger:-<empty>}" "$rec_ql_work" "$txn_file" >&2
+                    fi
+                else
+                    all_post_ok=false
+                    printf 'Previous repair helper exited without writing change ledger %s and pre-repair Quick Look preference snapshot is missing, tampered, or incomparable (state=%s, rc=%s); retaining %s and %s.\n' "${rec_ql_ledger:-<empty>}" "$rip_snap_state" "$rip_exp_rc" "$rec_ql_work" "$txn_file" >&2
+                fi
+            elif [ "$rip_snap_state" = "absent" ] && [ "$rip_exp_rc" -ne 0 ] && [ -f "$rip_live_err" ] && /usr/bin/grep -qi 'does not exist' "$rip_live_err"; then
+                # B32-09: Confirmed prior absence via typed metadata; verify current absence with
+                # the same `defaults domains` check before counting preferences equivalent!
+                local rip_dom_rc=0
+                ql_domain_listed "$rec_ql_work" || rip_dom_rc=$?
+                if [ "$rip_dom_rc" -eq 1 ]; then
                     rip_prefs_ok=true
                 else
                     all_post_ok=false
-                    printf 'Previous repair helper exited without writing change ledger %s while Quick Look preferences differ from pre-repair snapshot; retaining %s and %s for manual resolution.\n' "${rec_ql_ledger:-<empty>}" "$rec_ql_work" "$txn_file" >&2
+                    printf 'Previous repair helper exited without writing change ledger %s and live Quick Look domain absence could not be confirmed via defaults domains (rc=%s); retaining %s and %s.\n' "${rec_ql_ledger:-<empty>}" "$rip_dom_rc" "$rec_ql_work" "$txn_file" >&2
                 fi
-            elif [ "$rip_exp_rc" -ne 0 ] && [ ! -f "$rec_ql_work/ql-domain-before.plist" ] && [ -f "$rip_live_err" ] && /usr/bin/grep -qi 'does not exist' "$rip_live_err"; then
-                rip_prefs_ok=true
             else
                 all_post_ok=false
-                printf 'Previous repair helper exited without writing change ledger %s and pre/post Quick Look preference equivalence could not be confirmed (rc=%s); retaining %s and %s.\n' "${rec_ql_ledger:-<empty>}" "$rip_exp_rc" "$rec_ql_work" "$txn_file" >&2
+                printf 'Previous repair helper exited without writing change ledger %s and typed pre-repair Quick Look preference evidence is missing or invalid (state=%s, rc=%s); retaining %s and %s.\n' "${rec_ql_ledger:-<empty>}" "$rip_snap_state" "$rip_exp_rc" "$rec_ql_work" "$txn_file" >&2
             fi
             rm -f "$rip_live_plist" "$rip_live_err" || true
 
@@ -2764,7 +2969,8 @@ JXA_RIP_CMP
 
 # Classify domain presence distinctly into ok / absent / failed using bounded command execution (B11-05, B14-12).
 ql_domain_listed() {
-    local dom_file="$work/ql-domains-snap.out"
+    local dom_dir="${1:-$work}"
+    local dom_file="$dom_dir/ql-domains-snap.out"
     local dom_rc=0
     run_bounded_cmd "$dom_file" "$defaults_bin" domains || dom_rc=$?
     if [ "$dom_rc" -eq 125 ]; then
@@ -2779,6 +2985,27 @@ ql_domain_listed() {
     domains_out=$(cat "$dom_file" 2>/dev/null || true)
     rm -f "$dom_file" || true
     printf '%s\n' "$domains_out" | /usr/bin/tr ',' '\n' | /usr/bin/sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | /usr/bin/grep -Fxq "$ql_domain"
+}
+
+write_ql_snapshot_meta() {
+    local meta_state="$1"
+    local plist_path="${2:-}"
+    local meta_out="$work/ql-domain-before.meta.json"
+    /usr/bin/perl -MDigest::SHA=sha256_hex -MJSON::PP -e '
+        my ($out, $st, $plist) = @ARGV;
+        my %obj = (schema_version => 1, state => $st);
+        if ($st eq "present") {
+            open(my $pfh, "<:raw", $plist) or die "cannot read $plist: $!\n";
+            local $/; my $bytes = <$pfh>; close($pfh);
+            $obj{plist_sha256} = sha256_hex($bytes);
+        }
+        my $tmp = "$out.tmp.$$";
+        open(my $fh, ">:raw", $tmp) or die "cannot write $tmp: $!\n";
+        print $fh JSON::PP->new->utf8->canonical->encode(\%obj), "\n" or die "write failed: $!\n";
+        $fh->flush() and defined($fh->sync()) or die "sync failed: $!\n";
+        close($fh) or die "close failed: $!\n";
+        rename($tmp, $out) or die "rename failed: $!\n";
+    ' -- "$meta_out" "$meta_state" "$plist_path"
 }
 
 # Snapshot ONLY the two Quick Look preference keys touched by repair (never import the whole domain).
@@ -2854,13 +3081,14 @@ snapshot_ql_keys() {
             fi
         fi
         ql_snapshot_state="ok"
+        write_ql_snapshot_meta "present" "$ql_snap_plist" || return 1
         return 0
     fi
 
     # Distinguish a genuinely absent domain from a transient/permission export failure (propagating rc=125 immediately, B14-12).
     if printf '%s\n' "$export_err" | /usr/bin/grep -qi 'does not exist'; then
         local listed_rc=0
-        ql_domain_listed || listed_rc=$?
+        ql_domain_listed "$work" || listed_rc=$?
         if [ "$listed_rc" -eq 125 ]; then
             unresolved_child_ownership=true
             keep_work_on_exit=true
@@ -2868,6 +3096,7 @@ snapshot_ql_keys() {
         fi
         if [ "$listed_rc" -eq 1 ]; then
             ql_snapshot_state="absent"
+            write_ql_snapshot_meta "absent" || return 1
             return 0
         fi
     fi

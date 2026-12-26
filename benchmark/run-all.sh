@@ -4,11 +4,25 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WARMUP="${WARMUP:-3}"
 ITERATIONS="${ITERATIONS:-10}"
+COLD_RUNS="${COLD_RUNS:-3}"
+
+if ! [[ "$WARMUP" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: WARMUP must be a non-negative integer (got '$WARMUP')" >&2
+    exit 1
+fi
+if ! [[ "$ITERATIONS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: ITERATIONS must be a positive integer >= 1 (got '$ITERATIONS')" >&2
+    exit 1
+fi
+if ! [[ "$COLD_RUNS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: COLD_RUNS must be a positive integer >= 1 (got '$COLD_RUNS')" >&2
+    exit 1
+fi
 
 echo "═══════════════════════════════════════════════════════════"
 echo "  FluxMarkdown Full Benchmark Suite"
 echo "═══════════════════════════════════════════════════════════"
-echo "  Warmup: $WARMUP  Iterations: $ITERATIONS"
+echo "  Warmup: $WARMUP  Warm Iterations: $ITERATIONS  Cold Runs (Swift/JS): $COLD_RUNS / $ITERATIONS"
 echo ""
 
 build_renderer() {
@@ -27,11 +41,15 @@ run_js_bench() {
 }
 
 run_swift_bench() {
+    local warmup="${WARMUP:-3}"
+    local iterations="${ITERATIONS:-10}"
+    local cold_runs="${COLD_RUNS:-3}"
     echo ""
-    echo "── Layer 2: Swift / WKWebView rendering benchmark"
+    echo "── Layer 2: Swift / WKWebView rendering benchmark (warmup=$warmup, warm=$iterations, cold=$cold_runs)"
     local arch
     arch="$(uname -m)"
-    # B31-33: Build a nonempty command array so expanding under `set -u` never fails on macOS Bash 3.2!
+    # B31-33 & B32-31: Build a nonempty command array and forward validated WARMUP/ITERATIONS/COLD_RUNS
+    # via TEST_RUNNER_* so RenderBenchmarkTests uses the exact requested budgets!
     local -a cmd=(
         xcodebuild test -project FluxMarkdown.xcodeproj -scheme Markdown -configuration Debug
         -destination "platform=macOS,arch=${arch}"
@@ -42,6 +60,9 @@ run_swift_bench() {
     cmd+=("-only-testing:MarkdownTests/RenderBenchmarkTests")
     (cd "$SCRIPT_DIR/.." && \
         make generate >/dev/null && \
+        TEST_RUNNER_BENCH_WARMUP="$warmup" \
+        TEST_RUNNER_BENCH_ITERATIONS="$iterations" \
+        TEST_RUNNER_BENCH_COLD_RUNS="$cold_runs" \
         "${cmd[@]}")
 }
 

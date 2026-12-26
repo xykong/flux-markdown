@@ -123,7 +123,6 @@ function parseActiveScriptTags(html, htmlPath) {
       const gt = html.indexOf('>', j);
       if (gt < 0) break;
       if (closeName === 'template' && templateDepth > 0) templateDepth--;
-      if (closeName === 'noscript' && noscriptDepth > 0) noscriptDepth--;
       i = gt + 1;
       continue;
     }
@@ -195,9 +194,16 @@ function parseActiveScriptTags(html, htmlPath) {
       i = j;
       continue;
     }
+    // B32-10: In scripting-enabled HTML5 parsing, `<noscript>` is a RAWTEXT element whose body
+    // is consumed verbatim until `</noscript>` (ignoring any `</template>` text inside it!).
     if (tagName === 'noscript') {
-      noscriptDepth++;
-      i = j;
+      const rest = html.slice(j);
+      const closeMatch = rest.match(/<\/noscript(?:[\t\n\f\r /][^>]*)?>/i);
+      if (closeMatch) {
+        i = j + closeMatch.index + closeMatch[0].length;
+      } else {
+        i = html.length;
+      }
       continue;
     }
 

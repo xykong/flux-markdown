@@ -1231,7 +1231,7 @@ class Round20ScriptsHardeningTests(unittest.TestCase):
                 f'    print("[]")\n'
                 f'    sys.exit(0)\n'
                 f'if args[:1] == ["api"] and "/artifacts" in " ".join(args):\n'
-                f'    print(json.dumps([{{"artifacts": [{{"name": "release-app", "expired": False}}]}}]))\n'
+                f'    print(json.dumps([{{"total_count": 1, "artifacts": [{{"id": 1001, "name": "release-app", "expired": False}}]}}]))\n'
                 f'    sys.exit(0)\n'
                 f'if args[:2] == ["run", "download"]:\n'
                 f'    dest = pathlib.Path(args[args.index("-D") + 1])\n'

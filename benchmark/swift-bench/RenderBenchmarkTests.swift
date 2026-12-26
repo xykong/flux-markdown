@@ -366,10 +366,28 @@ class BenchmarkWebViewHarness: NSObject, WKNavigationDelegate, WKScriptMessageHa
 @MainActor
 final class RenderBenchmarkTests: XCTestCase {
 
-    // Configuration
-    let warmupRuns = 3
-    let benchRuns = 10
-    let coldRuns = 3    // full WebView teardown + reload between runs
+    // Configuration (B32-31: honor validated BENCH_WARMUP / BENCH_ITERATIONS / BENCH_COLD_RUNS
+    // forwarded from benchmark/run-all.sh via TEST_RUNNER_* environment variables!)
+    static func configuredRunCounts(env: [String: String] = ProcessInfo.processInfo.environment) -> (warmup: Int, iterations: Int, cold: Int) {
+        func parseCount(_ keys: [String], defaultValue: Int, minValue: Int) -> Int {
+            for k in keys {
+                guard let raw = env[k]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { continue }
+                if let val = Int(raw), val >= minValue {
+                    return val
+                }
+            }
+            return defaultValue
+        }
+        return (
+            warmup: parseCount(["BENCH_WARMUP", "TEST_RUNNER_BENCH_WARMUP"], defaultValue: 3, minValue: 0),
+            iterations: parseCount(["BENCH_ITERATIONS", "TEST_RUNNER_BENCH_ITERATIONS"], defaultValue: 10, minValue: 1),
+            cold: parseCount(["BENCH_COLD_RUNS", "TEST_RUNNER_BENCH_COLD_RUNS"], defaultValue: 3, minValue: 1)
+        )
+    }
+
+    var warmupRuns: Int { Self.configuredRunCounts().warmup }
+    var benchRuns: Int { Self.configuredRunCounts().iterations }
+    var coldRuns: Int { Self.configuredRunCounts().cold }    // full WebView teardown + reload between runs
 
     var fixturesDir: URL {
         let env = ProcessInfo.processInfo.environment
@@ -541,6 +559,41 @@ final class RenderBenchmarkTests: XCTestCase {
             XCTAssertLessThan(elapsedMs, 3000.0, "Malformed benchResult must settle promptly without hanging")
             XCTAssertTrue(error.localizedDescription.contains("Malformed"), "Unexpected error: \(error)")
         }
+    }
+
+    func testConfiguredRunCountsHonorsValidatedOverrides() {
+        // B32-31: Verify custom WARMUP / ITERATIONS / COLD_RUNS overrides are parsed and invalid values fall back safely.
+        let defaults = Self.configuredRunCounts(env: [:])
+        XCTAssertEqual(defaults.warmup, 3)
+        XCTAssertEqual(defaults.iterations, 10)
+        XCTAssertEqual(defaults.cold, 3)
+
+        let overridden = Self.configuredRunCounts(env: [
+            "TEST_RUNNER_BENCH_WARMUP": "1",
+            "TEST_RUNNER_BENCH_ITERATIONS": "2",
+            "TEST_RUNNER_BENCH_COLD_RUNS": "4",
+        ])
+        XCTAssertEqual(overridden.warmup, 1)
+        XCTAssertEqual(overridden.iterations, 2)
+        XCTAssertEqual(overridden.cold, 4)
+
+        let zeroWarmup = Self.configuredRunCounts(env: [
+            "BENCH_WARMUP": "0",
+            "BENCH_ITERATIONS": "1",
+            "BENCH_COLD_RUNS": "1",
+        ])
+        XCTAssertEqual(zeroWarmup.warmup, 0)
+        XCTAssertEqual(zeroWarmup.iterations, 1)
+        XCTAssertEqual(zeroWarmup.cold, 1)
+
+        let invalid = Self.configuredRunCounts(env: [
+            "BENCH_WARMUP": "-1",
+            "BENCH_ITERATIONS": "0",
+            "BENCH_COLD_RUNS": "abc",
+        ])
+        XCTAssertEqual(invalid.warmup, 3)
+        XCTAssertEqual(invalid.iterations, 10)
+        XCTAssertEqual(invalid.cold, 3)
     }
 
     func testBenchmarkLocalImageCollection() throws {

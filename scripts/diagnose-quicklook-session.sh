@@ -124,8 +124,15 @@ function run(args){
             if(belongsToSession)out.capture.invalidRecords++;
             return;
         }
+        // B32-20: Validate strict UUID shape of token m[1] BEFORE session filtering so a malformed
+        // 36-char token from our subsystem is always counted in invalidRecords while well-formed
+        // UUIDs from unrelated sessions continue to be ignored cleanly!
+        if(!uuid.test(m[1])){
+            out.capture.invalidRecords++;
+            return;
+        }
         if(stages.indexOf(m[6])<0||!uuid.test(m[4])){
-            if(belongsToSession||!uuid.test(m[1]))out.capture.invalidRecords++;
+            if(belongsToSession)out.capture.invalidRecords++;
             return;
         }
         var target=m[1]===cfg.selfToken?out.selfTest:m[1]===cfg.finderToken?out.finder:null;

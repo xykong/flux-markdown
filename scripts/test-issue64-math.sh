@@ -485,12 +485,14 @@ run_supervised_stage_rc "native-interactive-suite" "${ISSUE64_NATIVE_SUITE_TIMEO
     "$ISSUE64_RUN/native-suite.log" "$ISSUE64_RUN/native-suite.log" "$ISSUE64_RUN" \
     "FLUX_WEBKIT_SOURCE_ROOT=$FROZEN_VALIDATION_DIR" \
     -- "$FROZEN_VALIDATION_DIR/scripts/test-renderer-webkit.sh" "$FROZEN_DIST" || ISSUE64_NATIVE_RC=$?
-# B25-44: Classify native suite outcome once without erasing signal interruptions (>128),
-# timeouts (124), or unresolved ownership (125), and propagate the exact nonzero exit status!
+# B25-44 & B32-28: Classify native suite outcome once without erasing signal interruptions (>128),
+# timeouts (124), confirmed-drained forced cleanup (123), or unresolved ownership (125)!
 if [ "$ISSUE64_NATIVE_RC" -eq 0 ]; then
     ISSUE64_NATIVE_STATUS=passed
 elif [ "$ISSUE64_NATIVE_RC" -eq 124 ]; then
     ISSUE64_NATIVE_STATUS=timed-out
+elif [ "$ISSUE64_NATIVE_RC" -eq 123 ]; then
+    ISSUE64_NATIVE_STATUS=forced-cleanup
 elif [ "$ISSUE64_NATIVE_RC" -eq 125 ]; then
     ISSUE64_NATIVE_STATUS=unresolved-group
 elif [ "$ISSUE64_NATIVE_RC" -gt 128 ]; then
