@@ -178,7 +178,7 @@ struct ErrorIncident: Codable {
         "follow-up-open-reply", "follow-up-open-issue", "follow-up-copy-link", "follow-up-manual-link-url", "follow-up-manual-link",
         "attachment-delete", "attachment-review", "attachment-scan",
         "material-read", "material-validate", "material-package", "material-discard", "material-evict-cleanup",
-        "material-zip-verify", "material-plain-save", "material-spill-restore", "material-spill-save",
+        "material-zip-verify", "material-plain-save", "material-spill-restore", "material-spill-save", "material-spill-scan",
         "validate-input", "read-input", "load-renderer", "render-markdown", "follow-status",
         "prepare-export", "write-html", "print-pdf", "commit-pdf", "timeout",
         "export-diagram", "export-image", "export-image-remote", "export-image-embedded", "export-timeout",

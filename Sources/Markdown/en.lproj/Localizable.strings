@@ -887,3 +887,16 @@
 "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again." = "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again.";
 "Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again." = "Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again.";
 "The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue.";
+"Automatic matching is disabled for reports with many unlinked Issues; paste the Issue link below." = "Automatic matching is disabled for reports with many unlinked Issues; paste the Issue link below.";
+"Checked linked Issues; paste the Issue link below for reports that require manual linking." = "Checked linked Issues; paste the Issue link below for reports that require manual linking.";
+"Manual Issue link required" = "Manual Issue link required";
+"Automatic matching is disabled for this report after unlinking many Issues; paste the Issue link below." = "Automatic matching is disabled for this report after unlinking many Issues; paste the Issue link below.";
+"Saved reproduction materials changed on disk. Rescan before discarding." = "Saved reproduction materials changed on disk. Rescan before discarding.";
+"Copied the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later." = "Copied the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later.";
+"Could not read reproduction materials for the oldest draft. You can still copy or save the report text alone, or try full recovery again." = "Could not read reproduction materials for the oldest draft. You can still copy or save the report text alone, or try full recovery again.";
+"Saved the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later." = "Saved the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later.";
+"Could not verify saved reproduction materials on disk. Previously found drafts were kept. Rescan or report this problem." = "Could not verify saved reproduction materials on disk. Previously found drafts were kept. Rescan or report this problem.";
+"Rescan Saved Materials" = "Rescan Saved Materials";
+"Save Report Only…" = "Save Report Only…";
+"Copy Report Only" = "Copy Report Only";
+"Another HTML export is still waiting on local image files. Wait for it to finish, then try again." = "Another HTML export is still waiting on local image files. Wait for it to finish, then try again.";

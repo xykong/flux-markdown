@@ -887,3 +887,16 @@
 "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again." = "无法将默认 Markdown 编辑器状态写入标准输出。请将输出重定向到可写目标后重试。";
 "Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again." = "无法将快速查看诊断信息写入标准输出。请将输出重定向到可写目标后重试。";
 "The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "附件包超过了 20 MB 限制。请精简说明、取消包含诊断信息，或取消勾选附件以继续。";
+"Automatic matching is disabled for reports with many unlinked Issues; paste the Issue link below." = "已对解除关联较多 Issue 的报告禁用自动匹配；请在下方粘贴 Issue 链接。";
+"Checked linked Issues; paste the Issue link below for reports that require manual linking." = "已检查已关联的 Issue；对于需要手动关联的报告，请在下方粘贴 Issue 链接。";
+"Manual Issue link required" = "需要手动关联 Issue 链接";
+"Automatic matching is disabled for this report after unlinking many Issues; paste the Issue link below." = "由于解除了较多 Issue 的关联，此报告已禁用自动匹配；请在下方粘贴 Issue 链接。";
+"Saved reproduction materials changed on disk. Rescan before discarding." = "磁盘上已保存的复现材料已发生变化。请先重新扫描后再丢弃。";
+"Copied the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later." = "已仅复制报告文本（不含复现材料）。未解决的草稿已保留，稍后可重试完整恢复。";
+"Could not read reproduction materials for the oldest draft. You can still copy or save the report text alone, or try full recovery again." = "无法读取最早草稿的复现材料。您仍可单独复制或保存报告文本，或再次尝试完整恢复。";
+"Saved the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later." = "已仅保存报告文本（不含复现材料）。未解决的草稿已保留，稍后可重试完整恢复。";
+"Could not verify saved reproduction materials on disk. Previously found drafts were kept. Rescan or report this problem." = "无法验证磁盘上已保存的复现材料。先前发现的草稿已保留。请重新扫描或报告此问题。";
+"Rescan Saved Materials" = "重新扫描已保存材料";
+"Save Report Only…" = "仅保存报告…";
+"Copy Report Only" = "仅复制报告";
+"Another HTML export is still waiting on local image files. Wait for it to finish, then try again." = "另一个 HTML 导出仍在等待读取本地图片文件。请等待其完成后再重试。";

@@ -84,13 +84,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         var diagnosticsEditRevision: UInt64
         var diagnosticsContentRevision: UInt64
         var explicitDiagnosticsChoice: Bool
+        var userEditedDiagnostics: Bool
         var customDiagnostics: String?
         var notes: String
         var textEditRevision: UInt64
 
         enum CodingKeys: String, CodingKey {
             case id, sampleSlot, documentSlot, previousDocumentSlot, activeModeIndex, includeDiagnostics
-            case diagnosticsEditRevision, diagnosticsContentRevision, explicitDiagnosticsChoice
+            case diagnosticsEditRevision, diagnosticsContentRevision, explicitDiagnosticsChoice, userEditedDiagnostics
             case customDiagnostics, notes, textEditRevision
         }
 
@@ -104,6 +105,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             diagnosticsEditRevision: UInt64,
             diagnosticsContentRevision: UInt64,
             explicitDiagnosticsChoice: Bool,
+            userEditedDiagnostics: Bool = false,
             customDiagnostics: String?,
             notes: String,
             textEditRevision: UInt64
@@ -117,6 +119,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             self.diagnosticsEditRevision = diagnosticsEditRevision
             self.diagnosticsContentRevision = diagnosticsContentRevision
             self.explicitDiagnosticsChoice = explicitDiagnosticsChoice
+            self.userEditedDiagnostics = userEditedDiagnostics
             self.customDiagnostics = customDiagnostics
             self.notes = notes
             self.textEditRevision = textEditRevision
@@ -133,6 +136,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             diagnosticsEditRevision = try c.decode(UInt64.self, forKey: .diagnosticsEditRevision)
             diagnosticsContentRevision = try c.decode(UInt64.self, forKey: .diagnosticsContentRevision)
             explicitDiagnosticsChoice = try c.decode(Bool.self, forKey: .explicitDiagnosticsChoice)
+            userEditedDiagnostics = try c.decodeIfPresent(Bool.self, forKey: .userEditedDiagnostics) ?? false
             customDiagnostics = try c.decodeIfPresent(String.self, forKey: .customDiagnostics)
             notes = try c.decode(String.self, forKey: .notes)
             textEditRevision = try c.decode(UInt64.self, forKey: .textEditRevision)
@@ -186,6 +190,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         var diagnosticsEditRevision: UInt64
         var diagnosticsContentRevision: UInt64
         var explicitDiagnosticsChoice: Bool
+        var userEditedDiagnostics: Bool
         var customDiagnostics: String?
         var notes: String
         var textEditRevision: UInt64
@@ -195,7 +200,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         enum CodingKeys: String, CodingKey {
             case stateVersion, activeSnapshotID, sampleSlot, documentSlot, previousDocumentSlot
             case activeModeIndex, includeDiagnostics, diagnosticsEditRevision, diagnosticsContentRevision
-            case explicitDiagnosticsChoice, customDiagnostics, notes, textEditRevision
+            case explicitDiagnosticsChoice, userEditedDiagnostics, customDiagnostics, notes, textEditRevision
             case alternateSnapshot, additionalAlternates
         }
 
@@ -210,6 +215,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             diagnosticsEditRevision: UInt64,
             diagnosticsContentRevision: UInt64,
             explicitDiagnosticsChoice: Bool,
+            userEditedDiagnostics: Bool = false,
             customDiagnostics: String?,
             notes: String,
             textEditRevision: UInt64,
@@ -226,6 +232,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             self.diagnosticsEditRevision = diagnosticsEditRevision
             self.diagnosticsContentRevision = diagnosticsContentRevision
             self.explicitDiagnosticsChoice = explicitDiagnosticsChoice
+            self.userEditedDiagnostics = userEditedDiagnostics
             self.customDiagnostics = customDiagnostics
             self.notes = notes
             self.textEditRevision = textEditRevision
@@ -245,6 +252,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             diagnosticsEditRevision = try c.decode(UInt64.self, forKey: .diagnosticsEditRevision)
             diagnosticsContentRevision = try c.decode(UInt64.self, forKey: .diagnosticsContentRevision)
             explicitDiagnosticsChoice = try c.decode(Bool.self, forKey: .explicitDiagnosticsChoice)
+            userEditedDiagnostics = try c.decodeIfPresent(Bool.self, forKey: .userEditedDiagnostics) ?? false
             customDiagnostics = try c.decodeIfPresent(String.self, forKey: .customDiagnostics)
             notes = try c.decode(String.self, forKey: .notes)
             textEditRevision = try c.decode(UInt64.self, forKey: .textEditRevision)
@@ -279,6 +287,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 diagnosticsEditRevision: diagnosticsEditRevision,
                 diagnosticsContentRevision: diagnosticsContentRevision,
                 explicitDiagnosticsChoice: explicitDiagnosticsChoice,
+                userEditedDiagnostics: userEditedDiagnostics,
                 customDiagnostics: customDiagnostics,
                 notes: notes,
                 textEditRevision: textEditRevision
@@ -1584,6 +1593,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     static func readMaterialExportSupplementAsync(
         for incidentID: UUID,
         parentNotes: String? = nil,
+        parentNotesEditRevision: UInt64? = nil,
         parentIncludeDiagnostics: Bool? = nil,
         parentDiagnostics: String? = nil,
         forceDiskScan: Bool = false,
@@ -1603,6 +1613,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     snap.previousDocumentSlot.map { Self.textCoverageSignature($0.text) } ?? "",
                     Self.textCoverageSignature(snap.notes),
                     snap.includeDiagnostics ? "1" : "0",
+                    snap.userEditedDiagnostics ? "1" : "0",
                     snap.customDiagnostics.map { Self.textCoverageSignature($0) } ?? "",
                     resNames.sorted().joined(separator: ",")
                 ]
@@ -1637,9 +1648,18 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     seenDiagDigests.insert(Self.textCoverageSignature(parentDiagnostics))
                 }
             }
-            func checkAlternateDiagnostics(includeDiag: Bool, customDiag: String?, isAlternateSnapshot: Bool) {
-                guard includeDiag, let customDiag else { return }
+            func checkAlternateDiagnostics(
+                includeDiag: Bool,
+                userEditedDiag: Bool,
+                customDiag: String?,
+                isAlternateSnapshot: Bool
+            ) {
+                guard let customDiag else { return }
                 guard !customDiag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                // H33-02: Evaluate user-edited diagnostic text independently of `includeDiag` so
+                // an alternate with excluded user edits (`D1`) is still retained when the parent
+                // exports different diagnostics (`D2`) — while keeping excluded diagnostics out of the file!
+                guard includeDiag || userEditedDiag else { return }
                 let digest = Self.textCoverageSignature(customDiag)
                 // H23-05 & H29-02: Evaluate whether unique diagnostic edits remain absent from the
                 // exported bytes INDEPENDENTLY of `parentIncludeDiagnostics`! Respect the parent's
@@ -1647,7 +1667,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 // draft whenever an alternate or saved state holds unique diagnostic edits not
                 // covered by the export.
                 if !allowDiagnosticsCheck {
-                    if isAlternateSnapshot {
+                    if isAlternateSnapshot || userEditedDiag {
                         hasDistinctAlternateDiag = true
                     } else if let parentDiagnostics {
                         if !customDiag.utf8.elementsEqual(parentDiagnostics.utf8) {
@@ -1686,7 +1706,19 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 let nameSuffix = slot.displayName.map { " (\($0))" } ?? ""
                 sections.append("### \(heading)\(nameSuffix)\n\n\(slot.text)")
             }
-            func appendUniqueNotes(_ heading: String, _ rawNotes: String) {
+            func appendUniqueNotes(_ heading: String, _ rawNotes: String, noteEditRevision: UInt64, isAlternateSnapshot: Bool) {
+                // H33-07: Suppress superseded older copies of the parent note (including after a
+                // deliberate clear or redaction in the parent) so archived export never reinserts
+                // removed private notes from a closed material editor!
+                if let parentNotesEditRevision, noteEditRevision < parentNotesEditRevision {
+                    if !isAlternateSnapshot || !parentNotesHasContent {
+                        return
+                    }
+                    if !rawNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        hasDistinctAlternateDiag = true
+                    }
+                    return
+                }
                 guard !rawNotes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       seenNotes.insert(Self.textCoverageSignature(rawNotes)).inserted else { return }
                 sections.append("### \(heading)\n\n\(rawNotes)")
@@ -1696,15 +1728,25 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 appendSlot("\(prefix)Failed fragment", st.sampleSlot)
                 appendSlot("\(prefix)Complete document", st.documentSlot)
                 appendSlot("\(prefix)Previous document", st.previousDocumentSlot)
-                appendUniqueNotes("\(prefix)Notes", st.notes)
-                checkAlternateDiagnostics(includeDiag: st.includeDiagnostics, customDiag: st.customDiagnostics, isAlternateSnapshot: false)
+                appendUniqueNotes("\(prefix)Notes", st.notes, noteEditRevision: st.textEditRevision, isAlternateSnapshot: false)
+                checkAlternateDiagnostics(
+                    includeDiag: st.includeDiagnostics,
+                    userEditedDiag: st.userEditedDiagnostics,
+                    customDiag: st.customDiagnostics,
+                    isAlternateSnapshot: false
+                )
                 for (altIdx, alt) in st.allAlternates.enumerated() {
                     let altPrefix = "\(prefix)Saved Draft \(altIdx + 1) — "
                     appendSlot("\(altPrefix)Failed fragment", alt.sampleSlot)
                     appendSlot("\(altPrefix)Complete document", alt.documentSlot)
                     appendSlot("\(altPrefix)Previous document", alt.previousDocumentSlot)
-                    appendUniqueNotes("\(altPrefix)Notes", alt.notes)
-                    checkAlternateDiagnostics(includeDiag: alt.includeDiagnostics, customDiag: alt.customDiagnostics, isAlternateSnapshot: true)
+                    appendUniqueNotes("\(altPrefix)Notes", alt.notes, noteEditRevision: alt.textEditRevision, isAlternateSnapshot: true)
+                    checkAlternateDiagnostics(
+                        includeDiag: alt.includeDiagnostics,
+                        userEditedDiag: alt.userEditedDiagnostics,
+                        customDiag: alt.customDiagnostics,
+                        isAlternateSnapshot: true
+                    )
                 }
             }
             // Diagnostic exclusions are strictly preserved: never emit diagnostics sections here (H22-35).
@@ -2032,18 +2074,36 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     /// Reconciles interrupted discard staging transactions asynchronously at startup (or on demand
-    /// in isolated tests) under `.spill.lock` (H26-19).
+    /// in isolated tests) under `.spill.lock` (H26-19, H33-15), reporting whether reconciliation
+    /// encountered unresolved transactions or directory errors.
     static func reconcileInterruptedDiscardTransactionsAsync(
         in directory: URL? = nil,
         completion: (() -> Void)? = nil
     ) {
+        reconcileInterruptedDiscardTransactionsWithResultAsync(in: directory) { _ in
+            completion?()
+        }
+    }
+
+    static func reconcileInterruptedDiscardTransactionsWithResultAsync(
+        in directory: URL? = nil,
+        completion: @escaping (_ hadIncompleteReconciliation: Bool) -> Void
+    ) {
         let dir = directory ?? spillDirectory
         enqueueSpillWork { _ in
-            _ = try? Self.withInterprocessSpillLock(in: dir, enabled: true) {
-                Self.reconcileInterruptedDiscardTransactionsLocked(in: dir)
+            var hadError = false
+            do {
+                let recon = try Self.withInterprocessSpillLock(in: dir, enabled: true) {
+                    Self.reconcileInterruptedDiscardTransactionsLocked(in: dir)
+                }
+                if recon.hadUnparseableOrDirectoryError || !recon.unresolvedIncidentIDs.isEmpty {
+                    hadError = true
+                }
+            } catch {
+                hadError = !Self.isNoSuchFileError(error)
             }
             DispatchQueue.main.async {
-                completion?()
+                completion(hadError)
             }
         }
     }
@@ -2058,11 +2118,28 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     static func discardArchivedMaterials(
         for incidentID: UUID,
         isEvictedCleanup: Bool = false,
+        allowClosingEditor: Bool = true,
+        expectedUnclaimedDiskInventory: RecoveredSpillDraftSummary? = nil,
         expectedExportedInventory: ExportedMaterialInventory? = nil,
         expectedMaterialEditRevision: UInt64? = nil,
         completion: @escaping (Bool, Error?) -> Void
     ) -> UUID {
         let baselineMaterialRev = currentMaterialEditRevision(for: incidentID)
+        // H33-01: Earlier-session discard rows MUST refuse to close or delete any active or
+        // archived in-memory editor/state!
+        if !allowClosingEditor,
+           (retained[incidentID] != nil || preservedStates[incidentID] != nil || spillingEvictedStates[incidentID] != nil) {
+            let err = NSError(
+                domain: "com.xykong.Markdown.FeedbackMaterialDiscard",
+                code: 4,
+                userInfo: [
+                    NSLocalizedDescriptionKey: "Saved reproduction materials are currently open or claimed.",
+                    "inventoryChanged": true,
+                ]
+            )
+            completion(false, err)
+            return UUID()
+        }
         // H28-02: Refuse automatic evicted-draft cleanup before touching or closing a live editor
         // if materials changed after export!
         if isEvictedCleanup, let expectedMaterialEditRevision, baselineMaterialRev != expectedMaterialEditRevision {
@@ -2213,10 +2290,41 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     return
                 }
 
-                // H26-03: When cleaning up after an exported oldest draft, verify EVERY existing
-                // disk file under `.spill.lock` against the exact exported inventory so a sibling
-                // written or modified after assembly is NEVER deleted!
+                // H26-03 & H33-01: Verify EVERY existing disk file under `.spill.lock` against
+                // the expected exported inventory OR earlier-session unclaimed inventory so files
+                // written/modified after scan or export are NEVER deleted!
                 let verifyExportedInventoryIfNeeded: ([URL]) -> Bool = { existingURLs in
+                    if let expectedUnclaimed = expectedUnclaimedDiskInventory {
+                        let actualNames = Set(existingURLs.map(\.lastPathComponent))
+                        var metadataMatches = (actualNames == expectedUnclaimed.filenames)
+                            && (existingURLs.count == expectedUnclaimed.fileCount)
+                        if metadataMatches && !expectedUnclaimed.fileRevisions.isEmpty {
+                            if actualNames != Set(expectedUnclaimed.fileRevisions.keys) {
+                                metadataMatches = false
+                            } else {
+                                for fileURL in existingURLs {
+                                    guard let expectedRev = expectedUnclaimed.fileRevisions[fileURL.lastPathComponent],
+                                          let actualRev = PrivateFileWriter.lstatRevision(at: fileURL),
+                                          actualRev == expectedRev else {
+                                        metadataMatches = false
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        if !metadataMatches {
+                            inventoryDivergedFilenames = existingURLs.map(\.lastPathComponent).sorted()
+                            firstError = NSError(
+                                domain: "com.xykong.Markdown.FeedbackMaterialDiscard",
+                                code: 3,
+                                userInfo: [
+                                    NSLocalizedDescriptionKey: "Saved reproduction materials changed on disk.",
+                                    "inventoryChanged": true,
+                                ]
+                            )
+                            return false
+                        }
+                    }
                     guard let expected = expectedExportedInventory else { return true }
                     let expectedByName = Dictionary(
                         expected.diskEntries.map { ($0.filename, $0) },
@@ -2360,6 +2468,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         let rollback: URL?
                         let rawData: Data?
                         let decoded: PreservedMaterialState?
+                        let deferUnlinkUntilAfterCommit: Bool
                     }
                     var orderedUnlinkEntries: [StagedUnlinkEntry] = []
                     var createdRollbackURLs: [URL] = []
@@ -2369,57 +2478,66 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         }
                         createdRollbackURLs.removeAll()
                     }
-                    if stagedPairs.count > 1 {
-                        var readableEntries: [StagedUnlinkEntry] = []
-                        var unreadableEntries: [(pair: (original: URL, staged: URL), error: Error)] = []
-                        for pair in stagedPairs {
-                            if attemptHandle.isCancelled {
-                                cancelledBeforeMutation = true
-                                cleanupCreatedRollbacks()
-                                rollbackStagedPairs(stagedPairs)
-                                return
-                            }
-                            do {
-                                let raw = try BoundedFileReader.read(pair.staged, maxBytes: maxTotal, rejectSymlink: true)
-                                let decoded = try? JSONDecoder().decode(PreservedMaterialState.self, from: raw)
-                                readableEntries.append(StagedUnlinkEntry(original: pair.original, staged: pair.staged, rollback: nil, rawData: raw, decoded: decoded))
-                            } catch {
-                                unreadableEntries.append((pair, error))
-                            }
-                        }
-                        // If >= 2 staged files cannot be backed up, we cannot safely unlink
-                        // one before knowing the other unlinks cleanly; roll back all renames untouched!
-                        if unreadableEntries.count > 1 {
-                            firstError = unreadableEntries[0].error
+                    // H28-07, H29-09 & H33-05: Keep a recoverable filesystem entry for EVERY
+                    // original file (including a single disk-only file and a sole unreadable file!)
+                    // until the durable `committed = true` journal write succeeds:
+                    // - Every readable staged file gets a pre-journaled `.bak` rollback copy BEFORE
+                    //   its staged file is unlinked, so a commit-write failure rolls back byte-for-byte.
+                    // - A sole unreadable file (which cannot be backed up via read) stays at its
+                    //   staged `.tmp` path until AFTER `committed = true` is durable, so a commit-write
+                    //   failure restores it intact via atomic `rename`.
+                    var readableEntries: [StagedUnlinkEntry] = []
+                    var unreadableEntries: [(pair: (original: URL, staged: URL), error: Error)] = []
+                    for pair in stagedPairs {
+                        if attemptHandle.isCancelled {
+                            cancelledBeforeMutation = true
+                            cleanupCreatedRollbacks()
                             rollbackStagedPairs(stagedPairs)
                             return
                         }
-                        // H28-07 & H29-09: Preallocate deterministic rollback filenames AND persist
-                        // them in the uncommitted journal BEFORE writing ANY `.bak` file to disk so
-                        // an interruption after the first rollback write never leaves an untracked
-                        // backup consuming private material quota!
-                        let plannedReadableEntries: [StagedUnlinkEntry] = readableEntries.map { item in
-                            let rbURL = dir.appendingPathComponent("\(Self.discardRollbackPrefix)\(UUID().uuidString).bak")
-                            return StagedUnlinkEntry(
-                                original: item.original,
-                                staged: item.staged,
-                                rollback: rbURL,
-                                rawData: item.rawData,
-                                decoded: item.decoded
-                            )
-                        }
-                        orderedUnlinkEntries = plannedReadableEntries
-                        if let soleUnreadable = unreadableEntries.first {
-                            // Placed LAST: if its unlink fails, `rename` restores it byte-for-byte
-                            // with original permissions; all earlier unlinked files have durable rollback copies!
-                            orderedUnlinkEntries.append(StagedUnlinkEntry(
-                                original: soleUnreadable.pair.original,
-                                staged: soleUnreadable.pair.staged,
+                        do {
+                            let raw = try BoundedFileReader.read(pair.staged, maxBytes: maxTotal, rejectSymlink: true)
+                            let decoded = try? JSONDecoder().decode(PreservedMaterialState.self, from: raw)
+                            readableEntries.append(StagedUnlinkEntry(
+                                original: pair.original,
+                                staged: pair.staged,
                                 rollback: nil,
-                                rawData: nil,
-                                decoded: nil
+                                rawData: raw,
+                                decoded: decoded,
+                                deferUnlinkUntilAfterCommit: false
                             ))
+                        } catch {
+                            unreadableEntries.append((pair, error))
                         }
+                    }
+                    if unreadableEntries.count > 1 {
+                        firstError = unreadableEntries[0].error
+                        rollbackStagedPairs(stagedPairs)
+                        return
+                    }
+                    let plannedReadableEntries: [StagedUnlinkEntry] = readableEntries.map { item in
+                        let rbURL = dir.appendingPathComponent("\(Self.discardRollbackPrefix)\(UUID().uuidString).bak")
+                        return StagedUnlinkEntry(
+                            original: item.original,
+                            staged: item.staged,
+                            rollback: rbURL,
+                            rawData: item.rawData,
+                            decoded: item.decoded,
+                            deferUnlinkUntilAfterCommit: false
+                        )
+                    }
+                    orderedUnlinkEntries = plannedReadableEntries
+                    if let soleUnreadable = unreadableEntries.first {
+                        orderedUnlinkEntries.append(StagedUnlinkEntry(
+                            original: soleUnreadable.pair.original,
+                            staged: soleUnreadable.pair.staged,
+                            rollback: nil,
+                            rawData: nil,
+                            decoded: nil,
+                            deferUnlinkUntilAfterCommit: true
+                        ))
+                    }
+                    if !plannedReadableEntries.isEmpty {
                         transaction.entries = orderedUnlinkEntries.map {
                             DiscardStagingTransaction.Entry(
                                 originalFilename: $0.original.lastPathComponent,
@@ -2456,10 +2574,6 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                                 return
                             }
                         }
-                    } else {
-                        orderedUnlinkEntries = stagedPairs.map {
-                            StagedUnlinkEntry(original: $0.original, staged: $0.staged, rollback: nil, rawData: nil, decoded: nil)
-                        }
                     }
 
                     beforeCommitHook?(incidentID)
@@ -2470,12 +2584,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         return
                     }
 
-                    // H27-03 & H28-07: Keep the transaction journal `committed = false` while rollback
-                    // is still possible (before/during unlinks), with durable rollback copies backing
-                    // every unlinked file! Mark `committed = true` atomically ONLY after all staged
-                    // unlinks succeed, then clean up rollback copies and retire the journal!
+                    // H27-03, H28-07 & H33-05: Unlink ONLY entries backed by a durable `.bak` copy
+                    // before commit; leave any `deferUnlinkUntilAfterCommit` unreadable file intact
+                    // at its staged `.tmp` path until `committed = true` is durable on disk!
                     var unlinkedEntries: [StagedUnlinkEntry] = []
+                    var deferredPostCommitUnlinks: [StagedUnlinkEntry] = []
                     for (idx, entry) in orderedUnlinkEntries.enumerated() {
+                        if entry.deferUnlinkUntilAfterCommit {
+                            deferredPostCommitUnlinks.append(entry)
+                            continue
+                        }
                         if unlinkedEntries.isEmpty && attemptHandle.isCancelled {
                             cancelledBeforeMutation = true
                             cleanupCreatedRollbacks()
@@ -2544,10 +2662,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         }
                     }
                     if firstError == nil && !cancelledBeforeMutation {
-                        // H26-19, H27-03, H28-07, H29-06: Writing `committed = true` is a CHECKED
-                        // transaction step. Only proceed to remove rollback files and report success
-                        // after the committed marker is durable on disk so startup can NEVER roll
-                        // back a discard reported as successful!
+                        // H26-19, H27-03, H28-07, H29-06 & H33-05: Writing `committed = true` is a
+                        // CHECKED transaction step. Only remove rollback files and unlink deferred
+                        // unreadable staged entries AFTER the committed marker is durable on disk!
                         transaction.committed = true
                         transaction.entries = orderedUnlinkEntries.map {
                             DiscardStagingTransaction.Entry(
@@ -2560,10 +2677,21 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             let committedData = try JSONEncoder().encode(transaction)
                             try Self.writeDiscardTransaction(committedData, to: txURL, committed: true)
                         } catch {
-                            // Commit write failed while rollback backups and the uncommitted journal
-                            // are still intact: perform a verified rollback back to originals and
-                            // report failure (`firstError != nil`) rather than false success!
+                            // Commit write failed while EVERY entry still has either its staged
+                            // `.tmp` file (for deferred unreadable entries) or its durable `.bak`
+                            // rollback copy: restore ALL originals and report failure!
                             firstError = error
+                            for deferred in deferredPostCommitUnlinks.reversed() {
+                                let rc = Self.performProductionDiscardRename(
+                                    from: deferred.staged,
+                                    to: deferred.original,
+                                    exclusive: false,
+                                    hook: prodRename
+                                )
+                                if rc != 0 {
+                                    incompleteRollback = true
+                                }
+                            }
                             for removed in unlinkedEntries.reversed() {
                                 if let decoded = removed.decoded {
                                     recoveredDiskStates.append(decoded)
@@ -2601,17 +2729,26 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             return
                         }
                         afterCommitHook?(incidentID)
-                        var allRollbacksRemoved = true
+                        var allPostCommitCleanupDone = true
+                        for deferred in deferredPostCommitUnlinks {
+                            do {
+                                try effectiveProductionUnlink(deferred.staged)
+                            } catch {
+                                if !isNoSuchFileError(error) {
+                                    allPostCommitCleanupDone = false
+                                }
+                            }
+                        }
                         for rbURL in createdRollbackURLs {
                             do {
                                 try Self.removeDiscardRollbackFile(at: rbURL)
                             } catch {
                                 if !isNoSuchFileError(error) {
-                                    allRollbacksRemoved = false
+                                    allPostCommitCleanupDone = false
                                 }
                             }
                         }
-                        if allRollbacksRemoved {
+                        if allPostCommitCleanupDone {
                             try? FileManager.default.removeItem(at: txURL)
                         }
                     }
@@ -2876,17 +3013,52 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
 
     /// Lightweight summary of an unclaimed persisted material spill on disk discovered across
-    /// relaunches so unsent general drafts saved on quit remain restorable and discardable (H30-01).
+    /// relaunches so unsent general drafts saved on quit remain restorable and discardable (H30-01, H33-01).
     struct RecoveredSpillDraftSummary: Identifiable, Equatable {
         var id: UUID { incidentID }
         let incidentID: UUID
         let fileCount: Int
         let totalBytes: Int
         let latestModifiedAt: Date
+        let filenames: Set<String>
+        let fileRevisions: [String: BoundedFileReader.FileRevisionSnapshot]
+
+        init(
+            incidentID: UUID,
+            fileCount: Int,
+            totalBytes: Int,
+            latestModifiedAt: Date,
+            filenames: Set<String> = [],
+            fileRevisions: [String: BoundedFileReader.FileRevisionSnapshot] = [:]
+        ) {
+            self.incidentID = incidentID
+            self.fileCount = fileCount
+            self.totalBytes = totalBytes
+            self.latestModifiedAt = latestModifiedAt
+            self.filenames = filenames
+            self.fileRevisions = fileRevisions
+        }
+    }
+
+    /// Typed scan result distinguishing an absent spill directory, a complete listing, and a
+    /// partial or failed listing so transient I/O errors never wipe visible recovery rows (H33-15).
+    struct RecoveredSpillScanResult {
+        enum Status: Equatable {
+            case absent
+            case complete
+            case partialOrFailed
+        }
+        let status: Status
+        let summaries: [RecoveredSpillDraftSummary]
+        let error: Error?
     }
 
     static var activeWindowIncidentIDs: Set<UUID> {
         Set(retained.filter { !$0.value.isClosed }.keys)
+    }
+
+    static var preservedStateIncidentIDs: Set<UUID> {
+        Set(preservedStates.keys).union(spillingEvictedStates.keys)
     }
 
     /// Parses the leading incident UUID from a recognized material spill filename
@@ -2907,40 +3079,102 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         in directory: URL? = nil,
         completion: @escaping ([RecoveredSpillDraftSummary]) -> Void
     ) {
+        scanUnclaimedSpillDraftsDetailedAsync(excluding: excludedIDs, in: directory) { result in
+            completion(result.summaries)
+        }
+    }
+
+    /// Detailed typed scan reporting absent directory vs complete listing vs partial/failed scan
+    /// (including individual metadata lookup failures or unresolved discard transactions; H33-15).
+    static func scanUnclaimedSpillDraftsDetailedAsync(
+        excluding excludedIDs: Set<UUID>,
+        in directory: URL? = nil,
+        completion: @escaping (RecoveredSpillScanResult) -> Void
+    ) {
         let dir = directory ?? spillDirectory
         let enumerator = spillDirectoryEnumeratorForTesting
         enqueueSpillWork { _ in
-            var grouped: [UUID: (count: Int, bytes: Int, mtime: Date)] = [:]
+            var grouped: [UUID: (count: Int, bytes: Int, mtime: Date, names: Set<String>, revisions: [String: BoundedFileReader.FileRevisionSnapshot])] = [:]
+            var scanStatus: RecoveredSpillScanResult.Status = .complete
+            var scanError: Error? = nil
+
             if let enumerator {
-                if let listed = try? enumerator(dir) {
+                do {
+                    let listed = try enumerator(dir)
                     for item in listed {
-                        guard let id = Self.extractIncidentID(fromSpillFilename: item.url.lastPathComponent),
+                        let name = item.url.lastPathComponent
+                        if name.hasPrefix(Self.discardTransactionPrefix) || name.hasPrefix(Self.discardStagePrefix) {
+                            scanStatus = .partialOrFailed
+                            if scanError == nil {
+                                scanError = NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                            }
+                            continue
+                        }
+                        guard let id = Self.extractIncidentID(fromSpillFilename: name),
                               !excludedIDs.contains(id) else { continue }
-                        let existing = grouped[id] ?? (0, 0, .distantPast)
-                        grouped[id] = (
-                            count: existing.count + 1,
-                            bytes: existing.bytes + max(0, item.size),
-                            mtime: max(existing.mtime, item.mtime)
-                        )
+                        var existing = grouped[id] ?? (0, 0, .distantPast, [], [:])
+                        existing.count += 1
+                        existing.bytes += max(0, item.size)
+                        existing.mtime = max(existing.mtime, item.mtime)
+                        existing.names.insert(name)
+                        if let rev = PrivateFileWriter.lstatRevision(at: item.url) {
+                            existing.revisions[name] = rev
+                        }
+                        grouped[id] = existing
+                    }
+                } catch {
+                    if Self.isNoSuchFileError(error) {
+                        scanStatus = .absent
+                    } else {
+                        scanStatus = .partialOrFailed
+                        scanError = error
                     }
                 }
-            } else if let listed = try? FileManager.default.contentsOfDirectory(
-                at: dir,
-                includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
-            ) {
-                for url in listed {
-                    guard let id = Self.extractIncidentID(fromSpillFilename: url.lastPathComponent),
-                          !excludedIDs.contains(id) else { continue }
-                    let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
-                    guard values?.isRegularFile == true, values?.isSymbolicLink != true else { continue }
-                    let size = max(0, values?.fileSize ?? 0)
-                    let mtime = values?.contentModificationDate ?? .distantPast
-                    let existing = grouped[id] ?? (0, 0, .distantPast)
-                    grouped[id] = (
-                        count: existing.count + 1,
-                        bytes: existing.bytes + size,
-                        mtime: max(existing.mtime, mtime)
+            } else {
+                do {
+                    let listed = try FileManager.default.contentsOfDirectory(
+                        at: dir,
+                        includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
                     )
+                    for url in listed {
+                        let name = url.lastPathComponent
+                        if name.hasPrefix(Self.discardTransactionPrefix) || name.hasPrefix(Self.discardStagePrefix) {
+                            scanStatus = .partialOrFailed
+                            if scanError == nil {
+                                scanError = NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                            }
+                            continue
+                        }
+                        guard let id = Self.extractIncidentID(fromSpillFilename: name),
+                              !excludedIDs.contains(id) else { continue }
+                        do {
+                            let values = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey])
+                            guard values.isRegularFile == true, values.isSymbolicLink != true else { continue }
+                            let size = max(0, values.fileSize ?? 0)
+                            let mtime = values.contentModificationDate ?? .distantPast
+                            var existing = grouped[id] ?? (0, 0, .distantPast, [], [:])
+                            existing.count += 1
+                            existing.bytes += size
+                            existing.mtime = max(existing.mtime, mtime)
+                            existing.names.insert(name)
+                            if let rev = PrivateFileWriter.lstatRevision(at: url) {
+                                existing.revisions[name] = rev
+                            }
+                            grouped[id] = existing
+                        } catch {
+                            if !Self.isNoSuchFileError(error) {
+                                scanStatus = .partialOrFailed
+                                if scanError == nil { scanError = error }
+                            }
+                        }
+                    }
+                } catch {
+                    if Self.isNoSuchFileError(error) {
+                        scanStatus = .absent
+                    } else {
+                        scanStatus = .partialOrFailed
+                        scanError = error
+                    }
                 }
             }
             let summaries = grouped.map { id, info in
@@ -2948,7 +3182,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     incidentID: id,
                     fileCount: info.count,
                     totalBytes: info.bytes,
-                    latestModifiedAt: info.mtime
+                    latestModifiedAt: info.mtime,
+                    filenames: info.names,
+                    fileRevisions: info.revisions
                 )
             }.sorted { lhs, rhs in
                 if lhs.latestModifiedAt != rhs.latestModifiedAt {
@@ -2956,11 +3192,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                 }
                 return lhs.incidentID.uuidString < rhs.incidentID.uuidString
             }
+            let result = RecoveredSpillScanResult(
+                status: scanStatus,
+                summaries: summaries,
+                error: scanError
+            )
             DispatchQueue.main.async {
                 for s in summaries {
                     Self.incidentsWithSpillFiles.insert(s.incidentID)
                 }
-                completion(summaries)
+                completion(result)
             }
         }
     }
@@ -4081,6 +4322,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             diagnosticsEditRevision: draft.diagnosticsEditRevision,
             diagnosticsContentRevision: draft.diagnosticsContentRevision,
             explicitDiagnosticsChoice: draft.explicitDiagnosticsChoice,
+            userEditedDiagnostics: draft.userEditedDiagnostics,
             customDiagnostics: draft.customDiagnostics,
             notes: draft.notes,
             textEditRevision: draft.textEditRevision,
@@ -4366,6 +4608,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         copy.diagnosticsEditRevision = incoming.diagnosticsEditRevision
         copy.diagnosticsContentRevision = incoming.diagnosticsContentRevision
         copy.explicitDiagnosticsChoice = incoming.explicitDiagnosticsChoice
+        copy.userEditedDiagnostics = incoming.userEditedDiagnostics
         copy.requiresDiagnosticsReview = incoming.requiresDiagnosticsReview
         copy.materialRevision = incoming.materialRevision
         copy.explicitMaterialSelection = incoming.explicitMaterialSelection
@@ -4400,6 +4643,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             if preserved.diagnosticsContentRevision > draft.diagnosticsContentRevision {
                 draft.customDiagnostics = preserved.customDiagnostics
                 draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
+                draft.userEditedDiagnostics = preserved.userEditedDiagnostics
+            } else if preserved.userEditedDiagnostics && preserved.diagnosticsContentRevision == draft.diagnosticsContentRevision {
+                draft.userEditedDiagnostics = true
             }
             if preserved.textEditRevision > draft.textEditRevision {
                 draft.restoreNotes(preserved.notes)
@@ -4734,8 +4980,29 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
     }
     required init?(coder: NSCoder) { nil }
 
+    /// H33-20: Single centralized visibility transition for Switch Saved Draft so its prior
+    /// hidden state is captured BEFORE unhiding and the NSAccessibility announcement fires
+    /// reliably once when the first alternate becomes available.
+    private func syncSwitchAlternateSnapshotVisibilityAndAnnounce() {
+        let wasHidden = switchAlternateSnapshotButton.isHidden
+        let shouldHide = retainedAlternates.isEmpty
+        switchAlternateSnapshotButton.isHidden = shouldHide
+        switchAlternateSnapshotButton.isEnabled = !isSpillRestoreInFlight && !isSpillSaveInFlight && !shouldHide
+        if wasHidden && !shouldHide {
+            // H22-36 & H33-20: Announce newly available saved draft versions when Switch Saved Draft appears.
+            let announcement = ErrorFeedback.text("Switch Saved Draft")
+            let userInfo: [NSAccessibility.NotificationUserInfoKey: Any] = [
+                .announcement: announcement,
+                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
+            ]
+            let target: Any = window ?? switchAlternateSnapshotButton
+            Self.accessibilityNotificationObserverForTesting?(target, .announcementRequested, userInfo)
+            NSAccessibility.post(element: target, notification: .announcementRequested, userInfo: userInfo)
+        }
+    }
+
     private func syncSpillRecoveryVisibility() {
-        switchAlternateSnapshotButton.isHidden = (alternateSnapshot == nil)
+        syncSwitchAlternateSnapshotVisibilityAndAnnounce()
         let hasPendingCleanup = !Self.pendingSiblingCleanupItems(for: draft.incident.id).isEmpty
         let visible = hasProtectedUnreadableSpill || hasSpillConflict || hasPendingCleanup
         spillRecoveryBanner?.isHidden = !visible
@@ -4940,6 +5207,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         } else if preserved.diagnosticsContentRevision > draft.diagnosticsContentRevision || shouldReplaceDiagContent {
             draft.customDiagnostics = preserved.customDiagnostics
             draft.diagnosticsContentRevision = preserved.diagnosticsContentRevision
+            draft.userEditedDiagnostics = preserved.userEditedDiagnostics
             if markAsProvisional || replaceProvisionalMetadata {
                 provisionalDiagContentRevision = draft.diagnosticsContentRevision
             }
@@ -5404,13 +5672,14 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
             diagnosticsEditRevision: draft.diagnosticsEditRevision,
             diagnosticsContentRevision: draft.diagnosticsContentRevision,
             explicitDiagnosticsChoice: draft.explicitDiagnosticsChoice,
+            userEditedDiagnostics: draft.userEditedDiagnostics,
             customDiagnostics: draft.customDiagnostics,
             notes: draft.notes,
             textEditRevision: draft.textEditRevision
         )
-        // Rotate through ALL retained conflict snapshots in order and restore ALL four revision &
-        // consent metadata fields atomically using `restoreNotes` so later sync never compares
-        // values against stale revisions (H16-03, H17-14).
+        // Rotate through ALL retained conflict snapshots in order and restore ALL revision,
+        // user-edit, and consent metadata fields atomically using `restoreNotes` so later sync
+        // never compares values against stale revisions (H16-03, H17-14, H33-02).
         let next = retainedAlternates.removeFirst()
         retainedAlternates.append(current)
         activeSnapshotID = next.id
@@ -5422,6 +5691,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         draft.diagnosticsEditRevision = next.diagnosticsEditRevision
         draft.diagnosticsContentRevision = next.diagnosticsContentRevision
         draft.explicitDiagnosticsChoice = next.explicitDiagnosticsChoice
+        draft.userEditedDiagnostics = next.userEditedDiagnostics
         draft.customDiagnostics = next.customDiagnostics
         draft.restoreNotes(next.notes)
         draft.textEditRevision = next.textEditRevision
@@ -5429,7 +5699,12 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         include.state = draft.includeDiagnostics ? .on : .off
         source.string = activeSlot?.text ?? ""
         resourceSelectionRevision &+= 1
-        invalidatePendingZIP(clearStatusMessage: false)
+        // H33-19: Clear stale ZIP prepared/progress status on draft switch and show
+        // selection-changed guidance so instructions never reference the previous draft's ZIP.
+        invalidatePendingZIP(clearStatusMessage: true)
+        if packageURL == nil && currentStatusKind == .preparingDocument {
+            setStatus(.none)
+        }
         updateFiles()
         updateActionAvailability()
         syncSpillRecoveryVisibility()
@@ -5690,6 +5965,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         diagnosticsEditRevision: self.draft.diagnosticsEditRevision,
                         diagnosticsContentRevision: self.draft.diagnosticsContentRevision,
                         explicitDiagnosticsChoice: self.draft.explicitDiagnosticsChoice,
+                        userEditedDiagnostics: self.draft.userEditedDiagnostics,
                         customDiagnostics: self.draft.customDiagnostics,
                         notes: self.draft.notes,
                         textEditRevision: self.draft.textEditRevision
@@ -5698,6 +5974,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                     var winningIncludeDiagnostics = self.draft.includeDiagnostics
                     var winningDiagEditRev = self.draft.diagnosticsEditRevision
                     var winningExplicitChoice = self.draft.explicitDiagnosticsChoice
+                    var winningUserEditedDiag = self.draft.userEditedDiagnostics
                     var winningCustomDiagnostics = self.draft.customDiagnostics
                     var winningDiagContentRev = self.draft.diagnosticsContentRevision
                     var winningNotes = self.draft.notes
@@ -5713,6 +5990,9 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         if st.diagnosticsContentRevision > winningDiagContentRev {
                             winningCustomDiagnostics = st.customDiagnostics
                             winningDiagContentRev = st.diagnosticsContentRevision
+                            winningUserEditedDiag = st.userEditedDiagnostics
+                        } else if st.userEditedDiagnostics && st.diagnosticsContentRevision == winningDiagContentRev {
+                            winningUserEditedDiag = true
                         }
                         if st.textEditRevision > winningTextEditRev {
                             winningNotes = st.notes
@@ -5730,6 +6010,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         diagnosticsEditRevision: winningDiagEditRev,
                         diagnosticsContentRevision: winningDiagContentRev,
                         explicitDiagnosticsChoice: winningExplicitChoice,
+                        userEditedDiagnostics: winningUserEditedDiag,
                         customDiagnostics: winningCustomDiagnostics,
                         notes: winningNotes,
                         textEditRevision: winningTextEditRev
@@ -5778,6 +6059,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         diagnosticsEditRevision: winningDiagEditRev,
                         diagnosticsContentRevision: winningDiagContentRev,
                         explicitDiagnosticsChoice: winningExplicitChoice,
+                        userEditedDiagnostics: winningUserEditedDiag,
                         customDiagnostics: winningCustomDiagnostics,
                         notes: winningNotes,
                         textEditRevision: winningTextEditRev,
@@ -5821,6 +6103,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         if !diagContentChanged {
                             self.draft.customDiagnostics = winningCustomDiagnostics
                             self.draft.diagnosticsContentRevision = winningDiagContentRev
+                            self.draft.userEditedDiagnostics = winningUserEditedDiag
                         }
                         if !notesChanged {
                             self.draft.restoreNotes(winningNotes)
@@ -5837,6 +6120,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                             diagnosticsEditRevision: self.draft.diagnosticsEditRevision,
                             diagnosticsContentRevision: self.draft.diagnosticsContentRevision,
                             explicitDiagnosticsChoice: self.draft.explicitDiagnosticsChoice,
+                            userEditedDiagnostics: self.draft.userEditedDiagnostics,
                             customDiagnostics: self.draft.customDiagnostics,
                             notes: self.draft.notes,
                             textEditRevision: self.draft.textEditRevision
@@ -6605,20 +6889,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         openPageButton.isEnabled = hasSelection
         showZIPButton.isEnabled = !busy && packageURL != nil && packageDigestSHA256 != nil && packageSelectionRevision == resourceSelectionRevision
         retrySpillRestoreButton.isEnabled = !isSpillRestoreInFlight && !isSpillSaveInFlight
-        let wasSwitchHidden = switchAlternateSnapshotButton.isHidden
-        switchAlternateSnapshotButton.isHidden = retainedAlternates.isEmpty
-        switchAlternateSnapshotButton.isEnabled = !isSpillRestoreInFlight && !isSpillSaveInFlight && !retainedAlternates.isEmpty
-        if wasSwitchHidden && !switchAlternateSnapshotButton.isHidden {
-            // H22-36: Announce newly available saved draft versions when Switch Saved Draft appears.
-            let announcement = ErrorFeedback.text("Switch Saved Draft")
-            let userInfo: [NSAccessibility.NotificationUserInfoKey: Any] = [
-                .announcement: announcement,
-                .priority: NSAccessibilityPriorityLevel.medium.rawValue,
-            ]
-            let target: Any = window ?? switchAlternateSnapshotButton
-            Self.accessibilityNotificationObserverForTesting?(target, .announcementRequested, userInfo)
-            NSAccessibility.post(element: target, notification: .announcementRequested, userInfo: userInfo)
-        }
+        syncSwitchAlternateSnapshotVisibilityAndAnnounce()
         // Keep Restore Previous Document available whenever a prior edited document is saved,
         // including across mode switches and cancelled pickers (H09).
         restoreDocumentButton.isHidden = (previousDocumentSlot == nil) || isChoosingDocument
@@ -6787,12 +7058,16 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         }
         if shouldAdoptDiagnosticsContent {
             if !Self.utf8EqualOptional(draft.customDiagnostics, incoming.customDiagnostics) ||
-                draft.diagnosticsContentRevision != incoming.diagnosticsContentRevision {
+                draft.diagnosticsContentRevision != incoming.diagnosticsContentRevision ||
+                draft.userEditedDiagnostics != incoming.userEditedDiagnostics {
                 draft.customDiagnostics = incoming.customDiagnostics
                 draft.diagnosticsContentRevision = max(draft.diagnosticsContentRevision, incoming.diagnosticsContentRevision)
+                draft.userEditedDiagnostics = incoming.userEditedDiagnostics
                 provisionalDiagContentRevision = nil
                 stateChanged = true
             }
+        } else if incoming.userEditedDiagnostics && incoming.diagnosticsContentRevision >= draft.diagnosticsContentRevision {
+            draft.userEditedDiagnostics = true
         }
         // Only invalidate a prepared/saved ZIP when effective ZIP export inputs actually change:
         // when `includeDiagnostics` is off, `saveZIP` passes `diagnostics: ""`, so delayed background
@@ -6936,6 +7211,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         diagnosticsEditRevision: draft.diagnosticsEditRevision,
                         diagnosticsContentRevision: draft.diagnosticsContentRevision,
                         explicitDiagnosticsChoice: draft.explicitDiagnosticsChoice,
+                        userEditedDiagnostics: draft.userEditedDiagnostics,
                         customDiagnostics: draft.customDiagnostics,
                         notes: draft.notes,
                         textEditRevision: draft.textEditRevision
@@ -6974,6 +7250,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
                         diagnosticsEditRevision: draft.diagnosticsEditRevision,
                         diagnosticsContentRevision: draft.diagnosticsContentRevision,
                         explicitDiagnosticsChoice: draft.explicitDiagnosticsChoice,
+                        userEditedDiagnostics: draft.userEditedDiagnostics,
                         customDiagnostics: draft.customDiagnostics,
                         notes: draft.notes,
                         textEditRevision: draft.textEditRevision
@@ -7797,6 +8074,7 @@ final class FeedbackMaterialWindow: NSWindowController, NSWindowDelegate, NSText
         handoff.diagnosticsEditRevision = draft.diagnosticsEditRevision
         handoff.diagnosticsContentRevision = draft.diagnosticsContentRevision
         handoff.explicitDiagnosticsChoice = draft.explicitDiagnosticsChoice
+        handoff.userEditedDiagnostics = draft.userEditedDiagnostics
         handoff.includeDiagnostics = includeDiag
         handoff.customDiagnostics = draft.customDiagnostics
         handoff.includeDocument = true

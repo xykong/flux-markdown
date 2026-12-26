@@ -923,6 +923,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
     }
     var beforePersistWriteHook: (() -> Void)?
     var onPersistWriteCompletedForTesting: ((Bool) -> Void)?
+    var onDockBadgeUpdatedForTesting: ((String?) -> Void)?
     var beforeInitialLoadHook: (() -> Void)?
     var attachmentDraftHydrator: (FeedbackAttachmentJob) -> IncidentDraft = { $0.draft() }
     var showReviewedDraftHandler: (IncidentDraft) -> Void = { ErrorFeedback.showDraft($0) }
@@ -2357,6 +2358,13 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         )
         state = filteredLocal
         recordDurableSnapshotBaseline(disk)
+        updateDockBadge()
+    }
+
+    private func updateDockBadge() {
+        let label = unreadCount > 0 ? String(unreadCount) : nil
+        NSApp?.dockTile.badgeLabel = label
+        onDockBadgeUpdatedForTesting?(label)
     }
 
     /// Persists an immutable state snapshot on the serial background persistence worker so cross-process
@@ -2592,7 +2600,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
         clearFailure(for: .historySave)
         hasUnsavedSessionChanges = false
         lastPersistedRevision = capturedRevision
-        NSApp?.dockTile.badgeLabel = unreadCount > 0 ? String(unreadCount) : nil
+        updateDockBadge()
         return true
     }
 
@@ -2621,6 +2629,9 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                 }
             }
             persistRevision &+= 1
+            // H33-22: Keep the Dock badge aligned with the live in-memory unread count immediately
+            // after activation even if background history persistence subsequently fails.
+            updateDockBadge()
             persistAsync()
             // Only this activated comment is acknowledged. Dismissing a banner never calls this path.
             // Retire the notification when its recorded or live delivered owner is acknowledged
@@ -3291,6 +3302,7 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             var anyHasMorePages = false
             var skippedOverLimitCount = 0
             var skippedOverLimitDiscoveryCount = 0
+            var skippedOverflowDiscoveryCount = 0
             var acceptedLocalMutations = false
             var newlyDiscoveredLinks: [(incident: UUID, issueNumber: Int)] = []
             let attachmentClient = self.attachmentClientProvider()
@@ -3315,9 +3327,12 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
             @MainActor
             func runDiscoveryPhase() async -> [UUID] {
                 var discoveredIncidents: [UUID] = []
-                // H31-08: Exclude reports whose >64 unlink exclusions disabled automatic discovery
-                // so automatic scans never fetch or auto-link overflowed reports (explicit manual
-                // linking remains available via `link(_:incident:)`).
+                // H31-08 & H33-23: Exclude reports whose >64 unlink exclusions disabled automatic
+                // discovery and count them separately as manual-link-required so Check Now never
+                // claims "Replies checked" when no report was eligible for automatic polling.
+                skippedOverflowDiscoveryCount += self.state.reports.filter {
+                    $0.issue == nil && $0.isAutomaticDiscoveryDisabledByExclusionOverflow
+                }.count
                 let pendingUnlinked = self.state.reports.filter {
                     $0.issue == nil && !$0.isAutomaticDiscoveryDisabledByExclusionOverflow
                 }
@@ -4798,17 +4813,19 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                     }
                     self.recordFailure(key: .replySync, stage: "follow-up-sync", error: capturedSyncError, messageKey: key, recoveryTitle: "Check Now")
                 }
-            } else if (skippedOverLimitCount > 0 || skippedOverLimitDiscoveryCount > 0) && !hadSuccess && !hasMore {
+            } else if (skippedOverLimitCount > 0 || skippedOverLimitDiscoveryCount > 0 || skippedOverflowDiscoveryCount > 0) && !hadSuccess && !hasMore {
                 self.rateLimitedUntil = nil
-                // All tracked Issues/reports were skipped due to automatic sync/discovery limits:
-                // NEVER promise continued checking or say "Replies checked." (H12-28, H15-19).
+                // All tracked Issues/reports were skipped due to automatic sync/discovery limits
+                // or exclusion overflow: NEVER promise continued checking or say "Replies checked." (H12-28, H15-19, H33-23).
                 self.clearFailure(for: .replySync)
                 if saved && !self.pendingForcedRefresh {
                     let overLimitKey: String
                     if skippedOverLimitCount > 0 {
                         overLimitKey = "Skipped Issues that exceed the automatic comment limit. Open them on GitHub to check for newer replies."
-                    } else {
+                    } else if skippedOverLimitDiscoveryCount > 0 {
                         overLimitKey = "Too many recent Issues to auto-match; paste the Issue link below."
+                    } else {
+                        overLimitKey = "Automatic matching is disabled for reports with many unlinked Issues; paste the Issue link below."
                     }
                     self.setStatusKey(overLimitKey, for: .replySync)
                 }
@@ -4826,6 +4843,8 @@ final class FeedbackFollowUpController: NSObject, ObservableObject, UNUserNotifi
                         statusKey = "More replies remain; checking will continue shortly."
                     } else if skippedOverLimitDiscoveryCount > 0 {
                         statusKey = "Checked linked Issues; paste the Issue link below for reports that exceeded automatic matching."
+                    } else if skippedOverflowDiscoveryCount > 0 {
+                        statusKey = "Checked linked Issues; paste the Issue link below for reports that require manual linking."
                     } else {
                         statusKey = "Replies checked. Unread reminders stay until you click them."
                     }
@@ -5641,13 +5660,22 @@ private struct FeedbackFollowUpView: View {
                                     }
                                 }
                             } else {
-                                Text(ErrorFeedback.text("Waiting to find the submitted Issue"))
-                                Text(report.incident.uuidString).font(.caption)
-                                if report.discoveryProgress?.overLimit == true {
-                                    Text(ErrorFeedback.text("Too many recent Issues to auto-match; paste the Issue link below."))
+                                if report.isAutomaticDiscoveryDisabledByExclusionOverflow {
+                                    Text(ErrorFeedback.text("Manual Issue link required"))
+                                    Text(report.incident.uuidString).font(.caption)
+                                    Text(ErrorFeedback.text("Automatic matching is disabled for this report after unlinking many Issues; paste the Issue link below."))
                                         .font(.caption)
                                         .foregroundColor(.secondary)
                                         .fixedSize(horizontal: false, vertical: true)
+                                } else {
+                                    Text(ErrorFeedback.text("Waiting to find the submitted Issue"))
+                                    Text(report.incident.uuidString).font(.caption)
+                                    if report.discoveryProgress?.overLimit == true {
+                                        Text(ErrorFeedback.text("Too many recent Issues to auto-match; paste the Issue link below."))
+                                            .font(.caption)
+                                            .foregroundColor(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                 }
                                 HStack {
                                     TextField(ErrorFeedback.text("Paste Issue link"), text: Binding(get: { links[report.incident] ?? "" }, set: { links[report.incident] = $0 }))

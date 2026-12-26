@@ -887,3 +887,16 @@
 "Default Markdown editor state could not be written to stdout. Redirect output to a writable destination and try again." = "No se pudo escribir el estado del editor Markdown predeterminado en stdout. Redirige la salida a un destino escribible e inténtalo de nuevo.";
 "Quick Look diagnostics could not be written to stdout. Redirect output to a writable destination and try again." = "No se pudo escribir el diagnóstico de Vista Rápida en stdout. Redirige la salida a un destino escribible e inténtalo de nuevo.";
 "The attachment package exceeds the 20 MB limit. Shorten the notes, exclude diagnostics, or uncheck the attachment to continue." = "El paquete adjunto supera el límite de 20 MB. Acorta las notas, excluye los diagnósticos o desmarca el archivo adjunto para continuar.";
+"Automatic matching is disabled for reports with many unlinked Issues; paste the Issue link below." = "La vinculación automática está desactivada para informes con muchos Issues desvinculados; pega el enlace del Issue abajo.";
+"Checked linked Issues; paste the Issue link below for reports that require manual linking." = "Se comprobaron los Issues vinculados; pega el enlace del Issue abajo para los informes que requieren vinculación manual.";
+"Manual Issue link required" = "Se requiere enlace manual del Issue";
+"Automatic matching is disabled for this report after unlinking many Issues; paste the Issue link below." = "La vinculación automática está desactivada para este informe tras desvincular muchos Issues; pega el enlace del Issue abajo.";
+"Saved reproduction materials changed on disk. Rescan before discarding." = "Los materiales de reproducción guardados cambiaron en el disco. Vuelve a escanear antes de descartarlos.";
+"Copied the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later." = "Se copió el texto del informe sin los materiales de reproducción. El borrador pendiente se conservó para que puedas reintentar la recuperación completa más tarde.";
+"Could not read reproduction materials for the oldest draft. You can still copy or save the report text alone, or try full recovery again." = "No se pudieron leer los materiales de reproducción del borrador más antiguo. Aún puedes copiar o guardar solo el texto del informe, o volver a intentar la recuperación completa.";
+"Saved the report text without reproduction materials. The unresolved draft was kept so you can retry full recovery later." = "Se guardó el texto del informe sin los materiales de reproducción. El borrador pendiente se conservó para que puedas reintentar la recuperación completa más tarde.";
+"Could not verify saved reproduction materials on disk. Previously found drafts were kept. Rescan or report this problem." = "No se pudieron verificar los materiales de reproducción guardados en el disco. Se conservaron los borradores encontrados anteriormente. Vuelve a escanear o informa de este problema.";
+"Rescan Saved Materials" = "Volver a escanear materiales guardados";
+"Save Report Only…" = "Guardar solo el informe…";
+"Copy Report Only" = "Copiar solo el informe";
+"Another HTML export is still waiting on local image files. Wait for it to finish, then try again." = "Otra exportación HTML sigue esperando archivos de imagen locales. Espera a que termine e inténtalo de nuevo.";

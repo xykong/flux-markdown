@@ -727,10 +727,15 @@ struct MarkdownWebView: NSViewRepresentable {
         private var activeOverlayWaitCanonicalPath: String?
         private var latestSearchAttemptID: UUID?
         private var latestPositionNavigationSequence: UInt64 = 0
-        /// Thread-safe per-attempt cancellation token for HTML export preparation and assembly (H19-15).
+        /// H33-09: One-shot retry target preserved across renderer reconstruction when a user
+        /// retries a timed-out position jump after WebContent termination.
+        private var pendingRetryPositionAfterReload: (fileURL: URL, sequence: UInt64, position: DocumentPosition)?
+        /// Thread-safe per-attempt cancellation token for HTML export preparation and assembly (H19-15, H33-12).
+        /// Supports immediate payload release hooks when cancelled, timed out, or superseded.
         final class ExportAttemptCancellationToken: @unchecked Sendable {
             private let lock = NSLock()
             private var cancelled = false
+            private var onCancelHandlers: [() -> Void] = []
 
             var isCancelled: Bool {
                 lock.lock()
@@ -738,20 +743,227 @@ struct MarkdownWebView: NSViewRepresentable {
                 return cancelled
             }
 
+            func onCancel(_ handler: @escaping () -> Void) {
+                lock.lock()
+                if cancelled {
+                    lock.unlock()
+                    handler()
+                    return
+                }
+                onCancelHandlers.append(handler)
+                lock.unlock()
+            }
+
             func cancel() {
                 lock.lock()
+                guard !cancelled else {
+                    lock.unlock()
+                    return
+                }
                 cancelled = true
+                let handlers = onCancelHandlers
+                onCancelHandlers.removeAll()
                 lock.unlock()
+                for h in handlers { h() }
             }
         }
 
-        private static let htmlAssemblyQueue: OperationQueue = {
-            let queue = OperationQueue()
-            queue.name = "com.xykong.Markdown.HTMLExportAssembly"
-            queue.qualityOfService = .userInitiated
-            queue.maxConcurrentOperationCount = 2
-            return queue
-        }()
+        /// H33-12: Bounded process-wide HTML export assembly coordinator. Limits concurrent workers
+        /// to 2, allows at most 1 replaceable pending request per window (and a bounded process-wide
+        /// pending cap), immediately releases payloads on cancellation/supersession, and refuses new
+        /// captures before WebKit serialization when all workers are stuck in blocked reads.
+        final class BoundedHTMLAssemblyCoordinator: @unchecked Sendable {
+            static let shared = BoundedHTMLAssemblyCoordinator()
+
+            final class PayloadBox: @unchecked Sendable {
+                private let lock = NSLock()
+                private var package: HTMLExportPackage?
+                private var snapshot: LocalSchemeHandler.AuthorizedResourcesSnapshot?
+
+                init(package: HTMLExportPackage, snapshot: LocalSchemeHandler.AuthorizedResourcesSnapshot) {
+                    self.package = package
+                    self.snapshot = snapshot
+                }
+
+                func take() -> (HTMLExportPackage, LocalSchemeHandler.AuthorizedResourcesSnapshot)? {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    guard let p = package, let s = snapshot else { return nil }
+                    package = nil
+                    snapshot = nil
+                    return (p, s)
+                }
+
+                func release() {
+                    lock.lock()
+                    package = nil
+                    snapshot = nil
+                    lock.unlock()
+                }
+
+                var hasPayloadForTesting: Bool {
+                    lock.lock()
+                    defer { lock.unlock() }
+                    return package != nil || snapshot != nil
+                }
+            }
+
+            private struct PendingWork {
+                let windowKey: ObjectIdentifier
+                let token: ExportAttemptCancellationToken
+                let box: PayloadBox
+                let run: () -> Void
+                let onCancel: () -> Void
+            }
+
+            private let lock = NSLock()
+            private let workerQueue = DispatchQueue(
+                label: "com.xykong.Markdown.HTMLExportAssembly",
+                qos: .userInitiated,
+                attributes: .concurrent
+            )
+            private let maxActiveWorkers = 2
+            private var maxGlobalPending = 2
+            private var activeTokens: [UUID: ExportAttemptCancellationToken] = [:]
+            private var pendingOrder: [ObjectIdentifier] = []
+            private var pendingByWindow: [ObjectIdentifier: PendingWork] = [:]
+
+            var activeWorkerCountForTesting: Int {
+                lock.lock(); defer { lock.unlock() }
+                return activeTokens.count
+            }
+
+            var pendingRequestCountForTesting: Int {
+                lock.lock(); defer { lock.unlock() }
+                return pendingByWindow.count
+            }
+
+            func resetLimitsForTesting(maxGlobalPending: Int = 2) {
+                lock.lock()
+                self.maxGlobalPending = max(0, maxGlobalPending)
+                lock.unlock()
+            }
+
+            /// Checks admission BEFORE capturing another HTML package from WebKit.
+            func canAdmitCapture(for windowKey: ObjectIdentifier) -> Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                if activeTokens.count < maxActiveWorkers {
+                    return true
+                }
+                let stalledCount = activeTokens.values.filter { $0.isCancelled }.count
+                if stalledCount >= maxActiveWorkers {
+                    return false
+                }
+                if pendingByWindow[windowKey] != nil {
+                    return true
+                }
+                return pendingByWindow.count < maxGlobalPending
+            }
+
+            func enqueueOrRun(
+                windowKey: ObjectIdentifier,
+                token: ExportAttemptCancellationToken,
+                box: PayloadBox,
+                work: @escaping () -> Void,
+                onCancelledOrBusy: @escaping (_ busy: Bool) -> Void
+            ) {
+                token.onCancel { [weak self, box] in
+                    box.release()
+                    self?.dropCancelledPending(windowKey: windowKey, token: token)
+                }
+                lock.lock()
+                if token.isCancelled {
+                    lock.unlock()
+                    box.release()
+                    onCancelledOrBusy(false)
+                    return
+                }
+                if activeTokens.count < maxActiveWorkers {
+                    let workerID = UUID()
+                    activeTokens[workerID] = token
+                    lock.unlock()
+                    dispatchOnWorker(workerID: workerID, work: work)
+                    return
+                }
+                let stalledCount = activeTokens.values.filter { $0.isCancelled }.count
+                if stalledCount >= maxActiveWorkers {
+                    lock.unlock()
+                    box.release()
+                    onCancelledOrBusy(true)
+                    return
+                }
+                let replaced = pendingByWindow[windowKey]
+                if replaced == nil && pendingByWindow.count >= maxGlobalPending {
+                    lock.unlock()
+                    box.release()
+                    onCancelledOrBusy(true)
+                    return
+                }
+                pendingByWindow[windowKey] = PendingWork(
+                    windowKey: windowKey,
+                    token: token,
+                    box: box,
+                    run: work,
+                    onCancel: { onCancelledOrBusy(false) }
+                )
+                pendingOrder.removeAll { $0 == windowKey }
+                pendingOrder.append(windowKey)
+                lock.unlock()
+                if let replaced {
+                    replaced.box.release()
+                    replaced.token.cancel()
+                    replaced.onCancel()
+                }
+            }
+
+            private func dropCancelledPending(windowKey: ObjectIdentifier, token: ExportAttemptCancellationToken) {
+                lock.lock()
+                guard let current = pendingByWindow[windowKey], current.token === token else {
+                    lock.unlock()
+                    return
+                }
+                pendingByWindow.removeValue(forKey: windowKey)
+                pendingOrder.removeAll { $0 == windowKey }
+                lock.unlock()
+                current.box.release()
+                current.onCancel()
+            }
+
+            private func dispatchOnWorker(workerID: UUID, work: @escaping () -> Void) {
+                workerQueue.async { [weak self] in
+                    work()
+                    self?.workerFinished(workerID: workerID)
+                }
+            }
+
+            private func workerFinished(workerID: UUID) {
+                var nextToRun: (UUID, () -> Void)? = nil
+                var skippedCancelled: [PendingWork] = []
+                lock.lock()
+                activeTokens.removeValue(forKey: workerID)
+                while activeTokens.count < maxActiveWorkers, !pendingOrder.isEmpty {
+                    let key = pendingOrder.removeFirst()
+                    guard let entry = pendingByWindow.removeValue(forKey: key) else { continue }
+                    if entry.token.isCancelled {
+                        skippedCancelled.append(entry)
+                        continue
+                    }
+                    let nextID = UUID()
+                    activeTokens[nextID] = entry.token
+                    nextToRun = (nextID, entry.run)
+                    break
+                }
+                lock.unlock()
+                for dropped in skippedCancelled {
+                    dropped.box.release()
+                    dropped.onCancel()
+                }
+                if let (nextID, run) = nextToRun {
+                    dispatchOnWorker(workerID: nextID, work: run)
+                }
+            }
+        }
 
         var htmlPackageScriptRunnerForTesting: ((@escaping (Result<Any, Error>) -> Void) -> Void)?
         var htmlResourceReaderForTesting: ((AuthorizedLocalResource, Int, (() -> Bool)?) throws -> Data)?
@@ -909,6 +1121,7 @@ struct MarkdownWebView: NSViewRepresentable {
             flushPendingRender()
         }
         private let pollingInterval: TimeInterval = 2.0
+        internal var pollingIntervalForTesting: TimeInterval?
         private var hasAppliedInitialZoomReset: Bool = false
         private let renderVersion = RenderVersionCounter()
         private var navigationRenderVersion = 0
@@ -1078,9 +1291,11 @@ struct MarkdownWebView: NSViewRepresentable {
             // Also invalidate active position/search attempts whenever an accepted open cleared the
             // corresponding store intent so superseded jumps and Find waits cannot report failure (H27-16).
             if let pendingPos = DocumentPositionStore.shared.peek(for: fileURL, canonicalPath: canonicalPath, allowBlockingResolve: false) {
+                pendingRetryPositionAfterReload = nil
                 trackPendingPosition(id: pendingPos.id, url: fileURL, canonicalPath: canonicalPath)
             } else {
                 latestPositionNavigationSequence &+= 1
+                pendingRetryPositionAfterReload = nil
                 clearTrackedPendingPosition(discardPendingRequest: false)
             }
             if let pendingSearch = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: canonicalPath, allowBlockingResolve: false) {
@@ -1147,6 +1362,7 @@ struct MarkdownWebView: NSViewRepresentable {
             pendingID: UUID?
         ) {
             latestPositionNavigationSequence &+= 1
+            pendingRetryPositionAfterReload = nil
             let seq = latestPositionNavigationSequence
             let capturedScope = errorRegistry.scope
             let runNav: (DocumentPosition, @escaping (Result<Any, Error>) -> Void) -> Void = positionNavigatorForTesting ?? { pos, cb in
@@ -1229,6 +1445,10 @@ struct MarkdownWebView: NSViewRepresentable {
                                 n.removeFromSuperview()
                             }
                             if !self.isDOMMountedForCurrentURL {
+                                // H33-09: Keep a one-shot retry target bound to this file and
+                                // navigation sequence across renderer reconstruction so the reload
+                                // completes the requested jump instead of dropping it.
+                                self.pendingRetryPositionAfterReload = (fileURL: fileURL, sequence: seq, position: position)
                                 self.retryPreview()
                                 return
                             }
@@ -1241,6 +1461,11 @@ struct MarkdownWebView: NSViewRepresentable {
                             )
                         },
                         dismissesOnRecovery: false,
+                        onDismiss: { [weak self] in
+                            if self?.pendingRetryPositionAfterReload?.sequence == seq {
+                                self?.pendingRetryPositionAfterReload = nil
+                            }
+                        },
                         attemptSequence: seq,
                         noticeGroupKey: positionNoticeGroupKey
                     )
@@ -1277,7 +1502,7 @@ struct MarkdownWebView: NSViewRepresentable {
                                     self.retryPreview()
                                     return
                                 }
-                                self.showSearchExplicitly(in: webView)
+                                self.showSearchExplicitly(in: webView, retiringMissingTargetGroupKey: positionNoticeGroupKey)
                             },
                             dismissesOnRecovery: false,
                             attemptSequence: seq,
@@ -1310,12 +1535,20 @@ struct MarkdownWebView: NSViewRepresentable {
             }
             var matchedAny = false
             if let peeked = DocumentPositionStore.shared.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false) {
+                pendingRetryPositionAfterReload = nil
                 matchedAny = true
                 trackPendingPosition(id: peeked.id, url: fileURL, canonicalPath: resolvedCanonical)
                 navigateToExplicitPosition(peeked.position, in: webView, for: fileURL, canonicalPath: resolvedCanonical, pendingID: peeked.id)
             } else if let anchor = PendingAnchorStore.shared.consume(for: fileURL.path) {
+                pendingRetryPositionAfterReload = nil
                 matchedAny = true
                 navigateToExplicitPosition(.anchor(anchor), in: webView, for: fileURL, canonicalPath: resolvedCanonical, pendingID: nil)
+            } else if let retryTarget = pendingRetryPositionAfterReload {
+                pendingRetryPositionAfterReload = nil
+                if retryTarget.fileURL == fileURL && retryTarget.sequence == latestPositionNavigationSequence {
+                    matchedAny = true
+                    navigateToExplicitPosition(retryTarget.position, in: webView, for: fileURL, canonicalPath: resolvedCanonical, pendingID: nil)
+                }
             }
             if let pendingSearch = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false) {
                 matchedAny = true
@@ -1387,9 +1620,23 @@ struct MarkdownWebView: NSViewRepresentable {
         /// overlay (Help or Diagram Focus) is open; delegates overlay availability to the renderer's
         /// own `window.waitForSearchAvailable` predicate (avoiding DOM selector drift spin loops) and
         /// discards only the matching request ID on timeout, error, file replacement, or teardown (H8-01, H8-02).
+        private static let findNoticeGroupKey = "document-find"
+
+        private func retireFindNotices(in webView: WKWebView, alsoRetiringGroupKey extraGroupKey: String? = nil) {
+            for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
+                where !n.isFallbackOverlay && n.failureKind == .search {
+                let isFindNotice = (n.noticeGroupKey == nil || n.noticeGroupKey == Self.findNoticeGroupKey)
+                let matchesExtra = (extraGroupKey != nil && n.noticeGroupKey == extraGroupKey)
+                if isFindNotice || matchesExtra {
+                    n.removeFromSuperview()
+                }
+            }
+        }
+
         internal func showSearchExplicitly(
             in webView: WKWebView,
             allowOverlayWait: Bool = true,
+            retiringMissingTargetGroupKey: String? = nil,
             evaluator: ((String, @escaping (Any?, Error?) -> Void) -> Void)? = nil,
             waitEvaluator: ((String, @escaping (Result<Any, Error>) -> Void) -> Void)? = nil
         ) {
@@ -1405,15 +1652,19 @@ struct MarkdownWebView: NSViewRepresentable {
                 webView.evaluateJavaScript(js, completionHandler: cb)
             }
             func removeSearchNoticesIfCurrent() {
-                for n in webView.subviews.compactMap({ $0 as? IncidentNotice }) where !n.isFallbackOverlay && n.failureKind == .search {
-                    n.removeFromSuperview()
-                }
+                self.retireFindNotices(in: webView, alsoRetiringGroupKey: retiringMissingTargetGroupKey)
             }
             func presentSearchRetryFailure(error: Error?) {
                 self.showFailure(.search, error: error, recoveryTitle: "Find...", recovery: { [weak self, weak webView] in
                     guard let self, let webView else { return }
-                    self.showSearchExplicitly(in: webView, allowOverlayWait: true, evaluator: evaluator, waitEvaluator: waitEvaluator)
-                }, dismissesOnRecovery: false)
+                    self.showSearchExplicitly(
+                        in: webView,
+                        allowOverlayWait: true,
+                        retiringMissingTargetGroupKey: retiringMissingTargetGroupKey,
+                        evaluator: evaluator,
+                        waitEvaluator: waitEvaluator
+                    )
+                }, dismissesOnRecovery: false, noticeGroupKey: Self.findNoticeGroupKey)
             }
             webView.window?.makeFirstResponder(webView)
             var evalSettled = false
@@ -1437,9 +1688,15 @@ struct MarkdownWebView: NSViewRepresentable {
                     return
                 }
                 // Renderer returned `false` (e.g. Help or Diagram Focus modal open): keep the
-                // search notice intact, wait boundedly for overlay dismissal, and retry once (H16-13, H22-17).
+                // Find notice intact (ignoring unrelated position-jump notices), wait boundedly
+                // for overlay dismissal, and retry once (H16-13, H22-17, H33-10).
                 guard allowOverlayWait else {
-                    if !webView.subviews.compactMap({ $0 as? IncidentNotice }).contains(where: { !$0.isFallbackOverlay && $0.failureKind == .search }) {
+                    let hasExistingFindNotice = webView.subviews.compactMap { $0 as? IncidentNotice }.contains {
+                        !$0.isFallbackOverlay
+                            && $0.failureKind == .search
+                            && ($0.noticeGroupKey == Self.findNoticeGroupKey || $0.noticeGroupKey == nil)
+                    }
+                    if !hasExistingFindNotice {
                         presentSearchRetryFailure(error: nil)
                     }
                     return
@@ -1547,7 +1804,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     self.showFailure(.search, error: error, recoveryTitle: "Find...", recovery: { [weak self, weak webView] in
                         guard let self, let webView else { return }
                         self.showSearchExplicitly(in: webView)
-                    })
+                    }, noticeGroupKey: Self.findNoticeGroupKey)
                     return
                 }
                 if (value as? Bool) == true {
@@ -1558,6 +1815,9 @@ struct MarkdownWebView: NSViewRepresentable {
                     if self.trackedPendingSearchID == requestID {
                         self.clearTrackedPendingSearch(discardPendingRequest: false)
                     }
+                    // H33-10: Retire prior Find failure notices on successful URL-driven Find
+                    // entry while preserving unrelated position-jump notices.
+                    self.retireFindNotices(in: webView)
                     return
                 }
                 // Recheck live request ID BEFORE installing any wait (H9-05, H11-10, H17-23).
@@ -1585,7 +1845,7 @@ struct MarkdownWebView: NSViewRepresentable {
                     self.showFailure(.search, error: nil, recoveryTitle: "Find...", recovery: { [weak self, weak webView] in
                         guard let self, let webView else { return }
                         self.showSearchExplicitly(in: webView)
-                    })
+                    }, noticeGroupKey: Self.findNoticeGroupKey)
                     return
                 }
                 if self.activeOverlayWaitSearchID == requestID {
@@ -1665,7 +1925,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         self.showFailure(.search, error: error, recoveryTitle: "Find...", recovery: { [weak self, weak webView] in
                             guard let self, let webView else { return }
                             self.showSearchExplicitly(in: webView)
-                        })
+                        }, noticeGroupKey: Self.findNoticeGroupKey)
                         return
                     case .success(let closed) where (closed as? Bool) == true:
                         break
@@ -1679,7 +1939,7 @@ struct MarkdownWebView: NSViewRepresentable {
                         self.showFailure(.search, error: nil, recoveryTitle: "Find...", recovery: { [weak self, weak webView] in
                             guard let self, let webView else { return }
                             self.showSearchExplicitly(in: webView)
-                        })
+                        }, noticeGroupKey: Self.findNoticeGroupKey)
                         return
                     }
                     guard let live = DocumentPositionStore.searchRequests.peek(for: fileURL, canonicalPath: resolvedCanonical, allowBlockingResolve: false), live.id == requestID else { return }
@@ -1984,6 +2244,21 @@ struct MarkdownWebView: NSViewRepresentable {
                     guidance: "Theme update failed before export. Reload the preview, then export again.",
                     recoveryTitle: "Reload Preview",
                     recovery: { [weak self] in self?.retryPreview() },
+                    attemptSequence: exportAttemptSeq
+                )
+                return
+            }
+            // H33-12: Check bounded HTML assembly worker admission BEFORE capturing another
+            // rendered HTML package from WebKit so timed-out/blocked disk reads cannot grow memory
+            // across retries or windows.
+            if htmlExportProviderForTesting == nil,
+               !BoundedHTMLAssemblyCoordinator.shared.canAdmitCapture(for: ObjectIdentifier(self)) {
+                showFailure(
+                    .exportHTML,
+                    guidance: "Another HTML export is still waiting on local image files. Wait for it to finish, then try again.",
+                    error: NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY)),
+                    recoveryTitle: "Try Again",
+                    recovery: { [weak self] in self?.performExportHTML(requireKeyWindow: false) },
                     attemptSequence: exportAttemptSeq
                 )
                 return
@@ -4307,48 +4582,67 @@ struct MarkdownWebView: NSViewRepresentable {
                         completion(.failure(.documentChanged))
                         return
                     }
-                    // Run HTML export resource assembly on a bounded OperationQueue and honor
-                    // per-attempt timeout/replacement cancellation before and during file reads (H19-15).
-                    Self.htmlAssemblyQueue.addOperation { [weak self, weak webView] in
-                        if attemptToken?.isCancelled == true {
-                            DispatchQueue.main.async { completion(.failure(.documentChanged)) }
-                            return
-                        }
-                        let assembled = HTMLExportAssembler.assemble(
-                            package: package,
-                            snapshot: frozenSnapshot,
-                            shouldCancel: {
-                                if attemptToken?.isCancelled == true { return true }
-                                if !invalidationCounter.isCurrent(capturedExportInvalidation) { return true }
-                                return handler?.currentAuthorizedResourcesSnapshot().generation != frozenSnapshot.generation
-                            },
-                            readResource: customResourceReader
-                        )
-                        // Recheck view, URL, scope, native generation, and read generation on MainActor after assembly (H11).
-                        DispatchQueue.main.async {
-                            guard attemptToken?.isCancelled != true else {
-                                completion(.failure(.documentChanged))
+                    // H19-15 & H33-12: Route assembly through the bounded per-window-replaceable
+                    // coordinator, holding the package in a cancellable PayloadBox that drops its
+                    // HTML and resource snapshot immediately upon timeout, supersession, or busy reject.
+                    let effectiveToken = attemptToken ?? ExportAttemptCancellationToken()
+                    let payloadBox = BoundedHTMLAssemblyCoordinator.PayloadBox(package: package, snapshot: frozenSnapshot)
+                    let windowKey = ObjectIdentifier(self)
+                    BoundedHTMLAssemblyCoordinator.shared.enqueueOrRun(
+                        windowKey: windowKey,
+                        token: effectiveToken,
+                        box: payloadBox,
+                        work: { [weak self, weak webView] in
+                            guard !effectiveToken.isCancelled,
+                                  let (livePackage, liveSnapshot) = payloadBox.take() else {
+                                DispatchQueue.main.async { completion(.failure(.documentChanged)) }
                                 return
                             }
-                            guard let self, let webView,
-                                  self.currentWebView === webView,
-                                  self.currentFileURL == capturedURL,
-                                  self.errorRegistry.scope == capturedScope,
-                                  self.requestedNativeGeneration == capturedGen,
-                                  self.lastCommittedNativeGeneration == capturedGen,
-                                  self.themeUpdateSequence == capturedThemeSeq,
-                                  !self.hasPendingThemeUpdate,
-                                  !self.isFileReadInFlight,
-                                  !self.pendingReloadWhileReading,
-                                  self.deferredRenderAfterPDFExport == nil,
-                                  self.requestedReadGeneration == capturedReadGen,
-                                  invalidationCounter.isCurrent(capturedExportInvalidation) else {
-                                completion(.failure(.documentChanged))
-                                return
+                            let assembled = HTMLExportAssembler.assemble(
+                                package: livePackage,
+                                snapshot: liveSnapshot,
+                                shouldCancel: {
+                                    if effectiveToken.isCancelled { return true }
+                                    if !invalidationCounter.isCurrent(capturedExportInvalidation) { return true }
+                                    return handler?.currentAuthorizedResourcesSnapshot().generation != liveSnapshot.generation
+                                },
+                                readResource: customResourceReader
+                            )
+                            // Recheck view, URL, scope, native generation, and read generation on MainActor after assembly (H11).
+                            DispatchQueue.main.async {
+                                guard !effectiveToken.isCancelled else {
+                                    completion(.failure(.documentChanged))
+                                    return
+                                }
+                                guard let self, let webView,
+                                      self.currentWebView === webView,
+                                      self.currentFileURL == capturedURL,
+                                      self.errorRegistry.scope == capturedScope,
+                                      self.requestedNativeGeneration == capturedGen,
+                                      self.lastCommittedNativeGeneration == capturedGen,
+                                      self.themeUpdateSequence == capturedThemeSeq,
+                                      !self.hasPendingThemeUpdate,
+                                      !self.isFileReadInFlight,
+                                      !self.pendingReloadWhileReading,
+                                      self.deferredRenderAfterPDFExport == nil,
+                                      self.requestedReadGeneration == capturedReadGen,
+                                      invalidationCounter.isCurrent(capturedExportInvalidation) else {
+                                    completion(.failure(.documentChanged))
+                                    return
+                                }
+                                completion(assembled)
                             }
-                            completion(assembled)
+                        },
+                        onCancelledOrBusy: { busy in
+                            DispatchQueue.main.async {
+                                if busy {
+                                    completion(.failure(.other(NSError(domain: NSPOSIXErrorDomain, code: Int(EBUSY)))))
+                                } else {
+                                    completion(.failure(.documentChanged))
+                                }
+                            }
                         }
-                    }
+                    )
                 }
             }
             if let runner = htmlPackageScriptRunnerForTesting {
@@ -5051,13 +5345,17 @@ struct MarkdownWebView: NSViewRepresentable {
             }
         }
 
+        internal func startFileMonitoringForTesting() {
+            startFileMonitoring()
+        }
+
         private func startFileMonitoring() {
             stopFileMonitoring()
             guard let url = currentFileURL else { return }
 
             hostFileMonitor.start(
                 url: url,
-                pollingInterval: pollingInterval,
+                pollingInterval: pollingIntervalForTesting ?? pollingInterval,
                 isStillActive: { [weak self] in
                     guard let self else { return false }
                     return self.currentFileURL == url && self.currentWebView != nil
@@ -5106,6 +5404,14 @@ struct MarkdownWebView: NSViewRepresentable {
                            log: self.logger, type: .debug, url.lastPathComponent)
                     self.startFileMonitoring()
                     self.reloadFromDisk(url: url, isUnverifiedWrite: true)
+                },
+                onPollUnavailable: { [weak self] in
+                    guard let self, self.currentFileURL == url, self.currentWebView != nil else { return }
+                    // H33-11: Reconcile unavailable/timed-out file-monitor polls through the
+                    // deduplicated generation-checked reload path so lost directory permissions or
+                    // stalled storage surface an actionable reload recovery notice instead of
+                    // silently keeping a stale preview.
+                    self.reloadFromDisk(url: url, isReconciliation: true)
                 }
             )
         }
@@ -5325,6 +5631,12 @@ struct MarkdownWebView: NSViewRepresentable {
                         let matchesPending = self.pendingRenderRequest.map { $0.content.utf8.elementsEqual(newContent.utf8) } ?? false
                         let alreadyDisplayedWithSameTruncation = (matchesLastRendered && self.pendingRenderRequest == nil && displayedOrInFlightTruncated == truncated)
                         if isReconciliation && !recoveredFromAccessFailure && (alreadyDisplayedWithSameTruncation || matchesPending) {
+                            if let webView = self.currentWebView {
+                                for n in webView.subviews.compactMap({ $0 as? IncidentNotice })
+                                    where !n.isFallbackOverlay && n.failureKind == .reload {
+                                    n.removeFromSuperview()
+                                }
+                            }
                             settleCompletionOnce(true)
                             self.resumeDeferredPDFExportIfReady()
                             return

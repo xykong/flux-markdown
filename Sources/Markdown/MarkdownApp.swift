@@ -127,8 +127,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         ErrorFeedback.restorePendingUploads()
         if !FeedbackPanelStyle.isRunningUnderXCTest {
             Task { @MainActor in
-                GeneralFeedbackDraftStore.shared.reconcilePersistedFailedSavesOnLaunch()
-                FeedbackMaterialWindow.reconcileInterruptedDiscardTransactionsAsync()
+                GeneralFeedbackDraftStore.shared.reconcileStartupRecoveryOnLaunch()
             }
             QuickLookRepairController.shared.runStartupReconciliation()
         }
@@ -261,6 +260,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             case .success(let resolved):
                 let resolvedURL = resolved.url
+                // H33-08: Verify BOTH the requested-path sequence AND the canonical-path sequence
+                // on successful resolution so a delayed open for a retargeted symlink (`current.md`
+                // A -> B) never overtakes a newer open for the same symlink while unrelated paths
+                // remain completely independent.
+                guard Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath) else {
+                    onSuperseded?()
+                    return
+                }
                 // Sequence every request ONCE per canonical document across position, search, and
                 // window-placement stores, clearing omitted older intents whenever a newer arrival
                 // supersedes them so delayed aliases never apply stale Find or frame state (H10-05, H22-06, H26-10, H27-12).
@@ -268,6 +275,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let accepted = Self.acceptDocumentOpenIntents(
                     for: resolvedURL,
                     canonicalPath: canonicalPath,
+                    requestedPath: requestedPath,
                     arrivalSequence: arrivalSeq,
                     position: request.position,
                     wantsSearch: request.wantsSearch,
@@ -288,10 +296,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             if let id { positionStore.discard(for: resolvedURL, id: id, canonicalPath: canonicalPath) }
                             if let searchID { searchStore.discard(for: resolvedURL, id: searchID, canonicalPath: canonicalPath) }
                             if let placementID { placementStore.discard(for: resolvedURL, id: placementID, canonicalPath: canonicalPath) }
-                            // H28-13: Check canonical arrival sequence BEFORE starting failure capture
-                            // AND immediately before presenting so a superseded open never displays a
-                            // stale error over a newer open that succeeded!
-                            guard Self.isDocumentOpenArrivalCurrent(
+                            // H28-13 & H33-08: Check BOTH requested-path and canonical arrival
+                            // sequences BEFORE starting failure capture AND before presenting so a
+                            // superseded open never displays a stale error over a newer open!
+                            guard Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath),
+                                  Self.isDocumentOpenArrivalCurrent(
                                 arrivalSeq,
                                 forCanonicalPath: canonicalPath,
                                 positionStore: positionStore,
@@ -302,7 +311,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                                 return
                             }
                             DocumentOpenSupport.captureOpenFailureAsync(error, for: resolvedURL) { incident in
-                                guard Self.isDocumentOpenArrivalCurrent(
+                                guard Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath),
+                                      Self.isDocumentOpenArrivalCurrent(
                                     arrivalSeq,
                                     forCanonicalPath: canonicalPath,
                                     positionStore: positionStore,
@@ -323,13 +333,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                             }
                             return
                         }
-                        let stillCurrent = Self.isDocumentOpenArrivalCurrent(
-                            arrivalSeq,
-                            forCanonicalPath: canonicalPath,
-                            positionStore: positionStore,
-                            searchStore: searchStore,
-                            placementStore: placementStore
-                        )
+                        let stillCurrent = Self.isRequestedURLArrivalCurrent(arrivalSeq, for: requestedPath)
+                            && Self.isDocumentOpenArrivalCurrent(
+                                arrivalSeq,
+                                forCanonicalPath: canonicalPath,
+                                positionStore: positionStore,
+                                searchStore: searchStore,
+                                placementStore: placementStore
+                            )
                         guard stillCurrent else {
                             if let id { positionStore.discard(for: resolvedURL, id: id, canonicalPath: canonicalPath) }
                             if let searchID { searchStore.discard(for: resolvedURL, id: searchID, canonicalPath: canonicalPath) }
@@ -359,10 +370,11 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Atomically sequences a document open arrival across position, search, and window-placement
     /// stores under `openRequestSequenceLock`, advancing all three and clearing omitted older
-    /// intents whenever `arrivalSequence` is still current for `canonicalPath` (H26-10, H27-12).
+    /// intents whenever `arrivalSequence` is still current for BOTH `requestedPath` and `canonicalPath` (H26-10, H27-12, H33-08).
     static func acceptDocumentOpenIntents(
         for resolvedURL: URL,
         canonicalPath: String,
+        requestedPath: String? = nil,
         arrivalSequence: UInt64,
         position: DocumentPosition?,
         wantsSearch: Bool,
@@ -372,6 +384,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         placementStore: DocumentWindowPlacementStore = .shared
     ) -> AcceptedDocumentOpenIntents? {
         openRequestSequenceLock.withLock {
+            if let requestedPath, arrivalSequence < (latestArrivalSequenceByRequestedPath[requestedPath] ?? 0) {
+                return nil
+            }
             guard positionStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath),
                   searchStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath),
                   placementStore.isArrivalCurrent(arrivalSequence, forCanonicalPath: canonicalPath) else {

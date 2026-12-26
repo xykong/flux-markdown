@@ -316,6 +316,7 @@ final class CLIExporter: NSObject {
         var effectiveReason = reason
         var effectiveRenderingBlocker = renderingBlocker
         var shouldRunCancelCleanup = (exitCode != 0)
+        var formatCompletedSuccessOutPath: String? = nil
         // Arbitrate EVERY competing failure (timeout, signals, AND late WebKit/navigation errors) through
         // the shared PDFPublicationArbiter so a live `.committing` file rename is never interrupted,
         // while an ALREADY `.completed(Bool)` outcome settles cleanly off-main even if main is blocked (H14, H9-19, H12-06).
@@ -347,10 +348,12 @@ final class CLIExporter: NSObject {
                 shouldRunCancelCleanup = false
                 let outPath = outputURL.path
                 if succeeded {
-                    let lang = loadedRenderingPreferences?.uiLanguage ?? "unknown"
-                    let fmt = CLIErrorGuidance.localized("✅ PDF exported to: %@", languagePreference: lang)
+                    // H33-13: Never perform bundle localization while holding `stateLock` or on a
+                    // deadline/signal path; copy the outcome under lock and format from precomputed
+                    // memory strings after releasing `stateLock`.
+                    formatCompletedSuccessOutPath = outPath
                     effectiveExitCode = 0
-                    effectiveMessage = String(format: fmt, outPath) + "\n"
+                    effectiveMessage = nil
                     effectiveCauseKey = nil
                     effectiveCauseArgs = []
                     effectiveToStdout = true
@@ -388,6 +391,11 @@ final class CLIExporter: NSObject {
         let graceSeconds = timeoutCleanupGraceSecondsForTesting ?? min(0.5, max(0.05, timeoutSeconds / 4.0))
         let outputGrace = terminalOutputGraceSecondsForTesting ?? min(2.0, max(0.25, timeoutSeconds / 4.0))
         stateLock.unlock()
+
+        if let outPath = formatCompletedSuccessOutPath {
+            let fmt = cachedTimeoutStrings?.pdfExportedSuccessFormat ?? CLIErrorGuidance.pdfExportedSuccessFallbackFormat
+            effectiveMessage = String(format: fmt, outPath) + "\n"
+        }
 
         timer?.cancel()
         commitTimer?.cancel()
@@ -656,13 +664,14 @@ final class CLIExporter: NSObject {
         }
         // Check if the commit actually finished right before our watchdog fired!
         if let settledOutcome = activePrintArbiter?.completedOutcome {
-            let lang = loadedRenderingPreferences?.uiLanguage ?? "unknown"
+            let cachedSuccessFormat = precomputedTimeoutStrings?.pdfExportedSuccessFormat
+                ?? CLIErrorGuidance.pdfExportedSuccessFallbackFormat
+            let outPath = outputURL.path
             stateLock.unlock()
             if settledOutcome {
-                let fmt = CLIErrorGuidance.localized("✅ PDF exported to: %@", languagePreference: lang)
                 finishOnce(
                     exitCode: 0,
-                    message: String(format: fmt, outputURL.path) + "\n",
+                    message: String(format: cachedSuccessFormat, outPath) + "\n",
                     toStdout: true,
                     fromPrintCompletion: true
                 )
@@ -670,7 +679,7 @@ final class CLIExporter: NSObject {
                 finishOnce(
                     exitCode: 1,
                     localizedCauseKey: "PDF file could not be created at %@.",
-                    localizedCauseArgs: [outputURL.path],
+                    localizedCauseArgs: [outPath],
                     reportKind: .exportPDF,
                     stage: .printPDF,
                     fromPrintCompletion: true
@@ -1304,12 +1313,12 @@ final class CLIExporter: NSObject {
             guard let self else { return }
             if success {
                 self.stateLock.lock()
-                let lang = self.loadedRenderingPreferences?.uiLanguage ?? "unknown"
+                let cachedFmt = self.precomputedTimeoutStrings?.pdfExportedSuccessFormat
+                    ?? CLIErrorGuidance.pdfExportedSuccessFallbackFormat
                 self.stateLock.unlock()
-                let fmt = CLIErrorGuidance.localized("✅ PDF exported to: %@", languagePreference: lang)
                 self.finishOnce(
                     exitCode: 0,
-                    message: String(format: fmt, capturedOutputURL.path) + "\n",
+                    message: String(format: cachedFmt, capturedOutputURL.path) + "\n",
                     toStdout: true,
                     fromPrintCompletion: true
                 )
@@ -1459,11 +1468,13 @@ enum CLIErrorGuidance {
         let nextLabel: String
         let reportLabel: String
         let summaryLabel: String
+        let pdfExportedSuccessFormat: String
     }
 
     static let pdfExportTimedOutCauseKey = "PDF export timed out."
     static let commitTimeoutCauseKey = "PDF destination publication timed out; the output file state could not be confirmed."
     static let commitPublicationTimeoutGuidanceKey = "The export timed out while writing the final PDF. Check whether the destination file was created or updated before retrying, or choose a different output path."
+    static let pdfExportedSuccessFallbackFormat = "✅ PDF exported to: %@"
 
     static func precomputeTimeoutStrings(languagePreference: String?) -> PrecomputedStrings {
         PrecomputedStrings(
@@ -1473,7 +1484,8 @@ enum CLIErrorGuidance {
             commitTimeoutHeadline: formatLocalizedErrorLine(causeKey: commitTimeoutCauseKey, languagePreference: languagePreference, fastInMemory: false),
             nextLabel: localized("Next step:", languagePreference: languagePreference, fastInMemory: false),
             reportLabel: localized("Report this problem (review before publishing):", languagePreference: languagePreference, fastInMemory: false),
-            summaryLabel: localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference, fastInMemory: false)
+            summaryLabel: localized("Safe diagnostic summary (no document content or paths):", languagePreference: languagePreference, fastInMemory: false),
+            pdfExportedSuccessFormat: localized(pdfExportedSuccessFallbackFormat, languagePreference: languagePreference, fastInMemory: false)
         )
     }
 
@@ -1509,8 +1521,9 @@ enum CLIErrorGuidance {
         }
         let unknownPrefix = "Unknown option: "
         if message.hasPrefix(unknownPrefix) {
-            let flag = String(message.dropFirst(unknownPrefix.count))
-            return formatLocalizedErrorLine(causeKey: "Unknown option: %@", args: [flag], languagePreference: languagePreference)
+            let rawFlag = String(message.dropFirst(unknownPrefix.count))
+            let safeFlag = CLIArgumentRouter.sanitizedUnknownOptionDisplayName(rawFlag)
+            return formatLocalizedErrorLine(causeKey: "Unknown option: %@", args: [safeFlag], languagePreference: languagePreference)
         }
         let unexpectedForPrefix = "Unexpected arguments for "
         if message.hasPrefix(unexpectedForPrefix) {

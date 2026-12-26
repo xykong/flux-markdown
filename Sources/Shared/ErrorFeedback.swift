@@ -12,6 +12,10 @@ final class IncidentDraft {
     /// from the `includeDiagnostics` opt-in/opt-out choice revision (H11-01).
     var diagnosticsContentRevision: UInt64 = 0
     var explicitDiagnosticsChoice = false
+    /// H33-02: Tracks whether the user explicitly edited `customDiagnostics` separately from
+    /// `includeDiagnostics` so saving the oldest draft still retains unique edited diagnostics
+    /// even when a saved version opted out of diagnostic inclusion.
+    var userEditedDiagnostics = false
     var requiresDiagnosticsReview = false
     var materialRevision: UInt64 = 0
     var explicitMaterialSelection = false

@@ -49,6 +49,28 @@ enum CLIArgumentRouter {
         "-NSConstraintBasedLayoutVisualizeMutuallyExclusiveConstraints",
     ]
 
+    /// Strips any inline `=...` operand from an unknown CLI long option and validates the remaining
+    /// option name so stderr never echoes private paths or inline JSON operands (H33-14).
+    static func sanitizedUnknownOptionDisplayName(_ rawOption: String) -> String {
+        let nameOnly: String
+        if let eqIdx = rawOption.firstIndex(of: "=") {
+            nameOnly = String(rawOption[..<eqIdx])
+        } else {
+            nameOnly = rawOption
+        }
+        guard nameOnly.hasPrefix("--"), nameOnly.count > 2, nameOnly.count <= 40 else {
+            return "--<invalid>"
+        }
+        let suffix = nameOnly.dropFirst(2)
+        let allowed = suffix.unicodeScalars.allSatisfy { scalar in
+            (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || scalar == "-" || scalar == "_"
+        }
+        return allowed ? nameOnly : "--<invalid>"
+    }
+
     static func parse(_ arguments: [String]) -> CLIArgumentMode {
         let rawArgs = Array(arguments.dropFirst())
         if rawArgs.isEmpty { return .gui }
@@ -89,7 +111,10 @@ enum CLIArgumentRouter {
 
         // If the first argument is NOT one of our CLI mode flags:
         // - explicit `--` allows GUI file arguments starting with `-`
-        // - any other leading `--...` long option is rejected instead of silently launching GUI
+        // - supported flags supplied with an inline `=...` operand return a fixed usage message
+        //   without echoing the operand path or JSON (H33-14)
+        // - any other leading `--...` long option echoes ONLY a bounded, validated option name
+        //   with any attached `=...` value stripped.
         guard knownModes.contains(first) else {
             if first == "--" {
                 return .gui
@@ -98,7 +123,26 @@ enum CLIArgumentRouter {
                 return .invalid(message: "Option \(first) requires a mode flag")
             }
             if first.hasPrefix("--") {
-                return .invalid(message: "Unknown option: \(first)")
+                if let eqIdx = first.firstIndex(of: "=") {
+                    let flagName = String(first[..<eqIdx])
+                    switch flagName {
+                    case "--export-pdf":
+                        return .invalid(message: "Usage: FluxMarkdown --export-pdf [--] <input.md> [output.pdf]", mode: "--export-pdf")
+                    case "--repair-quicklook":
+                        return .invalid(message: "Usage: FluxMarkdown --repair-quicklook [--editor-state <json>]", mode: "--repair-quicklook")
+                    case "--quicklook-self-test":
+                        return .invalid(message: "Usage: FluxMarkdown --quicklook-self-test [--probe-token <uuid>]", mode: "--quicklook-self-test")
+                    case "--default-md-state", "--quicklook-diagnostics", "--register-only":
+                        return .invalid(message: "Unexpected arguments for \(flagName)", mode: flagName)
+                    case "--editor-state", "--probe-token":
+                        return .invalid(message: "Option \(flagName) requires a mode flag")
+                    default:
+                        let safeFlag = Self.sanitizedUnknownOptionDisplayName(flagName)
+                        return .invalid(message: "Unknown option: \(safeFlag)")
+                    }
+                }
+                let safeFlag = Self.sanitizedUnknownOptionDisplayName(first)
+                return .invalid(message: "Unknown option: \(safeFlag)")
             }
             return .gui
         }
