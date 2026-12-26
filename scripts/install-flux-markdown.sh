@@ -625,18 +625,55 @@ snapshot_ql_election() {
     ql_election_snap="$work/ql-election-before.json"
     ql_prior_election="unknown"
     local pk_out_file="$work/ql-election-snap.out"
+    local pk_out=""
     local pk_rc=0
     run_bounded_cmd "$pk_out_file" "$pluginkit_bin" -m -A -D -v -i com.xykong.Markdown.QuickLook || pk_rc=$?
     if [ "$pk_rc" -eq 0 ] && [ -f "$pk_out_file" ]; then
-        local pk_out=""
         pk_out=$(cat "$pk_out_file" 2>/dev/null || true)
         ql_prior_election=$(parse_ql_election_output "$pk_out" "$target/Contents/PlugIns/MarkdownPreview.appex")
     fi
     rm -f "$pk_out_file" || true
-    printf '{"priorElection":"%s"}\n' "$ql_prior_election" > "$ql_election_snap"
+    # B33-03: Reject unsuccessful or inconclusive election snapshots (timeout=124, unresolved=125,
+    # non-zero exit, unknown, unmatched, or ambiguous) BEFORE copying the application or writing
+    # repair_in_progress=true, so recovery is never stranded on an unusable priorElection value!
     if [ "$pk_rc" -eq 125 ]; then
+        printf 'Failed to snapshot Quick Look extension election state (unresolved pluginkit process group, rc=125); aborting before modifying application.\n' >&2
         return 125
     fi
+    if [ "$pk_rc" -ne 0 ]; then
+        printf 'Failed to snapshot Quick Look extension election state before installation (pluginkit rc=%s); aborting without modifying application.\n' "$pk_rc" >&2
+        if [ "$pk_rc" -eq 124 ]; then
+            return 124
+        fi
+        return 1
+    fi
+    # On a fresh install where `$target` does not exist on disk yet, `pluginkit` may validly list
+    # another installed copy (e.g., `/Applications/FluxMarkdown.app`). If EVERY matching extension
+    # row in `pluginkit` output carried a valid absolute path pointing elsewhere, this destination
+    # is genuinely `absent` (never registered) — NOT inconclusive!
+    if [ "$ql_prior_election" = "unmatched" ] && [ ! -e "$target" ] && [ ! -L "$target" ]; then
+        if /usr/bin/perl -e '
+            my ($out) = @ARGV;
+            my $tid = "com.xykong.Markdown.QuickLook";
+            my @lines = grep { /^\s*(?:[+\-!?]\s*)?\Q$tid\E(?:$|\(|\s)/ } split(/\r?\n/, $out);
+            exit 1 unless @lines;
+            for my $line (@lines) {
+                exit 1 unless $line =~ /(?:^|\s)\/\S/;
+            }
+            exit 0;
+        ' -- "$pk_out"; then
+            ql_prior_election="absent"
+        fi
+    fi
+    case "$ql_prior_election" in
+        enabled|disabled|default|absent)
+            printf '{"priorElection":"%s"}\n' "$ql_prior_election" > "$ql_election_snap"
+            ;;
+        *)
+            printf 'Quick Look extension election snapshot is inconclusive (%s); aborting without modifying application.\n' "$ql_prior_election" >&2
+            return 1
+            ;;
+    esac
 }
 
 # B22-02, B23-03, B23-07: Shared durable per-user Quick Look coordination state under FD 8 lock

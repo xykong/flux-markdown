@@ -115,7 +115,8 @@ test('simulated runner loss right after Feishu acceptance restores remote pendin
     ...pendingTarget(runner3),
   });
   assert.equal(resolved.hasPending, false);
-  assert.equal(resolved.status, 'up-to-date');
+  assert.equal(resolved.status, 'pending-resolved');
+  assert.equal(resolved.persisted, true);
   saveRemote(runner3);
 
   // Run 4: normal scheduled run sees up-to-date cursor and sends nothing.
@@ -239,7 +240,8 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
     ...pendingTarget(v1DeliveredUnchanged),
     legacyCursor: `comment:${comment.id}:${comment.updated_at}:${commentContentDigest(comment)}`,
   });
-  assert.equal(resUnchanged.status, 'up-to-date');
+  assert.equal(resUnchanged.status, 'pending-resolved');
+  assert.equal(resUnchanged.persisted, true);
   assert.equal(resUnchanged.hasPending, false);
   assert.equal(v1DeliveredUnchanged.comments[String(comment.id)], comment.updated_at);
 
@@ -274,7 +276,8 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
     ...pendingTarget(v1DeliveredDeleted),
     legacyCursor: `deleted:${comment.id}`,
   });
-  assert.equal(resDeleted.status, 'up-to-date');
+  assert.equal(resDeleted.status, 'pending-resolved');
+  assert.equal(resDeleted.persisted, true);
   assert.equal(resDeleted.hasPending, false);
   assert.equal(v1DeliveredDeleted.pending, undefined);
 
@@ -292,7 +295,8 @@ test('v1 state migration preserves cursor for new comments, checkpoints clean v1
     ...pendingTarget(v1LegacyMeta),
     legacyCursor: `metadata:${targetMetaJson}`,
   });
-  assert.equal(resMeta.status, 'up-to-date');
+  assert.equal(resMeta.status, 'pending-resolved');
+  assert.equal(resMeta.persisted, true);
   assert.equal(resMeta.hasPending, false);
   assert.equal(v1LegacyMeta.metadata, targetMetaJson);
 
@@ -440,7 +444,8 @@ test('B5-19: legacy delivered cursor canonicalizes metadata JSON and rejects inv
     legacyCursor: prettyCursor,
   });
   assert.equal(resMeta.hasPending, false, 'Canonicalized metadata cursor must match current metadata without re-queueing');
-  assert.equal(resMeta.status, 'up-to-date');
+  assert.equal(resMeta.status, 'pending-resolved');
+  assert.equal(resMeta.persisted, true);
 
   // 2. Malformed metadata schema is rejected and leaves pending intact.
   const stateBadMeta = { version: 1, metadata: JSON.stringify(['Old', 'open', null, []]), comments: {}, pending: issue.html_url };
@@ -669,7 +674,8 @@ test('B12-39: malformed structured pending updatedAt is rejected without clearin
     nextState: { commentId: '1', updatedAt: '2026-11-12T08:00:00+08:00', contentSha256: commentContentDigest(comment) },
   };
   const res = prepareNextDelivery(tzState, issue, [comment], () => {}, { resolvePending: 'delivered', ...pendingTarget(tzState) });
-  assert.equal(res.status, 'up-to-date');
+  assert.equal(res.status, 'pending-resolved');
+  assert.equal(res.persisted, true);
   assert.equal(tzState.pending, undefined);
   assert.equal(tzState.comments['1'], '2026-11-12T00:00:00Z');
 });
@@ -769,8 +775,8 @@ test('B14-06: initialize_baseline=true combined with resolve_pending=retry on st
     labels: [{ name: 'hosting-request' }],
     html_url: 'https://github.com/xykong/flux-markdown/issues/5412',
   };
-  const c1 = { id: 1, user: { login: 'u1' }, body: 'first', updated_at: '2026-04-12T01:00:00Z', html_url: 'https://example.com/c1' };
-  const c2 = { id: 2, user: { login: 'u2' }, body: 'second', updated_at: '2026-04-12T02:00:00Z', html_url: 'https://example.com/c2' };
+  const c1 = { id: 1, user: { login: 'u1' }, body: 'first', updated_at: '2026-04-12T01:00:00Z', html_url: 'https://github.com/xykong/flux-markdown/issues/5412#issuecomment-1' };
+  const c2 = { id: 2, user: { login: 'u2' }, body: 'second', updated_at: '2026-04-12T02:00:00Z', html_url: 'https://github.com/xykong/flux-markdown/issues/5412#issuecomment-2' };
   const sent = [];
 
   // Stale generation 2 restored with comment 1 pending, while authoritative floor is 5 (both c1 and c2 already delivered).
@@ -1186,7 +1192,8 @@ test('B28-24: legacy URL-only and digestless structured delivered resolution nev
     ...pendingTarget(urlPendingMatch),
     legacyCursor: `comment:77:${commentA.updated_at}:${digestA}`,
   });
-  assert.equal(resMatch.status, 'up-to-date');
+  assert.equal(resMatch.status, 'pending-resolved');
+  assert.equal(resMatch.persisted, true);
   assert.equal(resMatch.hasPending, false);
   assert.equal(urlPendingMatch.commentDigests['77'], digestA);
   const resIdempotent = prepareNextDelivery(urlPendingMatch, issue, [commentA], () => {}, { allowBaselineInit: false });

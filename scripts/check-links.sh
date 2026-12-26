@@ -78,6 +78,7 @@ function collectTargets(text) {
   const env = {};
   const tokens = md.parse(text, env);
   const targets = [];
+  const resolvedHrefs = new Set();
 
   function walkInlineChildren(children, baseLine, outerSrc) {
     for (const child of children || []) {
@@ -92,12 +93,16 @@ function collectTargets(text) {
       if (child.type === 'link_open') {
         const href = child.attrGet('href');
         if (typeof href === 'string' && href.trim()) {
-          targets.push({ href: href.trim(), line: curLine });
+          const trimmed = href.trim();
+          targets.push({ href: trimmed, line: curLine });
+          resolvedHrefs.add(trimmed);
         }
       } else if (child.type === 'image') {
         const src = child.attrGet('src');
         if (typeof src === 'string' && src.trim()) {
-          targets.push({ href: src.trim(), line: curLine });
+          const trimmed = src.trim();
+          targets.push({ href: trimmed, line: curLine });
+          resolvedHrefs.add(trimmed);
         }
         // B32-29: Markdown renders image children only as plain `alt="..."` text, never as live
         // HTML anchors; stop descending into alt text while preserving line offsets for siblings!
@@ -119,12 +124,16 @@ function collectTargets(text) {
       if (tok.type === 'link_open') {
         const href = tok.attrGet('href');
         if (typeof href === 'string' && href.trim()) {
-          targets.push({ href: href.trim(), line: tokLine });
+          const trimmed = href.trim();
+          targets.push({ href: trimmed, line: tokLine });
+          resolvedHrefs.add(trimmed);
         }
       } else if (tok.type === 'image') {
         const src = tok.attrGet('src');
         if (typeof src === 'string' && src.trim()) {
-          targets.push({ href: src.trim(), line: tokLine });
+          const trimmed = src.trim();
+          targets.push({ href: trimmed, line: tokLine });
+          resolvedHrefs.add(trimmed);
         }
         continue;
       }
@@ -138,7 +147,12 @@ function collectTargets(text) {
   if (env.references && typeof env.references === 'object') {
     for (const ref of Object.values(env.references)) {
       if (ref && typeof ref.href === 'string' && ref.href.trim()) {
-        targets.push({ href: ref.href.trim(), line: null });
+        const refHref = ref.href.trim();
+        // B33-39: Only emit fallback locationless definition entry when no resolved use already
+        // validated that target at its use-site line (still validates unused definitions!).
+        if (!resolvedHrefs.has(refHref)) {
+          targets.push({ href: refHref, line: null });
+        }
       }
     }
   }

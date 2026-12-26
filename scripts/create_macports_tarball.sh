@@ -1096,6 +1096,10 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
 
             # Atomically exchange staged Portfile with working Portfile so any last-microsecond edit
             # lands safely in `ptmp` instead of being discarded!
+            staged_pf_st = os.lstat(ptmp)
+            staged_pf_dev_ino = (staged_pf_st.st_dev, staged_pf_st.st_ino)
+            staged_pf_mode = staged_pf_st.st_mode & 0o7777
+            rendered_pf_bytes = text.encode("utf-8")
             if not _rename_swap(ptmp, str(portfile)):
                 raise OSError(f"Atomic RENAME_SWAP failed for {portfile}")
             portfile_swapped = True
@@ -1243,6 +1247,54 @@ with os.fdopen(_export_lock_fd, "r+b", buffering=0) as lock_file:
             # B21-12: Verify published final tarball bytes on disk agree with Portfile checksums
             # before writing digest_out or retiring the export intent!
             _verify_tarball_matches_digests(final_tarball, "post-replace")
+
+            # B33-08: Verify the live macports/Portfile STILL matches the staged candidate's
+            # identity (dev, ino), mode, exact rendered bytes, AND clean Git index BEFORE committing
+            # the digest receipt or retiring the export intent! On conflict, preserve the live edit,
+            # displaced original, and export intent untouched.
+            if os.environ.get("FLUX_TEST_MACPORTS_MUTATE_PORTFILE_BEFORE_COMMIT") == "1":
+                portfile.write_text("# concurrent edit after tarball verification\n", encoding="utf-8")
+            live_pf_ok = False
+            live_pf_reason = ""
+            try:
+                if portfile.is_symlink() or not portfile.is_file():
+                    live_pf_reason = "macports/Portfile is missing or not a regular file"
+                else:
+                    live_pf_st = os.lstat(portfile)
+                    live_pf_bytes = portfile.read_bytes()
+                    idx_final = subprocess.run(
+                        ["git", "diff", "--cached", "--name-only", "--", "macports/Portfile"],
+                        capture_output=True, text=True, cwd=str(portfile.parent.parent),
+                    )
+                    if (live_pf_st.st_dev, live_pf_st.st_ino) != staged_pf_dev_ino:
+                        live_pf_reason = (
+                            f"macports/Portfile identity changed "
+                            f"({(live_pf_st.st_dev, live_pf_st.st_ino)} != {staged_pf_dev_ino})"
+                        )
+                    elif (live_pf_st.st_mode & 0o7777) != staged_pf_mode:
+                        live_pf_reason = (
+                            f"macports/Portfile mode changed "
+                            f"({oct(live_pf_st.st_mode & 0o7777)} != {oct(staged_pf_mode)})"
+                        )
+                    elif live_pf_bytes != rendered_pf_bytes:
+                        live_pf_reason = "macports/Portfile bytes diverged from staged candidate"
+                    elif idx_final.returncode != 0 or idx_final.stdout.strip():
+                        live_pf_reason = "macports/Portfile has staged index changes"
+                    else:
+                        live_pf_ok = True
+            except OSError as pf_chk_err:
+                live_pf_reason = f"could not inspect live macports/Portfile ({pf_chk_err})"
+            if not live_pf_ok:
+                portfile_swapped = False
+                tar_replaced = False
+                retain_export_intent = True
+                preserve_tar_backup = True
+                ptmp = None
+                sys.stderr.write(
+                    f"❌ Live macports/Portfile diverged before commit ({live_pf_reason}); "
+                    f"preserving live edit, tarball, displaced backup, and recovery intent at {export_intent_path}.\n"
+                )
+                raise SystemExit(1)
 
             if os.environ.get("FLUX_TEST_MACPORTS_KILL_AFTER_TARBALL_REPLACE") == "1":
                 os._exit(137)

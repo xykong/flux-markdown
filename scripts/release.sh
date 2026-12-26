@@ -1777,12 +1777,13 @@ for mf in candidates:
         sys.exit(f"❌ Refusing preparation for v{new_ver}: {mf} is unreadable ({exc}).")
 
     m = re.fullmatch(r"release-manifest-v(\d+\.\d+\.\d+)\.json", mf.name)
-    other_ver = m.group(1) if m else str(data.get("version") or "").strip()
-    if not re.fullmatch(r"\d+\.\d+\.\d+", other_ver):
-        sys.exit(f"❌ Refusing preparation for v{new_ver}: {mf} has missing or invalid version ({other_ver!r}).")
-    if m and data.get("version") and data.get("version") != other_ver:
+    raw_field_ver = data.get("version")
+    other_ver = m.group(1) if m else (raw_field_ver if isinstance(raw_field_ver, str) else "")
+    if not re.fullmatch(r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", other_ver):
+        sys.exit(f"❌ Refusing preparation for v{new_ver}: {mf} has missing or non-canonical version ({raw_field_ver!r}).")
+    if m and raw_field_ver is not None and raw_field_ver != other_ver:
         sys.exit(
-            f"❌ Refusing preparation for v{new_ver}: {mf} version field ({data.get('version')!r}) "
+            f"❌ Refusing preparation for v{new_ver}: {mf} version field ({raw_field_ver!r}) "
             f"disagrees with filename version ({other_ver!r})."
         )
     if other_ver == new_ver:
@@ -2681,13 +2682,13 @@ fi
 REMOTE_MASTER_BEFORE_PUSH=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
 EXPECTED_REMOTE_MASTER_AFTER_INITIAL="$INITIAL_MASTER_PUSH_COMMIT"
 if [ "$INITIAL_MASTER_PUSH_COMMIT" = "$TAG_COMMIT" ] && [ -n "$REMOTE_MASTER_BEFORE_PUSH" ] && [ "$REMOTE_MASTER_BEFORE_PUSH" = "$TAG_COMMIT" ]; then
-    git push origin "${TAG_OBJECT_OID}:refs/tags/$TAG"
+    git push --no-follow-tags origin "${TAG_OBJECT_OID}:refs/tags/$TAG"
 elif [ "$INITIAL_MASTER_PUSH_COMMIT" = "$TAG_COMMIT" ] && [ "$APPROVED_PUSH_COMMIT" != "$TAG_COMMIT" ] && [ -n "$REMOTE_MASTER_BEFORE_PUSH" ] && [ "$REMOTE_MASTER_BEFORE_PUSH" = "$APPROVED_PUSH_COMMIT" ]; then
     echo "ℹ️  Remote origin/master already matches permitted post-tag head ${APPROVED_PUSH_COMMIT:0:12}; deferring branch update until MacPorts regeneration completes."
-    git push origin "${TAG_OBJECT_OID}:refs/tags/$TAG"
+    git push --no-follow-tags origin "${TAG_OBJECT_OID}:refs/tags/$TAG"
     EXPECTED_REMOTE_MASTER_AFTER_INITIAL="$APPROVED_PUSH_COMMIT"
 else
-    git push --atomic origin "${INITIAL_MASTER_PUSH_COMMIT}:refs/heads/master" "${TAG_OBJECT_OID}:refs/tags/$TAG"
+    git push --no-follow-tags --atomic origin "${INITIAL_MASTER_PUSH_COMMIT}:refs/heads/master" "${TAG_OBJECT_OID}:refs/tags/$TAG"
 fi
 REMOTE_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
 if [ -z "$REMOTE_MASTER_OID" ] || [ "$REMOTE_MASTER_OID" != "$EXPECTED_REMOTE_MASTER_AFTER_INITIAL" ]; then
@@ -3043,7 +3044,7 @@ PY_COMMIT_PF
             # Portfile Git blob against independent tag derivation, frozen exporter digest, and final tarball!
             python3 scripts/release-manifest.py verify-history --prep-only "$TAG_COMMIT" "$PORTFILE_PUSH_COMMIT"
             python3 scripts/release-manifest.py verify-portfile-blob "$PORTFILE_PUSH_COMMIT" "$NEW_FULL_VERSION" "$EXPECTED_PORTFILE_SHA" "$TAG_COMMIT"
-            git push origin "${PORTFILE_PUSH_COMMIT}:refs/heads/master"
+            git push --no-follow-tags origin "${PORTFILE_PUSH_COMMIT}:refs/heads/master"
             REMOTE_AFTER_PF=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
             if [ -z "$REMOTE_AFTER_PF" ] || [ "$REMOTE_AFTER_PF" != "$PORTFILE_PUSH_COMMIT" ]; then
                 echo "❌ Remote origin/master (${REMOTE_AFTER_PF:-<empty>}) does not match pushed Portfile commit ($PORTFILE_PUSH_COMMIT)." >&2
@@ -3053,7 +3054,7 @@ PY_COMMIT_PF
         else
             python3 scripts/release-manifest.py verify-portfile-blob "$PORTFILE_PUSH_COMMIT" "$NEW_FULL_VERSION" "$EXPECTED_PORTFILE_SHA" "$TAG_COMMIT"
             if [ "$PORTFILE_PUSH_COMMIT" != "$REMOTE_MASTER_OID" ]; then
-                git push origin "${PORTFILE_PUSH_COMMIT}:refs/heads/master"
+                git push --no-follow-tags origin "${PORTFILE_PUSH_COMMIT}:refs/heads/master"
                 REMOTE_AFTER_PF=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
                 if [ -z "$REMOTE_AFTER_PF" ] || [ "$REMOTE_AFTER_PF" != "$PORTFILE_PUSH_COMMIT" ]; then
                     echo "❌ Remote origin/master (${REMOTE_AFTER_PF:-<empty>}) does not match pushed Portfile commit ($PORTFILE_PUSH_COMMIT)." >&2

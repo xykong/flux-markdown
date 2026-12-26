@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
+import xml.parsers.expat
 from xml.sax.saxutils import quoteattr
 
 SPARKLE = 'http://www.andymatuschak.org/xml-namespaces/sparkle'
@@ -313,9 +314,45 @@ def _atomic_publish_checked_appcast(path: Path, text: str, expected_prior_bytes:
         raise
 
 
+def _read_regular_receipt_nonblocking(path: Path, max_bytes: int = 128) -> tuple[os.stat_result, bytes]:
+    """B33-44: Verify `path` is a regular file (rejecting FIFOs, sockets, devices, directories,
+    and symlinks BEFORE opening), then open nonblocking with O_NOFOLLOW, verify fstat S_ISREG,
+    and perform a small bounded read so a named pipe can never stall the writer."""
+    import stat as _stat
+    st = os.lstat(path)
+    if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISREG(st.st_mode):
+        raise ValueError(
+            f'Refusing digest output destination {path}: existing entry is not a regular file (mode={oct(st.st_mode)})'
+        )
+    flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_NOFOLLOW', 0)
+    fd = os.open(str(path), flags)
+    try:
+        fst = os.fstat(fd)
+        if not _stat.S_ISREG(fst.st_mode):
+            raise ValueError(
+                f'Refusing digest output destination {path}: opened descriptor is not a regular file (mode={oct(fst.st_mode)})'
+            )
+        chunks = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, max_bytes + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b''.join(chunks)
+        if len(raw) > max_bytes:
+            raise ValueError(
+                f'Refusing digest output destination {path}: existing file exceeds digest receipt size limit'
+            )
+        return fst, raw
+    finally:
+        os.close(fd)
+
+
 def _validate_distinct_digest_output(appcast_path: Path, out_sha_target: Path | None) -> None:
-    """Reject digest output destinations that alias feed/lock, symlinks, directories, or
-    existing non-empty unrelated files (B21-13, B22-27)."""
+    """Reject digest output destinations that alias feed/lock, symlinks, directories, FIFOs/special
+    files, or existing non-empty unrelated files (B21-13, B22-27, B33-44)."""
     if out_sha_target is None:
         return
     if out_sha_target.is_symlink() or out_sha_target.is_dir():
@@ -329,8 +366,8 @@ def _validate_distinct_digest_output(appcast_path: Path, out_sha_target: Path | 
         raise ValueError(
             f'Refusing digest output destination {out_sha_target}: resolves to protected feed/lock path {out_real}'
         )
-    if out_sha_target.is_file():
-        existing_raw = out_sha_target.read_bytes()
+    if os.path.lexists(out_sha_target):
+        _, existing_raw = _read_regular_receipt_nonblocking(out_sha_target)
         if existing_raw and not re.fullmatch(rb'[0-9a-f]{64}\r?\n?', existing_raw):
             raise ValueError(
                 f'Refusing digest output destination {out_sha_target}: existing non-empty file does not look like a digest receipt'
@@ -338,9 +375,10 @@ def _validate_distinct_digest_output(appcast_path: Path, out_sha_target: Path | 
 
 
 def _snapshot_digest_output(appcast_path: Path, out_sha_target: Path | None):
-    """B25-23 & B27-17: Validate and snapshot the original digest receipt existence, identity, and
+    """B25-23, B27-17 & B33-44: Validate and snapshot the original digest receipt existence, identity, and
     contents (honoring an entry-captured APPCAST_RECEIPT_SNAPSHOT_JSON when bound to the same
-    resolved destination) so any concurrent replacement during preparation or lock wait is preserved."""
+    resolved destination, and using nonblocking regular-file reads) so any concurrent replacement
+    during preparation or lock wait is preserved and FIFOs never stall."""
     if out_sha_target is None:
         return None
     _validate_distinct_digest_output(appcast_path, out_sha_target)
@@ -358,8 +396,7 @@ def _snapshot_digest_output(appcast_path: Path, out_sha_target: Path | None):
         except Exception as exc:
             raise ValueError(f'Invalid APPCAST_RECEIPT_SNAPSHOT_JSON: {exc}') from exc
     if os.path.lexists(out_sha_target):
-        st = os.lstat(out_sha_target)
-        raw = out_sha_target.read_bytes()
+        st, raw = _read_regular_receipt_nonblocking(out_sha_target)
         return {'existed': True, 'dev_ino': (st.st_dev, st.st_ino), 'bytes': raw}
     return {'existed': False, 'dev_ino': None, 'bytes': None}
 
@@ -1354,6 +1391,136 @@ def validate_feed_uniqueness(root: ET.Element, context: str = 'appcast validatio
             seen_builds.add(build_val)
 
 
+def _verify_baseline_diff_texts(
+    curr_text: str,
+    base_text: str,
+    target_version: str,
+    max_items: int = DEFAULT_MAX_ITEMS,
+    require_target: bool = False,
+    *,
+    expected_enclosure_url: str | None = None,
+    expected_enclosure_length: int | None = None,
+    expected_build: str | None = None,
+    expected_link: str | None = None,
+) -> None:
+    """In-memory baseline diff validator shared by `verify_baseline_diff` and prospective pre-publish
+    checks in `write_item` (B20-02, B22-30, B33-32)."""
+    curr_root = ET.fromstring(curr_text)
+    validate_feed_uniqueness(curr_root, context='Appcast baseline verification')
+    base_root = ET.fromstring(base_text)
+    _require_single_rss_channel(base_root, context='Appcast baseline verification')
+    (base_lang_end, base_chan_close), base_items = _extract_item_blocks(base_text)
+    (curr_lang_end, curr_chan_close), curr_items = _extract_item_blocks(curr_text)
+    curr_targets = [raw for ver, raw, _, _ in curr_items if ver == target_version]
+    curr_target_nodes = [
+        n for n in curr_root.findall('./channel/item')
+        if _normalized_short_version(n) == target_version
+    ]
+    if require_target and len(curr_targets) != 1:
+        raise ValueError(f'Expected exactly 1 appcast item for target version {target_version} (found {len(curr_targets)})')
+    if len(curr_targets) == 1:
+        _validate_managed_target_item(
+            curr_targets[0],
+            target_version,
+            expected_enclosure_url=expected_enclosure_url,
+            expected_enclosure_length=expected_enclosure_length,
+            expected_build=expected_build,
+            expected_link=expected_link,
+            parsed_node=curr_target_nodes[0] if len(curr_target_nodes) == 1 else None,
+        )
+    if base_text == curr_text:
+        return
+
+    if len(curr_targets) > 1:
+        raise ValueError(f'Multiple appcast items found for target version {target_version}')
+
+    base_other_indices = [idx for idx, (ver, _, _, _) in enumerate(base_items) if ver != target_version]
+    curr_other_indices = [idx for idx, (ver, _, _, _) in enumerate(curr_items) if ver != target_version]
+    base_others = [base_items[idx][1] for idx in base_other_indices]
+    curr_others = [curr_items[idx][1] for idx in curr_other_indices]
+
+    expected_other_count = len(base_others)
+    if max_items and max_items > 0:
+        limit_for_others = max(0, max_items - len(curr_targets))
+        expected_other_count = min(expected_other_count, limit_for_others)
+
+    if curr_others != base_others[:len(curr_others)] or len(curr_others) not in (len(base_others), expected_other_count):
+        raise ValueError('Unexpected edits to unrelated historical items in appcast.xml')
+
+    if base_lang_end is None or curr_lang_end is None or base_text[:base_lang_end] != curr_text[:curr_lang_end]:
+        raise ValueError('Unexpected edits to XML/channel header before </language> in appcast.xml')
+    if base_chan_close is None or curr_chan_close is None or base_text[base_chan_close:] != curr_text[curr_chan_close:]:
+        raise ValueError('Unexpected edits or trailing bytes at/after </channel> and </rss> in appcast.xml')
+
+    retained_base_set = set(base_other_indices[:len(curr_others)])
+    retained_curr_set = set(curr_other_indices)
+    base_slots = _build_anchored_slot_segments(
+        base_text, base_items, retained_base_set, base_lang_end, base_chan_close
+    )
+    curr_slots = _build_anchored_slot_segments(
+        curr_text, curr_items, retained_curr_set, curr_lang_end, curr_chan_close
+    )
+    if len(base_slots) != len(curr_slots) or any(
+        not _slot_segments_match(bs, cs) for bs, cs in zip(base_slots, curr_slots)
+    ):
+        raise ValueError('Unexpected edits or reordered channel metadata/comments outside <item> entries in appcast.xml')
+
+
+def _require_clean_single_item_xml(item_text: str, ns_attrs: str) -> ET.Element:
+    """B33-32: Parse `item_text` wrapped in `<rss ...>` with Expat AND ElementTree, locate the
+    exact `<item>...</item>` span, and reject any leading/trailing text, comments, or processing
+    instructions outside that single `<item>` element (XML whitespace only)."""
+    prefix = f'<rss {ns_attrs}>'
+    suffix = '</rss>'
+    wrapped_str = f'{prefix}{item_text}{suffix}'
+    wrapped_bytes = wrapped_str.encode('utf-8')
+    prefix_bytes_len = len(prefix.encode('utf-8'))
+    suffix_start_bytes = len(wrapped_bytes) - len(suffix.encode('utf-8'))
+
+    incoming = ET.fromstring(wrapped_bytes)
+    if len(incoming) != 1 or incoming[0].tag != 'item':
+        raise ValueError('Expected exactly one release item')
+    if (incoming.text or '').strip(' \t\r\n') != '' or (incoming[0].tail or '').strip(' \t\r\n') != '':
+        raise ValueError('Unexpected non-whitespace text outside <item>...</item>')
+
+    parser = xml.parsers.expat.ParserCreate(namespace_separator=' ')
+    depth = 0
+    item_spans: list[tuple[int, int]] = []
+    open_start: int | None = None
+
+    def _start(name, _attrs):
+        nonlocal depth, open_start
+        depth += 1
+        if depth == 2 and name == 'item':
+            open_start = parser.CurrentByteIndex
+
+    def _end(name):
+        nonlocal depth, open_start
+        if depth == 2 and name == 'item' and open_start is not None:
+            close_start = parser.CurrentByteIndex
+            close_gt = wrapped_bytes.find(b'>', close_start)
+            if close_gt < 0:
+                raise ValueError('Malformed </item> closing tag')
+            item_spans.append((open_start, close_gt + 1))
+            open_start = None
+        depth -= 1
+
+    parser.StartElementHandler = _start
+    parser.EndElementHandler = _end
+    parser.Parse(wrapped_bytes, True)
+
+    if len(item_spans) != 1:
+        raise ValueError(f'Expected exactly one <item> span in input (found {len(item_spans)})')
+    item_s, item_e = item_spans[0]
+    before_bytes = wrapped_bytes[prefix_bytes_len:item_s]
+    after_bytes = wrapped_bytes[item_e:suffix_start_bytes]
+    if before_bytes.strip(b' \t\r\n') or after_bytes.strip(b' \t\r\n'):
+        raise ValueError(
+            'Unexpected non-whitespace content (such as text, comments, or logs) outside <item>...</item>'
+        )
+    return incoming[0]
+
+
 def verify_baseline_diff(
     current_path: Path,
     baseline_path: Path,
@@ -1380,72 +1547,17 @@ def verify_baseline_diff(
                 )
         base_text = _read_exact_text(baseline_path)
         curr_text = curr_bytes.decode('utf-8')
-        # B22-30 & B27-18: Always validate single-channel structure AND feed-wide version/build
-        # uniqueness on the parsed current buffer BEFORE allowing an early return!
-        curr_root = ET.fromstring(curr_text)
-        validate_feed_uniqueness(curr_root, context='Appcast baseline verification')
-        base_root = ET.fromstring(base_text)
-        _require_single_rss_channel(base_root, context='Appcast baseline verification')
-        (base_lang_end, base_chan_close), base_items = _extract_item_blocks(base_text)
-        (curr_lang_end, curr_chan_close), curr_items = _extract_item_blocks(curr_text)
-        curr_targets = [raw for ver, raw, _, _ in curr_items if ver == target_version]
-        curr_target_nodes = [
-            n for n in curr_root.findall('./channel/item')
-            if _normalized_short_version(n) == target_version
-        ]
-        if require_target and len(curr_targets) != 1:
-            raise ValueError(f'Expected exactly 1 appcast item for target version {target_version} (found {len(curr_targets)})')
-        if len(curr_targets) == 1:
-            _validate_managed_target_item(
-                curr_targets[0],
-                target_version,
-                expected_enclosure_url=expected_enclosure_url,
-                expected_enclosure_length=expected_enclosure_length,
-                expected_build=expected_build,
-                expected_link=expected_link,
-                parsed_node=curr_target_nodes[0] if len(curr_target_nodes) == 1 else None,
-            )
-        if base_text == curr_text:
-            return
-
-        if len(curr_targets) > 1:
-            raise ValueError(f'Multiple appcast items found for target version {target_version}')
-
-        base_other_indices = [idx for idx, (ver, _, _, _) in enumerate(base_items) if ver != target_version]
-        curr_other_indices = [idx for idx, (ver, _, _, _) in enumerate(curr_items) if ver != target_version]
-        base_others = [base_items[idx][1] for idx in base_other_indices]
-        curr_others = [curr_items[idx][1] for idx in curr_other_indices]
-
-        expected_other_count = len(base_others)
-        if max_items and max_items > 0:
-            limit_for_others = max(0, max_items - len(curr_targets))
-            expected_other_count = min(expected_other_count, limit_for_others)
-
-        if curr_others != base_others[:len(curr_others)] or len(curr_others) not in (len(base_others), expected_other_count):
-            raise ValueError('Unexpected edits to unrelated historical items in appcast.xml')
-
-        # B28-16: Compare the XML header/channel prologue (through `</language>`) AND the
-        # trailing root/closing segment (`</channel>...</rss>` including final line ending and
-        # any bytes after `</rss>`) strictly byte-for-byte!
-        if base_lang_end is None or curr_lang_end is None or base_text[:base_lang_end] != curr_text[:curr_lang_end]:
-            raise ValueError('Unexpected edits to XML/channel header before </language> in appcast.xml')
-        if base_chan_close is None or curr_chan_close is None or base_text[base_chan_close:] != curr_text[curr_chan_close:]:
-            raise ValueError('Unexpected edits or trailing bytes at/after </channel> and </rss> in appcast.xml')
-
-        # B27-41 & B28-16: Compare gap slots anchored to the exact retained historical items inside
-        # `(lang_end .. chan_close)` so relocating comments/elements or adding non-boundary edits is rejected!
-        retained_base_set = set(base_other_indices[:len(curr_others)])
-        retained_curr_set = set(curr_other_indices)
-        base_slots = _build_anchored_slot_segments(
-            base_text, base_items, retained_base_set, base_lang_end, base_chan_close
+        _verify_baseline_diff_texts(
+            curr_text,
+            base_text,
+            target_version,
+            max_items=max_items,
+            require_target=require_target,
+            expected_enclosure_url=expected_enclosure_url,
+            expected_enclosure_length=expected_enclosure_length,
+            expected_build=expected_build,
+            expected_link=expected_link,
         )
-        curr_slots = _build_anchored_slot_segments(
-            curr_text, curr_items, retained_curr_set, curr_lang_end, curr_chan_close
-        )
-        if len(base_slots) != len(curr_slots) or any(
-            not _slot_segments_match(bs, cs) for bs, cs in zip(base_slots, curr_slots)
-        ):
-            raise ValueError('Unexpected edits or reordered channel metadata/comments outside <item> entries in appcast.xml')
 
 
 def write_item(
@@ -1484,16 +1596,14 @@ def write_item(
         root = ET.fromstring(original)
         _require_single_rss_channel(root, context='Appcast write')
         _, _, _, orig_ns = _locate_xml_structure_spans(raw_bytes)
-        incoming = ET.fromstring(f'<rss {_format_ns_wrapper_attrs(orig_ns)}>{item_clean}</rss>')
-        if len(incoming) != 1 or incoming[0].tag != 'item':
-            raise ValueError('Expected exactly one release item')
+        incoming_item = _require_clean_single_item_xml(item_clean, _format_ns_wrapper_attrs(orig_ns))
         version_tag = f'{{{SPARKLE}}}shortVersionString'
         version_norm = str(version).strip()
-        if _normalized_short_version(incoming[0]) != version_norm or incoming[0].findtext(version_tag) != version_norm:
+        if _normalized_short_version(incoming_item) != version_norm or incoming_item.findtext(version_tag) != version_norm:
             raise ValueError('Release item version mismatch')
         # B21-14: Validate EVERY mandatory Sparkle delivery field (build, title, link, pubDate,
         # description, minimumSystemVersion, enclosure) on the incoming managed item BEFORE mutating!
-        validate_managed_item_element(incoming[0], version_norm)
+        validate_managed_item_element(incoming_item, version_norm)
         bare_spans, _ = _find_verified_channel_item_spans(original, include_ws=False)
         existing_nodes = root.findall('./channel/item')
 
@@ -1534,7 +1644,7 @@ def write_item(
         # Validate parsed XML AND require exactly one active channel item with normalized version match
         # plus unique normalized shortVersionString and build numbers across the resulting feed (B11-14, B16-08).
         final_root = ET.fromstring(updated)
-        expected_identity = _channel_item_identity(incoming[0])
+        expected_identity = _channel_item_identity(incoming_item)
         final_items = final_root.findall('./channel/item')
         final_matching_nodes = [
             node for node in final_items
@@ -1546,9 +1656,17 @@ def write_item(
                 f'Appcast write verification failed: expected single active item {expected_identity!r}, '
                 f'found {final_matching!r}'
             )
-        # B21-14 & B22-30: Re-verify final parsed target item AND feed-wide version/build uniqueness!
+        # B21-14, B22-30 & B33-32: Re-verify final parsed target item, feed-wide uniqueness, AND
+        # the full prospective baseline diff in memory BEFORE touching `appcast.xml` on disk!
         validate_managed_item_element(final_matching_nodes[0], version_norm)
         validate_feed_uniqueness(final_root, context='Appcast write verification')
+        _verify_baseline_diff_texts(
+            updated,
+            original,
+            version_norm,
+            max_items=max_items,
+            require_target=True,
+        )
         _verify_digest_snapshot_unchanged(path, out_sha_target, receipt_snap)
         _atomic_publish_checked_appcast(path, updated, raw_bytes)
         if out_sha_target is not None:

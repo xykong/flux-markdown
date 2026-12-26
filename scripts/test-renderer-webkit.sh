@@ -123,11 +123,18 @@ run_bounded_group() {
             return kill(0, -$cpid) > 0 || $! == POSIX::EPERM;
         };
         my $write_done_marker = sub {
-            return unless length($done_marker);
+            return 1 unless length($done_marker);
+            my $ok = 0;
             if (open(my $df, ">", $done_marker)) {
-                print $df "quiesced\n";
-                close($df);
+                my $p_ok = print $df "quiesced\n";
+                my $c_ok = close($df);
+                if ($p_ok && $c_ok) {
+                    $ok = 1;
+                } else {
+                    unlink($done_marker);
+                }
             }
+            return $ok;
         };
 
         if (!$register_extra_pgid->()) {
@@ -238,9 +245,12 @@ run_bounded_group() {
                 exit 125;
             }
         }
-        # Confirmed quiescent: unregister extra PGID and record clean completion marker!
+        # Confirmed quiescent: unregister extra PGID and require a verified completion receipt (B33-21)!
         $unregister_extra_pgid->();
-        $write_done_marker->();
+        if (!$write_done_marker->()) {
+            warn "FAIL renderer-webkit outer supervisor: failed to write quiescence marker $done_marker\n";
+            exit 125;
+        }
         exit(128 + $sig_hit) if $sig_hit;
         if ($timed_out) {
             warn "FAIL renderer-webkit outer deadline exceeded (${budget}s)\n";
@@ -258,10 +268,19 @@ run_bounded_group() {
         rm -f "$done_marker"
         return 125
     fi
-    # B32-23: If the inner Perl supervisor died (e.g. SIGKILL -> 137) without writing its
-    # confirmed quiescence marker, treat child group ownership as unresolved and preserve PROBE_DIR!
-    if [ ! -f "$done_marker" ]; then
+    # B32-23 & B33-21: Require an existing quiescence marker with exact expected content; if missing
+    # or invalid (even when the child exited 0!), preserve PROBE_DIR and fail nonzero (125)!
+    local marker_content=""
+    if [ -f "$done_marker" ] && [ ! -L "$done_marker" ]; then
+        marker_content=$(cat "$done_marker" 2>/dev/null || true)
+    fi
+    if [ "$marker_content" != "quiesced" ]; then
         UNRESOLVED_GROUP_DETECTED=1
+        rm -f "$done_marker" 2>/dev/null || true
+        printf 'FAIL renderer-webkit outer supervisor: missing or invalid quiescence marker %s (rc=%s); preserving %s\n' "$done_marker" "$rc" "$PROBE_DIR" >&2
+        if [ "$rc" -eq 0 ]; then
+            return 125
+        fi
         return "$rc"
     fi
     rm -f "$done_marker"

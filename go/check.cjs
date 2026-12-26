@@ -96,8 +96,16 @@ function parseActiveScriptTags(html, htmlPath) {
     if (lt < 0) break;
     i = lt;
 
-    // HTML comment: <!-- ... -->
+    // HTML5 comment: <!-- ... --> plus abrupt-closing forms <!--> and <!---> (B33-38).
     if (html.startsWith('<!--', i)) {
+      if (html.startsWith('<!-->', i)) {
+        i += 5;
+        continue;
+      }
+      if (html.startsWith('<!--->', i)) {
+        i += 6;
+        continue;
+      }
       const endComment = html.indexOf('-->', i + 4);
       if (endComment < 0) break;
       i = endComment + 3;
@@ -112,17 +120,19 @@ function parseActiveScriptTags(html, htmlPath) {
       continue;
     }
 
-    // Closing tag: </name ...>
+    // HTML5 closing tag: `</` MUST be immediately followed by an ASCII letter `[A-Za-z]`;
+    // malformed tokens such as `</ template>` enter bogus-comment state and do NOT close `<template>` (B33-25)!
     if (html.startsWith('</', i)) {
-      let j = i + 2;
-      while (j < n && isAsciiSpace(html[j])) j++;
-      const nameStart = j;
-      // B31-24: Consume complete HTML5 tag name up to ASCII whitespace, '/', or '>'!
-      while (j < n && !isAsciiSpace(html[j]) && html[j] !== '/' && html[j] !== '>') j++;
-      const closeName = html.slice(nameStart, j).toLowerCase();
+      const j = i + 2;
       const gt = html.indexOf('>', j);
       if (gt < 0) break;
-      if (closeName === 'template' && templateDepth > 0) templateDepth--;
+      if (j < n && /[A-Za-z]/.test(html[j])) {
+        let nameEnd = j;
+        // B31-24: Consume complete HTML5 tag name up to ASCII whitespace, '/', or '>'!
+        while (nameEnd < n && !isAsciiSpace(html[nameEnd]) && html[nameEnd] !== '/' && html[nameEnd] !== '>') nameEnd++;
+        const closeName = html.slice(j, nameEnd).toLowerCase();
+        if (closeName === 'template' && templateDepth > 0) templateDepth--;
+      }
       i = gt + 1;
       continue;
     }

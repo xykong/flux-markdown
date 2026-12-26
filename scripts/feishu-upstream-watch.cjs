@@ -137,6 +137,17 @@ function canonicalizeCommentsSnapshot(rawComments) {
     if (!/^[1-9]\d*$/.test(cid)) {
       throw new Error(`Malformed upstream comment ID: ${JSON.stringify(c.id)}`);
     }
+    // B33-24: Require a valid canonical comment html_url ending in `#issuecomment-<id>` BEFORE
+    // accepting the snapshot so an undeliverable comment can never advance generation or wedge
+    // remote pending state!
+    const rawUrl = typeof c.html_url === 'string' ? c.html_url.trim() : '';
+    const urlMatch = rawUrl.match(/^https:\/\/[^\s#]+#issuecomment-([1-9]\d*)$/);
+    if (!urlMatch || urlMatch[1] !== cid) {
+      throw new Error(
+        `Malformed upstream comment #${cid} html_url (${JSON.stringify(c.html_url)}); ` +
+        `refusing undeliverable snapshot without replacing cursor.`
+      );
+    }
     normalizeIsoTimestamp(c.updated_at, `upstream comment #${cid}.updated_at`);
     const digest = commentContentDigest(c);
     const existing = byId.get(cid);
@@ -1074,19 +1085,29 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     const bodyOnly = clean(
       `Parameter Foundry 上游申请有更新\n${issue.title}\n状态：${issue.state}${reasonLine}\n标签：${issue.labels.map(l => l.name).join(', ')}`
     );
-    advanceGeneration(state, effectiveFloor);
-    state.pending = {
+    const issueUrl = typeof issue.html_url === 'string' ? issue.html_url.trim() : '';
+    if (!/^https:\/\/github\.com\/[^\s]+$/.test(issueUrl)) {
+      throw new Error(
+        `Malformed upstream issue html_url (${JSON.stringify(issue.html_url)}); refusing undeliverable pending metadata transition.`
+      );
+    }
+    const candidatePending = {
       eventKind: 'issue_updated',
       action: statusAction,
-      url: issue.html_url,
+      url: issueUrl,
       body: bodyOnly,
-      text: clean(`${bodyOnly}\n${issue.html_url}`),
+      text: clean(`${bodyOnly}\n${issueUrl}`),
       issueTitle: issue.title,
       nextState: { metadata: currentMeta },
     };
-    state.pending.pendingId = computePendingTransitionId(state.pending);
+    candidatePending.pendingId = computePendingTransitionId(candidatePending);
+    if (!parseCanonicalCursorTransition(candidatePending)) {
+      throw new Error('Constructed pending issue metadata transition failed canonical validation; refusing to save.');
+    }
+    advanceGeneration(state, effectiveFloor);
+    state.pending = candidatePending;
     save();
-    return { status: 'pending-prepared', hasPending: true, url: issue.html_url, generation: state.generation, pendingId: state.pending.pendingId };
+    return { status: 'pending-prepared', hasPending: true, url: issueUrl, generation: state.generation, pendingId: state.pending.pendingId };
   }
 
   if (!isPlainObject(state.comments)) state.comments = {};
@@ -1156,23 +1177,33 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
       }
       // Same timestamp, DIFFERENT content digest -> genuine same-second comment edit!
     }
-    clearUnverifiedCommentTimestamp(state, cid);
     const isEdit = hasStoredTs;
+    const commentUrl = typeof c.html_url === 'string' ? c.html_url.trim() : '';
     const bodyOnly = clean(`Parameter Foundry 上游申请 · ${isEdit ? '评论已编辑' : '新评论'}\n${c.user?.login || 'GitHub'}\n${truncateCodePoints(c.body, 700)}`);
-    advanceGeneration(state, effectiveFloor);
-    state.pending = {
+    const candidatePending = {
       eventKind: isEdit ? 'comment_edited' : 'comment_created',
       action: isEdit ? 'edited' : 'created',
       actor: c.user?.login || 'GitHub',
-      url: c.html_url,
+      url: commentUrl,
       body: bodyOnly,
-      text: clean(`${bodyOnly}\n${c.html_url}`),
+      text: clean(`${bodyOnly}\n${commentUrl}`),
       issueTitle: issue.title,
       nextState: { commentId: cid, updatedAt: c.updated_at, contentSha256: curDigest },
     };
-    state.pending.pendingId = computePendingTransitionId(state.pending);
+    candidatePending.pendingId = computePendingTransitionId(candidatePending);
+    const candidateTransition = parseCanonicalCursorTransition(candidatePending);
+    if (!candidateTransition) {
+      throw new Error(
+        `Constructed pending comment #${cid} transition failed canonical validation (url=${JSON.stringify(c.html_url)}); ` +
+        'refusing to advance generation or checkpoint undeliverable state.'
+      );
+    }
+    assertCursorTransitionMonotonic(state, candidateTransition, 'preparePending');
+    clearUnverifiedCommentTimestamp(state, cid);
+    advanceGeneration(state, effectiveFloor);
+    state.pending = candidatePending;
     save();
-    return { status: 'pending-prepared', hasPending: true, url: c.html_url, generation: state.generation, pendingId: state.pending.pendingId };
+    return { status: 'pending-prepared', hasPending: true, url: commentUrl, generation: state.generation, pendingId: state.pending.pendingId };
   }
 
   const afterInconsistentJson = JSON.stringify(isPlainObject(state.inconsistentObservations) ? state.inconsistentObservations : null);
@@ -1194,12 +1225,14 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
     renewalDue = dueByAge || dueByExpiry;
   }
 
+  let persistedResolution = false;
   if (restoredFromV1 || pendingAction === 'resolved' || pendingAction === 'cleared') {
     advanceGeneration(state, effectiveFloor);
     save();
     if (restoredFromV1) {
       return { status: 'migrated-v1', hasPending: false, persisted: true, generation: state.generation, inconsistentObservations };
     }
+    persistedResolution = true;
   } else if (migratedCommentDigests) {
     // B23-49: When legacy v2 timestamp-only comment entries were migrated to populate content digests,
     // bump generation and return a persisted status (`migrated-digests`) so CI commits the migrated
@@ -1210,15 +1243,18 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   }
 
   if (inconsistentObservations.length > 0) {
-    const shouldPersist = renewalDue || inconsistentObservationsChanged;
-    if (shouldPersist) {
+    const shouldAdvance = renewalDue || inconsistentObservationsChanged;
+    if (shouldAdvance && !persistedResolution) {
       advanceGeneration(state, effectiveFloor);
     }
-    save();
+    const wasPersisted = persistedResolution || shouldAdvance;
+    if (wasPersisted) {
+      save();
+    }
     return {
       status: 'inconsistent-regression',
       hasPending: false,
-      persisted: shouldPersist,
+      persisted: wasPersisted,
       renewed: renewalDue,
       generation: Number.isInteger(state.generation) ? state.generation : 0,
       inconsistentObservations,
@@ -1226,15 +1262,25 @@ function prepareNextDelivery(state, issue, comments, save, options = {}) {
   }
 
   if (inconsistentObservationsChanged) {
-    advanceGeneration(state, effectiveFloor);
+    if (!persistedResolution) {
+      advanceGeneration(state, effectiveFloor);
+    }
     save();
     return { status: 'inconsistency-cleared', hasPending: false, persisted: true, renewed: renewalDue, generation: state.generation };
   }
 
   if (renewalDue) {
-    advanceGeneration(state, effectiveFloor);
+    if (!persistedResolution) {
+      advanceGeneration(state, effectiveFloor);
+    }
     save();
     return { status: 'idle-refresh', hasPending: false, persisted: true, renewed: true, generation: state.generation };
+  }
+
+  if (persistedResolution) {
+    // B33-37: Report resolved pending state accurately as persisted instead of falling through
+    // to up-to-date with persisted=false!
+    return { status: 'pending-resolved', hasPending: false, persisted: true, generation: state.generation };
   }
 
   return { status: 'up-to-date', hasPending: false, persisted: false, generation: Number.isInteger(state.generation) ? state.generation : 0 };

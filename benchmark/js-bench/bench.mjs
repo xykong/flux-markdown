@@ -17,11 +17,10 @@
  *   Warm: same page, multiple renders (simulates switching files in QuickLook)
  */
 
-import { chromium } from 'playwright';
 import { createServer } from 'http';
 import { readFileSync, readdirSync, writeFileSync, mkdirSync, existsSync } from 'fs';
 import { resolve, dirname, extname } from 'path';
-import { fileURLToPath } from 'url';
+import { fileURLToPath, pathToFileURL } from 'url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, '../..');
@@ -117,16 +116,60 @@ function stats(samples) {
 }
 
 // ─── Instrumented renderMarkdown ─────────────────────────────────────────────
-// This script is injected into the page to wrap the original renderMarkdown
-// and capture fine-grained timings via performance.now().
-const INSTRUMENT_SCRIPT = `
+// B33-29: Instrument actual Markdown parse+render (`t_md_render_ms`), DOM commit (`t_dom_ms`),
+// and Mermaid rendering (`t_mermaid_ms`) phases via the renderer's own lifecycle logger bridge
+// timestamps (plus DOM mutation fallback for TSV) and verify finite timings before reporting!
+export const INSTRUMENT_SCRIPT = `
 (function() {
   if (window.__benchmarkInstrumented) return;
   window.__benchmarkInstrumented = true;
 
   const _originalRender = window.renderMarkdown.bind(window);
+  let _activeBench = null;
+
+  const _prevHandler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.logger
+    ? window.webkit.messageHandlers.logger
+    : null;
+  if (!window.webkit) window.webkit = {};
+  if (!window.webkit.messageHandlers) window.webkit.messageHandlers = {};
+  window.webkit.messageHandlers.logger = {
+    postMessage(msg) {
+      const now = performance.now();
+      if (_activeBench && typeof msg === 'string') {
+        const m = msg.match(/^\\[renderMarkdown:(\\d+)\\]\\s+(.+)$/);
+        if (m) {
+          const id = m[1];
+          const phase = m[2];
+          if (_activeBench.callId === null && phase.startsWith('START')) {
+            _activeBench.callId = id;
+            _activeBench.startAt = now;
+          } else if (_activeBench.callId === id) {
+            if (phase === 'UPDATING DOM innerHTML') {
+              _activeBench.updatingDomAt = now;
+            } else if (phase === 'DOM UPDATED successfully') {
+              _activeBench.domUpdatedAt = now;
+            } else if (phase.startsWith('MERMAID START')) {
+              _activeBench.mermaidStartAt = now;
+              _activeBench.mermaidStarted = true;
+            } else if (phase === 'MERMAID COMPLETE') {
+              _activeBench.mermaidEndAt = now;
+            } else if (phase.startsWith('TSV rendered')) {
+              _activeBench.tsvRenderedAt = now;
+            } else if (phase === 'COMPLETE') {
+              _activeBench.completeAt = now;
+            }
+          }
+        }
+      }
+      if (_prevHandler && typeof _prevHandler.postMessage === 'function') {
+        try { _prevHandler.postMessage(msg); } catch {}
+      }
+    }
+  };
 
   window.renderMarkdownBench = async function(text, options) {
+    const outputDiv = document.getElementById('markdown-preview');
+    const isTsv = Boolean(options && options.format === 'tsv');
     const result = {
       t_js_total_start: performance.now(),
       t_md_render_ms: null,
@@ -138,54 +181,69 @@ const INSTRUMENT_SCRIPT = `
       heap_used_mb: null,
     };
 
-    // Wrap md.render to capture its time
-    const _originalMdRender = window.__md_render_original || null;
+    const tracker = {
+      callId: null,
+      startAt: null,
+      updatingDomAt: null,
+      domUpdatedAt: null,
+      mermaidStartAt: null,
+      mermaidEndAt: null,
+      mermaidStarted: false,
+      tsvRenderedAt: null,
+      completeAt: null,
+    };
 
-    // Patch: intercept innerHTML assignment to measure DOM time
-    const outputDiv = document.getElementById('markdown-preview');
-    let domStart = null;
-    let domEnd = null;
-
-    const originalDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
-    let patchActive = true;
-    Object.defineProperty(outputDiv, 'innerHTML', {
-      set(value) {
-        if (patchActive) {
-          domStart = performance.now();
-          originalDescriptor.set.call(this, value);
-          domEnd = performance.now();
-          patchActive = false; // only capture first assignment (the main render)
-        } else {
-          originalDescriptor.set.call(this, value);
+    let tsvDomStart = null;
+    let tsvDomEnd = null;
+    const origAppendChild = outputDiv ? outputDiv.appendChild : null;
+    if (isTsv && outputDiv && typeof origAppendChild === 'function') {
+      outputDiv.appendChild = function(node) {
+        const s = performance.now();
+        const ret = origAppendChild.call(this, node);
+        const e = performance.now();
+        if (tsvDomStart === null) {
+          tsvDomStart = s;
+          tsvDomEnd = e;
         }
-      },
-      get() {
-        return originalDescriptor.get.call(this);
-      },
-      configurable: true,
-    });
+        return ret;
+      };
+    }
 
-    // Capture md.render time by wrapping before the call
-    const mdRenderStart = performance.now();
-    
-    // Call original (async)
+    _activeBench = tracker;
     const callStart = performance.now();
-    await _originalRender(text, options);
+    try {
+      await _originalRender(text, options);
+    } finally {
+      _activeBench = null;
+      if (isTsv && outputDiv && typeof origAppendChild === 'function') {
+        delete outputDiv.appendChild;
+      }
+    }
     const callEnd = performance.now();
 
     result.t_js_total_ms = +(callEnd - callStart).toFixed(3);
 
-    // DOM time
-    if (domStart !== null && domEnd !== null) {
-      result.t_dom_ms = +(domEnd - domStart).toFixed(3);
+    if (tracker.startAt !== null && tracker.updatingDomAt !== null) {
+      result.t_md_render_ms = +Math.max(0, tracker.updatingDomAt - tracker.startAt).toFixed(3);
+    } else if (isTsv && tracker.startAt !== null && tracker.tsvRenderedAt !== null) {
+      const domSpent = (tsvDomStart !== null && tsvDomEnd !== null) ? Math.max(0, tsvDomEnd - tsvDomStart) : 0;
+      result.t_md_render_ms = +Math.max(0, (tracker.tsvRenderedAt - tracker.startAt) - domSpent).toFixed(3);
     }
 
-    // Restore innerHTML descriptor
-    delete outputDiv.innerHTML;
+    if (tracker.updatingDomAt !== null && tracker.domUpdatedAt !== null) {
+      result.t_dom_ms = +Math.max(0, tracker.domUpdatedAt - tracker.updatingDomAt).toFixed(3);
+    } else if (tsvDomStart !== null && tsvDomEnd !== null) {
+      result.t_dom_ms = +Math.max(0, tsvDomEnd - tsvDomStart).toFixed(3);
+    }
 
-    // Count mermaid diagrams in output
-    result.mermaid_count = outputDiv.querySelectorAll('.mermaid svg').length;
-    result.html_length = outputDiv.innerHTML.length;
+    result.mermaid_count = outputDiv ? outputDiv.querySelectorAll('.mermaid svg').length : 0;
+    if (tracker.mermaidStartAt !== null && tracker.mermaidEndAt !== null) {
+      result.t_mermaid_ms = +Math.max(0, tracker.mermaidEndAt - tracker.mermaidStartAt).toFixed(3);
+    } else if (!tracker.mermaidStarted && result.mermaid_count === 0) {
+      result.t_mermaid_ms = 0;
+    }
+
+    result.html_length = outputDiv ? outputDiv.innerHTML.length : 0;
 
     // Heap (Chrome only)
     if (performance.memory) {
@@ -196,6 +254,25 @@ const INSTRUMENT_SCRIPT = `
   };
 })();
 `;
+
+export function validatePhaseTimings(result, fixtureName) {
+  const isFiniteNonNeg = (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  if (!isFiniteNonNeg(result?.t_js_total_ms)) {
+    throw new Error(`Missing finite t_js_total_ms for ${fixtureName}: ${JSON.stringify(result)}`);
+  }
+  if (!isFiniteNonNeg(result?.t_md_render_ms)) {
+    throw new Error(`Missing finite t_md_render_ms for ${fixtureName}: ${JSON.stringify(result)}`);
+  }
+  if (!isFiniteNonNeg(result?.t_dom_ms)) {
+    throw new Error(`Missing finite t_dom_ms for ${fixtureName}: ${JSON.stringify(result)}`);
+  }
+  if (result.mermaid_count > 0 && !isFiniteNonNeg(result?.t_mermaid_ms)) {
+    throw new Error(`Missing finite t_mermaid_ms for Mermaid fixture ${fixtureName} (diagrams=${result.mermaid_count}): ${JSON.stringify(result)}`);
+  }
+  if (!isFiniteNonNeg(result?.t_mermaid_ms)) {
+    throw new Error(`Missing finite t_mermaid_ms for ${fixtureName}: ${JSON.stringify(result)}`);
+  }
+}
 
 // ─── Run one fixture on an existing page ─────────────────────────────────────
 async function measureOnPage(page, fixtureContent, fixtureName) {
@@ -216,6 +293,7 @@ async function measureOnPage(page, fixtureContent, fixtureName) {
     { text: fixtureContent, opts: options }
   );
 
+  validatePhaseTimings(result, fixtureName);
   return result;
 }
 
@@ -286,6 +364,8 @@ async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureName) {
 
   const mermaidCount = allRuns.find(r => r.run_type === 'warm')?.mermaid_count ?? 0;
   const htmlLengthKB = ((allRuns.find(r => r.run_type === 'warm')?.html_length ?? 0) / 1024).toFixed(1);
+  const coldRunsData = allRuns.filter(r => r.run_type === 'cold');
+  const warmRunsData = allRuns.filter(r => r.run_type === 'warm');
 
   return {
     fixture: fixtureName,
@@ -294,6 +374,16 @@ async function benchmarkFixture(browser, baseUrl, fixturePath, fixtureName) {
     mermaid_diagrams: mermaidCount,
     cold: stats(coldSamples),
     warm: stats(warmSamples),
+    cold_phases: {
+      md_render_ms: stats(coldRunsData.map(r => r.t_md_render_ms)),
+      dom_ms: stats(coldRunsData.map(r => r.t_dom_ms)),
+      mermaid_ms: stats(coldRunsData.map(r => r.t_mermaid_ms)),
+    },
+    warm_phases: {
+      md_render_ms: stats(warmRunsData.map(r => r.t_md_render_ms)),
+      dom_ms: stats(warmRunsData.map(r => r.t_dom_ms)),
+      mermaid_ms: stats(warmRunsData.map(r => r.t_mermaid_ms)),
+    },
     raw_runs: allRuns,
   };
 }
@@ -334,6 +424,7 @@ async function main() {
 
   console.log(`  Fixtures to run: ${fixtures.map(f => f.name).join(', ')}`);
 
+  const { chromium } = await import('playwright');
   const { server, url: baseUrl } = await startDistServer(DIST_DIR);
   const browser = await chromium.launch({ headless: true });
   const results = [];
@@ -350,18 +441,18 @@ async function main() {
 
   // ── Summary table ──────────────────────────────────────────────────────
   console.log('\n\n═══════════════════════════════════════════════════════════');
-  console.log('  Results Summary (T_js_total ms)');
+  console.log('  Results Summary (T_js_total / md_render / mermaid ms)');
   console.log('═══════════════════════════════════════════════════════════');
   console.log(
-    `  ${'Fixture'.padEnd(22)} ${'Size'.padStart(7)} ${'Cold p50'.padStart(9)} ${'Cold p95'.padStart(9)} ${'Warm p50'.padStart(9)} ${'Warm p95'.padStart(9)} ${'Mermaid'.padStart(8)}`
+    `  ${'Fixture'.padEnd(22)} ${'Size'.padStart(7)} ${'Cold p50'.padStart(9)} ${'Warm p50'.padStart(9)} ${'Md p50'.padStart(9)} ${'Mmd p50'.padStart(9)} ${'Mermaid'.padStart(8)}`
   );
   console.log('  ' + '─'.repeat(80));
 
   for (const r of results) {
     console.log(
       `  ${r.fixture.padEnd(22)} ${(r.content_length_kb + 'KB').padStart(7)} ` +
-      `${(r.cold.median + 'ms').padStart(9)} ${(r.cold.p95 + 'ms').padStart(9)} ` +
-      `${(r.warm.median + 'ms').padStart(9)} ${(r.warm.p95 + 'ms').padStart(9)} ` +
+      `${(r.cold.median + 'ms').padStart(9)} ${(r.warm.median + 'ms').padStart(9)} ` +
+      `${(r.warm_phases.md_render_ms.median + 'ms').padStart(9)} ${(r.warm_phases.mermaid_ms.median + 'ms').padStart(9)} ` +
       `${String(r.mermaid_diagrams).padStart(8)}`
     );
   }
@@ -397,7 +488,9 @@ async function main() {
   console.log(`     ${resolve(RESULTS_DIR, 'js-bench-latest.json')} (latest)`);
 }
 
-main().catch(err => {
-  console.error('Benchmark failed:', err);
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  main().catch(err => {
+    console.error('Benchmark failed:', err);
+    process.exit(1);
+  });
+}

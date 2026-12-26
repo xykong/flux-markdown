@@ -196,7 +196,7 @@ class Round6ScriptsHardeningTests(unittest.TestCase):
           expectedPendingId: watch.computePendingTransitionId(state1.pending),
           legacyCursor: 'comment:5:2026-12-22T08:00:00+08:00:' + watch.commentContentDigest(comments[0])
         });
-        if (res1.status !== 'up-to-date') throw new Error('Expected up-to-date for equivalent +08:00 instant, got ' + res1.status);
+        if (res1.status !== 'pending-resolved' || res1.persisted !== true) throw new Error('Expected pending-resolved (persisted=true) for equivalent +08:00 instant, got ' + JSON.stringify(res1));
 
         const state2 = { version: 1, metadata: meta, comments: {}, pending: 'https://example.test/i/1#issuecomment-5' };
         let threwBadDate = false;

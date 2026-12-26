@@ -61,7 +61,7 @@ function run(args){
     // baseline fields (`baselineState="ok"` with `baselineExit="7"`) NEVER count as verified evidence!
     var observedVal=(typeof cfg.observed==='string')?choice(cfg.observed,['rendered','plain-text','blank','error','not-checked'],'not-reported'):'not-reported';
     var streamVal=(typeof cfg.stream==='string')?choice(cfg.stream,['completed','stopped','unavailable','exited-early','output-limit'],'unknown'):'unknown';
-    var selfTestVal=(typeof cfg.selfTest==='string')?choice(cfg.selfTest,['rendered','unconfirmed','failed','timed-out','skipped'],'unknown'):'unknown';
+    var selfTestVal=(typeof cfg.selfTest==='string')?choice(cfg.selfTest,['rendered','unconfirmed','failed','timed-out','forced-cleanup','unresolved','skipped'],'unknown'):'unknown';
     var out={schema:1,selfTest:empty(),finder:empty(),observed:observedVal,capture:{stream:streamVal,logRead:input.state,invalidRecords:invalid,ignoredHeaderLines:ignoredHeaderLines,eventLimitReached:records.length>1000,selfTestCommand:selfTestVal},visibleOutcomeMismatch:false,visibleOutcomeCorrelation:'uncorrelated-no-rendered-full-attempt',absenceIsNotProof:true,systemCandidateRecords:0};
     var streamExitOk=true;
     if(cfg.streamExit!==undefined&&cfg.streamExit!==null&&cfg.streamExit!==''){
@@ -240,7 +240,7 @@ function run(args){
     if(!hasBaselineState){
         baselineState='ok';
     }else if(typeof cfg.baselineState==='string'){
-        baselineState=choice(cfg.baselineState,['ok','failed','timed-out','unresolved','skipped'],'unknown');
+        baselineState=choice(cfg.baselineState,['ok','failed','timed-out','forced-cleanup','unresolved','skipped'],'unknown');
     }else{
         baselineState='unknown';
     }
@@ -261,7 +261,7 @@ function run(args){
     }
     var baselineContradictory=!baselineExitValid
         || (baselineState==='ok'&&baselineExitNum!==null&&baselineExitNum!==0)
-        || ((baselineState==='failed'||baselineState==='timed-out'||baselineState==='unresolved')&&baselineExitNum===0);
+        || ((baselineState==='failed'||baselineState==='timed-out'||baselineState==='forced-cleanup'||baselineState==='unresolved')&&baselineExitNum===0);
     if(baselineContradictory&&baselineState!=='unknown'){
         baselineState='inconsistent';
     }
@@ -736,17 +736,25 @@ stop_tree(){
 }
 capture(){
  local name=$1 limit=$2 health_file="${CAPTURE_HEALTH_LOG:-$safe/collection-health.txt}";shift 2
- local status=0 self_pid="" self_rc=0 timed_out=no out_lim=no wait_timed_out=0
+ local status=0 self_pid="" self_rc=0 timed_out=no forced_cleanup=no out_lim=no wait_timed_out=0
  local cap_budget_ms=$(( limit * 1000 )) cap_deadline_ms rem_ms id_budget_ms watch_sec wait_ms
  self_pid=$(exec /bin/sh -c 'echo $PPID') || self_rc=$?
  if [ "$self_rc" -eq 130 ] && [ "$finished" = 0 ]; then stop_reason=interrupted; finish; exit 130; fi
  [ -n "$self_pid" ] || self_pid="$$"
- # B14-15, B16-12, B21-19, B21-20: Start ONE CLOCK_MONOTONIC capture deadline BEFORE launch,
- # pass that exact absolute deadline into the process-group supervisor, drain descendants on every
- # leader exit, and apply the exact same completion clock check on identified and fallback paths!
+ /bin/rm -f "$raw/$name.timeout" "$raw/$name.forced-cleanup"
+ # B14-15, B16-12, B21-19, B21-20, B33-30: Start ONE CLOCK_MONOTONIC capture deadline BEFORE
+ # launch, pass that exact absolute deadline into the process-group supervisor, drain descendants
+ # on every leader exit, and track forced descendant cleanup (exit 123) separately from ok/timeout/unresolved!
  cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
  /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
-  my ($deadline_ms, $out_file, $err_file, $timeout_marker, @cmd) = @ARGV;
+  my ($deadline_ms, $out_file, $err_file, $timeout_marker, $forced_marker, @cmd) = @ARGV;
+  my $dl = $deadline_ms / 1000.0;
+  if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+   if (defined $timeout_marker && length($timeout_marker)) {
+    if (open(my $tf, ">", $timeout_marker)) { close($tf); }
+   }
+   exit 124;
+  }
   my $stop_sig = 0;
   $SIG{HUP}  = sub { $stop_sig ||= 1; };
   $SIG{INT}  = sub { $stop_sig ||= 2; };
@@ -761,12 +769,11 @@ capture(){
    exit 127;
   }
   POSIX::setpgid($cpid, $cpid);
-  my $dl = $deadline_ms / 1000.0;
-  my ($reaped, $st, $timed_out) = (0, 0, 0);
+  my ($reaped, $st, $timed_out, $reap_time) = (0, 0, 0, 0);
   while (!$reaped) {
    my $wp = waitpid($cpid, WNOHANG);
-   if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
-   if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
+   if ($wp == $cpid) { $st = $?; $reaped = 1; $reap_time = clock_gettime(CLOCK_MONOTONIC); last; }
+   if ($wp < 0) { $st = 1 << 8; $reaped = 1; $reap_time = clock_gettime(CLOCK_MONOTONIC); last; }
    if ($stop_sig) { last; }
    if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $timed_out = 1; last; }
    sleep 0.02;
@@ -801,12 +808,17 @@ capture(){
    exit 124 if $timed_out;
    exit(128 + ($stop_sig || 15));
   }
+  my $forced = 0;
   if (kill(0, -$cpid)) {
    my $now = clock_gettime(CLOCK_MONOTONIC);
    my $rem = $dl - $now;
    my $nat_dl = $now + ($rem > 0 ? ($rem < 0.15 ? $rem : 0.15) : 0);
    while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
    if (kill(0, -$cpid)) {
+    $forced = 1;
+    if (defined $forced_marker && length($forced_marker)) {
+     if (open(my $ff, ">", $forced_marker)) { print $ff "forced-cleanup=yes\n"; close($ff); }
+    }
     kill("TERM", -$cpid);
     my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
     while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
@@ -818,14 +830,15 @@ capture(){
    }
    exit 125 if kill(0, -$cpid);
   }
-  if (clock_gettime(CLOCK_MONOTONIC) > $dl) {
+  if ($reap_time > $dl || clock_gettime(CLOCK_MONOTONIC) > $dl) {
    if (defined $timeout_marker && length($timeout_marker)) {
     if (open(my $tf, ">", $timeout_marker)) { close($tf); }
    }
    exit 124;
   }
+  exit 123 if $forced;
   exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
- ' -- "$cap_deadline_ms" "$raw/$name.txt" "$raw/$name.stderr" "$raw/$name.timeout" "$@" </dev/null >/dev/null 2>&1 & capture_pid=$!
+ ' -- "$cap_deadline_ms" "$raw/$name.txt" "$raw/$name.stderr" "$raw/$name.timeout" "$raw/$name.forced-cleanup" "$@" </dev/null >/dev/null 2>&1 & capture_pid=$!
  local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
  local unresolved_owner=0
  wait_bounded_ms "$capture_pid" "$fast_ms" || :
@@ -834,6 +847,9 @@ capture(){
   completed_ms=$(mono_now_ms)
   if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
    unresolved_owner=1
+  fi
+  if [ -f "$raw/$name.forced-cleanup" ] || [ "$WAIT_EXIT_CODE" -eq 123 ]; then
+   forced_cleanup=yes
   fi
   if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
    wait_timed_out=1
@@ -872,6 +888,9 @@ capture(){
    if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
     unresolved_owner=1
    fi
+   if [ -f "$raw/$name.forced-cleanup" ] || [ "$WAIT_EXIT_CODE" -eq 123 ]; then
+    forced_cleanup=yes
+   fi
    if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
     # B15-23 & B23-28: Record timeout independently without hiding exit 125 unresolved ownership!
     wait_timed_out=1
@@ -901,6 +920,9 @@ capture(){
    if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
     unresolved_owner=1
    fi
+   if [ -f "$raw/$name.forced-cleanup" ] || [ "$WAIT_EXIT_CODE" -eq 123 ]; then
+    forced_cleanup=yes
+   fi
    if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$name.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
     wait_timed_out=1
     touch "$raw/$name.timeout"
@@ -910,16 +932,24 @@ capture(){
   fi
  fi
  fi
- # B14-16 & B23-28: Track timeout and unresolved worker ownership (125) independently, prioritizing
- # 125 over 124 while preserving BOTH health signals!
+ # B14-16, B23-28 & B33-30: Track timeout, forced descendant cleanup (123), and unresolved worker
+ # ownership (125) independently, prioritizing 125 > 124 > 123 while preserving EVERY health signal!
  if [ -f "$raw/$name.timeout" ] || [ "$wait_timed_out" -eq 1 ] || [ "$status" -eq 124 ]; then
   timed_out=yes
+ fi
+ if [ -f "$raw/$name.forced-cleanup" ] || [ "$status" -eq 123 ]; then
+  forced_cleanup=yes
  fi
  if [ "$unresolved_owner" -eq 1 ]; then
   status=125
   printf '%s unresolved-owner=yes\n' "$name" >> "$health_file"
  elif [ "$timed_out" = yes ]; then
   status=124
+ elif [ "$forced_cleanup" = yes ]; then
+  status=123
+ fi
+ if [ "$forced_cleanup" = yes ]; then
+  printf '%s forced-cleanup=yes\n' "$name" >> "$health_file"
  fi
  if [ "$status" = 153 ]; then out_lim=yes; fi
  capture_pid=;capture_lstart=;watchdog_pid=;watchdog_lstart=
@@ -929,13 +959,15 @@ capture(){
    baseline_state=unresolved
   elif [ "$timed_out" = yes ] || [ "$status" -eq 124 ]; then
    baseline_state=timed-out
+  elif [ "$forced_cleanup" = yes ] || [ "$status" -eq 123 ]; then
+   baseline_state=forced-cleanup
   elif [ "$status" -eq 0 ]; then
    baseline_state=ok
   else
    baseline_state=failed
   fi
  fi
- printf '%s exit=%s timeout=%s unresolved-owner=%s output-limit=%s\n' "$name" "$status" "$timed_out" "$([ "$unresolved_owner" -eq 1 ] && echo yes || echo no)" "$out_lim" >> "$health_file"
+ printf '%s exit=%s timeout=%s forced-cleanup=%s unresolved-owner=%s output-limit=%s\n' "$name" "$status" "$timed_out" "$forced_cleanup" "$([ "$unresolved_owner" -eq 1 ] && echo yes || echo no)" "$out_lim" >> "$health_file"
  return "$status"
 }
 # B15-21: Parent-owned supervisor for open-ended stream & sampler loops with stop channel + lifetime cap!
@@ -1377,8 +1409,8 @@ start_supervised_bg "$raw/samples.stop" "$((duration + 120))" "$raw/processes.tx
 ' _ "$raw/samples.stop"
 samples_pid=$!
 read_pid_lstart_retry "$samples_pid" 800; samples_lstart="$PID_LSTART"
-# B25-31: Preserve status 125 (unresolved owner) with priority over timeout/failed in both
-# collection-health.txt and config.txt/report.json!
+# B25-31 & B33-30: Preserve status 125 (unresolved owner), 124 (timed-out), and 123 (forced-cleanup)
+# in both collection-health.txt and config.txt/report.json so interrupted baselines never claim ok!
 if capture baseline 8 "$exe" --quicklook-diagnostics; then
  baseline_state=ok
  baseline_exit=0
@@ -1388,6 +1420,8 @@ else
   baseline_state=unresolved
  elif [ -f "$raw/baseline.timeout" ] || [ "$baseline_exit" -eq 124 ]; then
   baseline_state=timed-out
+ elif [ -f "$raw/baseline.forced-cleanup" ] || [ "$baseline_exit" -eq 123 ]; then
+  baseline_state=forced-cleanup
  else
   baseline_state=failed
  fi
@@ -1401,29 +1435,106 @@ if [ "$no_ui" = false ];then
  if capture self-test 40 "$exe" --quicklook-self-test --probe-token "$self_token";then
   if /usr/bin/grep -qx 'quicklook_preview=rendered' "$raw/self-test.txt";then self_state=rendered;else self_state=unconfirmed;fi
  else
+  self_exit=$?
   self_state=failed
-  if /usr/bin/grep -qx 'quicklook_preview=unconfirmed' "$raw/self-test.txt";then self_state=unconfirmed;fi
-  [ ! -f "$raw/self-test.timeout" ] || self_state=timed-out
+  if [ "$self_exit" -eq 125 ]; then
+   self_state=unresolved
+  elif [ -f "$raw/self-test.timeout" ] || [ "$self_exit" -eq 124 ]; then
+   self_state=timed-out
+  elif [ -f "$raw/self-test.forced-cleanup" ] || [ "$self_exit" -eq 123 ]; then
+   self_state=forced-cleanup
+  elif /usr/bin/grep -qx 'quicklook_preview=unconfirmed' "$raw/self-test.txt";then
+   self_state=unconfirmed
+  fi
  fi
  capture reveal 5 /usr/bin/open -R "$fixture" || echo "Finder reveal failed. Select this test file manually: $fixture"
  echo 'In Finder select the revealed test file, press Space ONCE, then return here.'
 fi
 printf 'Observation: %ss. Choose 1 rendered / 2 plain text / 3 blank / 4 error / 5 not checked (Ctrl+C keeps partial evidence).\n' "$duration"
-# B27-46: Bound observation waiting with CLOCK_MONOTONIC (`mono_now_ms`) instead of wall-clock
-# `$SECONDS`, clamping each iteration's wait by remaining monotonic milliseconds!
+# B27-46 & B33-43: Bound observation waiting with CLOCK_MONOTONIC (`mono_now_ms`), using a
+# millisecond-capable POSIX termios+select reader on TTYs (compatible with macOS Bash 3.2) and
+# rechecking the exact monotonic deadline BEFORE accepting any keypress!
+read_tty_key_until() {
+ local dl_ms=$1
+ /usr/bin/perl -MPOSIX -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC -e '
+  my ($deadline_ms) = @ARGV;
+  my $dl = $deadline_ms / 1000.0;
+  exit 124 if clock_gettime(CLOCK_MONOTONIC) >= $dl;
+  my $sig_got = 0;
+  $SIG{INT}  = sub { $sig_got ||= 2; };
+  $SIG{TERM} = sub { $sig_got ||= 15; };
+  my $fd = fileno(STDIN);
+  my $orig = POSIX::Termios->new();
+  my $have_tty = (defined $fd && POSIX::isatty($fd) && $orig->getattr($fd)) ? 1 : 0;
+  my $restore = sub {
+   if ($have_tty) {
+    $orig->setattr($fd, &POSIX::TCSANOW);
+   }
+  };
+  if ($have_tty) {
+   my $raw = POSIX::Termios->new();
+   $raw->getattr($fd);
+   my $lflag = $raw->getlflag();
+   $raw->setlflag($lflag & ~(&POSIX::ICANON | &POSIX::ECHO));
+   $raw->setcc(&POSIX::VMIN, 1);
+   $raw->setcc(&POSIX::VTIME, 0);
+   $raw->setattr($fd, &POSIX::TCSANOW);
+  }
+  my ($rc, $ch) = (124, "");
+  while (1) {
+   if ($sig_got) { $rc = 128 + $sig_got; last; }
+   my $now = clock_gettime(CLOCK_MONOTONIC);
+   my $rem = $dl - $now;
+   if ($rem <= 0) { $rc = 124; last; }
+   my $wait = $rem < 0.25 ? $rem : 0.25;
+   my $rin = "";
+   vec($rin, $fd, 1) = 1;
+   my $n = select($rin, undef, undef, $wait);
+   if ($sig_got) { $rc = 128 + $sig_got; last; }
+   if ($n < 0) {
+    next if $!{EINTR};
+    $rc = 2;
+    last;
+   }
+   if ($n > 0) {
+    if (clock_gettime(CLOCK_MONOTONIC) > $dl) { $rc = 124; last; }
+    my $buf = "";
+    my $r = POSIX::read($fd, $buf, 1);
+    if ($sig_got) { $rc = 128 + $sig_got; last; }
+    if (!defined $r || $r <= 0) { $rc = 2; last; }
+    if (clock_gettime(CLOCK_MONOTONIC) > $dl) { $rc = 124; last; }
+    $ch = $buf;
+    $rc = 0;
+    last;
+   }
+  }
+  $restore->();
+  print $ch if $rc == 0;
+  exit $rc;
+ ' -- "$dl_ms"
+}
 obs_deadline_ms=$(( $(mono_now_ms) + duration * 1000 ))
+tty_eof=0
 while true;do
  [ "$interrupted_rc" = 0 ] || break
  obs_now_ms=$(mono_now_ms)
  [ "$obs_now_ms" -lt "$obs_deadline_ms" ] || break
  obs_rem_ms=$(( obs_deadline_ms - obs_now_ms ))
- if [ -t 0 ];then
+ if [ -t 0 ] && [ "$tty_eof" -eq 0 ];then
   in_prompt_read=1
   read_rc=0
-  read -r -n 1 -t 1 answer || read_rc=$?
+  answer=$(read_tty_key_until "$obs_deadline_ms") || read_rc=$?
   in_prompt_read=0
+  if [ "$read_rc" -eq 130 ] && [ "$interrupted_rc" = 0 ]; then stop_reason=interrupted; interrupted_rc=130; fi
+  if [ "$read_rc" -eq 143 ] && [ "$interrupted_rc" = 0 ]; then stop_reason=terminated; interrupted_rc=143; fi
   [ "$interrupted_rc" = 0 ] || break
-  if [ "$read_rc" -eq 0 ];then
+  if [ "$read_rc" -eq 124 ]; then
+   break
+  elif [ "$read_rc" -eq 2 ]; then
+   tty_eof=1
+   continue
+  elif [ "$read_rc" -eq 0 ];then
+   [ "$(mono_now_ms)" -le "$obs_deadline_ms" ] || break
    case "$answer" in 1) observed=rendered;;2) observed=plain-text;;3) observed=blank;;4) observed=error;;5) observed=not-checked;;*) continue;;esac
    stop_reason=user-finished;break
   fi

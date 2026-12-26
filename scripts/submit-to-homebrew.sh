@@ -611,9 +611,9 @@ if [ "$REUSE_REMOTE_BRANCH" -eq 0 ]; then
     # validator on fresh submissions BEFORE pushing!
     validate_homebrew_cask_commit "$UPSTREAM_MASTER_OID" "$COMMIT_OID" "Submission branch" "$WORK_DIR/committed-branch-cask.rb"
 
-    # B20-13: Make fresh fork branch creation conditional on an absent ref so a branch appearing
-    # after lookup is rejected atomically instead of fast-forwarding an unverified branch!
-    git push --force-with-lease="refs/heads/${BRANCH}:" origin "${COMMIT_OID}:refs/heads/${BRANCH}"
+    # B20-13 & B33-10: Make fresh fork branch creation conditional on an absent ref and disable
+    # tag following so push.followTags=true never publishes unrelated local annotated tags!
+    git push --no-follow-tags --force-with-lease="refs/heads/${BRANCH}:" origin "${COMMIT_OID}:refs/heads/${BRANCH}"
     VERIFIED_PR_OID="$COMMIT_OID"
 fi
 

@@ -606,6 +606,16 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
             gate_w = None
             in_critical_launch = False
             raise _ProbeInterrupted(interrupted_sig)
+        # B33-20: Check remaining budget BEFORE releasing the child exec gate so a probe never
+        # starts executing after its advertised deadline has already elapsed!
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            os.close(gate_w)
+            gate_w = None
+            in_critical_launch = False
+            in_teardown = True
+            quiesced = _quiesce_probe_group(proc, pgid)
+            return (124 if quiesced else 125), '', 'probe deadline expired before releasing child launch gate\n'
         os.write(gate_w, b'G')
         os.close(gate_w)
         gate_w = None
@@ -636,18 +646,35 @@ def _run_probe_bounded(cmd: list[str], timeout_sec: float) -> tuple[int, str, st
             quiesced = _quiesce_probe_group(proc, pgid) if _group_alive(pgid) else True
             return (124 if quiesced else 125), stdout or '', (stderr or '') + '\nprobe completed after deadline\n'
         if _group_alive(pgid):
-            grace_dl = time.monotonic() + 0.15
+            # B33-20 & B33-22: Cap natural descendant drain strictly at `deadline`, recheck expiry
+            # after draining, and distinguish confirmed forced cleanup (`123`) from genuinely
+            # unresolved process groups (`125`)!
+            grace_dl = min(deadline, time.monotonic() + 0.15)
             while _group_alive(pgid) and time.monotonic() < grace_dl:
-                time.sleep(0.02)
+                rem_g = grace_dl - time.monotonic()
+                if rem_g <= 0:
+                    break
+                time.sleep(min(0.02, rem_g))
+            after_drain = time.monotonic()
             if _group_alive(pgid):
                 in_teardown = True
                 quiesced = _quiesce_probe_group(proc, pgid)
+                if after_drain >= deadline:
+                    note = (
+                        'probe descendants exceeded deadline and required cleanup'
+                        if quiesced
+                        else 'probe descendants exceeded deadline and remained unresolved'
+                    )
+                    return (124 if quiesced else 125), stdout or '', (stderr or '') + f'\n{note}\n'
                 note = (
                     'probe leader exited while surviving descendants required forced cleanup'
                     if quiesced
                     else 'probe leader exited while surviving descendants remained unresolved'
                 )
-                return 125, stdout or '', (stderr or '') + f'\n{note}\n'
+                return (123 if quiesced else 125), stdout or '', (stderr or '') + f'\n{note}\n'
+            if after_drain > deadline:
+                _unregister_stage_child_pgid(pgid)
+                return 124, stdout or '', (stderr or '') + '\nprobe descendants drained after deadline\n'
         # B26-29: Normalize negative Python signal return codes to `128 + signal` so the outer
         # runner and stage supervisor classify child signals as `interrupted`!
         _unregister_stage_child_pgid(pgid)
@@ -839,10 +866,11 @@ def main(argv: list[str]) -> int:
             (out / (name + '-result.json')).write_text(stdout)
             (out / (name + '.log')).write_text(stderr)
             if rc != 0:
-                # B28-53: Preserve and classify inner/outer timeout exit 124 as `timed-out` instead
-                # of collapsing it into an ordinary assertion failure!
+                # B28-53 & B33-22: Preserve distinct classifications for timeout (124),
+                # confirmed-drained forced cleanup (123), unresolved group (125), and signals (>128)!
                 stage_status = (
                     'timed-out' if rc == 124 else
+                    'forced-cleanup' if rc == 123 else
                     'unresolved-group' if rc == 125 else
                     'interrupted' if rc > 128 else
                     'failed'
@@ -868,7 +896,7 @@ def main(argv: list[str]) -> int:
                     ) + '\n'
                 )
                 sys.stderr.write(f'HTTP math resource probe {stage_status} for {name} (exit {rc}): {out}\n')
-                return rc if rc in (124, 125) or rc > 128 else 1
+                return rc if rc in (123, 124, 125) or rc > 128 else 1
 
         ok, snapshot, errors = evaluate_observation(server, drain_timeout=5.0)
         (out / 'requests.json').write_text(json.dumps(snapshot, indent=2) + '\n')

@@ -1,0 +1,244 @@
+import XCTest
+import WebKit
+
+/// Deterministic correctness tests for BenchmarkWebViewHarness, RenderBenchmarkTests configuration,
+/// and bounded subprocess test-isolation helpers.
+///
+/// Kept separate from `RenderBenchmarkTests` so routine `make test`, CI, and release-build jobs
+/// (which skip the slow timing workload via `-skip-testing:MarkdownTests/RenderBenchmarkTests`)
+/// always exercise these contracts (B33-41).
+@MainActor
+final class RenderBenchmarkHarnessTests: XCTestCase {
+
+    // MARK: - B31-31, B31-32 & B33-41: Swift roundtrip, async rejection, malformed payloads
+
+    func testBenchmarkHarnessMeasuresSwiftRoundtripAndRejectsAsyncErrorsWithoutHanging() async throws {
+        let harness = BenchmarkWebViewHarness()
+        defer { harness.dispose() }
+        try await harness.loadAndWaitForReady()
+
+        // 1. Normal render measures Swift roundtrip >= JS duration (positive finite values).
+        let ok = try await harness.renderMarkdown("# Hello\n\nWorld", timeoutSeconds: 10.0)
+        XCTAssertGreaterThan(ok.roundtripMs, 0)
+        XCTAssertGreaterThanOrEqual(ok.jsDurationMs, 0)
+        XCTAssertGreaterThan(ok.htmlLength, 0)
+
+        // 2. Async rejection settles promptly with structured error (does NOT hang).
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            harness.webView.evaluateJavaScript("window.renderMarkdown = () => Promise.reject(new Error('synthetic-bench-reject')); undefined;") { _, err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            }
+        }
+        let rejectStart = DispatchTime.now().uptimeNanoseconds
+        do {
+            _ = try await harness.renderMarkdown("# Reject", timeoutSeconds: 5.0)
+            XCTFail("Expected async renderMarkdown rejection to throw")
+        } catch {
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - rejectStart) / 1_000_000.0
+            XCTAssertLessThan(elapsedMs, 3000.0, "Async rejection must settle promptly without waiting for timeout")
+            XCTAssertTrue(error.localizedDescription.contains("synthetic-bench-reject"), "Unexpected error: \(error)")
+        }
+
+        // 3. Malformed benchResult payload settles promptly with structured error (does NOT hang).
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            harness.webView.evaluateJavaScript(
+                "window.__benchRender = function() { window.webkit.messageHandlers.benchResult.postMessage('not-json'); }; undefined;"
+            ) { _, err in
+                if let err { cont.resume(throwing: err) } else { cont.resume() }
+            }
+        }
+        let malStart = DispatchTime.now().uptimeNanoseconds
+        do {
+            _ = try await harness.renderMarkdown("# Malformed", timeoutSeconds: 5.0)
+            XCTFail("Expected malformed benchResult to throw")
+        } catch {
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - malStart) / 1_000_000.0
+            XCTAssertLessThan(elapsedMs, 3000.0, "Malformed benchResult must settle promptly without hanging")
+            XCTAssertTrue(error.localizedDescription.contains("Malformed"), "Unexpected error: \(error)")
+        }
+    }
+
+    // MARK: - B32-31 & B33-41: Validated benchmark run count overrides
+
+    func testConfiguredRunCountsHonorsValidatedOverrides() {
+        let defaults = RenderBenchmarkTests.configuredRunCounts(env: [:])
+        XCTAssertEqual(defaults.warmup, 3)
+        XCTAssertEqual(defaults.iterations, 10)
+        XCTAssertEqual(defaults.cold, 3)
+
+        let overridden = RenderBenchmarkTests.configuredRunCounts(env: [
+            "TEST_RUNNER_BENCH_WARMUP": "1",
+            "TEST_RUNNER_BENCH_ITERATIONS": "2",
+            "TEST_RUNNER_BENCH_COLD_RUNS": "4",
+        ])
+        XCTAssertEqual(overridden.warmup, 1)
+        XCTAssertEqual(overridden.iterations, 2)
+        XCTAssertEqual(overridden.cold, 4)
+
+        let zeroWarmup = RenderBenchmarkTests.configuredRunCounts(env: [
+            "BENCH_WARMUP": "0",
+            "BENCH_ITERATIONS": "1",
+            "BENCH_COLD_RUNS": "1",
+        ])
+        XCTAssertEqual(zeroWarmup.warmup, 0)
+        XCTAssertEqual(zeroWarmup.iterations, 1)
+        XCTAssertEqual(zeroWarmup.cold, 1)
+
+        let invalid = RenderBenchmarkTests.configuredRunCounts(env: [
+            "BENCH_WARMUP": "-1",
+            "BENCH_ITERATIONS": "0",
+            "BENCH_COLD_RUNS": "abc",
+        ])
+        XCTAssertEqual(invalid.warmup, 3)
+        XCTAssertEqual(invalid.iterations, 10)
+        XCTAssertEqual(invalid.cold, 3)
+    }
+
+    // MARK: - B33-28: Render deadline covers initial setup JS round trip + termination + idempotency
+
+    func testBenchmarkHarnessTimeoutCoversStalledSetupRoundTrip() async {
+        let harness = BenchmarkWebViewHarness()
+        defer { harness.dispose() }
+        var capturedSetupCompletion: ((Any?, Error?) -> Void)?
+        var evalCount = 0
+        harness.evaluateJS = { _, completion in
+            evalCount += 1
+            capturedSetupCompletion = completion
+            // Intentionally never invoke completion to simulate unresponsive WebContent during setup.
+        }
+
+        let start = DispatchTime.now().uptimeNanoseconds
+        do {
+            _ = try await harness.renderMarkdown("# Stalled setup", timeoutSeconds: 0.15)
+            XCTFail("Expected stalled setup evaluateJavaScript to time out")
+        } catch let error as NSError {
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0
+            XCTAssertEqual(error.domain, "Benchmark")
+            XCTAssertEqual(error.code, 6, "Expected timeout code 6, got \(error)")
+            XCTAssertLessThan(elapsedMs, 2000.0, "Setup stall must settle promptly at timeoutSeconds")
+            XCTAssertEqual(evalCount, 1, "Must not invoke render JS after stalled setup timed out")
+        }
+
+        // Late setup completion arriving after timeout must be ignored idempotently without double-resuming or invoking render JS.
+        capturedSetupCompletion?(nil, nil)
+        try? await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertEqual(evalCount, 1)
+    }
+
+    func testBenchmarkHarnessWebContentTerminationDuringSetupSettlesImmediately() async {
+        let harness = BenchmarkWebViewHarness()
+        defer { harness.dispose() }
+        var evalCount = 0
+        harness.evaluateJS = { [weak harness] _, _ in
+            evalCount += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+                if let harness {
+                    harness.webViewWebContentProcessDidTerminate(harness.webView)
+                }
+            }
+        }
+
+        let start = DispatchTime.now().uptimeNanoseconds
+        do {
+            _ = try await harness.renderMarkdown("# Crash during setup", timeoutSeconds: 5.0)
+            XCTFail("Expected WebContent termination during setup to throw")
+        } catch let error as NSError {
+            let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0
+            XCTAssertEqual(error.domain, "Benchmark")
+            XCTAssertEqual(error.code, 10, "Expected WebContent crash code 10, got \(error)")
+            XCTAssertLessThan(elapsedMs, 2000.0)
+            XCTAssertEqual(evalCount, 1)
+        }
+    }
+
+    func testBenchmarkHarnessSetupErrorSettlesImmediately() async {
+        let harness = BenchmarkWebViewHarness()
+        defer { harness.dispose() }
+        var evalCount = 0
+        harness.evaluateJS = { _, completion in
+            evalCount += 1
+            completion(nil, NSError(domain: "TestSetup", code: 42, userInfo: [NSLocalizedDescriptionKey: "synthetic-setup-fail"]))
+        }
+
+        do {
+            _ = try await harness.renderMarkdown("# Setup error", timeoutSeconds: 5.0)
+            XCTFail("Expected setup error to throw")
+        } catch let error as NSError {
+            XCTAssertEqual(error.domain, "TestSetup")
+            XCTAssertEqual(error.code, 42)
+            XCTAssertEqual(evalCount, 1)
+        }
+    }
+
+    // MARK: - B33-36: runBoundedSubprocess cleans up temporary directory if stdin write fails
+
+    func testBoundedSubprocessCleansTempDirectoryWhenStdinWriteFails() throws {
+        let scratchRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("flux-b33-36-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: scratchRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: scratchRoot) }
+
+        do {
+            _ = try runBoundedSubprocess(
+                executable: "/usr/bin/true",
+                arguments: [],
+                stdinData: Data("payload".utf8),
+                timeout: 2.0,
+                temporaryParentDirectory: scratchRoot,
+                writeStdin: { _, _ in
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC), userInfo: [NSLocalizedDescriptionKey: "synthetic disk full"])
+                }
+            )
+            XCTFail("Expected synthetic stdin write failure to throw")
+        } catch let error as NSError {
+            XCTAssertEqual(error.domain, NSPOSIXErrorDomain)
+            XCTAssertEqual(error.code, Int(ENOSPC))
+        }
+
+        let remaining = try FileManager.default.contentsOfDirectory(atPath: scratchRoot.path)
+        XCTAssertTrue(remaining.isEmpty, "Failed stdin write must not leave behind flux-subproc temp directory: \(remaining)")
+    }
+
+    // MARK: - B33-46: Oversized finite timeouts and grace periods saturate instead of trapping
+
+    func testMonotonicDeadlineNanosAndBoundedWaitSaturateOversizedFiniteBudgets() throws {
+        // Direct boundary checks with synthetic clock values.
+        XCTAssertEqual(monotonicDeadlineNanos(after: 20_000_000_000.0, from: 1_000), UInt64.max)
+        XCTAssertEqual(monotonicDeadlineNanos(after: Double.greatestFiniteMagnitude, from: 0), UInt64.max)
+        XCTAssertEqual(monotonicDeadlineNanos(after: .infinity, from: 1_000), 1_000 + 10_000_000)
+        XCTAssertEqual(monotonicDeadlineNanos(after: .nan, from: 1_000), 1_000 + 10_000_000)
+
+        // Synthetic clock wait with oversized termGrace and killGrace must not trap.
+        var clock: UInt64 = 1_000
+        var polls = 0
+        let outcome = evaluateBoundedSubprocessWaitDetailed(
+            mainDeadline: 1_000,
+            termGrace: 20_000_000_000.0,
+            killGrace: 20_000_000_000.0,
+            nowNanos: { clock },
+            sleepSeconds: { _ in clock += 10_000_000 },
+            pollLeader: {
+                polls += 1
+                return polls >= 2 ? .exited(0) : .running
+            },
+            isGroupAlive: { polls < 2 },
+            sendTerm: {},
+            sendKill: {}
+        )
+        XCTAssertTrue(outcome.timedOut)
+        XCTAssertFalse(outcome.unresolvedOwnership)
+        XCTAssertEqual(outcome.terminationStatus, 124)
+
+        // Real bounded subprocess with 20_000_000_000s timeout must complete cleanly without trapping!
+        let result = try runBoundedSubprocess(
+            executable: "/usr/bin/true",
+            arguments: [],
+            timeout: 20_000_000_000.0,
+            termGrace: 20_000_000_000.0,
+            killGrace: 20_000_000_000.0
+        )
+        XCTAssertEqual(result.terminationStatus, 0)
+        XCTAssertFalse(result.timedOut)
+        XCTAssertFalse(result.unresolvedOwnership)
+    }
+}

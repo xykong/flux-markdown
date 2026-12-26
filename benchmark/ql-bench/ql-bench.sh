@@ -42,29 +42,47 @@ parse_args() {
 
 parse_args "$@"
 
-if ! [[ "$WARMUP_RUNS" =~ ^[0-9]+$ ]]; then
+if ! [[ "$WARMUP_RUNS" =~ ^[0-9]{1,6}$ ]]; then
     echo "ERROR: --warmup must be a non-negative integer (got '$WARMUP_RUNS')" >&2
     exit 1
 fi
-if ! [[ "$BENCH_RUNS" =~ ^[1-9][0-9]*$ ]]; then
+# B33-40: Normalize validated decimal counts via base-10 arithmetic so zero-padded values like
+# 010 or 08 never get interpreted as octal or trigger arithmetic syntax errors in Bash loops!
+WARMUP_RUNS=$((10#$WARMUP_RUNS))
+if ! [[ "$BENCH_RUNS" =~ ^[0-9]{1,6}$ ]] || (( 10#$BENCH_RUNS < 1 )); then
     echo "ERROR: --iterations must be a positive integer >= 1 (got '$BENCH_RUNS')" >&2
     exit 1
 fi
+BENCH_RUNS=$((10#$BENCH_RUNS))
 
 # ─── Dependencies ─────────────────────────────────────────────────────────────
 command -v "$QLMANAGE_BIN" &>/dev/null || { echo "ERROR: qlmanage not found ($QLMANAGE_BIN)" >&2; exit 1; }
 command -v python3         &>/dev/null || { echo "ERROR: python3 not found" >&2; exit 1; }
 command -v bc              &>/dev/null || { echo "ERROR: bc not found" >&2; exit 1; }
 
-# B31-35 & B32-26: Create an exclusive private temporary directory via mktemp -d, install the
-# cleanup trap ONLY after creation succeeds, and preserve TEMP_DIR if any qlmanage child group
-# remained unresolved so cleanup never deletes a live worker's sample directory!
+# B31-35, B32-26 & B33-09: Create an exclusive private temporary directory via mktemp -d, install
+# cleanup ONLY after creation succeeds, and require POSITIVE group-drain evidence for every
+# launched qlmanage step before removing TEMP_DIR (preserving TEMP_DIR independently of marker
+# writes whenever ownership is unresolved or interrupted before drain confirmation!).
 mkdir -p "$RESULTS_DIR"
 TEMP_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/ql-bench.XXXXXX")
 UNRESOLVED_QL_GROUP_MARKER="$TEMP_DIR/.unresolved-ql-group"
+STEP_DRAINED_RECEIPT="$TEMP_DIR/.step-drained"
+QL_ACTIVE_STEP_IN_FLIGHT=0
+QL_ANY_UNRESOLVED=0
 cleanup_temp_dir() {
+    local preserve_reason=""
     if [[ -n "${UNRESOLVED_QL_GROUP_MARKER:-}" && -f "$UNRESOLVED_QL_GROUP_MARKER" ]]; then
-        echo "⚠️  Preserving $TEMP_DIR because a qlmanage worker group remained unresolved." >&2
+        preserve_reason="unresolved marker present"
+    elif [[ "${QL_ANY_UNRESOLVED:-0}" -ne 0 ]]; then
+        preserve_reason="a qlmanage step did not confirm process-group drain"
+    elif [[ "${QL_ACTIVE_STEP_IN_FLIGHT:-0}" -ne 0 ]]; then
+        if [[ ! -f "${STEP_DRAINED_RECEIPT:-}" ]] || [[ "$(cat "$STEP_DRAINED_RECEIPT" 2>/dev/null || true)" != "drained" ]]; then
+            preserve_reason="interrupted before positive process-group drain confirmation"
+        fi
+    fi
+    if [[ -n "$preserve_reason" ]]; then
+        echo "⚠️  Preserving $TEMP_DIR ($preserve_reason)." >&2
         return
     fi
     if [[ -n "${TEMP_DIR:-}" && -d "$TEMP_DIR" && ! -L "$TEMP_DIR" ]]; then
@@ -73,15 +91,40 @@ cleanup_temp_dir() {
 }
 trap cleanup_temp_dir EXIT
 
-# ─── Reset QuickLook cache (B31-34, B32-26: track leader exit & group quiescence independently) ──
+# ─── Reset QuickLook cache (B31-34, B32-26, B33-09, B33-26) ──
 reset_ql_cache() {
-    python3 - "$QLMANAGE_BIN" "$QL_SAMPLE_TIMEOUT" "$QL_RESET_SLEEP" "$UNRESOLVED_QL_GROUP_MARKER" <<'PYEOF'
+    rm -f "$STEP_DRAINED_RECEIPT"
+    QL_ACTIVE_STEP_IN_FLIGHT=1
+    local rc=0
+    python3 - "$QLMANAGE_BIN" "$QL_SAMPLE_TIMEOUT" "$QL_RESET_SLEEP" "$UNRESOLVED_QL_GROUP_MARKER" "$STEP_DRAINED_RECEIPT" <<'PYEOF' || rc=$?
 import errno, os, signal, subprocess, sys, time
 
 ql_bin = sys.argv[1]
 timeout_s = float(sys.argv[2])
 sleep_s = float(sys.argv[3])
 unresolved_marker = sys.argv[4]
+drained_receipt = sys.argv[5]
+
+class _SignalStop(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"signal {signum}")
+        self.signum = signum
+
+_in_cleanup = False
+_deferred_sig = 0
+
+def _handle_sig(signum, _frame):
+    global _deferred_sig
+    if not _deferred_sig:
+        _deferred_sig = signum
+    if not _in_cleanup:
+        raise _SignalStop(signum)
+
+for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    try:
+        signal.signal(_sig, _handle_sig)
+    except OSError:
+        pass
 
 def pgid_alive(pgid: int) -> bool:
     try:
@@ -92,34 +135,55 @@ def pgid_alive(pgid: int) -> bool:
     except PermissionError:
         return True
 
-def quiesce_group(proc: subprocess.Popen) -> bool:
-    """Escalate TERM -> KILL on the whole process group while polling BOTH leader reap AND group
-    liveness independently so an exited leader never skips KILL for a surviving child (B32-26)."""
+def quiesce_group(proc: subprocess.Popen, natural_grace_s: float = 0.05) -> str:
+    """Return 'natural' (already exited without signaling), 'forced-cleanup' (required TERM/KILL
+    but confirmed drained), or 'unresolved' (still alive after KILL)."""
+    global _in_cleanup
     pgid = proc.pid
     def _done() -> bool:
         return proc.poll() is not None and not pgid_alive(pgid)
     if _done():
-        return True
+        return "natural"
+    _in_cleanup = True
     try:
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        pass
-    td = time.monotonic() + 1.5
-    while time.monotonic() < td:
+        if natural_grace_s > 0 and proc.poll() is not None:
+            nat_dl = time.monotonic() + natural_grace_s
+            while time.monotonic() < nat_dl:
+                if _done():
+                    return "natural"
+                time.sleep(0.01)
         if _done():
-            return True
-        time.sleep(0.02)
-    if not _done():
+            return "natural"
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGTERM)
         except OSError:
             pass
-        kd = time.monotonic() + 2.0
-        while time.monotonic() < kd:
+        td = time.monotonic() + 1.5
+        while time.monotonic() < td:
             if _done():
-                return True
+                return "forced-cleanup"
             time.sleep(0.02)
-    return _done()
+        if not _done():
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            kd = time.monotonic() + 2.0
+            while time.monotonic() < kd:
+                if _done():
+                    return "forced-cleanup"
+                time.sleep(0.02)
+        return "forced-cleanup" if _done() else "unresolved"
+    finally:
+        _in_cleanup = False
+
+def write_drained() -> None:
+    tmp = drained_receipt + f".tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as df:
+        df.write("drained\n")
+        df.flush()
+        os.fsync(df.fileno())
+    os.replace(tmp, drained_receipt)
 
 def run_bounded(argv: list[str], label: str) -> None:
     proc = subprocess.Popen(
@@ -129,44 +193,117 @@ def run_bounded(argv: list[str], label: str) -> None:
         start_new_session=True,
     )
     timed_out = False
+    interrupted_sig = 0
     err = b""
+    outcome = "unresolved"
     try:
-        _, err = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-    quiesced = quiesce_group(proc)
-    if not quiesced:
+        try:
+            _, err = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        except _SignalStop as exc:
+            interrupted_sig = exc.signum
+        except KeyboardInterrupt:
+            interrupted_sig = signal.SIGINT
+        finally:
+            nat_grace = 0.0 if (timed_out or interrupted_sig or _deferred_sig) else 0.05
+            outcome = quiesce_group(proc, natural_grace_s=nat_grace)
+    except BaseException:
+        if outcome == "unresolved":
+            outcome = quiesce_group(proc, natural_grace_s=0.0)
+        if outcome == "unresolved":
+            try:
+                with open(unresolved_marker, "w", encoding="utf-8") as mf:
+                    mf.write(f"pgid={proc.pid}\nlabel={label}\n")
+            except OSError:
+                pass
+            raise SystemExit(125)
+        raise
+
+    if outcome == "unresolved":
         try:
             with open(unresolved_marker, "w", encoding="utf-8") as mf:
                 mf.write(f"pgid={proc.pid}\nlabel={label}\n")
         except OSError:
             pass
         raise SystemExit(125)
+    sig_out = interrupted_sig or _deferred_sig
+    if sig_out:
+        write_drained()
+        raise SystemExit(128 + sig_out)
     if timed_out:
-        raise SystemExit(f"ERROR: QuickLook cache reset ({label}) timed out after {timeout_s}s")
+        write_drained()
+        sys.stderr.write(f"ERROR: QuickLook cache reset ({label}) timed out after {timeout_s}s\n")
+        raise SystemExit(124)
+    if outcome == "forced-cleanup":
+        write_drained()
+        sys.stderr.write(f"ERROR: QuickLook cache reset ({label}) required forced cleanup of surviving worker descendants\n")
+        raise SystemExit(123)
     if proc.returncode != 0:
+        write_drained()
         detail = (err or b"").decode("utf-8", "replace").strip()
-        raise SystemExit(f"ERROR: QuickLook cache reset ({label}) failed (rc={proc.returncode}): {detail}")
+        sys.stderr.write(f"ERROR: QuickLook cache reset ({label}) failed (rc={proc.returncode}): {detail}\n")
+        raise SystemExit(1)
 
-run_bounded([ql_bin, "-r"], "qlmanage -r")
-run_bounded([ql_bin, "-r", "cache"], "qlmanage -r cache")
-if sleep_s > 0:
-    time.sleep(sleep_s)
+try:
+    run_bounded([ql_bin, "-r"], "qlmanage -r")
+    run_bounded([ql_bin, "-r", "cache"], "qlmanage -r cache")
+    write_drained()
+    if sleep_s > 0:
+        time.sleep(sleep_s)
+except _SignalStop as exc:
+    write_drained()
+    raise SystemExit(128 + exc.signum)
+except KeyboardInterrupt:
+    write_drained()
+    raise SystemExit(130)
 PYEOF
+    if [[ -f "$UNRESOLVED_QL_GROUP_MARKER" ]] || [[ ! -f "$STEP_DRAINED_RECEIPT" ]] || [[ "$(cat "$STEP_DRAINED_RECEIPT" 2>/dev/null || true)" != "drained" ]]; then
+        QL_ANY_UNRESOLVED=1
+        [[ "$rc" -eq 0 ]] && rc=125
+    else
+        QL_ACTIVE_STEP_IN_FLIGHT=0
+    fi
+    return "$rc"
 }
 
-# ─── Measure qlmanage -t for one file, requiring rc=0, fresh PNG & confirmed group quiescence (B31-34, B32-26) ──
+# ─── Measure qlmanage -t for one file (B31-34, B32-26, B33-09, B33-26) ──
 measure_one() {
     local filepath="$1"
     local out_dir="$2"
-    python3 - "$QLMANAGE_BIN" "$THUMBNAIL_SIZE" "$out_dir" "$filepath" "$QL_SAMPLE_TIMEOUT" "$UNRESOLVED_QL_GROUP_MARKER" <<'PYEOF'
+    local ms_out_file="$3"
+    rm -f "$STEP_DRAINED_RECEIPT" "$ms_out_file"
+    QL_ACTIVE_STEP_IN_FLIGHT=1
+    local rc=0
+    python3 - "$QLMANAGE_BIN" "$THUMBNAIL_SIZE" "$out_dir" "$filepath" "$QL_SAMPLE_TIMEOUT" "$UNRESOLVED_QL_GROUP_MARKER" "$STEP_DRAINED_RECEIPT" "$ms_out_file" <<'PYEOF' || rc=$?
 import os, signal, stat, subprocess, sys, tempfile, time
 from pathlib import Path
 
-ql_bin, size, out_dir, filepath, timeout_raw, unresolved_marker = sys.argv[1:7]
+ql_bin, size, out_dir, filepath, timeout_raw, unresolved_marker, drained_receipt, ms_out_file = sys.argv[1:9]
 timeout_s = float(timeout_raw)
 sample_dir = Path(tempfile.mkdtemp(prefix="sample-", dir=out_dir))
 group_quiesced = False
+
+class _SignalStop(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"signal {signum}")
+        self.signum = signum
+
+_in_cleanup = False
+_deferred_sig = 0
+
+def _handle_sig(signum, _frame):
+    global _deferred_sig
+    if not _deferred_sig:
+        _deferred_sig = signum
+    if not _in_cleanup:
+        raise _SignalStop(signum)
+
+for _sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    try:
+        signal.signal(_sig, _handle_sig)
+    except OSError:
+        pass
 
 def pgid_alive(pgid: int) -> bool:
     try:
@@ -177,33 +314,55 @@ def pgid_alive(pgid: int) -> bool:
     except PermissionError:
         return True
 
-def quiesce_group(proc: subprocess.Popen) -> bool:
+def quiesce_group(proc: subprocess.Popen, natural_grace_s: float = 0.05) -> str:
+    global _in_cleanup
     pgid = proc.pid
     def _done() -> bool:
         return proc.poll() is not None and not pgid_alive(pgid)
     if _done():
-        return True
+        return "natural"
+    _in_cleanup = True
     try:
-        os.killpg(pgid, signal.SIGTERM)
-    except OSError:
-        pass
-    td = time.monotonic() + 1.5
-    while time.monotonic() < td:
+        if natural_grace_s > 0 and proc.poll() is not None:
+            nat_dl = time.monotonic() + natural_grace_s
+            while time.monotonic() < nat_dl:
+                if _done():
+                    return "natural"
+                time.sleep(0.01)
         if _done():
-            return True
-        time.sleep(0.02)
-    if not _done():
+            return "natural"
         try:
-            os.killpg(pgid, signal.SIGKILL)
+            os.killpg(pgid, signal.SIGTERM)
         except OSError:
             pass
-        kd = time.monotonic() + 2.0
-        while time.monotonic() < kd:
+        td = time.monotonic() + 1.5
+        while time.monotonic() < td:
             if _done():
-                return True
+                return "forced-cleanup"
             time.sleep(0.02)
-    return _done()
+        if not _done():
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            kd = time.monotonic() + 2.0
+            while time.monotonic() < kd:
+                if _done():
+                    return "forced-cleanup"
+                time.sleep(0.02)
+        return "forced-cleanup" if _done() else "unresolved"
+    finally:
+        _in_cleanup = False
 
+def write_drained() -> None:
+    tmp = drained_receipt + f".tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as df:
+        df.write("drained\n")
+        df.flush()
+        os.fsync(df.fileno())
+    os.replace(tmp, drained_receipt)
+
+proc = None
 try:
     t0 = time.monotonic_ns()
     proc = subprocess.Popen(
@@ -213,13 +372,39 @@ try:
         start_new_session=True,
     )
     timed_out = False
+    interrupted_sig = 0
     err = b""
+    t1 = None
+    outcome = "unresolved"
     try:
-        _, err = proc.communicate(timeout=timeout_s)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-    group_quiesced = quiesce_group(proc)
-    if not group_quiesced:
+        try:
+            _, err = proc.communicate(timeout=timeout_s)
+            t1 = time.monotonic_ns()
+        except subprocess.TimeoutExpired:
+            timed_out = True
+        except _SignalStop as exc:
+            interrupted_sig = exc.signum
+        except KeyboardInterrupt:
+            interrupted_sig = signal.SIGINT
+        finally:
+            nat_grace = 0.0 if (timed_out or interrupted_sig or _deferred_sig) else 0.05
+            outcome = quiesce_group(proc, natural_grace_s=nat_grace)
+    except BaseException:
+        if outcome == "unresolved":
+            outcome = quiesce_group(proc, natural_grace_s=0.0)
+        if outcome != "unresolved":
+            group_quiesced = True
+            write_drained()
+        else:
+            try:
+                with open(unresolved_marker, "w", encoding="utf-8") as mf:
+                    mf.write(f"pgid={proc.pid}\nsample_dir={sample_dir}\n")
+            except OSError:
+                pass
+            raise SystemExit(125)
+        raise
+
+    if outcome == "unresolved":
         try:
             with open(unresolved_marker, "w", encoding="utf-8") as mf:
                 mf.write(f"pgid={proc.pid}\nsample_dir={sample_dir}\n")
@@ -227,12 +412,25 @@ try:
             pass
         sys.stderr.write(f"ERROR: qlmanage -t worker group pgid={proc.pid} did not quiesce; preserving {sample_dir}\n")
         raise SystemExit(125)
+
+    group_quiesced = True
+    write_drained()
+
+    sig_out = interrupted_sig or _deferred_sig
+    if sig_out:
+        raise SystemExit(128 + sig_out)
     if timed_out:
-        raise SystemExit(f"ERROR: qlmanage -t timed out after {timeout_s}s for {filepath}")
-    elapsed_ms = (time.monotonic_ns() - t0) / 1_000_000.0
+        sys.stderr.write(f"ERROR: qlmanage -t timed out after {timeout_s}s for {filepath}\n")
+        raise SystemExit(124)
+    # B33-26: Never accept a sample whose worker group required forced TERM/KILL cleanup!
+    if outcome == "forced-cleanup":
+        sys.stderr.write(f"ERROR: qlmanage -t required forced cleanup of surviving worker descendants for {filepath}; sample discarded\n")
+        raise SystemExit(123)
+    elapsed_ms = ((t1 if t1 is not None else time.monotonic_ns()) - t0) / 1_000_000.0
     if proc.returncode != 0:
         detail = (err or b"").decode("utf-8", "replace").strip()
-        raise SystemExit(f"ERROR: qlmanage -t failed (rc={proc.returncode}) for {filepath}: {detail}")
+        sys.stderr.write(f"ERROR: qlmanage -t failed (rc={proc.returncode}) for {filepath}: {detail}\n")
+        raise SystemExit(1)
     pngs = []
     for entry in sorted(sample_dir.iterdir()):
         if not entry.name.lower().endswith(".png"):
@@ -241,8 +439,20 @@ try:
         if stat.S_ISREG(st.st_mode) and st.st_size > 0:
             pngs.append(entry)
     if not pngs:
-        raise SystemExit(f"ERROR: qlmanage -t exited 0 without producing a nonempty PNG thumbnail for {filepath}")
-    print(f"{elapsed_ms:.3f}")
+        sys.stderr.write(f"ERROR: qlmanage -t exited 0 without producing a nonempty PNG thumbnail for {filepath}\n")
+        raise SystemExit(1)
+    with open(ms_out_file, "w", encoding="utf-8") as outf:
+        outf.write(f"{elapsed_ms:.3f}\n")
+except _SignalStop as exc:
+    if proc is None:
+        group_quiesced = True
+        write_drained()
+    raise SystemExit(128 + exc.signum)
+except KeyboardInterrupt:
+    if proc is None:
+        group_quiesced = True
+        write_drained()
+    raise SystemExit(130)
 finally:
     if group_quiesced:
         for entry in list(sample_dir.iterdir()):
@@ -255,6 +465,13 @@ finally:
         except OSError:
             pass
 PYEOF
+    if [[ -f "$UNRESOLVED_QL_GROUP_MARKER" ]] || [[ ! -f "$STEP_DRAINED_RECEIPT" ]] || [[ "$(cat "$STEP_DRAINED_RECEIPT" 2>/dev/null || true)" != "drained" ]]; then
+        QL_ANY_UNRESOLVED=1
+        [[ "$rc" -eq 0 ]] && rc=125
+    else
+        QL_ACTIVE_STEP_IN_FLIGHT=0
+    fi
+    return "$rc"
 }
 
 # ─── Python stats (portable, no jq needed) ────────────────────────────────────
@@ -312,6 +529,7 @@ benchmark_fixture() {
     local warm_samples=()
 
     local cold_out="$TEMP_DIR/cold"
+    local ms_file="$TEMP_DIR/.last-sample-ms"
     mkdir -p "$cold_out"
 
     local cold_warmup=3
@@ -319,7 +537,8 @@ benchmark_fixture() {
     for ((i=0; i < cold_warmup + BENCH_RUNS; i++)); do
         reset_ql_cache || return $?
         local ms=""
-        ms=$(measure_one "$filepath" "$cold_out") || return $?
+        measure_one "$filepath" "$cold_out" "$ms_file" || return $?
+        ms=$(cat "$ms_file" 2>/dev/null || true)
         if [[ -z "$ms" ]]; then
             log "ERROR: Empty cold timing for $fixture_name"
             return 1
@@ -342,7 +561,8 @@ benchmark_fixture() {
 
     for ((i=0; i < WARMUP_RUNS; i++)); do
         local ms=""
-        ms=$(measure_one "$filepath" "$warm_out") || return $?
+        measure_one "$filepath" "$warm_out" "$ms_file" || return $?
+        ms=$(cat "$ms_file" 2>/dev/null || true)
         if [[ -z "$ms" ]]; then
             log "ERROR: Empty warm warmup timing for $fixture_name"
             return 1
@@ -353,7 +573,8 @@ benchmark_fixture() {
 
     for ((i=0; i < BENCH_RUNS; i++)); do
         local ms=""
-        ms=$(measure_one "$filepath" "$warm_out") || return $?
+        measure_one "$filepath" "$warm_out" "$ms_file" || return $?
+        ms=$(cat "$ms_file" 2>/dev/null || true)
         if [[ -z "$ms" ]]; then
             log "ERROR: Empty warm timing for $fixture_name"
             return 1

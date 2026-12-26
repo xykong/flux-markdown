@@ -616,30 +616,75 @@ def main(argv=None) -> int:
                         f'Existing {versioned_record} differs from newly built manifest; '
                         'refusing to overwrite frozen release evidence'
                     )
-            def _check_other_unpublished_latest_record() -> None:
-                """B31-18 & B32-14: Under the manifest lock, require a valid canonical version in
-                `release-manifest.json` before testing same-version equality; preserve any
-                unclassifiable/malformed latest-only record AND refuse replacing another unpublished
-                version unless archived or independently verified complete."""
+            def _archive_latest_only_manifest_bytes(other_ver: str, raw_b: bytes) -> None:
+                """B33-05: Before advancing `release-manifest.json` away from a latest-only prior
+                release (whose GitHub+Sparkle completed but Homebrew handoff may still be pending),
+                atomically archive its exact raw bytes under `release-manifest-v<other_ver>.json`
+                so its bound manifest_sha256 stays resolvable on resume."""
+                other_versioned = versioned_record.parent / f'release-manifest-v{other_ver}.json'
+                if other_versioned.is_symlink():
+                    sys.exit(f'Refusing symlinked archive target {other_versioned} while archiving {latest_record}')
+                if other_versioned.is_file():
+                    if other_versioned.read_bytes() == raw_b:
+                        return
+                    sys.exit(
+                        f'Existing archived {other_versioned} differs from latest-only {latest_record} for v{other_ver}; '
+                        'refusing to overwrite frozen release evidence'
+                    )
+                afd, atmp = tempfile.mkstemp(prefix=f'.archive-v{other_ver}-', suffix='.tmp', dir=str(other_versioned.parent))
+                try:
+                    with os.fdopen(afd, 'wb') as afh:
+                        afh.write(raw_b)
+                        afh.flush()
+                        os.fsync(afh.fileno())
+                    try:
+                        os.link(atmp, other_versioned)
+                    except FileExistsError:
+                        if other_versioned.is_symlink() or not other_versioned.is_file() or other_versioned.read_bytes() != raw_b:
+                            sys.exit(
+                                f'Conflicting {other_versioned} appeared while archiving latest-only {latest_record}; '
+                                'refusing to overwrite frozen release evidence'
+                            )
+                finally:
+                    try:
+                        os.unlink(atmp)
+                    except OSError:
+                        pass
+
+            def _check_latest_record_before_publish(*, allow_archive_other: bool) -> bytes | None:
+                """B31-18, B32-14, B33-04 & B33-05: Under the manifest lock, require canonical raw
+                version equality (no leading/trailing whitespace), check same-version manifest
+                equality BOTH before versioned creation AND immediately before replacing the latest
+                alias, and atomically archive any completed latest-only prior version before
+                advancing `release-manifest.json` so pending Homebrew handoffs never lose their
+                pinned manifest."""
                 if not latest_record.is_file():
-                    return
+                    return None
                 raw_b = latest_record.read_bytes()
                 parsed_l = loads_unique_json(raw_b.decode('utf-8'), context=str(latest_record))
                 if not isinstance(parsed_l, dict):
                     sys.exit(f'Existing {latest_record} is not a valid manifest object; refusing to overwrite')
                 raw_other_ver = parsed_l.get('version')
-                other_ver = raw_other_ver.strip() if isinstance(raw_other_ver, str) else ''
-                if not re.fullmatch(r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)', other_ver):
+                if not isinstance(raw_other_ver, str) or not re.fullmatch(
+                    r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)',
+                    raw_other_ver,
+                ):
                     sys.exit(
                         f'Existing latest-only {latest_record} has missing or non-canonical version '
                         f'({raw_other_ver!r}); preserving unclassifiable record and refusing to overwrite'
                     )
+                other_ver = raw_other_ver
                 if other_ver == version:
-                    return
+                    if parsed_l != manifest:
+                        sys.exit(
+                            f'Existing {latest_record} for v{version} differs from newly built manifest; '
+                            'preserving conflicting record and refusing to overwrite frozen release evidence'
+                        )
+                    return raw_b
                 other_versioned = versioned_record.parent / f'release-manifest-v{other_ver}.json'
                 if other_versioned.is_file() and not other_versioned.is_symlink():
                     if other_versioned.read_bytes() == raw_b:
-                        return
+                        return None
                 cp_path = versioned_record.parent / f'publication-checkpoint-v{other_ver}.json'
                 if cp_path.is_file() and not cp_path.is_symlink():
                     try:
@@ -653,28 +698,21 @@ def main(argv=None) -> int:
                         and cp_obj.get('sparkle') == 'complete'
                         and cp_obj.get('manifest_sha256') == hashlib.sha256(raw_b).hexdigest()
                     ):
-                        return
+                        if allow_archive_other:
+                            _archive_latest_only_manifest_bytes(other_ver, raw_b)
+                        return None
                 sys.exit(
                     f'Existing latest-only {latest_record} belongs to unpublished release v{other_ver} '
                     f'without matching archived {other_versioned.name} or verified completion checkpoint; '
                     'refusing to overwrite frozen release evidence'
                 )
 
-            _check_other_unpublished_latest_record()
-            if latest_record.is_file():
-                latest_raw_bytes = latest_record.read_bytes()
-                existing_latest = loads_unique_json(latest_raw_bytes.decode('utf-8'), context=str(latest_record))
-                if isinstance(existing_latest, dict) and existing_latest.get('version') == version:
-                    if existing_latest != manifest:
-                        sys.exit(
-                            f'Existing {latest_record} for v{version} differs from newly built manifest; '
-                            'refusing to overwrite frozen release evidence'
-                        )
-                    # B27-14: When recreating a missing versioned manifest from a matching
-                    # same-version latest-only manifest, adopt the exact validated bytes so any
-                    # checkpoint bound to that latest manifest's raw SHA-256 stays valid!
-                    if frozen_versioned_bytes is None:
-                        frozen_versioned_bytes = latest_raw_bytes
+            matched_same_ver_latest_bytes = _check_latest_record_before_publish(allow_archive_other=False)
+            if matched_same_ver_latest_bytes is not None and frozen_versioned_bytes is None:
+                # B27-14: When recreating a missing versioned manifest from a matching
+                # same-version latest-only manifest, adopt the exact validated bytes so any
+                # checkpoint bound to that latest manifest's raw SHA-256 stays valid!
+                frozen_versioned_bytes = matched_same_ver_latest_bytes
             payload_bytes = (
                 frozen_versioned_bytes
                 if frozen_versioned_bytes is not None
@@ -704,9 +742,11 @@ def main(argv=None) -> int:
                         os.unlink(tmp_name)
                     except OSError:
                         pass
-            # B24-13, B27-14 & B31-18: Re-check latest alias immediately before replacement under lock
-            # so a backup restore between preflight and write never loses another unpublished version!
-            _check_other_unpublished_latest_record()
+            # B24-13, B27-14, B31-18, B33-04 & B33-05: Re-check latest alias immediately before
+            # replacement under lock — validating BOTH same-version equality (including files
+            # restored after preflight!) AND atomically archiving any completed latest-only prior
+            # version so pending Homebrew handoffs never lose their bound manifest!
+            _check_latest_record_before_publish(allow_archive_other=True)
             assert frozen_versioned_bytes is not None
             latest_record.parent.mkdir(parents=True, exist_ok=True)
             lfd, ltmp = tempfile.mkstemp(prefix=f'.{latest_record.name}.', suffix='.tmp', dir=str(latest_record.parent))

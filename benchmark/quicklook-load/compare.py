@@ -1,14 +1,113 @@
 """Compare built FluxMarkdown renderers, serially, in fresh windowless native WebKit processes."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
+import shutil
+import signal
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 SIZE = 2 * 1024 * 1024
 CASES = ("dense", "prose", "refs", "html", "emoji", "chinese", "single")
+
+
+def _pgid_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def _quiesce_group(proc: subprocess.Popen, natural_grace_s: float = 0.05) -> str:
+    pgid = proc.pid
+
+    def _done() -> bool:
+        return proc.poll() is not None and not _pgid_alive(pgid)
+
+    if _done():
+        return "natural"
+    if natural_grace_s > 0 and proc.poll() is not None:
+        nat_dl = time.monotonic() + natural_grace_s
+        while time.monotonic() < nat_dl:
+            if _done():
+                return "natural"
+            time.sleep(0.01)
+    if _done():
+        return "natural"
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+    td = time.monotonic() + 1.0
+    while time.monotonic() < td:
+        if _done():
+            return "forced-cleanup"
+        time.sleep(0.02)
+    if not _done():
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        kd = time.monotonic() + 1.5
+        while time.monotonic() < kd:
+            if _done():
+                return "forced-cleanup"
+            time.sleep(0.02)
+    return "forced-cleanup" if _done() else "unresolved"
+
+
+def run_probe_bounded(argv, env, timeout_s: float):
+    """Run one WebKit probe in its own process group under an outer monotonic deadline (B33-27)."""
+    if not math.isfinite(timeout_s) or timeout_s <= 0:
+        raise ValueError(f"timeout_s must be positive and finite (got {timeout_s!r})")
+    deadline = time.monotonic() + timeout_s
+    proc = subprocess.Popen(
+        argv,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        start_new_session=True,
+    )
+    stdout = ""
+    stderr = ""
+    timed_out = False
+    outcome = "unresolved"
+    try:
+        rem = max(0.0, deadline - time.monotonic())
+        try:
+            stdout, stderr = proc.communicate(timeout=rem)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    finally:
+        nat_grace = 0.0 if timed_out else min(0.05, max(0.0, deadline - time.monotonic()))
+        outcome = _quiesce_group(proc, natural_grace_s=nat_grace)
+        if outcome != "unresolved" and timed_out:
+            try:
+                out2, err2 = proc.communicate(timeout=0.1)
+                if out2:
+                    stdout += out2
+                if err2:
+                    stderr += err2
+            except Exception:
+                pass
+    if not timed_out and time.monotonic() > deadline:
+        timed_out = True
+    return {
+        "returncode": proc.returncode,
+        "stdout": stdout,
+        "stderr": stderr,
+        "timed_out": timed_out,
+        "cleanup": outcome,
+        "pgid": proc.pid,
+    }
 
 
 def fixture(case):
@@ -46,20 +145,26 @@ def main():
     cli.add_argument("--case", choices=CASES, default="dense")
     cli.add_argument("--mode", choices=("head", "follow", "lines"), default="head")
     cli.add_argument("--runs", type=int, default=5)
+    cli.add_argument("--timeout", type=float, default=50.0)
     args = cli.parse_args()
     if args.runs < 1:
         cli.error("runs must be positive")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        cli.error("timeout must be a positive finite number")
     if len({label for label, _ in args.renderer}) != len(args.renderer):
         cli.error("renderer labels must be unique")
     for _, directory in args.renderer:
         if not (Path(directory) / "index.html").is_file():
             cli.error(f"no built index.html in {directory}")
-    with tempfile.TemporaryDirectory(prefix="flux-quicklook-load-") as folder:
+    folder = tempfile.mkdtemp(prefix="flux-quicklook-load-")
+    preserve_folder = False
+    try:
         directory = Path(folder)
         executable = directory / "probe"
         subprocess.run(["swiftc", ROOT / "Tests/Support/TestWindowPolicy.swift",
                         ROOT / "Sources/Shared/RendererBundleSchemeHandler.swift",
-                        ROOT / "benchmark/support/webkit-probe/main.swift", "-o", executable], check=True)
+                        ROOT / "benchmark/support/webkit-probe/main.swift", "-o", executable],
+                       check=True, timeout=180)
         script = directory / "measure.js"
         script.write_text(f"const mode = {json.dumps(args.mode)};\n" +
                           Path(__file__).with_name("measure.js").read_text())
@@ -73,14 +178,33 @@ def main():
         for run in range(args.runs):
             offset = run % len(args.renderer)
             for label, dist in args.renderer[offset:] + args.renderer[:offset]:
-                completed = subprocess.run([executable, "flux-renderer://bundle/index.html",
-                                            Path(dist).resolve(), script, source, "50"],
-                                           capture_output=True, text=True, env=env)
-                if completed.returncode:
-                    raise RuntimeError(f"{label}, repetition {run + 1}: {completed.stderr.strip()}")
-                row = json.loads(completed.stdout)
+                res = run_probe_bounded(
+                    [executable, "flux-renderer://bundle/index.html",
+                     Path(dist).resolve(), script, source, f"{args.timeout:g}"],
+                    env=env,
+                    timeout_s=args.timeout,
+                )
+                if res["cleanup"] == "unresolved":
+                    preserve_folder = True
+                    raise RuntimeError(
+                        f"{label}, repetition {run + 1}: probe process group pgid={res['pgid']} remained unresolved; preserving {folder}"
+                    )
+                if res["timed_out"]:
+                    raise RuntimeError(
+                        f"{label}, repetition {run + 1}: probe timed out after {args.timeout:g}s: {res['stderr'].strip()}"
+                    )
+                if res["cleanup"] == "forced-cleanup":
+                    raise RuntimeError(
+                        f"{label}, repetition {run + 1}: probe required forced cleanup of surviving descendants: {res['stderr'].strip()}"
+                    )
+                if res["returncode"]:
+                    raise RuntimeError(f"{label}, repetition {run + 1}: {res['stderr'].strip()}")
+                row = json.loads(res["stdout"])
                 rows.append(dict(label=label, run=run + 1, **row))
         print(json.dumps(dict(fixture=args.case, mode=args.mode, samples=rows), indent=2))
+    finally:
+        if not preserve_folder:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 if __name__ == "__main__":

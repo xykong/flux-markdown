@@ -216,13 +216,43 @@ for label, raw in (("tap cask", rem_tap_bytes), ("official cask", rem_off_bytes)
     if manifest_dmg_sha and re.findall(r'^\s*sha256\s+"([0-9a-f]{64})"\s*$', text, re.M) != [manifest_dmg_sha]:
         sys.exit(f"❌ Canonical remote {label} at {expected_oid[:12]} does not declare manifest sha256 {manifest_dmg_sha!r}.")
 
-# B26-19: Acquire the manifest writer lock and revalidate the selected manifest path, its exact
-# bytes, the canonical receipt, and the publication checkpoint immediately BEFORE committing so a
-# superseded manifest or receipt replaced during remote readback can NEVER be marked complete!
+# B26-19 & B33-06: Acquire the manifest writer lock with a bounded monotonic nonblocking deadline
+# (honoring FLUX_RELEASE_LOCK_TIMEOUT, with a single probe for 0) and revalidate the selected
+# manifest path, its exact bytes, the canonical receipt, and the publication checkpoint immediately
+# BEFORE committing so a stalled writer never holds outer locks indefinitely and a superseded
+# manifest or receipt replaced during remote readback can NEVER be marked complete!
+import errno as _hb_errno, math as _hb_math, time as _hb_time
+_raw_to = os.environ.get("FLUX_RELEASE_LOCK_TIMEOUT", "60").strip()
+try:
+    _to_val = float(_raw_to)
+except ValueError:
+    sys.exit(f"❌ Invalid FLUX_RELEASE_LOCK_TIMEOUT: {_raw_to!r}")
+if not _hb_math.isfinite(_to_val) or _to_val < 0 or _to_val > 86400:
+    sys.exit(f"❌ FLUX_RELEASE_LOCK_TIMEOUT must be finite in [0, 86400], got {_raw_to!r}")
 mf_lock_path = art_dir / ".release-manifest.lock"
 mf_lock_fd = os.open(str(mf_lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+_mf_locked = False
 try:
-    fcntl.flock(mf_lock_fd, fcntl.LOCK_EX)
+    _dl = _hb_time.monotonic() + _to_val
+    _first_probe = True
+    while True:
+        if not _first_probe and _hb_time.monotonic() >= _dl:
+            sys.exit(f"❌ Timed out after {_to_val}s waiting for release manifest lock {mf_lock_path}; receipt and checkpoint left intact.")
+        _first_probe = False
+        try:
+            fcntl.flock(mf_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if _to_val > 0 and _hb_time.monotonic() > _dl:
+                fcntl.flock(mf_lock_fd, fcntl.LOCK_UN)
+                sys.exit(f"❌ Timed out after {_to_val}s waiting for release manifest lock {mf_lock_path}; receipt and checkpoint left intact.")
+            _mf_locked = True
+            break
+        except OSError as _lock_err:
+            if _lock_err.errno not in (_hb_errno.EWOULDBLOCK, _hb_errno.EAGAIN):
+                raise
+        _rem = _dl - _hb_time.monotonic()
+        if _rem <= 0:
+            sys.exit(f"❌ Timed out after {_to_val}s waiting for release manifest lock {mf_lock_path}; receipt and checkpoint left intact.")
+        _hb_time.sleep(min(0.05, _rem))
     if not used_versioned_mf and (versioned_mf_path.exists() or versioned_mf_path.is_symlink()):
         sys.exit(
             f"❌ Versioned release manifest {versioned_mf_path} appeared during remote readback, "
@@ -305,7 +335,8 @@ try:
             raise
 finally:
     try:
-        fcntl.flock(mf_lock_fd, fcntl.LOCK_UN)
+        if _mf_locked:
+            fcntl.flock(mf_lock_fd, fcntl.LOCK_UN)
     finally:
         os.close(mf_lock_fd)
 print(f"✅ Finalized publication checkpoint for v{ver}: github=complete sparkle=complete homebrew=complete (remote tap {receipt['remote_master_oid'][:12]}).")
@@ -475,25 +506,28 @@ PY_CP_SAVE
 }
 
 record() {
-    # Persist last-attempt status separately from durable verified channel checkpoints so a refused
-    # retry or mid-retry failure never downgrades previously completed channels (B7-08, B9-11, B10-08, B11-10).
+    # Persist durable verified channel checkpoints FIRST, then derive status files from the
+    # confirmed durable channel values so shared status never claims completion when manifest
+    # recheck or checkpoint persistence failed (B7-08, B9-11, B10-08, B11-10, B33-14).
     local line="$1"
     local is_verified_channel="${2:-0}"
     if [ "$LOCK_HELD" -ne 1 ] && [ "$CHECKOUT_LOCK_HELD" -ne 1 ]; then
         return 0
     fi
-    atomic_write_status "$STATE_FILE" "$line"
     if [ "$is_verified_channel" -eq 1 ]; then
-        write_durable_checkpoint
+        write_durable_checkpoint || return 1
         if [ "$DURABLE_GITHUB_STATUS" = "complete" ] && [ "$DURABLE_SPARKLE_STATUS" = "complete" ]; then
             HAS_DURABLE_COMPLETE_CHECKPOINT=1
         fi
-    fi
-    if [ -n "$VERSIONED_STATE_FILE" ] && [ "$LOCK_HELD" -eq 1 ]; then
-        if [ "$is_verified_channel" -eq 1 ]; then
-            atomic_write_status "$VERSIONED_STATE_FILE" "github=$DURABLE_GITHUB_STATUS sparkle=$DURABLE_SPARKLE_STATUS homebrew=$DURABLE_HOMEBREW_STATUS (v$NEW_FULL_VERSION)"
-        elif [ "$HAS_DURABLE_COMPLETE_CHECKPOINT" -ne 1 ]; then
-            atomic_write_status "$VERSIONED_STATE_FILE" "$line"
+        local confirmed_line="github=$DURABLE_GITHUB_STATUS sparkle=$DURABLE_SPARKLE_STATUS homebrew=$DURABLE_HOMEBREW_STATUS (v$NEW_FULL_VERSION)"
+        if [ -n "$VERSIONED_STATE_FILE" ] && [ "$LOCK_HELD" -eq 1 ]; then
+            atomic_write_status "$VERSIONED_STATE_FILE" "$confirmed_line" || return 1
+        fi
+        atomic_write_status "$STATE_FILE" "$line" || return 1
+    else
+        atomic_write_status "$STATE_FILE" "$line" || return 1
+        if [ -n "$VERSIONED_STATE_FILE" ] && [ "$LOCK_HELD" -eq 1 ] && [ "$HAS_DURABLE_COMPLETE_CHECKPOINT" -ne 1 ]; then
+            atomic_write_status "$VERSIONED_STATE_FILE" "$line" || return 1
         fi
     fi
 }
@@ -552,6 +586,9 @@ on_exit() {
                 record "incomplete: $STAGE github=$GITHUB_CHANNEL_STATUS sparkle=$SPARKLE_CHANNEL_STATUS homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)" 1
                 echo "Publication incomplete at $STAGE (exit $code). Fix the error and rerun scripts/publish-release.sh; existing assets will be verified." >&2
             fi
+        elif [ "$STAGE" = "finalization" ]; then
+            atomic_write_status "$STATE_FILE" "finalization=failed github=$DURABLE_GITHUB_STATUS sparkle=$DURABLE_SPARKLE_STATUS homebrew=$DURABLE_HOMEBREW_STATUS (v$NEW_FULL_VERSION, exit=$code)"
+            echo "Publication finalization failed while confirming/writing durable checkpoint (exit $code); shared status was NOT marked complete." >&2
         elif [ "$STAGE" = "sparkle" ] && [ "$GITHUB_CHANNEL_STATUS" = "complete" ] && [ "$SPARKLE_CHANNEL_STATUS" = "pushed" ]; then
             record "incomplete: $STAGE github=complete sparkle=pushed homebrew=$HOMEBREW_CHANNEL_STATUS (v$NEW_FULL_VERSION, exit=$code)" 1
             echo "GitHub is complete and Sparkle appcast.xml was pushed to origin/master, but public Sparkle feed readback has not verified yet (exit $code). Wait for propagation or inspect $TAG_EXPECTED_FEED_URL and rerun scripts/publish-release.sh." >&2
@@ -1745,9 +1782,10 @@ verify_pinned_manifest_snapshot "$SPARKLE_PUSH_COMMIT"
 if [ "$FEED_ONLY" -eq 1 ]; then
     verify_feed_only_commit_range "$FEED_BASE_OID" "$SPARKLE_PUSH_COMMIT"
 fi
-# B13-20: Re-verify remote tag object AND peeled commit immediately before pushing Sparkle appcast!
+# B13-20 & B33-10: Re-verify remote tag object AND peeled commit immediately before pushing Sparkle appcast,
+# and pass --no-follow-tags so push.followTags=true never publishes unrelated local annotated tags!
 verify_remote_tag_matches_commit
-git push origin "${SPARKLE_PUSH_COMMIT}:refs/heads/master"
+git push --no-follow-tags origin "${SPARKLE_PUSH_COMMIT}:refs/heads/master"
 REMOTE_MASTER_OID=$(git ls-remote origin refs/heads/master | awk '$2 == "refs/heads/master" {print $1}' | head -n 1)
 if [ -z "$REMOTE_MASTER_OID" ] || [ "$REMOTE_MASTER_OID" != "$SPARKLE_PUSH_COMMIT" ]; then
     echo "❌ Remote origin/master (${REMOTE_MASTER_OID:-<empty>}) does not match pushed Sparkle commit ($SPARKLE_PUSH_COMMIT)." >&2
@@ -1851,13 +1889,14 @@ PY_FEED_CFG
 
 verify_public_sparkle_feed_readback
 SPARKLE_CHANNEL_STATUS="complete"
-# B30-22: Finish --feed-only recovery immediately after public Sparkle feed readback succeeds;
-# never invoke update-homebrew-cask.sh and preserve any existing durable Homebrew channel status!
+# B30-22 & B33-14: Finish --feed-only recovery immediately after public Sparkle feed readback
+# succeeds; persist and confirm checkpoint FIRST and set COMPLETED=1 only after all writes succeed!
 if [ "$FEED_ONLY" -eq 1 ]; then
     load_existing_checkpoint "$MANIFEST_SHA256"
     HOMEBREW_CHANNEL_STATUS="$DURABLE_HOMEBREW_STATUS"
-    COMPLETED=1
+    STAGE="finalization"
     record "github=complete sparkle=complete homebrew=${HOMEBREW_CHANNEL_STATUS} (v$NEW_FULL_VERSION)" 1
+    COMPLETED=1
     printf 'Sparkle feed verified (--feed-only): %s (%s); Homebrew untouched (status=%s).\n' "$TAG" "$TARGET_REPO" "$HOMEBREW_CHANNEL_STATUS"
     exit 0
 fi
@@ -1873,7 +1912,8 @@ env -u GIT_INDEX_FILE \
     FLUX_EXPECTED_DMG_SHA256="$FROZEN_DMG_SHA256" \
     ./scripts/update-homebrew-cask.sh "$NEW_FULL_VERSION"
 HOMEBREW_CHANNEL_STATUS="complete"
-COMPLETED=1
+STAGE="finalization"
 record "github=complete sparkle=complete homebrew=complete (v$NEW_FULL_VERSION)" 1
+COMPLETED=1
 printf 'GitHub and Sparkle published: %s (%s)\nHomebrew updater completed; consult its channel-specific result.\n' "$TAG" "$TARGET_REPO"
 # Retain the notes: the manifest binds their bytes and retries need them.

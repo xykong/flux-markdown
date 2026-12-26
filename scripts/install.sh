@@ -124,6 +124,7 @@ INSTALL_COMPLETED=false
 SIGNAL_EXIT=0
 KEEP_STAGE_ON_EXIT=false
 UNRESOLVED_CHILD_OWNERSHIP=false
+DEFAULT_HANDLER_UNRESOLVED=false
 INITIAL_TARGET_STATE="absent"
 INITIAL_TARGET_ID=""
 # B13-13 & B30-21: Parse ONE finite positive timeout in [0.01, 120] ONCE before staging, reject
@@ -4297,8 +4298,14 @@ PY_RESTORE_EXCL
     if [ -n "$TEMP_QUICKLOOK_ENTITLEMENTS" ] && [ -f "$TEMP_QUICKLOOK_ENTITLEMENTS" ]; then
         rm -f "$TEMP_QUICKLOOK_ENTITLEMENTS" || true
     fi
+    # B33-33: Preserve the post-commit helper working directory when duti/swift left unresolved
+    # child ownership so active helper inputs and diagnostics are never deleted before quiescence!
     if [ -n "$SWIFT_TMP_DIR" ] && [ -d "$SWIFT_TMP_DIR" ]; then
-        rm -rf "$SWIFT_TMP_DIR" || true
+        if [ "$UNRESOLVED_CHILD_OWNERSHIP" = true ] || [ "$DEFAULT_HANDLER_UNRESOLVED" = true ]; then
+            echo "⚠️  Preserving default-handler helper directory $SWIFT_TMP_DIR because child cleanup was unresolved." >&2
+        else
+            rm -rf "$SWIFT_TMP_DIR" || true
+        fi
     fi
     release_install_lock
     exit "$status"
@@ -4338,6 +4345,60 @@ fi
 [ -x "$APP_PATH/Contents/MacOS/FluxMarkdown" ] || { echo "❌ Missing host binary in $APP_PATH" >&2; exit 1; }
 [ -d "$APP_PATH/Contents/PlugIns/MarkdownPreview.appex" ] || { echo "❌ Missing MarkdownPreview.appex in $APP_PATH" >&2; exit 1; }
 [ -d "$APP_PATH/Contents/PlugIns/MarkdownPreview.appex/Contents/XPCServices/FluxMarkdownSearchLauncher.xpc" ] || { echo "❌ Missing FluxMarkdownSearchLauncher.xpc in $APP_PATH" >&2; exit 1; }
+
+# B33-12: BEFORE acquiring destination lock or creating staging directories, reject any overlap
+# between the resolved input bundle (`APP_PATH`) and destination (`APP_DIR` / `TARGET_APP`),
+# comparing BOTH canonical paths and real filesystem `(st_dev, st_ino)` ancestor identities!
+python3 - "$APP_PATH" "$APP_DIR" "$TARGET_APP" <<'PY_CHK_OVERLAP'
+import os, sys
+from pathlib import Path
+
+src_raw, app_dir_raw, target_raw = sys.argv[1:4]
+src = Path(os.path.realpath(src_raw))
+app_dir = Path(os.path.realpath(app_dir_raw))
+target = app_dir / Path(target_raw).name
+
+def _ancestors_dev_ino(p: Path) -> set[tuple[int, int]]:
+    out: set[tuple[int, int]] = set()
+    cur = p
+    while True:
+        try:
+            st = os.stat(cur)
+            out.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return out
+
+try:
+    src_st = os.stat(src)
+    src_id = (src_st.st_dev, src_st.st_ino)
+except OSError as exc:
+    sys.exit(f"❌ Cannot inspect source application bundle {src}: {exc}")
+
+if app_dir == src or src in app_dir.parents or src_id in _ancestors_dev_ino(app_dir):
+    sys.exit(
+        f"❌ Refusing installation: destination directory {app_dir} lies equal to or inside input bundle {src}; "
+        "refusing to create lock or staging files inside the source app."
+    )
+
+target_ancestors = _ancestors_dev_ino(src)
+if src == target or target in src.parents:
+    sys.exit(
+        f"❌ Refusing installation: input bundle {src} lies equal to or inside replacement target {target}."
+    )
+if os.path.exists(target):
+    try:
+        tgt_st = os.stat(target)
+        if (tgt_st.st_dev, tgt_st.st_ino) in target_ancestors:
+            sys.exit(
+                f"❌ Refusing installation: input bundle {src} aliases or lies inside existing target {target}."
+            )
+    except OSError:
+        pass
+PY_CHK_OVERLAP
 
 echo "📋 Found app at: $APP_PATH"
 echo "📋 Configuration: $CONFIGURATION"
@@ -4969,8 +5030,9 @@ if command -v duti >/dev/null 2>&1; then
             if [ "$DUTI_RC" -eq 124 ]; then
                 echo "   ⚠️  duti timed out for $uti (incomplete default association)" >&2
             elif [ "$DUTI_RC" -eq 125 ]; then
-                echo "   ⚠️  duti left unresolved child ownership for $uti; skipping remaining association writes" >&2
+                echo "   ⚠️  duti left unresolved child ownership for $uti; preserving $SWIFT_TMP_DIR and skipping remaining association writes" >&2
                 DEFAULT_HANDLER_OK=false
+                DEFAULT_HANDLER_UNRESOLVED=true
                 break
             else
                 echo "   ⚠️  duti failed for $uti (rc=$DUTI_RC)" >&2
@@ -4978,7 +5040,9 @@ if command -v duti >/dev/null 2>&1; then
             DEFAULT_HANDLER_OK=false
         fi
     done
-    rm -f "$DUTI_OUT" || true
+    if [ "$DEFAULT_HANDLER_UNRESOLVED" = false ]; then
+        rm -f "$DUTI_OUT" || true
+    fi
     if [ "$DEFAULT_HANDLER_OK" = true ]; then
         echo "   ✓ Default associations set via duti"
     fi
@@ -5020,7 +5084,8 @@ EOF
         if [ "$SWIFT_RC" -eq 124 ]; then
             echo "   ⚠️  Automatic default app setting timed out (incomplete)." >&2
         elif [ "$SWIFT_RC" -eq 125 ]; then
-            echo "   ⚠️  Automatic default app setting left unresolved child ownership." >&2
+            DEFAULT_HANDLER_UNRESOLVED=true
+            echo "   ⚠️  Automatic default app setting left unresolved child ownership; preserving $SWIFT_TMP_DIR." >&2
         else
             echo "   ⚠️  Automatic default app setting failed (rc=$SWIFT_RC)." >&2
         fi
@@ -5055,3 +5120,7 @@ echo "🧪 Test the installation:"
 echo "   qlmanage -p Tests/fixtures/feature-validation.md"
 echo "   Or press Space on any .md file in Finder"
 echo ""
+if [ "$DEFAULT_HANDLER_UNRESOLVED" = true ]; then
+    echo "⚠️  Committed application at $TARGET_APP remains installed, but default-handler helper left unresolved child ownership (working directory preserved at $SWIFT_TMP_DIR)." >&2
+    exit 125
+fi

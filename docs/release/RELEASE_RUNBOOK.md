@@ -131,7 +131,13 @@ PY_CASK
 )
 ```
 
-若 tap 的 master 已前进，正常整合后再运行上述 `--resume-manual` 续跑；不强推、不覆盖他人修改。
+若 tap 的 master 因无关提交已前进（例如仅修改 README 且两个 cask 文件的 blob 与 mode 均未变化），先正常 fast-forward 整合本地 tap 并保留渲染后的两个 cask，再用受保护的基线刷新命令原子更新交接记录后再执行 `--resume-manual` 续跑（不强推、不覆盖他人修改）：
+
+```bash
+HOMEBREW_TAP_DIR=../homebrew-tap ./scripts/update-homebrew-cask.sh --refresh-handoff-base "$release_version"
+HOMEBREW_TAP_DIR=../homebrew-tap ./scripts/update-homebrew-cask.sh --resume-manual "$release_version"
+```
+
 不要仅靠裸 `git commit` + `git push` 结束退出 2 现场，否则 `homebrew-verified-v<version>.json`、
 正式检查点与 `.flux-cask-pending-v<version>.json` 不会被自动闭环。草稿不等于官方 homebrew-cask 已接收。
 

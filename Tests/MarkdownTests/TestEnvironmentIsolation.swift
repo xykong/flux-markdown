@@ -175,9 +175,19 @@ struct BoundedSubprocessResult {
     var stderrString: String { String(decoding: stderr, as: UTF8.self) }
 }
 
-private func monotonicDeadlineNanos(after seconds: TimeInterval, from startNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) -> UInt64 {
+internal func monotonicDeadlineNanos(after seconds: TimeInterval, from startNanos: UInt64 = DispatchTime.now().uptimeNanoseconds) -> UInt64 {
     let clamped = max(0.01, seconds.isFinite ? seconds : 0.01)
-    let deltaNanos = UInt64(clamped * 1_000_000_000.0)
+    // B33-46: Saturate before Double -> UInt64 conversion so oversized finite budgets (such as
+    // 20_000_000_000 seconds -> 2e19 ns > UInt64.max) NEVER trap with integer overflow!
+    let maxConvertibleSeconds = Double(UInt64.max / 1_000_000_000) - 1.0
+    if clamped >= maxConvertibleSeconds {
+        return UInt64.max
+    }
+    let deltaDouble = clamped * 1_000_000_000.0
+    guard deltaDouble.isFinite, deltaDouble < Double(UInt64.max) else {
+        return UInt64.max
+    }
+    let deltaNanos = UInt64(deltaDouble)
     let (deadline, overflow) = startNanos.addingReportingOverflow(deltaNanos)
     return overflow ? UInt64.max : deadline
 }
@@ -425,13 +435,25 @@ func runBoundedSubprocess(
     stdinData: Data? = nil,
     timeout: TimeInterval = 30.0,
     termGrace: TimeInterval = 1.0,
-    killGrace: TimeInterval = 1.5
+    killGrace: TimeInterval = 1.5,
+    temporaryParentDirectory: URL? = nil,
+    writeStdin: ((Data, URL) throws -> Void)? = nil
 ) throws -> BoundedSubprocessResult {
-    // B24-43: Compute ONE absolute monotonic deadline BEFORE spawning the child process!
+    // B24-43 & B33-46: Compute ONE absolute monotonic deadline BEFORE spawning (saturating safely)!
     let mainDeadline = monotonicDeadlineNanos(after: max(0.05, timeout))
-    let tmpDir = FileManager.default.temporaryDirectory
+    let parentDir = temporaryParentDirectory ?? FileManager.default.temporaryDirectory
+    let tmpDir = parentDir
         .appendingPathComponent("flux-subproc-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+    // B33-36: Install cleanup defer IMMEDIATELY after creating tmpDir so any setup failure
+    // (including `stdinData.write` throwing) cleans up tmpDir; disable ONLY when returning
+    // preserved evidence for unresolved ownership!
+    var preserveTmpDir = false
+    defer {
+        if !preserveTmpDir {
+            try? FileManager.default.removeItem(at: tmpDir)
+        }
+    }
     let outURL = tmpDir.appendingPathComponent("stdout.bin")
     let errURL = tmpDir.appendingPathComponent("stderr.bin")
     let inURL = tmpDir.appendingPathComponent("stdin.bin")
@@ -439,7 +461,11 @@ func runBoundedSubprocess(
     FileManager.default.createFile(atPath: errURL.path, contents: Data())
     let stdinPath: String
     if let stdinData {
-        try stdinData.write(to: inURL)
+        if let writeStdin {
+            try writeStdin(stdinData, inURL)
+        } else {
+            try stdinData.write(to: inURL)
+        }
         stdinPath = inURL.path
     } else {
         stdinPath = "/dev/null"
@@ -447,7 +473,6 @@ func runBoundedSubprocess(
 
     var fileActions: posix_spawn_file_actions_t?
     guard posix_spawn_file_actions_init(&fileActions) == 0 else {
-        try? FileManager.default.removeItem(at: tmpDir)
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
     defer { posix_spawn_file_actions_destroy(&fileActions) }
@@ -456,20 +481,17 @@ func runBoundedSubprocess(
     let openOutRc = posix_spawn_file_actions_addopen(&fileActions, STDOUT_FILENO, outURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
     let openErrRc = posix_spawn_file_actions_addopen(&fileActions, STDERR_FILENO, errURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
     if openInRc != 0 || openOutRc != 0 || openErrRc != 0 {
-        try? FileManager.default.removeItem(at: tmpDir)
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(openInRc != 0 ? openInRc : (openOutRc != 0 ? openOutRc : openErrRc)))
     }
     if let currentDirectory {
         let chdirRc = posix_spawn_file_actions_addchdir_np(&fileActions, currentDirectory.path)
         if chdirRc != 0 {
-            try? FileManager.default.removeItem(at: tmpDir)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(chdirRc))
         }
     }
 
     var spawnAttr: posix_spawnattr_t?
     guard posix_spawnattr_init(&spawnAttr) == 0 else {
-        try? FileManager.default.removeItem(at: tmpDir)
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
     }
     defer { posix_spawnattr_destroy(&spawnAttr) }
@@ -495,7 +517,6 @@ func runBoundedSubprocess(
     var childPid: pid_t = 0
     let spawnRc = posix_spawn(&childPid, executable, &fileActions, &spawnAttr, &argvPointers, &envPointers)
     guard spawnRc == 0, childPid > 0 else {
-        try? FileManager.default.removeItem(at: tmpDir)
         throw NSError(domain: NSPOSIXErrorDomain, code: Int(spawnRc))
     }
 
@@ -515,6 +536,7 @@ func runBoundedSubprocess(
     let errData = (try? Data(contentsOf: errURL)) ?? Data()
 
     if outcome.unresolvedOwnership {
+        preserveTmpDir = true
         let record: [String: Any] = [
             "executable": executable,
             "pid": Int(childPid),
@@ -539,7 +561,6 @@ func runBoundedSubprocess(
         )
     }
 
-    try? FileManager.default.removeItem(at: tmpDir)
     return BoundedSubprocessResult(
         terminationStatus: outcome.terminationStatus,
         timedOut: outcome.timedOut,

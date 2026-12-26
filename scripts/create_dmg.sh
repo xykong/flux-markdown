@@ -1083,59 +1083,59 @@ if dp is not None:
             pass
         raise
 
-# B26-09: Plan the backup pathname and record recovery metadata in pub-intent BEFORE moving any
-# pre-existing DMG! Never displace `dst` before durable recovery information exists on disk!
+# B26-09 & B33-34: Cover backup planning, intent persistence, AND placement with ONE owned-temp
+# cleanup scope so a failure during backup planning or intent rename NEVER strands `.dmg-sha.*.tmp`!
 prev_backup: str | None = None
 prev_backup_dev_ino: tuple[int, int] | None = None
 prev_displaced = False
 pub_intent_path: Path | None = None
 intent_installed_by_this_run = False
-dst_p.parent.mkdir(parents=True, exist_ok=True)
-if os.path.lexists(dst) and dp is not None:
-    st_prev = os.lstat(dst)
-    prev_backup_dev_ino = (st_prev.st_dev, st_prev.st_ino)
-    bfd, prev_backup = tempfile.mkstemp(prefix=".dmg-prev.", suffix=".bak", dir=str(dst_p.parent))
-    os.close(bfd)
-    os.unlink(prev_backup)
-
-if dp is not None:
-    ifd, itmp = tempfile.mkstemp(prefix=".dmg-intent.", suffix=".tmp", dir=str(dst_p.parent))
-    try:
-        with os.fdopen(ifd, "w", encoding="utf-8") as ih:
-            ih.write(json.dumps({
-                "dmg_path": str(dst_p),
-                "digest_path": str(dp),
-                "staged_path": str(src),
-                "staged_dev": st_src.st_dev,
-                "staged_ino": st_src.st_ino,
-                "sha256": actual_sha,
-                "size": expected["size"],
-                "had_prev": (prev_backup is not None),
-                "prev_backup": prev_backup,
-                "prev_dev": prev_backup_dev_ino[0] if prev_backup_dev_ino else None,
-                "prev_ino": prev_backup_dev_ino[1] if prev_backup_dev_ino else None,
-            }, sort_keys=True) + "\n")
-            ih.flush()
-            os.fsync(ih.fileno())
-        if os.environ.get("FLUX_TEST_FAIL_DMG_INTENT_RENAME") == "1":
-            raise OSError("injected DMG intent rename failure")
-        os.replace(itmp, pub_intent_candidate)
-        pub_intent_path = pub_intent_candidate
-        intent_installed_by_this_run = True
-        if os.environ.get("FLUX_TEST_STOP_AFTER_DMG_INTENT") == "1":
-            os._exit(97)
-    except BaseException:
-        try:
-            os.unlink(itmp)
-        except OSError:
-            pass
-        raise
-
 dmg_replaced = False
 publication_committed = False
 rollback_verified = False
 displaced_conflict_recorded = False
 try:
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    if os.path.lexists(dst) and dp is not None:
+        st_prev = os.lstat(dst)
+        prev_backup_dev_ino = (st_prev.st_dev, st_prev.st_ino)
+        bfd, prev_backup = tempfile.mkstemp(prefix=".dmg-prev.", suffix=".bak", dir=str(dst_p.parent))
+        os.close(bfd)
+        os.unlink(prev_backup)
+
+    if dp is not None:
+        ifd, itmp = tempfile.mkstemp(prefix=".dmg-intent.", suffix=".tmp", dir=str(dst_p.parent))
+        try:
+            with os.fdopen(ifd, "w", encoding="utf-8") as ih:
+                ih.write(json.dumps({
+                    "dmg_path": str(dst_p),
+                    "digest_path": str(dp),
+                    "staged_path": str(src),
+                    "staged_dev": st_src.st_dev,
+                    "staged_ino": st_src.st_ino,
+                    "sha256": actual_sha,
+                    "size": expected["size"],
+                    "had_prev": (prev_backup is not None),
+                    "prev_backup": prev_backup,
+                    "prev_dev": prev_backup_dev_ino[0] if prev_backup_dev_ino else None,
+                    "prev_ino": prev_backup_dev_ino[1] if prev_backup_dev_ino else None,
+                }, sort_keys=True) + "\n")
+                ih.flush()
+                os.fsync(ih.fileno())
+            if os.environ.get("FLUX_TEST_FAIL_DMG_INTENT_RENAME") == "1":
+                raise OSError("injected DMG intent rename failure")
+            os.replace(itmp, pub_intent_candidate)
+            pub_intent_path = pub_intent_candidate
+            intent_installed_by_this_run = True
+            if os.environ.get("FLUX_TEST_STOP_AFTER_DMG_INTENT") == "1":
+                os._exit(97)
+        except BaseException:
+            try:
+                os.unlink(itmp)
+            except OSError:
+                pass
+            raise
+
     if prev_backup is not None:
         if not _rename_excl(dst, prev_backup):
             raise OSError(f"Could not displace previous DMG {dst} to exclusive backup {prev_backup}")

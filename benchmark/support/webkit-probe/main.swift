@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import WebKit
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
@@ -20,9 +21,39 @@ final class ProbeSchemeHandler: NSObject, WKURLSchemeHandler {
 final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     var view: WKWebView!
     var hostWindow: NSWindow?
+    var watchdogTimer: DispatchSourceTimer?
     let script = try! String(contentsOfFile: CommandLine.arguments[3], encoding: .utf8)
     let source = try! String(contentsOfFile: CommandLine.arguments[4], encoding: .utf8)
+    func armIndependentWatchdog() {
+        // B33-27: Install an independent non-main-queue GCD watchdog BEFORE constructing WKWebView
+        // so startup stalls or a blocked main queue cannot defeat the probe timeout!
+        let timeout: Double
+        if CommandLine.arguments.count > 5 {
+            guard let parsed = Double(CommandLine.arguments[5]), parsed.isFinite, parsed > 0 else {
+                fputs("Probe timeout must be a positive finite number\n", stderr)
+                exit(2)
+            }
+            timeout = parsed
+        } else {
+            timeout = 45
+        }
+        let timer = DispatchSource.makeTimerSource(flags: [], queue: DispatchQueue.global(qos: .userInitiated))
+        let maxNanosSeconds = Double(Int64.max / 1_000_000_000) - 1.0
+        let clampedTimeout = min(timeout, maxNanosSeconds)
+        let nanos = Int64(clampedTimeout * 1_000_000_000.0)
+        timer.schedule(deadline: .now() + .nanoseconds(Int(min(nanos, Int64(Int.max)))))
+        timer.setEventHandler {
+            let msg = "Probe timeout\n"
+            _ = msg.withCString { ptr in
+                Darwin.write(STDERR_FILENO, ptr, strlen(ptr))
+            }
+            Darwin._exit(2)
+        }
+        watchdogTimer = timer
+        timer.resume()
+    }
     func start() {
+        armIndependentWatchdog()
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
         config.userContentController.add(self, name: "trace")
@@ -77,8 +108,6 @@ final class Probe: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
             hostWindow = window
         }
         view.load(URLRequest(url: URL(string: CommandLine.arguments[1])!))
-        let timeout = CommandLine.arguments.count > 5 ? Double(CommandLine.arguments[5]) ?? 45 : 45
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { fputs("Probe timeout\n", stderr); exit(2) }
     }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name == "errorFeedback" {

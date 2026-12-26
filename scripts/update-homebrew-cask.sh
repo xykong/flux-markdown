@@ -22,6 +22,7 @@ CASK_FILE="$TAP_DIR/$CASK_REL"
 OFFICIAL_CASK_FILE="$TAP_DIR/$OFFICIAL_REL"
 ALLOW_DIRTY=0
 RESUME_MANUAL=0
+REFRESH_HANDOFF_BASE=0
 VERSION_ARG_PROVIDED=0
 REQUESTED_VERSION=""
 SCRIPT_ABS_PATH="$SCRIPT_DIR/$(basename "${BASH_SOURCE[0]}")"
@@ -50,8 +51,12 @@ while [ "$#" -gt 0 ]; do
             RESUME_MANUAL=1
             shift
             ;;
+        --refresh-handoff-base)
+            REFRESH_HANDOFF_BASE=1
+            shift
+            ;;
         -h|--help)
-            echo "Usage: $0 [--allow-dirty] [--resume-manual] [VERSION]"
+            echo "Usage: $0 [--allow-dirty] [--resume-manual | --refresh-handoff-base] [VERSION]"
             exit 0
             ;;
         -*)
@@ -534,6 +539,109 @@ finally:
             pass
 PY_RM_PENDING_COND
 }
+
+# B33-13: Guarded handoff base refresh (`--refresh-handoff-base`): after an unrelated upstream
+# commit fast-forwards origin/master, require strict fast-forward ancestry AND prove neither remote
+# cask blob nor Git tree mode changed between the recorded base and origin/master, then atomically
+# rebind `expected_base_oid` in `$PENDING_MANUAL_FILE` while holding the tap lock!
+if [ "$REFRESH_HANDOFF_BASE" -eq 1 ]; then
+    if [ "$RESUME_MANUAL" -eq 1 ]; then
+        echo "❌ Error: --refresh-handoff-base and --resume-manual are mutually exclusive." >&2
+        exit 2
+    fi
+    if [ -L "$PENDING_MANUAL_FILE" ] || [ ! -f "$PENDING_MANUAL_FILE" ]; then
+        echo "❌ Error: No pending manual Homebrew cask handoff record found at $PENDING_MANUAL_FILE." >&2
+        exit 1
+    fi
+    REFRESH_EXPORTS=$(python3 - "$PENDING_MANUAL_FILE" "$VERSION" "$EXPECTED_TAP_REPO_LOWER" "$MANIFEST_RECORD_SHA256" "${FLUX_ALLOW_LOCAL_TAP_ORIGIN:-0}" <<'PY_READ_REFRESH'
+import hashlib, json, os, re, shlex, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+expected_ver, expected_tap_repo_lower, current_mf_sha, allow_local_raw = sys.argv[2:6]
+p_st = os.lstat(p)
+p_raw = p.read_bytes()
+data = json.loads(p_raw.decode("utf-8"))
+if not isinstance(data, dict) or data.get("schema_version") not in (1, 2):
+    sys.exit(f"❌ Malformed pending manual handoff record {p}")
+if data.get("version") != expected_ver:
+    sys.exit(f"❌ Pending manual handoff record version ({data.get('version')!r}) does not match {expected_ver}")
+if not data.get("tap_has_origin"):
+    sys.exit(f"❌ Pending manual handoff {p} has tap_has_origin=false; nothing to refresh from origin.")
+handoff_tap_repo = data.get("tap_repo")
+if handoff_tap_repo is not None and handoff_tap_repo.strip().lower() != expected_tap_repo_lower:
+    sys.exit(f"❌ Pending manual handoff tap_repo ({handoff_tap_repo!r}) does not match target tap ({expected_tap_repo_lower!r}).")
+handoff_mf_sha = data.get("manifest_sha256")
+if handoff_mf_sha:
+    if not current_mf_sha or handoff_mf_sha != current_mf_sha:
+        sys.exit(f"❌ Pending manual handoff manifest_sha256 ({handoff_mf_sha[:12]}) does not match current manifest ({current_mf_sha[:12] if current_mf_sha else '<missing>'}).")
+if data.get("local_test_origin") is False and allow_local_raw == "1":
+    sys.exit(f"❌ Pending manual handoff {p} requires a verified remote origin; refusing FLUX_ALLOW_LOCAL_TAP_ORIGIN=1.")
+base_oid = data.get("expected_base_oid")
+if not (isinstance(base_oid, str) and re.fullmatch(r"[0-9a-f]{40}", base_oid)):
+    sys.exit(f"❌ Invalid expected_base_oid in {p}")
+print(f"EXPECTED_BASE_OID={shlex.quote(base_oid)}")
+print(f"PENDING_MANUAL_DEV_INO={shlex.quote(f'{p_st.st_dev}:{p_st.st_ino}')}")
+print(f"PENDING_MANUAL_SHA256={shlex.quote(hashlib.sha256(p_raw).hexdigest())}")
+PY_READ_REFRESH
+    )
+    eval "$REFRESH_EXPORTS"
+    if ! git rev-parse --verify "${EXPECTED_BASE_OID}^{commit}" >/dev/null 2>&1; then
+        echo "❌ Recorded base commit ${EXPECTED_BASE_OID} is not present in local homebrew-tap history." >&2
+        exit 4
+    fi
+    git fetch origin master
+    REMOTE_MASTER_NOW=$(git rev-parse --verify FETCH_HEAD)
+    if [ "$REMOTE_MASTER_NOW" = "$EXPECTED_BASE_OID" ]; then
+        echo "ℹ️  Pending manual handoff base ${EXPECTED_BASE_OID:0:12} already matches origin/master."
+        exit 0
+    fi
+    if ! git merge-base --is-ancestor "$EXPECTED_BASE_OID" "$REMOTE_MASTER_NOW"; then
+        echo "❌ Remote origin/master (${REMOTE_MASTER_NOW}) is NOT a fast-forward descendant of recorded base (${EXPECTED_BASE_OID}); refusing handoff refresh." >&2
+        exit 4
+    fi
+    for rel_cask in "$CASK_REL" "$OFFICIAL_REL"; do
+        old_entry=$(git ls-tree "$EXPECTED_BASE_OID" -- "$rel_cask" | head -n 1 || true)
+        new_entry=$(git ls-tree "$REMOTE_MASTER_NOW" -- "$rel_cask" | head -n 1 || true)
+        if [ "$old_entry" != "$new_entry" ]; then
+            echo "❌ Remote origin/master (${REMOTE_MASTER_NOW}) modified $rel_cask relative to recorded base (${EXPECTED_BASE_OID}); refusing handoff refresh." >&2
+            exit 4
+        fi
+    done
+    python3 - "$PENDING_MANUAL_FILE" "$PENDING_MANUAL_DEV_INO" "$PENDING_MANUAL_SHA256" "$EXPECTED_BASE_OID" "$REMOTE_MASTER_NOW" <<'PY_REBIND_HANDOFF'
+import hashlib, json, os, sys, tempfile
+from pathlib import Path
+p = Path(sys.argv[1])
+exp_id, exp_sha, old_base, new_base = sys.argv[2:6]
+if p.is_symlink() or not p.is_file():
+    sys.exit(f"❌ Pending manual handoff {p} disappeared before atomic rebind.")
+cur_st = os.lstat(p)
+cur_raw = p.read_bytes()
+if f"{cur_st.st_dev}:{cur_st.st_ino}" != exp_id or hashlib.sha256(cur_raw).hexdigest() != exp_sha:
+    sys.exit(f"❌ Pending manual handoff {p} changed concurrently; refusing base rebind.")
+obj = json.loads(cur_raw.decode("utf-8"))
+if obj.get("expected_base_oid") != old_base:
+    sys.exit(f"❌ Pending manual handoff base changed concurrently.")
+obj["expected_base_oid"] = new_base
+payload = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+fd, tmp = tempfile.mkstemp(prefix=f".{p.name}.", suffix=".tmp", dir=str(p.parent))
+try:
+    with os.fdopen(fd, "wb") as fh:
+        fh.write(payload)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, p)
+except BaseException:
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    raise
+PY_REBIND_HANDOFF
+    echo "✅ Refreshed pending manual handoff base for v$VERSION: ${EXPECTED_BASE_OID:0:12} -> ${REMOTE_MASTER_NOW:0:12} (fast-forward verified; both cask blobs and modes unchanged)."
+    echo "   After fast-forwarding local master to origin/master while preserving both cask files, run:"
+    echo "   HOMEBREW_TAP_DIR=$TAP_DIR ./scripts/update-homebrew-cask.sh --resume-manual $VERSION"
+    exit 0
+fi
 
 # B22-37: Guarded manual continuation path (`--resume-manual`) that rechecks the exact working tree,
 # expected base commit, committed blobs, outgoing commits, and remote origin/master readback!
@@ -1063,7 +1171,7 @@ PY_RESUME_OUTGOING
             echo "❌ Refusing tap push: HEAD ($PUSH_SYMREF) or refs/heads/master ($PUSH_MASTER_OID) diverged from committed OID ($COMMITTED_TAP_OID)." >&2
             exit 1
         fi
-        git push origin "${COMMITTED_TAP_OID}:refs/heads/master"
+        git push --no-follow-tags origin "${COMMITTED_TAP_OID}:refs/heads/master"
         git fetch origin master
         REMOTE_MASTER_NOW=$(git rev-parse --verify FETCH_HEAD)
         REMOTE_TAP_SHA=$(git show "${REMOTE_MASTER_NOW}:$CASK_REL" | shasum -a 256 | awk '{print $1}')
@@ -2164,7 +2272,7 @@ PY_COMMIT_INT
                 echo "❌ Refusing interactive tap push: HEAD ($INT_PUSH_SYMREF) or refs/heads/master ($INT_PUSH_MASTER_OID) diverged from committed OID ($COMMITTED_TAP_OID)." >&2
                 exit 1
             fi
-            git push origin "${COMMITTED_TAP_OID}:refs/heads/master"
+            git push --no-follow-tags origin "${COMMITTED_TAP_OID}:refs/heads/master"
             # B31-17: Do NOT remove $PENDING_MANUAL_FILE before remote readback succeeds!
             # Verified retirement runs below only after remote blobs, modes, and advertised OID pass.
             echo "✅ Changes committed and pushed to homebrew-tap"

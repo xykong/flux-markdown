@@ -13,6 +13,19 @@ const INTERNAL_CATEGORIES = new Set([
     '测试', 'test', 'tests', 'ci', 'refactor', 'chore', 'infra',
 ]);
 const PLACEHOLDERS = new Set(['_无待发布的变更_', '_No unreleased changes_', '无待发布的变更']);
+// B33-18: Reject standalone collective credit / thank-you headings (English & Chinese).
+// Attribution MUST live inline in the corresponding feature/fix item (AGENTS.md / RELEASE_PROCESS.md).
+const FORBIDDEN_CREDIT_HEADING_RE = /^(?:acknowledg(?:e)?ments?|thanks?|thank\s+you|contributors?|credits?|致谢|感谢|鸣谢|贡献者)$/i;
+
+function isForbiddenCreditHeadingText(rawHeadingText) {
+    const cleaned = String(rawHeadingText || '')
+        .replace(/^#+\s*/, '')
+        .replace(/[*_`~]/g, '')
+        .replace(/[:：\s!！.。]+$/g, '')
+        .replace(/^[^A-Za-z0-9\u4e00-\u9fff]+/g, '')
+        .trim();
+    return Boolean(cleaned && FORBIDDEN_CREDIT_HEADING_RE.test(cleaned));
+}
 
 const mdAst = new MarkdownIt({ html: true, typographer: false });
 const mdSafe = new MarkdownIt({ html: false, typographer: false });
@@ -362,6 +375,14 @@ function extractUserFacingFromSection(sectionRaw, fullReferences) {
             continue;
         }
         if (t.type === 'heading_open' && t.map) {
+            const hInline = secTokens[i + 1];
+            const hTextRaw = (hInline && hInline.type === 'inline') ? hInline.content : secLines.slice(t.map[0], t.map[1]).join(' ');
+            if (isForbiddenCreditHeadingText(hTextRaw)) {
+                throw new Error(
+                    `Forbidden standalone attribution heading '${hTextRaw.trim()}' in CHANGELOG section; ` +
+                    'put reporter/contributor credits directly inside the corresponding feature or fix item instead of a separate Acknowledgments/致谢 section.'
+                );
+            }
             const hLevel = parseInt(String(t.tag || '').replace(/^h/i, ''), 10) || 6;
             while (pendingHeadings.length > 0 && pendingHeadings[pendingHeadings.length - 1].level >= hLevel) {
                 pendingHeadings.pop();
@@ -734,14 +755,21 @@ function normalizeGitHubProfileUsername(href) {
     return m ? m[1].toLowerCase() : null;
 }
 
+function parseGitHubIssueOrPRNumber(href) {
+    const m = String(href || '').trim().match(/^https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+\/(?:issues|pull)\/([1-9]\d*)(?:[/?#].*)?$/i);
+    return m ? m[1] : null;
+}
+
 function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
     const tokens = Array.isArray(preParsedTokens) ? preParsedTokens : mdSafe.parse(markdownText, {});
     const items = [];
     const blocks = [];
     const links = [];
     const handles = new Set();
-    // B32-11: Track raw HTML anchor markup in prose AND per-inline handle-to-profile-anchor bindings
-    // so non-clickable credits (`<a href="...">@user</a>` or bare `@user`) never pass parity!
+    const forbiddenCreditHeadings = [];
+    // B32-11 & B33-19: Track raw HTML anchor markup in prose, per-inline handle-to-profile-anchor
+    // bindings, AND issue/PR `#N` references associated with credits so bare `#42` or mismatched
+    // `[#42](.../issues/45)` never pass parity!
     const rawHtmlAnchorSnippets = [];
     const proseHandleAudits = [];
 
@@ -751,7 +779,9 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
         let activeText = '';
         const itemLinks = [];
         const itemProseHandles = [];
+        const itemIssueRefs = [];
         const handleRe = /(?:^|[^A-Za-z0-9._%+-])(@([A-Za-z0-9](?:[A-Za-z0-9-]{0,38})))\b/g;
+        const issueRefRe = /(?:^|[^A-Za-z0-9_/])(#([1-9]\d*))\b/g;
         for (const c of inlineTok.children) {
             if (c.type === 'link_open') {
                 activeHref = c.attrGet('href') || '';
@@ -784,6 +814,15 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
                             linkedHref: activeHref,
                         });
                     }
+                    issueRefRe.lastIndex = 0;
+                    let im;
+                    while ((im = issueRefRe.exec(c.content)) !== null) {
+                        itemIssueRefs.push({
+                            refText: im[1],
+                            num: im[2],
+                            linkedHref: activeHref,
+                        });
+                    }
                 }
             }
         }
@@ -791,6 +830,7 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
             proseHandleAudits.push({
                 renderedHtml: mdSafe.renderer.renderInline(inlineTok.children, mdSafe.options, {}),
                 handles: itemProseHandles,
+                issueRefs: itemIssueRefs,
                 links: itemLinks,
             });
         }
@@ -833,6 +873,9 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
             insideHeading = false;
             blocks.push(JSON.stringify([t.type, t.level, t.tag]));
         } else if (t.type === 'inline') {
+            if (insideHeading && isForbiddenCreditHeadingText(t.content)) {
+                forbiddenCreditHeadings.push(t.content.trim());
+            }
             walkInline(t);
             const normalized = renderInlinePreservingCodeWhitespace(t.children || []);
             items.push(normalized);
@@ -874,6 +917,7 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
         contentUnits,
         links,
         handles: [...handles].sort(),
+        forbiddenCreditHeadings,
         rawHtmlAnchorSnippets,
         proseHandleAudits,
         html: mdSafe.render(markdownText),
@@ -881,9 +925,16 @@ function collectNormalizedSemantics(markdownText, preParsedTokens = null) {
 }
 
 function validateClickableCreditAnchors(semantics, sparkleHtml, version) {
-    // B32-11: Reject raw HTML anchor tags in prose (which mdSafe escapes to literal `&lt;a ...&gt;`)
-    // AND require every prose `@handle` credit to render as a clickable GitHub profile anchor
-    // alongside any linked issue/PR URL in the same change item!
+    // B33-18: Reject standalone Acknowledgments / 致谢 headings during parity verification too!
+    if (semantics.forbiddenCreditHeadings && semantics.forbiddenCreditHeadings.length > 0) {
+        throw new Error(
+            `Forbidden standalone attribution heading '${semantics.forbiddenCreditHeadings[0]}' in release notes for v${version}; ` +
+            'put reporter/contributor credits directly inside the corresponding feature or fix item.'
+        );
+    }
+    // B32-11 & B33-19: Reject raw HTML anchor tags in prose (which mdSafe escapes to literal `&lt;a ...&gt;`),
+    // require every prose `@handle` credit to render as a clickable GitHub profile anchor, AND verify
+    // every explicit `#N` issue/PR reference in a credited item links to the exact matching issue/PR #N!
     if (semantics.rawHtmlAnchorSnippets.length > 0) {
         throw new Error(
             `Unsupported raw HTML anchor markup (${semantics.rawHtmlAnchorSnippets[0]}) in release notes for v${version}; ` +
@@ -913,11 +964,45 @@ function validateClickableCreditAnchors(semantics, sparkleHtml, version) {
                 );
             }
         }
+        for (const ref of (audit.issueRefs || [])) {
+            const linkedNum = parseGitHubIssueOrPRNumber(ref.linkedHref);
+            if (!linkedNum) {
+                throw new Error(
+                    `Attributed issue/PR reference ${ref.refText} in v${version} is not linked to a valid GitHub issue/PR URL; ` +
+                    `use [${ref.refText}](https://github.com/xykong/flux-markdown/issues/${ref.num}).`
+                );
+            }
+            if (linkedNum !== ref.num) {
+                throw new Error(
+                    `Attributed issue/PR reference ${ref.refText} in v${version} points to mismatched number #${linkedNum} (${ref.linkedHref}).`
+                );
+            }
+            const hasMatchingItemAnchor = itemAnchors.some(
+                a => parseGitHubIssueOrPRNumber(a.href) === ref.num && a.text.includes(ref.refText)
+            );
+            const hasMatchingSparkleAnchor = allAnchors.some(
+                a => parseGitHubIssueOrPRNumber(a.href) === ref.num && a.text.includes(ref.refText)
+            );
+            if (!hasMatchingItemAnchor || !hasMatchingSparkleAnchor) {
+                throw new Error(
+                    `Attributed issue/PR reference ${ref.refText} in v${version} did not render as a matching clickable anchor in Sparkle HTML.`
+                );
+            }
+        }
         for (const link of audit.links) {
             if (link.href && !itemAnchors.some(a => a.href === link.href)) {
                 throw new Error(
                     `Link destination ${link.href} missing from rendered change item in Sparkle HTML for v${version}.`
                 );
+            }
+            const urlNum = parseGitHubIssueOrPRNumber(link.href);
+            if (urlNum) {
+                const labelRefs = [...String(link.text || '').matchAll(/#([1-9]\d*)\b/g)].map(m => m[1]);
+                if (labelRefs.some(n => n !== urlNum)) {
+                    throw new Error(
+                        `Issue/PR link label ${JSON.stringify(link.text)} disagrees with destination #${urlNum} (${link.href}) in v${version}.`
+                    );
+                }
             }
         }
     }

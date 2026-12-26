@@ -994,19 +994,21 @@ jobs:
             const listAdv = '(?:currently|presently|now|fully|partially|completely|entirely|actually|really|directly|indirectly|necessarily|alone|automatically|quite|even|properly|reliably|consistently|strictly|truly|intentionally|ever|always|immediately|merely|simply|only|here|itself|likely|obviously|clearly)';
             const advPhrase = `(?:${adv}(?:\\s+(?:or|nor|and)\\s+${adv})*)`;
             const listAdvPhrase = `(?:${listAdv}(?:\\s+(?:or|nor|and)\\s+${listAdv})*)`;
-            // B22-78 & B24-24: Support chained epistemic/hedging predicates (`appear likely to`,
-            // `seem unable to`, `prove sufficient to`) and bounded parenthetical discourse qualifiers
-            // (`does not, however, fix #41`) at the clause level while keeping contrast clauses
-            // (`Does not fix #41, but fixes #42`) affirmative!
+            // B22-78, B24-24 & B33-23: Support chained epistemic/hedging predicates (`appear likely to`,
+            // `seem unable to`, `prove sufficient to`), modal copula predicates (`will not be able to`),
+            // bounded parenthetical discourse qualifiers (`does not, however, fix #41`), AND unpunctuated
+            // qualifiers (`does not in fact fix #68`) while keeping contrast clauses (`but fixes #42`) affirmative!
             const hedgeVerb = '(?:appear(?:s|ed|ing)?|seem(?:s|ed|ing)?|look(?:s|ed)?|sound(?:s|ed)?|prove(?:s|d|n)?|turn(?:s|ed|ing)?\\s+out)';
             const predAdj = '(?:intended|meant|designed|supposed|expected|planned|planning|attempting|trying|aiming|going|able|likely|known|ready|proven|confirmed|verified|guaranteed|sure|certain|believed|thought|sufficient)';
             const intentVerb = '(?:plan(?:s|ned|ning)?|intend(?:s|ed)?|aim(?:s|ed)?|try(?:ing)?|tri(?:es|ed)|attempt(?:s|ed|ing)?|mean(?:s|t)?|seek(?:s|ing)?|claim(?:s|ed|ing)?|promise(?:s|d)?|purport(?:s|ed)?|appear(?:s|ed|ing)?|seem(?:s|ed|ing)?|help(?:s|ed|ing)?|tend(?:s|ed)?|manage(?:s|d)?|happen(?:s|ed)?|look(?:s|ed)?)';
-            const intent = `(?:(?:${hedgeVerb}\\s+(?:(?:to\\s+be|${advPhrase})\\s+){0,2})?${predAdj}|${intentVerb})\\s+to`;
             const qualPhrase = '(?:however|though|of\\s+course|in\\s+fact|in\\s+practice|in\\s+itself|by\\s+itself|on\\s+its\\s+own|at\\s+this\\s+time|for\\s+now|as\\s+yet|so\\s+far|actually|unfortunately|necessarily|really|alone|yet|still|currently|presently|apparently|evidently|fully|completely|partially|entirely|directly|automatically)';
+            const unpunctuatedQual = '(?:of\\s+course|in\\s+fact|in\\s+practice|in\\s+itself|by\\s+itself|on\\s+its\\s+own|at\\s+this\\s+time|for\\s+now|as\\s+yet|so\\s+far|unfortunately|apparently|evidently)';
             const parentheticalQual = `(?:(?:,\\s*${qualPhrase}\\s*,|\\(\\s*${qualPhrase}(?:\\s+${adv})?\\s*\\))\\s*)`;
-            const standaloneNegQualifier = `(?:\\b(?:unlikely|unable|insufficient|fail(?:s|ed|ing)?|refus(?:es|ed|ing)|declin(?:es|ed|ing)|hesitat(?:es|ed|ing))\\s+(?:(?:${parentheticalQual}|${advPhrase}\\s+)){0,3}to\\s+(?:(?:${parentheticalQual}|${advPhrase}\\s+)){0,3})`;
+            const inlineQual = `(?:${parentheticalQual}|${unpunctuatedQual}\\s+|${advPhrase}\\s+)`;
+            const intent = `(?:(?:${hedgeVerb}\\s+(?:(?:to\\s+be|${advPhrase})\\s+){0,2}|be\\s+(?:${inlineQual}){0,2})?${predAdj}|${intentVerb})\\s+to`;
+            const standaloneNegQualifier = `(?:\\b(?:unlikely|unable|insufficient|fail(?:s|ed|ing)?|refus(?:es|ed|ing)|declin(?:es|ed|ing)|hesitat(?:es|ed|ing))\\s+(?:${inlineQual}){0,3}to\\s+(?:${inlineQual}){0,3})`;
             const issueRefTok = '(?:(?:https:\\/\\/github\\.com\\/xykong\\/flux-markdown\\/issues\\/|xykong\\/flux-markdown#)|#)\\d+';
-            const negHead = `(?:(?:\\b(?:neither|nor|not|no\\s+longer|no|never|without|doesn['’]t|does\\s+not|don['’]t|do\\s+not|didn['’]t|did\\s+not|won['’]t|will\\s+not|cannot|can\\s+not|can['’]t|couldn['’]t|could\\s+not|wouldn['’]t|would\\s+not|shouldn['’]t|should\\s+not|mightn['’]t|might\\s+not|mustn['’]t|must\\s+not|hasn['’]t|has\\s+not|haven['’]t|have\\s+not|hadn['’]t|had\\s+not|isn['’]t|is\\s+not|aren['’]t|are\\s+not|wasn['’]t|was\\s+not|weren['’]t|were\\s+not)(?:\\s+|(?=,\\s*))(?:${parentheticalQual}|${advPhrase}\\s+){0,4}(?:${intent}\\s+(?:${parentheticalQual}|${advPhrase}\\s+){0,3}){0,2})|${standaloneNegQualifier})`;
+            const negHead = `(?:(?:\\b(?:neither|nor|not|no\\s+longer|no|never|without|doesn['’]t|does\\s+not|don['’]t|do\\s+not|didn['’]t|did\\s+not|won['’]t|will\\s+not|cannot|can\\s+not|can['’]t|couldn['’]t|could\\s+not|wouldn['’]t|would\\s+not|shouldn['’]t|should\\s+not|mightn['’]t|might\\s+not|mustn['’]t|must\\s+not|hasn['’]t|has\\s+not|haven['’]t|have\\s+not|hadn['’]t|had\\s+not|isn['’]t|is\\s+not|aren['’]t|are\\s+not|wasn['’]t|was\\s+not|weren['’]t|were\\s+not)(?:\\s+|(?=,\\s*))(?:${inlineQual}){0,4}(?:${intent}\\s+(?:${inlineQual}){0,3}){0,2})|${standaloneNegQualifier})`;
             const bareIssueListTail = `(?:(?:\\s*,\\s*|\\s+(?:or|nor)\\s+)(?:(?:a|an|the|this|that|these|those|issue|bug|problem|report)\\s+)?${issueRefTok}){0,5}`;
             const commaIssueItem = `(?:[a-z][a-z'’-]*\\s+(?:(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${listAdvPhrase})\\s+){0,2}${issueRefTok}${bareIssueListTail}\\s*,\\s*(?:${listAdvPhrase}\\s+){0,2}(?:to\\s+(?:${listAdvPhrase}\\s+){0,2})?)`;
             const coordOrPhrase = `(?:[a-z][a-z'’-]*\\s+(?:${issueRefTok}${bareIssueListTail}(?:\\s+|(?=,))|(?:a|an|the|this|that|these|those|it|them|all|any|issue|bug|problem|report|${advPhrase})\\s+){0,4}(?:,\\s*)?(?:or|nor)\\s+(?:${advPhrase}\\s+){0,2}(?:to\\s+(?:${advPhrase}\\s+){0,2})?)`;

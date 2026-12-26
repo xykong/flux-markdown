@@ -1101,6 +1101,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -1302,17 +1303,82 @@ def _publish_owned_lock_over_index(
                 except OSError:
                     live_idx_id = None
                 if live_idx_id != lock_identity:
-                    # A foreign lock raced in the microsecond before swap! Reverse-swap immediately
-                    # if `lock_path` still holds `orig_idx_id` so BOTH original index and foreign lock survive!
+                    # B33-07: Either a foreign lock raced OR lstat(index_path) failed transiently!
+                    # Check the reverse swap return value AND both resulting identities:
+                    # - If reversal succeeds and our OWN `lock_identity` returns to `lock_path`,
+                    #   unlink our verified lock so we never strand it!
+                    # - If reversal fails or either identity cannot be verified, journal the
+                    #   unresolved placement with exact paths instead of claiming a clean restore!
+                    rev_verified = False
+                    rev_reason = ""
                     try:
                         disp_st = os.lstat(lock_path)
-                        if (disp_st.st_dev, disp_st.st_ino) == orig_idx_id:
-                            _libc_idx.renameatx_np(-2, os.fsencode(str(lock_path)), -2, os.fsencode(str(index_path)), 0x00000002)
-                    except OSError:
-                        pass
-                    sys.stderr.write(
-                        f"❌ Detected last-instant foreign lock race on {lock_path}; restored original index{hint}.\n"
-                    )
+                        disp_id = (disp_st.st_dev, disp_st.st_ino)
+                    except OSError as disp_err:
+                        disp_id = None
+                        rev_reason = f"lstat({lock_path}) failed: {disp_err}"
+                    if disp_id == orig_idx_id:
+                        rev_rc = _libc_idx.renameatx_np(
+                            -2, os.fsencode(str(lock_path)), -2, os.fsencode(str(index_path)), 0x00000002
+                        )
+                        if rev_rc != 0:
+                            rev_err = _ct_idx.get_errno()
+                            rev_reason = f"reverse RENAME_SWAP failed (rc={rev_rc}, errno={rev_err})"
+                        else:
+                            try:
+                                post_idx_st = os.lstat(index_path)
+                                post_idx_id = (post_idx_st.st_dev, post_idx_st.st_ino)
+                            except OSError as pi_err:
+                                post_idx_id = None
+                                rev_reason = f"post-reverse lstat({index_path}) failed: {pi_err}"
+                            try:
+                                post_lock_st = os.lstat(lock_path)
+                                post_lock_id = (post_lock_st.st_dev, post_lock_st.st_ino)
+                            except OSError:
+                                post_lock_id = None
+                            if post_idx_id == orig_idx_id:
+                                rev_verified = True
+                                if post_lock_id == lock_identity:
+                                    # Our own owned lock inode returned to `index.lock`! Remove it
+                                    # cleanly so subsequent Git operations are not blocked.
+                                    try:
+                                        os.unlink(lock_path)
+                                    except FileNotFoundError:
+                                        pass
+                                    except OSError as rm_own_err:
+                                        rec_p = _record_displaced_index_cleanup(
+                                            lock_path, lock_identity, f"unlink restored owned lock failed: {rm_own_err}", marker_hint
+                                        )
+                                        sys.stderr.write(
+                                            f"❌ Restored original Git index at {index_path}, but failed to remove "
+                                            f"our own lock {lock_path} (identity={lock_identity}: {rm_own_err}; "
+                                            f"cleanup record={rec_p}){hint}.\n"
+                                        )
+                                        return False
+                            else:
+                                if not rev_reason:
+                                    rev_reason = (
+                                        f"post-reverse {index_path} identity={post_idx_id} != original={orig_idx_id} "
+                                        f"({lock_path} identity={post_lock_id})"
+                                    )
+                    else:
+                        if not rev_reason:
+                            rev_reason = (
+                                f"displaced {lock_path} identity={disp_id} != original={orig_idx_id}; "
+                                f"live {index_path} identity={live_idx_id}"
+                            )
+                    if rev_verified:
+                        sys.stderr.write(
+                            f"❌ Detected unverified or foreign lock swap on {lock_path}; verified original index restored at {index_path}{hint}.\n"
+                        )
+                    else:
+                        rec_p = _record_displaced_index_cleanup(
+                            lock_path, orig_idx_id, f"unverified reverse swap: {rev_reason}", marker_hint
+                        )
+                        sys.stderr.write(
+                            f"❌ Post-swap Git index verification failed and rollback could not be verified "
+                            f"(index={index_path}, lock={lock_path}, reason={rev_reason}; cleanup record={rec_p}){hint}.\n"
+                        )
                     return False
                 # Verified: `index_path` now holds our exact `lock_identity`! Remove displaced old index
                 # ONLY if `lock_path` still holds `orig_idx_id`. Handle missing path separately from
@@ -1434,29 +1500,202 @@ def advance_branch_ref_checked(
     *,
     env: dict[str, str] | None = None,
 ) -> None:
-    """Verify HEAD is symbolically on `expected_branch_ref` at `old_head`, advance ONLY
-    `expected_branch_ref` via compare-and-swap (never touching any other branch if HEAD switched),
-    and re-verify HEAD remains on `expected_branch_ref` at `new_commit`."""
+    """B33-11: Atomically verify HEAD is symbolically attached to `expected_branch_ref` AND
+    compare-and-swap `expected_branch_ref` from `old_head` to `new_commit` without any race window.
+
+    Git's `update-ref --stdin` forbids combining `symref-verify HEAD <ref>` and `update <ref>` in
+    one transaction (`multiple updates for 'HEAD' including one via its referent`). On Git's `files`
+    ref backend, we follow Git's own ref lock protocol: acquire `HEAD.lock` (`O_CREAT|O_EXCL`),
+    verify `HEAD` literally points to `ref: <expected_branch_ref>`, acquire `<ref>.lock`, verify
+    `<expected_branch_ref>` resolves to `old_head`, atomically replace `<ref>` via `os.replace`,
+    append reflog entries, and release `HEAD.lock` in `finally` — so NO concurrent branch switch can
+    ever slip between HEAD verification and branch ref update!"""
     ok, reason = verify_head_branch_target(
         repo_dir, expected_branch_ref, expected_oid=old_head, env=env
     )
     if not ok:
         raise RuntimeError(f"Refusing branch ref update: {reason}")
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(repo_dir),
-            "update-ref",
-            "-m",
-            f"commit: {commit_msg}",
-            expected_branch_ref,
-            new_commit,
-            old_head,
-        ],
+    if not expected_branch_ref.startswith("refs/heads/") or ".." in expected_branch_ref:
+        raise RuntimeError(f"Invalid branch ref for atomic update: {expected_branch_ref!r}")
+    if not re.fullmatch(r"[0-9a-f]{40}", new_commit) or not re.fullmatch(r"[0-9a-f]{40}", old_head):
+        raise RuntimeError(f"Invalid commit OIDs for atomic update: old={old_head!r} new={new_commit!r}")
+    # Verify new_commit is a real commit object before taking any ref locks.
+    chk_new = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"{new_commit}^{{commit}}"],
+        capture_output=True,
+        text=True,
         env=env,
-        check=True,
     )
+    if chk_new.returncode != 0 or chk_new.stdout.strip() != new_commit:
+        raise RuntimeError(f"Target object {new_commit!r} is not a valid commit")
+
+    fmt_res = subprocess.run(
+        ["git", "-C", str(repo_dir), "rev-parse", "--show-ref-format"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    ref_format = fmt_res.stdout.strip() if fmt_res.returncode == 0 else "files"
+    if ref_format != "files":
+        # Non-files backend (e.g. reftable): best-effort verify + CAS + post-verify.
+        res = subprocess.run(
+            [
+                "git",
+                "-C",
+                str(repo_dir),
+                "update-ref",
+                "--no-deref",
+                "-m",
+                f"commit: {commit_msg}",
+                expected_branch_ref,
+                new_commit,
+                old_head,
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or "").strip() or f"exit {res.returncode}"
+            raise RuntimeError(f"Branch ref update failed: {detail}")
+        post_ok, post_reason = verify_head_branch_target(
+            repo_dir, expected_branch_ref, expected_oid=new_commit, env=env
+        )
+        if not post_ok:
+            raise RuntimeError(
+                f"Branch changed right after advancing {expected_branch_ref} to {new_commit[:12]}: {post_reason}"
+            )
+        return
+
+    repo_root_p = Path(repo_dir)
+
+    def _git_path(rel: str) -> Path:
+        raw_p = _git_out(repo_dir, "rev-parse", "--git-path", rel, env=env).strip()
+        p = Path(raw_p)
+        return p if p.is_absolute() else (repo_root_p / p)
+
+    head_path = _git_path("HEAD")
+    ref_path = _git_path(expected_branch_ref)
+    head_lock = head_path.with_name(head_path.name + ".lock")
+    ref_lock = ref_path.with_name(ref_path.name + ".lock")
+
+    timeout_s = parse_git_index_lock_timeout()
+    deadline = time.monotonic() + timeout_s
+
+    def _acquire_excl_lock(lock_p: Path, label: str) -> tuple[int, tuple[int, int]]:
+        lock_p.parent.mkdir(parents=True, exist_ok=True)
+        while True:
+            try:
+                lfd = os.open(str(lock_p), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            except FileExistsError:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise RuntimeError(
+                        f"Timed out waiting for Git {label} lock {lock_p} after {timeout_s:g}s"
+                    )
+                time.sleep(min(0.05, rem))
+                continue
+            st = os.fstat(lfd)
+            ident = (st.st_dev, st.st_ino)
+            if timeout_s > 0 and time.monotonic() > deadline:
+                os.close(lfd)
+                try:
+                    cur_st = os.lstat(lock_p)
+                    if (cur_st.st_dev, cur_st.st_ino) == ident:
+                        os.unlink(lock_p)
+                except OSError:
+                    pass
+                raise RuntimeError(
+                    f"Timed out waiting for Git {label} lock {lock_p} after {timeout_s:g}s"
+                )
+            return lfd, ident
+
+    def _unlink_owned_lock(lock_p: Path, expected_id: tuple[int, int] | None) -> None:
+        if expected_id is None:
+            return
+        try:
+            st = os.lstat(lock_p)
+            if (st.st_dev, st.st_ino) == expected_id:
+                os.unlink(lock_p)
+        except OSError:
+            pass
+
+    head_fd: int | None = None
+    head_id: tuple[int, int] | None = None
+    ref_fd: int | None = None
+    ref_id: tuple[int, int] | None = None
+    ref_committed = False
+    try:
+        head_fd, head_id = _acquire_excl_lock(head_lock, "HEAD")
+        try:
+            head_raw = head_path.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise RuntimeError(f"Could not read {head_path} under HEAD.lock: {exc}") from exc
+        if head_raw != f"ref: {expected_branch_ref}":
+            raise RuntimeError(
+                f"Atomic HEAD precondition failed under HEAD.lock: HEAD is {head_raw!r}, "
+                f"expected 'ref: {expected_branch_ref}'; leaving {expected_branch_ref} untouched"
+            )
+
+        ref_fd, ref_id = _acquire_excl_lock(ref_lock, expected_branch_ref)
+        cur_ref_res = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--verify", f"{expected_branch_ref}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        cur_oid = cur_ref_res.stdout.strip() if cur_ref_res.returncode == 0 else ""
+        if cur_oid != old_head:
+            raise RuntimeError(
+                f"Atomic ref CAS mismatch for {expected_branch_ref}: live OID {cur_oid!r} != expected {old_head!r}"
+            )
+        write_all_checked(ref_fd, f"{new_commit}\n".encode("ascii"))
+        os.close(ref_fd)
+        ref_fd = None
+        os.replace(ref_lock, ref_path)
+        ref_committed = True
+        try:
+            dfd = os.open(str(ref_path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError:
+            pass
+
+        # Best-effort Git reflog update matching Git's format while still holding HEAD.lock.
+        ident_res = subprocess.run(
+            ["git", "-C", str(repo_dir), "var", "GIT_COMMITTER_IDENT"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        ident_str = ident_res.stdout.strip() if ident_res.returncode == 0 and ident_res.stdout.strip() else f"FluxMarkdown <noreply@local> {int(time.time())} +0000"
+        safe_msg = re.sub(r"[\r\n]+", " ", f"commit: {commit_msg}").strip()
+        reflog_line = f"{old_head} {new_commit} {ident_str}\t{safe_msg}\n".encode("utf-8")
+        for log_rel in (f"logs/{expected_branch_ref}", "logs/HEAD"):
+            try:
+                lp = _git_path(log_rel)
+                if lp.is_file() and not lp.is_symlink():
+                    with open(lp, "ab") as lfh:
+                        lfh.write(reflog_line)
+            except OSError:
+                pass
+    finally:
+        if ref_fd is not None:
+            try:
+                os.close(ref_fd)
+            except OSError:
+                pass
+        if not ref_committed:
+            _unlink_owned_lock(ref_lock, ref_id)
+        if head_fd is not None:
+            try:
+                os.close(head_fd)
+            except OSError:
+                pass
+        _unlink_owned_lock(head_lock, head_id)
+
     post_ok, post_reason = verify_head_branch_target(
         repo_dir, expected_branch_ref, expected_oid=new_commit, env=env
     )
@@ -1594,23 +1833,43 @@ def sync_git_index_entries_atomically(
                 prev_handlers[sig] = signal.getsignal(sig)
                 signal.signal(sig, _defer_sig)
 
+        # B33-15: Bound every wait slice to remaining time, check expiry BEFORE every retry AND
+        # immediately AFTER acquiring `index.lock` (releasing ONLY our recorded owned lock inode on
+        # expiry!) so a late lock acquisition never mutates the live index past the timeout!
         deadline = time.monotonic() + validated_timeout
+        first_probe = True
         while True:
             _check_interrupted("waiting-for-lock")
+            if not first_probe and time.monotonic() >= deadline:
+                hint = f"; retaining sync journal {marker_hint}" if marker_hint else ""
+                sys.stderr.write(
+                    f"⚠️  Timed out waiting for Git index lock {lock_path}{hint}. "
+                    f"(If a prior process crashed hard, verify no active Git writer owns {lock_path} before removing it.)\n"
+                )
+                return False, sorted(entries_map.keys())
+            first_probe = False
             try:
                 lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
                 st = os.fstat(lock_fd)
                 lock_identity = (st.st_dev, st.st_ino)
+                if validated_timeout > 0 and time.monotonic() > deadline:
+                    _release_owned_lock_verified()
+                    hint = f"; retaining sync journal {marker_hint}" if marker_hint else ""
+                    sys.stderr.write(
+                        f"⚠️  Timed out right after acquiring Git index lock {lock_path}; released owned lock{hint}.\n"
+                    )
+                    return False, sorted(entries_map.keys())
                 break
             except FileExistsError:
-                if time.monotonic() >= deadline:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
                     hint = f"; retaining sync journal {marker_hint}" if marker_hint else ""
                     sys.stderr.write(
                         f"⚠️  Timed out waiting for Git index lock {lock_path}{hint}. "
                         f"(If a prior process crashed hard, verify no active Git writer owns {lock_path} before removing it.)\n"
                     )
                     return False, sorted(entries_map.keys())
-                time.sleep(0.05)
+                time.sleep(min(0.05, rem))
 
         if on_after_lock_acquired is not None:
             on_after_lock_acquired(lock_path)

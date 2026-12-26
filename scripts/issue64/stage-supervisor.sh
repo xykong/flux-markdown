@@ -145,7 +145,7 @@ run_supervised_stage_rc() {
             warn "Out-of-range or non-finite stage timeout: $timeout_sec\n";
             exit(2);
         }
-        $timeout = 0.05 if $timeout < 0.05;
+        # B33-35: Honor validated sub-50ms timeouts directly instead of silently lengthening them to 0.05s!
 
         my $canonical_path = sub {
             my ($p) = @_;
@@ -383,11 +383,12 @@ run_supervised_stage_rc() {
         };
 
         while (!$sig_hit && !$poll_leader->()) {
-            if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+            my $rem = $dl - clock_gettime(CLOCK_MONOTONIC);
+            if ($rem <= 0) {
                 $timed_out = 1;
                 last;
             }
-            sleep(0.02);
+            sleep($rem < 0.02 ? $rem : 0.02);
         }
         if ($reaped && !$sig_hit && !$timed_out && clock_gettime(CLOCK_MONOTONIC) > $dl) {
             $timed_out = 1;

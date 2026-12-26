@@ -6,6 +6,123 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/release-repo-guard.sh
 source "$SCRIPT_DIR/release-repo-guard.sh"
 
+# B33-16: Support locked per-identity removal of a confirmed-absent unresolved dispatch token
+# without deleting sibling commits' run IDs stored in the same version's partitioned state file!
+if [ "${1:-}" = "--clear-pending-intent" ]; then
+    shift
+    if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+        echo "Usage: build-release-remotely.sh --clear-pending-intent VERSION COMMIT DISPATCH_TOKEN [REPO]" >&2
+        exit 2
+    fi
+    clr_version="$1"
+    clr_commit="$2"
+    clr_token="$3"
+    clr_repo="${4:-}"
+    if [ -z "$clr_repo" ]; then
+        resolve_canonical_release_repo
+        clr_repo="$TARGET_REPO"
+    fi
+    clr_state_file="$PWD/build/artifacts/remote-build-run-v${clr_version}.json"
+    exec python3 - "$clr_state_file" "$clr_repo" "$clr_version" "$clr_commit" "$clr_token" <<'PY_CLEAR_PENDING'
+import errno, fcntl, json, os, sys, tempfile, time
+from pathlib import Path
+
+state_path = Path(sys.argv[1])
+repo, version, commit, token = sys.argv[2:6]
+key = f'{repo.lower()}|{version}|{commit}'
+if not state_path.exists() and not state_path.is_symlink():
+    sys.stderr.write(f'ℹ️  No remote build state file at {state_path}; nothing to clear.\n')
+    raise SystemExit(0)
+
+lock_path = state_path.with_suffix(state_path.suffix + '.lock')
+lock_path.parent.mkdir(parents=True, exist_ok=True)
+fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    deadline = time.monotonic() + 30.0
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError as exc:
+            if exc.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                raise
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                sys.stderr.write(f'❌ Timed out waiting for remote state lock {lock_path}.\n')
+                raise SystemExit(124)
+            time.sleep(min(0.05, rem))
+
+    if state_path.is_symlink() or not state_path.is_file():
+        sys.stderr.write(f'❌ State path {state_path} is not a regular file.\n')
+        raise SystemExit(1)
+    saved = json.loads(state_path.read_text(encoding='utf-8'))
+    if not isinstance(saved, dict):
+        sys.stderr.write(f'❌ State file {state_path} is not a JSON object.\n')
+        raise SystemExit(1)
+    def _extract(obj):
+        return {
+            k: obj[k]
+            for k in ('version', 'ref', 'commit', 'repo', 'dispatch_state', 'dispatch_token', 'dispatch_started_at', 'run_id', 'run_url')
+            if k in obj
+        }
+    records = {}
+    raw_map = saved.get('by_identity')
+    if raw_map is not None:
+        if not isinstance(raw_map, dict) or not raw_map:
+            sys.stderr.write(f'❌ State file {state_path} has invalid by_identity map.\n')
+            raise SystemExit(1)
+        for mk, entry in raw_map.items():
+            if not isinstance(mk, str) or not isinstance(entry, dict):
+                sys.stderr.write(f'❌ Malformed by_identity entry {mk!r}.\n')
+                raise SystemExit(1)
+            records[mk] = _extract(entry)
+    top_key = f"{str(saved.get('repo', '')).lower()}|{saved.get('version', '')}|{saved.get('commit', '')}"
+    if top_key not in records and saved.get('repo') and saved.get('version') and saved.get('commit'):
+        records[top_key] = _extract(saved)
+
+    target = records.get(key)
+    if target is None:
+        sys.stderr.write(f'❌ No entry for identity ({repo}, v{version}, {commit[:12]}) in {state_path}.\n')
+        raise SystemExit(1)
+    if target.get('dispatch_state') != 'dispatching' or target.get('dispatch_token') != token or target.get('run_id'):
+        sys.stderr.write(
+            f'❌ Entry for {commit[:12]} is not an unresolved pending dispatch matching token {token!r} '
+            f'(state={target.get("dispatch_state")!r}, run_id={target.get("run_id")!r}); refusing to remove.\n'
+        )
+        raise SystemExit(1)
+
+    records.pop(key)
+    if not records:
+        state_path.unlink(missing_ok=True)
+    else:
+        chosen_key = sorted(records.keys())[0]
+        payload = dict(records[chosen_key])
+        payload['by_identity'] = {k: dict(records[k]) for k in sorted(records.keys())}
+        tfd, tname = tempfile.mkstemp(prefix=f'.{state_path.name}.', suffix='.tmp', dir=str(state_path.parent))
+        try:
+            with os.fdopen(tfd, 'w', encoding='utf-8') as tfh:
+                tfh.write(json.dumps(payload, indent=2, sort_keys=True) + '\n')
+                tfh.flush()
+                os.fsync(tfh.fileno())
+            os.replace(tname, state_path)
+        except BaseException:
+            try:
+                os.unlink(tname)
+            except OSError:
+                pass
+            raise
+    sys.stderr.write(
+        f'✅ Cleared unresolved dispatch token {token} for {commit[:12]}; '
+        f'preserved {len(records)} remaining identity record(s) in {state_path}.\n'
+    )
+finally:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+PY_CLEAR_PENDING
+fi
+
 ref=${1:?Usage: build-release-remotely.sh REF [EXPECTED_COMMIT]}
 pinned_commit="${2:-}"
 # B18-08: Parse and validate the shared deadline BEFORE any GitHub access preflight so a stalled
@@ -1097,7 +1214,9 @@ def _run_remote_build() -> None:
                 sys.stderr.write(
                     f'❌ Dispatch identification pending for token {pending_token} ({rec_detail}); '
                     f'preserving {run_state_path} without dispatching a duplicate build. '
-                    'Retry once GitHub indexes the run, or remove the intent file if you verified no run was created.\n'
+                    'Retry once GitHub indexes the run, or if you verified no run was created clear ONLY this '
+                    f'identity with: ./scripts/build-release-remotely.sh --clear-pending-intent '
+                    f'{expected_version} {expected_commit} {pending_token} {target_repo}\n'
                 )
                 raise SystemExit(1)
             else:
@@ -1250,11 +1369,95 @@ def _run_remote_build() -> None:
         sys.stderr.write('Workflow commit mismatch\n')
         raise SystemExit(1)
 
+    # B33-01: Preflight custom FLUX_REMOTE_APP_RECEIPT_OUT BEFORE downloading or promoting so a
+    # misdirected path inside any `.app` bundle, build tree, or reserved release evidence file is
+    # rejected up front, and any pre-existing file must be a recognized prior remote app receipt
+    # whose identity is rechecked before replacement!
+    custom_receipt_raw = os.environ.get('FLUX_REMOTE_APP_RECEIPT_OUT', '').strip()
+    validated_custom_receipt: Path | None = None
+    custom_receipt_initial_id: str | None = None
+
+    def _is_reserved_receipt_target(candidate: Path, reserved_dirs: list[Path]) -> str | None:
+        resolved_parent = Path(os.path.realpath(str(candidate.parent)))
+        resolved_leaf = resolved_parent / candidate.name
+        if candidate.is_symlink():
+            return 'destination is a symlink'
+        if candidate.is_dir():
+            return 'destination is a directory'
+        # Reject anything inside ANY `.app` bundle (whether currently existing or target path)!
+        for part in [resolved_leaf, *resolved_leaf.parents]:
+            if part.name.endswith('.app'):
+                return f'destination lies inside an application bundle ({part})'
+        # Reject paths inside active remote release build/download/extract/promotion directories!
+        for rdir in reserved_dirs:
+            r_res = Path(os.path.realpath(str(rdir)))
+            if resolved_leaf == r_res or r_res in resolved_leaf.parents:
+                return f'destination lies inside build directory {r_res}'
+        name = resolved_leaf.name
+        reserved_exact = {
+            'release-manifest.json', 'publication-status.txt', 'Info.plist',
+            'appcast.xml', 'Portfile', 'CHANGELOG.md', '.version',
+        }
+        reserved_patterns = (
+            r'release-manifest-v.*\.json',
+            r'publication-checkpoint-v.*\.json',
+            r'publication-status-v.*\.txt',
+            r'prep-v.*\.json',
+            r'remote-build-run-v.*\.json',
+            r'homebrew-.*-v.*\.json',
+            r'\.remote-release-.*',
+        )
+        if name in reserved_exact or any(re.fullmatch(pat, name) for pat in reserved_patterns):
+            return f'destination name {name!r} is a reserved release evidence file'
+        if not name.endswith('.json'):
+            return f'destination name {name!r} must be a dedicated .json receipt file'
+        return None
+
+    def _is_recognized_remote_receipt(path: Path) -> bool:
+        try:
+            if path.is_symlink() or not path.is_file():
+                return False
+            obj = json.loads(path.read_text(encoding='utf-8'))
+            return (
+                isinstance(obj, dict)
+                and obj.get('source') == 'remote'
+                and all(isinstance(obj.get(k), str) and obj.get(k) for k in ('run_id', 'repo', 'commit', 'version', 'app_path', 'app_tree_sha256'))
+            )
+        except Exception:
+            return False
+
+    def _file_identity_or_none(path: Path) -> str | None:
+        try:
+            st = os.lstat(path)
+            if os.path.islink(path) or not os.path.isfile(path):
+                return None
+            return f'{st.st_dev}:{st.st_ino}'
+        except OSError:
+            return None
+
+    build_root = cwd / 'build'
+    build_root.mkdir(parents=True, exist_ok=True)
+    planned_output_dir = build_root / f'remote-release-{run_id}'
+    if custom_receipt_raw:
+        raw_p = Path(custom_receipt_raw).expanduser()
+        cand_p = raw_p if raw_p.is_absolute() else (cwd / raw_p)
+        resolved_p = Path(os.path.realpath(str(cand_p.parent))) / cand_p.name
+        reason = _is_reserved_receipt_target(cand_p, [planned_output_dir])
+        if reason is not None:
+            sys.stderr.write(f'❌ Invalid FLUX_REMOTE_APP_RECEIPT_OUT={custom_receipt_raw!r}: {reason}.\n')
+            raise SystemExit(2)
+        if os.path.lexists(resolved_p):
+            if not _is_recognized_remote_receipt(resolved_p):
+                sys.stderr.write(
+                    f'❌ Refusing FLUX_REMOTE_APP_RECEIPT_OUT={custom_receipt_raw!r}: existing file is not a recognized remote app receipt.\n'
+                )
+                raise SystemExit(2)
+            custom_receipt_initial_id = _file_identity_or_none(resolved_p)
+        validated_custom_receipt = resolved_p
+
     # B21-08: Always download into a fresh per-attempt directory AND extract into a second empty
     # directory so stale metadata or a stale extracted FluxMarkdown.app from an earlier attempt
     # can NEVER satisfy validation on retry!
-    build_root = cwd / 'build'
-    build_root.mkdir(parents=True, exist_ok=True)
     dl_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-dl-', dir=str(build_root)))
     sealed_dir = Path(tempfile.mkdtemp(prefix=f'.remote-release-{run_id}-sealed-', dir=str(build_root)))
     os.chmod(sealed_dir, 0o700)
@@ -1798,8 +2001,9 @@ def _run_remote_build() -> None:
             sig_hit = _deferred_sig
             _deferred_sig = None
             raise _InterruptedSignal(sig_hit)
-        # B32-05: Verify the promoted app tree matches the exact verified pre-promotion bundle
-        # digest and emit a durable receipt binding run_id, repo, commit, version, and app_tree_sha256!
+        # B32-05 & B33-17: Verify the promoted app tree matches the exact verified pre-promotion
+        # bundle digest, enforce the shared deadline after the full traversal AND after durable
+        # receipt publication, and recheck custom receipt target safety/identity before writing (B33-01)!
         promoted_app = output_dir / 'FluxMarkdown.app'
         promoted_app_tree_sha = _app_bundle_tree_digest_or_none(promoted_app) or ''
         if promoted_app_tree_sha != extracted_app_tree_sha:
@@ -1808,6 +2012,12 @@ def _run_remote_build() -> None:
                 f'disagrees with verified extraction ({extracted_app_tree_sha[:12]}); refusing to emit receipt.\n'
             )
             raise SystemExit(1)
+        if remaining_budget() <= 0:
+            sys.stderr.write(
+                f'❌ Shared remote release build deadline exceeded during final app verification for run {run_id}; '
+                'preserving promoted bundle and returning timeout.\n'
+            )
+            raise SystemExit(124)
         receipt_obj = {
             'source': 'remote',
             'run_id': str(run_id),
@@ -1818,11 +2028,22 @@ def _run_remote_build() -> None:
             'app_path': str(promoted_app.resolve()),
             'app_tree_sha256': extracted_app_tree_sha,
         }
-        receipt_targets = [output_dir / '.remote-app-receipt.json']
-        custom_receipt_out = os.environ.get('FLUX_REMOTE_APP_RECEIPT_OUT', '').strip()
-        if custom_receipt_out:
-            receipt_targets.append(Path(custom_receipt_out))
-        for rt in receipt_targets:
+        receipt_targets: list[tuple[Path, bool]] = [(output_dir / '.remote-app-receipt.json', False)]
+        if validated_custom_receipt is not None:
+            reason = _is_reserved_receipt_target(validated_custom_receipt, [output_dir, dl_dir, sealed_dir, extract_dir])
+            if reason is not None:
+                sys.stderr.write(f'❌ Refusing to write FLUX_REMOTE_APP_RECEIPT_OUT={validated_custom_receipt}: {reason}.\n')
+                raise SystemExit(2)
+            if os.path.lexists(validated_custom_receipt):
+                cur_id = _file_identity_or_none(validated_custom_receipt)
+                if custom_receipt_initial_id is None or cur_id != custom_receipt_initial_id or not _is_recognized_remote_receipt(validated_custom_receipt):
+                    sys.stderr.write(
+                        f'❌ Refusing to overwrite FLUX_REMOTE_APP_RECEIPT_OUT={validated_custom_receipt}: '
+                        'destination appeared or changed during remote build.\n'
+                    )
+                    raise SystemExit(2)
+            receipt_targets.append((validated_custom_receipt, True))
+        for rt, is_custom in receipt_targets:
             rt.parent.mkdir(parents=True, exist_ok=True)
             rfd, rtmp = tempfile.mkstemp(prefix=f'.{rt.name}.', suffix='.tmp', dir=str(rt.parent))
             try:
@@ -1830,13 +2051,33 @@ def _run_remote_build() -> None:
                     rfh.write(json.dumps(receipt_obj, indent=2, sort_keys=True) + '\n')
                     rfh.flush()
                     os.fsync(rfh.fileno())
-                os.replace(rtmp, rt)
+                if is_custom and custom_receipt_initial_id is None:
+                    try:
+                        os.link(rtmp, rt)
+                    except FileExistsError:
+                        sys.stderr.write(
+                            f'❌ Refusing to overwrite FLUX_REMOTE_APP_RECEIPT_OUT={rt}: destination appeared concurrently.\n'
+                        )
+                        raise SystemExit(2)
+                    finally:
+                        try:
+                            os.unlink(rtmp)
+                        except OSError:
+                            pass
+                else:
+                    os.replace(rtmp, rt)
             except BaseException:
                 try:
                     os.unlink(rtmp)
                 except OSError:
                     pass
                 raise
+        if remaining_budget() <= 0:
+            sys.stderr.write(
+                f'❌ Shared remote release build deadline exceeded during receipt publication for run {run_id}; '
+                'preserving verified state and returning timeout.\n'
+            )
+            raise SystemExit(124)
         print(str(promoted_app))
     finally:
         if _unresolved_pgids:

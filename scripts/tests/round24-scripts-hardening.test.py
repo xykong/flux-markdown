@@ -844,12 +844,12 @@ class Round24ScriptsHardeningTests(unittest.TestCase):
         finally:
             server.server_close()
 
-        # B24-31: Zero-exit leader with lingering worker triggers forced cleanup -> returns 125 (NEVER 0)!
+        # B24-31 & B33-22: Zero-exit leader with lingering worker triggers confirmed forced cleanup -> returns 123 (distinct from unresolved 125, NEVER 0)!
         rc, _, _ = http_mod._run_probe_bounded(
             ['/bin/bash', '-c', '(sleep 10) >/dev/null 2>&1 & exit 0'],
             timeout_sec=5.0,
         )
-        self.assertEqual(rc, 125)
+        self.assertEqual(rc, 123)
 
         # B24-32 & B25-47: Empty `{}` / missing case / recovered=False rejected; complete 3-distinct-case result passes!
         with self.assertRaises(ValueError):

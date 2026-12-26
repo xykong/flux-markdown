@@ -6,18 +6,23 @@ WARMUP="${WARMUP:-3}"
 ITERATIONS="${ITERATIONS:-10}"
 COLD_RUNS="${COLD_RUNS:-3}"
 
-if ! [[ "$WARMUP" =~ ^[0-9]+$ ]]; then
+if ! [[ "$WARMUP" =~ ^[0-9]{1,6}$ ]]; then
     echo "ERROR: WARMUP must be a non-negative integer (got '$WARMUP')" >&2
     exit 1
 fi
-if ! [[ "$ITERATIONS" =~ ^[1-9][0-9]*$ ]]; then
+# B33-40: Normalize validated counts to canonical base-10 integers so zero-padded values like
+# 010 or 08 behave identically across JS, Swift, and QuickLook layers!
+WARMUP=$((10#$WARMUP))
+if ! [[ "$ITERATIONS" =~ ^[0-9]{1,6}$ ]] || (( 10#$ITERATIONS < 1 )); then
     echo "ERROR: ITERATIONS must be a positive integer >= 1 (got '$ITERATIONS')" >&2
     exit 1
 fi
-if ! [[ "$COLD_RUNS" =~ ^[1-9][0-9]*$ ]]; then
+ITERATIONS=$((10#$ITERATIONS))
+if ! [[ "$COLD_RUNS" =~ ^[0-9]{1,6}$ ]] || (( 10#$COLD_RUNS < 1 )); then
     echo "ERROR: COLD_RUNS must be a positive integer >= 1 (got '$COLD_RUNS')" >&2
     exit 1
 fi
+COLD_RUNS=$((10#$COLD_RUNS))
 
 echo "═══════════════════════════════════════════════════════════"
 echo "  FluxMarkdown Full Benchmark Suite"

@@ -944,14 +944,22 @@ drain_unresolved_captures() {
   done
   unresolved_captures=()
 }
-# B16-12, B21-19, B21-20: Launch each capture inside a parent-owned process-group supervisor
-# receiving the exact pre-launch absolute CLOCK_MONOTONIC deadline, draining surviving descendants
-# after every leader exit, and marking late completions timed out consistently!
+# B16-12, B21-19, B21-20, B33-30, B33-31: Launch each capture inside a parent-owned
+# process-group supervisor receiving the exact pre-launch absolute CLOCK_MONOTONIC deadline,
+# rejecting already-expired launches before fork, tracking forced descendant termination
+# separately (exit 123 + forced marker) from timeout (124) and unresolved ownership (125)!
 _start_supervised_capture() {
-  local deadline_ms=$1 fsize_blocks=$2 out_file=$3 err_file=$4 timeout_marker=$5
-  shift 5
+  local deadline_ms=$1 fsize_blocks=$2 out_file=$3 err_file=$4 timeout_marker=$5 forced_marker=$6
+  shift 6
   /usr/bin/perl -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -MPOSIX=:sys_wait_h -e '
-    my ($deadline_ms, $fsize_blocks, $out_file, $err_file, $timeout_marker, @cmd) = @ARGV;
+    my ($deadline_ms, $fsize_blocks, $out_file, $err_file, $timeout_marker, $forced_marker, @cmd) = @ARGV;
+    my $dl = $deadline_ms / 1000.0;
+    if (clock_gettime(CLOCK_MONOTONIC) >= $dl) {
+      if (defined $timeout_marker && length($timeout_marker)) {
+        if (open(my $tf, ">", $timeout_marker)) { close($tf); }
+      }
+      exit 124;
+    }
     my $stop_sig = 0;
     $SIG{HUP}  = sub { $stop_sig ||= 1; };
     $SIG{INT}  = sub { $stop_sig ||= 2; };
@@ -970,12 +978,11 @@ _start_supervised_capture() {
       exit 127;
     }
     POSIX::setpgid($cpid, $cpid);
-    my $dl = $deadline_ms / 1000.0;
-    my ($reaped, $st, $timed_out) = (0, 0, 0);
+    my ($reaped, $st, $timed_out, $reap_time) = (0, 0, 0, 0);
     while (!$reaped) {
       my $wp = waitpid($cpid, WNOHANG);
-      if ($wp == $cpid) { $st = $?; $reaped = 1; last; }
-      if ($wp < 0) { $st = 1 << 8; $reaped = 1; last; }
+      if ($wp == $cpid) { $st = $?; $reaped = 1; $reap_time = clock_gettime(CLOCK_MONOTONIC); last; }
+      if ($wp < 0) { $st = 1 << 8; $reaped = 1; $reap_time = clock_gettime(CLOCK_MONOTONIC); last; }
       if ($stop_sig) { last; }
       if (clock_gettime(CLOCK_MONOTONIC) >= $dl) { $timed_out = 1; last; }
       sleep 0.02;
@@ -1010,12 +1017,17 @@ _start_supervised_capture() {
       exit 124 if $timed_out;
       exit(128 + ($stop_sig || 15));
     }
+    my $forced_cleanup = 0;
     if (kill(0, -$cpid)) {
       my $now = clock_gettime(CLOCK_MONOTONIC);
       my $rem = $dl - $now;
       my $nat_dl = $now + ($rem > 0 ? ($rem < 0.15 ? $rem : 0.15) : 0);
       while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $nat_dl) { sleep 0.02; }
       if (kill(0, -$cpid)) {
+        $forced_cleanup = 1;
+        if (defined $forced_marker && length($forced_marker)) {
+          if (open(my $ff, ">", $forced_marker)) { print $ff "forcedCleanup=true\n"; close($ff); }
+        }
         kill("TERM", -$cpid);
         my $td = clock_gettime(CLOCK_MONOTONIC) + 0.5;
         while (kill(0, -$cpid) && clock_gettime(CLOCK_MONOTONIC) < $td) { sleep 0.02; }
@@ -1027,14 +1039,15 @@ _start_supervised_capture() {
       }
       exit 125 if kill(0, -$cpid);
     }
-    if (clock_gettime(CLOCK_MONOTONIC) > $dl) {
+    if ($reap_time > $dl || clock_gettime(CLOCK_MONOTONIC) > $dl) {
       if (defined $timeout_marker && length($timeout_marker)) {
         if (open(my $tf, ">", $timeout_marker)) { close($tf); }
       }
       exit 124;
     }
+    exit 123 if $forced_cleanup;
     exit(($st & 127) ? (128 + ($st & 127)) : ($st >> 8));
-  ' -- "$deadline_ms" "$fsize_blocks" "$out_file" "$err_file" "$timeout_marker" "$@" <&0 >/dev/null 2>&1 &
+  ' -- "$deadline_ms" "$fsize_blocks" "$out_file" "$err_file" "$timeout_marker" "$forced_marker" "$@" <&0 >/dev/null 2>&1 &
 }
 capture() {
   if [ "${IN_BASELINE:-0}" = 1 ] && [ -f "$raw/baseline.stop" ]; then
@@ -1044,22 +1057,42 @@ capture() {
   local budget_sec="${CAPTURE_BUDGET_SEC:-5}"
   shift
   self_pid=$(exec /bin/sh -c 'echo $PPID')
-  # B14-15, B16-12, B21-20: Start ONE CLOCK_MONOTONIC capture deadline BEFORE launch and pass it to supervisor!
-  local cap_budget_ms cap_deadline_ms rem_ms id_budget_ms watch_sec wait_ms
+  # B14-15, B16-12, B21-20, B33-30, B33-31: Start ONE CLOCK_MONOTONIC capture deadline BEFORE
+  # launch, cap at any caller-supplied absolute CAPTURE_DEADLINE_MS, and track forced cleanup!
+  local now_ms cap_budget_ms cap_deadline_ms rem_ms id_budget_ms watch_sec wait_ms
+  now_ms=$(mono_now_ms)
   cap_budget_ms=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; print int($b * 1000);' "$budget_sec")
-  cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
+  cap_deadline_ms=$(( now_ms + cap_budget_ms ))
+  if [ -n "${CAPTURE_DEADLINE_MS:-}" ] && [[ "${CAPTURE_DEADLINE_MS}" =~ ^[0-9]+$ ]]; then
+    if [ "$CAPTURE_DEADLINE_MS" -lt "$cap_deadline_ms" ]; then
+      cap_deadline_ms="$CAPTURE_DEADLINE_MS"
+    fi
+    cap_budget_ms=$(( cap_deadline_ms - now_ms ))
+    if [ "$cap_budget_ms" -le 0 ]; then
+      : > "$raw/$label.txt"
+      : > "$raw/$label.timeout"
+      : > "$raw/$label.skipped-expired"
+      printf '%s exit=124 elapsed=0 bytes=0 skippedExpired=true\n' "$label" >> "$raw/checks.txt"
+      printf '%s exit=124 elapsed=0 sinceStart=%s skippedExpired=true\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
+      return 124
+    fi
+  fi
+  /bin/rm -f "$raw/$label.timeout" "$raw/$label.forced-cleanup" "$raw/$label.skipped-expired"
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
-  _start_supervised_capture "$cap_deadline_ms" 32 "$raw/$label.txt" "" "$raw/$label.timeout" "$@"
+  _start_supervised_capture "$cap_deadline_ms" 32 "$raw/$label.txt" "" "$raw/$label.timeout" "$raw/$label.forced-cleanup" "$@"
   pid=$!
   active_capture_pid="$pid"
   local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
-  local timed_out_flag=0 unresolved_flag=0
+  local timed_out_flag=0 unresolved_flag=0 forced_cleanup_flag=0
   wait_bounded_ms "$pid" "$fast_ms" || :
   if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
     local completed_ms
     completed_ms=$(mono_now_ms)
     if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
       unresolved_flag=1
+    fi
+    if [ -f "$raw/$label.forced-cleanup" ] || [ "$WAIT_EXIT_CODE" -eq 123 ]; then
+      forced_cleanup_flag=1
     fi
     if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
       timed_out_flag=1
@@ -1103,6 +1136,9 @@ capture() {
       if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
         unresolved_flag=1
       fi
+      if [ -f "$raw/$label.forced-cleanup" ] || [ "$WAIT_EXIT_CODE" -eq 123 ]; then
+        forced_cleanup_flag=1
+      fi
       if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
         # B15-23 & B23-28: Record timeout independently without hiding exit 125 unresolved ownership!
         timed_out_flag=1
@@ -1133,6 +1169,9 @@ capture() {
       if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
         unresolved_flag=1
       fi
+      if [ -f "$raw/$label.forced-cleanup" ] || [ "$WAIT_EXIT_CODE" -eq 123 ]; then
+        forced_cleanup_flag=1
+      fi
       if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
         timed_out_flag=1
         : > "$raw/$label.timeout"
@@ -1143,19 +1182,31 @@ capture() {
     active_capture_pid=; active_capture_lstart=
   fi
   fi
-  # B23-28: Prioritize unresolved worker ownership (125) OVER timeout (124) while preserving BOTH health signals!
+  # B23-28 & B33-30: Prioritize unresolved worker ownership (125) over timeout (124) and forced
+  # descendant cleanup (123) while recording each flag explicitly in shared health output!
   [ ! -f "$raw/$label.timeout" ] || timed_out_flag=1
+  [ ! -f "$raw/$label.forced-cleanup" ] || forced_cleanup_flag=1
+  local fc_suffix=""
+  if [ "$forced_cleanup_flag" -eq 1 ]; then
+    fc_suffix=" forcedCleanup=true"
+  fi
   if [ "$unresolved_flag" -eq 1 ]; then
     status=125
-    printf '%s unresolvedOwner=true timedOut=%s\n' "$label" "$([ "$timed_out_flag" -eq 1 ] && echo true || echo false)" >> "$safe/checks.txt"
+    printf '%s unresolvedOwner=true timedOut=%s forcedCleanup=%s\n' "$label" "$([ "$timed_out_flag" -eq 1 ] && echo true || echo false)" "$([ "$forced_cleanup_flag" -eq 1 ] && echo true || echo false)" >> "$safe/checks.txt"
     echo 'unresolvedCaptureSurvivor=true' >> "$safe/session.txt"
   elif [ "$timed_out_flag" -eq 1 ]; then
     status=124
+    if [ "$forced_cleanup_flag" -eq 1 ]; then
+      printf '%s forcedCleanup=true incomplete=true\n' "$label" >> "$safe/checks.txt"
+    fi
+  elif [ "$forced_cleanup_flag" -eq 1 ]; then
+    status=123
+    printf '%s forcedCleanup=true incomplete=true\n' "$label" >> "$safe/checks.txt"
   fi
   [ -f "$raw/$label.txt" ] || : > "$raw/$label.txt"
-  printf '%s exit=%s elapsed=%s bytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" >> "$raw/checks.txt"
+  printf '%s exit=%s elapsed=%s bytes=%s%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" "$fc_suffix" >> "$raw/checks.txt"
   # Labels are internal constants only. No arbitrary command output enters the manifest.
-  printf '%s exit=%s elapsed=%s sinceStart=%s\n' "$label" "$status" "$((SECONDS-began))" "$((SECONDS-start))" >> "$safe/checks.txt"
+  printf '%s exit=%s elapsed=%s sinceStart=%s%s\n' "$label" "$status" "$((SECONDS-began))" "$((SECONDS-start))" "$fc_suffix" >> "$safe/checks.txt"
   if [ "$(/usr/bin/stat -f %z "$raw/$label.txt")" -ge 32768 ]; then
     printf '%s outputPossiblyTruncated=true\n' "$label" >> "$safe/checks.txt"
   fi
@@ -1169,21 +1220,41 @@ capture_stdout_only() {
   local budget_sec="${CAPTURE_BUDGET_SEC:-5}"
   shift
   self_pid=$(exec /bin/sh -c 'echo $PPID')
-  local cap_budget_ms cap_deadline_ms rem_ms id_budget_ms watch_sec wait_ms
+  local now_ms cap_budget_ms cap_deadline_ms rem_ms id_budget_ms watch_sec wait_ms
+  now_ms=$(mono_now_ms)
   cap_budget_ms=$(/usr/bin/perl -e 'my $b = shift; $b = 5 unless defined $b && $b =~ /^(?:\d+(?:\.\d+)?|\.\d+)$/ && $b > 0; $b = 5 if $b > 5; print int($b * 1000);' "$budget_sec")
-  cap_deadline_ms=$(( $(mono_now_ms) + cap_budget_ms ))
+  cap_deadline_ms=$(( now_ms + cap_budget_ms ))
+  if [ -n "${CAPTURE_DEADLINE_MS:-}" ] && [[ "${CAPTURE_DEADLINE_MS}" =~ ^[0-9]+$ ]]; then
+    if [ "$CAPTURE_DEADLINE_MS" -lt "$cap_deadline_ms" ]; then
+      cap_deadline_ms="$CAPTURE_DEADLINE_MS"
+    fi
+    cap_budget_ms=$(( cap_deadline_ms - now_ms ))
+    if [ "$cap_budget_ms" -le 0 ]; then
+      : > "$raw/$label.txt"
+      : > "$raw/$label.stderr"
+      : > "$raw/$label.timeout"
+      : > "$raw/$label.skipped-expired"
+      printf '%s exit=124 elapsed=0 bytes=0 stderrBytes=0 skippedExpired=true\n' "$label" >> "$raw/checks.txt"
+      printf '%s exit=124 elapsed=0 sinceStart=%s skippedExpired=true\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
+      return 124
+    fi
+  fi
+  /bin/rm -f "$raw/$label.timeout" "$raw/$label.forced-cleanup" "$raw/$label.skipped-expired"
   printf '%s state=started sinceStart=%s\n' "$label" "$((SECONDS-start))" >> "$safe/checks.txt"
-  _start_supervised_capture "$cap_deadline_ms" 32 "$raw/$label.txt" "$raw/$label.stderr" "$raw/$label.timeout" "$@"
+  _start_supervised_capture "$cap_deadline_ms" 32 "$raw/$label.txt" "$raw/$label.stderr" "$raw/$label.timeout" "$raw/$label.forced-cleanup" "$@"
   pid=$!
   active_capture_pid="$pid"
   local fast_ms=$(( cap_budget_ms < 80 ? cap_budget_ms : 80 ))
-  local timed_out_flag=0 unresolved_flag=0
+  local timed_out_flag=0 unresolved_flag=0 forced_cleanup_flag=0
   wait_bounded_ms "$pid" "$fast_ms" || :
   if [ "$WAIT_TIMED_OUT" -eq 0 ]; then
     local completed_ms
     completed_ms=$(mono_now_ms)
     if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
       unresolved_flag=1
+    fi
+    if [ -f "$raw/$label.forced-cleanup" ] || [ "$WAIT_EXIT_CODE" -eq 123 ]; then
+      forced_cleanup_flag=1
     fi
     if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
       timed_out_flag=1
@@ -1226,6 +1297,9 @@ capture_stdout_only() {
       if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
         unresolved_flag=1
       fi
+      if [ -f "$raw/$label.forced-cleanup" ] || [ "$WAIT_EXIT_CODE" -eq 123 ]; then
+        forced_cleanup_flag=1
+      fi
       if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
         timed_out_flag=1
         : > "$raw/$label.timeout"
@@ -1253,6 +1327,9 @@ capture_stdout_only() {
       if [ "$WAIT_EXIT_CODE" -eq 125 ]; then
         unresolved_flag=1
       fi
+      if [ -f "$raw/$label.forced-cleanup" ] || [ "$WAIT_EXIT_CODE" -eq 123 ]; then
+        forced_cleanup_flag=1
+      fi
       if [ "$completed_ms" -gt "$cap_deadline_ms" ] || [ -f "$raw/$label.timeout" ] || [ "$WAIT_EXIT_CODE" -eq 124 ]; then
         timed_out_flag=1
         : > "$raw/$label.timeout"
@@ -1264,17 +1341,28 @@ capture_stdout_only() {
   fi
   fi
   [ ! -f "$raw/$label.timeout" ] || timed_out_flag=1
+  [ ! -f "$raw/$label.forced-cleanup" ] || forced_cleanup_flag=1
+  local fc_suffix=""
+  if [ "$forced_cleanup_flag" -eq 1 ]; then
+    fc_suffix=" forcedCleanup=true"
+  fi
   if [ "$unresolved_flag" -eq 1 ]; then
     status=125
-    printf '%s unresolvedOwner=true timedOut=%s\n' "$label" "$([ "$timed_out_flag" -eq 1 ] && echo true || echo false)" >> "$safe/checks.txt"
+    printf '%s unresolvedOwner=true timedOut=%s forcedCleanup=%s\n' "$label" "$([ "$timed_out_flag" -eq 1 ] && echo true || echo false)" "$([ "$forced_cleanup_flag" -eq 1 ] && echo true || echo false)" >> "$safe/checks.txt"
     echo 'unresolvedCaptureSurvivor=true' >> "$safe/session.txt"
   elif [ "$timed_out_flag" -eq 1 ]; then
     status=124
+    if [ "$forced_cleanup_flag" -eq 1 ]; then
+      printf '%s forcedCleanup=true incomplete=true\n' "$label" >> "$safe/checks.txt"
+    fi
+  elif [ "$forced_cleanup_flag" -eq 1 ]; then
+    status=123
+    printf '%s forcedCleanup=true incomplete=true\n' "$label" >> "$safe/checks.txt"
   fi
   [ -f "$raw/$label.txt" ] || : > "$raw/$label.txt"
   [ -f "$raw/$label.stderr" ] || : > "$raw/$label.stderr"
-  printf '%s exit=%s elapsed=%s bytes=%s stderrBytes=%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" "$(/usr/bin/stat -f %z "$raw/$label.stderr")" >> "$raw/checks.txt"
-  printf '%s exit=%s elapsed=%s sinceStart=%s\n' "$label" "$status" "$((SECONDS-began))" "$((SECONDS-start))" >> "$safe/checks.txt"
+  printf '%s exit=%s elapsed=%s bytes=%s stderrBytes=%s%s\n' "$label" "$status" "$((SECONDS-began))" "$(/usr/bin/stat -f %z "$raw/$label.txt")" "$(/usr/bin/stat -f %z "$raw/$label.stderr")" "$fc_suffix" >> "$raw/checks.txt"
+  printf '%s exit=%s elapsed=%s sinceStart=%s%s\n' "$label" "$status" "$((SECONDS-began))" "$((SECONDS-start))" "$fc_suffix" >> "$safe/checks.txt"
   if [ "$(/usr/bin/stat -f %z "$raw/$label.txt")" -ge 32768 ]; then
     printf '%s outputPossiblyTruncated=true\n' "$label" >> "$safe/checks.txt"
   fi
@@ -1289,14 +1377,15 @@ metadata() {
     else printf '%s.%s=unknown\n' "$phase" "$key" >> "$safe/session.txt"; fi
   done
 }
-# B22-44: Helper verifying a capture exited 0, did not time out, and was not truncated at 32 KiB.
+# B22-44 & B33-30: Helper verifying a capture exited 0, did not time out, did not require forced
+# descendant cleanup, and was not truncated at 32 KiB.
 _capture_complete_ok() {
   local lbl=$1 rc=$2
-  [ "$rc" -eq 0 ] && [ ! -f "$raw/$lbl.timeout" ] && [ -f "$raw/$lbl.txt" ] && [ "$(/usr/bin/stat -f %z "$raw/$lbl.txt" 2>/dev/null || echo 32768)" -lt 32768 ]
+  [ "$rc" -eq 0 ] && [ ! -f "$raw/$lbl.timeout" ] && [ ! -f "$raw/$lbl.forced-cleanup" ] && [ -f "$raw/$lbl.txt" ] && [ "$(/usr/bin/stat -f %z "$raw/$lbl.txt" 2>/dev/null || echo 32768)" -lt 32768 ]
 }
 _capture_failure_status() {
   local lbl=$1 rc=$2
-  if [ -f "$raw/$lbl.timeout" ] || [ "$rc" -eq 124 ]; then
+  if [ -f "$raw/$lbl.timeout" ] || [ "$rc" -eq 124 ] || [ -f "$raw/$lbl.forced-cleanup" ] || [ "$rc" -eq 123 ]; then
     printf 'partial'
   elif [ -f "$raw/$lbl.txt" ] && [ "$(/usr/bin/stat -f %z "$raw/$lbl.txt" 2>/dev/null || echo 0)" -ge 32768 ]; then
     printf 'partial'
@@ -1333,7 +1422,7 @@ baseline() {
   cap_rc=0; capture attributes /bin/ls -ldeO@ "$app" || cap_rc=$?
   _capture_complete_ok attributes "$cap_rc" || baseline_all_ok=0
   cap_rc=0; capture quarantine /usr/bin/xattr -p com.apple.quarantine "$app" || cap_rc=$?
-  if [ -f "$raw/quarantine.timeout" ] || [ "$(/usr/bin/stat -f %z "$raw/quarantine.txt" 2>/dev/null || echo 32768)" -ge 32768 ]; then
+  if [ -f "$raw/quarantine.timeout" ] || [ -f "$raw/quarantine.forced-cleanup" ] || [ "$cap_rc" -eq 123 ] || [ "$cap_rc" -eq 125 ] || [ "$(/usr/bin/stat -f %z "$raw/quarantine.txt" 2>/dev/null || echo 32768)" -ge 32768 ]; then
     baseline_all_ok=0
   fi
   cap_rc=0; capture sparkle-version /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$framework/Resources/Info.plist" || cap_rc=$?
@@ -1356,7 +1445,7 @@ baseline() {
       printf 'component=%s signature=%s\n' "$i" "$(_capture_failure_status "signature-$i" "$cap_rc")" >> "$safe/signatures.txt"
     fi
     cap_rc=0; capture "integrity-$i" /usr/bin/codesign --verify --strict "$component" || cap_rc=$?
-    if [ -f "$raw/integrity-$i.timeout" ] || [ "$(/usr/bin/stat -f %z "$raw/integrity-$i.txt" 2>/dev/null || echo 32768)" -ge 32768 ]; then
+    if [ -f "$raw/integrity-$i.timeout" ] || [ -f "$raw/integrity-$i.forced-cleanup" ] || [ "$cap_rc" -eq 123 ] || [ "$cap_rc" -eq 125 ] || [ "$(/usr/bin/stat -f %z "$raw/integrity-$i.txt" 2>/dev/null || echo 32768)" -ge 32768 ]; then
       baseline_all_ok=0
     fi
     cap_rc=0; capture "permissions-$i" /bin/ls -ldeO@ "$component" || cap_rc=$?
@@ -1364,7 +1453,7 @@ baseline() {
     i=$((i+1))
   done
   cap_rc=0; capture entitlements /usr/bin/codesign -d --entitlements :- "$app" || cap_rc=$?
-  if [ -f "$raw/entitlements.timeout" ] || [ "$(/usr/bin/stat -f %z "$raw/entitlements.txt" 2>/dev/null || echo 32768)" -ge 32768 ]; then
+  if [ -f "$raw/entitlements.timeout" ] || [ -f "$raw/entitlements.forced-cleanup" ] || [ "$cap_rc" -eq 123 ] || [ "$cap_rc" -eq 125 ] || [ "$(/usr/bin/stat -f %z "$raw/entitlements.txt" 2>/dev/null || echo 32768)" -ge 32768 ]; then
     baseline_all_ok=0
   fi
   # Metadata only; no crash contents or arbitrary home-directory search.
@@ -1859,9 +1948,13 @@ while true; do
   fi
   sample=$((sample+1))
   snap_rc=0
-  CAPTURE_BUDGET_SEC="$rem_sec" capture_process_snapshot "sample-$sample-processes" || snap_rc=$?
-  # B15-24: Only feed verified exit=0 process snapshots into pids.txt and safe/processes.txt!
-  if [ "$snap_rc" -eq 0 ]; then
+  CAPTURE_BUDGET_SEC="$rem_sec" CAPTURE_DEADLINE_MS="${observe_deadline_ms:-}" capture_process_snapshot "sample-$sample-processes" || snap_rc=$?
+  if [ -f "$raw/sample-$sample-processes.skipped-expired" ]; then
+    sample=$((sample-1))
+    break
+  fi
+  # B15-24 & B33-30: Only feed verified exit=0 non-forced-cleanup process snapshots into pids.txt and safe/processes.txt!
+  if [ "$snap_rc" -eq 0 ] && [ ! -f "$raw/sample-$sample-processes.forced-cleanup" ]; then
     # B25-29, B26-36 & B27-43: Enforce strict PID, PPID, and ps etime grammar INCLUDING component
     # ranges, escape literal Updater\.app dot, emit a fixed marker on malformed rows without
     # attributing PIDs, and pass literal paths via ENVIRON so backslashes never get unescaped!
@@ -1923,17 +2016,25 @@ while true; do
         }
       }' "$raw/sample-$sample-processes.txt" >> "$safe/processes.txt"
   else
-    printf 'sample=%s processSnapshotFailed=true exit=%s\n' "$sample" "$snap_rc" >> "$safe/processes.txt"
+    printf 'sample=%s processSnapshotFailed=true exit=%s%s\n' "$sample" "$snap_rc" "$([ -f "$raw/sample-$sample-processes.forced-cleanup" ] || [ "$snap_rc" -eq 123 ] && echo ' forcedCleanup=true' || echo '')" >> "$safe/processes.txt"
+    if [ "$snap_rc" -eq 124 ] && [ -n "${observe_deadline_ms:-}" ] && [ "$(mono_now_ms)" -ge "$observe_deadline_ms" ]; then
+      break
+    fi
   fi
   budget_exhausted=0
   for domain in gui user; do
     for job in updater progress; do
       rem_sec=$(remaining_budget_sec) || { budget_exhausted=1; break; }
-      # B16-13: Capture launchctl print stdout-only, check return code, emit a failed-sample
-      # marker on any error, and parse ONLY complete exit=0 samples into safe/jobs.txt and pids.txt!
+      # B16-13, B33-30, B33-31: Capture launchctl print stdout-only under the shared absolute
+      # observe_deadline_ms, emit a failed/forced-cleanup marker on any error, and parse ONLY
+      # complete exit=0 non-forced-cleanup samples into safe/jobs.txt and pids.txt!
       job_rc=0
-      CAPTURE_BUDGET_SEC="$rem_sec" capture_stdout_only "sample-$sample-$domain-$job" "${FLUX_LAUNCHCTL_BIN:-/bin/launchctl}" print "$domain/$uid/com.xykong.Markdown-sparkle-$job" || job_rc=$?
-      if [ "$job_rc" -eq 0 ] && [ "$(/usr/bin/stat -f %z "$raw/sample-$sample-$domain-$job.txt")" -lt 32768 ]; then
+      CAPTURE_BUDGET_SEC="$rem_sec" CAPTURE_DEADLINE_MS="${observe_deadline_ms:-}" capture_stdout_only "sample-$sample-$domain-$job" "${FLUX_LAUNCHCTL_BIN:-/bin/launchctl}" print "$domain/$uid/com.xykong.Markdown-sparkle-$job" || job_rc=$?
+      if [ -f "$raw/sample-$sample-$domain-$job.skipped-expired" ]; then
+        budget_exhausted=1
+        break
+      fi
+      if [ "$job_rc" -eq 0 ] && [ ! -f "$raw/sample-$sample-$domain-$job.forced-cleanup" ] && [ "$(/usr/bin/stat -f %z "$raw/sample-$sample-$domain-$job.txt")" -lt 32768 ]; then
         # B24-21, B25-30, B27-43, B27-44 & B31-36: Parse ONLY direct top-level fields of the
         # requested launchd job block, require any named root header to match the exact requested
         # service target (`FLUX_AWK_TARGET`, or domain/job pattern if invoked standalone), pass
@@ -1990,16 +2091,17 @@ while true; do
                 f_state_count++
               }
             } else if ($1 == "pid" && $2 == "=") {
-              # B28-35: Require a positive in-range PID (1..999999) and mark malformed or duplicate
-              # scalar rows ambiguous BEFORE promoting any PID into pids.txt!
+              # B28-35 & B33-42: Require a single positive in-range PID (1..999999) and mark ANY
+              # malformed or duplicate pid row (including identical duplicates) ambiguous BEFORE
+              # promoting any PID into pids.txt!
               if (NF == 3 && $3 ~ /^[1-9][0-9]{0,5}$/) {
                 if (prefix == "b") {
                   if (b_pid_count == 0) b_pid_val = $3
-                  else if (b_pid_val != $3) b_pid_conflict = 1
+                  else b_pid_conflict = 1
                   b_pid_count++
                 } else {
                   if (f_pid_count == 0) f_pid_val = $3
-                  else if (f_pid_val != $3) f_pid_conflict = 1
+                  else f_pid_conflict = 1
                   f_pid_count++
                 }
               } else {
@@ -2132,9 +2234,9 @@ while true; do
             } else if (state_count > 0) {
               print "sample=" sample " domain=" domain " job=" job " state=" state_val
             }
-            if (pid_conflict) {
+            if (pid_conflict || pid_count > 1) {
               print "sample=" sample " domain=" domain " job=" job " pid=ambiguous"
-            } else if (pid_count > 0) {
+            } else if (pid_count == 1) {
               print pid_val >> pids
               print "sample=" sample " domain=" domain " job=" job " pid=" pid_val
             }
@@ -2146,7 +2248,11 @@ while true; do
           }
         ' "$raw/sample-$sample-$domain-$job.txt" >> "$safe/jobs.txt"
       else
-        printf 'sample=%s domain=%s job=%s launchctlFailed=true exit=%s\n' "$sample" "$domain" "$job" "$job_rc" >> "$safe/jobs.txt"
+        printf 'sample=%s domain=%s job=%s launchctlFailed=true exit=%s%s\n' "$sample" "$domain" "$job" "$job_rc" "$([ -f "$raw/sample-$sample-$domain-$job.forced-cleanup" ] || [ "$job_rc" -eq 123 ] && echo ' forcedCleanup=true' || echo '')" >> "$safe/jobs.txt"
+        if [ "$job_rc" -eq 124 ] && [ -n "${observe_deadline_ms:-}" ] && [ "$(mono_now_ms)" -ge "$observe_deadline_ms" ]; then
+          budget_exhausted=1
+          break
+        fi
       fi
     done
     [ "$budget_exhausted" -eq 0 ] || break

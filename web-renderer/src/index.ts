@@ -4459,8 +4459,10 @@ async function renderMarkdownImpl(
         const protectPostPublishSelection = effectiveContext === 'quicklook';
 
         if (mermaidBlocks.length > 0) {
+            logToSwift(`[renderMarkdown:${callId}] MERMAID START count=${mermaidBlocks.length}`);
             await renderMermaidDiagrams(roots, outputDiv, mermaidTheme, protectPostPublishSelection, isCurrent, logToSwift, handleDiagramMounted, { onlyRegisteredHosts: true });
             if (!isCurrent()) return;
+            logToSwift(`[renderMarkdown:${callId}] MERMAID COMPLETE`);
         }
         if (previous && disposeMermaidLayout) {
             disposeMermaidLayout.sync();

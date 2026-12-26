@@ -6,61 +6,82 @@ if [[ $# -ne 2 ]]; then
     exit 2
 fi
 ISSUE64_APP_RAW="$1"
-ISSUE64_EXPORT="$2"
-# B16-23: Reject an unignored in-tree output directory upfront BEFORE creating it or running exports,
-# so the harness never mistakes its own newly created evidence directory for a checkout change!
-python3 - "$PROJECT_ROOT" "$ISSUE64_EXPORT" <<'PY_CHK_OUT'
-import os, subprocess, sys
+ISSUE64_EXPORT_RAW="$2"
+# B16-23, B18-19, B22-57 & B33-02: Resolve candidate app, output directory, and provenance ONCE
+# against the caller's physical working directory, verify the exact physical output path against
+# BOTH the repo checkout and candidate app bundle (including symlink-plus-`..` traversal), create
+# the directory exclusively, and pass that exact resolved absolute path through losslessly!
+RESOLVED_CALLER_PATHS=$(python3 - "$PROJECT_ROOT" "$ISSUE64_APP_RAW" "$ISSUE64_EXPORT_RAW" "${FLUX_CANDIDATE_PROVENANCE_JSON:-}" <<'PY_RESOLVE_CALLER'
+import os, shlex, subprocess, sys
 from pathlib import Path
 
-repo_root = Path(sys.argv[1]).resolve()
-raw_out = Path(sys.argv[2])
-abs_out = raw_out.resolve() if raw_out.is_absolute() else (Path.cwd() / raw_out).resolve()
+repo_root = Path(os.path.realpath(sys.argv[1]))
+raw_app, raw_out, raw_prov = sys.argv[2:5]
+cwd = Path(os.path.realpath(os.getcwd()))
+
+out_p = Path(raw_out).expanduser()
+abs_out = (out_p if out_p.is_absolute() else (cwd / out_p)).resolve()
+
+# Reject output inside repo checkout unless gitignored (check upfront before app existence)!
 try:
     rel = abs_out.relative_to(repo_root)
 except ValueError:
-    raise SystemExit(0)
-# Inside repo checkout: permit ONLY if git ignores the target directory (e.g. build/ or output/)!
-chk = subprocess.run(
-    ['git', '-C', str(repo_root), 'check-ignore', '-q', '--no-index', str(rel)],
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-)
-if chk.returncode != 0:
-    sys.stderr.write(
-        f"❌ Output directory '{sys.argv[2]}' is inside the repository checkout ({rel}) and is not gitignored; "
-        f"writing evidence there would alter git status.\n"
-        f"   Choose a directory outside the checkout (e.g. /tmp/issue64-product-export) or under a gitignored path such as build/.\n"
+    rel = None
+if rel is not None:
+    chk = subprocess.run(
+        ['git', '-C', str(repo_root), 'check-ignore', '-q', '--no-index', str(rel)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
-    raise SystemExit(2)
-PY_CHK_OUT
-# B18-19 & B22-57: Resolve candidate app, output directory, and explicit provenance against the
-# CALLER's working directory BEFORE mkdir or `cd "$PROJECT_ROOT"`, and reject output equal to or
-# beneath the canonical candidate application bundle (including through symlinked parents)!
-RESOLVED_CALLER_PATHS=$(python3 - "$ISSUE64_APP_RAW" "$ISSUE64_EXPORT" "${FLUX_CANDIDATE_PROVENANCE_JSON:-}" <<'PY_RESOLVE_CALLER'
-import os, shlex, sys
-from pathlib import Path
+    if chk.returncode != 0:
+        sys.stderr.write(
+            f"❌ Output directory '{raw_out}' is inside the repository checkout ({rel}) and is not gitignored; "
+            f"writing evidence there would alter git status.\n"
+            f"   Choose a directory outside the checkout (e.g. /tmp/issue64-product-export) or under a gitignored path such as build/.\n"
+        )
+        raise SystemExit(2)
 
-raw_app, raw_out, raw_prov = sys.argv[1:4]
-cwd = Path.cwd()
 app_p = Path(raw_app).expanduser()
-abs_app = (app_p if app_p.is_absolute() else (cwd / app_p)).resolve()
+abs_app = Path(os.path.realpath(str(app_p if app_p.is_absolute() else (cwd / app_p))))
 if not abs_app.is_dir():
     sys.stderr.write(f"❌ Candidate app bundle not found at caller-resolved path: {abs_app} (input={raw_app!r})\n")
     raise SystemExit(2)
-out_p = Path(raw_out).expanduser()
-abs_out = (out_p if out_p.is_absolute() else (cwd / out_p)).resolve()
-if abs_out == abs_app or abs_app in abs_out.parents:
+
+# Reject output equal to, inside, or enclosing the candidate application bundle!
+if abs_out == abs_app or abs_app in abs_out.parents or abs_out in abs_app.parents:
     sys.stderr.write(
         f"❌ Output directory '{raw_out}' ({abs_out}) overlaps candidate application bundle '{abs_app}'; "
-        f"refusing to write evidence inside the candidate app.\n"
+        f"refusing to write evidence inside or over the candidate app.\n"
     )
     raise SystemExit(2)
+
+if os.path.lexists(abs_out):
+    sys.stderr.write(f"❌ Output directory '{raw_out}' ({abs_out}) already exists; pass a brand-new evidence directory.\n")
+    raise SystemExit(2)
+
+try:
+    os.mkdir(abs_out)
+except FileExistsError:
+    sys.stderr.write(f"❌ Output directory '{raw_out}' ({abs_out}) already exists; pass a brand-new evidence directory.\n")
+    raise SystemExit(2)
+except OSError as exc:
+    sys.stderr.write(f"❌ Could not create output directory '{raw_out}' ({abs_out}): {exc}\n")
+    raise SystemExit(2)
+
+verified_out = Path(os.path.realpath(str(abs_out)))
+if verified_out != abs_out or verified_out == abs_app or abs_app in verified_out.parents or verified_out in abs_app.parents:
+    sys.stderr.write(
+        f"❌ Created output directory '{abs_out}' resolved unexpectedly to '{verified_out}'; refusing to write.\n"
+    )
+    raise SystemExit(2)
+
 abs_prov = ""
 if raw_prov.strip():
     prov_p = Path(raw_prov.strip()).expanduser()
     abs_prov = str((prov_p if prov_p.is_absolute() else (cwd / prov_p)).resolve())
+
 print(f"ISSUE64_APP={shlex.quote(str(abs_app))}")
+print(f"ISSUE64_EXPORT={shlex.quote(str(verified_out))}")
 print(f"RESOLVED_ENV_PROVENANCE={shlex.quote(abs_prov)}")
 PY_RESOLVE_CALLER
 )
@@ -68,8 +89,6 @@ eval "$RESOLVED_CALLER_PATHS"
 if [ -n "$RESOLVED_ENV_PROVENANCE" ]; then
     export FLUX_CANDIDATE_PROVENANCE_JSON="$RESOLVED_ENV_PROVENANCE"
 fi
-mkdir "$ISSUE64_EXPORT"
-ISSUE64_EXPORT=$(cd "$ISSUE64_EXPORT" && pwd)
 SNAPSHOT_DIR=$(umask 077 && mktemp -d "${TMPDIR:-/tmp}/flux-issue64-candidate.XXXXXX")
 FROZEN_APP="$SNAPSHOT_DIR/FluxMarkdown.app"
 UNRESOLVED_GROUP_MARKER="$SNAPSHOT_DIR/.unresolved-group.json"
