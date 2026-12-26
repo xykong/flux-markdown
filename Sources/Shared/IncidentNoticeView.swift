@@ -2,17 +2,29 @@ import AppKit
 
 final class IncidentFeedbackControls: NSStackView {
     private let draft: IncidentDraft
+    private let infoLabel: NSTextField
+    private let includeCheckbox: NSButton
+    internal var disclosureTextForTesting: String { infoLabel.stringValue }
+    internal func setIncludeDiagnosticsForTesting(_ enabled: Bool) {
+        includeCheckbox.state = enabled ? .on : .off
+        toggle(includeCheckbox)
+    }
     init(draft: IncidentDraft, prepareMaterials: (() -> Void)? = nil) {
         self.draft = draft
+        // Alert feedback controls submit directly to GitHub via "Report This Problem" (`review: false`),
+        // deriving disclosure dynamically from `draft.includeDiagnostics` so opting out updates
+        // both visible copy and accessibility help immediately (Q15-13, Q32-08).
+        let disclosureText = ErrorFeedback.alertDisclosure(includeDiagnostics: draft.includeDiagnostics)
+        let info = NSTextField(wrappingLabelWithString: disclosureText)
+        self.infoLabel = info
+        let include = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: nil, action: nil)
+        self.includeCheckbox = include
         super.init(frame: NSRect(x: 0, y: 0, width: 420, height: 90))
         orientation = .vertical; alignment = .leading; spacing = 8
-        // Alert feedback controls submit directly to GitHub via "Report This Problem" (`review: false`),
-        // so Quick Look must show action-specific direct-GitHub help rather than host-review copy (Q15-13).
-        let disclosureText = ErrorFeedback.isQuickLookProcess ? ErrorFeedback.reportActionHelp : ErrorFeedback.disclosure
-        let info = NSTextField(wrappingLabelWithString: disclosureText)
         info.font = .systemFont(ofSize: 11); info.textColor = .secondaryLabelColor
-        let include = NSButton(checkboxWithTitle: ErrorFeedback.text("Include diagnostics"), target: self, action: #selector(toggle(_:)))
+        include.target = self; include.action = #selector(toggle(_:))
         include.state = draft.includeDiagnostics ? .on : .off
+        include.setAccessibilityHelp(disclosureText)
         let inspect = NSButton(title: ErrorFeedback.text("Review Feedback…"), target: self, action: #selector(review))
         addArrangedSubview(info); addArrangedSubview(include); addArrangedSubview(inspect)
         addArrangedSubview(ErrorActionButton(title: ErrorFeedback.text("Attach Reproduction Materials…")) {
@@ -26,7 +38,12 @@ final class IncidentFeedbackControls: NSStackView {
     }
     required init?(coder: NSCoder) { nil }
     @objc private func toggleFollow(_ sender: NSButton) { ErrorFeedback.setFollowReplies?(sender.state == .on) }
-    @objc private func toggle(_ sender: NSButton) { draft.includeDiagnostics = sender.state == .on }
+    @objc private func toggle(_ sender: NSButton) {
+        draft.includeDiagnostics = sender.state == .on
+        let updated = ErrorFeedback.alertDisclosure(includeDiagnostics: draft.includeDiagnostics)
+        infoLabel.stringValue = updated
+        includeCheckbox.setAccessibilityHelp(updated)
+    }
     @objc private func review() {
         // Optional inspection works even while an error alert has a modal runloop.
         let alert = NSAlert(); alert.messageText = ErrorFeedback.text("Review Feedback…")

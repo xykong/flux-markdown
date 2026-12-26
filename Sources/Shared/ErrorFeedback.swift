@@ -754,6 +754,7 @@ enum ErrorFeedback {
     enum QuickLookPayloadLimitViolation: Equatable {
         case notesExceeded
         case combinedPayloadExceeded
+        case invalidTransferMetadata
     }
 
     /// Checks whether a Quick Look direct/review/materials feedback request exceeds the XPC transport
@@ -875,7 +876,7 @@ enum ErrorFeedback {
                 request: request,
                 document: document,
                 sample: nil,
-                displayName: draft.documentName.replacingOccurrences(of: "\\", with: "_"),
+                displayName: IncidentDocumentTransfer.sanitizedDisplayName(draft.documentName, format: ctx.sourceFormat),
                 sourceFormat: ctx.sourceFormat,
                 windowScope: ctx.windowScope,
                 startLineOffset: ctx.startLineOffset,
@@ -900,8 +901,25 @@ enum ErrorFeedback {
     static var isQuickLookProcess: Bool {
         isQuickLookProcessOverrideForTesting ?? (Bundle.main.bundleIdentifier == "com.xykong.Markdown.QuickLook")
     }
+    /// Q32-08 & H32-08: Derive GitHub submission disclosure directly from the live diagnostics
+    /// inclusion flag so opting out never displays "includes system information".
+    static func githubSubmissionDisclosure(includeDiagnostics: Bool) -> String {
+        if includeDiagnostics {
+            return text("Opens GitHub with this error and system information. You confirm publication there.")
+        }
+        return text("Opens GitHub with this error without system information. You confirm publication there.")
+    }
+
+    static func alertDisclosure(includeDiagnostics: Bool) -> String {
+        let base = githubSubmissionDisclosure(includeDiagnostics: includeDiagnostics)
+        if isQuickLookProcess {
+            return base
+        }
+        return base + " " + text("FluxMarkdown can check this public Issue for replies while running. Manage reminders in My Feedback.")
+    }
+
     static var reportActionHelp: String {
-        text("Opens GitHub with this error and system information. You confirm publication there.")
+        githubSubmissionDisclosure(includeDiagnostics: true)
     }
     static func reviewActionHelp(hasCapturedDocument: Bool) -> String {
         if isQuickLookProcess {
@@ -1300,8 +1318,10 @@ enum ErrorFeedback {
                     windows[draft.incident.id]?.updateStatus(failed: false)
                     onConfirmed?(draft)
                 case .confirmedTrackingPending:
-                    // Keep the retry-stable operationID intact so retrying tracking registration
-                    // coalesces with the already-opened form instead of opening a second GitHub tab (Q23-17).
+                    // Q32-05: Browser launch is already confirmed; retire the direct-open operationID
+                    // immediately so a later explicit Report opens a new tab instead of hitting the
+                    // broker's 300s success cache (tracking retry uses `registerReplyTrackingOnly`, Q24-12).
+                    draft.clearQuickLookOperationID(for: opKey)
                     if let window = windows[draft.incident.id] {
                         window.updateStatus(failed: false, trackingPending: true)
                     } else {
@@ -1343,11 +1363,15 @@ enum ErrorFeedback {
                         guard let previewBytes = try? JSONEncoder().encode(brokerEnvelopePreview) else { return false }
                         return previewBytes.count <= 16384 && IncidentFeedbackRequest.decode(previewBytes) != nil
                     }()
+                    let safeDisplayName = IncidentDocumentTransfer.sanitizedDisplayName(
+                        capturedDocumentName,
+                        format: capturedMaterialContext?.sourceFormat
+                    )
                     let transfer = IncidentDocumentTransfer(
                         request: request,
                         document: document,
                         sample: capturedMaterialContext?.sample,
-                        displayName: capturedDocumentName.replacingOccurrences(of: "\\", with: "_"),
+                        displayName: safeDisplayName,
                         sourceFormat: capturedMaterialContext?.sourceFormat,
                         windowScope: capturedMaterialContext?.windowScope,
                         startLineOffset: capturedMaterialContext?.startLineOffset,
@@ -1358,12 +1382,19 @@ enum ErrorFeedback {
                           IncidentDocumentTransfer.decode(data) != nil else {
                         pending.remove(pendingKey)
                         draft.clearQuickLookOperationID(for: opKey)
-                        // Q31-09: Distinguish metadata-envelope overflow (which removing `sample`
-                        // cannot fix) from transfer overflow resolvable by dropping `sample`.
-                        let violation: QuickLookPayloadLimitViolation = (
-                            brokerRequestFits
-                                && canResolvePayloadOverflowByDroppingSample(draft, transport: .hostDocumentReview)
-                        ) ? .combinedPayloadExceeded : .notesExceeded
+                        // Q31-09 & Q32-07: Distinguish metadata-envelope overflow, sample-resolvable
+                        // transfer overflow, and non-note transfer metadata failures so an empty
+                        // description is never blamed as >8,000 bytes.
+                        let violation: QuickLookPayloadLimitViolation
+                        if !brokerRequestFits {
+                            violation = .notesExceeded
+                        } else if canResolvePayloadOverflowByDroppingSample(draft, transport: .hostDocumentReview) {
+                            violation = .combinedPayloadExceeded
+                        } else if capturedNotes.utf8.count > 8000 {
+                            violation = .notesExceeded
+                        } else {
+                            violation = .invalidTransferMetadata
+                        }
                         showDraft(
                             draft,
                             failed: false,
@@ -1665,6 +1696,19 @@ enum ErrorFeedback {
     struct QuickLookHostHandoffFailure: Equatable {
         let action: QuickLookHostHandoffAction
         let outcome: SearchLaunchOutcome
+        let attemptToken: UInt64
+
+        init(action: QuickLookHostHandoffAction, outcome: SearchLaunchOutcome, attemptToken: UInt64 = 0) {
+            self.action = action
+            self.outcome = outcome
+            self.attemptToken = attemptToken
+        }
+    }
+
+    private static var hostHandoffAttemptSequence: UInt64 = 0
+    private static func nextHostHandoffAttemptToken() -> UInt64 {
+        hostHandoffAttemptSequence &+= 1
+        return hostHandoffAttemptSequence
     }
 
     /// Test seam overriding the Quick Look "Continue in FluxMarkdown" confirmation modal (Q20-08).
@@ -1720,6 +1764,7 @@ enum ErrorFeedback {
             request.startLineUnknown = ctx.startLineUnknown
         }
         request.operationID = draft.quickLookOperationID(for: opKey)
+        let attemptToken = nextHostHandoffAttemptToken()
         // Q29-27: Check exact payload-size violation BEFORE dispatching so a combined sample + notes
         // overflow reports the combined limit on the VERY FIRST attempt instead of a generic host
         // open failure or blaming the description alone on retry.
@@ -1728,7 +1773,7 @@ enum ErrorFeedback {
             showDraft(
                 draft,
                 failed: false,
-                hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed),
+                hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed, attemptToken: attemptToken),
                 payloadLimitError: (transport: .hostMaterials, violation: violation)
             )
             return
@@ -1738,7 +1783,7 @@ enum ErrorFeedback {
             showDraft(
                 draft,
                 failed: false,
-                hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed),
+                hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: .failed, attemptToken: attemptToken),
                 payloadLimitError: (transport: .hostMaterials, violation: .combinedPayloadExceeded)
             )
             return
@@ -1748,9 +1793,9 @@ enum ErrorFeedback {
                 draft.clearQuickLookOperationID(for: opKey)
             }
             if outcome == .confirmed {
-                windows[draft.incident.id]?.clearHostHandoffFailure()
+                windows[draft.incident.id]?.clearHostHandoffFailure(matching: .hostMaterials, attemptToken: attemptToken)
             } else {
-                showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: outcome))
+                showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostMaterials, outcome: outcome, attemptToken: attemptToken))
             }
         }
         if let outcomeSender = quickLookReportOutcomeSenderForTesting {
@@ -1779,8 +1824,9 @@ enum ErrorFeedback {
         var request = IncidentFeedbackRequest(incident: incident, includeDiagnostics: false, notes: "")
         request.followUp = true
         request.operationID = draft.quickLookOperationID(for: opKey)
+        let attemptToken = nextHostHandoffAttemptToken()
         guard let data = try? JSONEncoder().encode(request), IncidentFeedbackRequest.decode(data) != nil else {
-            showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: .failed))
+            showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: .failed, attemptToken: attemptToken))
             return
         }
         let finish: (SearchLaunchOutcome) -> Void = { outcome in
@@ -1788,9 +1834,9 @@ enum ErrorFeedback {
                 draft.clearQuickLookOperationID(for: opKey)
             }
             if outcome == .confirmed {
-                windows[draft.incident.id]?.clearHostHandoffFailure()
+                windows[draft.incident.id]?.clearHostHandoffFailure(matching: .hostFollowUp, attemptToken: attemptToken)
             } else {
-                showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: outcome))
+                showDraft(draft, failed: false, hostHandoffFailure: QuickLookHostHandoffFailure(action: .hostFollowUp, outcome: outcome, attemptToken: attemptToken))
             }
         }
         if let outcomeSender = quickLookReportOutcomeSenderForTesting {

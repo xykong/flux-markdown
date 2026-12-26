@@ -409,3 +409,6 @@
 "Not enough local disk space to prepare the attachment. Free up space and retry, or uncheck the attachment to continue." = "Not enough local disk space to prepare the attachment. Free up space and retry, or uncheck the attachment to continue.";
 "Could not prepare the attachment locally. Retry, or uncheck the attachment to continue." = "Could not prepare the attachment locally. Retry, or uncheck the attachment to continue.";
 "Local attachment record was already missing. Remote upload status could not be confirmed." = "Local attachment record was already missing. Remote upload status could not be confirmed.";
+"Opens GitHub with this error without system information. You confirm publication there." = "Opens GitHub with this error without system information. You confirm publication there.";
+"This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file.";
+"Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F.";

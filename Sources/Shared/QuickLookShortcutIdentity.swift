@@ -233,6 +233,11 @@ enum QuickLookShortcutProbeScanner {
             if focusChanged || focusReadFailed {
                 break
             }
+            // Q32-09: Stop before starting any node inspection if `checkFocus()` consumed the remaining deadline!
+            if isDeadlineExceeded() {
+                truncatedByDeadline = true
+                break
+            }
             if visited >= maxNodes {
                 truncatedByNodeCap = true
                 break
@@ -309,7 +314,8 @@ enum QuickLookShortcutProbeScanner {
             }
         }
 
-        if !focusChanged && !focusReadFailed {
+        // Q32-09: Never start a final focus query once the scan budget has already expired.
+        if !focusChanged && !focusReadFailed && !truncatedByDeadline && !isDeadlineExceeded() {
             switch checkFocus() {
             case .unchanged:
                 break

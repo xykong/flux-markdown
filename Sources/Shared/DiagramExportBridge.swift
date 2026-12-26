@@ -332,10 +332,6 @@ final class DiagramExportBridge {
                 notice = attached
                 trackNotice(attached)
             }
-            if !canOpenInHostApp {
-                showOversizedCopyPNGNotice()
-                return
-            }
             func openApp(alreadyAcknowledged: Bool = false) {
                 guard isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
                 // Acknowledge ownership immediately before the 8s XPC host-launch wait so JS's 5s
@@ -383,8 +379,9 @@ final class DiagramExportBridge {
                 }
             }
             if let preflightOpenForReading {
-                // Q31-05: Acknowledge immediately while running the bounded size preflight so
-                // paused Follow or stale-size previews never launch a >32 MiB document into the host.
+                // Q31-05 & Q32-03: Run the bounded fresh size preflight BEFORE consulting cached
+                // `canOpenInHostApp` so paused Follow detects BOTH growth past 32 MiB AND shrinkage
+                // back under 32 MiB cleanly!
                 emitReply("acknowledged", effectiveAction: "openApp")
                 preflightOpenForReading(fileURL) { [weak self, weak webView] outcome in
                     guard let self, isCurrent(), self.scope == generation else { emitReply("cancelled"); return }
@@ -420,6 +417,10 @@ final class DiagramExportBridge {
                         }
                     }
                 }
+                return
+            }
+            if !canOpenInHostApp {
+                showOversizedCopyPNGNotice()
                 return
             }
             openApp()

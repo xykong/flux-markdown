@@ -364,6 +364,7 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     var isReplacingDocumentForTesting: Bool { isReplacingDocument }
     var isBrowserLaunchFailedForTesting: Bool { browserLaunchFailed }
     var isHostHandoffRetryButtonHiddenForTesting: Bool { hostHandoffRetryButton.isHidden }
+    var hostHandoffFailureForTesting: ErrorFeedback.QuickLookHostHandoffFailure? { hostHandoffFailure }
     var isUploadingOrDeletingForTesting: Bool { uploadTask != nil }
     var isFailureActionsHiddenForTesting: Bool { failureActions.isHidden }
     var isSaveReportHiddenForTesting: Bool { saveReportButton?.isHidden ?? true }
@@ -1550,6 +1551,8 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
             return ErrorFeedback.text("The feedback description is too long to send directly from Quick Look (maximum 8,000 bytes). Shorten the description or copy the full report.")
         case .combinedPayloadExceeded:
             return ErrorFeedback.text("The combined report and captured fragment exceed Quick Look's handoff size limit (16 KB). Copy the full report, shorten the notes, or continue without the captured fragment.")
+        case .invalidTransferMetadata:
+            return ErrorFeedback.text("This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file.")
         }
     }
 
@@ -1619,8 +1622,35 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         }
     }
 
-    func clearHostHandoffFailure() {
+    func clearHostHandoffFailure(
+        matching action: ErrorFeedback.QuickLookHostHandoffAction? = nil,
+        attemptToken: UInt64? = nil
+    ) {
         guard hostHandoffFailure != nil || quickLookPayloadSizeValidationAction != nil else { return }
+        if let action {
+            // Q32-06: Only retire recovery controls belonging to the exact action & non-superseded
+            // attempt so My Feedback succeeding never erases an unresolved Materials failure or
+            // pending fragment-size recovery (and vice versa).
+            var changed = false
+            if let existing = hostHandoffFailure, existing.action == action {
+                if attemptToken == nil || existing.attemptToken == 0 || existing.attemptToken <= attemptToken! {
+                    hostHandoffFailure = nil
+                    changed = true
+                }
+            }
+            if let pendingTransport = quickLookPayloadSizeValidationAction {
+                let transportMatchesAction = (action == .hostMaterials && pendingTransport == .hostMaterials)
+                    || (action == .hostFollowUp && pendingTransport == .hostFollowUp)
+                if transportMatchesAction {
+                    quickLookPayloadSizeValidationAction = nil
+                    quickLookPayloadSizeViolation = nil
+                    changed = true
+                }
+            }
+            guard changed else { return }
+            updateStatus(failed: nil)
+            return
+        }
         hostHandoffFailure = nil
         quickLookPayloadSizeValidationAction = nil
         quickLookPayloadSizeViolation = nil
@@ -1775,7 +1805,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
                         : "GitHub prefill is shortened for URL limits. Use Copy Report or Save Report to include the full text."
                 )
             } else {
-                status.stringValue = ErrorFeedback.text("Opens GitHub with this error and system information. You confirm publication there.")
+                // Q32-08 & H32-08: Reflect live `draft.includeDiagnostics` in both visible disclosure
+                // and submit button accessibility help so opting out never claims system info is sent.
+                let liveDisclosure = ErrorFeedback.githubSubmissionDisclosure(includeDiagnostics: draft.includeDiagnostics)
+                status.stringValue = liveDisclosure
+                submit.setAccessibilityHelp(liveDisclosure)
             }
         }
         syncStatusBannerAppearance(for: status.stringValue)
@@ -3147,7 +3181,11 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
 
         let reader = documentReaderForTesting ?? { try FeedbackReproduction.document($0) }
         let capturedIncidentID = draft.incident.id
-        let capturedDiagnosticsForBudget = draft.includeDiagnostics ? draft.diagnosticsText : ""
+        // Q32-02: Sync live editor notes and budget against the exact `draft.report` text (plus
+        // inferred document format) that `prepareDocumentAttachment()` actually packages into the ZIP!
+        draft.notes = notes.string
+        let capturedReportForBudget = draft.includeDiagnostics ? draft.report : ""
+        let capturedFormat = FeedbackDocumentFormat.infer(from: url)
         let deliver: (Result<FeedbackReproduction.Snapshot, Error>) -> Void = { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -3172,17 +3210,17 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
         Self.documentReplaceQueue.async {
             let result = Result<FeedbackReproduction.Snapshot, Error> {
                 let snapshot = try reader(url)
-                // Q31-08: Verify the full package budget (document + diagnostics + manifest.json)
-                // off-main BEFORE committing the replacement so a 20 MiB document that overflows
-                // with `manifest.json` never wipes the user's prior usable attachment selection.
+                // Q31-08 & Q32-02: Verify the full package budget (document + exact serialized
+                // report bytes + format-matched manifest.json) off-main BEFORE committing!
                 let budgetOutcome = FeedbackReproduction.fitsWithinPackageBudgetDetailed(
                     source: snapshot.source,
                     mode: "document",
-                    diagnostics: capturedDiagnosticsForBudget,
+                    diagnostics: capturedReportForBudget,
                     incident: capturedIncidentID,
                     originalURL: url,
                     resources: [],
-                    provenance: "selected-at-report-time"
+                    provenance: "selected-at-report-time",
+                    sourceFormat: capturedFormat
                 )
                 if budgetOutcome == .exceedsLimit {
                     throw CocoaError(.fileReadTooLarge)
@@ -3203,6 +3241,25 @@ final class IncidentReportWindow: NSWindowController, NSWindowDelegate, NSTextVi
     ) {
         switch result {
         case .success(let snapshot):
+            // Q32-02: Re-verify final in-memory package budget against CURRENT live notes and
+            // diagnostics right before adopting the replacement so mid-read edits that push the
+            // package past 20 MiB still keep `priorSelection` intact!
+            draft.notes = notes.string
+            let liveReportForBudget = draft.includeDiagnostics ? draft.report : ""
+            let finalBudget = FeedbackReproduction.fitsWithinPackageBudgetDetailed(
+                source: snapshot.source,
+                mode: "document",
+                diagnostics: liveReportForBudget,
+                incident: draft.incident.id,
+                originalURL: url,
+                resources: [],
+                provenance: "selected-at-report-time",
+                sourceFormat: FeedbackDocumentFormat.infer(from: url)
+            )
+            if finalBudget == .exceedsLimit {
+                commitChosenDocumentResult(.failure(CocoaError(.fileReadTooLarge)), url: url, priorSelection: priorSelection)
+                return
+            }
             // Mark user-chosen replacement files with selected-at-report-time provenance (H5-24) and
             // reset public sharing & prior upload links so replacements always start private (H6-15).
             draft.materialContext = .selectedAtReportTime(document: snapshot.source, url: url)

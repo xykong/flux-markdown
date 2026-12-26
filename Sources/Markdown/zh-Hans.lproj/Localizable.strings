@@ -881,3 +881,6 @@
 "Discard Saved Materials" = "丢弃已保存的材料";
 "Saved materials discarded." = "已丢弃保存的材料。";
 "Could not discard saved reproduction materials. Try again." = "无法丢弃已保存的复现材料，请重试。";
+"Opens GitHub with this error without system information. You confirm publication there." = "将打开 GitHub，仅附带本次错误，不包含系统信息，由你确认发布。";
+"This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "无法从快速查看传递此文档内容。请复制报告，或直接打开 FluxMarkdown 附加文件。";
+"Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "无法检查此文件大小以用于搜索。请重新加载预览，或双击文件后按 ⌘F。";

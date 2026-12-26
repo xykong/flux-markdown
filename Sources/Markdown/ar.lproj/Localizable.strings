@@ -876,3 +876,6 @@
 "Discard Saved Materials" = "تجاهل المواد المحفوظة";
 "Saved materials discarded." = "تم تجاهل المواد المحفوظة.";
 "Could not discard saved reproduction materials. Try again." = "تعذر تجاهل مواد إعادة الإنتاج المحفوظة. أعد المحاولة.";
+"Opens GitHub with this error without system information. You confirm publication there." = "يفتح GitHub مع هذا الخطأ دون معلومات النظام. أنت تؤكد النشر هناك.";
+"This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "تعذّر تمرير نسخة هذا المستند من المعاينة السريعة. انسخ التقرير أو افتح FluxMarkdown مباشرةً لإرفاق الملف.";
+"Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "تعذّر التحقق من حجم هذا الملف للبحث. أعد تحميل المعاينة أو انقر نقرًا مزدوجًا على الملف ثم اضغط ⌘F.";

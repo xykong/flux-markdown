@@ -881,3 +881,6 @@
 "Discard Saved Materials" = "Discard Saved Materials";
 "Saved materials discarded." = "Saved materials discarded.";
 "Could not discard saved reproduction materials. Try again." = "Could not discard saved reproduction materials. Try again.";
+"Opens GitHub with this error without system information. You confirm publication there." = "Opens GitHub with this error without system information. You confirm publication there.";
+"This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file.";
+"Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F.";

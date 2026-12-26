@@ -409,3 +409,6 @@
 "Not enough local disk space to prepare the attachment. Free up space and retry, or uncheck the attachment to continue." = "本地磁盘空间不足，无法准备附件。请清理空间后重试，或取消勾选附件以继续。";
 "Could not prepare the attachment locally. Retry, or uncheck the attachment to continue." = "无法在本地准备附件。请重试，或取消勾选附件以继续。";
 "Local attachment record was already missing. Remote upload status could not be confirmed." = "本地附件记录已不存在，无法确认远端上传文件的状态。";
+"Opens GitHub with this error without system information. You confirm publication there." = "将打开 GitHub，仅附带本次错误，不包含系统信息，由你确认发布。";
+"This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "无法从快速查看传递此文档内容。请复制报告，或直接打开 FluxMarkdown 附加文件。";
+"Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "无法检查此文件大小以用于搜索。请重新加载预览，或双击文件后按 ⌘F。";

@@ -150,6 +150,9 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
         guard let element = elementsByID[nodeID] else {
             return QuickLookShortcutProbeScanner.NodeResult(axErrorOccurred: true)
         }
+        if Date() >= deadline {
+            return QuickLookShortcutProbeScanner.NodeResult()
+        }
         AXUIElementSetMessagingTimeout(element, 0.1)
         let roleQuery = attributeWithStatus(element, kAXRoleAttribute as CFString)
         let roleErr = isFatalAXReadError(roleQuery.error)
@@ -162,6 +165,13 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
 
         let role = roleQuery.value as? String ?? ""
         let identifier = idQuery.value as? String ?? ""
+        if Date() >= deadline {
+            return QuickLookShortcutProbeScanner.NodeResult(
+                role: role,
+                identifier: identifier,
+                axErrorOccurred: nodeErr
+            )
+        }
         var hasPress = false
         var pidResult: pid_t? = nil
         if QuickLookShortcutIdentity.viewID(from: identifier) != nil {
@@ -169,6 +179,14 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
             let actionsErr = AXUIElementCopyActionNames(element, &actions)
             if isFatalAXReadError(actionsErr) { nodeErr = true }
             hasPress = actionsErr == .success && (actions as? [String] ?? []).contains(kAXPressAction as String)
+            if Date() >= deadline {
+                return QuickLookShortcutProbeScanner.NodeResult(
+                    role: role,
+                    identifier: identifier,
+                    hasPressAction: hasPress,
+                    axErrorOccurred: nodeErr
+                )
+            }
             var pid: pid_t = 0
             let pidErr = AXUIElementGetPid(element, &pid)
             if pidErr == .success {
@@ -194,11 +212,23 @@ let scanReport = QuickLookShortcutProbeScanner.scanWithBudget(
         var childIDs: [Int] = []
         var childCount: CFIndex = 0
         let countErr = AXUIElementGetAttributeValueCount(element, kAXChildrenAttribute as CFString, &childCount)
+        if Date() >= deadline {
+            return QuickLookShortcutProbeScanner.NodeResult(
+                role: role,
+                identifier: identifier,
+                hasPressAction: hasPress,
+                pid: pidResult,
+                axErrorOccurred: nodeErr || isFatalAXReadError(countErr)
+            )
+        }
         let resolvedChildren = QuickLookShortcutProbeScanner.resolveChildrenSlice(
             countErrorCode: countErr.rawValue,
             childCount: Int(childCount),
             budget: budget,
             fetchSlice: { toFetch -> (errorCode: Int32, elements: [AXUIElement]?) in
+                if Date() >= deadline {
+                    return (AXError.cannotComplete.rawValue, nil)
+                }
                 var values: CFArray?
                 let sliceErr = AXUIElementCopyAttributeValues(element, kAXChildrenAttribute as CFString, 0, toFetch, &values)
                 return (sliceErr.rawValue, values as? [AXUIElement])

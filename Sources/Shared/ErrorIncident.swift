@@ -2188,6 +2188,40 @@ struct IncidentDocumentTransfer: Codable {
     static let maxBytes = 32 * 1024 * 1024
     static let ttl: TimeInterval = 3600
     static var directory: URL { SharedPreferenceStore.applicationSupportDirectory().appendingPathComponent("FeedbackTransfers", isDirectory: true) }
+
+    /// Q32-07: Produce a transfer-safe display name strictly within the 255-byte UTF-8 decoder
+    /// bound and free of path separators, preserving the document format extension on truncation.
+    static func sanitizedDisplayName(_ rawName: String, format: FeedbackDocumentFormat? = nil) -> String {
+        let stripped = rawName
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackExt = format?.fileExtension ?? "md"
+        let fallback = "document.\(fallbackExt)"
+        guard !stripped.isEmpty else { return fallback }
+        if stripped.utf8.count <= 255 {
+            return stripped
+        }
+        let ns = stripped as NSString
+        let rawExt = ns.pathExtension
+        let ext = (!rawExt.isEmpty && rawExt.utf8.count <= 16) ? rawExt : fallbackExt
+        let suffix = ".\(ext)"
+        let maxStemBytes = 255 - suffix.utf8.count
+        guard maxStemBytes >= 1 else { return fallback }
+        let rawStem = ns.deletingPathExtension
+        var truncated = ""
+        var usedBytes = 0
+        for scalar in rawStem.unicodeScalars {
+            let scalarBytes = String(scalar).utf8.count
+            if usedBytes + scalarBytes > maxStemBytes { break }
+            truncated.unicodeScalars.append(scalar)
+            usedBytes += scalarBytes
+        }
+        let stem = truncated.trimmingCharacters(in: .whitespacesAndNewlines)
+        let result = stem.isEmpty ? fallback : (stem + suffix)
+        return result.utf8.count <= 255 ? result : fallback
+    }
+
     static func decode(_ data: Data) -> Self? {
         guard data.count <= maxBytes, let value = try? JSONDecoder().decode(Self.self, from: data),
               value.document.utf8.count <= 20 * 1024 * 1024, (value.sample?.utf8.count ?? 0) <= 6000,

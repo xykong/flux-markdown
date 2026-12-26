@@ -404,3 +404,6 @@
 "Not enough local disk space to prepare the attachment. Free up space and retry, or uncheck the attachment to continue." = "لا توجد مساحة تخزين محلية كافية لتجهيز المرفق. وفّر مساحة ثم أعد المحاولة، أو ألغِ تحديد المرفق للمتابعة.";
 "Could not prepare the attachment locally. Retry, or uncheck the attachment to continue." = "تعذر تجهيز المرفق محليًا. أعد المحاولة، أو ألغِ تحديد المرفق للمتابعة.";
 "Local attachment record was already missing. Remote upload status could not be confirmed." = "سجل المرفق المحلي مفقود بالفعل. تعذر تأكيد حالة الرفع عن بُعد.";
+"Opens GitHub with this error without system information. You confirm publication there." = "يفتح GitHub مع هذا الخطأ دون معلومات النظام. أنت تؤكد النشر هناك.";
+"This document capture could not be handed off from Quick Look. Copy the report, or open FluxMarkdown directly to attach the file." = "تعذّر تمرير نسخة هذا المستند من المعاينة السريعة. انسخ التقرير أو افتح FluxMarkdown مباشرةً لإرفاق الملف.";
+"Could not check this file's size for Search. Reload the preview or double-click the file and press ⌘F." = "تعذّر التحقق من حجم هذا الملف للبحث. أعد تحميل المعاينة أو انقر نقرًا مزدوجًا على الملف ثم اضغط ⌘F.";
