@@ -834,7 +834,7 @@ final class Round12SharedAndQuickLookTests: XCTestCase {
 
         let vc = makeIsolatedController()
         _ = vc.view
-        vc.isWebViewLoaded = true
+        vc.deliverRendererReadyHandshakeForTesting()
         vc.asyncScriptRunnerForTesting = { _, cb in
             cb(.success(["status": ["status": "completed"]]))
         }
