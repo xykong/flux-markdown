@@ -1,7 +1,7 @@
 import './styles/error-feedback.css';
 import { shellElementById } from './reading-controls';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
-import { currentRendererLanguage, rendererLabels } from './renderer-strings';
+import { currentRendererLanguage, rendererLabels, rendererLabelsForLanguage } from './renderer-strings';
 
 export type ErrorKind = 'renderer' | 'source' | 'mermaid' | 'typst' | 'graphviz' | 'vega' | 'math' | 'search' | 'images' | 'copy' | 'link';
 
@@ -779,6 +779,12 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             && localRecoveryActions.has(element);
     }
 
+    function isSearchLiteralRecovery(element: Element, kind: ErrorKind, reason: string): boolean {
+        return kind === 'search'
+            && reason === 'invalidInput'
+            && localRecoveryActions.has(element);
+    }
+
     function appDocumentRecoveryTitle(language: string): string {
         if (document.documentElement.getAttribute('data-file-backed') === 'false') {
             const saveAsTitles: Record<string, string> = {
@@ -844,6 +850,9 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
                 return quickLookRecoveryTitle(language);
             }
             return appDocumentRecoveryTitle(language);
+        }
+        if (isSearchLiteralRecovery(element, kind, reason)) {
+            return rendererLabelsForLanguage(language).searchFindAsLiteral;
         }
         return null;
     }
@@ -911,7 +920,11 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
 
     function syncRecoverButton(element: Element, entry: ControlEntry): void {
         const title = recoveryTitleFor(element, entry.kind, entry.reason, entry.language);
-        const mode = isRemoteImageLocalRetry(element, entry.kind) ? 'retry-remote' : 'native';
+        const mode = isRemoteImageLocalRetry(element, entry.kind)
+            ? 'retry-remote'
+            : isSearchLiteralRecovery(element, entry.kind, entry.reason)
+                ? 'search-literal'
+                : 'native';
         const existingRecover = entry.controls.querySelector<HTMLButtonElement>('[data-feedback-action="recover"]');
         if (title && !existingRecover) {
             const recover = document.createElement('button');
@@ -923,7 +936,7 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
             recover.addEventListener('click', event => {
                 event.preventDefault();
                 event.stopPropagation();
-                if (isRemoteImageLocalRetry(element, entry.kind)) {
+                if (isRemoteImageLocalRetry(element, entry.kind) || isSearchLiteralRecovery(element, entry.kind, entry.reason)) {
                     if (generation !== entry.eventGeneration || renderCommitPending || !root.contains(element)) return;
                     localRecoveryActions.get(element)?.();
                     return;

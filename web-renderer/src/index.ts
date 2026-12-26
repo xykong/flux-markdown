@@ -19,7 +19,9 @@ import {
     isAbsoluteLocalImageSource,
     isLocalFileURL,
     isRemoteImageSource,
+    isValidSrcsetWidthDescriptor,
     parseSrcset,
+    parseSrcsetDensityDescriptor,
     relativeImageSource,
     resolveImageSource,
     rewriteSrcset,
@@ -1998,6 +2000,7 @@ interface DeferredSearchRefresh {
     protectSelection: boolean;
     preserveIndex?: number;
     searchRevision?: number;
+    revealCollapsed?: boolean;
 }
 let deferredSearchRefresh: DeferredSearchRefresh | null = null;
 let selectionPendingSearchRefresh: DeferredSearchRefresh | null = null;
@@ -2046,8 +2049,10 @@ function scheduleFocusAwareSearchRefresh(
         protectSelection: boolean;
         preserveIndex?: number;
         searchRevision?: number;
+        revealCollapsed?: boolean;
     }
 ): void {
+    const revealCollapsed = opts.revealCollapsed ?? false;
     const isStillValid = () =>
         opts.generation === renderGeneration &&
         opts.feedbackEpoch === feedbackEpoch &&
@@ -2077,6 +2082,7 @@ function scheduleFocusAwareSearchRefresh(
             protectSelection: opts.protectSelection,
             preserveIndex,
             searchRevision,
+            revealCollapsed,
         };
         return;
     }
@@ -2088,6 +2094,7 @@ function scheduleFocusAwareSearchRefresh(
             protectSelection: opts.protectSelection,
             preserveIndex: opts.preserveIndex,
             searchRevision: opts.searchRevision,
+            revealCollapsed,
         };
         selectionPendingSearchRefresh = pendingEntry;
         void waitForSafeCommit(outputDiv, isStillValid).then(safe => {
@@ -2104,17 +2111,18 @@ function scheduleFocusAwareSearchRefresh(
                     protectSelection: opts.protectSelection,
                     preserveIndex: opts.preserveIndex,
                     searchRevision: opts.searchRevision,
+                    revealCollapsed,
                 };
                 return;
             }
             pendingPreservedSearch = null;
-            searchUI.refresh({ scroll: false, preserveIndex: resolvePreserve() });
+            searchUI.refresh({ scroll: false, preserveIndex: resolvePreserve(), revealCollapsed });
         });
         return;
     }
     selectionPendingSearchRefresh = null;
     pendingPreservedSearch = null;
-    searchUI.refresh({ scroll: false, preserveIndex: resolvePreserve() });
+    searchUI.refresh({ scroll: false, preserveIndex: resolvePreserve(), revealCollapsed });
 }
 
 let linkFailurePreviousFocus: HTMLElement | null = null;
@@ -2781,19 +2789,13 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
                 registerCandidateOrigin(candidateOriginMap, presetOriginalPath || '/local', currentResolved);
             }
         }
-        // W34-09: Build the effective `<img>` candidate set per HTML image source selection:
-        // `src` supplies the 1x fallback ONLY when `srcset` has neither width (`w`) descriptors
-        // nor an explicit/implicit `1x` pixel-density candidate.
+        // W34-09 & W35-12: Build the effective `<img>` candidate set per HTML image source selection
+        // using the shared validated density/width parsers (`1x`, `1e0x`, `1.0x`, width `w`).
         const effectiveImgCandidates: string[] = [];
         if (originalSrcset) {
             const parsedOwn = parseSrcset(originalSrcset);
-            const hasWidthDescriptor = parsedOwn.some(c => /^\d+w$/i.test(c.descriptor.trim()));
-            const has1xCandidate = parsedOwn.some(c => {
-                const desc = c.descriptor.trim().toLowerCase();
-                if (!desc) return true;
-                const m = /^(\d+(?:\.\d+)?)x$/.exec(desc);
-                return m !== null && Number(m[1]) === 1;
-            });
+            const hasWidthDescriptor = parsedOwn.some(c => isValidSrcsetWidthDescriptor(c.descriptor));
+            const has1xCandidate = parsedOwn.some(c => parseSrcsetDensityDescriptor(c.descriptor) === 1);
             effectiveImgCandidates.push(...parsedOwn.map(c => c.url));
             if (originalSrc && !hasWidthDescriptor && !has1xCandidate) {
                 effectiveImgCandidates.push(originalSrc);
@@ -4286,9 +4288,14 @@ async function renderMarkdownImpl(
         followSnapshot = undefined;
         let pendingFollowSnapshot: FollowSnapshot | undefined;
         if (following) {
-            const restartOffset = newRestartLine === undefined ? -1 : previous
+            // W35-13: Keep raw append lengths intact, but start a line-0 restart after any leading
+            // UTF-8 BOM stripped by the full parse so incremental math sources never include U+FEFF.
+            const rawRestartOffset = newRestartLine === undefined ? -1 : previous
                 ? (offset => offset < 0 ? -1 : previous!.restart.offset + offset)(lineStart(tailSource, newRestartLine - previous.restart.line))
                 : lineStart(text, newRestartLine - windowLine);
+            const restartOffset = !previous && rawRestartOffset === 0
+                ? strippedLeadingBom
+                : rawRestartOffset;
             const firstMathLine = mathSources.reduce<number | undefined>((first, source) => first === undefined || source.firstLine < first ? source.firstLine : first, undefined);
             pendingFollowSnapshot = {
                 text, key, prefix, headings, explicitIds,
@@ -4602,6 +4609,7 @@ async function renderMarkdownImpl(
             protectSelection: protectPostPublishSelection,
             preserveIndex: savedSearchIndex >= 0 ? savedSearchIndex : undefined,
             searchRevision: savedSearchRevision,
+            revealCollapsed: false,
         });
         const listedHeadingIds = new Set(headings.map(heading => heading.id));
         readingStatus?.render(text, options.filename, options.prevContent, listedHeadingIds);
@@ -5090,6 +5098,7 @@ window.updateTheme = function (theme: string) {
                         protectSelection: true,
                         preserveIndex: savedThemeSearchIdx >= 0 ? savedThemeSearchIdx : undefined,
                         searchRevision: savedThemeSearchRev,
+                        revealCollapsed: false,
                     });
                 }
             });
@@ -5525,7 +5534,38 @@ const windowBridgeExports: Pick<
     diagramActionResult,
     captureReadingState,
     restoreReadingState,
-    bindReadingDocumentIdentity,
+    bindReadingDocumentIdentity: (
+        nextDocumentId: string,
+        expectedGeneration: string,
+        saved?: ReadingState
+    ): boolean => {
+        const bound = bindReadingDocumentIdentity(nextDocumentId, expectedGeneration, saved);
+        if (!bound) return false;
+        // W35-06: Migrate published document identity, search identity, and any matching pending
+        // preserved Find index alongside reading-state identity so subsequent reloads and mode
+        // switches with the canonical documentId preserve Find results and local Back history.
+        const prevIdentity = renderedDocumentIdentity;
+        renderedDocumentIdentity = nextDocumentId;
+        if (
+            lastSearchedDocumentIdentity === expectedGeneration
+            || (prevIdentity !== undefined && lastSearchedDocumentIdentity === prevIdentity)
+        ) {
+            lastSearchedDocumentIdentity = nextDocumentId;
+        }
+        if (
+            pendingPreservedSearch
+            && (
+                pendingPreservedSearch.documentIdentity === expectedGeneration
+                || (prevIdentity !== undefined && pendingPreservedSearch.documentIdentity === prevIdentity)
+            )
+        ) {
+            pendingPreservedSearch = {
+                ...pendingPreservedSearch,
+                documentIdentity: nextDocumentId,
+            };
+        }
+        return true;
+    },
     resyncScrollPosition,
     navigateReadingHistory: (direction: number) => {
         // Suppress background document history navigation while Help or Diagram Focus owns focus (W18-04).

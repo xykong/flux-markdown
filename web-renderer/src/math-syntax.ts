@@ -76,6 +76,98 @@ export function advanceDisplayMathLineState(
 const PROTECTED_HTML_TAG_NAMES = new Set([
     'code', 'pre', 'kbd', 'samp', 'var', 'script', 'style', 'textarea', 'svg', 'math',
 ]);
+const VOID_HTML_TAG_NAMES = new Set([
+    'area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input',
+    'link', 'meta', 'param', 'source', 'track', 'wbr',
+]);
+const KNOWN_INLINE_HTML_TAG_NAMES = new Set([
+    ...PROTECTED_HTML_TAG_NAMES,
+    ...VOID_HTML_TAG_NAMES,
+    'a', 'abbr', 'b', 'bdi', 'bdo', 'cite', 'data', 'del', 'dfn', 'em',
+    'i', 'ins', 'mark', 'picture', 'q', 'rp', 'rt', 'ruby', 's', 'small',
+    'span', 'strong', 'sub', 'sup', 'time', 'u', 'video', 'audio', 'iframe',
+    'div', 'p', 'details', 'summary', 'figure', 'figcaption', 'label', 'button',
+]);
+
+/**
+ * Quote-aware parser for a leading CommonMark HTML start/end tag (W30-07, W35-01).
+ * Validates tag and attribute syntax strictly so mathematical comparisons (`$x<y$`, `$<x>$`)
+ * never match, while real HTML tags with quoted attributes (e.g. `<img src="price$old.png">`)
+ * and void break/media elements (`<br>`, `<br/>`, `<hr>`) are recognized as complete spans.
+ */
+function parseLeadingHtmlTag(
+    src: string,
+    from = 0,
+    limit = src.length
+): { end: number; closing: boolean; name: string; selfClosing: boolean; hasQuotedAttr: boolean } | null {
+    if (from >= limit || src[from] !== '<') return null;
+    const head = /^<(\/?)([A-Za-z][A-Za-z0-9-]*)(?=[\s/>]|$)/.exec(src.slice(from, Math.min(limit, from + 40)));
+    if (!head) return null;
+    const closing = head[1] === '/';
+    const name = head[2].toLowerCase();
+    let i = from + head[0].length;
+    if (closing) {
+        while (i < limit && (src[i] === ' ' || src[i] === '\t' || src[i] === '\n' || src[i] === '\r')) {
+            if (src[i] === '\n' && src[i + 1] === '\n') return null;
+            i++;
+        }
+        if (i < limit && src[i] === '>') {
+            return { end: i + 1, closing: true, name, selfClosing: false, hasQuotedAttr: false };
+        }
+        return null;
+    }
+    let hasQuotedAttr = false;
+    while (i < limit) {
+        const wsStart = i;
+        while (i < limit && (src[i] === ' ' || src[i] === '\t' || src[i] === '\n' || src[i] === '\r')) {
+            if (src[i] === '\n' && src[i + 1] === '\n') return null;
+            i++;
+        }
+        if (i >= limit) return null;
+        if (src[i] === '>') {
+            return { end: i + 1, closing: false, name, selfClosing: false, hasQuotedAttr };
+        }
+        if (src[i] === '/' && i + 1 < limit && src[i + 1] === '>') {
+            return { end: i + 2, closing: false, name, selfClosing: true, hasQuotedAttr };
+        }
+        // Attributes require intervening whitespace after tag name or previous attribute.
+        if (i === wsStart) return null;
+        const attrName = /^[A-Za-z_:][A-Za-z0-9_.:-]*/.exec(src.slice(i, Math.min(limit, i + 80)));
+        if (!attrName) return null;
+        i += attrName[0].length;
+        const afterName = i;
+        while (i < limit && (src[i] === ' ' || src[i] === '\t' || src[i] === '\n' || src[i] === '\r')) {
+            if (src[i] === '\n' && src[i + 1] === '\n') return null;
+            i++;
+        }
+        if (i < limit && src[i] === '=') {
+            i++;
+            while (i < limit && (src[i] === ' ' || src[i] === '\t' || src[i] === '\n' || src[i] === '\r')) {
+                if (src[i] === '\n' && src[i + 1] === '\n') return null;
+                i++;
+            }
+            if (i >= limit) return null;
+            const quote = src[i];
+            if (quote === '"' || quote === "'") {
+                hasQuotedAttr = true;
+                i++;
+                while (i < limit && src[i] !== quote) {
+                    if (src[i] === '\n' && src[i + 1] === '\n') return null;
+                    i++;
+                }
+                if (i >= limit) return null;
+                i++; // consume closing quote
+            } else {
+                const valStart = i;
+                while (i < limit && !/[\s"'=<>`]/.test(src[i])) i++;
+                if (i === valStart) return null;
+            }
+        } else {
+            i = afterName;
+        }
+    }
+    return null;
+}
 
 /**
  * Quote-aware parser for a leading HTML start/end tag belonging to `PROTECTED_HTML_TAG_NAMES` (W30-07).
@@ -488,15 +580,96 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             return pos;
         };
 
-        // Detect complete protected HTML tags (e.g. `<code>`, `<kbd>`, `<pre>`, `</code>`) using
-        // the shared quote-aware parser so an earlier currency sign never pairs with a `$` inside
-        // protected HTML code (W13-08, W30-07).
+        // W32-05: Strip matched inline code spans and paired Markdown emphasis spans from prose
+        // between a currency amount and a link or void HTML tag so `*` / `_` emphasis delimiters
+        // never disable currency protection while preserving real math operators like `$5 * x$`.
+        const stripFormattingFromCurrencyPrefix = (raw: string): string => {
+            let out = '';
+            let i = 0;
+            while (i < raw.length) {
+                const ch = raw[i];
+                if (ch === '\\' && i + 1 < raw.length) {
+                    out += raw[i + 1];
+                    i += 2;
+                    continue;
+                }
+                if (ch === '`') {
+                    let ticks = 1;
+                    while (i + ticks < raw.length && raw[i + ticks] === '`') ticks++;
+                    const closeIdx = raw.indexOf('`'.repeat(ticks), i + ticks);
+                    if (closeIdx >= 0) {
+                        out += ' ';
+                        i = closeIdx + ticks;
+                        continue;
+                    }
+                }
+                if (ch === '*' || ch === '_') {
+                    let run = 1;
+                    while (i + run < raw.length && raw[i + run] === ch && run < 3) run++;
+                    const prev = i > 0 ? raw[i - 1] : '';
+                    const next = i + run < raw.length ? raw[i + run] : '';
+                    const isIntrawordUnderscore = ch === '_' && /\w/.test(prev) && /\w/.test(next);
+                    if (next && !/\s/.test(next) && !isIntrawordUnderscore) {
+                        const delim = ch.repeat(run);
+                        let search = i + run;
+                        let matchedClose = -1;
+                        while (search < raw.length) {
+                            const idx = raw.indexOf(delim, search);
+                            if (idx < 0) break;
+                            const beforeClose = raw[idx - 1];
+                            const afterClose = raw[idx + run] || '';
+                            const validEnd = beforeClose && !/\s/.test(beforeClose)
+                                && !(ch === '_' && /\w/.test(beforeClose) && /\w/.test(afterClose));
+                            if (validEnd && idx > i + run) {
+                                matchedClose = idx;
+                                break;
+                            }
+                            search = idx + 1;
+                        }
+                        if (matchedClose >= 0) {
+                            out += stripFormattingFromCurrencyPrefix(raw.slice(i + run, matchedClose));
+                            i = matchedClose + run;
+                            continue;
+                        }
+                    }
+                }
+                out += ch;
+                i++;
+            }
+            return out;
+        };
+
+        // Detect complete protected HTML tags (e.g. `<code>`, `<kbd>`, `<pre>`, `</code>`),
+        // complete quoted HTML tags (e.g. `<img src="price$old.png">`), and void break/media
+        // elements (`<br>`, `<hr>`, `<img>`) so currency `$5` never pairs across an HTML image
+        // or line break while genuine comparisons (`$x<y$`) stay intact (W13-08, W30-07, W35-01).
         const HTML_COMMENT_AT_START = /^<!--[\s\S]*?-->/;
         const checkHtmlBoundary = (from: number): 'abort' | number => {
             if (parseLeadingProtectedHtmlTag(state.src, from, limit)) return 'abort';
             const slice = state.src.slice(from, limit);
             const comment = HTML_COMMENT_AT_START.exec(slice);
             if (comment) return from + comment[0].length;
+            if (open === '$') {
+                const htmlTag = parseLeadingHtmlTag(state.src, from, limit);
+                if (htmlTag && (KNOWN_INLINE_HTML_TAG_NAMES.has(htmlTag.name) || htmlTag.hasQuotedAttr)) {
+                    if (!htmlTag.closing && VOID_HTML_TAG_NAMES.has(htmlTag.name)) {
+                        const prefix = state.src.slice(start + 1, from);
+                        const currencyHead = /^\d[\d,]*(?:\.\d+)?/.exec(prefix);
+                        if (currencyHead) {
+                            const tail = prefix.slice(currencyHead[0].length);
+                            const validBoundary = tail.length === 0
+                                || /^[\s/,，،;；؛:：.。۔!！?？؟\-–—、\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Arabic}]/u.test(tail);
+                            if (validBoundary) {
+                                const cleaned = stripFormattingFromCurrencyPrefix(tail);
+                                if (!/[\\^_=+*]/.test(cleaned)) {
+                                    return 'abort';
+                                }
+                            }
+                        }
+                    }
+                    return htmlTag.end;
+                }
+            }
             return from + 1;
         };
 
@@ -732,65 +905,6 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 }
             }
             return false;
-        };
-
-        // W32-05: Strip matched inline code spans and paired Markdown emphasis spans from prose
-        // between a currency amount and a link so `*` / `_` emphasis delimiters never disable
-        // currency link-destination protection while preserving real math operators like `$5 * x$`.
-        const stripFormattingFromCurrencyPrefix = (raw: string): string => {
-            let out = '';
-            let i = 0;
-            while (i < raw.length) {
-                const ch = raw[i];
-                if (ch === '\\' && i + 1 < raw.length) {
-                    out += raw[i + 1];
-                    i += 2;
-                    continue;
-                }
-                if (ch === '`') {
-                    let ticks = 1;
-                    while (i + ticks < raw.length && raw[i + ticks] === '`') ticks++;
-                    const closeIdx = raw.indexOf('`'.repeat(ticks), i + ticks);
-                    if (closeIdx >= 0) {
-                        out += ' ';
-                        i = closeIdx + ticks;
-                        continue;
-                    }
-                }
-                if (ch === '*' || ch === '_') {
-                    let run = 1;
-                    while (i + run < raw.length && raw[i + run] === ch && run < 3) run++;
-                    const prev = i > 0 ? raw[i - 1] : '';
-                    const next = i + run < raw.length ? raw[i + run] : '';
-                    const isIntrawordUnderscore = ch === '_' && /\w/.test(prev) && /\w/.test(next);
-                    if (next && !/\s/.test(next) && !isIntrawordUnderscore) {
-                        const delim = ch.repeat(run);
-                        let search = i + run;
-                        let matchedClose = -1;
-                        while (search < raw.length) {
-                            const idx = raw.indexOf(delim, search);
-                            if (idx < 0) break;
-                            const beforeClose = raw[idx - 1];
-                            const afterClose = raw[idx + run] || '';
-                            const validEnd = beforeClose && !/\s/.test(beforeClose)
-                                && !(ch === '_' && /\w/.test(beforeClose) && /\w/.test(afterClose));
-                            if (validEnd && idx > i + run) {
-                                matchedClose = idx;
-                                break;
-                            }
-                            search = idx + 1;
-                        }
-                        if (matchedClose >= 0) {
-                            out += stripFormattingFromCurrencyPrefix(raw.slice(i + run, matchedClose));
-                            i = matchedClose + run;
-                            continue;
-                        }
-                    }
-                }
-                out += ch;
-                i++;
-            }
-            return out;
         };
 
         // W31-04 & W34-05: When a `$` opens a currency-like amount followed by prose or unit suffix
@@ -1180,8 +1294,41 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
             const destInner = candidate.slice(destOpen + 1, r - 1).trim();
             if (!destInner) return false;
             if (isImg) return true;
-            const destHead = destInner.split(/\s+/)[0] || '';
-            return destHead.startsWith('<') || /[/.:#?]/.test(destHead);
+            // W35-02: Parse CommonMark destination + optional title so extensionless relative
+            // link destinations (`[Manual](README)`, `[Manual](README "Manual")`) are recognized
+            // while math expressions like `[x](a + b)` or `[f](x)` remain rejected.
+            let destHead = '';
+            let remainder = '';
+            if (destInner.startsWith('<')) {
+                const closeAngle = destInner.indexOf('>');
+                if (closeAngle < 1) return false;
+                destHead = destInner.slice(0, closeAngle + 1);
+                remainder = destInner.slice(closeAngle + 1).trim();
+            } else {
+                const wsIdx = destInner.search(/\s/);
+                if (wsIdx >= 0) {
+                    destHead = destInner.slice(0, wsIdx);
+                    remainder = destInner.slice(wsIdx).trim();
+                } else {
+                    destHead = destInner;
+                }
+            }
+            if (!destHead) return false;
+            let hasValidTitle = false;
+            if (remainder.length > 0) {
+                hasValidTitle = /^"(?:\\.|[^"\\])*"$/.test(remainder)
+                    || /^'(?:\\.|[^'\\])*'$/.test(remainder)
+                    || /^\((?:\\.|[^()\\])*\)$/.test(remainder);
+                if (!hasValidTitle) return false;
+            }
+            if (destHead.startsWith('<') || /[/.:#?]/.test(destHead)) {
+                return true;
+            }
+            if (/[\\^_=+*]/.test(label)) return false;
+            if (hasValidTitle && /^[^\s<>()]+$/.test(destHead)) {
+                return true;
+            }
+            return /^[A-Za-z0-9._~%-]{2,}$/.test(destHead);
         };
         const startsIndependentFencedBlock = (lineIdx: number, candidate: string, afterBlank: boolean): boolean => {
             if (state.sCount[lineIdx] - state.blkIndent >= 4) return false;

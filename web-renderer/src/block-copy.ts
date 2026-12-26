@@ -162,7 +162,7 @@ export function preOriginalSnapshot(pre: Element): string | undefined {
     if (pre.querySelector('details')) return undefined;
     return snapshots.get(pre);
 }
-const blocks = new Set(['P', 'DIV', 'BLOCKQUOTE', 'PRE', 'UL', 'OL', 'TABLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
+const blocks = new Set(['P', 'DIV', 'BLOCKQUOTE', 'PRE', 'UL', 'OL', 'DL', 'TABLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6']);
 const labels: Record<string, [string, string, string, string, string]> = {
     en: ['Copy', 'Copied', 'Copy failed. Select the text to copy it manually, or retry.', 'Select Text', 'Copying…'],
     zh: ['复制', '已复制', '复制失败。可选择文本手动复制，或重试。', '选择文本', '正在复制…'],
@@ -204,6 +204,25 @@ export function blockPlainText(element: Element): string {
             return firstSummary ? read(firstSummary) : '';
         }
         if (node.tagName === 'UL' || node.tagName === 'OL') return Array.from(node.children).map(read).filter(Boolean).join('\n');
+        // W35-09: Serialize visible definition list entries (`<dt>`, `<dd>`, and HTML5 `<div>` groups)
+        // on distinct lines so adjacent terms and values never merge into one word.
+        if (node.tagName === 'DL') {
+            const entries: string[] = [];
+            const collectDlEntries = (container: Element): void => {
+                for (const child of Array.from(container.children)) {
+                    if (isCopySubtreeExcluded(child, element)) continue;
+                    if (child.tagName === 'DIV') {
+                        collectDlEntries(child);
+                        continue;
+                    }
+                    const entryText = read(child);
+                    if (isCopyVisibilityHidden(child, element) && entryText.length === 0) continue;
+                    if (entryText) entries.push(entryText);
+                }
+            };
+            collectDlEntries(node);
+            return entries.join('\n');
+        }
         if (node.tagName === 'TABLE') {
             const visibleRows: string[] = [];
             for (const row of directTableRows(node)) {
@@ -344,15 +363,18 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
             entry.busy = false; entry.button.disabled = false;
             entry.tools.querySelector('.block-copy-error')?.remove();
             entry.tools.dataset.copyState = success ? 'success' : 'error';
+            // W35-05: Surface the explicit 4 MB copy-limit guidance and oversized incident flag for
+            // every over-budget block (not only truncated YAML), keeping Select Text whenever the
+            // full block text is visible in the DOM.
             entry.status.textContent = success
                 ? strings[1]
-                : (oversized && isTruncatedFrontMatter ? rendererLabels().copyExceedsLimit : strings[2]);
+                : (oversized ? rendererLabels().copyExceedsLimit : strings[2]);
             if (success) {
                 const timer = setTimeout(() => { entry.status.textContent = ''; delete entry.tools.dataset.copyState; timers.delete(timer); }, 2000);
                 entry.timer = timer; timers.add(timer);
             } else {
                 const failure = document.createElement(originalMathSource(block) !== undefined && block.tagName === 'SPAN' ? 'span' : 'div'); failure.className = 'block-copy-error';
-                if (oversized && isTruncatedFrontMatter) {
+                if (oversized) {
                     failure.setAttribute('data-copy-oversized', 'true');
                 }
                 // Carry the failing block's own validated source range without adding a duplicate

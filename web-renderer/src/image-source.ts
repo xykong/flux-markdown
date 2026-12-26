@@ -3,6 +3,36 @@ import type { RenderOptions } from './render-types';
 const KNOWN_IMAGE_EXTENSION_RE = /\.(?:png|apng|jpe?g|jfif|gif|svg|webp|avif|heic|heif|bmp|ico|tiff?)$/i;
 const SVG_EXTENSION_RE = /\.svg$/i;
 const GITHUB_THEME_FRAGMENT_RE = /^#gh-(?:dark|light)-mode-only$/i;
+const VALID_SRCSET_WIDTH_RE = /^[1-9]\d*w$/i;
+const VALID_SRCSET_DENSITY_RE = /^((?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)x$/i;
+
+/**
+ * Parses a validated HTML `srcset` pixel-density descriptor (`1x`, `1e0x`, `1.5x`, `.5x`, or
+ * implicit empty descriptor -> `1`). Returns `null` for width descriptors or invalid/non-positive
+ * density values so sanitization and image recovery share one exact numeric parser (W35-12).
+ */
+export function parseSrcsetDensityDescriptor(descriptor: string): number | null {
+    const trimmed = descriptor.trim();
+    if (!trimmed) return 1;
+    const match = VALID_SRCSET_DENSITY_RE.exec(trimmed);
+    if (!match) return null;
+    const value = Number(match[1]);
+    return Number.isFinite(value) && value > 0 ? value : null;
+}
+
+/** True when a `srcset` descriptor is a valid positive width descriptor (e.g. `400w`). */
+export function isValidSrcsetWidthDescriptor(descriptor: string): boolean {
+    return VALID_SRCSET_WIDTH_RE.test(descriptor.trim());
+}
+
+/** True when a `srcset` descriptor is empty or a single valid width or positive pixel-density descriptor. */
+export function isValidSrcsetDescriptor(descriptor: string): boolean {
+    const trimmed = descriptor.trim();
+    if (!trimmed) return true;
+    const tokens = trimmed.split(/[ \t\n\r\f]+/).filter(Boolean);
+    if (tokens.length !== 1) return false;
+    return isValidSrcsetWidthDescriptor(tokens[0]) || parseSrcsetDensityDescriptor(tokens[0]) !== null;
+}
 
 /** Only a document-relative source is suitable for replacing an embedded image. */
 export function relativeImageSource(source: string | null): string | undefined {

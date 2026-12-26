@@ -84,6 +84,11 @@ html[data-context="finder"] > body > #help-toast {
     font-size: 0.9em;
 }
 
+/* W35-14: Keep compact vertical/right padding while preserving left gutter room for numbered code lines. */
+[data-context="finder"] .markdown-body pre.hljs.line-numbers {
+    padding-left: 3.8em;
+}
+
 [data-context="finder"] .markdown-body code {
     font-size: 0.9em;
 }

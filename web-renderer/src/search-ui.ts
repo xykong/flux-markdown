@@ -1,5 +1,6 @@
 import { updateReadingControlsLayout, shellElementById } from './reading-controls';
 import { isDiagramFocusOpen } from './diagram-focus';
+import { registerLocalRecoveryAction } from './error-feedback';
 import { markRendererOwned } from './renderer-owned';
 import { currentRendererLanguage } from './renderer-strings';
 import type { SearchEngine, SearchOptions } from "./search";
@@ -129,10 +130,13 @@ export class SearchUI {
 		toolbar.appendChild(this.closeButton);
 
 		this.errorMessage = document.createElement("div");
+		this.errorMessage.id = "search-error-message";
 		this.errorMessage.className = "search-error";
 		this.errorMessage.setAttribute("role", "alert");
 		this.errorMessage.style.display = "none";
 		markRendererOwned(this.errorMessage, 'error-node');
+		// W35-11: Register an executable "Find as literal text" recovery action for invalid regexes.
+		registerLocalRecoveryAction(this.errorMessage, () => this.findAsLiteralText());
 
 		this.container.appendChild(toolbar);
 		this.container.appendChild(this.errorMessage);
@@ -313,15 +317,26 @@ export class SearchUI {
 		this.nextButton.disabled = !enabled;
 	}
 
+	private findAsLiteralText(): void {
+		this.regexCheckbox.checked = false;
+		this.stateRevision++;
+		this.performSearch();
+		this.searchInput.focus({ preventScroll: true });
+	}
+
 	private showError(message: string): void {
 		this.errorMessage.textContent = message;
 		this.errorMessage.style.display = "block";
+		this.searchInput.setAttribute("aria-invalid", "true");
+		this.searchInput.setAttribute("aria-describedby", this.errorMessage.id);
 		updateReadingControlsLayout();
 		this.searchInput.classList.add("search-input-error");
 	}
 
 	private hideError(): void {
 		this.errorMessage.style.display = "none";
+		this.searchInput.removeAttribute("aria-invalid");
+		this.searchInput.setAttribute("aria-describedby", this.matchCounter.id);
 		updateReadingControlsLayout();
 		this.searchInput.classList.remove("search-input-error");
 	}
@@ -357,7 +372,7 @@ export class SearchUI {
 			this.performSearch({
 				preserveIndex: preserve,
 				scroll: opts?.scroll ?? false,
-				revealCollapsed: opts?.revealCollapsed,
+				revealCollapsed: opts?.revealCollapsed ?? false,
 			});
 		}
 	}

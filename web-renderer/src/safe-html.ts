@@ -1,5 +1,5 @@
 import DOMPurify from 'dompurify';
-import { isLocalFileURL, parseSrcset } from './image-source';
+import { isLocalFileURL, isValidSrcsetDescriptor, parseSrcset } from './image-source';
 
 export function sanitizeMathHTML(html: string): string {
     return sanitizeMathOutput(html).html;
@@ -52,7 +52,6 @@ export function sanitizeMathOutput(html: string): { html: string; ids: string[];
 
 const ALLOWED_DOCUMENT_URI_RE = /^(?:(?:https?|mailto|local-md|file):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$)|(?!javascript:|vbscript:|data:)[a-z0-9+.\-_/\\.]+:\d{1,7}(?::\d{1,7})?$)/i;
 const SAFE_DATA_IMAGE_URI_RE = /^data:image\/(?:png|apng|jpe?g|jfif|gif|webp|avif|bmp|x-icon|vnd\.microsoft\.icon|svg\+xml)(?:;[a-z0-9=+-]+)*,/i;
-const VALID_SRCSET_DESCRIPTOR_RE = /^(?:[1-9]\d*w|(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?x)$/i;
 
 function isSafeSrcsetCandidateURL(url: string): boolean {
     if (!url || /[\u0000-\u001F\u007F]/.test(url)) return false;
@@ -60,12 +59,6 @@ function isSafeSrcsetCandidateURL(url: string): boolean {
     if (/^file:/i.test(url)) return isLocalFileURL(url);
     if (/^(?:javascript|vbscript|mailto):/i.test(url)) return false;
     return ALLOWED_DOCUMENT_URI_RE.test(url);
-}
-
-function isValidSrcsetDescriptor(descriptor: string): boolean {
-    if (!descriptor) return true;
-    const tokens = descriptor.split(/[ \t\n\r\f]+/).filter(Boolean);
-    return tokens.length === 1 && VALID_SRCSET_DESCRIPTOR_RE.test(tokens[0]);
 }
 
 export function sanitizeSrcsetValue(raw: string): string | null {

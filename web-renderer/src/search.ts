@@ -31,6 +31,8 @@ export interface SearchMatch {
     startOffset: number;
     endOffset: number;
     spans?: Array<{ textNode: Text; startOffset: number; endOffset: number }>;
+    /** Range-based fallback for a single match fragmented across more than MAX_MATERIALIZED_HIGHLIGHTS DOM text nodes (W35-07). */
+    fallbackRange?: { startNode: Text; startOffset: number; endNode: Text; endOffset: number };
     index: number; // Global match index
 }
 
@@ -514,6 +516,7 @@ export class SearchEngine {
     private activeHighlightClassName = 'search-highlight-active';
     private ownedSpans = new Set<HTMLElement>();
     private ownedClassTargets = new Set<Element>();
+    private ownedRangeHighlightActive = false;
     private activeTargets: Element[] = [];
     private materializedStart = -1;
     private materializedEnd = -1;
@@ -614,6 +617,13 @@ export class SearchEngine {
             unmarkRendererOwned(el, 'search-active');
         }
         this.ownedClassTargets.clear();
+        if (this.ownedRangeHighlightActive) {
+            this.ownedRangeHighlightActive = false;
+            try {
+                const cssHighlights = (globalThis as unknown as { CSS?: { highlights?: Map<string, unknown> } }).CSS?.highlights;
+                cssHighlights?.delete('flux-search-range');
+            } catch { /* ignore */ }
+        }
 
         // Only unwrap spans created by SearchEngine (never flatten document-authored `.search-highlight`).
         const dirtyParents = new Set<Node>();
@@ -712,21 +722,92 @@ export class SearchEngine {
         return result;
     }
 
+    private mapSingleRangeToSegments(
+        segments: readonly TextSegment[],
+        startOffset: number,
+        endOffset: number
+    ): Array<{ textNode: Text; startOffset: number; endOffset: number }> {
+        let lo = 0;
+        let hi = segments.length;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (segments[mid].end <= startOffset) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        const spans: Array<{ textNode: Text; startOffset: number; endOffset: number }> = [];
+        for (let s = lo; s < segments.length; s++) {
+            const seg = segments[s];
+            if (seg.start >= endOffset) break;
+            const localStart = Math.max(0, startOffset - seg.start);
+            const localEnd = Math.min(seg.end - seg.start, endOffset - seg.start);
+            if (localEnd > localStart) {
+                spans.push({ textNode: seg.textNode, startOffset: localStart, endOffset: localEnd });
+            }
+        }
+        return spans;
+    }
+
+    private resolveMatchAt(
+        globalIndex: number,
+        contentDiv: HTMLElement,
+        visibilityCache: Map<Element, boolean>,
+        htmlOwnerCache: Map<Element, TextSegment[][]>,
+        svgOwnerCache: Map<Element, TextSegment[][]>
+    ): { match: SearchMatch; spanCost: number } | null {
+        const rIdx = this.findFirstRunAtOrAfter(globalIndex);
+        if (rIdx >= this.runs.length) return null;
+        const run = this.runs[rIdx];
+        if (globalIndex < run.firstMatchIndex || globalIndex >= run.firstMatchIndex + run.matchCount) {
+            return null;
+        }
+        if (run.kind === 'math') {
+            if (!run.owner.isConnected || !contentDiv.contains(run.owner)) return null;
+            return {
+                match: {
+                    element: run.owner,
+                    mathematical: true,
+                    textNode: document.createTextNode(''),
+                    startOffset: 0,
+                    endOffset: 0,
+                    index: globalIndex,
+                },
+                spanCost: 1,
+            };
+        }
+        const cache = run.kind === 'html' ? htmlOwnerCache : svgOwnerCache;
+        let liveRuns = cache.get(run.owner);
+        if (!liveRuns) {
+            liveRuns = this.collectLiveRunsForOwner(run.owner, run.kind, contentDiv, visibilityCache);
+            cache.set(run.owner, liveRuns);
+        }
+        const segs = liveRuns[run.runOrdinalInOwner];
+        if (!segs || segs.length === 0 || !run.starts || !run.ends) return null;
+        const localIdx = globalIndex - run.firstMatchIndex;
+        const spans = this.mapSingleRangeToSegments(segs, run.starts[localIdx], run.ends[localIdx]);
+        if (spans.length === 0) return null;
+        return {
+            match: {
+                svgText: run.kind === 'svg',
+                element: run.kind === 'svg' ? run.owner : spans[0].textNode.parentElement!,
+                textNode: spans[0].textNode,
+                startOffset: spans[0].startOffset,
+                endOffset: spans[0].endOffset,
+                spans,
+                index: globalIndex,
+            },
+            spanCost: run.kind === 'svg' ? 1 : spans.length,
+        };
+    }
+
     private materializeWindowAround(centerIndex: number): void {
         const total = this.totalMatches;
         if (total === 0) return;
         const contentDiv = shellElementById('markdown-preview');
         if (!contentDiv) return;
-        const limit = SearchEngine.MAX_MATERIALIZED_HIGHLIGHTS;
-        let winStart = 0;
-        let winEnd = total;
-        if (total > limit) {
-            const half = Math.floor(limit / 2);
-            winStart = Math.max(0, Math.min(centerIndex - half, total - limit));
-            winEnd = Math.min(total, winStart + limit);
-        }
-        this.materializedStart = winStart;
-        this.materializedEnd = winEnd;
+        const spanBudget = SearchEngine.MAX_MATERIALIZED_HIGHLIGHTS;
         this.windowMatches = [];
         this.totalMappedSpansInLastWindow = 0;
 
@@ -734,56 +815,78 @@ export class SearchEngine {
         const htmlOwnerCache = new Map<Element, TextSegment[][]>();
         const svgOwnerCache = new Map<Element, TextSegment[][]>();
 
-        for (let rIdx = this.findFirstRunAtOrAfter(winStart); rIdx < this.runs.length; rIdx++) {
-            const run = this.runs[rIdx];
-            if (run.firstMatchIndex >= winEnd) break;
-            const localStart = Math.max(0, winStart - run.firstMatchIndex);
-            const localEnd = Math.min(run.matchCount, winEnd - run.firstMatchIndex);
-            if (localEnd <= localStart) continue;
-
-            if (run.kind === 'math') {
-                if (run.owner.isConnected && contentDiv.contains(run.owner)) {
-                    this.windowMatches.push({
-                        element: run.owner,
-                        mathematical: true,
-                        textNode: document.createTextNode(''),
-                        startOffset: 0,
-                        endOffset: 0,
-                        index: run.firstMatchIndex,
-                    });
-                }
-                continue;
-            }
-
-            const cache = run.kind === 'html' ? htmlOwnerCache : svgOwnerCache;
-            let liveRuns = cache.get(run.owner);
-            if (!liveRuns) {
-                liveRuns = this.collectLiveRunsForOwner(run.owner, run.kind, contentDiv, visibilityCache);
-                cache.set(run.owner, liveRuns);
-            }
-            const segs = liveRuns[run.runOrdinalInOwner];
-            if (!segs || segs.length === 0 || !run.starts || !run.ends) continue;
-
-            const windowRanges: MatchRange[] = [];
-            for (let i = localStart; i < localEnd; i++) {
-                windowRanges.push({ startOffset: run.starts[i], endOffset: run.ends[i] });
-            }
-            const mappedSpans = mapMatchesToSegments(segs, windowRanges);
-            this.totalMappedSpansInLastWindow += mappedSpans.length;
-            const baseGlobalIndex = run.firstMatchIndex + localStart;
-            for (let i = 0; i < mappedSpans.length; i++) {
-                const spans = mappedSpans[i];
-                this.windowMatches.push({
-                    svgText: run.kind === 'svg',
-                    element: run.kind === 'svg' ? run.owner : spans[0].textNode.parentElement!,
-                    textNode: spans[0].textNode,
-                    startOffset: spans[0].startOffset,
-                    endOffset: spans[0].endOffset,
-                    spans,
-                    index: baseGlobalIndex + i,
-                });
-            }
+        // W35-07: Budget the materialized window by actual rendered DOM highlight node cost
+        // (keeping the active match complete, or falling back to a single anchor span + Range
+        // highlight when a single match spans > spanBudget text nodes) while keeping
+        // `[materializedStart, materializedEnd)` strictly contiguous.
+        const centerRes = this.resolveMatchAt(centerIndex, contentDiv, visibilityCache, htmlOwnerCache, svgOwnerCache);
+        if (!centerRes) {
+            this.materializedStart = centerIndex;
+            this.materializedEnd = centerIndex;
+            return;
         }
+        let usedSpans = centerRes.spanCost;
+        if (!centerRes.match.mathematical && !centerRes.match.svgText && centerRes.match.spans && centerRes.match.spans.length > spanBudget) {
+            const firstSlice = centerRes.match.spans[0];
+            const lastSlice = centerRes.match.spans[centerRes.match.spans.length - 1];
+            centerRes.match.fallbackRange = {
+                startNode: firstSlice.textNode,
+                startOffset: firstSlice.startOffset,
+                endNode: lastSlice.textNode,
+                endOffset: lastSlice.endOffset,
+            };
+            centerRes.match.spans = [firstSlice];
+            usedSpans = 1;
+        }
+
+        const leftMatches: SearchMatch[] = [];
+        const rightMatches: SearchMatch[] = [];
+        let lo = centerIndex - 1;
+        let hi = centerIndex + 1;
+        let leftOpen = lo >= 0;
+        let rightOpen = hi < total;
+
+        while ((leftOpen || rightOpen) && usedSpans < spanBudget) {
+            let advanced = false;
+            if (rightOpen) {
+                const res = this.resolveMatchAt(hi, contentDiv, visibilityCache, htmlOwnerCache, svgOwnerCache);
+                if (!res) {
+                    hi++;
+                    rightOpen = hi < total;
+                    advanced = true;
+                } else if (res.spanCost <= spanBudget && usedSpans + res.spanCost <= spanBudget) {
+                    rightMatches.push(res.match);
+                    usedSpans += res.spanCost;
+                    hi++;
+                    rightOpen = hi < total;
+                    advanced = true;
+                } else {
+                    rightOpen = false;
+                }
+            }
+            if (leftOpen && usedSpans < spanBudget) {
+                const res = this.resolveMatchAt(lo, contentDiv, visibilityCache, htmlOwnerCache, svgOwnerCache);
+                if (!res) {
+                    lo--;
+                    leftOpen = lo >= 0;
+                    advanced = true;
+                } else if (res.spanCost <= spanBudget && usedSpans + res.spanCost <= spanBudget) {
+                    leftMatches.push(res.match);
+                    usedSpans += res.spanCost;
+                    lo--;
+                    leftOpen = lo >= 0;
+                    advanced = true;
+                } else {
+                    leftOpen = false;
+                }
+            }
+            if (!advanced) break;
+        }
+
+        leftMatches.reverse();
+        this.windowMatches = [...leftMatches, centerRes.match, ...rightMatches];
+        this.materializedStart = lo + 1;
+        this.materializedEnd = hi;
 
         this.highlightMatches();
     }
@@ -1226,6 +1329,45 @@ export class SearchEngine {
 
             parent.replaceChild(fragment, textNode);
         }
+        // Apply optional CSS Custom Highlight API range for any single match whose fragment count
+        // exceeded MAX_MATERIALIZED_HIGHLIGHTS so full visual coverage requires only 1 DOM span (W35-07).
+        const fallbackRanges: Range[] = [];
+        for (const match of this.windowMatches) {
+            const fb = match.fallbackRange;
+            if (!fb) continue;
+            try {
+                const range = document.createRange();
+                if (match.element.isConnected) {
+                    range.setStartBefore(match.element);
+                } else if (fb.startNode.isConnected) {
+                    range.setStart(fb.startNode, fb.startOffset);
+                } else {
+                    continue;
+                }
+                if (fb.endNode.isConnected) {
+                    range.setEnd(fb.endNode, fb.endOffset);
+                } else if (match.element.isConnected) {
+                    range.setEndAfter(match.element);
+                } else {
+                    continue;
+                }
+                fallbackRanges.push(range);
+            } catch { /* ignore invalid range endpoints */ }
+        }
+        if (fallbackRanges.length > 0) {
+            try {
+                const globalAny = globalThis as unknown as {
+                    CSS?: { highlights?: Map<string, unknown> };
+                    Highlight?: new (...ranges: Range[]) => unknown;
+                };
+                if (globalAny.CSS?.highlights && typeof globalAny.Highlight === 'function') {
+                    globalAny.CSS.highlights.set('flux-search-range', new globalAny.Highlight(...fallbackRanges));
+                    this.ownedRangeHighlightActive = true;
+                }
+            } catch { /* ignore */ }
+        }
+        // Record the exact number of rendered highlight nodes in this window (W35-07).
+        this.totalMappedSpansInLastWindow = this.ownedSpans.size + this.ownedClassTargets.size;
         if (restoreSelection) {
             restoreSelection();
         }

@@ -700,6 +700,10 @@ export function bindReadingDocumentIdentity(
     const alreadyBoundSame = committedDocumentId === nextDocumentId;
     documentId = nextDocumentId;
     committedDocumentId = nextDocumentId;
+    // W35-06: Migrate provisional local reading identities to the bound canonical documentId so
+    // a subsequent same-document reload or mode switch preserves local Back/Forward history.
+    localDocumentIdentity = nextDocumentId;
+    committedLocalDocumentIdentity = nextDocumentId;
     if (!alreadyBoundSame && saved) {
         const navigatedSinceRender = readingNavigationRevision !== renderStartNavigationRev;
         const scrolledByUser = Math.abs(window.scrollY) > 1 || Math.abs(window.scrollX) > 1;

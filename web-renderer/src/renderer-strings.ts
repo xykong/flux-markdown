@@ -58,6 +58,7 @@ export type RendererLabels = {
     linkManualCopyInstruction: string;
     reportProblem: string;
     dismiss: string;
+    searchFindAsLiteral: string;
 };
 
 const labels: Record<SupportedLanguage, RendererLabels> = {
@@ -112,6 +113,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         linkManualCopyInstruction: 'Clipboard unavailable. Press ⌘C to copy the selected link.',
         reportProblem: 'Report This Problem',
         dismiss: 'Dismiss',
+        searchFindAsLiteral: 'Find as literal text',
     },
     zh: {
         tsvColumn: '列',
@@ -164,6 +166,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         linkManualCopyInstruction: '剪贴板不可用。请按 ⌘C 复制已选中的链接。',
         reportProblem: '报告此问题',
         dismiss: '关闭',
+        searchFindAsLiteral: '按纯文本查找',
     },
     de: {
         tsvColumn: 'Spalte',
@@ -216,6 +219,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         linkManualCopyInstruction: 'Zwischenablage nicht verfügbar. Drücke ⌘C, um den ausgewählten Link zu kopieren.',
         reportProblem: 'Problem melden',
         dismiss: 'Schließen',
+        searchFindAsLiteral: 'Als normalen Text suchen',
     },
     fr: {
         tsvColumn: 'Colonne',
@@ -268,6 +272,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         linkManualCopyInstruction: 'Presse-papiers indisponible. Appuyez sur ⌘C pour copier le lien sélectionné.',
         reportProblem: 'Signaler ce problème',
         dismiss: 'Fermer',
+        searchFindAsLiteral: 'Rechercher comme texte brut',
     },
     es: {
         tsvColumn: 'Columna',
@@ -320,6 +325,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         linkManualCopyInstruction: 'Portapapeles no disponible. Pulsa ⌘C para copiar el enlace seleccionado.',
         reportProblem: 'Informar del problema',
         dismiss: 'Cerrar',
+        searchFindAsLiteral: 'Buscar como texto literal',
     },
     ar: {
         tsvColumn: 'عمود',
@@ -372,6 +378,7 @@ const labels: Record<SupportedLanguage, RendererLabels> = {
         linkManualCopyInstruction: 'الحافظة غير متاحة. اضغط ⌘C لنسخ الرابط المحدد.',
         reportProblem: 'الإبلاغ عن هذه المشكلة',
         dismiss: 'إغلاق',
+        searchFindAsLiteral: 'البحث كنص حرفي',
     },
 };
 
