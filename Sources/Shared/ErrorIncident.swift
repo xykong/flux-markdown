@@ -3,7 +3,7 @@ import Foundation
 
 /// Wire format shared with the restricted launcher. No document identifiers or raw error text.
 enum IncidentSource: String, Codable { case app, quicklook, cli }
-enum IncidentReason: String, Codable { case operationFailed, invalidInput, moduleUnavailable, resourceUnavailable, mathSyntax, mathOutput, mathReference, mathLimit }
+enum IncidentReason: String, Codable { case operationFailed, invalidInput, moduleUnavailable, resourceUnavailable, mathSyntax, mathOutput, mathReference, mathLimit, exportLimit }
 enum IncidentPhase: String, Codable { case started, failed, completed, timeout }
 enum FailureKind: String, Codable, CaseIterable {
     case general

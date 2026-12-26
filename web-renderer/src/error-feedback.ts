@@ -423,6 +423,29 @@ export function validateFeedbackSourceRange(lineStart?: number, lineEnd?: number
     return {};
 }
 
+export function quickLookDocumentRecoveryTitle(language: string = currentRendererLanguage()): string {
+    if (document.documentElement.getAttribute('data-can-open-in-host-app') === 'false') {
+        const revealTitles: Record<string, string> = {
+            en: 'Reveal in Finder',
+            zh: '在 Finder 中显示',
+            de: 'Im Finder zeigen',
+            fr: 'Afficher dans le Finder',
+            es: 'Mostrar en el Finder',
+            ar: 'إظهار في فايندر',
+        };
+        return revealTitles[language] || revealTitles.en;
+    }
+    const openAppTitles: Record<string, string> = {
+        en: 'Open in FluxMarkdown',
+        zh: '在 FluxMarkdown 中打开',
+        de: 'In FluxMarkdown öffnen',
+        fr: 'Ouvrir dans FluxMarkdown',
+        es: 'Abrir en FluxMarkdown',
+        ar: 'فتح في FluxMarkdown',
+    };
+    return openAppTitles[language] || openAppTitles.en;
+}
+
 /**
  * Captures a standalone renderer incident immediately at failure time through the shared numeric ID
  * allocator and builds disclosure + optional Review… + accessible fallback controls (W11-02, W14-10, W15-14).
@@ -437,6 +460,7 @@ export function createStandaloneIncidentFeedbackControls(options: {
     controls: HTMLElement;
     reportButton: HTMLButtonElement;
     inspectButton: HTMLButtonElement;
+    recover: () => boolean;
     dispose: () => void;
 } {
     const eventGeneration = generation;
@@ -471,7 +495,7 @@ export function createStandaloneIncidentFeedbackControls(options: {
 
     let disposed = false;
 
-    const buildPayload = (action: 'record' | 'report' | 'inspect') => ({
+    const buildPayload = (action: 'record' | 'report' | 'inspect' | 'recover') => ({
         action,
         kind,
         generation: eventGeneration,
@@ -482,35 +506,37 @@ export function createStandaloneIncidentFeedbackControls(options: {
 
     const getErrorFeedbackBridge = () => window.webkit?.messageHandlers?.errorFeedback;
 
-    const post = (action: 'record' | 'report' | 'inspect'): void => {
-        if (disposed) return;
+    const post = (action: 'record' | 'report' | 'inspect' | 'recover'): boolean => {
+        if (disposed) return false;
         if (!eventGeneration || !id || generation !== eventGeneration || renderCommitPending) {
-            if (action !== 'record') fallback.show(action);
-            return;
+            if (action !== 'record' && action !== 'recover') fallback.show(action);
+            return false;
         }
         const bridge = getErrorFeedbackBridge();
         if (!bridge) {
-            if (action !== 'record') fallback.show(action);
-            return;
+            if (action !== 'record' && action !== 'recover') fallback.show(action);
+            return false;
         }
         if (action !== 'record' && !deliveredRecordIDsInGeneration.has(id)) {
             try {
                 bridge.postMessage(buildPayload('record'));
                 deliveredRecordIDsInGeneration.add(id);
             } catch {
-                fallback.show(action);
-                return;
+                if (action !== 'recover') fallback.show(action);
+                return false;
             }
         }
         try {
             bridge.postMessage(buildPayload(action));
             if (action === 'record') {
                 deliveredRecordIDsInGeneration.add(id);
-            } else if (fallback.isShown()) {
+            } else if (action !== 'recover' && fallback.isShown()) {
                 fallback.clear();
             }
+            return true;
         } catch {
-            if (action !== 'record') fallback.show(action);
+            if (action !== 'record' && action !== 'recover') fallback.show(action);
+            return false;
         }
     };
 
@@ -565,7 +591,7 @@ export function createStandaloneIncidentFeedbackControls(options: {
     activeScanners.add(syncLanguage);
     activeInvalidators.add(onInvalidate);
 
-    return { controls, reportButton, inspectButton, dispose };
+    return { controls, reportButton, inspectButton, recover: () => post('recover'), dispose };
 }
 
 export function createLinkFailureFeedbackControls(): {
@@ -804,6 +830,13 @@ export function installErrorFeedback(root: HTMLElement, options?: { requireOwned
         }
         if (reason === 'moduleUnavailable' || kind === 'renderer' || kind === 'source') {
             return RETRY_TITLES[language] || RETRY_TITLES.en;
+        }
+        if (kind === 'copy' && element.getAttribute('data-copy-oversized') === 'true') {
+            const ctx = document.documentElement.getAttribute('data-context');
+            if (ctx === 'quicklook' || ctx === 'finder') {
+                return quickLookRecoveryTitle(language);
+            }
+            return appDocumentRecoveryTitle(language);
         }
         if (kind === 'mermaid' || kind === 'typst' || kind === 'graphviz' || kind === 'vega' || kind === 'math') {
             const ctx = document.documentElement.getAttribute('data-context');

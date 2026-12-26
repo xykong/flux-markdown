@@ -2,7 +2,7 @@
 import { originalMathSource, originalMathSourceRange } from './math-source-store';
 import { originalDiagramSource } from './diagram-source-store';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
-import { currentRendererLanguage } from './renderer-strings';
+import { currentRendererLanguage, rendererLabels } from './renderer-strings';
 export interface CopyRequest { id: string; generation: string; text: string }
 export interface CopyController {
     copy(block: HTMLElement): Promise<void>;
@@ -15,7 +15,10 @@ const snapshots = new WeakMap<Element, string>();
 const ignored = 'svg, script, style, [hidden], [aria-hidden="true"]';
 
 function isOwnedChrome(el: Element): boolean {
-    return isRendererOwned(el, 'ui-control') || isRendererOwned(el, 'blockquote-placeholder') || isRendererOwned(el, 'diff-marker');
+    return isRendererOwned(el, 'ui-control')
+        || isRendererOwned(el, 'diagnostic-notice')
+        || isRendererOwned(el, 'blockquote-placeholder')
+        || isRendererOwned(el, 'diff-marker');
 }
 
 /**
@@ -137,7 +140,13 @@ export function directTableRows(table: Element): HTMLTableRowElement[] {
     return Array.from(table.querySelectorAll('tr')).filter(row => row.closest('table') === table);
 }
 
-export function recordPreSnapshot(pre: Element): void {
+export function recordPreSnapshot(pre: Element, explicitText?: string): void {
+    // W33-02: Allow callers (such as truncated YAML frontmatter fallback) to bind the full
+    // original payload before line-number or copy decoration snapshots the bounded preview DOM.
+    if (explicitText !== undefined) {
+        snapshots.set(pre, explicitText);
+        return;
+    }
     // W31-14: Keep immutable snapshots strictly for static code blocks without interactive
     // `<details>` descendants so toggling a disclosure inside `<pre>` always reflects live state.
     if (pre.querySelector('details')) {
@@ -320,11 +329,14 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
             const requestGeneration = currentGeneration;
             const id = nextCopyID(); requestIDs.add(id);
             const text = blockPlainText(block);
+            const byteLen = text.length > 0 ? new TextEncoder().encode(text).length : 0;
+            const oversized = byteLen > 4 * 1024 * 1024;
+            const isTruncatedFrontMatter = isRendererOwned(block, 'frontmatter-truncated');
             let success = false;
             // Never send an empty generated payload to native copy (which would wipe the clipboard
             // with nothing useful — W14-08), while preserving intentional whitespace in code blocks (`text.length > 0`).
             // The same 4 MiB UTF-8 bound is enforced natively; never truncate silently.
-            if (text.length > 0 && new TextEncoder().encode(text).length <= 4 * 1024 * 1024) {
+            if (text.length > 0 && !oversized) {
                 try { success = await send({ id, generation: requestGeneration, text }); } catch { success = false; }
             }
             requestIDs.delete(id);
@@ -332,12 +344,17 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
             entry.busy = false; entry.button.disabled = false;
             entry.tools.querySelector('.block-copy-error')?.remove();
             entry.tools.dataset.copyState = success ? 'success' : 'error';
-            entry.status.textContent = success ? strings[1] : strings[2];
+            entry.status.textContent = success
+                ? strings[1]
+                : (oversized && isTruncatedFrontMatter ? rendererLabels().copyExceedsLimit : strings[2]);
             if (success) {
                 const timer = setTimeout(() => { entry.status.textContent = ''; delete entry.tools.dataset.copyState; timers.delete(timer); }, 2000);
                 entry.timer = timer; timers.add(timer);
             } else {
                 const failure = document.createElement(originalMathSource(block) !== undefined && block.tagName === 'SPAN' ? 'span' : 'div'); failure.className = 'block-copy-error';
+                if (oversized && isTruncatedFrontMatter) {
+                    failure.setAttribute('data-copy-oversized', 'true');
+                }
                 // Carry the failing block's own validated source range without adding a duplicate
                 // `[data-source-line]` gutter target, including WeakMap-stored inline formula line
                 // ranges (W21-14, W22-28).
@@ -351,16 +368,18 @@ export function installBlockCopy(root: HTMLElement, generation: string, send = n
                     failure.setAttribute('data-feedback-line-absent', 'true');
                 }
                 markRendererOwned(failure, 'error-node');
-                const select = document.createElement('button'); select.type = 'button'; select.textContent = strings[3];
-                select.addEventListener('click', event => {
-                    event.preventDefault(); event.stopPropagation();
-                    const source = failure.querySelector<HTMLTextAreaElement>('.math-copy-source');
-                    if (source) { source.focus(); source.select(); return; }
-                    const range = document.createRange(); range.selectNodeContents(block.tagName === 'PRE' ? soleCodeChild(block) || block : block);
-                    if (block.firstChild === entry.tools && entry.tools.nextSibling) range.setStartBefore(entry.tools.nextSibling);
-                    const selection = window.getSelection(); selection?.removeAllRanges(); selection?.addRange(range);
-                });
-                failure.append(select);
+                if (!(oversized && isTruncatedFrontMatter)) {
+                    const select = document.createElement('button'); select.type = 'button'; select.textContent = strings[3];
+                    select.addEventListener('click', event => {
+                        event.preventDefault(); event.stopPropagation();
+                        const source = failure.querySelector<HTMLTextAreaElement>('.math-copy-source');
+                        if (source) { source.focus(); source.select(); return; }
+                        const range = document.createRange(); range.selectNodeContents(block.tagName === 'PRE' ? soleCodeChild(block) || block : block);
+                        if (block.firstChild === entry.tools && entry.tools.nextSibling) range.setStartBefore(entry.tools.nextSibling);
+                        const selection = window.getSelection(); selection?.removeAllRanges(); selection?.addRange(range);
+                    });
+                    failure.append(select);
+                }
                 if (originalMathSource(block) !== undefined) {
                     const source = document.createElement('textarea');
                     source.className = 'math-copy-source'; source.readOnly = true; source.value = text;

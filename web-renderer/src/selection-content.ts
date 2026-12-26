@@ -32,6 +32,7 @@ export function selectedContent(root: HTMLElement, range: Range, format: CopyFor
     const isIgnoredElement = (el: Element): boolean =>
         el.matches(ignored)
         || isRendererOwned(el, 'ui-control')
+        || isRendererOwned(el, 'diagnostic-notice')
         || isRendererOwned(el, 'blockquote-placeholder')
         || isRendererOwned(el, 'diff-marker')
         || (source && (el.classList.contains('source-diff-gutter') || el.classList.contains('diff-char-removed')));

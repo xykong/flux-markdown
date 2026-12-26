@@ -48,6 +48,7 @@ function hasSkippedRendererOrDiffAncestor(element: Element, root: HTMLElement): 
         if (
             isRendererOwned(cur, 'diff-marker')
             || isRendererOwned(cur, 'ui-control')
+            || isRendererOwned(cur, 'diagnostic-notice')
             || isRendererOwned(cur, 'blockquote-placeholder')
             || (cur.classList.contains('flux-math-source') && originalMathSource(cur) !== undefined)
         ) {
@@ -1109,7 +1110,23 @@ function hasLineBreakBetween(a: Node, b: Node, stopAt: Element, _root?: HTMLElem
                 cur = nextNodeAfterSubtree(walker, cur, stopAt);
                 continue;
             }
-            if (cur.tagName === 'BR' || cur.tagName === 'HR' || cur.matches(SKIP_ANCESTOR_SELECTOR) || isRendererOwned(cur, 'ui-control') || !isInlineSearchElement(cur)) {
+            // W33-06: Crossing a visible registered math source (e.g. raw inline `$x$` when
+            // KaTeX is disabled) must end the prose run so `alpha $x$ beta` never matches `alpha beta`.
+            if (cur.classList.contains('flux-math-source') && originalMathSource(cur) !== undefined) {
+                if (!isHiddenNode(cur, _root ?? (stopAt as HTMLElement))) {
+                    return true;
+                }
+                cur = nextNodeAfterSubtree(walker, cur, stopAt);
+                continue;
+            }
+            if (
+                cur.tagName === 'BR'
+                || cur.tagName === 'HR'
+                || cur.matches(SKIP_ANCESTOR_SELECTOR)
+                || isRendererOwned(cur, 'ui-control')
+                || isRendererOwned(cur, 'diagnostic-notice')
+                || !isInlineSearchElement(cur)
+            ) {
                 return true;
             }
         }

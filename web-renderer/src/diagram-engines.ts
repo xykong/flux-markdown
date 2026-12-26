@@ -1209,6 +1209,7 @@ export async function renderVegaDiagrams(
                 `<pre class="vega-error-message">${escapeHtml(msg)}</pre></details>`;
             copySourceRange(pre, errDiv);
             markRendererOwned(errDiv, 'error-node');
+            markRendererOwned(errDiv, 'diagnostic-notice');
             pre.insertAdjacentElement('afterend', errDiv);
         }
     }
@@ -1534,6 +1535,7 @@ export async function renderGraphvizDiagrams(
                 `<pre class="graphviz-error-message">${escapeHtml(lbl.emptyGraphvizSource)}</pre></details>`;
             copySourceRange(pre, errDiv);
             markRendererOwned(errDiv, 'error-node');
+            markRendererOwned(errDiv, 'diagnostic-notice');
             pre.insertAdjacentElement('afterend', errDiv);
             continue;
         }
@@ -1558,6 +1560,7 @@ export async function renderGraphvizDiagrams(
                     `<pre class="graphviz-error-message">${escapeHtml(lbl.emptyGraphvizSource)}</pre></details>`;
                 copySourceRange(pre, errDiv);
                 markRendererOwned(errDiv, 'error-node');
+                markRendererOwned(errDiv, 'diagnostic-notice');
                 pre.insertAdjacentElement('afterend', errDiv);
                 continue;
             }
@@ -1580,6 +1583,7 @@ export async function renderGraphvizDiagrams(
                 `<pre class="graphviz-error-message">${escapeHtml(msg)}</pre></details>`;
             copySourceRange(pre, errDiv);
             markRendererOwned(errDiv, 'error-node');
+            markRendererOwned(errDiv, 'diagnostic-notice');
             pre.insertAdjacentElement('afterend', errDiv);
         }
     }

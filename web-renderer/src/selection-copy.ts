@@ -51,6 +51,12 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     function listen(target: EventTarget, type: string, handler: EventListener): void {
         target.addEventListener(type, handler); listeners.push(() => target.removeEventListener(type, handler));
     }
+    function isModalOverlayOpen(): boolean {
+        if (typeof window.isSearchBlockedByOverlay === 'function' && window.isSearchBlockedByOverlay()) {
+            return true;
+        }
+        return !!document.querySelector('body > div#help-overlay[role="dialog"].help-overlay-visible, body > section#diagram-focus[role="dialog"]');
+    }
     function editable(node: Node | null): boolean {
         let cur: Element | null = node instanceof Element ? node : node?.parentElement ?? null;
         while (cur) {
@@ -115,6 +121,7 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     function update(): void {
         frame = 0;
         if (disposed || dragging || tools.contains(document.activeElement)) return;
+        if (isModalOverlayOpen()) { tools.hidden = true; return; }
         if (suppressPopup) { tools.hidden = true; return; }
         const previous = snapshot;
         snapshot = capture();
@@ -220,6 +227,10 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
     };
     window.copyQuickLookSelection = nativeAction;
     function selectionChanged(event: Event): void {
+        if (isModalOverlayOpen()) {
+            tools.hidden = true;
+            return;
+        }
         if (event.type === 'focusin' && editable(document.activeElement) && !tools.contains(document.activeElement)) {
             dismissPopup();
         }
@@ -287,6 +298,14 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
         clearFeedback();
         tools.hidden = true;
     }
+    listen(document, 'flux-overlay-changed', () => {
+        if (isModalOverlayOpen()) {
+            tools.hidden = true;
+            return;
+        }
+        snapshot = capture();
+        schedule();
+    });
     listen(document, 'keydown', event => {
         const key = event as KeyboardEvent;
         // Ignore IME composition keys and already-handled shortcuts so Quick Look Find never loses focus (W8-13).
@@ -317,13 +336,18 @@ export function installSelectionCopy(root: HTMLElement, generation: string, opti
             }
         }
         // Match Option+C by physical `code` when present so macOS Option-modified characters
-        // (e.g. `key: 'ç', code: 'KeyC'`) still focus the copy toolbar (W26-12).
+        // (e.g. `key: 'ç', code: 'KeyC'`) still focus the copy toolbar (W26-12), while refusing
+        // to steal keyboard focus behind an open modal dialog such as Help or Diagram Focus (W33-09).
         const isOptionC = key.code ? key.code === 'KeyC' : key.key.toLowerCase() === 'c';
-        if (isAltOnly(key) && isOptionC && snapshot && !editable(document.activeElement)) {
-            syncFormatAvailability();
-            tools.hidden = false; position();
-            (tools.querySelector<HTMLButtonElement>('button:not([disabled])') ?? tools.querySelector('button'))?.focus();
-            key.preventDefault();
+        if (isAltOnly(key) && isOptionC && !isModalOverlayOpen() && !editable(document.activeElement)) {
+            const target = snapshot ?? capture();
+            if (target) {
+                snapshot = target;
+                syncFormatAvailability();
+                tools.hidden = false; position();
+                (tools.querySelector<HTMLButtonElement>('button:not([disabled])') ?? tools.querySelector('button'))?.focus();
+                key.preventDefault();
+            }
         }
     });
     const resizeObserver = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(position);

@@ -79,7 +79,7 @@ import { constrainSVGImage } from './svg-image-layout';
 import { installMermaidLayout, type MermaidLayoutHandle } from './mermaid-layout';
 import './styles/mermaid-layout.css';
 import { preserveLetterSequences } from './typography';
-import { installBlockCopy, blockCopyResult, soleCodeChild, type CopyController } from './block-copy';
+import { installBlockCopy, blockCopyResult, recordPreSnapshot, soleCodeChild, type CopyController } from './block-copy';
 import './styles/block-copy.css';
 import {
     installErrorFeedback,
@@ -1728,41 +1728,50 @@ window.lastRenderStatus = (): RenderStatusSnapshot => ({
     frontMatterTruncated: lastFrontMatterTruncated,
 });
 
+function cancelUnpromotedDeferredRender(pending: PendingDeferredRender): void {
+    pending.cancelled = true;
+    if (activePendingDeferredRender === pending) {
+        activePendingDeferredRender = null;
+    }
+    pending.abortWait.abort();
+    clearStagedFeedbackGeneration(pending.targetFeedbackGen || undefined);
+    if (pending.previousActiveRender && (!pending.renderPromise || currentRender === pending.renderPromise)) {
+        currentRender = pending.previousActiveRender;
+    }
+    // W32-01 & W33-01: Unified theme-refresh rebinding used for BOTH explicit cancellation AND
+    // supersession by a newer unpromoted replacement C so `currentThemeRefresh` is never stranded
+    // on an abandoned replacement B's promise while surviving render A finishes cleanly.
+    if (
+        currentThemeRefreshGen === renderGeneration
+        && pending.renderPromise
+        && currentThemeRefreshOwnerRender === pending.renderPromise
+    ) {
+        if (pending.previousActiveRender) {
+            currentThemeRefreshOwnerRender = pending.previousActiveRender;
+            currentThemeRefresh = pending.previousActiveRender.then(() => {});
+        } else {
+            currentThemeRefreshOwnerRender = null;
+            currentThemeRefresh = Promise.resolve();
+        }
+    }
+}
+
 window.cancelPendingRender = (generation?: string): { cancelled: boolean; committed: boolean } => {
     const pending = activePendingDeferredRender;
     if (pending && (!generation || pending.targetFeedbackGen === generation)) {
         if (pending.committed) {
             return { cancelled: false, committed: true };
         }
+        // If this deferred replacement was waiting on selection WITHOUT having bumped
+        // `renderGeneration` or aborted a still-live published render A, cancel through the unified
+        // path that hands `currentRender` and `currentThemeRefresh` back to A cleanly (W26-02, W33-01).
+        if (pending.supersededLiveRender === false) {
+            cancelUnpromotedDeferredRender(pending);
+            return { cancelled: true, committed: false };
+        }
         pending.cancelled = true;
         activePendingDeferredRender = null;
         pending.abortWait.abort();
-        // If this deferred replacement was waiting on selection WITHOUT having bumped
-        // `renderGeneration` or aborted a still-live published render A, simply clear its staged
-        // generation and hand `currentRender` back to A so A completes normally (W26-02).
-        if (pending.supersededLiveRender === false) {
-            clearStagedFeedbackGeneration(pending.targetFeedbackGen || undefined);
-            if (pending.previousActiveRender && (!pending.renderPromise || currentRender === pending.renderPromise)) {
-                currentRender = pending.previousActiveRender;
-            }
-            // W32-01: If `updateTheme` chained `currentThemeRefresh` onto the cancelled unpromoted
-            // replacement B under surviving render A's generation, reconnect it to A so export
-            // readiness never remains stuck waiting on cancelled B.
-            if (
-                currentThemeRefreshGen === renderGeneration
-                && pending.renderPromise
-                && currentThemeRefreshOwnerRender === pending.renderPromise
-            ) {
-                if (pending.previousActiveRender) {
-                    currentThemeRefreshOwnerRender = pending.previousActiveRender;
-                    currentThemeRefresh = pending.previousActiveRender.then(() => {});
-                } else {
-                    currentThemeRefreshOwnerRender = null;
-                    currentThemeRefresh = Promise.resolve();
-                }
-            }
-            return { cancelled: true, committed: false };
-        }
         if (renderGeneration === pending.callId) {
             restorePublishedSurface(pending.previousSurface, pending.targetFeedbackGen, {
                 restoreReading: pending.restoreReading,
@@ -2443,7 +2452,7 @@ function attachRenderedImageLifecycle(
         canChooseImageFolder: boolean;
         attributeChanged: boolean;
         hasPicture: boolean;
-        unambiguousPictureLocalOrigin?: string;
+        pictureEmptyCurrentSrcState?: { kind: 'resolved'; origin: string } | { kind: 'ambiguous' };
     }
 ): void {
     const {
@@ -2458,7 +2467,7 @@ function attachRenderedImageLifecycle(
         canChooseImageFolder,
         attributeChanged,
         hasPicture,
-        unambiguousPictureLocalOrigin,
+        pictureEmptyCurrentSrcState,
     } = meta;
 
     const resolveFailingOriginal = (): string | undefined => {
@@ -2476,10 +2485,17 @@ function attachRenderedImageLifecycle(
             if (isAbsoluteLocalImageSource(failing)) return failing;
             if (/^local-md:/i.test(failing)) return presetOriginalPath || originalSrc || '/local';
         }
+        // W33-07: For `<picture>` with `<source>` candidates and empty `currentSrc`, resolve the
+        // first unconditional source group (or keep provenance ambiguous for mixed conditional
+        // groups) BEFORE falling through to `<img>`'s fallback `src`/`srcset`.
+        if (hasPicture && pictureEmptyCurrentSrcState) {
+            return pictureEmptyCurrentSrcState.kind === 'resolved'
+                ? pictureEmptyCurrentSrcState.origin
+                : undefined;
+        }
         if (presetAbsoluteLocal || presetLocalProvenance) return presetOriginalPath || originalSrc || '/local';
         if (originalSrc) return originalSrc;
         if (originalSrcset) return imgOwnCandidates.find(c => isLocalImageOrigin(c)) ?? imgOwnCandidates[0];
-        if (hasPicture && unambiguousPictureLocalOrigin) return unambiguousPictureLocalOrigin;
         return undefined;
     };
 
@@ -2735,11 +2751,27 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
         if (originalSrc) imgOwnCandidates.push(originalSrc);
         if (originalSrcset) imgOwnCandidates.push(...parseSrcset(originalSrcset).map(c => c.url));
         const imgOwnHasLocal = presetAbsoluteLocal || presetLocalProvenance || imgOwnCandidates.some(c => isLocalImageOrigin(c));
-        let unambiguousPictureLocalOrigin: string | undefined;
-        if (picture && !originalSrc && !originalSrcset) {
-            const sources = pictureSourcesMeta.get(picture) ?? [];
-            if (sources.length > 0 && !sources[0].conditional && sources[0].candidates.length > 0 && sources[0].candidates.every(c => isLocalImageOrigin(c))) {
-                unambiguousPictureLocalOrigin = sources[0].candidates[0];
+        let pictureEmptyCurrentSrcState: { kind: 'resolved'; origin: string } | { kind: 'ambiguous' } | undefined;
+        if (picture) {
+            const sources = (pictureSourcesMeta.get(picture) ?? []).filter(s => s.candidates.length > 0);
+            if (sources.length > 0) {
+                const classifyGroup = (cands: string[]): { kind: 'resolved'; origin: string } | { kind: 'ambiguous' } => {
+                    if (cands.length === 0) return { kind: 'ambiguous' };
+                    if (cands.every(c => isLocalImageOrigin(c))) return { kind: 'resolved', origin: cands[0] };
+                    if (cands.every(c => isRemoteImageSource(c))) return { kind: 'resolved', origin: cands[0] };
+                    if (cands.every(c => /^data:/i.test(c))) return { kind: 'resolved', origin: cands[0] };
+                    return { kind: 'ambiguous' };
+                };
+                if (!sources[0].conditional) {
+                    // W33-07: An unconditional leading `<source>` is selected before `<img>`'s
+                    // fallback `src`/`srcset`, so classify its candidate group first.
+                    pictureEmptyCurrentSrcState = classifyGroup(sources[0].candidates);
+                } else {
+                    // Conditional leading `<source>`: only unambiguous when every `<source>`
+                    // candidate and any `<img>` fallback agree on a single provenance class.
+                    const allCandidates = [...sources.flatMap(s => s.candidates), ...imgOwnCandidates];
+                    pictureEmptyCurrentSrcState = classifyGroup(allCandidates);
+                }
             }
         }
 
@@ -2755,7 +2787,7 @@ function prepareRenderedImages(roots: readonly Element[], options: RenderOptions
             canChooseImageFolder,
             attributeChanged,
             hasPicture: Boolean(picture),
-            unambiguousPictureLocalOrigin,
+            pictureEmptyCurrentSrcState,
         });
     });
 
@@ -3191,9 +3223,15 @@ async function renderMarkdownImpl(
 
     if (deferLiveGenerationBump) {
         if (activePendingDeferredRender) {
-            activePendingDeferredRender.cancelled = true;
-            activePendingDeferredRender.abortWait.abort();
-            activePendingDeferredRender = null;
+            // W33-01: Rebind any theme refresh chained onto the superseded unpromoted request B
+            // back to surviving live render A BEFORE installing replacement C.
+            if (activePendingDeferredRender.supersededLiveRender === false) {
+                cancelUnpromotedDeferredRender(activePendingDeferredRender);
+            } else {
+                activePendingDeferredRender.cancelled = true;
+                activePendingDeferredRender.abortWait.abort();
+                activePendingDeferredRender = null;
+            }
         }
         callId = liveGenAtStart;
         promotedToLiveGeneration = false;
@@ -3616,7 +3654,14 @@ async function renderMarkdownImpl(
         const markOwnedFrontMatterFallback = (container: ParentNode): void => {
             if (!frontMatterRendered?.truncated) return;
             const fmPre = container.querySelector('div[data-source-line="1"] > pre[data-frontmatter-truncated="true"]');
-            if (fmPre) markRendererOwned(fmPre, 'frontmatter-truncated');
+            if (fmPre) {
+                markRendererOwned(fmPre, 'frontmatter-truncated');
+                // W33-02: Bind the complete YAML front matter to the renderer-owned fallback PRE
+                // BEFORE line-number decoration or block-copy snapshots the 64 KiB preview text.
+                if (yaml !== null) {
+                    recordPreSnapshot(fmPre, yaml);
+                }
+            }
         };
         const markOwnedAlertTitles = (container: ParentNode): void => {
             if (alertTitleIds.size === 0) return;

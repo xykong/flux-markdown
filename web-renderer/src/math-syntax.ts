@@ -813,10 +813,6 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 const isImg = ch === '!' && p + 1 < candidateClose && state.src[p + 1] === '[';
                 if (ch === '[' || isImg) {
                     const labelOpen = isImg ? p + 1 : p;
-                    // Check text before this link (excluding paired emphasis/code spans) for
-                    // explicit math operators (`+`, `=`, `^`, `_`, `\`, `*`) (W32-05).
-                    const prefixBeforeLink = stripFormattingFromCurrencyPrefix(state.src.slice(scanStart, p));
-                    if (/[\\^_=+*]/.test(prefixBeforeLink)) return false;
                     let bDepth = 1;
                     let q = labelOpen + 1;
                     while (q < limit && bDepth > 0) {
@@ -861,9 +857,16 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                         }
                         if (parenDepth === 0) {
                             const destClose = r - 1;
+                            // W33-03: Check containment inside a balanced Markdown link/image
+                            // destination BEFORE rejecting on prose operators (e.g. `Price $5 + tax.
+                            // See [docs](rates/$USD.md).`) while keeping genuine math (`$5 + x$`) intact.
                             if (candidateClose > destOpen && candidateClose < destClose) {
                                 return true;
                             }
+                            // Only reject on math operators before a non-containing link when no later
+                            // destination contains the candidate closer.
+                            const prefixBeforeLink = stripFormattingFromCurrencyPrefix(state.src.slice(scanStart, p));
+                            if (/[\\^_=+*]/.test(prefixBeforeLink)) return false;
                             p = r;
                             continue;
                         }
@@ -1151,9 +1154,18 @@ export function installMathSyntax(md: MarkdownIt, namespace = 'math'): MathSourc
                 // (CommonMark §4.2 allows ATX headings to interrupt paragraphs — W27-06, W28-01).
                 if (atBlockIndent && /^#{1,6}(?:[ \t]|$)/.test(candidate)) {
                     crossedMarkdownHeading = true;
-                } else if (sawBlankLine && atBlockIndent && (/^>/.test(candidate) || /^(?:[-+*]|\d{1,9}[.)])[ \t]+\S/.test(candidate))) {
+                } else if (
+                    sawBlankLine
+                    && atBlockIndent
+                    && (
+                        /^>/.test(candidate)
+                        || /^(?:[-+*]|\d{1,9}[.)])[ \t]+\S/.test(candidate)
+                        || /^(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(candidate)
+                    )
+                ) {
                     // Track independent blank-separated blockquotes (with or without space after `>`,
-                    // per CommonMark §5.1 — W22-15, W31-06) and lists.
+                    // per CommonMark §5.1 — W22-15, W31-06), lists, and CommonMark §4.1 thematic
+                    // breaks (`***`, `---`, `___` — W33-04).
                     crossedMarkdownQuoteOrList = true;
                 }
                 const closerIdx = firstUnescapedCloserIndex(candidate);

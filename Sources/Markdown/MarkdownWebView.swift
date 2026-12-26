@@ -90,6 +90,7 @@ struct MarkdownWebView: NSViewRepresentable {
         coordinator.errorRegistry.onRecover = { [weak coordinator] incident in
             guard let coordinator else { return }
             if incident.reason == .moduleUnavailable || [.renderer, .source].contains(incident.kind) { coordinator.retryPreview() }
+            else if incident.reason == .exportLimit { coordinator.handleExportHTML() }
             else if incident.kind == .images && incident.reason != .invalidInput { coordinator.chooseImageFolder() }
             else if coordinator.currentFileURL != nil { coordinator.handleOpenInExternalEditor() }
             else { coordinator.saveUntitledDocument() }

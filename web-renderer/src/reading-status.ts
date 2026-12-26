@@ -3,7 +3,10 @@ import { isRendererOwned } from './renderer-owned';
 import { originalMathSource } from './math-source-store';
 import { currentRendererLanguage } from './renderer-strings';
 
-const HEADING_EXCLUDED_SELECTOR = '.block-copy-tools, .error-feedback-controls, .selection-copy-tools, .diagram-tools, .mermaid-tools, mjx-assistive-mml, style, script';
+// W33-11: Use tag-based exclusions only for genuinely non-text elements; rely on the renderer's
+// WeakSet ownership registry for generated toolbars/controls so author-authored spans sharing
+// class names like `.mermaid-tools` stay visible in the reading breadcrumb.
+const HEADING_EXCLUDED_SELECTOR = 'mjx-assistive-mml, style, script';
 
 function cleanHeadingText(heading: HTMLElement): string {
     const parts: string[] = [];
@@ -13,7 +16,14 @@ function cleanHeadingText(heading: HTMLElement): string {
             return;
         }
         if (!(node instanceof Element)) return;
-        if (node.matches(HEADING_EXCLUDED_SELECTOR) || isRendererOwned(node, 'ui-control')) return;
+        if (
+            node.matches(HEADING_EXCLUDED_SELECTOR)
+            || isRendererOwned(node, 'ui-control')
+            || isRendererOwned(node, 'diagnostic-notice')
+            || isRendererOwned(node, 'blockquote-placeholder')
+        ) {
+            return;
+        }
         const math = originalMathSource(node);
         if (math !== undefined) {
             parts.push(math);

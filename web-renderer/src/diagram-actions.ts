@@ -1,5 +1,5 @@
 import { diagramForHost, type DiagramExportUnavailableReason } from './diagram-zoom-controls';
-import { createStandaloneIncidentFeedbackControls, feedbackGeneration, validateFeedbackSourceRange, type ErrorKind } from './error-feedback';
+import { createStandaloneIncidentFeedbackControls, feedbackGeneration, quickLookDocumentRecoveryTitle, validateFeedbackSourceRange, type ErrorKind } from './error-feedback';
 import { collectStandaloneForeignObjectStylesDetailed, preloadBundledWebFonts } from './html-export';
 import { parseSrcset } from './image-source';
 import { isRendererOwned, markRendererOwned } from './renderer-owned';
@@ -144,7 +144,7 @@ function readBoundedSourceRange(host: Element): { lineStart?: number; lineEnd?: 
 function showHostDiagramActionFailure(
     host: Element,
     action: string,
-    options?: { message?: string; allowRetry?: boolean; reason?: string }
+    options?: { message?: string; allowRetry?: boolean; reason?: string; alternativeRecovery?: boolean }
 ): void {
     if (!host.isConnected) return;
     clearHostDiagramActionFailure(host);
@@ -190,6 +190,23 @@ function showHostDiagramActionFailure(
             requestDiagramAction(host, action);
         });
         notice.append(msg, retryBtn, feedback.controls, dismissBtn);
+    } else if (options?.alternativeRecovery) {
+        // W33-08: Provide a localized, keyboard-accessible executable primary recovery action
+        // (Export HTML… in the app, or Open in FluxMarkdown / Reveal in Finder on preview surfaces)
+        // when standalone SVG export exceeds the 8 MB limit.
+        const recoverBtn = document.createElement('button');
+        recoverBtn.type = 'button';
+        recoverBtn.className = 'diagram-action-error-recover';
+        const ctx = document.documentElement.getAttribute('data-context');
+        recoverBtn.textContent = (ctx === 'quicklook' || ctx === 'finder')
+            ? quickLookDocumentRecoveryTitle()
+            : lbl.exportHtml;
+        recoverBtn.addEventListener('click', ev => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            feedback.recover();
+        });
+        notice.append(msg, recoverBtn, feedback.controls, dismissBtn);
     } else {
         notice.append(msg, feedback.controls, dismissBtn);
     }
@@ -646,12 +663,14 @@ export function requestDiagramAction(host: Element, action: string): void {
 
     const handleDeterministicSerializationError = (err: unknown): void => {
         // Never send an empty `svg: ''` payload to native destination selection (W24-12);
-        // surface an accessible local explanation and contextual feedback controls instead.
+        // surface an accessible local explanation, executable primary recovery, and contextual
+        // feedback controls instead (W33-08).
         const overBudget = err instanceof DiagramExportBudgetExceededError;
         showHostDiagramActionFailure(host, action, {
             message: overBudget ? rendererLabels().diagramExportTooLarge : rendererLabels().diagramActionFailed,
             allowRetry: !overBudget,
-            reason: overBudget ? 'invalidInput' : 'operationFailed',
+            alternativeRecovery: overBudget,
+            reason: overBudget ? 'exportLimit' : 'operationFailed',
         });
         if (isLatestHudOwner()) {
             showWorkflowStatus(overBudget ? rendererLabels().diagramExportTooLarge : workflowLabels().actionUnavailable);

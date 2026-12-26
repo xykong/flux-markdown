@@ -822,6 +822,11 @@ export class HelpOverlay {
         if (toRestore && toRestore.isConnected && typeof toRestore.focus === 'function') {
             toRestore.focus();
         }
+        // If previousFocus was non-focusable (e.g. document.body) or detached, release focus
+        // from inside the now-hidden overlay before notifying listeners.
+        if (this.overlayEl.contains(document.activeElement) && document.activeElement instanceof HTMLElement) {
+            document.activeElement.blur();
+        }
         document.dispatchEvent(new CustomEvent('flux-overlay-changed'));
     }
 

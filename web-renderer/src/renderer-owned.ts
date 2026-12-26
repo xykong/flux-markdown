@@ -4,6 +4,7 @@ export type OwnedNodeCategory =
     | 'svg-search-highlight'
     | 'search-active'
     | 'error-node'
+    | 'diagnostic-notice'
     | 'ui-control'
     | 'ui-wrapper'
     | 'blockquote-placeholder'
@@ -20,6 +21,7 @@ const registries: Record<OwnedNodeCategory, WeakSet<Element>> = {
     'svg-search-highlight': new WeakSet(),
     'search-active': new WeakSet(),
     'error-node': new WeakSet(),
+    'diagnostic-notice': new WeakSet(),
     'ui-control': new WeakSet(),
     'ui-wrapper': new WeakSet(),
     'blockquote-placeholder': new WeakSet(),

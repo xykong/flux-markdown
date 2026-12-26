@@ -756,12 +756,18 @@ export function jumpToReadingTarget(target: Element, beforeOverride?: ReadingSta
     const parsedLine=Number(block.getAttribute('data-source-line') || '');
     const after:ReadingState={id:block.id,hash:fingerprint(block as HTMLElement),index:Math.max(0,list.indexOf(block as HTMLElement)),top:readingRect(block).top-delta,scrollY:Math.max(0,window.scrollY+delta),zoom,mode:root?.classList.contains('source-mode')?'source':'preview'};
     if(Number.isInteger(parsedLine) && parsedLine>0)after.sourceLine=parsedLine;
-    const reduced=window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if(typeof target.scrollIntoView==='function'){
-        target.scrollIntoView({behavior:reduced?'auto':'smooth',block:'start'});
+    const reduced = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const immediate = reduced || (rendering && renderDomCommitted);
+    const requestedTop = Math.max(0, Math.round(after.scrollY));
+    const requestedLeft = window.scrollX;
+    if (typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: immediate ? 'auto' : 'smooth', block: 'start' });
     }
+    // W33-05: Record the expected programmatic scroll position so the resulting scroll event does
+    // not increment `readingNavigationRevision` a second time and suppress progressive reveal.
+    recordProgrammaticJumpScroll(requestedTop, requestedLeft);
     ++readingNavigationRevision;
-    recordReadingJump(before,after);
+    recordReadingJump(before, after);
     return true;
 }
 export function jumpToReadingTop(beforeOverride?: ReadingState): boolean {
